@@ -79,28 +79,35 @@ where
         empty_stream<map, file, A, alloc>()
     }
 
+    ^attrs.compilation.inline_always
     pub fn len(*self) -> usize = self.hot.len();
 
+    ^attrs.compilation.inline_always
     pub fn is_empty(*self) -> bool = self.hot.is_empty();
 
+    ^attrs.compilation.inline_always
     pub fn kinds_slice(*self) -> &self.hot_view() Slice<TokenKind> {
         self.hot.col(.kind)
     }
 
+    ^attrs.compilation.inline_always
     pub fn kind(*self, id: TokenId) -> ?TokenKind {
         self.hot.col_get(.kind, id.index())
     }
 
+    ^attrs.compilation.inline_always
     pub fn span(*self, id: TokenId) -> ?SourceSpan<map, file> {
         let start? = self.hot.col_get(.byte_start, id.index()) else { return null; }
         let len? = self.hot.col_get(.byte_len, id.index()) else { return null; }
         SourceSpan<map, file>.from_raw(start.as(usize), len.as(usize))
     }
 
+    ^attrs.compilation.inline_always
     pub fn payload(*self, id: TokenId) -> ?u32 {
         self.hot.col_get(.payload, id.index())
     }
 
+    ^attrs.compilation.inline_always
     pub fn sym(*self, id: TokenId) -> ?SymId {
         let k? = self.kind(id) else { return null; }
         return null while k != TokenKind.ident and k != TokenKind.interp_ident;

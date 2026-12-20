@@ -159,8 +159,10 @@ where
                 or tag == .error_row
                 or tag == .effect_row
                 or tag == .nominal_value => pool.extra_slice(id),
-            else =>
-                TermPayload { tag: pool.tag_of(id), data: pool.data_of(id), words: pool.extra_slice(id) },
+            else => {
+                let info = pool.lookup(id).unwrap();
+                TermPayload { tag: info.tag, data: info.data, words: info.range() }
+            },
         }
     }
 }

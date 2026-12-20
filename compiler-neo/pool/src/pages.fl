@@ -17,6 +17,7 @@ struct Pages where T, A :- Allocator, quote alloc: lift *A {
 
 -- Page numbers 0, 1..2, 3..6, ... occupy successive blocks. Term pages
 -- and word pages both fit in 25 levels even for a full u32 word space.
+^attrs.compilation.inline_always
 fn address(page: usize) -> Tuple<usize, usize, usize> {
     let one = page + 1usize;
     let level = 31u32 - one.as(u32).leading_zeros();
@@ -27,6 +28,7 @@ fn address(page: usize) -> Tuple<usize, usize, usize> {
 impl Pages<T, A, alloc> where T, A :- Allocator, quote alloc: lift *A {
     fn new() -> Self = Self { table: Vec<Block<T, A, alloc>, .A = A, .allocator = alloc>.new() }
 
+    ^attrs.compilation.inline_always
     fn read(*self, page: usize) -> *Vec<T, .A = A, .allocator = alloc> {
         let (level, _, index) = address(page);
         let block = self.table.get_ref(level).unwrap();

@@ -131,22 +131,23 @@ impl TermId {
         Self.try_from((lane'bitvec ++ local_idx'bitvec[0..24]).as(u32))
     }
 
+    ^attrs.compilation.inline_always
     pub pure fn from_raw(bits: u32) -> ?Self = Self.try_from(bits);
 
+    ^attrs.compilation.inline_always
     pub pure fn lane(self) -> u8 = self'bitvec[24..32].as(u8);
 
+    ^attrs.compilation.inline_always
     pub pure fn local_idx(self) -> u32 = self'bitvec[0..24].as(u32);
 
+    ^attrs.compilation.inline_always
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
-    pub pure fn is_preinterned(self) -> bool {
-        self match {
-            .local(_) or .mmap(_) => false,
-            _ => true,
-        }
-    }
+    ^attrs.compilation.inline_always
+    pub pure fn is_preinterned(self) -> bool = self'bitvec.as(u32) < 64u32;
 
-    pub pure fn is_mmap_lane(self) -> bool = self matches .mmap(_);
+    ^attrs.compilation.inline_always
+    pub pure fn is_mmap_lane(self) -> bool = self'bitvec.as(u32) >= 0x8000_0000u32;
 }
 
 ^attrs.layout.base_type(u32)

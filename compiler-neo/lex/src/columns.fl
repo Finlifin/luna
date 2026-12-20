@@ -24,6 +24,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    ^attrs.compilation.inline_always
     fn payload_for(
         *self,
         kind: TokenKind,
@@ -59,15 +60,28 @@ where
 
     -- Attach the gap's first line to the preceding token. A file prefix
     -- and the entire gap before EOF always belong to the following token.
+    ^attrs.compilation.inline_always
     fn append(*self, row: TokenHotRow, gap_start: u32, newline: ?u32) -> !AllocErr void {
         let end = self.trivia.len().as(u32);
         var leading = gap_start;
-        if not self.hot.is_empty() and not row.kind.is_eof() and end > gap_start {
+        let cur_len = self.hot.len();
+        if cur_len > 0usize and not row.kind.is_eof() and end > gap_start {
             leading = newline.unwrap_or(end);
-            let tail = ExtraSlice.new(gap_start, leading - gap_start).unwrap();
-            self.trivia_ranges.col_set(.trailing, self.hot.len() - 1usize, tail);
+            if leading > gap_start {
+                self
+                    .trivia_ranges
+                    .col_set(
+                        .trailing,
+                        cur_len - 1usize,
+                        ExtraSlice { start: gap_start, len: leading - gap_start },
+                    );
+            }
         }
-        let head = ExtraSlice.new(leading, end - leading).unwrap();
+        let head = if end > leading {
+            ExtraSlice { start: leading, len: end - leading }
+        } else {
+            ExtraSlice.EMPTY
+        }
         self.hot.try_push(row)!;
         self.trivia_ranges.try_push(TokenTriviaRangeRow { leading: head, trailing: ExtraSlice.EMPTY })!
     }
@@ -85,7 +99,15 @@ where
         requires SA :- Allocator,
         quote salloc: lift *SA,
     {
-        return error LexErr.SpanOverflow while text.len() > u32.MAX.as(usize);
+        let byte_len = text.len();
+        return error LexErr.SpanOverflow while byte_len > u32.MAX.as(usize);
+        let est_tokens = (byte_len / 4usize).max(16usize);
+        let est_trivia = (byte_len / 6usize).max(16usize);
+        self.hot.try_reserve(est_tokens)!;
+        self.trivia_ranges.try_reserve(est_tokens)!;
+        self.trivia.try_reserve(est_trivia)!;
+
+        let needs_span_check = byte_len > 0x3FFF_FFFFusize;
         var cur = Cursor.new(text);
         var modes = Vec<StringFrame, .A = A, .allocator = alloc>.new();
         var paths = Paths {}
@@ -95,10 +117,12 @@ where
 
         while true {
             let start = cur.pos;
-            let frame =
-                modes.last().unwrap_or(StringFrame { mode: .normal, start: 0u32, interpolation: 0u32 });
-            let mode = frame.mode;
-            let opener = (mode == LexMode.in_string).select(frame.start, frame.interpolation);
+            let (mode, opener) = if modes.is_empty() {
+                (LexMode.normal, 0u32)
+            } else {
+                let frame = modes[modes.len() - 1usize].*;
+                (frame.mode, (frame.mode == LexMode.in_string).select(frame.start, frame.interpolation))
+            }
             let step = cur.read_step(mode, file, opener)#;
             let size = cur.pos - start;
 
@@ -113,7 +137,11 @@ where
 
             let .token(kind) = step else { continue; }
             return error LexErr.TokenLimitExceeded while self.hot.len() >= u32.MAX.as(usize);
-            return error LexErr.SpanOverflow while SourceSpan<map, file>.from_raw(start, size).is_none();
+            if needs_span_check {
+                return error LexErr.SpanOverflow while SourceSpan<map, file>
+                    .from_raw(start, size)
+                    .is_none();
+            }
             update_modes(modes.ref, kind, limit, start.as(u32))!;
 
             if kind == TokenKind.invalid and cur.at_end() {
