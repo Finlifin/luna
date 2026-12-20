@@ -26,6 +26,8 @@ use view_types.{
 }
 
 use body_ids.{ExprId, LocalIdx, RawOp, WitnessIdx}
+use luna_base.{DeclId, SymId}
+use luna_pool.{RuntimeEnvId, TermId}
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
@@ -127,22 +129,32 @@ where
     quote alloc: lift *A,
     quote body: *BodyIr<.A = A, .allocator = alloc>,
 {
-    fn reader(*self) -> &body.extra.buffer() Reader {
-        let bits = body.raw_data_of(self.id.*).unwrap_or(0u64);
+    ^attrs.compilation.inline_always
+    fn reader_from(*self, op: RawOp, bits: u64, exprs: usize) -> &body.extra.buffer() Reader {
         let x = bits'bitvec[0..32].as(u32);
         let y = bits'bitvec[32..64].as(u32);
         Reader {
-            op: body.op_of(self.id.*).unwrap_or(RawOp.unit),
+            op: op,
             x: x,
             y: y,
             at: y.as(usize),
             extra: body.extra_slice(),
-            exprs: body.expr_count(),
+            exprs: exprs,
             locals: body.locals_slice().len(),
             patterns: body.pat_count(),
             plans: body.match_plans_slice().len(),
             witnesses: body.witnesses_slice().len(),
         }
+    }
+
+    ^attrs.compilation.inline_always
+    fn reader(*self) -> &body.extra.buffer() Reader {
+        let idx = self.id.*.index();
+        let exprs = body.expr_count();
+        if idx < exprs {
+            return self.reader_from(body.ops_slice()[idx].*, body.data_slice()[idx].*, exprs);
+        }
+        self.reader_from(RawOp.unit, 0u64, exprs)
     }
 }
 
@@ -159,15 +171,190 @@ where
     assoc Tag: Type = BodyExprViewTag;
     assoc View: pure comptime fn(Symbol) -> Type = BodyExprViewPayload;
 
+    ^attrs.compilation.inline_always
     fn variant_pattern_view_tag(*self) -> BodyExprViewTag {
-        let op? = body.op_of(self.id.*) else { return .invalid; }
-        let r = self.reader();
-        checked_tag(r)
+        let idx = self.id.*.index();
+        let exprs = body.expr_count();
+        return .invalid while idx >= exprs;
+        let op = body.ops_slice()[idx].*;
+        let bits = body.data_slice()[idx].*;
+        let x = bits'bitvec[0..32].as(u32);
+        let y = bits'bitvec[32..64].as(u32);
+        op match {
+            .unit => .unit_val,
+            .lit_f16
+            or .lit_bf16
+            or .lit_f32
+            or .lit_f64
+            or .lit_i64
+            or .lit_u64
+            or .optional_absent => .constant,
+            .lit_bool => if bits < 2u64 { .constant } else { .invalid },
+            .lit_char =>
+                if bits <= 0x10ffffu64 and (x < 0xd800u32 or x > 0xdfffu32) { .constant } else { .invalid },
+            .lit_str or .lit_sym => if SymId.new(x).is_some() { .constant } else { .invalid },
+            .lit_term => if TermId.from_raw(x).is_some() { .constant } else { .invalid },
+            .lit_pending_num => if x <= 255u32 and SymId.new(y).is_some() { .constant } else { .invalid },
+            .function => if DeclId.new(x).is_some() { .constant } else { .invalid },
+            .type_value
+            or .comptime_value
+            or .staged_value =>
+                if TermId.from_raw(x).is_some() and RuntimeEnvId.new(y).is_some() {
+                    .constant
+                } else {
+                    .invalid
+                },
+            .optional_present => if x != u32.MAX and x.as(usize) < exprs { .constant } else { .invalid },
+            .local =>
+                if x != u32.MAX and x.as(usize) < body.locals_slice().len() {
+                    .local_read
+                } else {
+                    .invalid
+                },
+            .let_op
+            or .assign_local =>
+                if
+                    x != u32.MAX
+                        and x.as(usize) < body.locals_slice().len()
+                        and y != u32.MAX
+                        and y.as(usize) < exprs
+                {
+                    .local_write
+                } else {
+                    .invalid
+                },
+            .return_op => if x == u32.MAX or x.as(usize) < exprs { .control_flow } else { .invalid },
+            .discard_op
+            or .unsafe_scope
+            or .inline_control =>
+                if x != u32.MAX and x.as(usize) < exprs { .control_flow } else { .invalid },
+            .loop_op =>
+                if
+                    x != u32.MAX
+                        and x.as(usize) < body.locals_slice().len()
+                        and y != u32.MAX
+                        and y.as(usize) < exprs
+                {
+                    .control_flow
+                } else {
+                    .invalid
+                },
+            .continue_op =>
+                if x != u32.MAX and x.as(usize) < body.locals_slice().len() {
+                    .control_flow
+                } else {
+                    .invalid
+                },
+            .break_op =>
+                if
+                    x != u32.MAX
+                        and x.as(usize) < body.locals_slice().len()
+                        and (y == 0u32 or (y - 1u32 != u32.MAX and (y - 1u32).as(usize) < exprs))
+                {
+                    .control_flow
+                } else {
+                    .invalid
+                },
+            .int_neg
+            or .float_neg
+            or .not_op
+            or .bit_slice => if x != u32.MAX and x.as(usize) < exprs { .arithmetic } else { .invalid },
+            .unary_conv =>
+                if x <= 255u32 and y != u32.MAX and y.as(usize) < exprs { .arithmetic } else { .invalid },
+            .int_add
+            or .int_sub
+            or .int_mul
+            or .int_div_trunc
+            or .int_rem_trunc
+            or .int_eq
+            or .int_ne
+            or .int_lt
+            or .int_le
+            or .int_gt
+            or .int_ge
+            or .float_add
+            or .float_sub
+            or .float_mul
+            or .float_div
+            or .float_rem
+            or .scalar_eq
+            or .template_eq
+            or .scalar_le
+            or .scalar_lt
+            or .scalar_gt
+            or .scalar_ge
+            or .bit_eq
+            or .and_op
+            or .or_op
+            or .bit_index
+            or .bit_concat =>
+                if x != u32.MAX and x.as(usize) < exprs and y != u32.MAX and y.as(usize) < exprs {
+                    .arithmetic
+                } else {
+                    .invalid
+                },
+            .address_of
+            or .read_ptr
+            or .ptr_field
+            or .ptr_anon_field => if x != u32.MAX and x.as(usize) < exprs { .memory } else { .invalid },
+            .write_ptr
+            or .index =>
+                if x != u32.MAX and x.as(usize) < exprs and y != u32.MAX and y.as(usize) < exprs {
+                    .memory
+                } else {
+                    .invalid
+                },
+            .static_address => if DeclId.new(x).is_some() { .memory } else { .invalid },
+            .const_address =>
+                if DeclId.new(x).is_some() and y != u32.MAX and y.as(usize) < exprs {
+                    .memory
+                } else {
+                    .invalid
+                },
+            .field
+            or .anon_field => if x != u32.MAX and x.as(usize) < exprs { .aggregate } else { .invalid },
+            .named_field =>
+                if x != u32.MAX and x.as(usize) < exprs and SymId.new(y).is_some() {
+                    .aggregate
+                } else {
+                    .invalid
+                },
+            .variant_unit => if DeclId.new(x).is_some() { .aggregate } else { .invalid },
+            .error_convert =>
+                if x <= 255u32 and y != u32.MAX and y.as(usize) < exprs { .error_op } else { .invalid },
+            .error_propagate => if x != u32.MAX and x.as(usize) < exprs { .error_op } else { .invalid },
+            .take_view => if x != u32.MAX and x.as(usize) < exprs { .take_view } else { .invalid },
+            .residual_comptime => if x != u32.MAX and x.as(usize) < exprs { .residual } else { .invalid },
+            .capture_read => if CaptureIdx.new(x).is_some() { .capture } else { .invalid },
+            .assign_capture =>
+                if CaptureIdx.new(x).is_some() and y != u32.MAX and y.as(usize) < exprs {
+                    .capture
+                } else {
+                    .invalid
+                },
+            _ => {
+                var r = self.reader_from(op, bits, exprs);
+                checked_tag(r.ref)
+            },
+        }
     }
 
+    ^attrs.compilation.inline_always
     fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
-        let r = self.reader();
-        payload(r, tag)
+        inline when {
+            tag == .unit_val or tag == .invalid => (),
+            tag
+                == .local_read =>
+                LocalIdx.new(body.data_slice()[self.id.*.index()].*'bitvec[0..32].as(u32)).unwrap(),
+            tag == .take_view
+                or tag
+                    == .residual =>
+                ExprId.new(body.data_slice()[self.id.*.index()].*'bitvec[0..32].as(u32)).unwrap(),
+            else => {
+                var r = self.reader();
+                payload(r.ref, tag)
+            },
+        }
     }
 }
 
@@ -182,8 +369,9 @@ where
     quote body: *BodyIr<.A = A, .allocator = alloc>,
 {}
 
-fn checked_tag(r: Reader) -> BodyExprViewTag {
-    let op = r.op;
+^attrs.compilation.inline_always
+fn checked_tag(r: *Reader) -> BodyExprViewTag {
+    let op = r.op.*;
     op match {
         .unit => .unit_val,
         .lit_bool
@@ -395,7 +583,8 @@ fn checked_tag(r: Reader) -> BodyExprViewTag {
     }
 }
 
-fn payload(r: Reader, comptime tag: Symbol) -> BodyExprViewPayload(tag) {
+^attrs.compilation.inline_always
+fn payload(r: *Reader, comptime tag: Symbol) -> BodyExprViewPayload(tag) {
     inline when {
         tag == .unit_val or tag == .invalid => (),
         tag == .constant => r.constant().unwrap(),
@@ -418,7 +607,7 @@ fn payload(r: Reader, comptime tag: Symbol) -> BodyExprViewPayload(tag) {
         tag == .spec_op => r.spec_op().unwrap(),
         tag == .residual => r.residual().unwrap(),
         tag == .take_view => r.take_view().unwrap(),
-        else => r.op,
+        else => r.op.*,
     }
 }
 
@@ -472,9 +661,11 @@ impl VariantPatternView for FrozenBodyExprView {
     assoc Tag: Type = BodyExprViewTag;
     assoc View: pure comptime fn(Symbol) -> Type = BodyExprViewPayload;
 
-    fn variant_pattern_view_tag(*self) -> BodyExprViewTag = checked_tag(self.row.*);
+    ^attrs.compilation.inline_always
+    fn variant_pattern_view_tag(*self) -> BodyExprViewTag = checked_tag(self.row);
 
-    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) = payload(self.row.*, tag);
+    ^attrs.compilation.inline_always
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) = payload(self.row, tag);
 }
 
 unsafe impl StableVariantPatternView for FrozenBodyExprView {}

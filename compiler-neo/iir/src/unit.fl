@@ -73,22 +73,28 @@ unsafe impl Sync for IirInstId {}
 impl IirInstId {
     pub const INVALID: Self = Self.invalid;
 
+    ^attrs.compilation.inline_always
     pub pure fn is_valid(self) -> bool = self != Self.invalid;
 
+    ^attrs.compilation.inline_always
     pub pure fn is_invalid(self) -> bool = self == Self.invalid;
 
+    ^attrs.compilation.inline_always
     pub pure fn new(raw: u32) -> ?Self {
         return null while raw == 0xFFFF_FFFFu32;
         Self.at(raw)
     }
 
+    ^attrs.compilation.inline_always
     pub pure fn from_index(i: usize) -> ?Self {
         return null while i >= 0xFFFF_FFFFusize;
         Self.at(i.as(u32))
     }
 
+    ^attrs.compilation.inline_always
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
+    ^attrs.compilation.inline_always
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
 }
 
@@ -216,6 +222,7 @@ impl Debug for RawIirOp {
 }
 
 impl RawIirOp {
+    ^attrs.compilation.inline_always
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
 
     pub pure fn name(self) -> str {
@@ -314,6 +321,7 @@ impl RawIirOp {
         }
     }
 
+    ^attrs.compilation.inline_always
     pub pure fn is_packet(self) -> bool {
         self match {
             .unit
@@ -597,20 +605,31 @@ where
         false
     }
 
+    ^attrs.compilation.inline_always
     pub fn inst_count(*self) -> usize = self.hot.len();
 
+    ^attrs.compilation.inline_always
     pub fn ops_slice(*self) -> &self.hot_view() Slice<RawIirOp> = self.hot.col(.op);
 
+    ^attrs.compilation.inline_always
+    pub fn data_slice(*self) -> &self.hot_view() Slice<u64> = self.hot.col(.data);
+
+    ^attrs.compilation.inline_always
     pub fn pattern_op(*self, id: PatId) -> ?RawPatOp = self.patterns.hot.col_get(.op, id.index());
 
+    ^attrs.compilation.inline_always
     pub fn pattern_data(*self, id: PatId) -> ?u64 = self.patterns.hot.col_get(.data, id.index());
 
+    ^attrs.compilation.inline_always
     pub fn pattern_word(*self, i: usize) -> ?u32 = self.patterns.extra.get(i);
 
+    ^attrs.compilation.inline_always
     pub fn op_of(*self, id: IirInstId) -> ?RawIirOp = self.hot.col_get(.op, id.index());
 
+    ^attrs.compilation.inline_always
     pub fn raw_data_of(*self, id: IirInstId) -> ?u64 = self.hot.col_get(.data, id.index());
 
+    ^attrs.compilation.inline_always
     pub fn ty_of(*self, id: IirInstId) -> ?TypeId = self.hot.col_get(.ty, id.index());
 
     pub fn new(key: MonoKey, physical: PhysicalCodegenKey, ret: TypeId) -> Self {
@@ -686,13 +705,16 @@ where
         null
     }
 
+    ^attrs.compilation.inline_always
     pub fn span_of(*self, id: IirInstId) -> ?ItemRelSpan = self.spans.get(id.index());
 
+    ^attrs.compilation.inline_always
     pub fn env_of(*self, id: IirInstId) -> ?RuntimeEnvId {
         return null while id.index() >= self.inst_count();
         self.envs.get(id.index()).unwrap_or(RuntimeEnvId.empty)
     }
 
+    ^attrs.compilation.inline_always
     pub fn extra_slice(*self) -> &self.extra.buffer() Slice<u32> = self.extra.as_slice();
 
     pub fn try_append(
@@ -746,6 +768,7 @@ where
         deliver_alloc<alloc>(self.try_append(op, data, ty, env, span))
     }
 
+    ^attrs.compilation.inline_always
     pub fn packet(*self, id: IirInstId) -> ?ExtraSlice {
         let op = self.op_of(id)?;
         return null while not op.is_packet();
@@ -755,6 +778,7 @@ where
         slice
     }
 
+    ^attrs.compilation.inline_always
     pub fn operands(*self, id: IirInstId) -> ?Operands {
         let slice = self.packet(id)?;
         let n = self.extra.get(slice.start_usize())?;
@@ -764,6 +788,7 @@ where
         Operands { inputs: InstList { range: ids }, aux: aux }
     }
 
+    ^attrs.compilation.inline_always
     pub fn input(*self, inputs: InstList, index: usize) -> ?IirInstId {
         return null while index >= inputs.range.len_usize();
         let id = IirInstId.new(self.extra.get(inputs.range.start_usize() + index)?)?;

@@ -16,51 +16,71 @@ impl:columns BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote allo
 
     pub fn env_bytes(*self) -> usize = self.envs.len() * Type.size_of(RuntimeEnvId);
 
+    ^attrs.compilation.inline_always
     pub fn pat_count(*self) -> usize = self.patterns.hot.len();
 
+    ^attrs.compilation.inline_always
     pub fn pat_op(*self, id: PatId) -> ?RawPatOp = self.patterns.hot.col_get(.op, id.index());
 
+    ^attrs.compilation.inline_always
     pub fn pat_data(*self, id: PatId) -> ?u64 = self.patterns.hot.col_get(.data, id.index());
 
+    ^attrs.compilation.inline_always
     pub fn plan_of(*self, id: MatchPlanIdx) -> ?CompactMatchPlan = self.match_plans.get(id.index());
 
+    ^attrs.compilation.inline_always
     pub fn data_slice(*self) -> &self.hot_view() Slice<u64> = self.hot.col(.data);
 
+    ^attrs.compilation.inline_always
     pub fn cores_slice(*self) -> &self.hot_view() Slice<TermId> = self.hot.col(.core_ty);
 
+    ^attrs.compilation.inline_always
     pub fn pat_ops_slice(*self) -> &self.patterns.hot.buffer() Slice<RawPatOp> = self.patterns.hot.col(.op);
 
+    ^attrs.compilation.inline_always
     pub fn pat_data_slice(*self) -> &self.patterns.hot.buffer() Slice<u64> = self.patterns.hot.col(.data);
 
+    ^attrs.compilation.inline_always
     pub fn envs_slice(*self) -> &self.envs.buffer() Slice<RuntimeEnvId> = self.envs.as_slice();
 
+    ^attrs.compilation.inline_always
     pub fn spans_slice(*self) -> &self.spans.buffer() Slice<ItemRelSpan> = self.spans.as_slice();
 
+    ^attrs.compilation.inline_always
     pub fn extra_slice(*self) -> &self.extra.buffer() Slice<u32> = self.extra.as_slice();
 
+    ^attrs.compilation.inline_always
     pub fn pat_spans_slice(*self) -> &self.patterns.spans.buffer() Slice<ItemRelSpan> =
         self.patterns.spans.as_slice();
 
+    ^attrs.compilation.inline_always
     pub fn pat_extra_slice(*self) -> &self.patterns.extra.buffer() Slice<u32> =
         self.patterns.extra.as_slice();
 
+    ^attrs.compilation.inline_always
     pub fn locals_slice(*self) -> &self.locals.buffer() Slice<LocalMeta> = self.locals.as_slice();
 
+    ^attrs.compilation.inline_always
     pub fn env_params_slice(*self) -> &self.env_params.buffer() Slice<RuntimeEnvParam> =
         self.env_params.as_slice();
 
+    ^attrs.compilation.inline_always
     pub fn deliveries_slice(*self) -> &self.deliveries.buffer() Slice<RuntimeDelivery> =
         self.deliveries.as_slice();
 
+    ^attrs.compilation.inline_always
     pub fn witnesses_slice(*self) -> &self.witnesses.buffer() Slice<BodyWitnessRecord> =
         self.witnesses.as_slice();
 
+    ^attrs.compilation.inline_always
     pub fn match_plans_slice(*self) -> &self.match_plans.buffer() Slice<CompactMatchPlan> =
         self.match_plans.as_slice();
 
+    ^attrs.compilation.inline_always
     pub fn decisions_slice(*self) -> &self.decisions.buffer() Slice<DecisionNode> =
         self.decisions.as_slice();
 
+    ^attrs.compilation.inline_always
     pub fn arms_slice(*self) -> &self.arms.buffer() Slice<MatchArm> = self.arms.as_slice();
 
     pub fn estimated_bytes(*self) -> usize {

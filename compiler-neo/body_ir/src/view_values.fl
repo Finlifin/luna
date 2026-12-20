@@ -39,6 +39,7 @@ impl:values Reader {
         self.span(start, at - start)
     }
 
+    ^attrs.compilation.inline_always
     fn arithmetic(*self) -> ?ArithmeticExpr {
         let x = self.x.*;
         let y = self.y.*;
@@ -101,6 +102,7 @@ impl:values Reader {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn aggregate(*self) -> ?AggregateExpr {
         let x = self.x.*;
         let y = self.y.*;
@@ -134,6 +136,7 @@ impl:values Reader {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn memory(*self) -> ?MemoryExpr {
         let x = self.x.*;
         let y = self.y.*;
