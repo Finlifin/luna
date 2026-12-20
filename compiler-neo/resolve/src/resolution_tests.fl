@@ -2,7 +2,7 @@
     Resolve source files with the public, effectful package-set API. These
     cases observe names and identity across path, package and hot boundaries.
 -}
-use assemble.{build_package_set_base, extend_package_set}
+use assemble.{build_package_set_base, build_package_set_base_with_asts, extend_package_set}
 use luna_base.{DeclId, ModuleId, PackageId, StringPool, SymId, emit_diag}
 use luna_lex.TokenId;
 use luna_syntax.{AstId, AstNodeView, AstTag}
@@ -1025,4 +1025,54 @@ test raw_source_macros_use_qualified_names_aliases_and_globs {
     std.panic.assert_eq(wrong[0usize].suggestions[0usize].replacement.as_str(), "raw");
     let broken = diagnostics_for("const s = @builtin.str.raw { { \" }");
     std.panic.assert_eq(broken[0usize].code.*, diag_codes.E3018);
+}
+
+test retained_asts_match_expanded_files_and_validate_identity {
+    var map = SourceMap<>.new();
+    var other_map = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let entry_raw = map.add("src/lib.fl", "pub use helper.msg; pub fn root() -> str { msg }");
+    let helper_raw = map.add("src/helper.fl", "pub const msg = @builtin.str.raw { hello };");
+    let _ = other_map.add("src/lib.fl", "");
+
+    let pkg = PackageId.new(0u16).unwrap();
+    var src = PackageSources.new(pkg, sym(pool.ref, "demo"), entry_raw);
+    src.add_file("helper.fl", helper_raw).unwrap();
+    var inputs = Vec<PackageSources>.new();
+    inputs.push(src);
+
+    var diags = Vec<CompilerDiag<>>.new();
+    let attempt = build_package_set_base_with_asts(inputs.as_slice(), map.ref, pool.ref)# {
+        emit_diag(d) => record_diag(diags.ref, d),
+    }
+    var built = attempt.unwrap();
+    std.panic.assert(diags.is_empty());
+    std.panic.assert_eq(built.asts.retained_count(), 2usize);
+
+    let entry_file = built.base.tree.expanded_file(entry_raw);
+    let helper_file = built.base.tree.expanded_file(helper_raw);
+    std.panic.assert(helper_file != helper_raw);
+
+    let entry_mod = built.base.tree.module_for_file(entry_file).unwrap();
+    let helper_mod = built.base.tree.module_for_file(helper_file).unwrap();
+
+    -- Mismatched SourceMap or pre-expansion FileId must not unpack or consume the slot.
+    std.panic.assert(built.asts.take<other_map.ref, entry_file>(entry_mod).is_none());
+    std.panic.assert(built.asts.take<map.ref, helper_raw>(helper_mod).is_none());
+    std.panic.assert_eq(built.asts.retained_count(), 2usize);
+
+    let entry_ast = built.asts.take<map.ref, entry_file>(entry_mod).unwrap();
+    std.panic.assert_eq(entry_ast.top_levels().len(), 2usize);
+    std.panic.assert(built.asts.take<map.ref, entry_file>(entry_mod).is_none());
+
+    let helper_ast = built.asts.take<map.ref, helper_file>(helper_mod).unwrap();
+    std.panic.assert_eq(helper_ast.top_levels().len(), 1usize);
+    std.panic.assert(built.asts.is_empty());
+
+    -- Dropping an unconsumed cache releases all retained trees without error.
+    let second = build_package_set_base_with_asts(inputs.as_slice(), map.ref, pool.ref)# {
+        emit_diag(_) => {},
+    }
+    let unconsumed = second.unwrap();
+    std.panic.assert_eq(unconsumed.asts.retained_count(), 2usize);
 }

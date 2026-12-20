@@ -1,0 +1,135 @@
+{-
+    Retain already-parsed `AstTree<map, file>` values across resolution and HIR
+    lowering without re-lexing or re-parsing immutable source snapshots. Each
+    slot owns a heap-allocated `Box<AstTree<map, file>>` keyed by `ModuleId`
+    and validates both runtime `map` address and `FileId` identity before
+    reconstructing the dependent `AstTree<map, file>` type on extraction.
+-}
+use luna_base.ModuleId;
+use luna_syntax.AstTree;
+use source_map.{FileId, SourceMap}
+use std.mem.Box;
+use std.prelude.*;
+
+struct ParsedAst {
+    map_addr: usize,
+    file: ?FileId,
+    raw_addr: usize,
+}
+
+impl Drop for ParsedAst {
+    fn drop(*self) {
+        self.clear();
+    }
+}
+
+impl ParsedAst {
+    fn empty() -> Self {
+        Self { map_addr: 0usize, file: null, raw_addr: 0usize }
+    }
+
+    fn is_present(*self) -> bool = self.raw_addr.* != 0usize;
+
+    fn clear(*self) {
+        let addr = self.raw_addr.*;
+        if addr != 0usize {
+            self.raw_addr.* = 0usize;
+            if self.file.* is file? do {
+                self.file.* = null;
+                let map = unsafe { builtin.mem.raw_ptr(SourceMap<>, self.map_addr.*) }
+                let ptr = unsafe { builtin.mem.raw_ptr(AstTree<map, file>, addr) }
+                let _ = unsafe { Box<AstTree<map, file>>.from_raw(ptr) }
+            }
+        }
+    }
+
+    fn replace(*self, ast: AstTree<map, file>) where quote map: *SourceMap, quote file: FileId {
+        self.clear();
+        let boxed = Box<AstTree<map, file>>.new(ast);
+        let ptr = boxed.into_raw();
+        self.map_addr.* = unsafe { builtin.mem.ptr_addr(map) }
+        self.file.* = file;
+        self.raw_addr.* = unsafe { builtin.mem.ptr_addr(ptr) }
+    }
+
+    fn take(*self) -> ?AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
+        let addr = self.raw_addr.*;
+        return null while addr == 0usize;
+        let stored? = self.file.* else { return null; }
+        let expected_map = unsafe { builtin.mem.ptr_addr(map) }
+        return null while self.map_addr.* != expected_map or stored != file;
+        self.raw_addr.* = 0usize;
+        self.file.* = null;
+        let ptr = unsafe { builtin.mem.raw_ptr(AstTree<map, file>, addr) }
+        let boxed = unsafe { Box<AstTree<map, file>>.from_raw(ptr) }
+        boxed.into_inner()
+    }
+}
+
+pub struct ParsedAstCache {
+    slots: Vec<ParsedAst>,
+}
+
+impl ParsedAstCache {
+    pub spec fn buffer(*self) -> MemoryView = self.slots.buffer();
+
+    pub fn new() -> Self = Self { slots: Vec<ParsedAst>.new() }
+
+    pub fn retained_count(*self) -> usize {
+        var count = 0usize;
+        for i in 0usize..self.slots.len() {
+            if self.slots[i].is_present() {
+                count += 1usize;
+            }
+        }
+        count
+    }
+
+    pub fn is_empty(*self) -> bool = self.retained_count() == 0usize;
+
+    pub fn clear(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.buffer(), .heap, .external)
+                and system(),
+    {
+        self.slots.clear();
+    }
+
+    pub fn insert(*self, module: ModuleId, ast: AstTree<map, file>)
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.buffer(), .heap, .external)
+                and system(),
+    {
+        let idx = module.index();
+        while self.slots.len() <= idx {
+            self.slots.push(ParsedAst.empty());
+        }
+        self.slots[idx].replace<map, file>(ast);
+    }
+
+    pub fn take(*self, module: ModuleId) -> ?AstTree<map, file>
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.buffer(), .heap, .external)
+                and system(),
+    {
+        let idx = module.index();
+        return null while idx >= self.slots.len();
+        self.slots[idx].take<map, file>()
+    }
+}

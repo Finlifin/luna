@@ -21,9 +21,10 @@ use luna_hir.FileHir;
 use luna_resolve.{
     ManifestErr,
     PackageSources,
+    ParsedAstCache,
     ResolvedPackage,
     ResolvedPackageSet,
-    build_package_set_base,
+    build_package_set_base_with_asts,
     resolve_workspace_graph,
 }
 use requests.{DriverErr, SemanticRequest, SessionOptions}
@@ -38,6 +39,7 @@ struct Project {
     roots: Vec<PackageId>,
     sysroot_count: usize,
     packages: Vec<PackageSources>,
+    asts: ParsedAstCache = ParsedAstCache.new(),
     key: Digest256,
     configuration: Digest256,
     eval_name: String<>,
@@ -400,10 +402,16 @@ fn resolve_inputs(
     diags: *Vec<CompilerDiag<>>,
     .recover: bool = false,
 ) -> !DriverErr ResolvedPackageSet<> {
-    let attempt = build_package_set_base(project.packages.as_slice(), map, pool, .recover = recover)# {
+    project.asts.clear();
+    let attempt = build_package_set_base_with_asts(
+        project.packages.as_slice(),
+        map,
+        pool,
+        .recover = recover,
+    )# {
         emit_diag(d) => record(diags, d),
     }
-    let base = attempt! {
+    let built = attempt! {
         err => {
             if not has_errors(diags) {
                 let primary = project.packages[project.primary.*.index()].entry.*;
@@ -417,7 +425,8 @@ fn resolve_inputs(
             return error DriverErr.CompilationFailed;
         },
     }
-    ResolvedPackageSet<> { tree: base.tree, upstream_decl_end: 0u32 }
+    project.asts.* = built.asts;
+    ResolvedPackageSet<> { tree: built.base.tree, upstream_decl_end: 0u32 }
 }
 
 fn lower_inputs(
@@ -435,8 +444,13 @@ fn lower_inputs(
         let module? = scope.tree.module_for_file(file) else { return error DriverErr.CompilationFailed; }
         let pkg = scope.tree.get(module).unwrap().pkg;
 
-        -- Resolution has already published lexer and parser diagnostics for
-        -- this exact immutable snapshot. Reparse for the AST only.
+        -- Reuse the AST retained during resolution; fall back to reparsing
+        -- only when a caller constructed a Project without retained ASTs.
+        if project.asts.take<sources, file>(module) is cached? do {
+            var tree = cached;
+            files.push(lowering.lower(tree.ref, scope, pool, pkg, module, diags));
+            continue;
+        }
         var parsed = Vec<CompilerDiag<>>.new();
         var tokens = scan<sources, file>(pool, parsed.ref)! {
             _ => return error DriverErr.CompilationFailed,
@@ -444,6 +458,7 @@ fn lower_inputs(
         var tree = parse(tokens.ref, pool, parsed.ref);
         files.push(lowering.lower(tree.ref, scope, pool, pkg, module, diags));
     }
+    project.asts.clear();
     return error DriverErr.CompilationFailed while not recover and has_errors(diags);
     files
 }
@@ -470,7 +485,9 @@ test evaluation_overlay_is_in_memory_and_part_of_the_key {
         read_project(SemanticRequest { path: "", expression: "2u32 + 4u32" }, opts, map.ref, pool.ref)
             .unwrap();
     var scope = resolve_inputs(input.ref, map.ref, pool.ref, diags.ref).unwrap();
+    std.panic.assert_eq(input.asts.retained_count(), 1usize);
     var files = lower_inputs(input.ref, scope.ref, map.ref, pool.ref, diags.ref).unwrap();
+    std.panic.assert(input.asts.is_empty());
     std.panic.assert_eq(files.len(), 1usize);
     std.panic.assert_eq(files[0usize].owner_count(), 1usize);
     std
@@ -532,7 +549,9 @@ test project_walks_source_directories_and_links_packages_before_lowering {
     var input = read_project(request, SessionOptions.default_options(), map.ref, pool.ref).unwrap();
     std.panic.assert_eq(input.packages.len(), 2usize);
     var scope = resolve_inputs(input.ref, map.ref, pool.ref, diags.ref).unwrap();
+    std.panic.assert_eq(input.asts.retained_count(), 3usize);
     let files = lower_inputs(input.ref, scope.ref, map.ref, pool.ref, diags.ref).unwrap();
+    std.panic.assert(input.asts.is_empty());
     std.panic.assert_eq(files.len(), 3usize);
     std.panic.assert_eq(files[2usize].pkg.*, input.primary);
     var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
