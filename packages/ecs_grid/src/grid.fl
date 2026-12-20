@@ -1,3 +1,4 @@
+use builtin.{StepIterator, emit_item}
 use std.prelude.*;
 
 pub struct Cell {
@@ -54,28 +55,82 @@ impl Grid {
     }
 
     -- Stable order for flood fills and deterministic routing tie breaks.
-    pub fn neighbors(self, cell: Cell, visit: %c fn(Cell)) where c: Type.vars.Closure, requires repeatable(visit) {
-        return while self.index_of(cell).is_none();
+    pub fn neighbors(self, cell: Cell, visit: %c fn(Cell))
+    where
+        c: Type.vars.Closure,
+        requires repeatable(visit),
+    {
+        for neighbor in self.faces(cell) {
+            visit(neighbor);
+        }
+    }
+
+    pub pure fn faces(self, cell: Cell) -> Neighbors = Neighbors { grid: self, origin: cell, cursor: 0usize }
+}
+
+pub struct Neighbors {
+    grid: Grid,
+    origin: Cell,
+    cursor: usize,
+}
+
+impl Iterator for Neighbors {
+    assoc Item: Type = Cell;
+
+    inline fn iterate(self) -> #emit_item<Cell> void {
+        var iter = self;
+        while iter.next() is cell? do {
+            emit_item(cell)#;
+        }
+    }
+}
+
+impl StepIterator for Neighbors {
+    fn next(*self) -> ?Cell {
+        let cell = self.origin.*;
+        let grid = self.grid.*;
+        return null while grid.index_of(cell).is_none();
         let x = cell.x;
         let y = cell.y;
         let z = cell.z;
-        if x > 0usize {
-            visit(Cell { x: x - 1usize, y: y, z: z });
+        while self.cursor.* < 6usize {
+            let face = self.cursor.*;
+            self.cursor.* += 1usize;
+            let neighbor = face match {
+                0usize if x > 0usize => Cell { x: x - 1usize, y: y, z: z },
+                1usize if x + 1usize < grid.width => Cell { x: x + 1usize, y: y, z: z },
+                2usize if y > 0usize => Cell { x: x, y: y - 1usize, z: z },
+                3usize if y + 1usize < grid.height => Cell { x: x, y: y + 1usize, z: z },
+                4usize if z > 0usize => Cell { x: x, y: y, z: z - 1usize },
+                5usize if z + 1usize < grid.levels => Cell { x: x, y: y, z: z + 1usize },
+                _ => continue,
+            }
+            return neighbor;
         }
-        if x + 1usize < self.width {
-            visit(Cell { x: x + 1usize, y: y, z: z });
-        }
-        if y > 0usize {
-            visit(Cell { x: x, y: y - 1usize, z: z });
-        }
-        if y + 1usize < self.height {
-            visit(Cell { x: x, y: y + 1usize, z: z });
-        }
-        if z > 0usize {
-            visit(Cell { x: x, y: y, z: z - 1usize });
-        }
-        if z + 1usize < self.levels {
-            visit(Cell { x: x, y: y, z: z + 1usize });
-        }
+        null
     }
+
+    fn size_hint(*self) -> Tuple<usize, ?usize> {
+        (0usize, 6usize - self.cursor.*)
+    }
+}
+
+test face_order_and_boundaries {
+    let grid = Grid.new(3usize, 3usize, 3usize).unwrap();
+    let center = Cell { x: 1usize, y: 1usize, z: 1usize }
+    let expected = [12usize, 14usize, 10usize, 16usize, 4usize, 22usize];
+    var n = 0usize;
+    let count = n.ref;
+    grid
+        .neighbors(
+            center,
+            |cell| {
+                std.panic.assert(grid.index_of(cell).unwrap() == expected[count.*].*);
+                count.* += 1usize;
+            },
+        );
+    std.panic.assert(n == 6usize);
+    let outside = Cell { x: 3usize, y: 0usize, z: 0usize }
+    var iter = grid.faces(outside);
+    std.panic.assert(iter.next().is_none());
 }

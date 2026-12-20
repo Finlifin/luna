@@ -1,3 +1,4 @@
+use builtin.StepIterator;
 use ecs_grid.{Cell, Grid}
 use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -45,12 +46,13 @@ impl FlowField<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
     {- Rebuild without allocation. The edge predicate receives the direction
        of travel, including for one-way stairs. Invalid or blocked goals
        clear the previous field. The result counts reachable cells. -}
-    pub fn rebuild(
-        *self,
-        goal: Cell,
-        open: %c fn(Cell) -> bool,
-        allows: %d fn(Cell, Cell) -> bool,
-    ) -> usize where c: Type.vars.Closure, d: Type.vars.Closure {
+    pub fn rebuild(*self, goal: Cell, open: %c fn(Cell) -> bool, allows: %d fn(Cell, Cell) -> bool) -> usize
+    where
+        c: Type.vars.Closure,
+        d: Type.vars.Closure,
+        requires repeatable(open),
+        requires repeatable(allows),
+    {
         let grid = self.grid.*;
         for i in 0usize..grid.len() {
             self.routes[i].* = null;
@@ -61,27 +63,34 @@ impl FlowField<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         self.queue[0usize].* = root;
         var head = 0usize;
         var tail = 1usize;
-        let end = tail.ref;
-        let passable = open.ref;
-        let edge = allows.ref;
         while head < tail {
             let current = self.queue[head].*;
             head += 1usize;
             let cell = grid.cell_at(current).unwrap();
             let distance = self.routes[current].*.unwrap().distance;
-            grid
-                .neighbors(
-                    cell,
-                    |from| {
-                        let i = grid.index_of(from).unwrap();
-                        return while self.routes[i].*.is_some();
-                        return while not passable.*(from) or not edge.*(from, cell);
-                        self.routes[i].* = Route { next: cell, distance: distance + 1usize }
-                        self.queue[end.*].* = i;
-                        end.* += 1usize;
-                    },
-                );
+            var faces = grid.faces(cell);
+            while faces.next() is from? do {
+                let i = grid.index_of(from).unwrap();
+                continue while self.routes[i].*.is_some();
+                continue while not open(from) or not allows(from, cell);
+                self.routes[i].* = Route { next: cell, distance: distance + 1usize }
+                self.queue[tail].* = i;
+                tail += 1usize;
+            }
         }
         tail
     }
+}
+
+test rebuild_obeys_edge_direction_and_clears_old_routes {
+    let grid = Grid.new(2usize, 2usize, 1usize).unwrap();
+    let goal = grid.cell_at(0usize).unwrap();
+    let far = grid.cell_at(3usize).unwrap();
+    var field = FlowField.new(grid);
+    std.panic.assert(field.rebuild(goal, |cell| true, |from, to| from.x >= to.x) == 4usize);
+    let route = field.route(far).unwrap();
+    std.panic.assert(route.distance == 2usize);
+    std.panic.assert(route.next == grid.cell_at(1usize).unwrap());
+    std.panic.assert(field.rebuild(goal, |cell| cell != goal, |from, to| true) == 0usize);
+    std.panic.assert(field.route(far).is_none());
 }
