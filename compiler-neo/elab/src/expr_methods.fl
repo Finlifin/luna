@@ -296,8 +296,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn trait_arguments(*self, iface: DeclId, t: TypeRef, explicit: ?HirNodeId) -> !ElabErr ?Vec<TypeRef> {
         var caller = Binder.open(fc, self.input.*, self.source_owner())!;
         caller.evidence = self.unit.*;
-        if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
-            caller.alias_args = self.unit.*.subst.as_slice();
+        if self.input.default_owner.*.is_none() {
+            caller.alias_args = sigs.unit_alias_args(self.unit.*);
         }
 
         var args = Vec<TypeRef>.new();

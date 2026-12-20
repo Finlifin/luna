@@ -217,7 +217,43 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         return error ComptimeErr.InvalidBody while self.body.*.op_of(child) != RawOp.trait_method;
         let method = lower.lower(self.body.*, child)!;
         record.kind match {
-            .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => i.x = method.instruction.x,
+            .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => {
+                let body = self.body.*;
+                let view = luna_body_ir.BodyExprView<.body = body> { id: child }
+                var method_args = luna_base.ExtraSlice.EMPTY;
+                if view is .call(.method { method_arguments: ma?, ... }) do {
+                    method_args = ma;
+                }
+                if record.impl_subst.is_empty() and method_args.is_empty() {
+                    i.x = method.instruction.x;
+                } else {
+                    return error ComptimeErr.InvalidBody while child.raw_u32() >= inst.dst
+                        or record.impl_subst.len_usize() % 2usize != 0usize
+                        or method_args.len_usize() % 2usize != 0usize;
+                    var tail = Vec<u32>.new();
+                    for j in 0usize..record.impl_subst.len_usize() / 2usize {
+                        let pos = record.impl_subst.start_usize() + 2usize * j;
+                        return error ComptimeErr.EscapingReference while self.extra(pos + 1usize)! != 0u32;
+                        tail.push(self.extra(pos)!);
+                    }
+                    for j in 0usize..method_args.len_usize() / 2usize {
+                        let pos = method_args.start_usize() + 2usize * j;
+                        return error ComptimeErr.EscapingReference while self.extra(pos + 1usize)! != 0u32;
+                        tail.push(self.extra(pos)!);
+                    }
+                    let child_ty = self.body.*.ty_of(child).ok_or(ComptimeErr.InvalidBody)!.core;
+                    let build = Inst {
+                        op: RawOp.function_instance.code(),
+                        dst: child.raw_u32(),
+                        x: method.instruction.x,
+                        ty: child_ty,
+                    }
+                    self.issue(build, tail.as_slice())#!;
+                    i.op = if indexed { RawOp.call.code() } else { RawOp.call_simple.code() }
+                    i.x = child.raw_u32();
+                    i.y = 0u32;
+                }
+            },
             .dependent_member(member) => {
                 return error ComptimeErr.PhaseMismatch while record.phase != .comptime_phase
                     or record.subject.has_runtime_env();

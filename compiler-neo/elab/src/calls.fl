@@ -36,6 +36,7 @@ struct Argument {
     defaulted: bool = false,
     by_ref: bool = false,
     via_protocol: bool = false,
+    extended: bool = false,
     c_argument: bool = false,
     static_input: bool = false,
     value: ?ExprId = null,
@@ -690,12 +691,83 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         args: *Vec<Argument>,
         items: *Vec<HirNodeId>,
         .c_variadic: bool = false,
+        .ext_call: bool = false,
+        .ext_items: ?*Vec<HirNodeId> = null,
     ) -> !ElabErr void {
+        var ext_variadic: ?usize = null;
+        if ext_call {
+            var first_var: ?usize = null;
+            var last_var: ?usize = null;
+            var var_count = 0usize;
+            for j in 0usize..params.len() {
+                let param = input.hir.node(params[j].*).unwrap();
+                continue while not has(param.flags, 256u16);
+                if first_var.is_none() {
+                    first_var = j;
+                }
+                last_var = j;
+                var_count += 1usize;
+            }
+            if var_count >= 2usize {
+                ext_variadic = last_var;
+            } else if var_count == 1usize {
+                var has_property = false;
+                for i in 1usize..n.children.len_usize() {
+                    if self.node(self.child(n, i)!).element matches .clause(.property) {
+                        has_property = true;
+                        break;
+                    }
+                }
+                if has_property or n.children.len_usize() == 1usize {
+                    ext_variadic = first_var;
+                }
+            }
+        }
+
         var next = 0usize;
         for i in 1usize..n.children.len_usize() {
             var source = self.child(n, i)!;
             let arg = self.node(source);
             var index = next;
+
+            if ext_call {
+                if arg.element matches .clause(.property) {
+                    let ext_idx? = ext_variadic else { return error ElabErr.InvalidCall; }
+                    let out = ext_items.ok_or(ElabErr.InvalidCall)!;
+                    if out.is_empty() and not parameter_at(args.as_slice(), ext_idx) {
+                        args
+                            .push(
+                                Argument {
+                                    source: source,
+                                    index: ext_idx,
+                                    via_protocol: true,
+                                    extended: true,
+                                },
+                            );
+                    }
+                    out.push(source);
+                    continue;
+                }
+                if (arg.element matches .clause(.expand_argument)) and ext_variadic.is_some() {
+                    let ext_idx = ext_variadic.unwrap();
+                    let out = ext_items.ok_or(ElabErr.InvalidCall)!;
+                    if not out.is_empty() or ext_idx == 0usize {
+                        if out.is_empty() and not parameter_at(args.as_slice(), ext_idx) {
+                            args
+                                .push(
+                                    Argument {
+                                        source: source,
+                                        index: ext_idx,
+                                        via_protocol: true,
+                                        extended: true,
+                                    },
+                                );
+                        }
+                        out.push(source);
+                        continue;
+                    }
+                }
+            }
 
             if arg.element matches .clause(.named_argument) {
                 index = count;
@@ -712,7 +784,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     if index < params.len() {
                         let param = input.hir.node(params[index].*).unwrap();
 
-                        if has(param.flags, 4u16) {
+                        if has(param.flags, 4u16) or ext_variadic == index {
                             index += 1usize;
                             continue;
                         }
@@ -760,7 +832,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             let param = input.hir.node(params[i].*).unwrap();
             if has(param.flags, 4u16) or has(param.flags, 256u16) {
-                args.push(Argument { source: params[i].*, index: i, via_protocol: true });
+                let is_ext = ext_call and ext_variadic == i;
+                args.push(Argument { source: params[i].*, index: i, via_protocol: true, extended: is_ext });
                 continue;
             }
 
@@ -1184,8 +1257,25 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         var items = Vec<HirNodeId>.new();
+        var ext_items = Vec<HirNodeId>.new();
+        let is_ext_call = if n.element is .expr(expr_id) do {
+            self.input.hir.*.expr_tag(expr_id) matches .ext_call?
+        } else {
+            false
+        }
         let c_variadic = fc.pool.variadic_arity(sig).is_some();
-        self.order_args(n, count, clauses.input, params, args.ref, items.ref, .c_variadic = c_variadic)! {
+        self
+            .order_args(
+                n,
+                count,
+                clauses.input,
+                params,
+                args.ref,
+                items.ref,
+                .c_variadic = c_variadic,
+                .ext_call = is_ext_call,
+                .ext_items = ext_items.ref,
+            )! {
             err => {
                 let msg =
                     std.fmt.format("arguments do not match the callable signature ({} parameters)", count);
@@ -1352,7 +1442,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let target_type = self.reduce_type_call(applied)!;
 
             let param = clauses.input.hir.node(params[arg.index].*).unwrap();
-            let value = if has(param.flags, 256u16) {
+            let value = if arg.extended {
+                self.collect_extended(n, target_type, ext_items.as_slice())!
+            } else if has(param.flags, 256u16) {
                 self.collect_spread(n, target_type, items.as_slice())!
             } else {
                 let d = target_decl.ok_or(ElabErr.InvalidCall)!;

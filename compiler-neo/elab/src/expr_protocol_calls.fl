@@ -76,28 +76,62 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         let key = fc.strings.lookup(name).ok_or(ElabErr.InvalidCall)!;
         let d = self.method_id(owner, key).ok_or(ElabErr.InvalidCall)!;
         let original = self.signature(d)!;
-        var inputs = self.witness_inputs(record)!;
-        if extra is param? do {
-            inputs.push(param);
-        }
-        let nested = if extra.is_some() { false } else { self.member_binder(d)! }
-        let sig =
+        let parent_inputs = self.witness_inputs(record)!;
+        let has_binder = self.member_binder(d)!;
+        let sig = if extra is param? do {
+            if has_binder and not parent_inputs.is_empty() {
+                let raw = sigs.function_core(fc, original).ok_or(ElabErr.InvalidCall)!;
+                let lifted =
+                    fc
+                        .pool
+                        .try_instantiate(
+                            TypeRef.with_env(raw, record.subject.env),
+                            parent_inputs.as_slice(),
+                            .receiver = (record.trait_decl, record.subject),
+                        )
+                        .unwrap();
+                let method_args = [param];
+                infra_methods
+                    .specialize_ref(
+                        fc,
+                        lifted,
+                        record.trait_decl,
+                        record.subject,
+                        method_args.as_slice(),
+                        false,
+                    )!
+            } else {
+                var inputs = parent_inputs;
+                inputs.push(param);
+                infra_methods
+                    .specialize_ref(
+                        fc,
+                        TypeRef.with_env(original, record.subject.env),
+                        record.trait_decl,
+                        record.subject,
+                        inputs.as_slice(),
+                        false,
+                    )!
+            }
+        } else {
             infra_methods
                 .specialize_ref(
                     fc,
                     TypeRef.with_env(original, record.subject.env),
                     record.trait_decl,
                     record.subject,
-                    inputs.as_slice(),
-                    nested,
-                )!;
-        let words =
-            [
-                BodyOperand.decl(record.trait_decl),
-                BodyOperand.word(0u32),
-                BodyOperand.word(0u32),
-                BodyOperand.ty(record.subject),
-            ];
+                    parent_inputs.as_slice(),
+                    has_binder,
+                )!
+        }
+        var words = Vec<BodyOperand>.new();
+        words.push(.decl(record.trait_decl));
+        words.push(.word(0u32));
+        words.push(.word(if extra.is_some() { 1u32 } else { 0u32 }));
+        words.push(.ty(record.subject));
+        if extra is param? do {
+            words.push(.ty(param));
+        }
         self.packet(n, RawOp.trait_method, .decl(d), words.as_slice(), sig)
     }
 
@@ -171,6 +205,45 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         let actuals = [address, source];
         let result = self.protocol_apply(n, call, mutator, actuals.as_slice())!;
         let collected = self.coerce(n, result, t)!;
+        self.finish_steps(n, steps.as_slice(), collected)
+    }
+
+    fn collect_extended(
+        *self,
+        n: HirNode,
+        target_type: TypeRef,
+        ext_items: Slice<luna_hir.HirNodeId>,
+    ) -> !ElabErr ExprId {
+        let iface =
+            ingest.builtin_trait(fc, self.input.*, "ExtendedVariadicCollector").ok_or(ElabErr.InvalidCall)!;
+        let index = self.unit.*.body.body.witnesses_slice().len();
+        let slot = WitnessIdx.new(index.as(u32)).unwrap();
+        let record =
+            self
+                .trial_method(target_type, iface, Slice<TypeRef>.empty(), true)!
+                .ok_or(ElabErr.InvalidCall)!;
+        let call = ProtocolCall { slot: slot, record: record }
+        let source = self.record_items(n, ext_items, null, self.site.*)!;
+        let input = self.value_type(source);
+        if self.phase() == .comptime_phase {
+            let member = self.protocol_member(n, call, "comptime_extended_variadic_collect", input)!;
+            let args = [source];
+            let result = self.protocol_apply(n, call, member, args.as_slice())!;
+            return self.coerce(n, result, target_type);
+        }
+        let mutator = self.protocol_member(n, call, "extended_variadic_collect", input)!;
+        let init = self.protocol_member(n, call, "extended_variadic_init", input)!;
+        let none = Vec<ExprId>.new();
+        let tmp = self.protocol_apply(n, call, init, none.as_slice())!;
+        var steps = Vec<ExprId>.new();
+        let scratch = self.materialize(n, tmp, .mutable = true)!.append(steps.ref);
+        let base = self.value_type(scratch);
+        let ptr = fc.pool.alloc_term(RawTermTag.pointer, base.core.raw_u32());
+        let address =
+            self.emit(n, RawOp.address_of, scratch.raw_u32().as(u64), TypeRef.with_env(ptr, base.env));
+        let actuals = [address, source];
+        let result = self.protocol_apply(n, call, mutator, actuals.as_slice())!;
+        let collected = self.coerce(n, result, target_type)!;
         self.finish_steps(n, steps.as_slice(), collected)
     }
 

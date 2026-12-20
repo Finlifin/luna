@@ -1973,3 +1973,91 @@ test inline_control_and_block_eq_effect_expands_and_preserves_deferred_inline_lo
     std.panic.assert(open_unit.used_spec_override);
     std.panic.assert(not expr_tests.contains(open_unit.ref.body.body, RawOp.inline_control));
 }
+
+test expanded_spec_eq_effect_resolves_const_type_locals_and_rolls_back_open_inline_for {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub spec fn none() -> MemoryEffect; "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub pure comptime fn Pick(i: usize) -> Type { u32 } "
+        "pub spec fn ptr_of(comptime i: usize) -> *Pick(i); "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "impl Eq for u32 { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { read(self'refcell, other'refcell) } "
+        "    fn eq(*self, other: *Self) -> bool { self.* == other.* } "
+        "} "
+        "enum Flag { off, on, } "
+        "impl Eq for Flag { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        inline if false { "
+        "            var acc: MemoryEffect = none(); "
+        "            inline for i in 0usize..1usize { "
+        "                const Elem: Type = Pick(i); "
+        "                acc = acc and Elem.as(Eq).eq_effect(ptr_of(i), ptr_of(i)); "
+        "            } "
+        "            acc "
+        "        } else { "
+        "            var acc: MemoryEffect = read(self'refcell) and read(other'refcell); "
+        "            acc "
+        "        } "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { self.* == other.* } "
+        "} "
+        "struct Open where N: usize {} "
+        "impl Eq for Open<N> where N: usize { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        var acc: MemoryEffect = read(self'refcell) and read(other'refcell); "
+        "        inline for i in 0usize..N { "
+        "            const Elem: Type = Pick(i); "
+        "            acc = acc and Elem.as(Eq).eq_effect(ptr_of(i), ptr_of(i)); "
+        "        } "
+        "        acc "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+
+    -- Flag's eq_effect expands its taken enum branch while observe_type checks
+    -- the untaken branch containing `const Elem: Type = Pick(i); Elem.as(Eq)...`.
+    let flag_impl = fc.ref.impl_index.entry(1usize).unwrap().impl_decl;
+    var flag_unit = unit_elab.UnitElab.new(eq_method);
+    flag_unit.spec_instance = (iface, flag_impl);
+    let flag_res = exprs.elaborate_contract(pt.ref, input, flag_unit.ref)# {
+        emit_diag(d) => std.panic.panic("flag eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    flag_res.unwrap();
+    std.panic.assert(flag_unit.used_spec_override);
+    std.panic.assert(expr_tests.contains(flag_unit.ref.body.body, RawOp.mem_ref_cell_view));
+    std.panic.assert(not expr_tests.contains(flag_unit.ref.body.body, RawOp.inline_control));
+
+    -- Open<N>'s eq_effect checks `const Elem: Type = Pick(i); Elem.as(Eq)...`
+    -- inside a deferred `inline for` and rolls back to the opaque witness call.
+    let open_impl = fc.ref.impl_index.entry(2usize).unwrap().impl_decl;
+    var open_unit = unit_elab.UnitElab.new(eq_method);
+    open_unit.spec_instance = (iface, open_impl);
+    let open_res = exprs.elaborate_contract(pt.ref, input, open_unit.ref)# {
+        emit_diag(d) => std.panic.panic("open eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    open_res.unwrap();
+    std.panic.assert(open_unit.used_spec_override);
+    std.panic.assert(not expr_tests.contains(open_unit.ref.body.body, RawOp.inline_control));
+}

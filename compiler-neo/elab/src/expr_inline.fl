@@ -20,8 +20,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let subject = infra_contracts.condition_type(self, operand).ok_or(ElabErr.InvalidType)!;
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.evidence = self.unit.*;
-        if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
-            binder.alias_args = self.unit.*.subst.as_slice();
+        if self.input.default_owner.*.is_none() {
+            binder.alias_args = sigs.unit_alias_args(self.unit.*);
         }
         var args = Vec<TermId>.new();
         let iface = infra_impls.trait_head(binder.ref, right, args.ref, .subject = subject.core)!;

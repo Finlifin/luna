@@ -116,8 +116,8 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let args = self.field_arguments()!;
         if not args.is_empty() {
             binder.alias_args = args.as_slice();
-        } else if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
-            binder.alias_args = self.unit.*.subst.as_slice();
+        } else if self.input.default_owner.*.is_none() {
+            binder.alias_args = sigs.unit_alias_args(self.unit.*);
         }
 
         let core = binder.resolve(id)!;

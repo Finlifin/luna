@@ -415,6 +415,74 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
     core
 }
 
+-- Compute field types and layout metadata directly from HIR for a local nominal
+-- whose signature has not been published yet (for example when checking
+-- `Type.size_of(Self)` in a derivation guard during impl indexing).
+fn source_fields(
+    fc: *Fcu,
+    file: UnitInput,
+    decl: DeclId,
+    terms: *Vec<TermId>,
+    kind_out: *NominalKind,
+    encoding_out: *?luna_pool.EnumRepr,
+) -> !ElabErr void {
+    var binder = Binder.open(fc, file, decl)!;
+    let attrs = infra_attrs.read(binder.ref)!;
+    var encoding: ?luna_pool.EnumRepr = null;
+    if attrs.discrete {
+        if attrs.enum_base is base? do {
+            if base != TermId.ty_symbol {
+                var table = discrete.analyze(binder.ref, base, attrs.enum_width)!;
+                encoding = table.freeze(fc.pool, base).ok_or(ElabErr.InvalidType)!;
+            }
+        }
+    }
+
+    let h = file.hir;
+    let item = binder.owner.node;
+    let kind: NominalKind = binder.owner.item_tag match {
+        .enum_def => .enumeration,
+        .union_def => .shared_storage,
+        .newtype_def => .transparent,
+        _ => attrs.layout.unwrap_or(NominalKind.structure),
+    }
+
+    if kind == .transparent {
+        let representation = binder.owner.body.ok_or(ElabErr.InvalidType)!;
+        terms.push(binder.ref.resolve(representation)!);
+    }
+
+    for i in 0usize..h.node(item).unwrap().children.len_usize() {
+        let edge = h.child(item, i).unwrap();
+        let node = h.node(edge).unwrap();
+        if node.element matches .clause(.field) or .clause(.union_variant) {
+            terms.push(binder.ref.resolve(binder.ref.child(edge, 0usize)!)!);
+        }
+    }
+
+    if kind == .enumeration {
+        var variants = Vec<HirNodeId>.new();
+        leaves(file, item, variants.ref, 0u32)!;
+        let enum_base = if encoding is repr? do { repr.base } else { null }
+        for i in 0usize..variants.len() {
+            let variant = variants.get(i).unwrap();
+            let leaf = if encoding is repr? do { repr.leaf(fc.pool, i) } else { null }
+            let width = if encoding is repr? do { repr.width } else { 0u32 }
+            variant_payloads(
+                binder.ref,
+                variant,
+                terms,
+                .enum_base = enum_base,
+                .leaf = leaf,
+                .width = width,
+            )!;
+        }
+    }
+
+    kind_out.* = kind;
+    encoding_out.* = encoding;
+}
+
 fn header(
     input: UnitInput,
     decl: DeclId,

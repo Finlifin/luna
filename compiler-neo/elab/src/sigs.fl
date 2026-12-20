@@ -212,6 +212,7 @@ struct Binder {
     reach_signature: ?TermId = null,
     pattern_owner: bool = false,
     frames: u32 = 0u32,
+    scope_start: usize = 0usize,
     params: Vec<CallableParam>,
     alias_args: ?Slice<TypeRef> = null,
     evidence: ?*UnitElab = null,
@@ -548,4 +549,21 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab) -> !ElabErr void where quo
 
         slot += 1u16;
     }
+}
+
+-- A specialized method body carries enclosing impl arguments in its
+-- `unit.subst` prefix and method-local arguments after `impl_frame.prefix()`.
+-- `Binder.enclosing` reads the prefix; the method's own binder must only
+-- alias the suffix so method-local formals do not read enclosing impl args.
+fn unit_alias_args(unit: *UnitElab) -> ?Slice<TypeRef> {
+    return null while unit.subst.is_empty();
+    let args = unit.subst.as_slice();
+    if unit.body.body.impl_frame.* is frame? do {
+        let prefix = frame.prefix();
+        if prefix > 0usize {
+            return null while not frame.nested or args.len() <= prefix;
+            return args.slice(prefix, args.len());
+        }
+    }
+    args
 }

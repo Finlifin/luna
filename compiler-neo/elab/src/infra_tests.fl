@@ -2105,3 +2105,81 @@ test associated_resolved_def_type_family_reduces_ordinary_closure_body {
         .panic
         .assert(expr_tests.program(bad, code.ref, .nested_owner = true) matches error ElabErr.TypeMismatch);
 }
+
+test derivation_guard_measures_unpublished_source_nominals_before_signature_publication {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "trait Marker {} "
+        "struct NonEmpty { raw: u32, } "
+        "struct Nested { inner: NonEmpty, } "
+        "newtype Handle = u64; "
+        "struct Empty {} "
+        "impl Marker for NonEmpty where requires Type.size_of(Self) > 0usize {} "
+        "impl Marker for Nested where requires Type.size_of(Self) > 0usize {} "
+        "impl Marker for Handle where requires Type.size_of(Self) > 0usize {} "
+        "impl Marker for Empty where requires Type.size_of(Self) > 0usize {}";
+    let file = frontend(src, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+
+    -- Deliberately skip `register(input, pt.ref)` to match `index_impls` running
+    -- before `signatures_inline` publishes nominal field tables into `fc.decls`.
+    var checked = 0usize;
+    for i in 0usize..file.owner_count() {
+        let owner = file.owners_slice()[i].*;
+        continue while owner.item_tag != .impl_trait_def;
+        let id = input.decl(i).unwrap();
+        let node = file.ref.node(owner.node).unwrap();
+        for j in 0usize..node.children.len_usize() {
+            let child = file.ref.child(owner.node, j).unwrap();
+            continue while not (file.ref.element(child) matches .clause(.requires_clause)?);
+            let res = derivation.check(fc.ref, input, id, child);
+            if checked < 3usize {
+                res.unwrap();
+            } else {
+                std.panic.assert(res matches error ElabErr.TypeMismatch);
+            }
+            checked += 1usize;
+        }
+    }
+    std.panic.assert_eq(checked, 4usize);
+}
+
+test extended_variadic_call_collects_properties_for_comptime_const_type_and_rejects_bad_callee {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: Seq<Type>> -> Type = .Tuple'builtin; "
+        "pub trait ExtendedVariadicCollector { "
+        "    comptime fn comptime_extended_variadic_collect(properties: Ps) -> Self where Ps; "
+        "} "
+        "pub struct Props where V { ok: bool, } "
+        "comptime impl ExtendedVariadicCollector for Props<V> where V { "
+        "    comptime fn comptime_extended_variadic_collect(properties: Ps) -> Props<V> where Ps { "
+        "        Props<V> { ok: Ps == Object and V == Type } "
+        "    } "
+        "} "
+        "pub pure comptime fn LinkLike(..._ignore: Tuple<>, ...symbols: Props<Type>) -> Type { "
+        "    if symbols.ok { u64 } else { u8 } "
+        "} "
+        "const Linked: Type = LinkLike { foo: fn(usize) -> usize, bar: fn() -> void }; "
+        "struct Holder { value: Linked, }";
+    let file = frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let collected = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => std.panic.panic("impl diag {} {}", d.code.number, d.message.as_str()),
+    }
+    collected.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let holder = find(fc.ref, input, "Holder");
+    std.panic.assert_eq(fc.ref.field_type(holder, 0usize), TermId.ty_u64);
+
+    var code = 0u16;
+    let bad = "fn plain(x: u32) -> u32 { x } fn run() -> u32 { plain { a: 1u32 } }";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.InvalidCall);
+}

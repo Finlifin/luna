@@ -58,10 +58,11 @@ impl:rows Binder {
     -- Use the body's physical slot, never a name or a VM storage address.
     fn local_term(*self, name: SymId) -> !ElabErr TermId {
         let unit = self.evidence.*.ok_or(ElabErr.InvalidType)!;
-        return error ElabErr.InvalidType while unit.owner.* != self.decl.*;
+        return error ElabErr.InvalidType while unit.owner.* != self.decl.*
+            and self.input.default_owner.* != self.decl.*;
 
         var pos = unit.slots.len();
-        while pos > 0usize {
+        while pos > self.scope_start.* {
             pos -= 1usize;
 
             let idx = unit.slots.get(pos).unwrap();
@@ -252,7 +253,9 @@ impl:rows Binder {
                     if type_members.resolve(self, head)! is .layout(op)? do {
                         let requested = self.resolve(self.child(id, 1usize)!)!;
                         let result =
-                            infra_reflect.layout(fc, requested, op, 0u32).ok_or(ElabErr.InvalidType)!;
+                            infra_reflect
+                                .layout(fc, requested, op, 0u32, .input = self.input.*)
+                                .ok_or(ElabErr.InvalidType)!;
                         return literals
                             .wide_integer(fc, result.as(u128), false) while result > i32.MAX.as(u64);
                         return fc.pool.alloc_term(RawTermTag.val_int, result.as(u32));

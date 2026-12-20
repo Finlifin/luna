@@ -29,7 +29,7 @@ fn measure(fc: *Fcu, id: TermId, selector: u32, value: TypeLayout) -> ?u64 {
     }
 }
 
-fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32) -> ?u64 {
+fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = null) -> ?u64 {
     return null while not fc.pool.contains(id);
     let tag = fc.pool.tag_of(id);
     if tag == RawTermTag.nominal_nullary and selector != 3u32 {
@@ -67,12 +67,36 @@ fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32) -> ?u64 {
             _ => return null,
         }
 
+        var kind = md.kind;
+        var encoding = md.encoding;
         var fields = Vec<TermId>.new();
         for j in 0usize..md.fields.len_usize() {
             fields.push(fc.field_type(decl, j)?);
         }
 
-        world.register(decl, md.kind, fields.as_slice(), .encoding = md.encoding);
+        if
+            fields.is_empty()
+                and fc.decls.local_index(decl).is_some()
+                and fc.decls.signature(decl).is_none()
+        {
+            if input is source? do {
+                if source.for_decl(decl) is file? do {
+                    if file.owner(decl) is owner? do {
+                        if owner.item_tag matches .struct_def or .enum_def or .newtype_def or .union_def {
+                            if
+                                infra_headers
+                                    .source_fields(fc, file, decl, fields.ref, kind.ref, encoding.ref)
+                                    .is_err()
+                            {
+                                fields.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        world.register(decl, kind, fields.as_slice(), .encoding = encoding);
     }
     if selector == 3u32 {
         if head(fc, id) is d? do {

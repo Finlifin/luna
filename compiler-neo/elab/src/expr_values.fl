@@ -484,6 +484,37 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.plain_call(n, want)
     }
 
+    fn callable_ext_head(*self, head: HirNodeId) -> bool {
+        let target = if self.kind(head) == .nf_call {
+            self.child(self.node(head), 0usize)! {
+                _ => return false,
+            }
+        } else {
+            head
+        }
+        if self.direct_target(target) is decl? do {
+            if self.input.*.for_decl(decl) is file? do {
+                let owner = file.owner(decl).unwrap();
+                return owner.item_tag matches .fn_def or .fn_decl;
+            }
+            if fc.signature(decl) is saved! do {
+                if saved is sig? do {
+                    return self.callable(sig.term()).is_some();
+                }
+            }
+            return false;
+        }
+        if self.kind(target) == .path {
+            if self.node(target).name is name? do {
+                if self.local(name) is slot? do {
+                    let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
+                    return self.callable(t.core).is_some();
+                }
+            }
+        }
+        false
+    }
+
     fn product(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let head = self.child(n, 0usize)!;
         if self.kind(head) == .symbol {
@@ -501,6 +532,9 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     }
                 }
             }
+        }
+        if self.callable_ext_head(head) {
+            return self.call(n, want, null);
         }
         let annotation = self.local_type(self.child(n, 0usize)!)!;
         self.record(n, 1usize, annotation)
@@ -764,6 +798,20 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
 
+        var items = Vec<HirNodeId>.new();
+        for i in start..n.children.len_usize() {
+            items.push(self.child(n, i)!);
+        }
+        self.record_items(n, items.as_slice(), target, site)
+    }
+
+    fn record_items(
+        *self,
+        n: HirNode,
+        items: Slice<HirNodeId>,
+        target: ?TypeRef,
+        site: HirNodeId,
+    ) -> !ElabErr ExprId {
         -- An unannotated object constructed at comptime is an ordered
         -- sequence of typed entries. Only runtime anonymous records need
         -- a unique name for every field.
@@ -773,10 +821,16 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var keys = Vec<?SymId>.new();
         var values = Vec<ExprId>.new();
         var steps = Vec<ExprId>.new();
-        let spread = self.has_spread(n)!;
+        var spread = false;
+        for i in 0usize..items.len() {
+            if self.node(items[i].*).element matches .clause(.expand_argument) {
+                spread = true;
+                break;
+            }
+        }
 
-        for i in start..n.children.len_usize() {
-            let item = self.child(n, i)!;
+        for i in 0usize..items.len() {
+            let item = items[i].*;
             let child = self.node(item);
 
             if child.element matches .clause(.expand_argument) {

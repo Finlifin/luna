@@ -1417,8 +1417,8 @@ fn probe_parameter(
     let input = state.input.*;
     var binder = Binder.open(fc, input, state.source_owner())!;
     binder.evidence = state.unit.*;
-    if not state.unit.*.subst.is_empty() {
-        binder.alias_args = state.unit.*.subst.as_slice();
+    if state.input.default_owner.*.is_none() {
+        binder.alias_args = sigs.unit_alias_args(state.unit.*);
     }
     let root = binder.owner.node;
     var index = 0usize;
