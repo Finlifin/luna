@@ -1738,3 +1738,229 @@ pub fn main() -> i32 {
         0
     );
 }
+
+#[test]
+fn bug13_comptime_str_slice_cmtt_pattern_splice_and_tuple_eq() {
+    let dir = TempDir::new("bug13_adv_last3");
+
+    // 1. Comptime `str.slice` / `str.byte` optional returns on mid-char, OOB, reversed bounds,
+    //    and valid UTF-8 slicing (`comptime/{111,114}`).
+    let ct_str_src = r#"
+use std.prelude.*;
+
+pure comptime fn check_comptime_str_ops() -> bool {
+    let s = "aé中😀";
+    let r_mid: ?str = s.slice(0, 2);
+    let mid_eq_null = r_mid == null;
+    let bad1 = s.slice(0, 2) match { null => true, _ => false };
+    let bad2 = s.slice(2, 3) match { null => true, _ => false };
+    let bad3 = s.slice(7, 10) match { null => true, _ => false };
+    let bad4 = s.slice(6, 3) match { null => true, _ => false };
+    let bad5 = s.slice(0, 99) match { null => true, _ => false };
+    let bad6 = s.split_at(2) == null;
+    let bad7 = s.split_at(8) == null;
+    let bad_byte = s.byte(99) == null;
+    let good_byte = s.byte(0) match { b? => b == 97u8, null => false };
+    let good = s.slice(1, 6) match { v? => v == "é中", null => false };
+    mid_eq_null and bad1 and bad2 and bad3 and bad4 and bad5 and bad6 and bad7 and bad_byte and good_byte and good
+}
+
+const OK_CT_STR: bool = check_comptime_str_ops();
+
+pub fn main() -> i32 {
+    if OK_CT_STR { 0 } else { 1 }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "ct_str_slice_ok", ct_str_src, OptimizationLevel::O0),
+        0
+    );
+
+    // 2. CMTT pattern splice irrefutable `let`, port rename, multi-splice, and paired
+    //    `let ~<pattern> = pair; ~<body>` / `~<pat> => ~<body>` (`comptime/{173,183,184}`).
+    let cmtt_ok_src = r#"
+use std.prelude.*;
+
+pure comptime fn renamed_pat() -> < u32 -| out: u32 > {
+    '[out = inner]<inner>
+}
+
+pub fn main() -> i32 {
+    const pair_pat: < Tuple<u32, u32> -| left: u32, right: u32 > = '<(left, right)>;
+    const pair_body: < left: u32, right: u32 |- u32 > = '(left * 10u32 + right);
+    const guard_pat: < u32 -| n: u32 > = '<n if n >= 20u32 and n < 100u32>;
+    const guard_body: < n: u32 |- u32 > = '(n + 1u32);
+
+    const p = renamed_pat();
+    let ~<p> = 42u32;
+    if out != 42u32 {
+        return 1;
+    }
+    let ~[out = captured]<p> = 43u32;
+    if captured != 43u32 {
+        return 2;
+    }
+
+    let ~[left = a1, right = b1]<pair_pat> = (3u32, 4u32);
+    let ~[left = a2, right = b2]<pair_pat> = (5u32, 6u32);
+    if a1 + b1 + a2 + b2 != 18u32 {
+        return 3;
+    }
+
+    let pair: Tuple<u32, u32> = (7u32, 8u32);
+    let ~<pair_pat> = pair;
+    let via_let = ~<pair_body>;
+    if via_let != 78u32 {
+        return 4;
+    }
+
+    let via_match = (9u32, 1u32) match {
+        ~<pair_pat> => ~<pair_body>,
+    };
+    if via_match != 91u32 {
+        return 5;
+    }
+
+    let guarded_hit = 41u32 match {
+        ~<guard_pat> => ~<guard_body>,
+        _ => 0u32,
+    };
+    let guarded_miss = 12u32 match {
+        ~<guard_pat> => ~<guard_body>,
+        _ => 0u32,
+    };
+    if guarded_hit != 42u32 or guarded_miss != 0u32 {
+        return 6;
+    }
+    0
+}
+"#;
+    assert_eq!(
+        build_and_run_case(
+            &dir,
+            "cmtt_pat_splice_ok",
+            cmtt_ok_src,
+            OptimizationLevel::O0
+        ),
+        0
+    );
+
+    // Negative control: refutable spliced CMTT pattern in `let` MUST still fail with E2301.
+    let cmtt_refutable_src = r#"
+pub fn bad(x: ?u32) -> u32 {
+    const refutable_pat: < ?u32 -| v: u32 > = '<v?>;
+    let ~[v = out]<refutable_pat> = x;
+    out
+}
+"#;
+    let (errs, diags) = check_case(&dir, "cmtt_pat_splice_refutable_bad", cmtt_refutable_src);
+    assert!(
+        errs > 0 && diags.contains("E2301"),
+        "expected E2301 for refutable spliced pattern in `let`, got errs={errs}:\n{diags}"
+    );
+
+    // 3. Generic arbitrary-arity `impl Eq for Tuple<.Es = Es>` including `?Tuple<u32, ?Idx32>`
+    //    with `OptionCase`, 1-tuple, 3-tuple, and empty `Tuple<>` (`backend/073`).
+    let tuple_eq_ok_src = r#"
+use std.prelude.*;
+
+newtype Idx32 = u32;
+derive Clone, Copy, Eq for Idx32;
+
+unsafe impl builtin.OptionCase for Idx32 {
+    unsafe fn option_case_null() -> Idx32 {
+        0xFFFF_FFFFu32.as(Idx32)
+    }
+    pure fn option_case_is_some(*self) -> bool {
+        self.*.as(u32) != 0xFFFF_FFFFu32
+    }
+}
+
+pub fn main() -> i32 {
+    let u1: Tuple<> = ();
+    let u2: Tuple<> = ();
+    if not (u1 == u2) {
+        return 1;
+    }
+
+    let t1: Tuple<u32> = (7u32,);
+    let t2: Tuple<u32> = (7u32,);
+    let t3: Tuple<u32> = (8u32,);
+    if not (t1 == t2) or (t1 == t3) {
+        return 2;
+    }
+
+    let i0: Idx32 = 0u32.as(Idx32);
+    if not (i0 == i0) {
+        return 21;
+    }
+    let p0: ?Idx32 = 0u32.as(Idx32);
+    let pn: ?Idx32 = null;
+    if not (p0 == p0) {
+        return 22;
+    }
+    if not (p0 != pn) {
+        return 23;
+    }
+    if not (pn == pn) {
+        return 24;
+    }
+    let pair1: Tuple<u32, ?Idx32> = (5u32, 0u32.as(Idx32));
+    let pair2: Tuple<u32, ?Idx32> = (5u32, null);
+    if not (pair1 == pair1) {
+        return 25;
+    }
+    if not (pair1 != pair2) {
+        return 26;
+    }
+
+    let ot1: ?Tuple<u32, ?Idx32> = (5u32, 0u32.as(Idx32));
+    let ot2: ?Tuple<u32, ?Idx32> = (5u32, null);
+    let otn: ?Tuple<u32, ?Idx32> = null;
+    if not (ot1 != ot2) {
+        return 31;
+    }
+    if not (ot1 != otn) {
+        return 32;
+    }
+    if not (ot1 == ot1) {
+        return 33;
+    }
+    if not (otn == otn) {
+        return 34;
+    }
+
+    let tr1: Tuple<u32, bool, i64> = (1u32, true, -9i64);
+    let tr2: Tuple<u32, bool, i64> = (1u32, true, -9i64);
+    let tr3: Tuple<u32, bool, i64> = (1u32, false, -9i64);
+    if not (tr1 == tr2) or not (tr1 != tr3) {
+        return 4;
+    }
+    0
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "tuple_eq_ok", tuple_eq_ok_src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "tuple_eq_ok", tuple_eq_ok_src, OptimizationLevel::O2),
+        0
+    );
+
+    // Negative control: `Tuple<u32, NoEq>` MUST NOT satisfy `Eq` (`E2269`).
+    let tuple_eq_bad_src = r#"
+struct NoEq {
+    x: u32,
+}
+
+pub fn bad(a: ?Tuple<u32, NoEq>, b: ?Tuple<u32, NoEq>) -> bool {
+    a == b
+}
+"#;
+    let (errs, diags) = check_case(&dir, "tuple_eq_non_eq_bad", tuple_eq_bad_src);
+    assert!(
+        errs > 0 && diags.contains("E2269"),
+        "expected E2269 for `?Tuple<u32, NoEq> == ?Tuple<u32, NoEq>`, got errs={errs}:\n{diags}"
+    );
+}

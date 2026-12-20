@@ -1,16 +1,13 @@
+use bindings.integer_to_usize;
 use comparison.Eq;
-use primitives.{Type, bool}
-use types.tuple.Tuple;
+use primitives.{Type, bool, usize}
+use types.tuple.{Tuple, TupleElemType, tuple_slice_types}
 
 {-
-    Runtime equality for native `?T`, `!E T`, and `Tuple<>` without requiring
-    `Copy`. Borrows active payloads in place via pointer pattern matching so
-    equality never writes to `self` or `other` and propagates exact read-only
-    `eq_effect` contracts from `T` and `E`.
-
-    Arbitrary-arity `Tuple<.Es = Es>` trait impls await generic `where`
-    expansion of `Es.all(|E| E :- Eq)` (or list-length disjointness in the
-    interface solver) without per-arity unsoundness or ambiguity.
+    Runtime equality for native `?T`, `!E T`, `Tuple<>`, and arbitrary-arity
+    `Tuple<.Es = Es>` without requiring `Copy`. Borrows active payloads in
+    place via pointer pattern matching and `elem_ptr` so equality never writes
+    to `self` or `other` and propagates exact read-only `eq_effect` contracts.
 -}
 impl Eq for ?T where T :- Eq {
     spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
@@ -87,6 +84,43 @@ impl Eq for Tuple<> {
     }
 
     fn eq(*self, _other: *Self) -> bool {
+        true
+    }
+}
+
+pure comptime fn tuple_non_empty(es: List<Type>) -> bool {
+    es.len() > 0
+}
+
+pure comptime fn tuple_tail_types(es: List<Type>) -> List<Type> {
+    tuple_slice_types(es, 1, integer_to_usize(es.len()))
+}
+
+impl Eq for Tuple<.Es = Es>
+where
+    Es: List<Type>,
+    requires tuple_non_empty(Es),
+    requires TupleElemType(Es, 0) :- Eq,
+    requires Tuple<.Es = tuple_tail_types(Es)> :- Eq,
+{
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        var acc: MemoryEffect = read(self) and read(other);
+        inline for i in 0..Es.len() {
+            const idx: usize = integer_to_usize(i);
+            const Elem: Type = TupleElemType(Es, idx);
+            acc = acc and Elem.as(Eq).eq_effect(self.elem_ptr(idx), other.elem_ptr(idx));
+        }
+        acc
+    }
+
+    fn eq(*self, other: *Self) -> bool {
+        inline for i in 0..Es.len() {
+            const idx: usize = integer_to_usize(i);
+            const Elem: Type = TupleElemType(Es, idx);
+            if not Elem.as(Eq).eq(self.elem_ptr(idx), other.elem_ptr(idx)) {
+                return false;
+            }
+        }
         true
     }
 }

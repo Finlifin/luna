@@ -5477,6 +5477,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             "str_byte" if args.len() >= 2 => {
                 if let Some(s) = self.arena.read_str(self.pool(), args[0]) {
+                    let returns_opt = matches!(self.pool().view(result_ty), TermData::Optional(_));
+                    if returns_opt {
+                        let opt_b = read_usize_val(&self.arena, self.pool(), args[1])
+                            .ok()
+                            .and_then(|idx| s.as_bytes().get(idx).copied())
+                            .map(ComptimeVal::from_u8);
+                        return self.arena.alloc_optional(result_ty, opt_b);
+                    }
                     let idx = read_usize_val(&self.arena, self.pool(), args[1])?;
                     let b = *s.as_bytes().get(idx).ok_or(VmError::IndexOutOfBounds {
                         index: idx as i128,
@@ -5494,6 +5502,24 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             "str_slice" if args.len() >= 3 => {
                 if let Some(s) = self.arena.read_str(self.pool(), args[0]).map(str::to_owned) {
+                    let returns_opt = matches!(self.pool().view(result_ty), TermData::Optional(_));
+                    if returns_opt {
+                        let opt_slice = match (
+                            read_usize_val(&self.arena, self.pool(), args[1]),
+                            read_usize_val(&self.arena, self.pool(), args[2]),
+                        ) {
+                            (Ok(start), Ok(end))
+                                if start <= end
+                                    && end <= s.len()
+                                    && s.is_char_boundary(start)
+                                    && s.is_char_boundary(end) =>
+                            {
+                                Some(self.arena.alloc_str(&s[start..end])?)
+                            }
+                            _ => None,
+                        };
+                        return self.arena.alloc_optional(result_ty, opt_slice);
+                    }
                     let start = read_usize_val(&self.arena, self.pool(), args[1])?;
                     let end = read_usize_val(&self.arena, self.pool(), args[2])?;
                     if start <= end
@@ -6839,6 +6865,22 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         fields: &ftypes,
                     },
                 ))
+            }
+            "newtype_representation" => {
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "newtype_representation requires a type argument".into(),
+                    ));
+                };
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::NewtypeRepresentation,
+                    t,
+                    _result_ty,
+                )
             }
             "struct_field_spans" => {
                 let Some(&t) = args.first() else {

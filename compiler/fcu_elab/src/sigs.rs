@@ -3882,7 +3882,10 @@ pub(crate) fn validate_term_matches_domain(
     if let Some(elem_dom) = extract_list_elem_domain(pt, domain) {
         match pt.fcu.pool.view(arg) {
             TermData::ValListConcat { ty, .. } => {
-                if ty != TermId::ANY_TYPE && ty != domain {
+                let ty_is_open_list = ty == TermId::ANY_TYPE
+                    || term_contains_any_marker(&pt.fcu.pool, ty, 0)
+                    || term_contains_symbolic(&pt.fcu.pool, ty, 0);
+                if !ty_is_open_list && ty != domain {
                     let exp = crate::type_display::format_term(pt.fcu, domain);
                     let got = crate::type_display::format_term(pt.fcu, ty);
                     let diag = pt.fcu.diags.emit(
@@ -3909,7 +3912,10 @@ pub(crate) fn validate_term_matches_domain(
                 variant: None,
                 fields,
             } => {
-                if ty != TermId::ANY_TYPE && ty != domain {
+                let ty_is_open_list = ty == TermId::ANY_TYPE
+                    || term_contains_any_marker(&pt.fcu.pool, ty, 0)
+                    || term_contains_symbolic(&pt.fcu.pool, ty, 0);
+                if !ty_is_open_list && ty != domain {
                     let exp = crate::type_display::format_term(pt.fcu, domain);
                     let got = crate::type_display::format_term(pt.fcu, ty);
                     let diag = pt.fcu.diags.emit(
@@ -5705,7 +5711,28 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
             } else {
                 args.iter().map(|&t| comptime_vm::VmVal::term(t)).collect()
             };
-            exec.eval_comptime_call(pt, decl, &vm_args)
+            let evaluated = exec.eval_comptime_call(pt, decl, &vm_args)?;
+            if let TermData::ValListConcat { ty, parts } = pt.fcu.pool.view(evaluated) {
+                let ty_is_open_list = ty == TermId::ANY_TYPE
+                    || term_contains_any_marker(&pt.fcu.pool, ty, 0)
+                    || term_contains_symbolic(&pt.fcu.pool, ty, 0);
+                if ty_is_open_list && let Ok(callee_sig) = pt.ensure_decl_sig(decl, exec).copied() {
+                    let ret_ty = extract_fn_ret_ty(&pt.fcu.pool, callee_sig.sig);
+                    if extract_list_elem_domain(pt, ret_ty).is_some_and(|ed| ed != TermId::ANY_TYPE)
+                        && !term_contains_symbolic(&pt.fcu.pool, ret_ty, 0)
+                    {
+                        let parts_vec: SmallVec<[TermId; 8]> = parts.into_iter().collect();
+                        return Ok(pt.fcu.pool.intern_term(
+                            tid,
+                            &TermKey::ValListConcat {
+                                ty: ret_ty,
+                                parts: &parts_vec,
+                            },
+                        ));
+                    }
+                }
+            }
+            Ok(evaluated)
         }
         _ => Ok(pool.intern_term(tid, &TermKey::Nominal { decl, args })),
     }

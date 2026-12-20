@@ -3173,7 +3173,7 @@ pub fn elaborate_pattern(
                                 Some((_, dst, hl)) => (elab.intern_sym(dst), *hl),
                                 None => (src_sym, crate::locals::NO_HIR_LOCAL),
                             };
-                            bind_output(
+                            let local = bind_output(
                                 elab,
                                 bind_sym,
                                 hir_loc,
@@ -3182,6 +3182,10 @@ pub fn elaborate_pattern(
                                 false,
                                 pat.span,
                             )?;
+                            if mapped.is_none_or(|(src_n, dst_n, _)| src_n == dst_n) {
+                                elab.locals.slots[local.index()].flags |=
+                                    LocalSlotFlags::CONTEXT_PORT;
+                            }
                         }
                         return Ok(ElabPattern::approx(
                             elab.body.pat_wild(span),
@@ -3238,13 +3242,16 @@ pub fn elaborate_pattern(
                 let mut destinations = SmallVec::<[body_ir::LocalIdx; 4]>::new();
                 for out in &pfrag.outputs {
                     let src = elab.pool().sym_str(out.name).to_string();
-                    let (sym, hir) = match outputs.iter().find(|(name, _, _)| name == &src) {
+                    let mapped = outputs.iter().find(|(name, _, _)| name == &src);
+                    let (sym, hir) = match mapped {
                         Some((_, dst, hir)) => (elab.intern_sym(dst), *hir),
                         None => (out.name, crate::locals::NO_HIR_LOCAL),
                     };
-                    destinations.push(bind_output(
-                        elab, sym, hir, out.ty, mutable, false, pat.span,
-                    )?);
+                    let local = bind_output(elab, sym, hir, out.ty, mutable, false, pat.span)?;
+                    if mapped.is_none_or(|(src_n, dst_n, _)| src_n == dst_n) {
+                        elab.locals.slots[local.index()].flags |= LocalSlotFlags::CONTEXT_PORT;
+                    }
+                    destinations.push(local);
                 }
                 match comptime_vm::cmtt::splice_pattern_into_bindings(
                     &mut elab.body,
@@ -3261,15 +3268,18 @@ pub fn elaborate_pattern(
                                 OptSymId::NONE,
                             ));
                         }
-                        return Ok(ElabPattern::approx(
-                            spliced_pat,
+                        let pa_pat = if spliced_body_pat_is_irrefutable(&elab.body, spliced_pat, 0)
+                        {
+                            PaPattern::Wild
+                        } else {
                             PaPattern::Case {
                                 id: 0x4000_0000 | (pat_id.0 & 0x3FFF_FFFF),
                                 is_predicate: false,
                                 payload_ty: None,
                                 payload: Box::new(PaPattern::Wild),
-                            },
-                        ));
+                            }
+                        };
+                        return Ok(ElabPattern::approx(spliced_pat, pa_pat));
                     }
                     Err(vm_err) => {
                         let diag = elab.emit_error(
@@ -3883,6 +3893,61 @@ fn pa_pattern_contains_predicate_case(pat: &PaPattern) -> bool {
             }
         },
         _ => false,
+    }
+}
+
+/// Returns `true` iff a concretely spliced `body_ir` pattern is structurally irrefutable
+/// (matches every inhabitant of its subject type without runtime failure). Used so irrefutable
+/// CMTT pattern splices (`let ~<pat> = value;` and exhaustive `match` arms) are not falsely
+/// treated as refutable cases (`docs/cmtt/patterns-and-arms.md:16-22,478-483`), while genuinely
+/// refutable spliced patterns (literals, guards, variants, optionals, error branches) still
+/// require an `else` block in `let` and fallback arms in `match`.
+fn spliced_body_pat_is_irrefutable(
+    body: &body_ir::BodyIrBuilder,
+    pat: body_ir::PatId,
+    depth: u32,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if pat.is_none() {
+        return true;
+    }
+    match body.pat_view(pat) {
+        body_ir::PatView::Wild | body_ir::PatView::Unit => true,
+        body_ir::PatView::Binding { inner, .. } | body_ir::PatView::Observe { inner, .. } => {
+            inner.is_none() || spliced_body_pat_is_irrefutable(body, inner, depth + 1)
+        }
+        body_ir::PatView::Remap { pattern, .. } => {
+            spliced_body_pat_is_irrefutable(body, pattern, depth + 1)
+        }
+        body_ir::PatView::Tuple(elems) | body_ir::PatView::Record { fields: elems, .. } => elems
+            .iter()
+            .all(|sub| spliced_body_pat_is_irrefutable(body, sub, depth + 1)),
+        body_ir::PatView::AnonRecord(fields) => fields
+            .iter()
+            .all(|(_, sub)| spliced_body_pat_is_irrefutable(body, sub, depth + 1)),
+        body_ir::PatView::Or(alts) => alts
+            .iter()
+            .any(|alt| spliced_body_pat_is_irrefutable(body, alt, depth + 1)),
+        body_ir::PatView::Then { first, next, .. } => {
+            spliced_body_pat_is_irrefutable(body, first, depth + 1)
+                && spliced_body_pat_is_irrefutable(body, next, depth + 1)
+        }
+        body_ir::PatView::OptionalAbsent
+        | body_ir::PatView::OptionalPresent(_)
+        | body_ir::PatView::ErrorResult { .. }
+        | body_ir::PatView::LitInline(_)
+        | body_ir::PatView::LitTerm(_)
+        | body_ir::PatView::LitPending { .. }
+        | body_ir::PatView::VariantUnit { .. }
+        | body_ir::PatView::Variant { .. }
+        | body_ir::PatView::TypeTuple(_)
+        | body_ir::PatView::NominalType { .. }
+        | body_ir::PatView::NormalForm { .. }
+        | body_ir::PatView::Guard { .. }
+        | body_ir::PatView::CodeEvidence(_)
+        | body_ir::PatView::Unknown(_, _) => false,
     }
 }
 
