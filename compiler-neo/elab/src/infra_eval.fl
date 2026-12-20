@@ -609,3 +609,231 @@ test reflect_callable_abi_fn_type_and_build_impl_synthesize_callable_methods {
     }
     let _ = checked.unwrap();
 }
+
+test generic_comptime_map_and_dynamic_link_descriptor_pipeline {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub typealias Any = .Any'builtin; "
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "const list_len: comptime fn(comptime T: Type, List<T>) -> Integer = .list_length'builtin; "
+        "const list_cat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> = .list_concat'builtin; "
+        "const obj_len: comptime fn(Object) -> Integer = .object_length'builtin; "
+        "const obj_key: comptime fn(Object, Integer) -> ?Symbol = .object_key'builtin; "
+        "const obj_get: comptime fn(comptime T: Type, Object, Symbol) -> ?T = .object_get'builtin; "
+        "const obj_val: comptime fn(comptime T: Type, Object, Integer) -> ?T = .object_value'builtin; "
+        "const reflect_cb: comptime fn(Type) -> Object = .reflect_callable'builtin; "
+        "const make_abi: comptime fn(Type, List<Type>, Symbol, bool, bool) -> Type = .abi_fn_type'builtin; "
+        "const make_struct: comptime fn(Symbol, List<Symbol>, List<Type>, usize, bool) -> Type = .build_struct'builtin; "
+        "const make_impl: comptime fn(Type, Any) -> ?bool = .build_impl'builtin; "
+        "const val_ty: comptime fn(Any) -> Type = .value_type'builtin; "
+        "pure comptime fn val_as(v: Any, comptime T: Type) -> T { .value_as'builtin(v, T) } "
+        "const to_sym: comptime fn(str) -> Symbol = .str_to_symbol'builtin; "
+        "const sym_str: comptime fn(Symbol) -> str = .symbol_to_str'builtin; "
+        "const cat_str: comptime fn(str, str) -> str = .str_concat'builtin; "
+        "pure comptime trait ComptimeEq where .Rhs: Type = Self { comptime fn eq(self, other: Rhs) -> bool; } "
+        "comptime impl ComptimeEq for Symbol { comptime fn eq(self, other: Symbol) -> bool { self == other } } "
+        "struct MapEntry where K, V { key: K, value: V, } "
+        "struct Map where K, V { raw_keys: List<K>, raw_values: List<V>, } "
+        "impl Map<K, V> where K, V { "
+        "    pub comptime fn new() -> Map<K, V> { Map<K, V> { raw_keys: [], raw_values: [] } } "
+        "    pub comptime fn entries(self) -> List<MapEntry<K, V>> { "
+        "        let n = list_len(K, self.raw_keys); "
+        "        var out: List<MapEntry<K, V>> = []; "
+        "        var i: Integer = 0; "
+        "        while i < n { "
+        "            out = list_cat(MapEntry<K, V>, out, [MapEntry<K, V> { key: self.raw_keys[i], value: self.raw_values[i] }]); "
+        "            i = i + 1; "
+        "        } "
+        "        out "
+        "    } "
+        "} "
+        "impl Map<K, V> where K :- ComptimeEq, V { "
+        "    comptime fn find_index(self, key: K) -> ?Integer { "
+        "        let n = list_len(K, self.raw_keys); "
+        "        var i: Integer = 0; "
+        "        while i < n { "
+        "            if self.raw_keys[i].as(ComptimeEq).eq(key) { return i; } "
+        "            i = i + 1; "
+        "        } "
+        "        null "
+        "    } "
+        "    pub comptime fn insert(self, key: K, value: V) -> ?V { "
+        "        self.find_index(key) match { "
+        "            idx? => self.raw_values[idx], "
+        "            null => { "
+        "                self.raw_keys = list_cat(K, self.raw_keys, [key]); "
+        "                self.raw_values = list_cat(V, self.raw_values, [value]); "
+        "                null "
+        "            }, "
+        "        } "
+        "    } "
+        "} "
+        "enum Visibility { public, package, module_private, } "
+        "enum FunctionStage { runtime_fn, comptime_fn, pure_comptime_fn, quote_fn, } "
+        "struct ParamSpec { name: Symbol, param_type: Type, is_named_optional: bool, default_source: ?str, } "
+        "struct FunctionBuilder { "
+        "    name: Symbol, visibility: Visibility, stage: FunctionStage, is_inline: bool, is_unsafe: bool, "
+        "    abi: ?Symbol, clauses: List<u8>, params: List<ParamSpec>, return_type: Type, "
+        "    return_reach_params: List<Symbol>, error_row: ?Type, effect_row: ?Type, body_source: ?str, "
+        "    attributes: List<u8>, is_variadic: bool, is_weak: bool, link_name: ?str, "
+        "    type_binding_names: List<Symbol>, type_binding_values: List<Type>, "
+        "} "
+        "enum LinkErr { Missing, } "
+        "struct Loader { handle: usize, } "
+        "impl Loader { "
+        "    pub fn open(path: str) -> !LinkErr Loader { Loader { handle: 1usize } } "
+        "    pub unsafe fn require_symbol(*self, name: str, comptime F: Type) -> !LinkErr F { error LinkErr.Missing } "
+        "} "
+        "comptime fn DynamicLink(raw: Object) -> !LinkErr Type { "
+        "    var syms = Map<Symbol, Any>.new(); "
+        "    let raw_n = obj_len(raw); "
+        "    var ri: Integer = 0; "
+        "    while ri < raw_n { "
+        "        let k = obj_key(raw, ri) match { s? => s, null => return error LinkErr.Missing }; "
+        "        let v = obj_val(Any, raw, ri) match { a? => a, null => return error LinkErr.Missing }; "
+        "        let _ = syms.insert(k, v); "
+        "        ri = ri + 1; "
+        "    } "
+        "    let entries = syms.entries(); "
+        "    let n = list_len(MapEntry<Symbol, Any>, entries); "
+        "    if n != 3 { return error LinkErr.Missing; } "
+        "    var fnames: List<Symbol> = [.__handle]; "
+        "    var ftypes: List<Type> = [Loader]; "
+        "    var fn_tys: List<Type> = []; "
+        "    var rets: List<Type> = []; "
+        "    var arg_lists: List<List<Type>> = []; "
+        "    var i: Integer = 0; "
+        "    while i < n { "
+        "        let e = entries[i]; "
+        "        if val_ty(e.value) != Type { return error LinkErr.Missing; } "
+        "        let fty = val_as(e.value, Type); "
+        "        let info = reflect_cb(fty); "
+        "        let is_c = obj_get(bool, info, .is_callable) match { b? => b, null => false }; "
+        "        if not is_c { return error LinkErr.Missing; } "
+        "        let ret = obj_get(Type, info, .return_type) match { t? => t, null => void }; "
+        "        let ps = obj_get(List<Type>, info, .param_types) match { l? => l, null => [] }; "
+        "        let c_fn = make_abi(ret, ps, .c, true, false); "
+        "        let bsym = to_sym(cat_str(\"__sym_\", sym_str(e.key))); "
+        "        fnames = list_cat(Symbol, fnames, [bsym]); "
+        "        ftypes = list_cat(Type, ftypes, [c_fn]); "
+        "        fn_tys = list_cat(Type, fn_tys, [c_fn]); "
+        "        rets = list_cat(Type, rets, [ret]); "
+        "        arg_lists = list_cat(List<Type>, arg_lists, [ps]); "
+        "        i = i + 1; "
+        "    } "
+        "    let lib_ty = make_struct(.DynamicCLibrary, fnames, ftypes, 0usize, false); "
+        "    let inst = FunctionBuilder { "
+        "        name: .instantiate, visibility: Visibility.package, stage: FunctionStage.runtime_fn, "
+        "        is_inline: false, is_unsafe: false, abi: null, clauses: [], "
+        "        params: [ParamSpec { name: .path, param_type: str, is_named_optional: false, default_source: null }], "
+        "        return_type: lib_ty, return_reach_params: [], error_row: LinkErr, effect_row: null, "
+        "        body_source: \"var __h = __DynLib.open(path)!;\\nlet __f0 = unsafe { __h.require_symbol(\\\"FcNameParse\\\", __Fn0)! };\\nlet __f1 = unsafe { __h.require_symbol(\\\"FcDefaultSubstitute\\\", __Fn1)! };\\nlet __f2 = unsafe { __h.require_symbol(\\\"sw_now_ns\\\", __Fn2)! };\\nSelf { __handle: __h, __sym_FcNameParse: __f0, __sym_FcDefaultSubstitute: __f1, __sym_sw_now_ns: __f2 }\", "
+        "        attributes: [], is_variadic: false, is_weak: false, link_name: null, "
+        "        type_binding_names: [.__DynLib, .__Fn0, .__Fn1, .__Fn2], "
+        "        type_binding_values: [Loader, fn_tys[0], fn_tys[1], fn_tys[2]], "
+        "    }; "
+        "    let m0 = FunctionBuilder { "
+        "        name: .FcNameParse, visibility: Visibility.package, stage: FunctionStage.runtime_fn, "
+        "        is_inline: true, is_unsafe: true, abi: null, clauses: [], "
+        "        params: [ "
+        "            ParamSpec { name: to_sym(\"self\"), param_type: *lib_ty, is_named_optional: false, default_source: null }, "
+        "            ParamSpec { name: .__a0, param_type: usize, is_named_optional: false, default_source: null }, "
+        "        ], "
+        "        return_type: usize, return_reach_params: [], error_row: null, effect_row: null, "
+        "        body_source: \"(self.__sym_FcNameParse.*)(__a0)\", "
+        "        attributes: [], is_variadic: false, is_weak: false, link_name: null, "
+        "        type_binding_names: [], type_binding_values: [], "
+        "    }; "
+        "    let m1 = FunctionBuilder { "
+        "        name: .FcDefaultSubstitute, visibility: Visibility.package, stage: FunctionStage.runtime_fn, "
+        "        is_inline: true, is_unsafe: true, abi: null, clauses: [], "
+        "        params: [ "
+        "            ParamSpec { name: to_sym(\"self\"), param_type: *lib_ty, is_named_optional: false, default_source: null }, "
+        "            ParamSpec { name: .__a0, param_type: usize, is_named_optional: false, default_source: null }, "
+        "        ], "
+        "        return_type: void, return_reach_params: [], error_row: null, effect_row: null, "
+        "        body_source: \"(self.__sym_FcDefaultSubstitute.*)(__a0);\", "
+        "        attributes: [], is_variadic: false, is_weak: false, link_name: null, "
+        "        type_binding_names: [], type_binding_values: [], "
+        "    }; "
+        "    let m2 = FunctionBuilder { "
+        "        name: .sw_now_ns, visibility: Visibility.package, stage: FunctionStage.runtime_fn, "
+        "        is_inline: true, is_unsafe: true, abi: null, clauses: [], "
+        "        params: [ "
+        "            ParamSpec { name: to_sym(\"self\"), param_type: *lib_ty, is_named_optional: false, default_source: null }, "
+        "        ], "
+        "        return_type: u64, return_reach_params: [], error_row: null, effect_row: null, "
+        "        body_source: \"(self.__sym_sw_now_ns.*)()\", "
+        "        attributes: [], is_variadic: false, is_weak: false, link_name: null, "
+        "        type_binding_names: [], type_binding_values: [], "
+        "    }; "
+        "    let methods: List<FunctionBuilder> = [inst, m0, m1, m2]; "
+        "    let ok = make_impl(lib_ty, methods) match { b? => b, null => false }; "
+        "    if not ok { return error LinkErr.Missing; } "
+        "    lib_ty "
+        "} "
+        "const Fc: Type = DynamicLink({ FcNameParse: fn(usize) -> usize, FcDefaultSubstitute: fn(usize) -> void, sw_now_ns: fn() -> u64 }) match { t! => t, error _ => u8 }; "
+        "fn use_fc() -> !LinkErr u64 { let api = Fc.instantiate(\"libfontconfig.so.1\")!; let p = unsafe { api.FcNameParse(1usize) }; unsafe { api.FcDefaultSubstitute(p); api.sw_now_ns() } }";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.synth_decls = fc.ref.decls;
+    literals.prepare_literals(fc.ref, input);
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let collected = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => std.panic.panic("impl diag {} {}", d.code.number, d.message.as_str()),
+    }
+    collected.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = PerThread<fc.ref>.new(0u8);
+    for i in 0usize..input.range.len_usize() {
+        let id = input.decl(i).unwrap();
+        let sig = infra_headers.elaborate_decl_sig(pt.ref, input, id)# {
+            emit_diag(d) => std.panic.panic("reg diag {} {}", d.code.number, d.message.as_str()),
+        }
+        std
+            .panic
+            .assert(
+                fc
+                    .ref
+                    .decls
+                    .set_signature(id, luna_pool.TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap()),
+            );
+    }
+    let fc_decl = infra_tests.find(fc.ref, input, "Fc");
+    let fc_ty = elaborate_const_val(pt.ref, input, fc_decl)# {
+        emit_diag(
+            d,
+        ) =>
+            std
+                .panic
+                .panic(
+                    "Fc const diag {} [{} len={}] {}",
+                    d.code.number,
+                    d.primary.start,
+                    d.primary.len,
+                    d.message.as_str(),
+                ),
+    }
+    let resolved_ty = fc_ty.unwrap();
+    std.panic.assert(resolved_ty != TermId.ty_u8);
+    std
+        .panic
+        .assert(
+            fc
+                .ref
+                .decls
+                .set_const_value(
+                    fc_decl,
+                    luna_pool.FrozenConstant.from_term(fc.ref.pool, resolved_ty).unwrap(),
+                ),
+        );
+    let struct_decl = infra_reflect.head(fc.ref, resolved_ty).unwrap();
+    std.panic.assert_eq(fc.ref.metadata(struct_decl).unwrap().associated.len_usize(), 4usize);
+    let use_decl = infra_tests.find(fc.ref, input, "use_fc");
+    let checked = freeze.elaborate_fn_body(pt.ref, input, use_decl)# {
+        emit_diag(d) => std.panic.panic("use_fc diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let _ = checked.unwrap();
+}

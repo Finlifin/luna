@@ -704,9 +704,19 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let sig = self.inherent_signature(member, t)!;
         let decl = member.id.*;
 
-        -- The VM binds the receiver in its own frame. Only runtime calls
-        -- carry the impl slots through verification and monomorphization.
-        if member.inputs.is_empty() or self.phase() == .comptime_phase {
+        -- Retain impl substitutions for both runtime and pure comptime calls
+        -- so generic comptime inherent methods carry their specialization into
+        -- the VM frame and trait dispatch.
+        var has_env = false;
+        if self.phase() == .comptime_phase {
+            for i in 0usize..member.inputs.len() {
+                if member.inputs.get(i).unwrap().has_runtime_env() {
+                    has_env = true;
+                    break;
+                }
+            }
+        }
+        if member.inputs.is_empty() or has_env {
             return self.emit(n, RawOp.function, decl.raw_u32().as(u64), sig);
         }
 
