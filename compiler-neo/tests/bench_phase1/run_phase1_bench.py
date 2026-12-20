@@ -22,16 +22,21 @@ Modes:
                                `max-opt`, and `backend_llvm` on all 6 workloads.
   --mode bootstrap-fixed-point Verify Stage-0 -> Stage-1 (0 libLLVM) -> Stage-2 -> Stage-3
                                with `sha256(Stage-2) == sha256(Stage-3)`.
-  --mode all                   Run `diff-oracle`, `zero-deps`, `debug-speed`,
-                               `max-opt-perf`, and `streaming-rss` in sequence.
-  --mode self-test             Run offline unit tests of stats, RSS capture, ELF parser,
-                               checksum parser, and `compile_scale_gen.py` (ZERO builds).
+  --mode all / all-gates       Run `diff-oracle`, `zero-deps`, `debug-speed`,
+                               `max-opt-perf`, and `streaming-rss` in sequence and emit
+                               a unified Phase-1 acceptance gates summary table.
+  --mode self-test / --self-test
+                               Run offline unit tests of stats, RSS capture, watchdog,
+                               ELF parser, checksum parser, Stage-1 CLI alignment, and
+                               `compile_scale_gen.py` (ZERO builds).
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+import fcntl
 import hashlib
 import json
 import math
@@ -43,13 +48,14 @@ import re
 import resource
 import shlex
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 
 HERE = Path(__file__).resolve().parent
 WORKLOADS_DIR = HERE / "workloads"
@@ -73,9 +79,19 @@ CHECKSUM_RE = re.compile(
 
 # Acceptance gates (Proposal 0013 §一, §十; Spec 04 §六)
 GATE_DEBUG_SPEEDUP = 20.0
+GATE_HOTPATCH_MS = 5.0
 GATE_MAXOPT_PEAK_PCT = 20.0
 GATE_MAXOPT_GEOMEAN_PCT = 5.0
 GATE_RSS_TOLERANCE = 1.15
+
+# Anti-OOM defaults aligned with AGENTS.md §6 and development/luna_safe.py
+DEFAULT_JOBS = 1
+DEFAULT_MAX_JOBS = 2
+DEFAULT_MIN_RAM_MIB = 6144
+DEFAULT_MAX_RSS_MIB = 6144
+DEFAULT_KILL_AVAIL_MIB = 4096
+LUNA_SAFE_LOCK_PATH = Path("/tmp/luna-dev-002/luna-safe.lock")
+WATCHDOG_POLL_S = 0.25
 
 
 @dataclass
@@ -202,6 +218,68 @@ def parse_checksum(stdout: str, expected_name: str | None = None) -> tuple[str, 
     return name, iters, checksum
 
 
+def read_tree_rss_mib(root_pid: int) -> float:
+    """Return total VmRSS (MiB) across `root_pid` and all live descendant processes via /proc."""
+    children: dict[int, list[int]] = {}
+    rss_kb: dict[int, int] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return 0.0
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open(f"/proc/{pid}/status", "r", encoding="utf-8") as handle:
+                ppid = 0
+                rss = 0
+                for line in handle:
+                    if line.startswith("PPid:"):
+                        ppid = int(line.split(":", 1)[1].strip())
+                    elif line.startswith("VmRSS:"):
+                        rss = int(line.split()[1])
+                children.setdefault(ppid, []).append(pid)
+                rss_kb[pid] = rss
+        except OSError:
+            continue
+    total_kb = 0
+    stack = [root_pid]
+    visited: set[int] = set()
+    while stack:
+        pid = stack.pop()
+        if pid in visited:
+            continue
+        visited.add(pid)
+        if pid in rss_kb:
+            total_kb += rss_kb[pid]
+            stack.extend(children.get(pid, ()))
+    return total_kb / 1024.0
+
+
+@contextmanager
+def acquire_luna_lock(enabled: bool) -> Iterator[None]:
+    """Serialize heavy `luna` compilations via the shared `luna-safe.lock` flock."""
+    if not enabled:
+        yield
+        return
+    LUNA_SAFE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = LUNA_SAFE_LOCK_PATH.open("a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("[bench-safe] waiting for shared luna-safe.lock...", file=sys.stderr)
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            lock_file.close()
+        except OSError:
+            pass
+
+
 def run_with_rusage(
     cmd: list[str],
     *,
@@ -209,8 +287,16 @@ def run_with_rusage(
     timeout_s: float = 600.0,
     taskset: str | None = None,
     env: dict[str, str] | None = None,
+    max_rss_mib: int | None = None,
+    kill_avail_mib: int | None = None,
 ) -> RunResult:
-    """Execute a subprocess and capture exact per-child wall time & Peak RSS via blocking `os.wait4`."""
+    """Execute a subprocess in its own process group and capture exact per-child wall time & Peak RSS.
+
+    Uses blocking `os.wait4(proc.pid, 0)` for zero polling quantization error on wall-clock timing,
+    paired with an optional background watchdog thread that samples process-tree `/proc/<pid>/status`
+    `VmRSS` and `/proc/meminfo` `MemAvailable` every 0.25s and sends `SIGKILL` to the entire process
+    group if memory or timeout limits are breached.
+    """
     full_cmd = list(cmd)
     if taskset:
         if shutil.which("taskset") is None:
@@ -221,6 +307,10 @@ def run_with_rusage(
     # and incurs zero polling sleep quantization error (critical for < 5 ms hot-patch measurements).
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
         timed_out = threading.Event()
+        stop_watch = threading.Event()
+        kill_reason: list[str] = []
+        peak_tree_rss: list[float] = [0.0]
+
         t0 = time.perf_counter_ns()
         proc = subprocess.Popen(
             full_cmd,
@@ -228,23 +318,55 @@ def run_with_rusage(
             stdout=out_f,
             stderr=err_f,
             env=env,
+            start_new_session=True,
         )
 
-        def _watchdog() -> None:
-            timed_out.set()
+        def _kill_group(reason: str | None = None) -> None:
+            if reason is not None and not kill_reason:
+                kill_reason.append(reason)
             try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
 
-        timer = threading.Timer(float(timeout_s), _watchdog)
+        def _timeout_watchdog() -> None:
+            timed_out.set()
+            _kill_group(f"timeout {timeout_s:.1f}s exceeded")
+
+        def _mem_watchdog() -> None:
+            while not stop_watch.wait(WATCHDOG_POLL_S):
+                rss = read_tree_rss_mib(proc.pid)
+                if rss > peak_tree_rss[0]:
+                    peak_tree_rss[0] = rss
+                if max_rss_mib is not None and rss > float(max_rss_mib):
+                    _kill_group(f"process-tree RSS {rss:.1f} MiB exceeded cap {max_rss_mib} MiB")
+                    return
+                if kill_avail_mib is not None:
+                    avail = read_mem_available_mib()
+                    if avail is not None and avail < float(kill_avail_mib):
+                        _kill_group(f"host MemAvailable {avail:.1f} MiB dropped below {kill_avail_mib} MiB")
+                        return
+
+        timer = threading.Timer(float(timeout_s), _timeout_watchdog)
         timer.daemon = True
         timer.start()
+
+        mem_thread: threading.Thread | None = None
+        if max_rss_mib is not None or kill_avail_mib is not None:
+            mem_thread = threading.Thread(target=_mem_watchdog, daemon=True)
+            mem_thread.start()
+
         try:
             _, status, ru = os.wait4(proc.pid, 0)
             t1 = time.perf_counter_ns()
         finally:
+            stop_watch.set()
             timer.cancel()
+            if mem_thread is not None:
+                mem_thread.join(timeout=1.0)
 
         # Reap return code cleanly into Popen state
         if os.WIFEXITED(status):
@@ -267,10 +389,15 @@ def run_with_rusage(
                 output=stdout_s,
                 stderr=stderr_s,
             )
+        if kill_reason:
+            raise MemoryError(
+                f"Anti-OOM watchdog killed process group ({kill_reason[0]}): {shlex.join(full_cmd)}"
+            )
 
     # On Linux `ru_maxrss` is in KiB; on macOS it is in bytes.
     raw_rss = ru.ru_maxrss if ru is not None else 0
-    rss_mib = (raw_rss / 1024.0) if sys.platform.startswith("linux") else (raw_rss / (1024.0 * 1024.0))
+    ru_rss_mib = (raw_rss / 1024.0) if sys.platform.startswith("linux") else (raw_rss / (1024.0 * 1024.0))
+    rss_mib = max(ru_rss_mib, peak_tree_rss[0])
     return RunResult(
         cmd=full_cmd,
         returncode=rc,
@@ -466,6 +593,10 @@ class HarnessConfig:
     work_dir: Path
     jobs: int
     timeout_s: int
+    min_ram_mib: int
+    max_rss_mib: int
+    kill_avail_mib: int
+    use_lock: bool
     runs: int
     warmups: int
     taskset: str | None
@@ -479,6 +610,31 @@ class HarnessConfig:
     llvm_debug_flags: list[str]
     llvm_opt_flags: list[str]
     dry_run: bool
+
+
+def strip_hydrate_flags(flags: list[str]) -> list[str]:
+    """Remove any existing `--hydrate-*` flags before appending mode-specific Stage-1 hydrator flags.
+
+    Stage-1 `semantic_args.fl` rejects combining `--hydrate-streaming` with `--hydrate-mode=parallel`
+    or `--hydrate-mode=hotpatch`, so normalizing before mode override avoids CLI conflicts.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(flags):
+        tok = flags[i]
+        if tok in ("--hydrate-mode", "--hydrate-mem-budget"):
+            i += 2
+            continue
+        if (
+            tok.startswith("--hydrate-mode=")
+            or tok.startswith("--hydrate-mem-budget=")
+            or tok == "--hydrate-streaming"
+        ):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
 
 
 def build_cmd(
@@ -516,14 +672,20 @@ def ensure_binary_exists(path: Path, label: str, dry_run: bool) -> None:
 def compile_or_dry(
     cmd: list[str],
     *,
-    dry_run: bool,
-    timeout_s: int,
+    cfg: HarnessConfig,
     label: str,
 ) -> RunResult:
-    if dry_run:
+    if cfg.dry_run:
         print(f"[dry-run:{label}] {shlex.join(cmd)}")
         return RunResult(cmd=cmd, returncode=0, stdout="", stderr="", wall_ms=0.0, max_rss_mib=0.0)
-    res = run_with_rusage(cmd, timeout_s=timeout_s)
+    with acquire_luna_lock(cfg.use_lock):
+        check_ram_preflight(cfg.min_ram_mib, dry_run=False)
+        res = run_with_rusage(
+            cmd,
+            timeout_s=cfg.timeout_s,
+            max_rss_mib=cfg.max_rss_mib,
+            kill_avail_mib=cfg.kill_avail_mib,
+        )
     if res.returncode != 0:
         raise RuntimeError(
             f"{label} failed (rc={res.returncode}): {shlex.join(cmd)}\n"
@@ -563,7 +725,7 @@ def mode_diff_oracle(cfg: HarnessConfig) -> dict[str, Any]:
             bin_path = out_root / f"{w}.{bname}"
             cache_dir = out_root / f"cache_{bname}"
             cmd = build_cmd(compiler, src, bin_path, cache_dir, cfg.sysroot, cfg.jobs, flags)
-            cres = compile_or_dry(cmd, dry_run=cfg.dry_run, timeout_s=cfg.timeout_s, label=f"build:{w}:{bname}")
+            cres = compile_or_dry(cmd, cfg=cfg, label=f"build:{w}:{bname}")
             compile_ms[bname] = round(cres.wall_ms, 2)
             if cfg.dry_run:
                 checksums[bname] = "<dry-run>"
@@ -609,17 +771,24 @@ def mode_debug_speed(cfg: HarnessConfig) -> dict[str, Any]:
             shutil.rmtree(d)
 
     tpde_bin = out_root / "scale.tpde"
+    tpde_hp_bin = out_root / "scale.tpde.hotpatch"
     llvm_bin = out_root / "scale.llvm"
 
+    tpde_cold_flags = [*strip_hydrate_flags(cfg.native_tpde_flags), "--hydrate-mode=parallel"]
+    tpde_hp_flags = [*strip_hydrate_flags(cfg.native_tpde_flags), "--hydrate-mode=hotpatch"]
+
     tpde_cmd = build_cmd(
-        cfg.native_luna, proj_dir, tpde_bin, tpde_cache, cfg.sysroot, cfg.jobs, cfg.native_tpde_flags
+        cfg.native_luna, proj_dir, tpde_bin, tpde_cache, cfg.sysroot, cfg.jobs, tpde_cold_flags
+    )
+    tpde_hp_cmd = build_cmd(
+        cfg.native_luna, proj_dir, tpde_hp_bin, tpde_cache, cfg.sysroot, cfg.jobs, tpde_hp_flags
     )
     llvm_cmd = build_cmd(
         cfg.llvm_luna, proj_dir, llvm_bin, llvm_cache, cfg.sysroot, cfg.jobs, cfg.llvm_debug_flags
     )
 
-    tpde_cold = compile_or_dry(tpde_cmd, dry_run=cfg.dry_run, timeout_s=cfg.timeout_s, label="tpde-cold")
-    llvm_cold = compile_or_dry(llvm_cmd, dry_run=cfg.dry_run, timeout_s=cfg.timeout_s, label="llvm-cold")
+    tpde_cold = compile_or_dry(tpde_cmd, cfg=cfg, label="tpde-cold")
+    llvm_cold = compile_or_dry(llvm_cmd, cfg=cfg, label="llvm-cold")
 
     # Verify both produced identical checksums
     checksum_match = True
@@ -630,9 +799,15 @@ def mode_debug_speed(cfg: HarnessConfig) -> dict[str, Any]:
         _, _, c2 = parse_checksum(r_llvm.stdout, expected_name="compile_scale")
         checksum_match = r_tpde.returncode == 0 and r_llvm.returncode == 0 and c1 == c2
 
-    # Incremental single-function hot-patch (Wild Path 1)
+    # Incremental single-function hot-patch (Wild Path 1 + `.flpatch` FLPATCH1 index)
+    compile_or_dry(tpde_hp_cmd, cfg=cfg, label="tpde-hotpatch-init")
     compile_scale_gen.touch_single_function(proj_dir, 0)
-    tpde_hot = compile_or_dry(tpde_cmd, dry_run=cfg.dry_run, timeout_s=cfg.timeout_s, label="tpde-hotpatch")
+    tpde_hot = compile_or_dry(tpde_hp_cmd, cfg=cfg, label="tpde-hotpatch")
+
+    flpatch_path = Path(f"{tpde_hp_bin}.flpatch")
+    flpatch_ok = cfg.dry_run or (
+        flpatch_path.exists() and flpatch_path.read_bytes().startswith(b"FLPATCH1")
+    )
 
     speedup = (llvm_cold.wall_ms / tpde_cold.wall_ms) if tpde_cold.wall_ms > 0.0 else 0.0
     passed = cfg.dry_run or (checksum_match and speedup >= GATE_DEBUG_SPEEDUP)
@@ -641,10 +816,14 @@ def mode_debug_speed(cfg: HarnessConfig) -> dict[str, Any]:
         "mode": "debug-speed",
         "scale_funcs": cfg.scale_funcs,
         "tpde_cold_ms": round(tpde_cold.wall_ms, 2),
+        "tpde_cold_max_rss_mib": tpde_cold.max_rss_mib,
         "llvm_cold_ms": round(llvm_cold.wall_ms, 2),
+        "llvm_cold_max_rss_mib": llvm_cold.max_rss_mib,
         "cold_speedup_x": round(speedup, 2),
         "gate_speedup_x": GATE_DEBUG_SPEEDUP,
         "tpde_hotpatch_ms": round(tpde_hot.wall_ms, 2),
+        "gate_hotpatch_ms": GATE_HOTPATCH_MS,
+        "flpatch_index_valid": flpatch_ok,
         "checksum_match": checksum_match,
         "passed": passed,
     }
@@ -679,8 +858,7 @@ def mode_max_opt_perf(cfg: HarnessConfig) -> dict[str, Any]:
                 cfg.jobs,
                 cfg.native_maxopt_flags,
             ),
-            dry_run=cfg.dry_run,
-            timeout_s=cfg.timeout_s,
+            cfg=cfg,
             label=f"maxopt:{w}",
         )
         compile_or_dry(
@@ -693,8 +871,7 @@ def mode_max_opt_perf(cfg: HarnessConfig) -> dict[str, Any]:
                 cfg.jobs,
                 cfg.llvm_opt_flags,
             ),
-            dry_run=cfg.dry_run,
-            timeout_s=cfg.timeout_s,
+            cfg=cfg,
             label=f"llvm-o3:{w}",
         )
 
@@ -790,29 +967,28 @@ def mode_streaming_rss(cfg: HarnessConfig) -> dict[str, Any]:
     bin_p2_jn = out_root / "out.path2.jn"
     bin_p3_jn = out_root / "out.path3.stream"
 
-    p2_flags = [*cfg.native_maxopt_flags, "--hydrate-mode=parallel"]
+    base_maxopt = strip_hydrate_flags(cfg.native_maxopt_flags)
+    p2_flags = [*base_maxopt, "--hydrate-mode=parallel"]
     p3_flags = [
-        *cfg.native_maxopt_flags,
-        "--hydrate-streaming",
+        *base_maxopt,
+        "--hydrate-mode=streaming",
         f"--hydrate-mem-budget={cfg.budget_mib}MiB",
     ]
+    jn_jobs = max(2, cfg.jobs)
 
     r_p2_j1 = compile_or_dry(
         build_cmd(cfg.native_luna, proj_dir, bin_p2_j1, out_root / "cache_p2_j1", cfg.sysroot, 1, p2_flags),
-        dry_run=cfg.dry_run,
-        timeout_s=cfg.timeout_s,
+        cfg=cfg,
         label="path2-j1",
     )
     r_p2_jn = compile_or_dry(
-        build_cmd(cfg.native_luna, proj_dir, bin_p2_jn, out_root / "cache_p2_jn", cfg.sysroot, cfg.jobs, p2_flags),
-        dry_run=cfg.dry_run,
-        timeout_s=cfg.timeout_s,
+        build_cmd(cfg.native_luna, proj_dir, bin_p2_jn, out_root / "cache_p2_jn", cfg.sysroot, jn_jobs, p2_flags),
+        cfg=cfg,
         label="path2-jn",
     )
     r_p3_jn = compile_or_dry(
-        build_cmd(cfg.native_luna, proj_dir, bin_p3_jn, out_root / "cache_p3_jn", cfg.sysroot, cfg.jobs, p3_flags),
-        dry_run=cfg.dry_run,
-        timeout_s=cfg.timeout_s,
+        build_cmd(cfg.native_luna, proj_dir, bin_p3_jn, out_root / "cache_p3_jn", cfg.sysroot, jn_jobs, p3_flags),
+        cfg=cfg,
         label="path3-stream",
     )
 
@@ -856,24 +1032,22 @@ def mode_zero_deps(cfg: HarnessConfig, explicit_binaries: list[Path], allow_libc
         ensure_binary_exists(cfg.native_luna, "native", cfg.dry_run)
         out_root = cfg.work_dir / "zero_deps"
         out_root.mkdir(parents=True, exist_ok=True)
-        for w in ("utf8_validate", "osdc_coro"):
-            if w in cfg.workloads:
-                bin_path = out_root / f"{w}.native"
-                compile_or_dry(
-                    build_cmd(
-                        cfg.native_luna,
-                        WORKLOADS_DIR / f"{w}.fl",
-                        bin_path,
-                        out_root / "cache",
-                        cfg.sysroot,
-                        cfg.jobs,
-                        cfg.native_maxopt_flags,
-                    ),
-                    dry_run=cfg.dry_run,
-                    timeout_s=cfg.timeout_s,
-                    label=f"zero-deps-build:{w}",
-                )
-                targets.append((bin_path, not allow_libc))
+        for w in cfg.workloads:
+            bin_path = out_root / f"{w}.native"
+            compile_or_dry(
+                build_cmd(
+                    cfg.native_luna,
+                    WORKLOADS_DIR / f"{w}.fl",
+                    bin_path,
+                    out_root / "cache",
+                    cfg.sysroot,
+                    cfg.jobs,
+                    cfg.native_maxopt_flags,
+                ),
+                cfg=cfg,
+                label=f"zero-deps-build:{w}",
+            )
+            targets.append((bin_path, not allow_libc))
 
     if cfg.dry_run:
         return {"mode": "zero-deps", "passed": True, "dry_run": True, "targets": [str(p) for p, _ in targets]}
@@ -902,20 +1076,17 @@ def mode_bootstrap_fixed_point(cfg: HarnessConfig) -> dict[str, Any]:
 
     r1 = compile_or_dry(
         build_cmd(cfg.llvm_luna, neo_luna, s1, out_root / "cache_s1", cfg.sysroot, cfg.jobs, cfg.llvm_opt_flags),
-        dry_run=cfg.dry_run,
-        timeout_s=cfg.timeout_s,
+        cfg=cfg,
         label="stage0->stage1",
     )
     r2 = compile_or_dry(
         build_cmd(s1, neo_luna, s2, out_root / "cache_s2", cfg.sysroot, cfg.jobs, cfg.native_maxopt_flags),
-        dry_run=cfg.dry_run,
-        timeout_s=cfg.timeout_s,
+        cfg=cfg,
         label="stage1->stage2",
     )
     r3 = compile_or_dry(
         build_cmd(s2, neo_luna, s3, out_root / "cache_s3", cfg.sysroot, cfg.jobs, cfg.native_maxopt_flags),
-        dry_run=cfg.dry_run,
-        timeout_s=cfg.timeout_s,
+        cfg=cfg,
         label="stage2->stage3",
     )
 
@@ -943,6 +1114,67 @@ def mode_bootstrap_fixed_point(cfg: HarnessConfig) -> dict[str, Any]:
     }
 
 
+def summarize_all_gates(
+    *,
+    diff_res: dict[str, Any],
+    zero_res: dict[str, Any],
+    debug_res: dict[str, Any],
+    maxopt_res: dict[str, Any],
+    stream_res: dict[str, Any],
+) -> dict[str, Any]:
+    """Assemble the canonical Proposal 0013 Phase-1 hard-gate scoreboard."""
+    dry = bool(
+        diff_res.get("dry_run")
+        or zero_res.get("dry_run")
+        or maxopt_res.get("dry_run")
+        or stream_res.get("dry_run")
+    )
+    gates: dict[str, dict[str, Any]] = {
+        "diff_oracle_parity": {
+            "passed": bool(diff_res.get("passed", False)),
+            "target": "100% exit-code & checksum parity (TPDE == max-opt == LLVM)",
+        },
+        "zero_deps_and_zero_tls": {
+            "passed": bool(zero_res.get("passed", False)),
+            "target": "0 libLLVM, 0 libc/PT_INTERP/crt*.o (pure-Flurry), 0 STT_TLS/TPOFF",
+        },
+        "debug_speedup_20x": {
+            "passed": bool(debug_res.get("passed", False)),
+            "measured_x": debug_res.get("cold_speedup_x", 0.0),
+            "target_x": GATE_DEBUG_SPEEDUP,
+            "hotpatch_ms": debug_res.get("tpde_hotpatch_ms", 0.0),
+            "flpatch_index_valid": debug_res.get("flpatch_index_valid", False),
+        },
+        "max_opt_geomean_5pct": {
+            "passed": dry or (float(maxopt_res.get("geomean_speedup_pct", -100.0)) >= GATE_MAXOPT_GEOMEAN_PCT),
+            "measured_pct": maxopt_res.get("geomean_speedup_pct"),
+            "target_pct": GATE_MAXOPT_GEOMEAN_PCT,
+        },
+        "max_opt_peak_20pct": {
+            "passed": dry or (float(maxopt_res.get("peak_speedup_pct", -100.0)) >= GATE_MAXOPT_PEAK_PCT),
+            "measured_pct": maxopt_res.get("peak_speedup_pct"),
+            "target_pct": GATE_MAXOPT_PEAK_PCT,
+        },
+        "streaming_path2_eq_path3": {
+            "passed": dry or (
+                bool(stream_res.get("path2_equals_path3", False))
+                and bool(stream_res.get("threads_deterministic", False))
+            ),
+            "target": "sha256(Path2 j=1) == sha256(Path2 j=N) == sha256(Path3 streaming)",
+        },
+        "streaming_rss_budget": {
+            "passed": dry or bool(stream_res.get("rss_within_budget", False)),
+            "measured_mib": stream_res.get("path3_stream_max_rss_mib"),
+            "limit_mib": stream_res.get("rss_limit_mib"),
+        },
+    }
+    return {
+        "dry_run": dry,
+        "all_gates_passed": all(g["passed"] for g in gates.values()),
+        "gates": gates,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Offline Self-Test (Zero `luna` / `cargo` Invocation)
 # ---------------------------------------------------------------------------
@@ -964,8 +1196,13 @@ def mode_self_test() -> dict[str, Any]:
     assert name == "utf8_validate" and iters == 64 and chk == "1234567890123456789"
     checks["checksum_parser"] = True
 
-    # 3. Per-child blocking `os.wait4` RSS, wall time, and watchdog timeout enforcement
-    res = run_with_rusage([sys.executable, "-c", "print('bench=self_check iters=1 checksum=42')"], timeout_s=30)
+    # 3. Per-child blocking `os.wait4` RSS, wall time, live watchdog, and process-group timeout kill
+    res = run_with_rusage(
+        [sys.executable, "-c", "print('bench=self_check iters=1 checksum=42')"],
+        timeout_s=30,
+        max_rss_mib=DEFAULT_MAX_RSS_MIB,
+        kill_avail_mib=0,
+    )
     assert res.returncode == 0 and res.wall_ms >= 0.0 and res.max_rss_mib > 0.0
     assert parse_checksum(res.stdout, "self_check") == ("self_check", 1, "42")
     timed_out_ok = False
@@ -1024,6 +1261,43 @@ def mode_self_test() -> dict[str, Any]:
         assert p.exists(), f"missing workload: {p}"
     checks["all_6_workloads_present"] = True
 
+    # 7. Verify Stage-1 CLI alignment & hydrate-flag normalization + all-gates scoreboard
+    cleaned = strip_hydrate_flags(
+        [
+            "--backend=max-opt",
+            "--opt-level",
+            "3",
+            "--target-cpu",
+            "native",
+            "--hydrate-mode=parallel",
+            "--hydrate-streaming",
+            "--hydrate-mem-budget",
+            "256MiB",
+        ]
+    )
+    assert cleaned == ["--backend=max-opt", "--opt-level", "3", "--target-cpu", "native"]
+    sample_cmd = build_cmd(
+        Path("stage1/luna"),
+        WORKLOADS_DIR / "utf8_validate.fl",
+        Path("/tmp/out"),
+        Path("/tmp/cache"),
+        REPO_ROOT / "library",
+        DEFAULT_JOBS,
+        [*cleaned, "--hydrate-mode=streaming", "--hydrate-mem-budget=512MiB"],
+    )
+    assert sample_cmd[:2] == ["stage1/luna", "build"]
+    assert "-j" in sample_cmd and sample_cmd[sample_cmd.index("-j") + 1] == "1"
+    assert "--hydrate-mode=streaming" in sample_cmd and "--hydrate-mem-budget=512MiB" in sample_cmd
+    sb = summarize_all_gates(
+        diff_res={"passed": True},
+        zero_res={"passed": True},
+        debug_res={"passed": True, "cold_speedup_x": 24.5, "tpde_hotpatch_ms": 2.1, "flpatch_index_valid": True},
+        maxopt_res={"passed": True, "geomean_speedup_pct": 8.4, "peak_speedup_pct": 27.2},
+        stream_res={"passed": True, "path2_equals_path3": True, "threads_deterministic": True, "rss_within_budget": True, "path3_stream_max_rss_mib": 410.0, "rss_limit_mib": 588.8},
+    )
+    assert sb["all_gates_passed"] and len(sb["gates"]) == 7
+    checks["stage1_cli_and_gates"] = True
+
     return {"mode": "self-test", "passed": all(checks.values()), "checks": checks}
 
 
@@ -1038,7 +1312,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--mode",
-        required=True,
+        default=None,
         choices=[
             "debug-speed",
             "max-opt-perf",
@@ -1047,8 +1321,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "diff-oracle",
             "bootstrap-fixed-point",
             "all",
+            "all-gates",
             "self-test",
         ],
+        help="Harness execution mode (omit only when passing --self-test)",
+    )
+    p.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Shorthand for --mode self-test (offline harness verification, zero builds)",
     )
     p.add_argument(
         "--native-luna",
@@ -1064,10 +1345,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--sysroot", type=Path, default=REPO_ROOT / "library")
     p.add_argument("--work-dir", type=Path, default=Path("/tmp/flurry-bench-phase1"))
-    p.add_argument("--jobs", "-j", type=int, default=4, help="Parallel jobs cap (default 4, anti-OOM)")
-    p.add_argument("--allow-high-jobs", action="store_true", help="Override default -j <= 4 anti-OOM cap")
+    p.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=DEFAULT_JOBS,
+        help="Parallel jobs cap (default 1, anti-OOM cap <= 2 per AGENTS.md §6)",
+    )
+    p.add_argument("--allow-high-jobs", action="store_true", help="Override default -j <= 2 anti-OOM cap")
     p.add_argument("--timeout", type=int, default=600, help="Per-command timeout in seconds")
-    p.add_argument("--min-ram-mib", type=int, default=4096, help="Minimum MemAvailable MiB preflight")
+    p.add_argument(
+        "--min-ram-mib",
+        type=int,
+        default=DEFAULT_MIN_RAM_MIB,
+        help="Minimum MemAvailable MiB preflight before each compilation (default 6144)",
+    )
+    p.add_argument(
+        "--max-rss-mib",
+        type=int,
+        default=DEFAULT_MAX_RSS_MIB,
+        help="Hard per-compilation process-tree VmRSS SIGKILL cap in MiB (default 6144)",
+    )
+    p.add_argument(
+        "--kill-avail-mib",
+        type=int,
+        default=DEFAULT_KILL_AVAIL_MIB,
+        help="Hard host MemAvailable SIGKILL floor in MiB during compilation (default 4096)",
+    )
+    p.add_argument(
+        "--no-lock",
+        action="store_true",
+        help="Skip shared /tmp/luna-dev-002/luna-safe.lock flock serialization",
+    )
     p.add_argument("--runs", type=int, default=5, help="Timed rounds per workload in max-opt-perf")
     p.add_argument("--warmups", type=int, default=2, help="Warmup rounds per workload")
     p.add_argument("--taskset", type=str, default=None, help="Optional CPU core affinity list (e.g. '0')")
@@ -1089,7 +1398,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--allow-libc", action="store_true", help="Allow libc/PT_INTERP for FFI binaries in zero-deps")
     p.add_argument("--json-out", type=Path, default=None, help="Write full JSON report to path")
     p.add_argument("--dry-run", action="store_true", help="Print planned commands without invoking luna")
-    return p.parse_args(argv)
+    ns = p.parse_args(argv)
+    if ns.self_test:
+        ns.mode = "self-test"
+    if ns.mode is None:
+        p.error("one of --mode or --self-test is required")
+    return ns
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1100,10 +1414,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 0 if report["passed"] else 1
 
-    jobs = args.jobs
-    if not args.allow_high_jobs and jobs > 4:
-        print(f"[anti-oom] capping --jobs from {jobs} to 4 (pass --allow-high-jobs to override)", file=sys.stderr)
-        jobs = 4
+    jobs = max(1, args.jobs)
+    if not args.allow_high_jobs and jobs > DEFAULT_MAX_JOBS:
+        print(
+            f"[anti-oom] capping --jobs from {jobs} to {DEFAULT_MAX_JOBS} (pass --allow-high-jobs to override)",
+            file=sys.stderr,
+        )
+        jobs = DEFAULT_MAX_JOBS
 
     ram_info = check_ram_preflight(args.min_ram_mib, args.dry_run)
     workloads = [w.strip() for w in args.workloads.split(",") if w.strip()]
@@ -1118,6 +1435,10 @@ def main(argv: list[str] | None = None) -> int:
         work_dir=args.work_dir,
         jobs=jobs,
         timeout_s=args.timeout,
+        min_ram_mib=args.min_ram_mib,
+        max_rss_mib=args.max_rss_mib,
+        kill_avail_mib=args.kill_avail_mib,
+        use_lock=not args.no_lock,
         runs=args.runs,
         warmups=args.warmups,
         taskset=args.taskset,
@@ -1145,17 +1466,24 @@ def main(argv: list[str] | None = None) -> int:
         result = mode_zero_deps(cfg, list(args.binaries), args.allow_libc)
     elif args.mode == "bootstrap-fixed-point":
         result = mode_bootstrap_fixed_point(cfg)
-    elif args.mode == "all":
-        parts = [
-            mode_diff_oracle(cfg),
-            mode_zero_deps(cfg, list(args.binaries), args.allow_libc),
-            mode_debug_speed(cfg),
-            mode_max_opt_perf(cfg),
-            mode_streaming_rss(cfg),
-        ]
+    elif args.mode in ("all", "all-gates"):
+        diff_res = mode_diff_oracle(cfg)
+        zero_res = mode_zero_deps(cfg, list(args.binaries), args.allow_libc)
+        debug_res = mode_debug_speed(cfg)
+        maxopt_res = mode_max_opt_perf(cfg)
+        stream_res = mode_streaming_rss(cfg)
+        parts = [diff_res, zero_res, debug_res, maxopt_res, stream_res]
+        scoreboard = summarize_all_gates(
+            diff_res=diff_res,
+            zero_res=zero_res,
+            debug_res=debug_res,
+            maxopt_res=maxopt_res,
+            stream_res=stream_res,
+        )
         result = {
-            "mode": "all",
-            "passed": all(bool(p.get("passed")) for p in parts),
+            "mode": args.mode,
+            "passed": scoreboard["all_gates_passed"] and all(bool(p.get("passed")) for p in parts),
+            "gates_summary": scoreboard,
             "results": parts,
         }
     else:
