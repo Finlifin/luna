@@ -357,12 +357,50 @@ where
 {
     var slots = Vec<SlotInfo, .A = A, .allocator = alloc>.new();
 
+    var is_catch_root = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(graph.region_count())!;
+    for _ in 0usize..graph.region_count() {
+        is_catch_root.try_push(false)!;
+    }
+    for i in 0usize..graph.node_count() {
+        let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead
+            or not hot.flags.is_packet
+            or hot.op.code() != FlowOpKind.err_elim.code();
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        let raw_catch = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        continue while raw_catch == 0u32;
+        if FlowRegionId.new(raw_catch) is crid? do {
+            if crid.index() < is_catch_root.len() {
+                is_catch_root.set(crid.index(), true);
+            }
+        }
+    }
+    var in_catch_subtree = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(graph.region_count())!;
+    for r in 0usize..graph.region_count() {
+        var cur: ?FlowRegionId = FlowRegionId.from_index(r);
+        var hops: usize = 0usize;
+        var inside = false;
+        while cur is cr? do {
+            if cr.index() < is_catch_root.len() and is_catch_root[cr.index()].* {
+                inside = true;
+                break;
+            }
+            hops += 1usize;
+            break while hops > graph.region_count();
+            cur = if graph.region_row(cr) is crow? do { crow.parent } else { null }
+        }
+        in_catch_subtree.try_push(inside)!;
+    }
+
     for i in 0usize..graph.node_count() {
         let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
         let hot? = graph.hot_row(nid) else { continue; }
         continue while hot.flags.is_dead;
         continue while hot.op.code() != FlowOpKind.stack_slot.code();
         let sval = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+        let slot_in_catch =
+            hot.region.index() < in_catch_subtree.len() and in_catch_subtree[hot.region.index()].*;
         slots
             .try_push(
                 SlotInfo {
@@ -370,7 +408,7 @@ where
                     slot_val: sval,
                     default_ty: hot.result_ty,
                     width_hint: 0u32,
-                    promotable: true,
+                    promotable: not slot_in_catch,
                     has_any_load: false,
                 },
             )!;
@@ -397,12 +435,20 @@ where
         continue while hot.flags.is_dead;
         continue while not hot.flags.is_packet;
         let pkt? = graph.decode_packet(nid) else { continue; }
+        let node_in_catch =
+            hot.region.index() < in_catch_subtree.len() and in_catch_subtree[hot.region.index()].*;
 
         for k in 0usize..pkt.val_in.len_usize() {
             let fv? = graph.packet_val_in(pkt, k) else { continue; }
             let sidx? = find_slot_index(slots.as_slice(), fv) else { continue; }
             var info = slots[sidx].*;
             continue while not info.promotable;
+
+            if node_in_catch {
+                info.promotable = false;
+                slots.set(sidx, info);
+                continue;
+            }
 
             let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
             let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);

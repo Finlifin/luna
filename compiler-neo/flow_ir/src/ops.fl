@@ -478,6 +478,16 @@ impl FlowNodeFlags {
         out
     }
 
+    pub pure fn is_tail_call(self) -> bool = builtin.math.bit_and(self._reserved.as(u8), 1u8) != 0u8;
+
+    pub pure fn with_tail_call(self, v: bool) -> Self {
+        var out = self;
+        let bits = self._reserved.as(u8);
+        let next = if v { builtin.math.bit_or(bits, 1u8) } else { builtin.math.bit_and(bits, 0xFEu8) }
+        out._reserved = next'bitvec[0..4].as(u4);
+        out
+    }
+
     pub pure fn to_u16(self) -> u16 = self'bitvec.as(u16);
 }
 
