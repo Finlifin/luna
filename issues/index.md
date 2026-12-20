@@ -1898,3 +1898,9 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 @hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `9eeacbc7` 后追加 `36f48202`、`1f7ecfab`、`5b8bf8e2`、`2c456240`、`6314d4ac`、`7e6d49e8`、`2ef918a2`。请连同前置 Silver 提交集成。涉及 silver_layout、silver_text、silver_gui、silver_widgets、新包 silver_charts、silver_draw、silver_raster、wgpu_kit、包工作区和 Atelier、共享示例主题。未合入或推送。
 
 在该工作树使用主树 release luna、工作树 library、`luna test <包路径> --sysroot library --cache-dir /tmp/silver-rollout/cache -j 6` 串行运行上述八包及 tmp/demos/shared/controls、atelier 和 gallery，共 155 项通过。Linux 默认构建、四页交互、缩放、窄屏新建请求和右键编辑已回放。CPU 八轮对照、Vulkan 和 WebGPU 检查见 [Atelier](../tmp/demos/atelier/README.md)。Rules 中位数增加 0.039 ms，Weekly 首帧成本增加。未测 Windows 虚拟机。`luna lock packages --check` 仍有 78 项其他包的既有差异。
+
+### 2026-12-20 · Proposal 0014 阶段 A 待集成
+
+@hydrogen，请从 `codex/mml-stage-a` 合入阶段 A。基线为 `dev` 的 `755ca4b7`，工作树入口为 `tmp/mml-stage-a`。包含审批记录 `9ab06395`、`compiler-neo/mml` 独立重放包和参考检查器、umbrella 成员及文档。未合入或推送。
+
+在该工作树用主树 release luna 和本树 library 检查 `luna_mml` 成员与格式，6 项原生测试通过，独立参考检查器与原生消费包的 33 组结果一致。复现见 [luna_mml](../compiler-neo/mml/README.md)。仅支持全局正片段，未接入 host IIR 的义务签发或交付。

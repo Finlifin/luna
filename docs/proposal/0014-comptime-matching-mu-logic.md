@@ -265,7 +265,9 @@ $$
 
 ## 7. 证据与分阶段验收
 
-**已运行的实验。** [原型及脚本](../../tmp/mml-design/README.md) 位于提交 `5630a419`。在仓库根目录使用已有 Stage-0 luna 和真实 sysroot 复现。
+**阶段 A 实现。** [luna_mml](../../compiler-neo/mml/README.md) 在运行期重放版本 1 的任务和推导，返回结论与实际使用的全局前提。离线参考检查器与原生消费包对照同一组字节输入。此片段没有局部假设、跨包定理指令或 IIR 交付权限。
+
+**早期原型实验。** [原型及脚本](../../tmp/mml-design/README.md) 位于提交 `5630a419`。在仓库根目录使用已有 Stage-0 luna 和真实 sysroot 复现。
 
 ```sh
 python3 -B tmp/mml-design/verify.py

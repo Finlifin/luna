@@ -1,8 +1,8 @@
 {-
     Umbrella workspace for the pure-Flurry self-hosting `luna` compiler (`compiler-neo/`).
 
-    Strictly acyclic 25-package DAG:
-      Layer 0:  base
+    Strictly acyclic 26-package DAG:
+      Layer 0:  base, mml
       Layer 1:  lex -> syntax -> fmt / resolve -> hir
       Layer 2:  pool -> body_ir -> fcu -> resolution -> comptime -> elab
       Layer 3A: verify -> iir -> pipeline
@@ -14,6 +14,7 @@ pub const UMBRELLA = {
     name: "luna",
     members: [
         "base",
+        "mml",
         "lex",
         "syntax",
         "fmt",

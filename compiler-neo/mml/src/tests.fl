@@ -1,0 +1,138 @@
+use kernel.{Limits, replay}
+use std.panic.{assert, assert_eq}
+use std.prelude.*;
+use wire.ReplayErr;
+
+fn words(out: *Vec<u8>, data: Slice<u32>) {
+    for i in 0usize..data.len() {
+        let b = data[i].*.to_le_bytes();
+        out.extend_from_slice(b.as_slice());
+    }
+}
+
+fn task() -> Vec<u8> {
+    var data = Vec<u8>.new();
+
+    -- Nodes T, I, X, Pre(X), T or Pre(X), Pre(I). Fact 0 is unrelated.
+    words(data.ref, [0x31544D4Du32, 6u32, 3u32, 4u32, 1u32].as_slice());
+    words(data.ref, [0u32, 9u32, 0u32, 0u32, 8u32, 0u32, 1u32, 0u32, 0u32].as_slice());
+    words(data.ref, [2u32, 2u32, 0u32, 3u32, 0u32, 3u32, 2u32, 1u32, 0u32].as_slice());
+    words(data.ref, [0u32, 0u32, 5u32, 1u32, 0u32, 1u32].as_slice());
+    data
+}
+
+fn proof(data: Slice<u8>, steps: Slice<u32>) -> Vec<u8> {
+    var bytes = Vec<u8>.new();
+    words(bytes.ref, [0x31504D4Du32].as_slice());
+    bytes.extend_from_slice(data);
+    words(bytes.ref, steps);
+    bytes
+}
+
+fn reach(data: Slice<u8>) -> Vec<u8> {
+    -- Dead row 0 must not enter the dependency set.
+    let steps =
+        [5u32, 0u32, 0u32, 0u32, 0u32, 2u32, 0u32, 0u32, 1u32, 0u32, 2u32, 1u32, 2u32, 3u32, 3u32, 0u32];
+    proof(data, steps.as_slice())
+}
+
+test conditional_proof_tracks_only_reachable_facts {
+    let data = task();
+    let code = reach(data.as_slice());
+    let result = replay(data.as_slice(), code.as_slice()).unwrap();
+    assert_eq(result.body, 4u32);
+    assert_eq(result.upper, 1u32);
+    assert_eq(result.used_assumptions.len(), 2usize);
+    assert_eq(result.used_assumptions.get(0usize).unwrap(), 1u32);
+    assert_eq(result.used_assumptions.get(1usize).unwrap(), 2u32);
+    assert(result.used_theorems.is_empty());
+    assert_eq(result.canonical_task.len(), data.len());
+    for i in 0usize..data.len() {
+        assert_eq(result.canonical_task.get(i).unwrap(), data.get(i).unwrap());
+    }
+    let dump = std.fmt.format("{}", result);
+    assert(dump.as_str() == "(judgment (subset (mu (node 4)) (node 1)) (assumptions 1 2) (theorems))");
+}
+
+test closed_proof_reuses_one_row {
+    var data = Vec<u8>.new();
+    words(data.ref, [0x31544D4Du32, 3u32, 0u32, 2u32, 0u32].as_slice());
+    words(data.ref, [0u32, 7u32, 0u32, 1u32, 0u32, 0u32, 3u32, 0u32, 1u32].as_slice());
+    let steps = [3u32, 1u32, 0u32, 0u32, 2u32, 0u32, 0u32, 3u32, 1u32, 0u32];
+    let code = proof(data.as_slice(), steps.as_slice());
+    let result = replay(data.as_slice(), code.as_slice()).unwrap();
+    assert(result.used_assumptions.is_empty());
+}
+
+test reject_changed_task_and_damaged_streams {
+    var data = task();
+    var code = reach(data.as_slice());
+    data.set(24usize, 10u8);
+    assert(replay(data.as_slice(), code.as_slice()) matches error ReplayErr.TaskMismatch);
+    data.set(24usize, 9u8);
+    code.push(0u8);
+    assert(replay(data.as_slice(), code.as_slice()) matches error ReplayErr.TrailingData);
+    let _ = code.pop();
+    while not code.is_empty() {
+        let _ = code.pop();
+        assert(replay(data.as_slice(), code.as_slice()) matches error ReplayErr.Truncated);
+    }
+}
+
+test reject_local_or_invalid_references {
+    var data = task();
+    let forward = proof(data.as_slice(), [1u32, 2u32, 0u32, 0u32].as_slice());
+    assert(replay(data.as_slice(), forward.as_slice()) matches error ReplayErr.BadReference);
+    let open = proof(data.as_slice(), [1u32, 1u32, 2u32, 0u32].as_slice());
+    assert(replay(data.as_slice(), open.as_slice()) matches error ReplayErr.OpenPattern);
+    let wrong = proof(data.as_slice(), [2u32, 0u32, 1u32, 0u32, 3u32, 0u32, 0u32].as_slice());
+    assert(replay(data.as_slice(), wrong.as_slice()) matches error ReplayErr.WrongGoal);
+    data.set(16usize, 2u8);
+    let code = reach(data.as_slice());
+    assert(replay(data.as_slice(), code.as_slice()) matches error ReplayErr.OpenPattern);
+}
+
+test limits_do_not_poison_later_replay {
+    let data = task();
+    let code = reach(data.as_slice());
+    let budgets =
+        [
+            Limits { bytes: 4usize },
+            Limits { steps: 4usize },
+            Limits { depth: 2usize },
+            Limits { nodes: 6usize },
+            Limits { facts: 2usize },
+            Limits { substitutions: 4usize },
+        ];
+    for i in 0usize..6usize {
+        assert(
+            replay(data.as_slice(), code.as_slice(), .limits = budgets[i].*) matches error ReplayErr.Budget,
+        );
+    }
+    assert(replay(data.as_slice(), code.as_slice()) matches _!);
+}
+
+test shared_substitution_and_proof_depth {
+    -- Both DAGs would have 2^128 leaves as trees.
+    var data = Vec<u8>.new();
+    words(data.ref, [0x31544D4Du32, 130u32, 0u32, 129u32, 0u32].as_slice());
+    words(data.ref, [0u32, 11u32, 0u32, 1u32, 0u32, 0u32].as_slice());
+    var steps = Vec<u32>.new();
+    steps.push(130u32);
+    steps.push(1u32);
+    steps.push(0u32);
+    steps.push(0u32);
+    for i in 0u32..128u32 {
+        words(data.ref, [3u32, i + 1u32, i + 1u32].as_slice());
+        steps.push(2u32);
+        steps.push(i);
+        steps.push(i);
+    }
+    steps.push(3u32);
+    steps.push(128u32);
+    steps.push(0u32);
+    let code = proof(data.as_slice(), steps.as_slice());
+    let result = replay(data.as_slice(), code.as_slice()).unwrap();
+    assert_eq(result.body, 129u32);
+    assert(result.used_assumptions.is_empty());
+}
