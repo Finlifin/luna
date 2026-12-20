@@ -6584,24 +6584,24 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             moved_fields.push(fi as u32);
                         }
                     }
-                    let prev_err = self.first_error;
-                    let prev_count = self.pt.fcu.diags.sorted_diagnostics().len();
                     if !moved_fields.is_empty() {
+                        let prev_err = self.first_error;
+                        let prev_count = self.pt.fcu.diags.sorted_diagnostics().len();
                         self.check_partial_move_user_drop(
                             LocalIdx(0),
                             scrut_ty,
                             &moved_fields,
                             site_expr,
                         );
-                    }
-                    let emitted = self.first_error != prev_err
-                        || self.pt.fcu.diags.sorted_diagnostics().len() > prev_count;
-                    if !emitted {
-                        self.emit_error(
-                            site_expr,
-                            diag_code::PARTIAL_MOVE_USE,
-                            "cannot destructure nested or temporary struct implementing custom `Drop`; bind it to a local variable first so `Drop.drop(*self)` is not skipped",
-                        );
+                        let emitted = self.first_error != prev_err
+                            || self.pt.fcu.diags.sorted_diagnostics().len() > prev_count;
+                        if !emitted {
+                            self.emit_error(
+                                site_expr,
+                                diag_code::PARTIAL_MOVE_USE,
+                                "cannot destructure nested or temporary struct implementing custom `Drop`; bind it to a local variable first so `Drop.drop(*self)` is not skipped",
+                            );
+                        }
                     }
                 }
                 for (fi, &(_, ft)) in agg_fields.iter().enumerate() {
@@ -6629,24 +6629,24 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             moved_fields.push(fi as u32);
                         }
                     }
-                    let prev_err = self.first_error;
-                    let prev_count = self.pt.fcu.diags.sorted_diagnostics().len();
                     if !moved_fields.is_empty() {
+                        let prev_err = self.first_error;
+                        let prev_count = self.pt.fcu.diags.sorted_diagnostics().len();
                         self.check_partial_move_user_drop(
                             LocalIdx(0),
                             scrut_ty,
                             &moved_fields,
                             site_expr,
                         );
-                    }
-                    let emitted = self.first_error != prev_err
-                        || self.pt.fcu.diags.sorted_diagnostics().len() > prev_count;
-                    if !emitted {
-                        self.emit_error(
-                            site_expr,
-                            diag_code::PARTIAL_MOVE_USE,
-                            "cannot destructure nested or temporary struct implementing custom `Drop`; bind it to a local variable first so `Drop.drop(*self)` is not skipped",
-                        );
+                        let emitted = self.first_error != prev_err
+                            || self.pt.fcu.diags.sorted_diagnostics().len() > prev_count;
+                        if !emitted {
+                            self.emit_error(
+                                site_expr,
+                                diag_code::PARTIAL_MOVE_USE,
+                                "cannot destructure nested or temporary struct implementing custom `Drop`; bind it to a local variable first so `Drop.drop(*self)` is not skipped",
+                            );
+                        }
                     }
                 }
                 for &(fsym, ft) in &agg_fields {

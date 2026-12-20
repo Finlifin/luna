@@ -15050,8 +15050,61 @@ pub(crate) fn finish_decl_call_full(
     )
 }
 
+#[derive(Clone, Copy)]
+enum CarriedEnvArg<'a> {
+    /// Runtime-env expression in the caller's HIR file (evaluated in caller's lexical scope).
+    Caller(&'a OwnedFileHir, OwnedExprId),
+    /// Default or static runtime-env expression in a callee's HIR file (evaluated hygienically
+    /// in `callee_decl`'s lexical scope with empty caller local bindings).
+    Callee {
+        callee_decl: DeclId,
+        file: &'a OwnedFileHir,
+        expr: OwnedExprId,
+        clause_scope: &'a [(fcu::SymId, Option<(u32, u32)>, TermId, TermId)],
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_decl_call_with_positionals(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    decl: DeclId,
+    pre_args: Vec<(ExprId, TypeRef)>,
+    explicit_clause_terms: &[TermId],
+    explicit_positional: &[OwnedExprId],
+    explicit_named_clauses: &[(&str, OwnedExprId)],
+    fallback_clauses: &[TermId],
+    carried_env_hir: &[OwnedExprId],
+    raw_args: &[OwnedArg],
+    expected: Option<TypeRef>,
+    self_override: Option<TermId>,
+    span: SourceSpan,
+) -> ElabResult<(ExprId, TypeRef)> {
+    let carried: SmallVec<[CarriedEnvArg<'_>; 4]> = carried_env_hir
+        .iter()
+        .map(|&e| CarriedEnvArg::Caller(file, e))
+        .collect();
+    finish_decl_call_with_carried_env(
+        exec,
+        elab,
+        file,
+        decl,
+        pre_args,
+        explicit_clause_terms,
+        explicit_positional,
+        explicit_named_clauses,
+        fallback_clauses,
+        &carried,
+        raw_args,
+        expected,
+        self_override,
+        span,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_decl_call_with_carried_env(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
@@ -15061,7 +15114,7 @@ fn finish_decl_call_with_positionals(
     explicit_positional: &[OwnedExprId],
     explicit_named_clauses: &[(&str, OwnedExprId)],
     fallback_clauses: &[TermId],
-    carried_env_hir: &[OwnedExprId],
+    carried_env_hir: &[CarriedEnvArg<'_>],
     raw_args: &[OwnedArg],
     expected: Option<TypeRef>,
     self_override: Option<TermId>,
@@ -15325,7 +15378,7 @@ fn finish_decl_call_with_positionals(
         clause_metas.push(elab.inf.meta_term(m));
     }
 
-    let carried_atoms = local_runtime_atoms(elab, file, carried_env_hir)?;
+    let carried_atoms = local_runtime_atoms_from_carried(elab, carried_env_hir)?;
     let mut explicit_runtime_deps: SmallVec<[(usize, TypeRef, TypeRef, ExprId); 4]> =
         SmallVec::new();
     // Receiver type arguments precede the explicit clause list. Once the
@@ -15889,7 +15942,14 @@ fn finish_decl_call_with_positionals(
         if let Some((_, tr)) = pre_args.first() {
             tr.env
         } else {
-            runtime_env_for_type_inputs(elab, file, carried_env_hir, None, None)?
+            let caller_carried: SmallVec<[OwnedExprId; 4]> = carried_env_hir
+                .iter()
+                .filter_map(|arg| match *arg {
+                    CarriedEnvArg::Caller(f, e) if std::ptr::eq(f, file) => Some(e),
+                    _ => None,
+                })
+                .collect();
+            runtime_env_for_type_inputs(elab, file, &caller_carried, None, None)?
         }
     } else {
         fcu::RuntimeEnvId::EMPTY
@@ -17010,14 +17070,30 @@ fn finish_decl_call_with_positionals(
                     let resolved = if clause_metas.is_empty() {
                         pt_dep
                     } else {
-                        let solved: SmallVec<[TermId; 8]> = clause_metas
-                            .iter()
-                            .map(|&m| {
-                                freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
-                                    .map(|tr| tr.core)
-                                    .unwrap_or(TermId::ANY_TYPE)
-                            })
-                            .collect();
+                        let mut solved: SmallVec<[TermId; 8]> =
+                            SmallVec::with_capacity(clause_metas.len());
+                        for (idx, &m) in clause_metas.iter().enumerate() {
+                            let term = freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
+                                .ok()
+                                .map(|tr| tr.core)
+                                .filter(|&t| t != TermId::ANY_TYPE)
+                                .unwrap_or_else(|| {
+                                    if let Some(pd) = type_param_decls.get(idx)
+                                        && pd.default_val != TermId::ANY_TYPE
+                                    {
+                                        subst_term(
+                                            elab.pool(),
+                                            elab.tid(),
+                                            pd.default_val,
+                                            0,
+                                            &solved,
+                                        )
+                                    } else {
+                                        TermId::ANY_TYPE
+                                    }
+                                });
+                            solved.push(term);
+                        }
                         subst_term(elab.pool(), elab.tid(), pt_dep, clause_depth, &solved)
                     };
                     (resolved != TermId::ANY_TYPE).then_some(resolved)
@@ -17331,7 +17407,7 @@ fn finish_decl_call_with_positionals(
                                     return Ok((res_e, res_ty));
                                 }
                             } else if is_collector_candidate && !use_comptime_collector {
-                                let mut var_carried_env: SmallVec<[OwnedExprId; 4]> =
+                                let mut raw_carried_env: SmallVec<[OwnedExprId; 4]> =
                                     SmallVec::new();
                                 if let Some(param_ty_e) = match &csig.params[v_idx].ty.kind {
                                     crate::hir_repr::OwnedTyParamKind::Variadic(_, e)
@@ -17345,18 +17421,130 @@ fn finish_decl_call_with_positionals(
                                         elab,
                                         &callee_file,
                                         param_ty_e,
-                                        &mut var_carried_env,
+                                        &mut raw_carried_env,
                                     );
                                 }
-                                let env_file: &OwnedFileHir = if var_carried_env.is_empty() {
-                                    file
-                                } else {
-                                    &callee_file
-                                };
+                                let mut callee_clause_scope: Vec<(
+                                    fcu::SymId,
+                                    Option<(u32, u32)>,
+                                    TermId,
+                                    TermId,
+                                )> = Vec::new();
+                                if !raw_carried_env.is_empty() && !type_param_decls.is_empty() {
+                                    let mut solved_clause_terms: SmallVec<[TermId; 8]> =
+                                        SmallVec::with_capacity(type_param_decls.len());
+                                    for (idx, &m_id) in clause_metas.iter().enumerate() {
+                                        let pd = type_param_decls[idx];
+                                        let term = freeze_type_ref(
+                                            &elab.inf,
+                                            elab.pool(),
+                                            elab.tid(),
+                                            m_id,
+                                        )
+                                        .ok()
+                                        .map(|tr| tr.core)
+                                        .filter(|&t| t != TermId::ANY_TYPE)
+                                        .unwrap_or_else(|| {
+                                            if pd.default_val != TermId::ANY_TYPE {
+                                                subst_term(
+                                                    elab.pool(),
+                                                    elab.tid(),
+                                                    pd.default_val,
+                                                    0,
+                                                    &solved_clause_terms,
+                                                )
+                                            } else {
+                                                TermId::ANY_TYPE
+                                            }
+                                        });
+                                        solved_clause_terms.push(term);
+                                        if term != TermId::ANY_TYPE
+                                            && let Some(sym) = pd.name.get()
+                                        {
+                                            let sname = elab.pool().sym_str(sym);
+                                            let did = csig
+                                                .clause_params
+                                                .iter()
+                                                .find(|cp| cp.name == sname)
+                                                .and_then(|cp| cp.def_id);
+                                            callee_clause_scope.push((sym, did, term, pd.domain));
+                                        }
+                                    }
+                                }
+                                let mut var_carried_env: SmallVec<[CarriedEnvArg<'_>; 4]> =
+                                    SmallVec::new();
+                                for dep_e in raw_carried_env {
+                                    let mut cur_e = dep_e;
+                                    let mut resolved: Option<CarriedEnvArg<'_>> = None;
+                                    for _ in 0..=csig.clause_params.len() {
+                                        let OwnedExprKind::ResolvedClauseParam(pname, _) =
+                                            &callee_file.expr(cur_e).kind
+                                        else {
+                                            resolved = Some(CarriedEnvArg::Callee {
+                                                callee_decl: decl,
+                                                file: &callee_file,
+                                                expr: cur_e,
+                                                clause_scope: &callee_clause_scope,
+                                            });
+                                            break;
+                                        };
+                                        if let Some(&(_, caller_expr, _)) = named_args
+                                            .iter()
+                                            .find(|&&(n, _, prop)| !prop && n == pname.as_str())
+                                        {
+                                            resolved =
+                                                Some(CarriedEnvArg::Caller(file, caller_expr));
+                                            break;
+                                        }
+                                        let pname_sym = elab.intern_sym(pname);
+                                        let matched_ci = type_param_decls.iter().position(|pd| {
+                                            pd.name == fcu::OptSymId::some(pname_sym)
+                                        });
+                                        if let Some(ci) = matched_ci
+                                            && let Some(&caller_expr) = ci
+                                                .checked_sub(prefix)
+                                                .and_then(|i| explicit_positional.get(i))
+                                        {
+                                            resolved =
+                                                Some(CarriedEnvArg::Caller(file, caller_expr));
+                                            break;
+                                        }
+                                        if let Some(cp) =
+                                            csig.clause_params.iter().find(|cp| cp.name == *pname)
+                                            && let crate::hir_repr::OwnedClauseParamKind::Optional(
+                                                _,
+                                                def_expr,
+                                            ) = cp.kind
+                                            && !def_expr.is_none()
+                                        {
+                                            cur_e = def_expr;
+                                            continue;
+                                        }
+                                        if let Some(ci) = matched_ci
+                                            && ci < prefix
+                                        {
+                                            let rt_ord = type_param_decls[..ci]
+                                                .iter()
+                                                .filter(|pd| pd.sort == Sort::Runtime)
+                                                .count();
+                                            if let Some(&entry) = carried_env_hir.get(rt_ord) {
+                                                resolved = Some(entry);
+                                                break;
+                                            }
+                                        }
+                                        // Omitted callee quote param with no caller binding and
+                                        // no HIR default expression: never evaluate callee's
+                                        // `ResolvedClauseParam` in caller scope.
+                                        break;
+                                    }
+                                    if let Some(entry) = resolved {
+                                        var_carried_env.push(entry);
+                                    }
+                                }
                                 if let Some(collected) = invoke_runtime_variadic_collector(
                                     exec,
                                     elab,
-                                    env_file,
+                                    file,
                                     target_ty,
                                     &var_carried_env,
                                     tup_e,
@@ -17371,7 +17559,7 @@ fn finish_decl_call_with_positionals(
                                 if let Some((res_e, res_ty)) = invoke_runtime_variadic_collector(
                                     exec,
                                     elab,
-                                    env_file,
+                                    file,
                                     target_ty,
                                     &var_carried_env,
                                     tup_e,
@@ -19122,22 +19310,21 @@ fn finish_decl_call_with_positionals(
                 || mono_args
                     .first()
                     .is_some_and(|&a| term_contains_hole(elab.pool(), a, 0))));
-    let mut effective_carried_env_hir: SmallVec<[OwnedExprId; 4]> =
+    let mut effective_carried_env_hir: SmallVec<[CarriedEnvArg<'_>; 4]> =
         carried_env_hir.iter().copied().collect();
     for (i, &arg_expr) in positional_hir.iter().enumerate() {
         let param_idx = base_offset + i;
         if callee_param_sorts.get(param_idx) == Some(&Sort::Type) {
-            collect_type_expr_runtime_args(
-                exec,
-                elab,
-                file,
-                arg_expr,
-                &mut effective_carried_env_hir,
-            );
+            let mut extra: SmallVec<[OwnedExprId; 4]> = SmallVec::new();
+            collect_type_expr_runtime_args(exec, elab, file, arg_expr, &mut extra);
+            effective_carried_env_hir
+                .extend(extra.into_iter().map(|e| CarriedEnvArg::Caller(file, e)));
         }
     }
     for &(_name, expr_id, _) in &named_args {
-        collect_type_expr_runtime_args(exec, elab, file, expr_id, &mut effective_carried_env_hir);
+        let mut extra: SmallVec<[OwnedExprId; 4]> = SmallVec::new();
+        collect_type_expr_runtime_args(exec, elab, file, expr_id, &mut extra);
+        effective_carried_env_hir.extend(extra.into_iter().map(|e| CarriedEnvArg::Caller(file, e)));
     }
     let mut final_ret = final_ret;
     let need_carried = self_subj_has_hole
@@ -19154,9 +19341,34 @@ fn finish_decl_call_with_positionals(
         if !effective_carried_env_hir.is_empty() && (env_arg_exprs.is_empty() || self_subj_has_hole)
         {
             let mut result_atoms = SmallVec::<[RuntimeAtom; 4]>::new();
-            for &ce_id in &effective_carried_env_hir {
-                let (val_e, val_ty) = elaborate_expr(exec, elab, file, ce_id, None)?;
-                let dep_tr = extract_runtime_identity_of_expr(elab, file, ce_id, val_e, val_ty)?;
+            for &ce_arg in &effective_carried_env_hir {
+                let (val_e, dep_tr) = match ce_arg {
+                    CarriedEnvArg::Caller(ce_file, ce_id) => {
+                        let (val_e, val_ty) = elaborate_expr(exec, elab, ce_file, ce_id, None)?;
+                        let dep_tr =
+                            extract_runtime_identity_of_expr(elab, ce_file, ce_id, val_e, val_ty)?;
+                        (val_e, dep_tr)
+                    }
+                    CarriedEnvArg::Callee {
+                        callee_decl,
+                        file: ce_file,
+                        expr: ce_id,
+                        clause_scope,
+                    } => {
+                        let (val_e, val_ty) = elaborate_decl_default(
+                            exec,
+                            elab,
+                            callee_decl,
+                            ce_file,
+                            clause_scope.to_vec(),
+                            &[],
+                            ce_id,
+                            None,
+                        )?;
+                        let dep_tr = argument_identity(elab, val_e).unwrap_or(val_ty);
+                        (val_e, dep_tr)
+                    }
+                };
                 if !crate::open_fn::is_default_allocator_term(elab.pt.fcu, dep_tr.core) {
                     carried_exprs.push(val_e);
                     result_atoms.extend(elab.pool().env_atoms(dep_tr.env));
@@ -19458,7 +19670,7 @@ fn invoke_runtime_variadic_collector(
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     target_ty: TermId,
-    carried_env_hir: &[OwnedExprId],
+    carried_env_hir: &[CarriedEnvArg<'_>],
     packed_e: ExprId,
     packed_ty: TypeRef,
     init_name: &str,
@@ -19500,7 +19712,7 @@ fn invoke_runtime_variadic_collector(
                 .is_some_and(|meta| meta.name == init_sym)
         });
     let (init_e, init_ty) = if let Some(im) = init_m {
-        finish_decl_call_full(
+        finish_decl_call_with_carried_env(
             exec,
             elab,
             file,
@@ -19510,6 +19722,7 @@ fn invoke_runtime_variadic_collector(
             &[],
             &[],
             &[],
+            carried_env_hir,
             &[],
             None,
             None,
@@ -19539,13 +19752,14 @@ fn invoke_runtime_variadic_collector(
     let ptr_ty = TypeRef::new(ptr_core, eff_init_ty.env);
     let tmp_local_e = elab.body.emit_local(tmp_loc, eff_init_ty, range);
     let tmp_ref_e = elab.body.emit_address_of(tmp_local_e, ptr_ty, range);
-    let (coll_e, coll_ty) = finish_decl_call_full(
+    let (coll_e, coll_ty) = finish_decl_call_with_carried_env(
         exec,
         elab,
         file,
         coll_m,
         vec![(tmp_ref_e, ptr_ty), (packed_e, packed_ty)],
         &coll_clauses,
+        &[],
         &[],
         &[],
         carried_env_hir,
@@ -34069,14 +34283,15 @@ fn extract_runtime_identity_of_expr(
         .unwrap_or(ty))
 }
 
-fn local_runtime_atoms(
+fn local_runtime_atoms_from_carried(
     elab: &mut UnitElab<'_, '_, '_>,
-    file: &OwnedFileHir,
-    args: &[OwnedExprId],
+    args: &[CarriedEnvArg<'_>],
 ) -> ElabResult<SmallVec<[RuntimeAtom; 4]>> {
     let mut atoms = SmallVec::new();
     for &arg in args {
-        if let Some(loc) = checked_quote_local(elab, file, arg)? {
+        if let CarriedEnvArg::Caller(file, expr_id) = arg
+            && let Some(loc) = checked_quote_local(elab, file, expr_id)?
+        {
             atoms.push(
                 elab.locals
                     .extra(loc)
@@ -34108,7 +34323,10 @@ fn lookup_local_from_expr(
         }
         OwnedExprKind::ResolvedClauseParam(name, _) => {
             let s = elab.intern_sym(name);
-            elab.locals.lookup_name(s)
+            elab.locals.lookup_name(s).filter(|&loc| {
+                let slot = &elab.locals.slots[loc.index()];
+                slot.flags.contains(LocalSlotFlags::ENV_PARAM) || slot.is_comptime()
+            })
         }
         OwnedExprKind::SelfValue => {
             let s = elab.intern_sym("self");

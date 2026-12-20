@@ -3633,6 +3633,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         use_ctx_abort: hdl_exec_ctx.is_some(),
                         enclosing_loops: spec.enclosing_loops.clone(),
                         covered_outer_locals_by_loop: spec.covered_outer_locals_by_loop.clone(),
+                        covered_outer_drops_for_return: spec.covered_outer_drops_for_return.clone(),
                         return_drops_outer_users: true,
                     }
                 });
@@ -4008,6 +4009,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         use_ctx_abort: false,
                         enclosing_loops: spec.enclosing_loops.clone(),
                         covered_outer_locals_by_loop: spec.covered_outer_locals_by_loop.clone(),
+                        covered_outer_drops_for_return: spec.covered_outer_drops_for_return.clone(),
                         return_drops_outer_users: true,
                     }
                 });
@@ -4235,6 +4237,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         use_ctx_abort: false,
                         enclosing_loops: spec.enclosing_loops.clone(),
                         covered_outer_locals_by_loop: spec.covered_outer_locals_by_loop.clone(),
+                        covered_outer_drops_for_return: spec.covered_outer_drops_for_return.clone(),
                         return_drops_outer_users: true,
                     }
                 });
@@ -6737,6 +6740,139 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::Block { stmts, result } => {
                 // Issue 0166: When `lower.rs` attaches verifier drops to a non-local `Break` /
                 // `Continue` inside an outlined effect handler thunk, it emits
+                // `Block { stmts: [..., CleanupScope(Unit, drops, synthetic: false)], result: Return(NONE) }`
+                // inside a direct/capturing effect handler arm: partition arm-local vs outer drops
+                // identically to value-returning `Return(CleanupScope { ... })` so direct handlers
+                // defer caller-covered outer drops until AFTER the inner effectful frame unwinds.
+                if let Some(target) = ctx.early_return_target.clone()
+                    && matches!(ctx.unit.inst_view(result), Some(IirInstView::Return(v)) if v.is_none())
+                    && let Some(&last_stmt) = stmts.last()
+                    && matches!(
+                        ctx.unit.inst_view(last_stmt),
+                        Some(IirInstView::CleanupScope { .. })
+                    )
+                {
+                    let (cs_inner, peeled_scopes) = peel_cleanup_scopes(ctx.unit, last_stmt);
+                    if matches!(ctx.unit.inst_view(cs_inner), Some(IirInstView::Unit))
+                        && peeled_scopes.iter().any(|(syn, _)| !syn)
+                    {
+                        for &s in &stmts[..stmts.len() - 1] {
+                            if ctx.terminated {
+                                break;
+                            }
+                            let _ = self.emit_inst(ctx, s)?;
+                        }
+                        if !ctx.terminated {
+                            let mut already_dropped: smallvec::SmallVec<[LocalIdx; 8]> =
+                                smallvec::SmallVec::new();
+                            let mut now_drops: smallvec::SmallVec<[IirId; 4]> =
+                                smallvec::SmallVec::new();
+                            let mut deferred_outer_drops: smallvec::SmallVec<[IirId; 4]> =
+                                smallvec::SmallVec::new();
+                            let tag_val = if ctx.capturing_resume.is_some() {
+                                for (synthetic, scope_drops) in peeled_scopes.iter().rev() {
+                                    for &d in scope_drops {
+                                        if let Some(loc) = drop_inst_any_local(ctx.unit, d)
+                                            && !already_dropped.contains(&loc)
+                                        {
+                                            already_dropped.push(loc);
+                                        }
+                                        if *synthetic {
+                                            now_drops.push(d);
+                                        } else if let Some((loc, _)) =
+                                            drop_inst_target_key(ctx.unit, d)
+                                        {
+                                            if ctx
+                                                .arm_bound
+                                                .as_ref()
+                                                .is_none_or(|ab| ab.contains(&loc))
+                                            {
+                                                now_drops.push(d);
+                                            } else {
+                                                deferred_outer_drops.push(d);
+                                            }
+                                        } else {
+                                            now_drops.push(d);
+                                        }
+                                    }
+                                }
+                                1 | NONLOCAL_OUTER_DROPS_DONE_BIT
+                            } else if ctx.in_capturing_body {
+                                for (_, scope_drops) in peeled_scopes.iter().rev() {
+                                    for &d in scope_drops {
+                                        if let Some(loc) = drop_inst_any_local(ctx.unit, d)
+                                            && !already_dropped.contains(&loc)
+                                        {
+                                            already_dropped.push(loc);
+                                        }
+                                        now_drops.push(d);
+                                    }
+                                }
+                                1 | NONLOCAL_OUTER_DROPS_DONE_BIT
+                            } else {
+                                let mut deferred_to_caller_any = false;
+                                for (synthetic, scope_drops) in peeled_scopes.iter().rev() {
+                                    for &d in scope_drops {
+                                        if let Some(loc) = drop_inst_any_local(ctx.unit, d)
+                                            && !already_dropped.contains(&loc)
+                                        {
+                                            already_dropped.push(loc);
+                                        }
+                                        if *synthetic {
+                                            now_drops.push(d);
+                                            continue;
+                                        }
+                                        let defer_to_caller = drop_inst_target_key(ctx.unit, d)
+                                            .is_some_and(|key| {
+                                                ctx.arm_bound
+                                                    .as_ref()
+                                                    .is_some_and(|ab| !ab.contains(&key.0))
+                                                    && target
+                                                        .covered_outer_drops_for_return
+                                                        .contains(&key)
+                                            });
+                                        if defer_to_caller {
+                                            deferred_to_caller_any = true;
+                                        } else {
+                                            now_drops.push(d);
+                                        }
+                                    }
+                                }
+                                if deferred_to_caller_any || !target.return_drops_outer_users {
+                                    1
+                                } else {
+                                    1 | NONLOCAL_OUTER_DROPS_DONE_BIT
+                                }
+                            };
+                            let prev_ab = ctx.may_abort_unwind;
+                            let prev_dab = ctx.may_direct_abort_unwind;
+                            let prev_lda = std::mem::take(&mut ctx.active_local_direct_aborts);
+                            ctx.may_abort_unwind = false;
+                            ctx.may_direct_abort_unwind = false;
+                            for d in now_drops {
+                                if ctx.terminated {
+                                    break;
+                                }
+                                let _ = self.emit_inst(ctx, d)?;
+                            }
+                            ctx.may_abort_unwind = prev_ab;
+                            ctx.may_direct_abort_unwind = prev_dab;
+                            ctx.active_local_direct_aborts = prev_lda;
+                            if !ctx.terminated {
+                                self.emit_nonlocal_exit_from_thunk(
+                                    ctx,
+                                    &target,
+                                    tag_val,
+                                    None,
+                                    &deferred_outer_drops,
+                                    &mut already_dropped,
+                                )?;
+                            }
+                        }
+                        ctx.terminated = true;
+                        return Ok(self.sink.const_undef(inst_ty));
+                    }
+                }
                 // `Block { stmts: [..., CleanupScope(Unit, drops, synthetic: false)], result: Break|Continue }`.
                 // Partition arm-local vs outer drops so `PendingCapturingHandler` aborts `k` BEFORE
                 // outer drops run, and `PendingEffectHandler` defers caller-covered outer drops
@@ -7294,6 +7430,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         smallvec::SmallVec::new();
                     let mut deferred_outer_drops: smallvec::SmallVec<[IirId; 4]> =
                         smallvec::SmallVec::new();
+                    let mut deferred_to_caller_any = false;
                     let ret_val_opt = if val.is_some() {
                         if ctx.capturing_resume.is_some()
                             && let Some(IirInstView::CleanupScope {
@@ -7348,6 +7485,72 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 ctx.active_local_direct_aborts = prev_lda;
                             }
                             Some((v, val_term))
+                        } else if ctx.capturing_resume.is_none()
+                            && !ctx.in_capturing_body
+                            && matches!(
+                                ctx.unit.inst_view(val),
+                                Some(IirInstView::CleanupScope { .. })
+                            )
+                        {
+                            // Direct/Async handler arm: peel consecutive `CleanupScope` wrappers
+                            // in inner-to-outer order, run synthetic and arm-local drops inside
+                            // the handler thunk, and defer caller-covered outer-function drops
+                            // (whole-local and partial-field) until AFTER the aborted inner
+                            // effectful computation unwinds so cleanup runs in strict LIFO order.
+                            let (inner_val, peeled_scopes) = peel_cleanup_scopes(ctx.unit, val);
+                            collect_already_dropped_locals(
+                                ctx.unit,
+                                inner_val,
+                                &mut already_dropped,
+                            );
+                            let v = self.emit_inst(ctx, inner_val)?;
+                            let val_term = ctx.unit.tys[inner_val.index()].core;
+                            if !ctx.terminated {
+                                let mut arm_drops: smallvec::SmallVec<[IirId; 4]> =
+                                    smallvec::SmallVec::new();
+                                for (synthetic, scope_drops) in peeled_scopes.iter().rev() {
+                                    for &d in scope_drops {
+                                        if let Some(loc) = drop_inst_any_local(ctx.unit, d)
+                                            && !already_dropped.contains(&loc)
+                                        {
+                                            already_dropped.push(loc);
+                                        }
+                                        if *synthetic {
+                                            arm_drops.push(d);
+                                            continue;
+                                        }
+                                        let defer_to_caller = drop_inst_target_key(ctx.unit, d)
+                                            .is_some_and(|key| {
+                                                ctx.arm_bound
+                                                    .as_ref()
+                                                    .is_some_and(|ab| !ab.contains(&key.0))
+                                                    && target
+                                                        .covered_outer_drops_for_return
+                                                        .contains(&key)
+                                            });
+                                        if defer_to_caller {
+                                            deferred_to_caller_any = true;
+                                        } else {
+                                            arm_drops.push(d);
+                                        }
+                                    }
+                                }
+                                let prev_ab = ctx.may_abort_unwind;
+                                let prev_dab = ctx.may_direct_abort_unwind;
+                                let prev_lda = std::mem::take(&mut ctx.active_local_direct_aborts);
+                                ctx.may_abort_unwind = false;
+                                ctx.may_direct_abort_unwind = false;
+                                for d in arm_drops {
+                                    if ctx.terminated {
+                                        break;
+                                    }
+                                    let _ = self.emit_inst(ctx, d)?;
+                                }
+                                ctx.may_abort_unwind = prev_ab;
+                                ctx.may_direct_abort_unwind = prev_dab;
+                                ctx.active_local_direct_aborts = prev_lda;
+                            }
+                            Some((v, val_term))
                         } else {
                             // Issue 0165: Record all locals already dropped by verifier
                             // `CleanupScope`s wrapping `val` so flushing `active_cleanup_scopes`
@@ -7361,7 +7564,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         None
                     };
                     if !ctx.terminated {
-                        let tag_val = if target.return_drops_outer_users {
+                        let tag_val = if !deferred_to_caller_any && target.return_drops_outer_users
+                        {
                             1 | NONLOCAL_OUTER_DROPS_DONE_BIT
                         } else {
                             1
@@ -10431,6 +10635,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             }
                             covered_outer_locals_by_loop.push(set);
                         }
+                        let mut covered_outer_drops_for_return = FxHashSet::default();
+                        for scope in &ctx.active_cleanup_scopes {
+                            if !scope.synthetic {
+                                for &d in &scope.drops {
+                                    if let Some(key) = drop_inst_target_key(ctx.unit, d) {
+                                        covered_outer_drops_for_return.insert(key);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(outer_nl) = &ctx.early_return_target {
+                            covered_outer_drops_for_return
+                                .extend(outer_nl.covered_outer_drops_for_return.iter().copied());
+                        }
                         (
                             Some(tslot),
                             vslot,
@@ -10440,6 +10658,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 enclosing_ret_term,
                                 enclosing_loops: enclosing_loops.clone(),
                                 covered_outer_locals_by_loop,
+                                covered_outer_drops_for_return,
                             }),
                         )
                     } else {
@@ -15563,14 +15782,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     }
 
     fn extract_partial_drop_target(unit: &IirUnit, ptr_inst: IirId) -> Option<(LocalIdx, u32)> {
-        if let Some(IirInstView::PtrAnonField { pointer, index }) = unit.inst_view(ptr_inst) {
-            if let Some(IirInstView::AddressOf(inner)) = unit.inst_view(pointer) {
-                if let Some(IirInstView::Local(loc)) = unit.inst_view(inner) {
-                    return Some((loc, index));
-                }
-            }
-        }
-        None
+        extract_partial_drop_target_unit(unit, ptr_inst)
     }
 
     fn inst_may_unwind_or_suspend(&self, unit: &IirUnit, root: IirId) -> bool {
@@ -17279,6 +17491,57 @@ fn drop_inst_whole_local(unit: &IirUnit, d: IirId) -> Option<LocalIdx> {
     }
 }
 
+/// Extract `(local, field_idx)` from a partial-field pointer expression
+/// `PtrAnonField(AddressOf(Local(loc)), index)`.
+fn extract_partial_drop_target_unit(unit: &IirUnit, ptr_inst: IirId) -> Option<(LocalIdx, u32)> {
+    if let Some(IirInstView::PtrAnonField { pointer, index }) = unit.inst_view(ptr_inst)
+        && let Some(IirInstView::AddressOf(inner)) = unit.inst_view(pointer)
+        && let Some(IirInstView::Local(loc)) = unit.inst_view(inner)
+    {
+        return Some((loc, index));
+    }
+    None
+}
+
+/// Extract a canonical `(local, Option<field_idx>)` key for a drop instruction
+/// (`DropCall`, `DropTraitObject`, `DropCallPtr` on a partial field, or a `ConditionalDrop`
+/// `If { then_br, .. }`).
+fn drop_inst_target_key(unit: &IirUnit, d: IirId) -> Option<(LocalIdx, Option<u32>)> {
+    match unit.inst_view(d)? {
+        IirInstView::DropCall { local, .. } | IirInstView::DropTraitObject { local, .. } => {
+            Some((local, None))
+        }
+        IirInstView::DropCallPtr { ptr, .. } => {
+            extract_partial_drop_target_unit(unit, ptr).map(|(loc, fidx)| (loc, Some(fidx)))
+        }
+        IirInstView::If { then_br, .. } => drop_inst_target_key(unit, then_br),
+        _ => None,
+    }
+}
+
+/// Peel consecutive `CleanupScope` wrappers around `root` (outermost-first in the returned
+/// list) so iterating `.iter().rev()` visits scopes in exact inner-to-outer execution order.
+fn peel_cleanup_scopes(
+    unit: &IirUnit,
+    mut cur: IirId,
+) -> (
+    IirId,
+    smallvec::SmallVec<[(bool, smallvec::SmallVec<[IirId; 4]>); 4]>,
+) {
+    let mut scopes: smallvec::SmallVec<[(bool, smallvec::SmallVec<[IirId; 4]>); 4]> =
+        smallvec::SmallVec::new();
+    while let Some(IirInstView::CleanupScope {
+        body,
+        drops,
+        synthetic,
+    }) = unit.inst_view(cur)
+    {
+        scopes.push((synthetic, drops.into_iter().collect()));
+        cur = body;
+    }
+    (cur, scopes)
+}
+
 /// Collect all locals dropped by any `CleanupScope` directly wrapping `root` (peeling nested
 /// `CleanupScope`s without diving into conditional branches).
 fn collect_already_dropped_locals(
@@ -17526,6 +17789,7 @@ struct NonLocalExitEnvSpec {
     enclosing_ret_term: TermId,
     enclosing_loops: Vec<LocalIdx>,
     covered_outer_locals_by_loop: Vec<FxHashSet<LocalIdx>>,
+    covered_outer_drops_for_return: FxHashSet<(LocalIdx, Option<u32>)>,
 }
 
 struct PendingEffectHandler {
@@ -17612,6 +17876,8 @@ struct NonLocalExitTarget {
     enclosing_loops: Vec<LocalIdx>,
     /// Outer locals covered as whole-local drops by enclosing `active_cleanup_scopes` per loop.
     covered_outer_locals_by_loop: Vec<FxHashSet<LocalIdx>>,
+    /// Outer drops (whole-local or partial-field) covered by enclosing `active_cleanup_scopes` on return.
+    covered_outer_drops_for_return: FxHashSet<(LocalIdx, Option<u32>)>,
     /// Whether `Return` inside this thunk drops outer user locals (`true` for Capturing
     /// handler/body, `false` for Direct/Async handler where `effect_handler_min_scope_depth`
     /// restricts `Return` drops to arm-local scopes).

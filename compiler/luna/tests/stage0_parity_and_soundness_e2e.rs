@@ -1964,3 +1964,299 @@ pub fn bad(a: ?Tuple<u32, NoEq>, b: ?Tuple<u32, NoEq>) -> bool {
         "expected E2269 for `?Tuple<u32, NoEq> == ?Tuple<u32, NoEq>`, got errs={errs}:\n{diags}"
     );
 }
+
+#[test]
+fn bug14_temp_drop_match_variadic_quote_hygiene_and_direct_effect_lifo() {
+    let dir = TempDir::new("bug14_adv_final3");
+
+    // 1. Non-moving `Copy`/literal pattern match on temporary custom-`Drop` struct
+    //    must pass and drop the temporary AFTER the selected match arm (`resources/014`,
+    //    `docs/resource-management/temporaries.md:112-120`).
+    let temp_drop_ok_src = r#"
+use std.prelude.*;
+
+struct T {
+    id: u64,
+    log: *u64,
+}
+
+impl Drop for T {
+    fn drop(*self) {
+        self.log.*.* = self.log.*.* * 10u64 + self.id.*;
+    }
+}
+
+fn make(id: u64, log: *u64) -> T { T { id: id, log: log } }
+fn mark(log: *u64, n: u64) { log.* = log.* * 10u64 + n; }
+
+pub fn main() -> i32 {
+    var log: u64 = 0u64;
+    do {
+        make(1u64, log.ref) match {
+            { id: 1u64 } => mark(log.ref, 5u64),
+            _ => (),
+        }
+        mark(log.ref, 6u64);
+    }
+    if log == 516u64 { 0 } else { 1 }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(
+            &dir,
+            "temp_drop_match_ok",
+            temp_drop_ok_src,
+            OptimizationLevel::O0
+        ),
+        0
+    );
+
+    // Negative control: moving a non-Copy field out of a temporary custom-`Drop` struct
+    // MUST still be rejected with `E7408`.
+    let temp_drop_bad_src = r#"
+struct Inner { x: u64 }
+impl Drop for Inner { fn drop(*self) {} }
+struct Outer { id: u64, inner: Inner }
+impl Drop for Outer { fn drop(*self) {} }
+
+fn make_outer() -> Outer { Outer { id: 1u64, inner: Inner { x: 2u64 } } }
+
+pub fn bad() -> u64 {
+    make_outer() match {
+        { inner: moved } => moved.x,
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "temp_drop_match_move_bad", temp_drop_bad_src);
+    assert!(
+        errs > 0 && diags.contains("E7408"),
+        "expected E7408 when moving non-Copy field out of temporary custom-Drop struct, got errs={errs}:\n{diags}"
+    );
+
+    // 2. Variadic collector with callee `quote fba: lift *FixedBufferAllocator` called with
+    //    `var fba = ...; take_items<.fba = fba.ref>(...)` must NOT capture caller's mutable
+    //    `var fba`, must drop evaluated affine elements on OOM without running callee (`backend/055`).
+    let variadic_quote_ok_src = r#"
+use std.prelude.*;
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock};
+
+static var TV_DROPS: u64 = 0u64;
+static var CALLEE_RUNS: u32 = 0u32;
+
+struct DropElem {
+    id: u64,
+}
+
+impl Drop for DropElem {
+    fn drop(*self) {
+        unsafe {
+            TV_DROPS = TV_DROPS * 100u64 + self.id.*;
+        }
+    }
+}
+
+fn take_items(...items: Vec<DropElem, .A = FixedBufferAllocator, .allocator = fba>) -> u32
+where
+    quote fba: lift *FixedBufferAllocator,
+{
+    unsafe { CALLEE_RUNS += 1u32; }
+    items.len().as(u32)
+}
+
+fn take_default_items(
+    ...items: Vec<DropElem, .A = A, .allocator = allocator>,
+) -> usize
+where
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- std.mem.Allocator,
+    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+{
+    items.len()
+}
+
+fn call_default_from_custom_quote() -> usize
+where
+    quote allocator: lift *FixedBufferAllocator,
+{
+    take_default_items(DropElem { id: 31u64 }, DropElem { id: 32u64 })! {
+        AllocErr.OutOfMemory => 999usize,
+        AllocErr.InvalidLayout => 998usize,
+    }
+}
+
+pub fn main() -> i32 {
+    unsafe {
+        TV_DROPS = 0u64;
+        CALLEE_RUNS = 0u32;
+    }
+    var tiny_buf: Array<u8, 8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let layout = Layout.new(8u64, 8u64) match { l? => l, null => return 10 };
+    var fba = unsafe {
+        FixedBufferAllocator.from_raw_block(RawBlock.from_raw_parts(builtin.mem.ptr_addr(tiny_buf.ref), layout))
+    };
+    let r = take_items<.fba = fba.ref>(
+        DropElem { id: 11u64 },
+        DropElem { id: 12u64 },
+        DropElem { id: 13u64 },
+    )! {
+        AllocErr.OutOfMemory => 100u32,
+        AllocErr.InvalidLayout => 101u32,
+    };
+    let runs = unsafe { CALLEE_RUNS };
+    let drops = unsafe { TV_DROPS };
+    if r != 100u32 { return 1; }
+    if runs != 0u32 { return 2; }
+    if drops != 111312u64 { return 3; }
+
+    -- Positional quote clause argument must also remap to caller's fba2.ref.
+    unsafe {
+        TV_DROPS = 0u64;
+        CALLEE_RUNS = 0u32;
+    }
+    var tiny_buf2: Array<u8, 8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    var fba2 = unsafe {
+        FixedBufferAllocator.from_raw_block(RawBlock.from_raw_parts(builtin.mem.ptr_addr(tiny_buf2.ref), layout))
+    };
+    let r2 = take_items<fba2.ref>(
+        DropElem { id: 21u64 },
+        DropElem { id: 22u64 },
+        DropElem { id: 23u64 },
+    )! {
+        AllocErr.OutOfMemory => 100u32,
+        AllocErr.InvalidLayout => 101u32,
+    };
+    if r2 != 100u32 { return 4; }
+    if unsafe { CALLEE_RUNS } != 0u32 { return 5; }
+    if unsafe { TV_DROPS } != 212322u64 { return 6; }
+
+    -- Omitted callee quote default must use DefaultAllocator.default, never capturing caller's
+    -- same-named quote .allocator bound to an 8-byte FixedBufferAllocator.
+    let n = call_default_from_custom_quote<.allocator = fba2.ref>();
+    if n != 2usize { return 7; }
+    0
+}
+"#;
+    assert_eq!(
+        build_and_run_case(
+            &dir,
+            "variadic_quote_hygiene_ok",
+            variadic_quote_ok_src,
+            OptimizationLevel::O0
+        ),
+        0
+    );
+
+    // 3. Direct effect handler non-local `return error ...` must unwind inner effectful
+    //    frame (`g_in = 3`) BEFORE outer scopes (`g_out2 = 2`, `g_out1 = 1`) -> `30201` (`resources/148`).
+    let direct_effect_lifo_src = r#"
+use std.prelude.*;
+
+static var EFF_DROPS: u32 = 0u32;
+
+struct ScopeGuard {
+    id: u32,
+}
+
+impl Drop for ScopeGuard {
+    fn drop(*self) {
+        unsafe {
+            EFF_DROPS = EFF_DROPS * 100u32 + self.id.*;
+        }
+    }
+}
+
+enum AbortErr {
+    Halted(u32),
+}
+
+effect check_step(step: u32) -> u32;
+
+fn inner_work() -> #[check_step] u32 {
+    let g_in = ScopeGuard { id: 3u32 };
+    let a = check_step(1u32)#;
+    let b = check_step(2u32)#;
+    a + b
+}
+
+fn outer_run() -> !AbortErr u32 {
+    let g_out1 = ScopeGuard { id: 1u32 };
+    let res = do {
+        let g_out2 = ScopeGuard { id: 2u32 };
+        inner_work()# {
+            check_step(s) => {
+                if s == 2u32 {
+                    return error AbortErr.Halted(99u32);
+                }
+                s * 10u32
+            },
+        }
+    };
+    res
+}
+
+struct GuardPair {
+    a: ScopeGuard,
+    b: ScopeGuard,
+}
+
+fn outer_partial_run() -> !AbortErr u32 {
+    let g_out1 = ScopeGuard { id: 1u32 };
+    let p = GuardPair {
+        a: ScopeGuard { id: 4u32 },
+        b: ScopeGuard { id: 2u32 },
+    };
+    do {
+        let _moved_a = p.a;
+    };
+    inner_work()# {
+        check_step(s) => {
+            if s == 2u32 {
+                return error AbortErr.Halted(77u32);
+            }
+            s * 10u32
+        },
+    }
+}
+
+pub fn main() -> i32 {
+    unsafe { EFF_DROPS = 0u32; }
+    let code = outer_run() match {
+        v! => v,
+        error .Halted(c) => c,
+    };
+    let drops = unsafe { EFF_DROPS };
+    if code != 99u32 { return 1; }
+    if drops != 30201u32 { return 2; }
+
+    -- Outer partially-moved local (DropCallPtr(p.b)) alongside whole-local g_out1 must
+    -- also defer to caller cleanly: exact-once and strict LIFO (4 -> 3 -> 2 -> 1).
+    unsafe { EFF_DROPS = 0u32; }
+    let code2 = outer_partial_run() match {
+        v! => v,
+        error .Halted(c) => c,
+    };
+    let drops2 = unsafe { EFF_DROPS };
+    if code2 != 77u32 { return 3; }
+    if drops2 != 4030201u32 { return 4; }
+    0
+}
+"#;
+    assert_eq!(
+        build_and_run_case(
+            &dir,
+            "direct_effect_return_lifo_ok",
+            direct_effect_lifo_src,
+            OptimizationLevel::O0,
+        ),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(
+            &dir,
+            "direct_effect_return_lifo_ok",
+            direct_effect_lifo_src,
+            OptimizationLevel::O2,
+        ),
+        0
+    );
+}
