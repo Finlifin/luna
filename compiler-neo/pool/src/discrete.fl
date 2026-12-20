@@ -22,7 +22,32 @@ pub struct BitEncoding {
 derive Clone, Copy, Eq, Debug for BitEncoding;
 
 fn low_bits(width: u32) -> u128 {
-    if width == 128u32 { u128.MAX } else { 1u128.wrapping_shl(width) - 1u128 }
+    if width >= 128u32 { u128.MAX } else { 1u128.wrapping_shl(width) - 1u128 }
+}
+
+fn add_u129(acc: Tuple<u128, u128>, d_hi: u128, d_lo: u128) -> Tuple<u128, u128> {
+    let (hi, lo) = acc;
+    let nlo = lo +% d_lo;
+    let carry = if nlo < lo { 1u128 } else { 0u128 };
+    (hi +% d_hi +% carry, nlo)
+}
+
+fn popcount_u128(v: u128) -> u32 {
+    var x = v;
+    var count = 0u32;
+    while x != 0u128 {
+        x = builtin.math.bit_and(x, x - 1u128);
+        count += 1u32;
+    }
+    count
+}
+
+fn cube_is_full(hi: u128, lo: u128, rem_bits: u32) -> bool {
+    if rem_bits >= 128u32 {
+        hi == 1u128 and lo == 0u128
+    } else {
+        hi == 0u128 and lo == 1u128.wrapping_shl(rem_bits)
+    }
 }
 
 fn highest_bit_u128(v: u128) -> u32 {
@@ -139,6 +164,37 @@ impl BitEncoding {
             return self.range_lo == self.range_hi;
         }
         self.mask == low_bits(width)
+    }
+
+    pub fn covered_count_in_cube(
+        self,
+        width: u32,
+        prefix_mask: u128,
+        prefix_val: u128,
+        rem_bits: u32,
+    ) -> Tuple<u128, u128> {
+        let width_mask = low_bits(width);
+        if not self.is_range {
+            let common = builtin.math.bit_and(self.mask, prefix_mask);
+            if builtin.math.bit_and(builtin.math.bit_xor(self.value, prefix_val), common) != 0u128 {
+                return (0u128, 0u128);
+            }
+            let free_domain = builtin.math.bit_and(width_mask, builtin.math.bit_xor(prefix_mask, u128.MAX));
+            let fixed_in_rem = popcount_u128(builtin.math.bit_and(self.mask, free_domain));
+            return (0u128, 0u128) while fixed_in_rem > rem_bits;
+            let free = rem_bits - fixed_in_rem;
+            return (1u128, 0u128) while free >= 128u32;
+            return (0u128, 1u128.wrapping_shl(free));
+        }
+        let low_mask = low_bits(rem_bits);
+        let cube_lo = builtin.math.bit_and(prefix_val, width_mask);
+        let cube_hi = builtin.math.bit_or(cube_lo, low_mask);
+        let ilo = if self.range_lo > cube_lo { self.range_lo } else { cube_lo }
+        let ihi = if self.range_hi < cube_hi { self.range_hi } else { cube_hi }
+        return (0u128, 0u128) while ilo > ihi;
+        let span = ihi - ilo;
+        return (1u128, 0u128) while span == u128.MAX;
+        (0u128, span + 1u128)
     }
 
     fn valid(self, width: u32) -> bool {
@@ -349,6 +405,93 @@ impl EnumRepr {
             value: plane(pool, self.bits, base_off + n, n)?,
             captures: plane(pool, self.bits, base_off + 2usize * n, n)?,
         }
+    }
+
+    pub fn leaf_count(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+    ) -> ?usize where A :- Allocator, quote a: lift *A {
+        return null while self.width == 0u32 or self.width > 128u32;
+        let n = limbs(self.width);
+        let raw_w = pool.extra_word(self.bits, 1usize)?;
+        let tagged = raw_w >= 0x8000_0000u32;
+        let stride = if tagged { 1usize + 3usize * n } else { 3usize * n }
+        let words = pool.extra_slice(self.bits).len_usize();
+        return null while words < 2usize or (words - 2usize) % stride != 0usize;
+        (words - 2usize) / stride
+    }
+
+    fn cube_covered(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        count: usize,
+        prefix_mask: u128,
+        prefix_val: u128,
+        rem_bits: u32,
+    ) -> ?Tuple<u128, u128> where A :- Allocator, quote a: lift *A {
+        var acc = (0u128, 0u128);
+        for i in 0usize..count {
+            let leaf = self.leaf(pool, i)?;
+            let (d_hi, d_lo) = leaf.covered_count_in_cube(self.width, prefix_mask, prefix_val, rem_bits);
+            acc = add_u129(acc, d_hi, d_lo);
+        }
+        acc
+    }
+
+    -- Deterministic MSB-first unused encoding cube `(start, count, sentinel)`
+    -- inside `0..2^width`, preferring the high `1` half so unused upper
+    -- prefixes yield all-1s sentinels (`0xFFFF`, `0xFFFF_FFFF`, `0xFF`).
+    pub fn niche_range_and_sentinel(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+    ) -> ?Tuple<u128, u128, u128> where A :- Allocator, quote a: lift *A {
+        return null while self.exhaustive or self.width == 0u32 or self.width > 128u32;
+        let count = self.leaf_count(pool)?;
+        return null while count == 0usize;
+        let width = self.width;
+        let (root_hi, root_lo) = self.cube_covered(pool, count, 0u128, 0u128, width)?;
+        return null while cube_is_full(root_hi, root_lo, width);
+
+        var prefix_mask = 0u128;
+        var prefix_val = 0u128;
+        var rem_bits = width;
+        while rem_bits > 0u32 {
+            let bit_pos = rem_bits - 1u32;
+            let bit = 1u128.wrapping_shl(bit_pos);
+            let next_mask = builtin.math.bit_or(prefix_mask, bit);
+            let next_rem = rem_bits - 1u32;
+
+            var chosen: ?u128 = null;
+            let candidates = [bit, 0u128];
+            for i in 0usize..2usize {
+                let cand_val = builtin.math.bit_or(prefix_val, candidates[i].*);
+                let (cov_hi, cov_lo) = self.cube_covered(pool, count, next_mask, cand_val, next_rem)?;
+                if cov_hi == 0u128 and cov_lo == 0u128 {
+                    let low_mask = low_bits(next_rem);
+                    let cube_count = if next_rem >= 128u32 {
+                        u128.MAX
+                    } else {
+                        1u128.wrapping_shl(next_rem)
+                    }
+                    return (cand_val, cube_count, builtin.math.bit_or(cand_val, low_mask));
+                }
+                if not cube_is_full(cov_hi, cov_lo, next_rem) and chosen.is_none() {
+                    chosen = cand_val;
+                }
+            }
+            prefix_mask = next_mask;
+            prefix_val = chosen?;
+            rem_bits = next_rem;
+        }
+        null
+    }
+
+    pub fn niche_sentinel(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+    ) -> ?u128 where A :- Allocator, quote a: lift *A {
+        let (_, _, sentinel) = self.niche_range_and_sentinel(pool)?;
+        sentinel
     }
 
     pub fn checked(
@@ -597,4 +740,63 @@ test discrete_range_encodings_check_overlaps_cardinality_and_roundtrip {
                 [slot_core.raw_u32(), 1u32, 1u32, bad_val.raw_u32()].as_slice(),
             );
     std.panic.assert(slot_repr.frozen_word(pool.ref, at_bad).is_none());
+}
+
+test discrete_enum_niche_sentinel_prefers_high_all_ones_and_rejects_exhaustive {
+    var pool = SemanticPool.new();
+
+    -- SlotId: u16 with at: 0..0xFFFF -> sentinel 0xFFFF.
+    var slot = EncodingTable.new(16u32).unwrap();
+    std.panic.assert(slot.append(BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));
+    let slot_repr = slot.freeze(pool.ref, TermId.ty_u16).unwrap();
+    std.panic.assert_eq(slot_repr.niche_sentinel(pool.ref), 0xFFFFu128);
+    let (slot_start, slot_count, slot_sent) = slot_repr.niche_range_and_sentinel(pool.ref).unwrap();
+    std.panic.assert_eq(slot_start, 0xFFFFu128);
+    std.panic.assert_eq(slot_count, 1u128);
+    std.panic.assert_eq(slot_sent, 0xFFFFu128);
+
+    -- NodeId: u32 with at: 0..0xFFFF_FFFF -> sentinel 0xFFFF_FFFF.
+    var node = EncodingTable.new(32u32).unwrap();
+    std.panic.assert(node.append(BitEncoding.range(32u32, 0u128, 0xFFFF_FFFEu128).unwrap()));
+    let node_repr = node.freeze(pool.ref, TermId.ty_u32).unwrap();
+    std.panic.assert_eq(node_repr.niche_sentinel(pool.ref), 0xFFFF_FFFFu128);
+
+    -- XmmReg: u8 with at: 0..16 -> high half 0x80..=0xFF is unused -> sentinel 0xFF.
+    var reg = EncodingTable.new(8u32).unwrap();
+    std.panic.assert(reg.append(BitEncoding.range(8u32, 0u128, 15u128).unwrap()));
+    let reg_repr = reg.freeze(pool.ref, TermId.ty_u8).unwrap();
+    let (reg_start, reg_count, reg_sent) = reg_repr.niche_range_and_sentinel(pool.ref).unwrap();
+    std.panic.assert_eq(reg_start, 0x80u128);
+    std.panic.assert_eq(reg_count, 128u128);
+    std.panic.assert_eq(reg_sent, 0xFFu128);
+
+    -- Non-zero u8 (1..=255) -> only 0 is unused -> sentinel 0.
+    var nz = EncodingTable.new(8u32).unwrap();
+    std.panic.assert(nz.append(BitEncoding.range(8u32, 1u128, 255u128).unwrap()));
+    let nz_repr = nz.freeze(pool.ref, TermId.ty_u8).unwrap();
+    std.panic.assert_eq(nz_repr.niche_sentinel(pool.ref), 0u128);
+
+    -- Bit-pattern cube leaf (high bit 0 covered, high bit 1 unused) -> sentinel 0xFF.
+    var cube = EncodingTable.new(8u32).unwrap();
+    std.panic.assert(cube.append(BitEncoding { mask: 0x80u128, value: 0u128 }));
+    let cube_repr = cube.freeze(pool.ref, TermId.ty_u8).unwrap();
+    std.panic.assert_eq(cube_repr.niche_sentinel(pool.ref), 0xFFu128);
+
+    -- 128-bit domain missing only u128.MAX -> sentinel u128.MAX.
+    var wide = EncodingTable.new(128u32).unwrap();
+    std.panic.assert(wide.append(BitEncoding.range(128u32, 0u128, u128.MAX - 1u128).unwrap()));
+    let wide_repr = wide.freeze(pool.ref, TermId.ty_u128).unwrap();
+    std.panic.assert_eq(wide_repr.niche_sentinel(pool.ref), u128.MAX);
+
+    -- Exhaustive enum -> no niche.
+    var full = EncodingTable.new(16u32).unwrap();
+    std.panic.assert(full.append(BitEncoding.fixed(16u32, 0xFFFFu128).unwrap()));
+    std.panic.assert(full.append(BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));
+    let full_repr = full.freeze(pool.ref, TermId.ty_u16).unwrap();
+    std.panic.assert(full_repr.niche_sentinel(pool.ref).is_none());
+
+    -- Empty table -> no niche.
+    var empty = EncodingTable.new(8u32).unwrap();
+    let empty_repr = empty.freeze(pool.ref, TermId.ty_u8).unwrap();
+    std.panic.assert(empty_repr.niche_sentinel(pool.ref).is_none());
 }

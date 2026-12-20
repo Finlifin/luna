@@ -88,6 +88,7 @@ fn niche_code(niche: NicheKind) -> u32 {
         .non_zero => 2u32,
         .u32_max => 3u32,
         .option_case_custom => 4u32,
+        .discrete_sentinel => 5u32,
     }
 }
 
@@ -558,6 +559,7 @@ impl:decl_access MappedFlimg {
             2u32 => .non_zero,
             3u32 => .u32_max,
             4u32 => .option_case_custom,
+            5u32 => .discrete_sentinel,
             _ => return error FlimgErr.InvalidRecord,
         }
         TypeLayout {

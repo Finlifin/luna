@@ -17,9 +17,18 @@ pub enum NicheKind {
     non_zero,
     u32_max,
     option_case_custom,
+    discrete_sentinel,
 }
 
 derive Clone, Copy, Eq, Debug for NicheKind;
+
+pub struct DiscreteNiche {
+    pub bit_offset: u32,
+    pub bit_width: u32,
+    pub sentinel: u128,
+}
+
+derive Clone, Copy, Eq, Debug for DiscreteNiche;
 
 pub struct TypeLayout {
     pub size: u64,

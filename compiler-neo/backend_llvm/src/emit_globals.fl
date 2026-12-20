@@ -163,13 +163,27 @@ impl:globals FnCtx {
                 let inner = TermId.from_raw(p.data_of(ty)).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let layout = m.layout(inner)!;
                 if tag == RawTermTag.val_opt_none {
-                    let bits = layout.niche match {
-                        .bool_niche => 2u64,
-                        .u32_max => u32.MAX.as(u64),
-                        .option_case_custom => return error LlvmBackendErr.UnsupportedIirOp,
-                        _ => 0u64,
+                    if layout.niche == .discrete_sentinel {
+                        let dn = m.world.*.discrete_niche(inner).ok_or(LlvmBackendErr.VerificationFailed)!;
+                        let pos = at + dn.bit_offset;
+                        out.add(pos, dn.bit_width.min(64u32), dn.sentinel'bitvec[0..64].as(u64))!;
+                        if dn.bit_width > 64u32 {
+                            out
+                                .add(
+                                    pos + 64u32,
+                                    dn.bit_width - 64u32,
+                                    dn.sentinel'bitvec[64..128].as(u64),
+                                )!;
+                        }
+                    } else {
+                        let bits = layout.niche match {
+                            .bool_niche => 2u64,
+                            .u32_max => u32.MAX.as(u64),
+                            .option_case_custom => return error LlvmBackendErr.UnsupportedIirOp,
+                            _ => 0u64,
+                        }
+                        out.add(at, width, bits)!;
                     }
-                    out.add(at, width, bits)!;
                 } else {
                     var offset = at;
                     if layout.niche == .none {
