@@ -26,6 +26,7 @@ use types.{
     VkImageLayout,
     VkImageView,
     VkPipelineStageFlags2,
+    VkStructureType,
     vk_check,
 }
 
@@ -33,6 +34,15 @@ fn check(cond: bool) {
     if not cond {
         builtin.control.runtime_abort();
     }
+}
+
+test sparse_enum_codes_compare_by_value {
+    let format = VkFormat.r8g8b8a8_srgb;
+    check(format.as(u32) == 43u32);
+    check(format == VkFormat.r8g8b8a8_srgb);
+    check(format != VkFormat.b8g8r8a8_srgb);
+    check(VkImageLayout.present_src_khr == VkImageLayout.present_src_khr);
+    check(VkStructureType.submit_info_2 != VkStructureType.dependency_info);
 }
 
 test vk_api_version_packing_and_unpacking {
