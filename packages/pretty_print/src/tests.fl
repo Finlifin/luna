@@ -1,7 +1,7 @@
 use layout.{Doc, Docs, LayoutErr}
 use std.prelude.*;
 
-fn expect(d: *Docs<>, doc: Doc, width: usize, text: str) {
+fn expect(d: *Docs, doc: Doc, width: usize, text: str) {
     let got = d.render(doc, width)! {
         _ => std.process.abort(),
     }
@@ -9,7 +9,7 @@ fn expect(d: *Docs<>, doc: Doc, width: usize, text: str) {
 }
 
 test grouped_sexpr {
-    var d = Docs<>.new();
+    var d = Docs.new();
     let a = d.text("水");
     let b = d.text("x");
     let pair = [a, b];
@@ -21,7 +21,7 @@ test grouped_sexpr {
 }
 
 test suffix_and_line_modes {
-    var d = Docs<>.new();
+    var d = Docs.new();
     let a = d.text("a");
     let b = d.text("b");
     let soft = d.soft_line();
@@ -37,7 +37,7 @@ test suffix_and_line_modes {
 }
 
 test quoted_atom_and_blank_lines {
-    var d = Docs<>.new();
+    var d = Docs.new();
     expect(d.ref, d.quoted("a\n\""), 80usize, "\"a\\n\\\"\"");
     expect(d.ref, d.nest(3usize, d.text("a\n\nb\n")), 1usize, "a\n\n   b\n");
 }
@@ -62,7 +62,7 @@ test document_oom {
 }
 
 test reject_unrepresentable_columns_before_indent_allocation {
-    var d = Docs<>.new();
+    var d = Docs.new();
     let prefix = d.hard_line();
     let doc = d.nest(usize.MAX, d.concat(prefix, d.text("x")));
     std.panic.assert(d.try_render(doc, 10usize) matches error LayoutErr.WidthOverflow);

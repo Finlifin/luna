@@ -6,7 +6,7 @@ fn current(implicit __file__: str) -> str = __file__;
 
 test read_overlay_and_snapshot {
     let path = current();
-    var fs = Vfs<>.new();
+    var fs = Vfs.new();
     let source = fs.read_text(path)! {
         _ => fail(),
     }
@@ -44,7 +44,7 @@ test read_overlay_and_snapshot {
 }
 
 test memory_binary_and_path_errors {
-    var fs = Vfs<>.new(.backing = .memory);
+    var fs = Vfs.new(.backing = .memory);
     std.panic.assert(fs.read(current()) matches error VfsErr.Missing);
     std.panic.assert(fs.set_text("", "invalid") matches error VfsErr.InvalidPath);
     std.panic.assert(fs.set_text("a\x{0}b", "invalid") matches error VfsErr.InvalidPath);
@@ -94,7 +94,7 @@ test overlay_oom {
 }
 
 test disk_read_failure_propagates {
-    var fs = Vfs<>.new();
+    var fs = Vfs.new();
     let name = "/dev/null/not-a-directory";
     std.panic.assert(fs.read(name) matches error std.io.IoErr.Os(_));
     fs.set_text(name, "overlay")! {

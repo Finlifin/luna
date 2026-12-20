@@ -321,11 +321,11 @@ test xchacha20_poly1305_vectors_and_arena_allocator {
     let xcipher = XChaCha20Poly1305.from_bytes(vec_to_arr32(xkey_v.ref));
     let xnonce = vec_to_arr24(xnonce_v.ref);
 
-    var arena = ArenaAllocator<>.new();
-    let sealed = xcipher.ref.seal<.A = ArenaAllocator<>, .allocator = arena.ref>(xnonce, aad.ref.as_slice(), pt.ref.as_slice())! {
+    var arena = ArenaAllocator.new();
+    let sealed = xcipher.ref.seal<.A = ArenaAllocator, .allocator = arena.ref>(xnonce, aad.ref.as_slice(), pt.ref.as_slice())! {
         _ => {
             assumes false;
-            Vec<u8, .A = ArenaAllocator<>, .allocator = arena.ref>.new()
+            Vec<u8, .A = ArenaAllocator, .allocator = arena.ref>.new()
         },
     }
 
@@ -351,10 +351,10 @@ test xchacha20_poly1305_vectors_and_arena_allocator {
     assumes ok_xct;
     assumes ok_xtag;
 
-    let opened = xcipher.ref.open<.A = ArenaAllocator<>, .allocator = arena.ref>(xnonce, aad.ref.as_slice(), ss)! {
+    let opened = xcipher.ref.open<.A = ArenaAllocator, .allocator = arena.ref>(xnonce, aad.ref.as_slice(), ss)! {
         _ => {
             assumes false;
-            Vec<u8, .A = ArenaAllocator<>, .allocator = arena.ref>.new()
+            Vec<u8, .A = ArenaAllocator, .allocator = arena.ref>.new()
         },
     }
     let ok_xpt = ct_eq(opened.ref.as_slice(), pt.ref.as_slice());

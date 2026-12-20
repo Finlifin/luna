@@ -4,7 +4,7 @@ use tree.{EditErr, Rope}
 fn fail() -> NoReturn = std.process.abort();
 
 test scalar_offsets {
-    var rope = Rope<>.from_str("a水😀b");
+    var rope = Rope.from_str("a水😀b");
     std.panic.assert(rope.byte_len() == 9usize and rope.char_len() == 4usize);
     std.panic.assert(rope.byte_to_char(2usize) == null and rope.char_to_byte(2usize).contains(4usize));
     std.panic.assert(rope.insert(3usize, "!") matches error EditErr.NotBoundary);
@@ -32,7 +32,7 @@ test scalar_offsets {
 }
 
 test balanced_edits {
-    var rope = Rope<>.new();
+    var rope = Rope.new();
     for i in 0usize..1024usize {
         rope.insert(0usize, "水")! {
             _ => fail(),
@@ -81,13 +81,13 @@ test rollback {
 }
 
 test multibyte_leaf_boundaries {
-    var text = String<>.new();
+    var text = String.new();
     for i in 0usize..1200usize {
         text.push_str("😀β水")! {
             _ => fail(),
         }
     }
-    var rope = Rope<>.from_str(text.as_str());
+    var rope = Rope.from_str(text.as_str());
     std.panic.assert(rope.height() > 1usize and rope.to_string().equals_str(text.as_str()));
     for i in 0usize..1200usize {
         std.panic.assert(rope.char_to_byte(i * 3usize + 1usize).contains(i * 9usize + 4usize));
@@ -105,7 +105,7 @@ test line_rank_select_and_pool_ownership {
     for _ in 0usize..3200usize {
         text.push_str("水\n");
     }
-    var rope = Rope<>.from_str(text.as_str());
+    var rope = Rope.from_str(text.as_str());
     let old = rope.checkpoint();
     assert(rope.line_count() == 3201usize and rope.line_start(3200usize) == 12800usize);
     assert(rope.line_at(4097usize) == null and rope.line_at(4096usize) == 1024usize);
@@ -115,7 +115,7 @@ test line_rank_select_and_pool_ownership {
     let newer = rope.checkpoint();
     assert(rope.line_count() == 203usize and rope.line_start(2usize) == 8usize);
     assert(rope.restore(old) and rope.line_at(12000usize) == 3000usize);
-    var other = Rope<>.new();
+    var other = Rope.new();
     assert(not other.restore(old));
     assert(rope.restore(newer));
     rope.compact();

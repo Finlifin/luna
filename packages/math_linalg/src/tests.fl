@@ -418,12 +418,12 @@ test matrix_allocator_failure_and_recovery {
 }
 
 test exact_dot_product_scale {
-    let width = BigNat<>.from_u64(2u64).pow(160u32);
+    let width = BigNat.from_u64(2u64).pow(160u32);
     let twice = width.add(width.ref);
-    let scale = BigRational<>.new(width.into_int(), twice.into_int())! {
+    let scale = BigRational.new(width.into_int(), twice.into_int())! {
         _ => std.process.abort(),
     }
-    let half = BigRational<>.from_dec_str("1", "2")! {
+    let half = BigRational.from_dec_str("1", "2")! {
         _ => std.process.abort(),
     }
     std.panic.assert(scale.equals(half.ref));

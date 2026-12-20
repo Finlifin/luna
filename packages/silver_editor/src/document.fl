@@ -71,7 +71,7 @@ struct Revision {
 derive Clone, Copy for Revision;
 
 pub struct Editor {
-    text: Rope<>,
+    text: Rope,
     stops: Vec<Stop>,
     indexed: ?usize = null,
     complete: bool = false,
@@ -96,7 +96,7 @@ impl Editor {
             null => false,
         }
         Editor {
-            text: Rope<>.from_string(text),
+            text: Rope.from_string(text),
             stops: Vec<Stop>.new(),
             crlf: crlf,
             selection: Selection.default(),

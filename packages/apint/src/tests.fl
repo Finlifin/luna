@@ -3,8 +3,8 @@ use num_big.NumericErr;
 use std.prelude.*;
 
 fn fail() -> NoReturn = std.process.abort();
-fn n(width: usize, x: i64) -> APInt<> =
-    APInt<>.from_i64(width, x)! {
+fn n(width: usize, x: i64) -> APInt =
+    APInt.from_i64(width, x)! {
         _ => fail(),
     }
 

@@ -13,7 +13,7 @@ fn expect(ok: bool) {
     }
 }
 
-fn snapshot(actual: *String<>, expected: str) {
+fn snapshot(actual: *String, expected: str) {
     return while actual.equals_str(expected);
     std.io.stderr().write_string(actual)! {
         _ => fail(),
@@ -22,7 +22,7 @@ fn snapshot(actual: *String<>, expected: str) {
 }
 
 test color_output {
-    var out = String<>.new();
+    var out = String.new();
     let text = Paint { text: "hot", fg: .red, bg: Color.rgb(0, 3, 255), mode: .always }
     text.as(Display).fmt(out.ref)! {
         _ => fail(),
@@ -39,7 +39,7 @@ test color_output {
 }
 
 test header_only {
-    let sources = SourceMap<>.new();
+    let sources = SourceMap.new();
     let report = Report { kind: .custom("Lint", .bright_green), code: .number(3usize), message: "dead code", config: Config.new(.color = .always) }
     let output = report.render(sources.ref);
     snapshot(output.ref, "\x{1b}[92m[03] Lint:\x{1b}[0m dead code\n");
@@ -49,7 +49,7 @@ test header_only {
 }
 
 test render_ascii {
-    var sources = SourceMap<>.new();
+    var sources = SourceMap.new();
     let file = sources.add("a.fl", "apple == orange;");
     let labels =
         [Label { file: file, start: 9usize, end: 15usize, message: "orange" }, Label { file: file, start: 0usize, end: 5usize, message: "apple" }];
@@ -68,7 +68,7 @@ test render_ascii {
 }
 
 test crossing_labels_and_priority {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let id = map.add("file", "abcd");
     let labels =
         [
@@ -89,7 +89,7 @@ test crossing_labels_and_priority {
 }
 
 test multiline_and_annotations {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let id = map.add("", "apple\n==\norange");
     let labels = [Label { file: id, start: 0usize, end: 15usize, message: "comparison" }];
     let helps = ["try this", "or\r\nthat"];
@@ -108,7 +108,7 @@ test multiline_and_annotations {
 }
 
 test mixed_files_byte_offsets {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let id = map.add("a.fl", "\t中文a\n");
     let other = map.add("b.fl", "test");
     let labels =
@@ -132,7 +132,7 @@ test mixed_files_byte_offsets {
 }
 
 test empty_source {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let id = map.add("empty", "");
     let labels = [Label { file: id, start: 0usize, end: 0usize, message: "missing" }];
     let report = Report { kind: .failure, message: "end", labels: labels.as_slice(), code: Code.text("E104"), config: Config.new(.color = .never) }
@@ -156,7 +156,7 @@ impl ByteWriter for RejectWriter {
 }
 
 test write_to_custom_sink {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let id = map.add("a", "x");
     let labels = [Label { file: id, start: 0usize, end: 1usize }];
     let report = Report { labels: labels.as_slice(), config: Config.new(.color = .never) }
@@ -166,7 +166,7 @@ test write_to_custom_sink {
         _! => false,
     }
     expect(failed and writer.calls == 1usize);
-    var output = String<>.new();
+    var output = String.new();
     report.write(map.ref, output.ref)! {
         _ => fail(),
     }
@@ -221,7 +221,7 @@ test fixed_allocator {
 }
 
 test label_from_snapshot_span {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let a = map.add("sample", "abc");
     let point? = SourceSpan<map.ref, a>.from_raw(3usize, 0usize) else { fail() }
     let eof? = point.global() else { fail() }
@@ -234,7 +234,7 @@ test label_from_snapshot_span {
 }
 
 test spans_and_recovery {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("file", "水");
     let invalid = Label { file: file, start: 1usize, end: 2usize, message: "bad" }
     expect(not invalid.is_valid(map.ref, .byte));
@@ -263,7 +263,7 @@ test spans_and_recovery {
 }
 
 test reserved_rail_and_color_padding {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let id = map.add("file", "a\nb\nc");
     let labels =
         [
@@ -279,7 +279,7 @@ test reserved_rail_and_color_padding {
 }
 
 test shared_boundary_and_eof {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let id = map.add("file", "\n\n\n");
     let labels = [Label { file: id, start: 0usize, end: 3usize, message: "range" }, Label { file: id, start: 2usize, end: 2usize, message: "point" }];
     let report = Report { labels: labels.as_slice(), config: Config.new(.color = .never) }
@@ -292,7 +292,7 @@ test shared_boundary_and_eof {
 }
 
 test display_offset_and_end_attachment {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("frag", "foo");
     expect(map.set_display_offset(file, 120usize));
     let labels = [Label { file: file, start: 0usize, end: 3usize, message: "here" }];
@@ -302,7 +302,7 @@ test display_offset_and_end_attachment {
 }
 
 test every_ascii_byte_range {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let input = "apple\np\n\nempty\n";
     let id = map.add("frag", input);
     for start in 0usize..=input.len() {

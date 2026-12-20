@@ -76,11 +76,11 @@ test uuid_v7_rfc9562_vector_and_time_ordering {
     check(u.ref.timestamp_ms().contains(0x017F22E279B0u64));
 
     -- Format using custom ArenaAllocator
-    var arena = ArenaAllocator<>.new();
-    let formatted = u.ref.to_string<.A = ArenaAllocator<>, .allocator = arena.ref>()! {
+    var arena = ArenaAllocator.new();
+    let formatted = u.ref.to_string<.A = ArenaAllocator, .allocator = arena.ref>()! {
         _ => {
             check(false);
-            String<.A = ArenaAllocator<>, .allocator = arena.ref>.new()
+            String<.A = ArenaAllocator, .allocator = arena.ref>.new()
         },
     }
     check(formatted.ref.equals_str("017f22e2-79b0-7cc3-98c4-dc0c0c07398f"));

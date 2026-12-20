@@ -6,15 +6,15 @@ use rational.Rational;
 use std.prelude.*;
 
 fn fail() -> NoReturn = std.process.abort();
-fn ratio(n: str, d: str) -> BigRational<> =
-    BigRational<>.from_dec_str(n, d)! {
+fn ratio(n: str, d: str) -> BigRational =
+    BigRational.from_dec_str(n, d)! {
         _ => fail(),
     }
 
 test natural_arithmetic {
-    let two = BigNat<>.from_u64(2u64);
+    let two = BigNat.from_u64(2u64);
     let n = two.pow(200u32);
-    let three = BigNat<>.from_u64(3u64);
+    let three = BigNat.from_u64(3u64);
     let n3 = n.mul(three.ref);
     let (q, r) = n3.div_rem(n.ref)! {
         _ => fail(),
@@ -23,20 +23,20 @@ test natural_arithmetic {
     std.panic.assert(n.bit_len() == 201usize and n.bit(200usize));
     std.panic.assert(n.to_dec_str().equals_str("1606938044258990275541962092341162602522202993782792835301376"));
     std.panic.assert(two.sub(three.ref) matches error NumericErr.DomainError);
-    std.panic.assert(BigNat<>.from_dec_str("-3") matches error NumericErr.DomainError);
-    std.panic.assert(BigNat<>.from_dec_str("1__0") matches error NumericErr.DomainError);
-    std.panic.assert(BigNat<>.from_dec_str("_") matches error NumericErr.DomainError);
+    std.panic.assert(BigNat.from_dec_str("-3") matches error NumericErr.DomainError);
+    std.panic.assert(BigNat.from_dec_str("1__0") matches error NumericErr.DomainError);
+    std.panic.assert(BigNat.from_dec_str("_") matches error NumericErr.DomainError);
 }
 
 test division_borrows_across_limbs {
     -- 2^64 - (2^32 + 1) * (2^32 - 1) = 1.
-    let numerator = BigNat<>.from_u64(2u64).pow(64u32);
-    let divisor = BigNat<>.from_u64(4294967297u64);
+    let numerator = BigNat.from_u64(2u64).pow(64u32);
+    let divisor = BigNat.from_u64(4294967297u64);
     let (quotient, remainder) = numerator.div_rem(divisor.ref)! {
         _ => fail(),
     }
-    let expected = BigNat<>.from_u64(4294967295u64);
-    let one = BigNat<>.from_u64(1u64);
+    let expected = BigNat.from_u64(4294967295u64);
+    let one = BigNat.from_u64(1u64);
     std.panic.assert(quotient.equals(expected.ref));
     std.panic.assert(remainder.equals(one.ref));
 }
@@ -61,11 +61,11 @@ test rational_roundtrip {
     let z = ratio("0", "-8");
     std.panic.assert(z.denominator().bit_len() == 1usize);
     std.panic.assert(a.div(z.ref) matches error NumericErr.DivisionByZero);
-    std.panic.assert(BigRational<>.from_dec_str("1", "0") matches error NumericErr.DivisionByZero);
+    std.panic.assert(BigRational.from_dec_str("1", "0") matches error NumericErr.DivisionByZero);
 }
 
 test signed_words {
-    let n = BigInt<>.from_i64(-4294967297i64)! {
+    let n = BigInt.from_i64(-4294967297i64)! {
         _ => fail(),
     }
     let k = n.try_shl(37usize)! {
