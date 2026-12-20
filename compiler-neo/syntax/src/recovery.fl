@@ -131,6 +131,10 @@ where
             self.eat(.punct_semi);
             return;
         }
+
+        -- Semicolons separate statements and definitions; the final entry
+        -- before a closing '}' or EOF may omit the trailing separator.
+        return while self.eat(.punct_semi) or (self.peek() matches .punct_rbrace or .eof);
         self.peek() match {
             .punct_plus
             or .punct_minus

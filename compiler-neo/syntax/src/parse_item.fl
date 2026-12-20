@@ -317,7 +317,9 @@ where
             }
 
             self.semi()!;
-        } else if info.flags.is_negative and self.eat(.punct_semi) {} else {
+        } else if info.flags.is_negative and self.peek() != TokenKind.punct_lbrace {
+            self.semi()!;
+        } else {
             self.members(tag)!;
         }
         self.finish(cp, tag, .name = key, .header = info)
@@ -326,7 +328,8 @@ where
     fn container(*self, cp: ParseCheckpoint, header: Header, tag: AstTag) -> !AllocErr void {
         let focus = self.tok();
         let key = self.name()!;
-        if tag == AstTag.item_mod and self.eat(.punct_semi) {
+        if tag == AstTag.item_mod and self.peek() != TokenKind.punct_lbrace {
+            self.semi()!;
             return self.finish(cp, .item_mod_stmt, .name = key, .focus = focus, .header = header);
         }
         if tag == AstTag.item_trait and self.eat(.punct_colon_minus) {
