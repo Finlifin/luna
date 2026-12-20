@@ -501,8 +501,13 @@ where
                 let sec = sections.get_ref(i).unwrap();
                 let rel_off = r1_buf.len().as(u32);
                 sec_rel_offs.try_push(rel_off)!;
-                sec_lens.try_push(sec.bytes.len().as(u32))!;
-                push_slice(r1_buf.ref, sec.bytes.as_slice())!;
+                if sec.toc.kind.* matches .bss_zero {
+                    -- SHT_NOBITS: preserve virtual `byte_len` in TOC, emit 0 payload bytes on disk
+                    sec_lens.try_push(sec.toc.byte_len.*)!;
+                } else {
+                    sec_lens.try_push(sec.bytes.len().as(u32))!;
+                    push_slice(r1_buf.ref, sec.bytes.as_slice())!;
+                }
             }
 
             -- Align reloc table to 8B inside Region 1
@@ -1019,6 +1024,11 @@ pub fn decode_flprod_region1(
     var sections = Vec<SectionBlob<>>.new();
     for i in 0usize..tocs.len() {
         let toc = tocs[i].*;
+        if toc.kind matches .bss_zero {
+            -- SHT_NOBITS occupies 0 bytes in Region 1; virtual allocation size lives in `toc.byte_len`
+            sections.try_push(SectionBlob<> { toc: toc, bytes: Vec<u8>.new() })!;
+            continue;
+        }
         let start = toc.payload_rel_off.as(usize);
         let end = start.checked_add(toc.byte_len.as(usize)).ok_or(ProductErr.TruncatedBuffer)!;
         let slice? = region1_buf.slice(start, end) else { return error ProductErr.TruncatedBuffer; }

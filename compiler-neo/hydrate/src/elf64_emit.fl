@@ -84,6 +84,21 @@ pub pure fn align_up(v: u64, align: u64) -> u64 {
     if rem == 0u64 { v } else { v + (align - rem) }
 }
 
+{-
+    Bulk-allocate a zero-initialized byte vector using SIMD/SWAR `set_bytes`
+    instead of element-wise pushing (critical for multi-MiB 10,000-CGU outputs).
+-}
+pub fn alloc_zeroed_bytes(len: usize) -> !AllocErr Vec<u8> {
+    var out = Vec<u8>.try_with_capacity(len)!;
+    if len > 0usize {
+        unsafe {
+            builtin.mem.set_bytes(out.ref.as_addr(), 0u8, len);
+            out.ref.set_len(len);
+        }
+    }
+    out
+}
+
 pub fn write_u16_le_at(buf: Slice<u8>, off: usize, v: u16) -> !ElfErr void {
     return error ElfErr.LayoutOverflow while off + 2usize > buf.len();
     let b = v.to_le_bytes();
@@ -179,7 +194,14 @@ pub fn apply_x86_64_reloc(
                 or s_plus_a > i32.MAX.as(i64);
             write_u32_le_at(buf, patch_off, s_plus_a.as(i32)'bitvec.as(u32))!;
         },
+        kind == R_X86_64_GOT32 => {
+            return error ElfErr.RelocationOverflow while got_slot_vaddr == 0u64;
+            let val = got_slot_vaddr.as(i64) +% addend;
+            return error ElfErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            write_u32_le_at(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
         kind == R_X86_64_GOTPCREL => {
+            return error ElfErr.RelocationOverflow while got_slot_vaddr == 0u64;
             let val = got_slot_vaddr.as(i64) +% addend -% place_vaddr.as(i64);
             return error ElfErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
             write_u32_le_at(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
@@ -188,15 +210,44 @@ pub fn apply_x86_64_reloc(
             let end_off? = patch_off.checked_add(4usize) else { return error ElfErr.LayoutOverflow; }
             return error ElfErr.LayoutOverflow while end_off > buf.len();
 
-            -- Relax `movq sym@GOTPCREL(%rip), %reg` (opcode 0x8B @ patch_off - 2) -> `leaq` (0x8D)
-            if relax_got_local and patch_off >= 2usize and buf[patch_off - 2usize].* == 0x8Bu8 {
-                let rel = s_plus_a -% place_vaddr.as(i64);
-                if rel >= i32.MIN.as(i64) and rel <= i32.MAX.as(i64) {
-                    buf[patch_off - 2usize].* = 0x8Du8;
-                    write_u32_le_at(buf, patch_off, rel.as(i32)'bitvec.as(u32))!;
-                    return;
+            if relax_got_local and sym_vaddr != 0u64 and patch_off >= 2usize {
+                let op0 = buf[patch_off - 2usize].*;
+                let op1 = buf[patch_off - 1usize].*;
+
+                -- 1. Relax `movq sym@GOTPCREL(%rip), %reg` (0x8B) -> `leaq` (0x8D)
+                if op0 == 0x8Bu8 {
+                    let rel = s_plus_a -% place_vaddr.as(i64);
+                    if rel >= i32.MIN.as(i64) and rel <= i32.MAX.as(i64) {
+                        buf[patch_off - 2usize].* = 0x8Du8;
+                        write_u32_le_at(buf, patch_off, rel.as(i32)'bitvec.as(u32))!;
+                        return;
+                    }
+                }
+
+                -- 2. Relax `call *sym@GOTPCREL(%rip)` (FF 15 disp32) -> `addr32 call rel32` (67 E8 rel32)
+                if op0 == 0xFFu8 and op1 == 0x15u8 and addend == -4i64 {
+                    let rel = s_plus_a -% place_vaddr.as(i64);
+                    if rel >= i32.MIN.as(i64) and rel <= i32.MAX.as(i64) {
+                        buf[patch_off - 2usize].* = 0x67u8;
+                        buf[patch_off - 1usize].* = 0xE8u8;
+                        write_u32_le_at(buf, patch_off, rel.as(i32)'bitvec.as(u32))!;
+                        return;
+                    }
+                }
+
+                -- 3. Relax `jmp *sym@GOTPCREL(%rip)` (FF 25 disp32) -> `jmp rel32; nop` (E9 rel32 90)
+                if op0 == 0xFFu8 and op1 == 0x25u8 and addend == -4i64 {
+                    let rel = s_plus_a -% place_vaddr.as(i64) +% 1i64;
+                    if rel >= i32.MIN.as(i64) and rel <= i32.MAX.as(i64) {
+                        buf[patch_off - 2usize].* = 0xE9u8;
+                        write_u32_le_at(buf, patch_off - 1usize, rel.as(i32)'bitvec.as(u32))!;
+                        buf[patch_off + 3usize].* = 0x90u8;
+                        return;
+                    }
                 }
             }
+
+            return error ElfErr.RelocationOverflow while got_slot_vaddr == 0u64;
             let val = got_slot_vaddr.as(i64) +% addend -% place_vaddr.as(i64);
             return error ElfErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
             write_u32_le_at(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
@@ -385,6 +436,7 @@ pub struct Elf64ImageLayout {
     pub data_vaddr: u64,
     pub data_file_off: u64,
     pub data_size: u64,
+    pub bss_vaddr: u64,
     pub bss_size: u64,
     pub symtab_file_off: u64,
     pub symtab_size: u64,
@@ -431,10 +483,11 @@ pub fn compute_elf64_layout(
     let phdr_count: u16 = 5u16;
     let headers_end = EHDR_SIZE.as(u64) + phdr_count.as(u64) * PHDR_SIZE.as(u64);
 
-    -- Build-ID note (48B: namesz=4, descsz=32, type=3, "GNU\0", 32B SHA-256) sits right after PHDRs
+    -- Build-ID note (48B: namesz=4, descsz=32, type=3, "GNU\0", 32B SHA-256) sits right after PHDRs.
+    -- Align `.rodata` to 64B so AVX2 (32B) and AVX-512 (64B) constant tables are always aligned.
     let note_off = align_up(headers_end, 4u64);
     let build_id_payload_off = note_off + 16u64;
-    let rodata_off = align_up(note_off + 48u64, 16u64);
+    let rodata_off = align_up(note_off + 48u64, 64u64);
     let rodata_vaddr = base_vaddr + rodata_off;
     let ro_seg_end = rodata_off + rodata_size;
 
@@ -444,9 +497,14 @@ pub fn compute_elf64_layout(
     let entry_vaddr = text_vaddr + entry_offset_in_text;
     let rx_seg_end = text_off + text_size;
 
-    -- RW segment on next 4 KiB page boundary
+    -- RW segment on next 4 KiB page boundary; align `.bss` to 64B after `.data`
     let data_off = align_up(rx_seg_end, ELF_PAGE_SIZE);
     let data_vaddr = base_vaddr + data_off;
+    let bss_vaddr = if bss_size > 0u64 {
+        align_up(data_vaddr + data_size, 64u64)
+    } else {
+        data_vaddr + data_size
+    }
     let rw_file_end = data_off + data_size;
 
     -- Non-alloc metadata: .symtab, .strtab, .shstrtab, Shdr[]
@@ -474,6 +532,7 @@ pub fn compute_elf64_layout(
         data_vaddr: data_vaddr,
         data_file_off: data_off,
         data_size: data_size,
+        bss_vaddr: bss_vaddr,
         bss_size: bss_size,
         symtab_file_off: symtab_off,
         symtab_size: symtab_size,
@@ -587,7 +646,7 @@ pub fn write_elf64_skeleton(
     let ro_filesz = layout.rodata_file_off + layout.rodata_size;
     let rx_filesz = if layout.text_size == 0u64 { 1u64 } else { layout.text_size }
     let rw_filesz = layout.data_size;
-    let rw_memsz = layout.data_size + layout.bss_size;
+    let rw_memsz = layout.bss_vaddr - layout.data_vaddr + layout.bss_size;
 
     write_phdr_at(image, 64usize, PT_LOAD, PF_R, 0u64, base_vaddr, ro_filesz, ro_filesz, ELF_PAGE_SIZE)!;
     write_phdr_at(
@@ -699,7 +758,7 @@ pub fn write_elf64_skeleton(
         layout.rodata_size,
         0u32,
         0u32,
-        16u64,
+        64u64,
         0u64,
     )!;
     write_shdr_at(
@@ -713,7 +772,7 @@ pub fn write_elf64_skeleton(
         layout.text_size,
         0u32,
         0u32,
-        16u64,
+        64u64,
         0u64,
     )!;
     write_shdr_at(
@@ -727,7 +786,7 @@ pub fn write_elf64_skeleton(
         layout.data_size,
         0u32,
         0u32,
-        16u64,
+        64u64,
         0u64,
     )!;
     write_shdr_at(
@@ -736,12 +795,12 @@ pub fn write_elf64_skeleton(
         40u32,
         SHT_NOBITS,
         builtin.math.bit_or(SHF_ALLOC, SHF_WRITE),
-        layout.data_vaddr + layout.data_size,
+        layout.bss_vaddr,
         layout.data_file_off + layout.data_size,
         layout.bss_size,
         0u32,
         0u32,
-        16u64,
+        64u64,
         0u64,
     )!;
     write_shdr_at(
@@ -817,7 +876,7 @@ pub pure fn verify_zero_flurry_tls(is_flurry_cgu: bool, sec_name: str, reloc_kin
 
 {-
     Atomic file publish (write temp file -> `fsync` -> atomic `rename_str`) using
-    zero-libc `std.platform.linux` syscalls.
+    zero-libc `std.os.linux` syscalls.
 -}
 pub fn atomic_publish_file(
     target_path: str,

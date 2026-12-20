@@ -29,6 +29,7 @@ use mem_ops.{
     fill_slice,
     flurry_memcmp,
     flurry_memcpy,
+    flurry_memcpy_short_64,
     flurry_memmove,
     flurry_memset,
 }
@@ -106,8 +107,17 @@ use start_linux_x86_64.{
     AT_PHNUM,
     AT_RANDOM,
     flurry_rt_entry,
+    flurry_rt_mmap_anon,
+    flurry_rt_munmap_anon,
     flurry_stack_probe_range,
+    flurry_stack_probe_x86_64_bytes,
     flurry_start_stub_bytes,
+    flurry_sys_exit_group_x86_64_bytes,
+    flurry_sys_gettid_x86_64_bytes,
+    flurry_sys_mmap_x86_64_bytes,
+    flurry_sys_mprotect_x86_64_bytes,
+    flurry_sys_munmap_x86_64_bytes,
+    flurry_sys_write_x86_64_bytes,
     parse_initial_stack_words,
 }
 use std.prelude.*;
@@ -587,4 +597,104 @@ test atomics_128_stripe_table {
     std.panic.assert_eq(old, U128Word { lo: 99u64, hi: 7u64 });
     table.store_16(cell.ref, U128Word.zero());
     std.panic.assert_eq(table.load_16(cell.ref), U128Word.zero());
+}
+
+test linux_x86_64_syscall_stubs_and_avx2_memops_boundaries {
+    -- 1. Verify exact zero-libc Linux x86-64 syscall & stack-probe CGU stubs
+    let sw = flurry_sys_write_x86_64_bytes();
+    std.panic.assert_eq(sw.len(), 14usize);
+    std.panic.assert_eq(sw[0usize].*, 0xB8u8); -- mov eax, 1
+    std.panic.assert_eq(sw[1usize].*, 0x01u8);
+    std.panic.assert_eq(sw[5usize].*, 0x0Fu8); -- syscall
+    std.panic.assert_eq(sw[6usize].*, 0x05u8);
+    std.panic.assert_eq(sw[11usize].*, 0x74u8); -- je -13 (EINTR retry)
+    std.panic.assert_eq(sw[12usize].*, 0xF3u8);
+    std.panic.assert_eq(sw[13usize].*, 0xC3u8); -- ret
+
+    let sm = flurry_sys_mmap_x86_64_bytes();
+    std.panic.assert_eq(sm.len(), 11usize);
+    std.panic.assert_eq(sm[0usize].*, 0x49u8); -- mov r10, rcx
+    std.panic.assert_eq(sm[1usize].*, 0x89u8);
+    std.panic.assert_eq(sm[2usize].*, 0xCAu8);
+    std.panic.assert_eq(sm[4usize].*, 0x09u8); -- SYS_mmap
+    std.panic.assert_eq(sm[10usize].*, 0xC3u8);
+
+    let su = flurry_sys_munmap_x86_64_bytes();
+    std.panic.assert_eq(su.len(), 8usize);
+    std.panic.assert_eq(su[1usize].*, 0x0Bu8); -- SYS_munmap
+
+    let sp = flurry_sys_mprotect_x86_64_bytes();
+    std.panic.assert_eq(sp.len(), 8usize);
+    std.panic.assert_eq(sp[1usize].*, 0x0Au8); -- SYS_mprotect
+
+    let se = flurry_sys_exit_group_x86_64_bytes();
+    std.panic.assert_eq(se.len(), 9usize);
+    std.panic.assert_eq(se[1usize].*, 0xE7u8); -- SYS_exit_group
+    std.panic.assert_eq(se[7usize].*, 0x0Fu8); -- ud2
+    std.panic.assert_eq(se[8usize].*, 0x0Bu8);
+
+    let st = flurry_sys_gettid_x86_64_bytes();
+    std.panic.assert_eq(st.len(), 8usize);
+    std.panic.assert_eq(st[1usize].*, 0xBAu8); -- SYS_gettid
+
+    let probe = flurry_stack_probe_x86_64_bytes();
+    std.panic.assert_eq(probe.len(), 42usize);
+    std.panic.assert_eq(probe[41usize].*, 0xC3u8); -- ret
+
+    -- 2. Live zero-libc Linux anon mmap/munmap round-trip using AVX2 memcpy/memset/memcmp
+    let mapped = unsafe { flurry_rt_mmap_anon(8192usize) }
+    std.panic.assert(mapped > 0i64);
+    let base_addr = mapped.as(usize);
+    let _ = unsafe { flurry_memset(base_addr, 0x5Au8, 4096usize) }
+    let _ = unsafe { flurry_memcpy(base_addr + 4096usize, base_addr, 4096usize) }
+    std.panic.assert_eq(unsafe { flurry_memcmp(base_addr, base_addr + 4096usize, 4096usize) }, 0i32);
+    let unmap_rc = unsafe { flurry_rt_munmap_anon(base_addr, 8192usize) }
+    std.panic.assert_eq(unmap_rc, 0i64);
+
+    -- 3. Exhaustive 0..=64B branchless `flurry_memcpy_short_64` sweep
+    var src64 = Vec<u8>.with_capacity(80usize);
+    var dst64 = Vec<u8>.with_capacity(80usize);
+    for i in 0usize..80usize {
+        src64.push(((i * 29usize + 7usize) % 251usize).as(u8));
+        dst64.push(0xFFu8);
+    }
+    let s64_addr = unsafe { src64.as_slice().ptr().addr() }
+    let d64_addr = unsafe { dst64.as_slice().ptr().addr() }
+    for len in 0usize..65usize {
+        let _ = unsafe { flurry_memset(d64_addr, 0xCCu8, 80usize) }
+        unsafe {
+            flurry_memcpy_short_64(d64_addr + 3usize, s64_addr + 5usize, len);
+        }
+        for i in 0usize..len {
+            std.panic.assert_eq(dst64.get(3usize + i).unwrap(), src64.get(5usize + i).unwrap());
+        }
+        std.panic.assert_eq(dst64.get(3usize + len).unwrap(), 0xCCu8);
+    }
+
+    -- 4. Minimal 1-byte overlap shifts across 128B-unrolled `flurry_memmove` boundaries (129, 193, 300)
+    let edge_lens = [129usize, 193usize, 300usize];
+    for e in 0usize..edge_lens.len() {
+        let len = edge_lens[e].*;
+        var buf = Vec<u8>.with_capacity(340usize);
+        for i in 0usize..340usize {
+            buf.push(((i * 41usize + 3usize) % 249usize).as(u8));
+        }
+        var snap = Vec<u8>.with_capacity(len);
+        for i in 0usize..len {
+            snap.push(buf.get(16usize + i).unwrap());
+        }
+        let b_addr = unsafe { buf.as_slice().ptr().addr() }
+
+        -- Backward shift by +1 byte (dst = src + 1)
+        let _ = unsafe { flurry_memmove(b_addr + 17usize, b_addr + 16usize, len) }
+        for i in 0usize..len {
+            std.panic.assert_eq(buf.get(17usize + i).unwrap(), snap.get(i).unwrap());
+        }
+
+        -- Forward shift back by -1 byte (dst = src - 1)
+        let _ = unsafe { flurry_memmove(b_addr + 16usize, b_addr + 17usize, len) }
+        for i in 0usize..len {
+            std.panic.assert_eq(buf.get(16usize + i).unwrap(), snap.get(i).unwrap());
+        }
+    }
 }

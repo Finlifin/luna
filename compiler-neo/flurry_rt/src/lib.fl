@@ -35,6 +35,7 @@ pub use mem_ops.{
     fill_slice,
     flurry_memcmp,
     flurry_memcpy,
+    flurry_memcpy_short_64,
     flurry_memmove,
     flurry_memset,
 }
@@ -133,6 +134,7 @@ pub use start_linux_x86_64.{
     CPU_FEAT_SSSE3,
     DEFAULT_PAGE_SIZE,
     EXIT_CODE_ABORT,
+    LINUX_EINTR,
     STACK_PROBE_STRIDE,
     START_STUB_CALL_RELOC_OFF,
     StartEnv,
@@ -140,12 +142,25 @@ pub use start_linux_x86_64.{
     flurry_cpu_features,
     flurry_page_size,
     flurry_rt_entry,
+    flurry_rt_exit_group,
     flurry_rt_init_from_env,
+    flurry_rt_mmap_anon,
+    flurry_rt_munmap_anon,
+    flurry_rt_write_all,
+    flurry_rt_write_stdout,
+    flurry_rt_write_u64_dec,
     flurry_runtime_abort,
     flurry_set_cpu_features,
     flurry_set_page_size,
     flurry_stack_probe_range,
+    flurry_stack_probe_x86_64_bytes,
     flurry_start_stub_bytes,
+    flurry_sys_exit_group_x86_64_bytes,
+    flurry_sys_gettid_x86_64_bytes,
+    flurry_sys_mmap_x86_64_bytes,
+    flurry_sys_mprotect_x86_64_bytes,
+    flurry_sys_munmap_x86_64_bytes,
+    flurry_sys_write_x86_64_bytes,
     parse_auxv_words,
     parse_initial_stack_words,
 }
@@ -156,11 +171,17 @@ use tests;
     Canonical runtime primitive symbol registry consumed by `luna_pipeline` & `luna_hydrate`
     when lazily pulling `EntryRole.rt_primitive` atomic CGUs.
 -}
-pub const RT_PRIMITIVE_SPECS: Array<RtSymbolSpec, 14usize> =
+pub const RT_PRIMITIVE_SPECS: Array<RtSymbolSpec, 20usize> =
     [
         RtSymbolSpec { name: "_start", min_frame_bytes: 0u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_stack_probe", min_frame_bytes: 0u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_runtime_abort", min_frame_bytes: 16u32, zero_tls: true, cold: true },
+        RtSymbolSpec { name: "flurry_sys_write", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+        RtSymbolSpec { name: "flurry_sys_mmap", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+        RtSymbolSpec { name: "flurry_sys_munmap", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+        RtSymbolSpec { name: "flurry_sys_mprotect", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+        RtSymbolSpec { name: "flurry_sys_exit_group", min_frame_bytes: 0u32, zero_tls: true, cold: true },
+        RtSymbolSpec { name: "flurry_sys_gettid", min_frame_bytes: 0u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_ctx_switch", min_frame_bytes: 64u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_ctx_seed", min_frame_bytes: 0u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_osdc_unwind", min_frame_bytes: 48u32, zero_tls: true, cold: true },

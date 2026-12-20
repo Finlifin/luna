@@ -14,11 +14,18 @@
       - Phase C: Single-pass streaming DWARF via `dwarf_stream.fl`.
 -}
 use dwarf_stream.{DwarfStreamConfig, DwarfStreamStats, stream_dwarf_regions}
-use elf64_emit.{stamp_build_id, write_elf64_skeleton}
+use elf64_emit.{alloc_zeroed_bytes, stamp_build_id, write_elf64_skeleton}
 use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
 use luna_base.{StringPool, deliver_domain_alloc}
-use luna_pipeline.{CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI}
-use path_parallel.{LinkConfig, LinkedElfOutput, compute_global_link_plan, emit_cgu_sections_and_relocs}
+use luna_pipeline.{CguAtomKey, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI}
+use path_parallel.{
+    LinkConfig,
+    LinkedElfOutput,
+    compute_global_link_plan,
+    emit_cgu_sections_and_relocs,
+    sort_indices_by_cgu_key,
+    write_got_entries,
+}
 use product_format.{
     DecodedRegion0,
     decode_flprod_header,
@@ -210,6 +217,7 @@ where
 
     -- ── Phase A: Header-Only Streaming Scan (Region 0 ONLY — 0 payload bytes!) ──
     var decoded_r0 = Vec<DecodedRegion0>.try_with_capacity(n)!;
+    var keys = Vec<CguAtomKey>.try_with_capacity(n)!;
     for i in 0usize..n {
         let src = flprod_sources[i].*;
 
@@ -218,27 +226,12 @@ where
         let r0_len = wire.region0_bytes.as(usize);
         let r0_only? = src.slice(0usize, r0_len) else { return error HydrateErr.CorruptProductFormat; }
         let r0 = decode_flprod_region0(r0_only, strings).use(product_to_hydrate)!;
+        keys.try_push(r0.header.key)!;
         decoded_r0.try_push(r0)!;
     }
 
-    -- Deterministic sort by CguAtomKey (identical to Path 2!)
-    var order = Vec<usize>.try_with_capacity(n)!;
-    for i in 0usize..n {
-        order.try_push(i)!;
-    }
-    for i in 1usize..n {
-        var j = i;
-        while j > 0usize {
-            let a = order.get(j - 1usize).unwrap();
-            let b = order.get(j).unwrap();
-            let ka = decoded_r0.get_ref(a).unwrap().header.key.*;
-            let kb = decoded_r0.get_ref(b).unwrap().header.key.*;
-            break while not (kb.cmp(ka.ref) matches .less);
-            order.set(j - 1usize, b);
-            order.set(j, a);
-            j -= 1usize;
-        }
-    }
+    -- Deterministic O(N log N) sort by CguAtomKey (identical to Path 2!)
+    let order = sort_indices_by_cgu_key(keys.as_slice())!;
 
     var hdr_ptrs = Vec<*CguProductHeader<>>.try_with_capacity(n)!;
     for i in 0usize..n {
@@ -250,10 +243,7 @@ where
 
     -- ── Phase B: Pre-allocate skeleton + Windowed Streaming Relocate & Scatter ──
     let total_bytes = plan.elf_layout.total_file_bytes.as(usize);
-    var image = Vec<u8>.try_with_capacity(total_bytes)!;
-    for _ in 0usize..total_bytes {
-        image.try_push(0u8)!;
-    }
+    var image = alloc_zeroed_bytes(total_bytes)!;
 
     write_elf64_skeleton(
         image.as_slice(),
@@ -264,6 +254,7 @@ where
         plan.shstrtab.as_slice(),
     )
         .use(elf_to_hydrate)!;
+    write_got_entries(image.as_slice(), plan.ref)!;
 
     let budget = StreamBudget.new(cfg.mem_budget_bytes);
     let chunk_cap = cfg.max_chunk_bytes.min(cfg.mem_budget_bytes);

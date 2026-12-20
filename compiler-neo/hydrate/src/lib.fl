@@ -82,6 +82,7 @@ pub use elf64_emit.{
     SHT_STRTAB,
     SHT_SYMTAB,
     align_up,
+    alloc_zeroed_bytes,
     apply_x86_64_reloc,
     atomic_publish_file,
     build_eh_frame_hdr,
@@ -174,6 +175,8 @@ pub use path_parallel.{
     compute_global_link_plan,
     emit_cgu_sections_and_relocs,
     link_path_parallel,
+    sort_indices_by_cgu_key,
+    write_got_entries,
 }
 pub use path_streaming.{
     MemBudgetLease,

@@ -20,11 +20,16 @@ use elf64_emit.{
     EHDR_SIZE,
     EM_X86_64,
     ET_EXEC,
+    PF_R,
+    PF_W,
+    PF_X,
     PHDR_SIZE,
     PT_GNU_STACK,
     PT_INTERP,
     PT_LOAD,
     PT_NOTE,
+    R_X86_64_64,
+    R_X86_64_GOTPCREL,
     R_X86_64_PC32,
     R_X86_64_PLT32,
     R_X86_64_REX_GOTPCRELX,
@@ -1000,4 +1005,500 @@ test stream_budget_linear_lease_hydration_graph_relr_relax_and_wasm {
     std.panic.assert_eq(secs.len(), 2usize);
     std.panic.assert_eq(secs.get(0usize).unwrap().sec_id, WASM_SEC_TYPE);
     std.panic.assert_eq(secs.get(1usize).unwrap().sec_id, WASM_SEC_CODE);
+}
+
+test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
+    var strings = StringPool<>.new();
+
+    -- 1. Verify REX_GOTPCRELX call & jmp relaxations in-place
+    var call_got = [0xFFu8, 0x15u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+    apply_x86_64_reloc(
+        call_got.as_slice(),
+        2usize,
+        R_X86_64_REX_GOTPCRELX,
+        0x402000u64,
+        -4i64,
+        0x401002u64,
+        0x403000u64,
+        0u64,
+        true,
+    )
+        .unwrap();
+    std.panic.assert_eq(call_got[0usize].*, 0x67u8);
+    std.panic.assert_eq(call_got[1usize].*, 0xE8u8);
+    std.panic.assert_eq(read_u32(call_got.as_slice(), 2usize)'bitvec.as(i32), 0x0FFAu32'bitvec.as(i32));
+
+    var jmp_got = [0xFFu8, 0x25u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+    apply_x86_64_reloc(
+        jmp_got.as_slice(),
+        2usize,
+        R_X86_64_REX_GOTPCRELX,
+        0x402000u64,
+        -4i64,
+        0x401002u64,
+        0x403000u64,
+        0u64,
+        true,
+    )
+        .unwrap();
+    std.panic.assert_eq(jmp_got[0usize].*, 0xE9u8);
+    std.panic.assert_eq(jmp_got[5usize].*, 0x90u8);
+    std.panic.assert_eq(read_u32(jmp_got.as_slice(), 1usize)'bitvec.as(i32), 0x0FFBu32'bitvec.as(i32));
+
+    -- 2. Multi-segment executable with `.text` + 64B-aligned `.rodata` + `.data` + `.bss` + real GOT slot
+    -- CGU 1: `_start` calls `main` (R_X86_64_PLT32), exits with `SYS_exit_group`
+    let start_code =
+        [
+            0xE8u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x89u8,
+            0xC7u8,
+            0xB8u8,
+            0xE7u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x0Fu8,
+            0x05u8,
+            0x0Fu8,
+            0x0Bu8,
+        ];
+    let cgu_start =
+        make_native_cgu(
+            strings.ref,
+            1u32,
+            "_start",
+            start_code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            ["main"].as_slice(),
+            [
+                CompactReloc {
+                    section_idx: 0u16,
+                    kind: R_X86_64_PLT32,
+                    _pad0: 0u8,
+                    offset: 1u32,
+                    target: DiskHandle.imported_at(0u32).unwrap(),
+                    addend: -4i32,
+                },
+            ]
+                .as_slice(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+
+    -- CGU 2: `main` referencing `.rodata` (local PC32), `global_data` (GOTPCREL!), and `global_bss` (PC32)
+    --   00: 48 8d 3d 00 00 00 00    lea rdi, [rip + disp32]  (.rodata local sec 1, PC32 @ +3)
+    --   07: 48 8b 05 00 00 00 00    mov rax, [rip + disp32]  (global_data via GOTPCREL @ +10)
+    --   0e: 48 8d 35 00 00 00 00    lea rsi, [rip + disp32]  (global_bss via PC32 @ +17)
+    --   15: 31 c0 c3                xor eax, eax; ret
+    let main_text =
+        [
+            0x48u8,
+            0x8Du8,
+            0x3Du8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x48u8,
+            0x8Bu8,
+            0x05u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x48u8,
+            0x8Du8,
+            0x35u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x31u8,
+            0xC0u8,
+            0xC3u8,
+        ];
+    var rodata_bytes = Vec<u8>.with_capacity(32usize);
+    for i in 0usize..32usize {
+        rodata_bytes.push((0x30usize + i).as(u8));
+    }
+    var main_hdr =
+        CguProductHeader<>
+            .new(make_atom_key(2u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    var main_secs = Vec<SectionBlob<>>.new();
+    var main_t_bytes = Vec<u8>.new();
+    for i in 0usize..main_text.len() {
+        main_t_bytes.push(main_text[i].*);
+    }
+    let main_relocs_arr =
+        [
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_PC32,
+                _pad0: 0u8,
+                offset: 3u32,
+                target: DiskHandle.local_at(1u32).unwrap(),
+                addend: -4i32,
+            },
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_GOTPCREL,
+                _pad0: 0u8,
+                offset: 10u32,
+                target: DiskHandle.imported_at(0u32).unwrap(),
+                addend: -4i32,
+            },
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_PC32,
+                _pad0: 0u8,
+                offset: 17u32,
+                target: DiskHandle.imported_at(1u32).unwrap(),
+                addend: -4i32,
+            },
+        ];
+    var main_relocs = Vec<CompactReloc>.new();
+    for i in 0usize..main_relocs_arr.len() {
+        main_relocs.push(main_relocs_arr[i].*);
+    }
+    let t_toc = SectionToc {
+        kind: SectionKind.text_normal,
+        align_log2: 4u8,
+        icf_flags: SECTION_FLAG_EXECUTABLE,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: main_t_bytes.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: main_relocs.len().as(u32),
+        canonical_content_hash: compute_canonical_section_hash(
+            SectionKind.text_normal,
+            4u8,
+            SECTION_FLAG_EXECUTABLE,
+            main_t_bytes.as_slice(),
+            main_relocs.as_slice(),
+        ),
+    }
+    let ro_toc = SectionToc {
+        kind: SectionKind.rodata,
+        align_log2: 5u8, -- 32B AVX2 table alignment!
+        icf_flags: 0u8,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: rodata_bytes.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: 0u32,
+        canonical_content_hash: compute_canonical_section_hash(
+            SectionKind.rodata,
+            5u8,
+            0u8,
+            rodata_bytes.as_slice(),
+            Slice<CompactReloc>.empty(),
+        ),
+    }
+    main_hdr.section_names.push(strings.intern(".text.main").unwrap());
+    main_hdr.section_names.push(strings.intern(".rodata.tbl").unwrap());
+    main_hdr.section_tocs.push(t_toc);
+    main_hdr.section_tocs.push(ro_toc);
+    main_hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: strings.intern("main").unwrap(),
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: main_t_bytes.len().as(u32),
+                align: 16u32,
+            },
+        );
+    main_hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: strings.intern("ro_tbl").unwrap(),
+                section_idx: 1u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: rodata_bytes.len().as(u32),
+                align: 32u32,
+            },
+        );
+    main_hdr
+        .imports
+        .push(
+            ImportedRef {
+                symbol: strings.intern("global_data").unwrap(),
+                expected_interface: null,
+                is_extern_c: false,
+                is_weak_extern: false,
+            },
+        );
+    main_hdr
+        .imports
+        .push(
+            ImportedRef {
+                symbol: strings.intern("global_bss").unwrap(),
+                expected_interface: null,
+                is_extern_c: false,
+                is_weak_extern: false,
+            },
+        );
+    main_secs.push(SectionBlob<> { toc: t_toc, bytes: main_t_bytes });
+    main_secs.push(SectionBlob<> { toc: ro_toc, bytes: rodata_bytes });
+    let main_prod = CguProduct<> {
+        header: main_hdr,
+        payload: ProductPayload<>
+            .native_sections { sections: main_secs, relocs: main_relocs, debug_bytes: Vec<u8>.new() },
+    }
+    let cgu_main = encode_flprod(main_prod.ref, strings.ref).unwrap();
+
+    -- CGU 3: `.data` holding an 8B `R_X86_64_64` pointer to `ro_tbl` + 128B `.bss` buffer
+    var data_hdr =
+        CguProductHeader<>
+            .new(make_atom_key(3u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    var data_bytes = Vec<u8>.new();
+    for _ in 0usize..8usize {
+        data_bytes.push(0u8);
+    }
+    var data_relocs = Vec<CompactReloc>.new();
+    data_relocs
+        .push(
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_64,
+                _pad0: 0u8,
+                offset: 0u32,
+                target: DiskHandle.imported_at(0u32).unwrap(),
+                addend: 0i32,
+            },
+        );
+    let d_toc = SectionToc {
+        kind: SectionKind.data_rw,
+        align_log2: 3u8,
+        icf_flags: 0u8,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: 8u32,
+        reloc_start: 0u32,
+        reloc_count: 1u32,
+        canonical_content_hash: compute_canonical_section_hash(
+            SectionKind.data_rw,
+            3u8,
+            0u8,
+            data_bytes.as_slice(),
+            data_relocs.as_slice(),
+        ),
+    }
+    let b_toc = SectionToc {
+        kind: SectionKind.bss_zero,
+        align_log2: 6u8, -- 64B cacheline-aligned .bss!
+        icf_flags: 0u8,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: 128u32,
+        reloc_start: 0u32,
+        reloc_count: 0u32,
+        canonical_content_hash: Digest256.ZERO,
+    }
+    data_hdr.section_names.push(strings.intern(".data.g").unwrap());
+    data_hdr.section_names.push(strings.intern(".bss.buf").unwrap());
+    data_hdr.section_tocs.push(d_toc);
+    data_hdr.section_tocs.push(b_toc);
+    data_hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: strings.intern("global_data").unwrap(),
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: 8u32,
+                align: 8u32,
+            },
+        );
+    data_hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: strings.intern("global_bss").unwrap(),
+                section_idx: 1u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: 128u32,
+                align: 64u32,
+            },
+        );
+    data_hdr
+        .imports
+        .push(
+            ImportedRef {
+                symbol: strings.intern("ro_tbl").unwrap(),
+                expected_interface: null,
+                is_extern_c: false,
+                is_weak_extern: false,
+            },
+        );
+    var data_secs = Vec<SectionBlob<>>.new();
+    data_secs.push(SectionBlob<> { toc: d_toc, bytes: data_bytes });
+    data_secs.push(SectionBlob<> { toc: b_toc, bytes: Vec<u8>.new() });
+    let data_prod = CguProduct<> {
+        header: data_hdr,
+        payload: ProductPayload<>
+            .native_sections { sections: data_secs, relocs: data_relocs, debug_bytes: Vec<u8>.new() },
+    }
+    let cgu_data = encode_flprod(data_prod.ref, strings.ref).unwrap();
+
+    var cfg = LinkConfig.default_exec();
+    cfg.emit_got_for_globals = true;
+    let inputs = [cgu_data.as_slice(), cgu_main.as_slice(), cgu_start.as_slice()];
+    let p2 = unwrap_ok(link_path_parallel(inputs.as_slice(), strings.ref, cfg));
+    let scfg = StreamingLinkConfig {
+        link: cfg,
+        mem_budget_bytes: 32768usize,
+        max_chunk_bytes: 4096usize,
+        separate_debug: false,
+    }
+    let p3 = unwrap_ok(link_path_streaming(inputs.as_slice(), strings.ref, scfg));
+
+    -- Bit-for-bit Path 2 == Path 3 on multi-segment + GOT + BSS executable!
+    std.panic.assert_eq(p2.bytes.len(), p3.elf.bytes.len());
+    std.panic.assert_eq(p2.build_id, p3.elf.build_id);
+    for i in 0usize..p2.bytes.len() {
+        std.panic.assert_eq(p2.bytes.get(i).unwrap(), p3.elf.bytes.get(i).unwrap());
+    }
+
+    -- Verify 64B SIMD alignment of .rodata and .bss, and RW PT_LOAD memsz/filesz
+    std.panic.assert_eq(p2.layout.rodata_vaddr % 64u64, 0u64);
+    std.panic.assert_eq(p2.layout.bss_vaddr % 64u64, 0u64);
+    std.panic.assert(p2.layout.bss_vaddr >= p2.layout.data_vaddr + p2.layout.data_size);
+    std.panic.assert_eq(p2.layout.bss_size, 128u64);
+
+    let elf = p2.bytes.as_slice();
+    let rw_filesz = read_u64(elf, 64usize + 112usize + 32usize);
+    let rw_memsz = read_u64(elf, 64usize + 112usize + 40usize);
+    std.panic.assert_eq(rw_filesz, p2.layout.data_size);
+    std.panic.assert_eq(rw_memsz, p2.layout.bss_vaddr - p2.layout.data_vaddr + 128u64);
+
+    -- Verify `R_X86_64_64` in `.data[0..8]` points directly to `.rodata` (`ro_tbl`)
+    let ptr_in_data = read_u64(elf, p2.layout.data_file_off.as(usize));
+    std.panic.assert_eq(ptr_in_data, p2.layout.rodata_vaddr);
+
+    -- Verify `R_X86_64_GOTPCREL` in `main` points into a real `.got` slot holding `global_data` vaddr
+    let main_text_off = p2.layout.text_file_off.as(usize) + 16usize;
+    let got_disp = read_u32(elf, main_text_off + 10usize)'bitvec.as(i32);
+    let got_slot_va = ((p2.layout.text_vaddr + 16u64 + 14u64).as(i64) +% got_disp.as(i64)).as(u64);
+    std.panic.assert(got_slot_va >= p2.layout.data_vaddr + 8u64);
+    std.panic.assert(got_slot_va + 8u64 <= p2.layout.data_vaddr + p2.layout.data_size);
+    let got_slot_file_off = (p2.layout.data_file_off + (got_slot_va - p2.layout.data_vaddr)).as(usize);
+    std.panic.assert_eq(read_u64(elf, got_slot_file_off), p2.layout.data_vaddr);
+
+    -- 3. Multi-CGU O(N log N) scale & multi-window streaming identity test (64 CGUs in reverse order)
+    var scale_bufs = Vec<Vec<u8>>.with_capacity(64usize);
+    let stub16 =
+        [
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0xC3u8,
+        ];
+    var s_idx: usize = 64usize;
+    while s_idx > 1usize {
+        s_idx -= 1usize;
+        let name = std.fmt.format("scale_fn_{}", s_idx);
+        let raw =
+            make_native_cgu(
+                strings.ref,
+                (1000usize + s_idx).as(u32),
+                name.as_str(),
+                stub16.as_slice(),
+                SectionKind.text_normal,
+                SECTION_FLAG_EXECUTABLE,
+                Slice<str>.empty(),
+                Slice<CompactReloc>.empty(),
+                IpraFnSummary.empty(),
+                Slice<u8>.empty(),
+            );
+        scale_bufs.push(raw);
+    }
+    let scale_start_code =
+        [
+            0x31u8,
+            0xFFu8,
+            0xB8u8,
+            0xE7u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x0Fu8,
+            0x05u8,
+            0x0Fu8,
+            0x0Bu8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+        ];
+    let cgu_scale_start =
+        make_native_cgu(
+            strings.ref,
+            1000u32,
+            "_start",
+            scale_start_code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+    scale_bufs.push(cgu_scale_start);
+    var scale_slices = Vec<Slice<u8>>.with_capacity(scale_bufs.len());
+    for i in 0usize..scale_bufs.len() {
+        scale_slices.push(scale_bufs.get_ref(i).unwrap().as_slice());
+    }
+    var scale_cfg = LinkConfig.default_exec();
+    scale_cfg.enable_gc =
+        false; -- keep all 64 CGUs alive to stress O(N log N) sort & multi-window streaming
+    scale_cfg.enable_icf = false;
+    scale_cfg.enable_ipra = false;
+    let sp2 = unwrap_ok(link_path_parallel(scale_slices.as_slice(), strings.ref, scale_cfg));
+    let sp3 =
+        unwrap_ok(
+            link_path_streaming(
+                scale_slices.as_slice(),
+                strings.ref,
+                StreamingLinkConfig {
+                    link: scale_cfg,
+                    mem_budget_bytes: 1024usize,
+                    max_chunk_bytes: 128usize,
+                    separate_debug: false,
+                },
+            ),
+        );
+    std.panic.assert_eq(sp2.live_cgu_count, 64usize);
+    std.panic.assert_eq(sp2.build_id, sp3.elf.build_id);
+    std.panic.assert_eq(sp2.bytes.len(), sp3.elf.bytes.len());
+    std.panic.assert(sp3.windows_processed >= 8usize);
+    std.panic.assert(sp3.peak_payload_bytes <= 1024usize);
 }

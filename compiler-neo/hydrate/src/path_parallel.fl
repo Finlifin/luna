@@ -8,12 +8,14 @@ use elf64_emit.{
     Elf64ImageLayout,
     Elf64SymEntry,
     align_up,
+    alloc_zeroed_bytes,
     apply_x86_64_reloc,
     build_standard_shstrtab,
     compute_elf64_layout,
     stamp_build_id,
     verify_zero_flurry_tls,
     write_elf64_skeleton,
+    write_u64_le_at,
 }
 use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
 use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
@@ -45,6 +47,7 @@ pub struct LinkConfig {
     pub enable_icf: bool = true,
     pub enable_ipra: bool = true,
     pub enable_ext_tsp: bool = true,
+    pub emit_got_for_globals: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for LinkConfig;
@@ -59,6 +62,7 @@ impl LinkConfig {
             enable_icf: true,
             enable_ipra: true,
             enable_ext_tsp: true,
+            emit_got_for_globals: false,
         }
     }
 }
@@ -88,6 +92,8 @@ pub struct GlobalLinkPlan {
     pub cgu_sec_base: Vec<usize>,
     pub symtab: GlobalSymbolTable<>,
     pub sym_vaddrs: Vec<u64>,
+    pub sym_got_vaddrs: Vec<u64>,
+    pub got_entries: Vec<Tuple<u64, u64>>,
     pub cgu_import_sym_ids: Vec<Vec<GlobalSymId>>,
     pub elf_syms: Vec<Elf64SymEntry>,
     pub strtab: Vec<u8>,
@@ -96,6 +102,29 @@ pub struct GlobalLinkPlan {
     pub gc_dead_count: usize,
     pub ipra_saved_bytes: u64,
     pub live_cgu_count: usize,
+}
+
+{-
+    Deterministic O(N log N) ordering of input CGUs by `CguAtomKey` (shared by Path 2
+    and Path 3 so 10,000-CGU linking scales cleanly without O(N^2) sorting).
+-}
+pub fn sort_indices_by_cgu_key(keys: Slice<CguAtomKey>) -> !AllocErr Vec<usize> {
+    let n = keys.len();
+    var order = Vec<usize>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        order.try_push(i)!;
+    }
+    order
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let ka = keys[a.*].*;
+                let kb = keys[b.*].*;
+                let c = ka.cmp(kb.ref);
+                if c matches .equal { a.*.cmp(b) } else { c }
+            },
+        );
+    order
 }
 
 {-
@@ -230,7 +259,7 @@ pub fn compute_global_link_plan(
                 let gid = imp_ids.get(im_i).unwrap();
                 let slot = symtab.slot_ref(gid).unwrap();
                 if slot.winner_cgu() is wc? do {
-                    if slot.winner_rank() >= RANK_STRONG {
+                    if slot.winner_rank() >= RANK_WEAK {
                         let target_gsec =
                             cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
                         if target_gsec < total_secs {
@@ -442,7 +471,8 @@ pub fn compute_global_link_plan(
             }
             continue while not matches_tier;
             let toc = headers[p.cgu_idx].*.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
-            let al = builtin.math.wrapping_shl(1u64, toc.align_log2.as(u32)).max(16u64);
+            let clamped_log2 = if toc.align_log2 > 12u8 { 12u8 } else { toc.align_log2 }
+            let al = builtin.math.wrapping_shl(1u64, clamped_log2.as(u32)).max(16u64);
             text_cursor = align_up(text_cursor, al);
             sec_rel_off.set(gidx, text_cursor);
             text_cursor += p.byte_len.as(u64);
@@ -454,7 +484,8 @@ pub fn compute_global_link_plan(
         let p = placed.get(gidx).unwrap();
         continue while not p.alive or p.leader_sec.index() != gidx;
         let toc = headers[p.cgu_idx].*.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
-        let al = builtin.math.wrapping_shl(1u64, toc.align_log2.as(u32)).max(1u64);
+        let clamped_log2 = if toc.align_log2 > 12u8 { 12u8 } else { toc.align_log2 }
+        let al = builtin.math.wrapping_shl(1u64, clamped_log2.as(u32)).max(1u64);
         p.kind match {
             .rodata or .eh_frame or .flurry_meta or .custom_named => {
                 rodata_cursor = align_up(rodata_cursor, al);
@@ -472,6 +503,29 @@ pub fn compute_global_link_plan(
                 bss_cursor += p.byte_len.as(u64);
             },
             _ => {},
+        }
+    }
+
+    -- Reserve deterministic 8B GOT slots in `.data` for globals when requested or weak/extern-C
+    var sym_got_rel_off = Vec<?u64>.try_with_capacity(symtab.len())!;
+    var got_count: u32 = 0u32;
+    for i in 0usize..symtab.len() {
+        let gid = GlobalSymId.from_index(i).unwrap();
+        let slot = symtab.slot_ref(gid).unwrap();
+        let is_live = live_sym_flags.get(i).unwrap();
+        let needs_got =
+            is_live
+                and (config.emit_got_for_globals
+                    or slot.winner_rank() == RANK_WEAK
+                    or not slot.is_flurry_cgu.*);
+        if needs_got {
+            data_cursor = align_up(data_cursor, 8u64);
+            sym_got_rel_off.try_push(data_cursor)!;
+            slot.got_slot_idx.* = got_count;
+            got_count += 1u32;
+            data_cursor += 8u64;
+        } else {
+            sym_got_rel_off.try_push(null)!;
         }
     }
 
@@ -542,26 +596,24 @@ pub fn compute_global_link_plan(
             or .flurry_meta
             or .custom_named => (elf_layout.rodata_vaddr + rel, elf_layout.rodata_file_off + rel),
             .data_rw => (elf_layout.data_vaddr + rel, elf_layout.data_file_off + rel),
-            .bss_zero =>
-                (
-                    elf_layout.data_vaddr + elf_layout.data_size + rel,
-                    elf_layout.data_file_off + elf_layout.data_size,
-                ),
+            .bss_zero => (elf_layout.bss_vaddr + rel, elf_layout.data_file_off + elf_layout.data_size),
         }
         p.vaddr = va;
         p.file_off = fo;
         placed.set(gidx, p);
     }
 
-    -- Freeze symbol final virtual addresses & populate Elf64SymEntry[]
+    -- Freeze symbol final virtual addresses, GOT entries & populate Elf64SymEntry[]
     var sym_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
+    var sym_got_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
+    var got_entries = Vec<Tuple<u64, u64>>.try_with_capacity(got_count.as(usize))!;
     for i in 0usize..symtab.len() {
         let gid = GlobalSymId.from_index(i).unwrap();
         let slot = symtab.slot_ref(gid).unwrap();
         var va: u64 = 0u64;
         var shndx: u16 = 0u16; -- SHN_UNDEF for unresolved weak symbols; overwritten below when defined
         if slot.winner_cgu() is wc? do {
-            if slot.winner_rank() >= RANK_STRONG {
+            if slot.winner_rank() >= RANK_WEAK {
                 let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
                 if gidx < total_secs {
                     let p = placed.get(gidx).unwrap();
@@ -577,6 +629,14 @@ pub fn compute_global_link_plan(
         }
         slot.final_vaddr.* = va;
         sym_vaddrs.try_push(va)!;
+        if sym_got_rel_off.get(i).unwrap() is rel_off? do {
+            let got_va = elf_layout.data_vaddr + rel_off;
+            let got_fo = elf_layout.data_file_off + rel_off;
+            sym_got_vaddrs.try_push(got_va)!;
+            got_entries.try_push((got_fo, va))!;
+        } else {
+            sym_got_vaddrs.try_push(0u64)!;
+        }
         let info = if shndx == 3u16 { 0x12u8 } else { 0x11u8 } -- STB_GLOBAL | STT_FUNC / STT_OBJECT
         elf_syms
             .try_push(
@@ -614,6 +674,8 @@ pub fn compute_global_link_plan(
         cgu_sec_base: cgu_sec_base,
         symtab: symtab,
         sym_vaddrs: sym_vaddrs,
+        sym_got_vaddrs: sym_got_vaddrs,
+        got_entries: got_entries,
         cgu_import_sym_ids: cgu_import_sym_ids,
         elf_syms: elf_syms,
         strtab: strtab,
@@ -636,6 +698,17 @@ pub struct LinkedElfOutput {
 }
 
 {-
+    Populate allocated 8-byte GOT entries inside `.data` with resolved symbol virtual addresses.
+    Shared by Path 2 and Path 3 to preserve bit-for-bit determinism.
+-}
+pub fn write_got_entries(out_image: Slice<u8>, plan: *GlobalLinkPlan) -> !HydrateErr void {
+    for i in 0usize..plan.got_entries.len() {
+        let (file_off, sym_va) = plan.got_entries.get(i).unwrap();
+        write_u64_le_at(out_image, file_off.as(usize), sym_va).use(elf_to_hydrate)!;
+    }
+}
+
+{-
     Helper: emit and relocate one CGU's native sections into disjoint slices of `out_image`.
     Shared between Path 2 and Path 3 to guarantee 100% identical bytes at every offset!
 -}
@@ -648,19 +721,30 @@ pub fn emit_cgu_sections_and_relocs(
     relocs: Slice<CompactReloc>,
 ) -> !HydrateErr void {
     let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
+    let img_base = unsafe { out_image.ptr().addr() }
+    let img_len = out_image.len();
 
-    -- Copy each alive canonical-leader section into its disjoint output interval
+    -- Copy each alive canonical-leader section into its disjoint output interval via SIMD/SWAR bulk copy
     for s in 0usize..sections.len() {
         let gidx = sec_base + s;
         let p = plan.placed_sections.get(gidx).unwrap();
         continue while not p.alive or p.leader_sec.index() != gidx;
         continue while p.kind matches .bss_zero;
         let src = sections[s].*.as_slice();
+        let copy_len = src.len();
+        continue while copy_len == 0usize;
+        return error HydrateErr.CorruptProductFormat while copy_len > p.byte_len.as(usize);
         let dst_off = p.file_off.as(usize);
-        for b in 0usize..src.len() {
-            if dst_off + b < out_image.len() {
-                out_image[dst_off + b].* = src[b].*;
-            }
+        let dst_end? = dst_off.checked_add(copy_len) else { return error HydrateErr.RelocationOverflow; }
+        return error HydrateErr.RelocationOverflow while dst_end > img_len;
+        unsafe {
+            builtin
+                .mem
+                .copy_bytes_nonoverlapping(
+                    builtin.math.wrapping_add(img_base, dst_off),
+                    src.ptr().addr(),
+                    copy_len,
+                );
         }
     }
 
@@ -674,27 +758,32 @@ pub fn emit_cgu_sections_and_relocs(
         let p = plan.placed_sections.get(gidx).unwrap();
         continue while not p.alive or p.leader_sec.index() != gidx;
 
-        let target_vaddr = rel.target match {
+        let (target_vaddr, got_vaddr) = rel.target match {
             .local { index } => {
                 let tgt_gidx = sec_base + index.as(usize);
                 if tgt_gidx < plan.placed_sections.len() {
-                    plan.placed_sections.get(tgt_gidx).unwrap().vaddr
+                    (plan.placed_sections.get(tgt_gidx).unwrap().vaddr, 0u64)
                 } else {
-                    0u64
+                    (0u64, 0u64)
                 }
             },
             .imported { index } => {
                 let imp_idx = index.as(usize);
                 if imp_idx < imp_ids.len() {
                     let gid = imp_ids.get(imp_idx).unwrap();
-                    plan.sym_vaddrs.get(gid.index()).unwrap()
+                    (
+                        plan.sym_vaddrs.get(gid.index()).unwrap(),
+                        plan.sym_got_vaddrs.get(gid.index()).unwrap(),
+                    )
                 } else {
-                    0u64
+                    (0u64, 0u64)
                 }
             },
         }
 
-        let patch_off = p.file_off.as(usize) + rel.offset.as(usize);
+        let patch_off? = p.file_off.as(usize).checked_add(rel.offset.as(usize)) else {
+            return error HydrateErr.RelocationOverflow;
+        }
         let place_vaddr = p.vaddr + rel.offset.as(u64);
         apply_x86_64_reloc(
             out_image,
@@ -703,7 +792,7 @@ pub fn emit_cgu_sections_and_relocs(
             target_vaddr,
             rel.addend.as(i64),
             place_vaddr,
-            0u64,
+            got_vaddr,
             0u64,
             true,
         )
@@ -714,7 +803,7 @@ pub fn emit_cgu_sections_and_relocs(
 {-
     Path 2 (`mold` + `Propeller` full in-memory linking over encoded `.flprod` buffers).
     Decodes all `.flprod` images in memory, runs Phase A planning, emits ELF64 skeleton +
-    all disjoint section payloads & relocations, and stamps deterministic Merkle Build-ID.
+    GOT entries + all disjoint section payloads & relocations, and stamps deterministic Merkle Build-ID.
 -}
 pub fn link_path_parallel(
     flprod_buffers: Slice<Slice<u8>>,
@@ -731,29 +820,15 @@ where
 {
     let n = flprod_buffers.len();
     var products = Vec<CguProduct<>>.try_with_capacity(n)!;
+    var keys = Vec<CguAtomKey>.try_with_capacity(n)!;
     for i in 0usize..n {
         let p = decode_flprod_full(flprod_buffers[i].*, strings).use(product_to_hydrate)!;
+        keys.try_push(p.header.key)!;
         products.try_push(p)!;
     }
 
-    -- Sort indices deterministically by CguAtomKey so output is independent of input discovery order
-    var order = Vec<usize>.try_with_capacity(n)!;
-    for i in 0usize..n {
-        order.try_push(i)!;
-    }
-    for i in 1usize..n {
-        var j = i;
-        while j > 0usize {
-            let a = order.get(j - 1usize).unwrap();
-            let b = order.get(j).unwrap();
-            let ka = products.get_ref(a).unwrap().header.key.*;
-            let kb = products.get_ref(b).unwrap().header.key.*;
-            break while not (kb.cmp(ka.ref) matches .less);
-            order.set(j - 1usize, b);
-            order.set(j, a);
-            j -= 1usize;
-        }
-    }
+    -- Sort indices deterministically in O(N log N) by CguAtomKey so output is input-order independent
+    let order = sort_indices_by_cgu_key(keys.as_slice())!;
 
     var hdr_ptrs = Vec<*CguProductHeader<>>.try_with_capacity(n)!;
     for i in 0usize..n {
@@ -763,10 +838,7 @@ where
 
     let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, config)!;
     let total_bytes = plan.elf_layout.total_file_bytes.as(usize);
-    var image = Vec<u8>.try_with_capacity(total_bytes)!;
-    for _ in 0usize..total_bytes {
-        image.try_push(0u8)!;
-    }
+    var image = alloc_zeroed_bytes(total_bytes)!;
 
     write_elf64_skeleton(
         image.as_slice(),
@@ -777,6 +849,7 @@ where
         plan.shstrtab.as_slice(),
     )
         .use(elf_to_hydrate)!;
+    write_got_entries(image.as_slice(), plan.ref)!;
 
     for sorted_i in 0usize..n {
         let orig_i = order.get(sorted_i).unwrap();
