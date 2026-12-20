@@ -17,10 +17,10 @@ pub fn main() -> i32 {
     let symbols = ["weighted"];
     let members = [Entry.new("weighted.o", member.bytes(), symbols.as_slice())];
     let output = Array<u8, 8192>.from_repeat(0u8);
-    let buffer = output.as_slice();
-    let size = write_into(buffer, members.as_slice())! {
+    let size = write_into(output.as_slice(), members.as_slice())! {
         _ => return 6i32,
     }
+    let buffer = output.as_slice();
     let archive? = buffer.slice(0usize, size) else { return 7i32; }
     std.fs.write_slice("target/libweighted.a", archive)! {
         _ => return 8i32,
