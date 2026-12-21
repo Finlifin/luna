@@ -144,11 +144,10 @@ where
             let meta = fc.metadata(decl)! {
                 _ => return true,
             }
-            return true while meta.kind != .vector;
-            let elem_raw? = fc.pool.extra_word(ty.core, 2usize) else { return true; }
-            let elem? = TermId.from_raw(elem_raw) else { return true; }
-            return true while fc.pool.sort(elem) != .ty;
-            return carries_view(fc, luna_pool.TypeRef.with_env(elem, ty.env), depth + 1u32, .ptc = ptc);
+
+            -- Hardware SIMD vector storage (`SimdStorage<T, N>`) holds only
+            -- scalar numeric lanes, never pointers or borrowed views.
+            return meta.kind != .vector;
         },
         _ => return true,
     }

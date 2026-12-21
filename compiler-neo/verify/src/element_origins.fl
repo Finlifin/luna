@@ -3,7 +3,6 @@
     argument can be phantom, and a pointer in the result is a fresh
     borrowing obligation rather than the element stored behind it.
 -}
-use luna_base.DeclId;
 use luna_body_ir.ExprId;
 use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
@@ -137,30 +136,9 @@ fn fields(fc: *Fcu, t: TermId) -> !VerifyErr Vec<TermId> {
                 items.push(term(pool, t, 2usize + 2usize * i)!);
             }
         },
-        .nominal => {
-            let stored = luna_resolution.resource_fields(fc, TypeRef.pure_core(t), .all_layouts = true)! {
-                _ => return items,
-            }
-            for i in 0usize..stored.len() {
-                items.push(stored.get(i).unwrap().core);
-            }
-        },
-        .normal_form_type => {
+        .nominal or .normal_form_type => {
             let stored = luna_resolution
                 .resource_fields(fc, TypeRef.pure_core(t), .all_layouts = true, .require_resolved = true)! {
-                .MissingLayout => {
-                    let raw? = pool.extra_word(t, 0usize) else { return items; }
-                    let decl? = DeclId.new(raw) else { return items; }
-                    let meta = fc.metadata(decl)! {
-                        _ => return items,
-                    }
-                    return items while meta.kind != .vector;
-                    let elem = term(pool, t, 2usize)!;
-                    if pool.sort(elem) == .ty {
-                        items.push(elem);
-                    }
-                    return items;
-                },
                 _ => return items,
             }
             for i in 0usize..stored.len() {

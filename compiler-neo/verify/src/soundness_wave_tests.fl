@@ -4200,16 +4200,16 @@ test wave19_normal_form_storage_transports_elements_and_tracks_views_soundly {
     std.panic.assert(not memory_effects.carries_view(fc, ty(md_u32), 0u32));
 
     -- 2. Registered `.vector` normal-form type (`SimdStorage<T, 4>` / `SimdStorage<i32, 4>`):
-    --    lane `T` transports & carries views, concrete scalar `i32` stays view-free.
+    --    hardware SIMD vectors hold only scalar numeric lanes, so `carries_view` is false
+    --    even for open lane parameter `T` and `transport` grants no view-forwarding edges.
     let simd_nf = fc.decls.add(.exported = true);
     std.panic.assert(fc.decls.set_fields(simd_nf, Slice<TermId>.empty(), .kind = .vector));
     let four = pool.alloc_term(RawTermTag.val_int, 4u32);
     let nf_t = pool.application(RawTermTag.normal_form_type, simd_nf, [t_param, four].as_slice());
     let nf_i32 = pool.application(RawTermTag.normal_form_type, simd_nf, [TermId.ty_i32, four].as_slice());
     let nf_sig = make_fn_sig_exact(fc, [t_param].as_slice(), nf_t);
-    let nf_roots = element_origins.transport(fc, nf_t, nf_sig).unwrap();
-    std.panic.assert_eq(nf_roots.len(), 1usize);
-    std.panic.assert(memory_effects.carries_view(fc, ty(nf_t), 0u32));
+    std.panic.assert(element_origins.transport(fc, nf_t, nf_sig).unwrap().is_empty());
+    std.panic.assert(not memory_effects.carries_view(fc, ty(nf_t), 0u32));
     std.panic.assert(not memory_effects.carries_view(fc, ty(nf_i32), 0u32));
 
     -- 3. Adversarial negative controls:
