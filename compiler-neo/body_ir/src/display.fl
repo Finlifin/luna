@@ -401,8 +401,15 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         *self,
         pool: *SemanticPool<.A = P, .allocator = pa>,
     ) -> !DecideAllocErr(alloc) void where P :- Allocator, quote pa: lift *P {
-        self.begin("exprs")!;
         let n_exprs = self.body.*.expr_count();
+        var expr_tags = Vec<?u8, .A = A, .allocator = alloc>.new();
+        for i in 0usize..n_exprs {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            let ty = self.body.*.ty_of(id).unwrap();
+            let tag_code: ?u8 = if pool.contains(ty.core) { pool.tag_of(ty.core).code() } else { null }
+            expr_tags.push(tag_code)!;
+        }
+        self.begin("exprs")!;
         for i in 0usize..n_exprs {
             let id = ExprId.new(i.as(u32)).unwrap();
             let ty = self.body.*.ty_of(id).unwrap();
@@ -415,8 +422,8 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let core = self.number(ty.core.raw_u32(), .term)!;
             let env = self.number(ty.env.raw_u32(), .env)!;
             format_into(self.line, "({} {} (type {} {}", op.name(), i, core, env)!;
-            if pool.contains(ty.core) {
-                format_into(self.line, " (tag {})", pool.tag_of(ty.core).code())!;
+            if expr_tags.get(i).unwrap() is tag_code? do {
+                format_into(self.line, " (tag {})", tag_code)!;
             }
             format_into(self.line, ") (span {} {}) (data {} {})", span.rel_start, span.rel_len, lo, hi)!;
             self.edges(op, lo, hi)!;

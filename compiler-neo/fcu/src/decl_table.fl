@@ -34,6 +34,7 @@ pub struct DeclMeta {
     pub intrinsic_enum: bool = false,
     pub encoding: ?luna_pool.EnumRepr = null,
     pub comptime_phase: bool = false,
+    pub is_spec: bool = false,
     pub value_receiver: bool = false,
     pub has_quote_params: bool = false,
     pub operation_abi: ?u8 = null,
@@ -192,6 +193,7 @@ impl DenseDeclTable {
         .module: u32 = 0u32,
         .exported: bool = false,
         .transparent: bool = false,
+        .public_member: bool = false,
     ) -> DeclId
     where
         outcomes
@@ -202,7 +204,15 @@ impl DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        guard.as_ptr().add(.name = name, .module = module, .exported = exported, .transparent = transparent)
+        guard
+            .as_ptr()
+            .add(
+                .name = name,
+                .module = module,
+                .exported = exported,
+                .transparent = transparent,
+                .public_member = public_member,
+            )
     }
 
     pub fn register_hir(*self, hir: *FileHir<.A = A, .allocator = a>) -> ExtraSlice
@@ -316,6 +326,14 @@ impl DenseDeclTable {
         true
     }
 
+    pub fn mark_spec(*self, id: DeclId) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        cols.meta[i].is_spec.* = true;
+        true
+    }
+
     pub fn set_source(*self, id: DeclId, src: DeclSource, .inherent_member: bool = false) -> bool {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -323,6 +341,9 @@ impl DenseDeclTable {
         cols.sources[i].* = src;
         if inherent_member {
             cols.meta[i].inherent_member.* = true;
+        }
+        if src.owner.modifiers.is_spec {
+            cols.meta[i].is_spec.* = true;
         }
         true
     }

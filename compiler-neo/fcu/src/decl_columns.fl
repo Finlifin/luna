@@ -123,6 +123,7 @@ impl DeclColumns {
         .module: u32 = 0u32,
         .exported: bool = false,
         .transparent: bool = false,
+        .public_member: bool = false,
     ) -> DeclId
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.columns(), .heap) and system(),
@@ -130,7 +131,15 @@ impl DeclColumns {
         let id = DeclId.new(self.base.* + self.len().as(u32)).unwrap();
         self
             .meta
-            .push(DeclMeta { name: name, module: module, exported: exported, transparent: transparent });
+            .push(
+                DeclMeta {
+                    name: name,
+                    module: module,
+                    exported: exported,
+                    transparent: transparent,
+                    public_member: public_member,
+                },
+            );
         self.sources.push(null);
         self.signatures.push(null);
         self.values.push(null);
@@ -170,6 +179,7 @@ impl DeclColumns {
                     );
             let index = self.local_index(id).unwrap();
             self.meta[index].is_module.* = owner.item_tag matches .mod_def or .mod_decl;
+            self.meta[index].is_spec.* = owner.modifiers.is_spec;
             if owner.item_tag == .static_def {
                 self.meta[index].is_static.* = true;
                 self.meta[index].is_mutable_static.* = owner.modifiers.is_mutable;

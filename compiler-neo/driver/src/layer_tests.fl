@@ -55,6 +55,42 @@ struct SignatureJob {
 -- unit. Every waiter reads that table while other workers may be active.
 unsafe impl Send for SignatureJob {}
 
+fn compute_signature(
+    current: *PerThread<fcu>,
+    key: AnalUnit,
+    calls: *AtomicU64,
+    decl: DeclId,
+    file: FileId,
+) -> !QueryErr UnitResult where quote fcu: *Fcu {
+    let _ = calls.fetch_add(1u64, .acq_rel);
+    let span = DiagSpan.new(file, key.id, 1u32);
+    current
+        .observe(
+            Observation.new(.src_header_hash, key.id.as(u64), Digest128.hash_str("fn(Frame) -> Frame")),
+        );
+
+    let local = PoolLocal.new(current.tid.*).unwrap();
+    fcu.emit_diagnostic(diag_codes.E2902, span, "checked signature");
+    let empty = Vec<u32>.new();
+    let frame =
+        fcu.pool.intern(RawTermTag.nominal_nullary, decl.raw_u32(), empty.as_slice(), .local = local);
+    let words = [frame.raw_u32(), 1u32, frame.raw_u32(), 0u32];
+    let signature = fcu.pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = local);
+
+    std
+        .panic
+        .assert(
+            fcu
+                .decls
+                .set_signature(
+                    DeclId.new(key.id).unwrap(),
+                    luna_pool.TypeId.from_term(fcu.pool, signature).unwrap(),
+                ),
+        );
+    let digest = Digest128.hash_bytes(fcu.pool.content_hash(signature).to_le_bytes().as_slice());
+    UnitResult { handle: signature.raw_u32(), digest: digest }
+}
+
 impl Task for SignatureJob {
     fn run(self, worker: usize) -> Control {
         let fcu = self.root;
@@ -65,53 +101,7 @@ impl Task for SignatureJob {
         var pt = PerThread<fcu>.new(worker.as(u8));
 
         let result = pt
-            .ensure_unit(
-                unit,
-                |current, key|
-                    do {
-                        let _ = calls.fetch_add(1u64, .acq_rel);
-                        let span = DiagSpan.new(file, key.id, 1u32);
-                        current
-                            .observe(
-                                Observation
-                                    .new(
-                                        .src_header_hash,
-                                        key.id.as(u64),
-                                        Digest128.hash_str("fn(Frame) -> Frame"),
-                                    ),
-                            );
-
-                        let local = PoolLocal.new(current.tid.*).unwrap();
-                        fcu.emit_diagnostic(diag_codes.E2902, span, "checked signature");
-                        let empty = Vec<u32>.new();
-                        let frame =
-                            fcu
-                                .pool
-                                .intern(
-                                    RawTermTag.nominal_nullary,
-                                    decl.raw_u32(),
-                                    empty.as_slice(),
-                                    .local = local,
-                                );
-                        let words = [frame.raw_u32(), 1u32, frame.raw_u32(), 0u32];
-                        let signature =
-                            fcu.pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = local);
-
-                        std
-                            .panic
-                            .assert(
-                                fcu
-                                    .decls
-                                    .set_signature(
-                                        DeclId.new(key.id).unwrap(),
-                                        luna_pool.TypeId.from_term(fcu.pool, signature).unwrap(),
-                                    ),
-                            );
-                        let digest =
-                            Digest128.hash_bytes(fcu.pool.content_hash(signature).to_le_bytes().as_slice());
-                        UnitResult { handle: signature.raw_u32(), digest: digest }
-                    },
-            )! {
+            .ensure_unit(unit, |current, key| compute_signature(current, key, calls, decl, file))! {
             _ => std.panic.panic("signature query"),
         }
 

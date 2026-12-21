@@ -13,6 +13,19 @@ use ordered_map.OrderedMap;
 use std.mem.Allocator;
 use std.prelude.*;
 
+const ANCHORED_MARK: u32 = 0x8000_0000u32;
+
+-- Ephemeral staged type placeholders (`rigid_type` with `data >= 0x8000_0000`)
+-- and any term transitively referencing them never enter a persisted `.flimg`.
+const EPHEMERAL_MARK: u32 = 0xFFFF_FFFEu32;
+
+fn is_staged_placeholder(
+    pool: *SemanticPool<.A = A, .allocator = alloc>,
+    id: TermId,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    pool.tag_of(id) == RawTermTag.rigid_type and pool.data_of(id) >= 0x8000_0000u32
+}
+
 struct Pending {
     id: TermId,
     expanded: bool,
@@ -106,7 +119,29 @@ impl TermPlan {
     fn local_child(*self, raw: u32) -> bool {
         let child = TermId.from_raw(raw).unwrap();
         return false while child.is_preinterned() or child.is_mmap_lane();
-        self.positions.get(child).unwrap() >= 0x8000_0000u32
+        self.positions.get(child).unwrap() == ANCHORED_MARK
+    }
+
+    fn ephemeral_child(*self, raw: u32) -> bool {
+        let child = TermId.from_raw(raw).unwrap();
+        return false while child.is_preinterned() or child.is_mmap_lane();
+        self.positions.get(child).unwrap() == EPHEMERAL_MARK
+    }
+
+    fn has_ephemeral(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        id: TermId,
+    ) -> bool where A :- Allocator, quote alloc: lift *A {
+        let tag = pool.tag_of(id);
+        if data_is_term(tag) {
+            return self.ephemeral_child(pool.data_of(id));
+        }
+        for i in 0usize..pool.extra_slice(id).len_usize() {
+            return true while pool.extra_is_term(id, i)
+                and self.ephemeral_child(pool.extra_word(id, i).unwrap());
+        }
+        false
     }
 
     fn has_anchor(
@@ -166,8 +201,10 @@ impl TermPlan {
     {
         let id = visit.id;
         if visit.expanded {
-            if self.has_anchor(pool, id) {
-                self.index(id, 0x8000_0000u32);
+            if self.has_ephemeral(pool, id) {
+                self.index(id, EPHEMERAL_MARK);
+            } else if self.has_anchor(pool, id) {
+                self.index(id, ANCHORED_MARK);
                 self.anchored.push(id);
             } else {
                 self.index(id, self.order.len().as(u32));
@@ -182,6 +219,10 @@ impl TermPlan {
         }
 
         return error FlimgErr.InvalidTerm while not pool.contains(id);
+        if is_staged_placeholder(pool, id) {
+            self.index(id, EPHEMERAL_MARK);
+            return;
+        }
         stack.push(Pending { id: id, expanded: true });
         if data_is_term(pool.tag_of(id)) {
             push_child(stack, pool.data_of(id))!;
@@ -206,7 +247,9 @@ impl TermPlan {
     {
         return id.raw_u32() while id.is_preinterned();
         if not id.is_mmap_lane() {
-            return self.positions.get(id).ok_or(FlimgErr.InvalidHandle);
+            let pos? = self.positions.get(id) else { return error FlimgErr.InvalidHandle; }
+            return error FlimgErr.InvalidHandle while pos == EPHEMERAL_MARK;
+            return pos;
         }
         if self.external.get(id) is saved? do {
             return saved;

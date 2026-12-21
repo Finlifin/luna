@@ -46,10 +46,21 @@ const UNINIT_STATIC: u32 = 16384u32;
 -- methods/consts) that stay out of `export_swiss_table` (`exported == false`).
 const PUBLIC_MEMBER: u32 = 32768u32;
 
+-- Bit sixteen persists `spec fn` declarations across package boundaries
+-- independently of whether a verification summary was serialized.
+const SPEC_DECL: u32 = 65536u32;
+
 fn check_roles(attributes: u32, flags: u32, fields: u32) -> !FlimgErr void {
-    return error FlimgErr.InvalidRecord while attributes >= 2u32 * PUBLIC_MEMBER;
-    let is_public_member = attributes >= PUBLIC_MEMBER;
-    let base = attributes % PUBLIC_MEMBER;
+    return error FlimgErr.InvalidRecord while attributes >= 2u32 * SPEC_DECL;
+    let is_spec = attributes >= SPEC_DECL;
+    let without_spec = attributes % SPEC_DECL;
+    let is_public_member = without_spec >= PUBLIC_MEMBER;
+    let base = without_spec % PUBLIC_MEMBER;
+    if is_spec {
+        return error FlimgErr.InvalidRecord while base >= C_VARIADIC
+            or base % PACKAGE_SOURCE != 0u32
+            or fields != 0u32;
+    }
     if is_public_member {
         return error FlimgErr.InvalidRecord while base >= MODULE or flags % 2u32 == 1u32;
     }
@@ -246,6 +257,16 @@ fn declarations(
         if row.public_member {
             return error FlimgErr.InvalidRecord while row.exported or row.is_module or row.is_static;
             kind += PUBLIC_MEMBER;
+        }
+        if row.is_spec {
+            return error FlimgErr.InvalidRecord while row.is_module
+                or row.is_static
+                or row.c_variadic
+                or row.intrinsic_enum
+                or row.encoding.is_some()
+                or row.fields.len != 0u32
+                or row.kind != .structure;
+            kind += SPEC_DECL;
         }
         check_roles(kind, flags, row.fields.len)!;
         out.word(kind);
@@ -687,14 +708,17 @@ impl:decl_access MappedFlimg {
         }
 
         let raw_attrs = col(v, 4usize);
-        let public_member = raw_attrs >= PUBLIC_MEMBER;
-        let attrs = raw_attrs % PUBLIC_MEMBER;
+        let is_spec = raw_attrs >= SPEC_DECL;
+        let without_spec = raw_attrs % SPEC_DECL;
+        let public_member = without_spec >= PUBLIC_MEMBER;
+        let attrs = without_spec % PUBLIC_MEMBER;
         DeclMeta {
             name: pool.mapped_symbol(self.lane.*, col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             module: col(v, 1usize),
             exported: flags % 2u32 == 1u32,
             transparent: flags % 4u32 >= 2u32,
             public_member: public_member,
+            is_spec: is_spec,
             abi: abi,
             c_variadic: attrs % INTRINSIC_ENUM >= C_VARIADIC,
             intrinsic_enum: attrs % MODULE >= INTRINSIC_ENUM,
@@ -927,12 +951,19 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
 test module_predicate_preserves_v4_reserved_bit_checks {
     check_roles(PACKAGE_SOURCE, 1u32, 0u32).unwrap();
     check_roles(PUBLIC_MEMBER + PACKAGE_SOURCE, 0u32, 0u32).unwrap();
+    check_roles(SPEC_DECL + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
+    check_roles(SPEC_DECL + PUBLIC_MEMBER + PACKAGE_SOURCE, 2u32, 0u32).unwrap();
     check_roles(MODULE + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
     check_roles(STATIC_STORAGE + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
     check_roles(STATIC_STORAGE + MUTABLE_STATIC + UNINIT_STATIC, 65u32, 0u32).unwrap();
     let invalid =
         [
-            PUBLIC_MEMBER * 2u32,
+            SPEC_DECL * 2u32,
+            SPEC_DECL + MODULE,
+            SPEC_DECL + STATIC_STORAGE,
+            SPEC_DECL + C_VARIADIC,
+            SPEC_DECL + INTRINSIC_ENUM,
+            SPEC_DECL + role(.vector),
             PUBLIC_MEMBER + MODULE,
             PUBLIC_MEMBER + STATIC_STORAGE,
             MUTABLE_STATIC,
@@ -949,6 +980,10 @@ test module_predicate_preserves_v4_reserved_bit_checks {
     for i in 0usize..invalid.len() {
         std.panic.assert(check_roles(invalid[i].*, 0u32, 0u32) matches error FlimgErr.InvalidRecord);
     }
+    std.panic.assert(check_roles(SPEC_DECL, 0u32, 1u32) matches error FlimgErr.InvalidRecord);
+    std
+        .panic
+        .assert(check_roles(SPEC_DECL + PUBLIC_MEMBER, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(PUBLIC_MEMBER, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(MODULE, 0u32, 1u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(MODULE, 64u32, 0u32) matches error FlimgErr.InvalidRecord);
