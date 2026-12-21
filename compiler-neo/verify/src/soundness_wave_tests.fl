@@ -7323,3 +7323,215 @@ test wave26i_impl_method_inherits_explicit_trait_outcomes_and_enforces_bounds {
     }
     std.panic.assert(res4 matches error VerifyErr.FootprintExceeded(_));
 }
+
+test wave28a_direct_effect_allows_empty_outcomes_while_capturing_async_and_pure_reject {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let ov = ImplOverlay.new();
+    let eff_ty = ty(TermId.ty_memory_effect);
+    let void_ty = ty(TermId.ty_void);
+    let u32_ty = ty(TermId.ty_u32);
+    let op_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_void);
+
+    let direct_op = fc.decls.add(.exported = true);
+    let cap_op = fc.decls.add(.exported = true);
+    let async_op = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_effect_abi(direct_op, 0u8));
+    std.panic.assert(fc.decls.set_effect_abi(cap_op, 2u8));
+    std.panic.assert(fc.decls.set_effect_abi(async_op, 3u8));
+
+    let direct_ret = pool.effect_result(TermId.ty_void, direct_op, [TermId.ty_u32].as_slice());
+    let cap_ret = pool.effect_result(TermId.ty_void, cap_op, [TermId.ty_u32].as_slice());
+    let async_ret = pool.effect_result(TermId.ty_void, async_op, [TermId.ty_u32].as_slice());
+    let direct_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), direct_ret);
+    let cap_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), cap_ret);
+    let async_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), async_ret);
+    let pure_direct_sig = pool.alloc_term(RawTermTag.pure_function, direct_sig.raw_u32());
+
+    var pt = PerThread<unit.ref>.new(0u8);
+
+    -- Case 1 (Positive): Direct (`abi == 0`) effect + `outcomes empty_effect()` PASSES,
+    -- certifying P0, `no_sync`, `no_free`, `not has_non_direct_effect`, `not terminates`,
+    -- and `not no_trap_or_unwind`.
+    let d_ok = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(d_ok, TypeId.from_term(pool, direct_sig).unwrap()));
+    var b1 = BodyIrBuilder.new(d_ok);
+    let req1 =
+        b1
+            .packet_expr(
+                RawOp.effect_request,
+                .word(0u32),
+                [BodyOperand.decl(direct_op), .word(0u32), .ty(ty(op_sig)), .word(0u32)].as_slice(),
+                void_ty,
+            )
+            .unwrap();
+    let e1 =
+        b1
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(6u32),
+                [BodyOperand.word(u32.MAX), .word(u32.MAX)].as_slice(),
+                eff_ty,
+            )
+            .unwrap();
+    var c1 = BodyContracts.EMPTY;
+    c1.outcomes_exprs = b1.push_exprs([e1].as_slice()).unwrap();
+    b1.set_contracts(c1).unwrap();
+    let body1 = b1.finish(req1).unwrap();
+    let res1 = verify_fn_unit(pt.ref, d_ok, body1.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    let out1! = res1 else { std.panic.panic("expected direct effect with empty_effect to verify"); }
+    std.panic.assert_eq(out1.summary.purity, 0u8);
+    std.panic.assert(not out1.summary.flags.has_non_direct_effect);
+    std.panic.assert(out1.summary.flags.no_sync);
+    std.panic.assert(out1.summary.flags.no_free);
+    std.panic.assert(not out1.summary.flags.terminates);
+    std.panic.assert(not out1.summary.flags.no_trap_or_unwind);
+
+    -- Case 2 (Negative): `pure fn` requesting a Direct (`abi == 0`) effect MUST fail `PurityViolation`.
+    let d_pure = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(d_pure, TypeId.from_term(pool, pure_direct_sig).unwrap()));
+    var b2 = BodyIrBuilder.new(d_pure);
+    let req2 =
+        b2
+            .packet_expr(
+                RawOp.effect_request,
+                .word(0u32),
+                [BodyOperand.decl(direct_op), .word(0u32), .ty(ty(op_sig)), .word(0u32)].as_slice(),
+                void_ty,
+            )
+            .unwrap();
+    let body2 = b2.finish(req2).unwrap();
+    let res2 = verify_fn_unit(pt.ref, d_pure, body2.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res2 matches error VerifyErr.PurityViolation(_));
+
+    -- Case 3 (Negative): Capturing (`abi == 2`) effect + `outcomes empty_effect()` MUST fail `PurityViolation`.
+    let d_cap = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(d_cap, TypeId.from_term(pool, cap_sig).unwrap()));
+    var b3 = BodyIrBuilder.new(d_cap);
+    let req3 =
+        b3
+            .packet_expr(
+                RawOp.effect_request,
+                .word(2u32),
+                [BodyOperand.decl(cap_op), .word(0u32), .ty(ty(op_sig)), .word(0u32)].as_slice(),
+                void_ty,
+            )
+            .unwrap();
+    let e3 =
+        b3
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(6u32),
+                [BodyOperand.word(u32.MAX), .word(u32.MAX)].as_slice(),
+                eff_ty,
+            )
+            .unwrap();
+    var c3 = BodyContracts.EMPTY;
+    c3.outcomes_exprs = b3.push_exprs([e3].as_slice()).unwrap();
+    b3.set_contracts(c3).unwrap();
+    let body3 = b3.finish(req3).unwrap();
+    let res3 = verify_fn_unit(pt.ref, d_cap, body3.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res3 matches error VerifyErr.PurityViolation(_));
+
+    -- Case 4 (Negative): Async (`abi == 3`) effect + `outcomes empty_effect()` MUST fail `PurityViolation`.
+    let d_async = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(d_async, TypeId.from_term(pool, async_sig).unwrap()));
+    var b4 = BodyIrBuilder.new(d_async);
+    let req4 =
+        b4
+            .packet_expr(
+                RawOp.effect_request,
+                .word(3u32),
+                [BodyOperand.decl(async_op), .word(0u32), .ty(ty(op_sig)), .word(0u32)].as_slice(),
+                u32_ty,
+            )
+            .unwrap();
+    let e4 =
+        b4
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(6u32),
+                [BodyOperand.word(u32.MAX), .word(u32.MAX)].as_slice(),
+                eff_ty,
+            )
+            .unwrap();
+    var c4 = BodyContracts.EMPTY;
+    c4.outcomes_exprs = b4.push_exprs([e4].as_slice()).unwrap();
+    b4.set_contracts(c4).unwrap();
+    let body4 = b4.finish(req4).unwrap();
+    let res4 = verify_fn_unit(pt.ref, d_async, body4.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res4 matches error VerifyErr.PurityViolation(_));
+
+    -- Case 5 (Negative + Positive): Caller-side signature draft for a Capturing (`abi == 2`)
+    -- decl with `empty_effect` denies `P4`/`no_sync`/`no_free`, while a Direct (`abi == 0`)
+    -- decl keeps `purity == 0u8` (NOT P4) with `no_sync`/`no_free` preserved.
+    var empty_words = Vec<u32>.new();
+    Fact { action: .empty, place: Place.EXTERNAL }.encode(empty_words.ref);
+    std.panic.assert(fc.decls.set_contract(d_cap, empty_words.as_slice()));
+    std.panic.assert(fc.decls.set_contract(d_ok, empty_words.as_slice()));
+    let cap_draft = oracle.Draft.from_declaration(fc, d_cap).unwrap();
+    std.panic.assert_eq(cap_draft.behavior.purity, 0u8);
+    std.panic.assert(not cap_draft.behavior.flags.no_sync);
+    std.panic.assert(not cap_draft.behavior.flags.no_free);
+    let direct_draft = oracle.Draft.from_declaration(fc, d_ok).unwrap();
+    std.panic.assert_eq(direct_draft.behavior.purity, 0u8);
+    std.panic.assert(direct_draft.behavior.flags.no_sync);
+    std.panic.assert(direct_draft.behavior.flags.no_free);
+
+    -- Case 6 (Negative + Positive): A `pure fn` calling `d_ok()` (`abi == 0`, `empty_effect`)
+    -- fails `PurityViolation` when unhandled, and PASSES when handled by a direct `effect_handle`.
+    let pure_void_sig =
+        pool
+            .alloc_term(
+                RawTermTag.pure_function,
+                make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_void).raw_u32(),
+            );
+    let d_unhandled = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(d_unhandled, TypeId.from_term(pool, pure_void_sig).unwrap()));
+    var b6a = BodyIrBuilder.new(d_unhandled);
+    let fn6a = b6a.push_expr(RawOp.function, d_ok.raw_u32().as(u64), ty(direct_sig));
+    let call6a = b6a.call(fn6a, Slice<ExprId>.empty(), ty(direct_ret)).unwrap();
+    let body6a = b6a.finish(call6a).unwrap();
+    let res6a = verify_fn_unit(pt.ref, d_unhandled, body6a.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res6a matches error VerifyErr.PurityViolation(_));
+
+    let d_handled = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(d_handled, TypeId.from_term(pool, pure_void_sig).unwrap()));
+    var b6b = BodyIrBuilder.new(d_handled);
+    let fn6b = b6b.push_expr(RawOp.function, d_ok.raw_u32().as(u64), ty(direct_sig));
+    let call6b = b6b.call(fn6b, Slice<ExprId>.empty(), ty(direct_ret)).unwrap();
+    let arm_body = b6b.push_expr(RawOp.unit, 0u64, void_ty);
+    let arm_pat = b6b.push_pattern(RawPatOp.wild, 0u64);
+    let handle_words =
+        [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(direct_op),
+            .word(0u32),
+            .word(0u32),
+            .absent,
+            .ty(ty(op_sig)),
+            .word(1u32),
+            .pat(arm_pat),
+            .absent,
+            .expr(arm_body),
+        ];
+    let handled6b =
+        b6b.packet_expr(RawOp.effect_handle, .expr(call6b), handle_words.as_slice(), void_ty).unwrap();
+    let body6b = b6b.finish(handled6b).unwrap();
+    let res6b = verify_fn_unit(pt.ref, d_handled, body6b.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res6b.is_ok());
+}

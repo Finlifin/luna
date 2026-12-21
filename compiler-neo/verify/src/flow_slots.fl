@@ -342,21 +342,94 @@ fn projected(
     event
 }
 
+fn effect_decl(pool: *luna_pool.SemanticPool, op: TermId) -> ?DeclId {
+    pool.tag_of(op) match {
+        .nominal => DeclId.new(pool.extra_word(op, 0usize)?),
+        .nominal_nullary => DeclId.new(pool.data_of(op)),
+        _ => null,
+    }
+}
+
 fn nonreturning(fc: *Fcu, row: EffectRowId) -> bool {
     return false while row == EffectRowId.EMPTY;
     let pool = fc.pool;
     let n = pool.extra_slice(row.term()).len_usize();
     for i in 1usize..n.max(1usize) {
         let op? = TermId.from_raw(pool.extra_word(row.term(), i).unwrap()) else { return true; }
-        return true while pool.tag_of(op) != RawTermTag.nominal;
-        let name? = pool.extra_word(op, 0usize) else { return true; }
-        let decl? = DeclId.new(name) else { return true; }
+        let decl? = effect_decl(pool, op) else { return true; }
         let meta = fc.metadata(decl)! {
             _ => return true,
         }
         return true while meta.operation_abi != 1u8;
     }
     false
+}
+
+-- True iff any operation in `row` is capturing (`abi == 2`), async (`abi == 3`),
+-- or unresolved/polymorphic. Direct (`abi == 0`, e.g. `emit_item`) and
+-- `direct_passing` (`abi == 1`) operations neither allocate/retire continuation
+-- stacks nor synchronize on their own.
+fn non_direct_row(fc: *Fcu, row: EffectRowId) -> bool {
+    return false while row == EffectRowId.EMPTY;
+    let pool = fc.pool;
+    let n = pool.extra_slice(row.term()).len_usize();
+    for i in 1usize..n.max(1usize) {
+        let op? = TermId.from_raw(pool.extra_word(row.term(), i).unwrap()) else { return true; }
+        let decl? = effect_decl(pool, op) else { return true; }
+        let meta = fc.metadata(decl)! {
+            _ => return true,
+        }
+        let abi? = meta.operation_abi else { return true; }
+        return true while abi >= 2u8;
+    }
+    false
+}
+
+-- True iff `row` is non-empty, every operation in `row` is direct (`abi <= 1`),
+-- and every operation in `row` is handled by an enclosing direct `effect_handle`
+-- whose `computation` contains `id` (without crossing a closure boundary).
+fn direct_effects_handled(fc: *Fcu, body: *BodyIr, graph: *Cfg, id: ExprId, row: EffectRowId) -> bool {
+    return false while row == EffectRowId.EMPTY or non_direct_row(fc, row);
+    var handled = Vec<DeclId>.new();
+    let words = body.extra_slice();
+    var child = id;
+    while graph.parent(child) is parent? do {
+        let op? = body.op_of(parent) else { break; }
+        break while op == RawOp.closure;
+        if op == RawOp.effect_handle {
+            let v = BodyExprView<.body = body> { id: parent }
+            if v is .effect_op(.handle { computation, handlers, ... }) do {
+                if child == computation {
+                    var at = handlers.start_usize();
+                    while at + 7usize <= handlers.end_usize() {
+                        if words[at + 2usize].* <= 1u32 {
+                            if DeclId.new(words[at].*) is decl? do {
+                                handled.push(decl);
+                            }
+                        }
+                        at += 7usize + words[at + 6usize].*.as(usize) * 3usize;
+                    }
+                }
+            }
+        }
+        child = parent;
+    }
+    return false while handled.is_empty();
+    let pool = fc.pool;
+    let n = pool.extra_slice(row.term()).len_usize();
+    for i in 1usize..n.max(1usize) {
+        let op? = TermId.from_raw(pool.extra_word(row.term(), i).unwrap()) else { return false; }
+        let decl? = effect_decl(pool, op) else { return false; }
+        var found = false;
+        for j in 0usize..handled.len() {
+            if handled.get(j).unwrap() == decl {
+                found = true;
+                break;
+            }
+        }
+        return false while not found;
+    }
+    true
 }
 
 fn effectful(fc: *Fcu, body: *BodyIr, id: ExprId) -> !VerifyErr bool {

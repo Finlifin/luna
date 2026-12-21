@@ -1438,6 +1438,15 @@ impl Analysis {
             flags.no_sync = flags.no_sync or inst_no_sync;
             flags.no_free = flags.no_free or inst_no_free;
         }
+        if
+            post_inst_read_only
+                and flags.no_sync
+                and flags.no_free
+                and not flags.has_non_direct_effect
+                and flow_slots.direct_effects_handled(fc, body, cfg, id, d.effects)
+        {
+            behavior.purity = behavior.purity.max(4u8);
+        }
         flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();
         flags.conservative_fallback = flags.conservative_fallback or d.default_bound;
         behavior.flags = flags;

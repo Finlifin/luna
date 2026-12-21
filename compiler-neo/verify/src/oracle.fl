@@ -64,6 +64,7 @@ impl Behavior {
 
 struct Draft {
     behavior: Behavior,
+    effects: luna_pool.EffectRowId = luna_pool.EffectRowId.EMPTY,
     facts: Vec<Fact> = Vec<Fact>.new(),
 
     -- A declaration may project the result of a callback. Its argument
@@ -213,7 +214,13 @@ impl Draft {
         .implementation: ?DeclId = null,
     ) -> !VerifyErr Self {
         let method_bound = implementation.is_some();
-        var d = Self { behavior: Behavior { purity: sig.pure_call.select(4u8, 0u8), stack: null } }
+        var d = Self {
+            behavior: Behavior {
+                purity: (sig.pure_call and sig.effects == luna_pool.EffectRowId.EMPTY).select(4u8, 0u8),
+                stack: null,
+            },
+            effects: sig.effects,
+        }
         if not method_bound and not sig.views.is_empty() {
             if declaration.is_some() {
                 for i in 0usize..sig.views.len() {
@@ -316,8 +323,13 @@ impl Draft {
         let explicit = d.has_outcomes();
         let implicit_p4 = sig.pure_call and not (method_bound and sig.comptime_phase);
         d.default_bound = not explicit and not implicit_p4;
-        if implicit_p4 or (explicit and d.read_only_outcomes()) {
-            d.behavior.purity = d.behavior.purity.max(4u8);
+        if
+            (implicit_p4 or (explicit and d.read_only_outcomes()))
+                and not flow_slots.non_direct_row(fc, sig.effects)
+        {
+            if sig.effects == luna_pool.EffectRowId.EMPTY {
+                d.behavior.purity = d.behavior.purity.max(4u8);
+            }
             d.behavior.flags.no_sync = true;
             d.behavior.flags.no_free = true;
         }
@@ -477,7 +489,7 @@ impl Oracle {
         }
         if self.indices.get(id) is idx? do {
             let item = self.table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
-            var d = Draft { behavior: item.behavior.* }
+            var d = Draft { behavior: item.behavior.*, effects: item.effects.* }
             d.facts.extend_from_slice(item.facts.as_slice());
             return d;
         }
@@ -498,6 +510,7 @@ impl Oracle {
                         let bytes: ?u32 = if s.stack_bound_kind != 0u8 { s.stack_bytes } else { null }
                         var d = Draft {
                             behavior: Behavior { purity: s.purity, flags: s.flags, stack: bytes },
+                            effects: s.effect_row,
                         }
                         let physical =
                             s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;

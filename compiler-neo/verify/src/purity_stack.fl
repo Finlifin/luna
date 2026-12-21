@@ -4,11 +4,11 @@
     Callee guarantees meet separately, without consulting code generation.
 -}
 use cfg.Cfg;
-use flow_slots.nonreturning;
+use flow_slots.{non_direct_row, nonreturning}
 use luna_base.{DeclId, PurityTier}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
 use luna_fcu.{Fcu, VerifyFlags}
-use luna_pool.{PoolLayoutWorld, RawTermTag, TermId, TypeLayout}
+use luna_pool.{EffectRowId, PoolLayoutWorld, RawTermTag, TermId, TypeLayout}
 use memory_effects.MemoryEffects;
 use oracle.Behavior;
 use passes.VerifyErr;
@@ -224,9 +224,11 @@ fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior
                     .effect_op(.request { abi, ... }) => {
                         behavior.purity.* = 0u8;
                         if abi != 1u8 {
-                            flags.has_non_direct_effect = true;
                             flags.terminates = false;
                             flags.no_trap_or_unwind = false;
+                            if abi >= 2u8 {
+                                flags.has_non_direct_effect = true;
+                            }
                         }
                     },
 
@@ -378,13 +380,18 @@ fn certify(
         }
     }
 
-    if nonreturning(fc, sig.effects.*) {
-        flags.has_non_direct_effect = true;
-        flags.no_free = false;
-        flags.no_sync = false;
-        flags.terminates = false;
-        flags.no_trap_or_unwind = false;
+    if sig.effects.* != EffectRowId.EMPTY {
         behavior.purity = 0u8;
+        if nonreturning(fc, sig.effects.*) {
+            flags.terminates = false;
+            flags.no_trap_or_unwind = false;
+        }
+        if non_direct_row(fc, sig.effects.*) {
+            flags.has_non_direct_effect = true;
+            flags.no_free = false;
+            flags.no_sync = false;
+            behavior.stack = null;
+        }
     }
 
     if not flags.terminates or not flags.no_trap_or_unwind {
