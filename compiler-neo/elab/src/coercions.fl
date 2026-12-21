@@ -12,10 +12,19 @@ fn spec_member(fc: *Fcu, d: DeclId) -> !ElabErr bool {
     if fc.decls.source(d) is source? do {
         return source.owner.modifiers.is_spec;
     }
+    let meta = fc.metadata(d)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+    if meta.is_spec {
+        return true;
+    }
     let summary = fc.summary(d)! {
         _ => return error ElabErr.InvalidDeclaration,
     }
-    summary.ok_or(ElabErr.InvalidDeclaration)!.flags.is_spec
+    if summary is s? do {
+        return s.flags.is_spec;
+    }
+    false
 }
 
 -- A pointer specialization can specify a different region. Only inline
@@ -1128,4 +1137,17 @@ test pointer_to_reachability_refined_pointee_widens_to_plain_pointer {
                 defs,
             );
     std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test spec_member_recognizes_mounted_abstract_spec_decl_without_source_or_summary {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let spec_name = fc.ref.strings.intern("as_cell").unwrap();
+    let plain_name = fc.ref.strings.intern("helper").unwrap();
+    let spec_id = fc.ref.decls.add(.name = spec_name, .exported = true);
+    std.panic.assert(fc.ref.decls.mark_spec(spec_id));
+    let plain_id = fc.ref.decls.add(.name = plain_name, .exported = true);
+    std.panic.assert(fc.ref.decls.source(spec_id).is_none());
+    std.panic.assert(fc.ref.summary(spec_id).unwrap().is_none());
+    std.panic.assert(spec_member(fc.ref, spec_id).unwrap());
+    std.panic.assert(not spec_member(fc.ref, plain_id).unwrap());
 }

@@ -1784,27 +1784,30 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if target_decl is d? do {
             -- Default expressions use the declaration's names but not
             -- its substitutions. A constraint needs both.
-            let file = clauses.input.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
-            self.check_static_guards(file, d, selected.callee)!;
+            if clauses.input.for_decl(d) is file? do {
+                self.check_static_guards(file, d, selected.callee)!;
+            }
         }
 
         let call =
             self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out, clauses.env)!;
         if self.phase() == .runtime_phase and target_decl.is_some() {
             let decl = target_decl.unwrap();
-
-            if clauses.input.owner(decl) is owner? do {
-                if owner.modifiers.is_comptime {
-                    return self
-                        .fold_call(
-                            n,
-                            call,
-                            mark,
-                            .open_receiver = selected.open_receiver,
-                            .failure = luna_base.diag_codes.E2502,
-                            .at = self.input.*.span(candidate),
-                        );
-                }
+            let is_comptime = if clauses.input.owner(decl) is owner? do {
+                owner.modifiers.is_comptime
+            } else {
+                sigs.is_comptime_decl(fc, decl)
+            }
+            if is_comptime {
+                return self
+                    .fold_call(
+                        n,
+                        call,
+                        mark,
+                        .open_receiver = selected.open_receiver,
+                        .failure = luna_base.diag_codes.E2502,
+                        .at = self.input.*.span(candidate),
+                    );
             }
         }
         if (self.checking_contract.* or self.spec_depth.* != 0u32) and out.core == TermId.ty_memory_effect {

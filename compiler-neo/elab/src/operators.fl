@@ -445,17 +445,42 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         fc.pool.try_instantiate(TypeRef.with_env(repr, t.env), args.as_slice()).unwrap()
     }
 
-    -- Negation belongs to the literal's range check. Both operand orders
-    -- can supply its type, including the minimum signed value.
-    fn contextual_literal(*self, id: HirNodeId) -> bool {
-        return true while self.kind(id) == .lit;
-        return false while self.kind(id) != .unary;
+    -- Negation and conditional branches whose leaves are untyped literals
+    -- participate in bidirectional numeric inference for binary operators.
+    fn contextual_literal_depth(*self, id: HirNodeId, depth: u32) -> bool {
+        return false while depth >= 16u32;
+        let k = self.kind(id);
+        return true while k == .lit;
         let n = self.node(id);
-        return false while fc.strings.get(n.token.unwrap_or(SymId.empty)) != "-";
-        let child = self.child(n, 0usize)! {
-            _ => return false,
+        if k == .unary {
+            return false while fc.strings.get(n.token.unwrap_or(SymId.empty)) != "-";
+            let child = self.child(n, 0usize)! {
+                _ => return false,
+            }
+            return self.kind(child) == .lit;
         }
-        self.kind(child) == .lit
+        if k == .block_expr and n.flags == 0u16 and n.children.len == 1u32 {
+            let child = self.child(n, 0usize)! {
+                _ => return false,
+            }
+            return self.contextual_literal_depth(child, depth + 1u32);
+        }
+        if k == .if_expr and n.children.len == 3u32 {
+            let yes = self.child(n, 1usize)! {
+                _ => return false,
+            }
+            let no = self.child(n, 2usize)! {
+                _ => return false,
+            }
+            return false while self.node(yes).element matches .pattern(_) or .clause(_);
+            return self.contextual_literal_depth(yes, depth + 1u32)
+                and self.contextual_literal_depth(no, depth + 1u32);
+        }
+        false
+    }
+
+    fn contextual_literal(*self, id: HirNodeId) -> bool {
+        self.contextual_literal_depth(id, 0u32)
     }
 
     fn is_symbol_chain(*self, id: HirNodeId) -> bool {
@@ -610,8 +635,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let source = self.value_type(value);
             if tag == .refer {
                 return error self.packed_address() while self.projects_packed_field(value);
-
-                return self.emit(n, RawOp.address_of, value.raw_u32().as(u64), self.pointer_to(source));
+                let pointee_ty = if self.kind(a) matches .resolved_local or .resolved_param or .path {
+                    source
+                } else {
+                    self.value_operand(source).ok_or(ElabErr.InvalidType)!
+                }
+                return self.emit(n, RawOp.address_of, value.raw_u32().as(u64), self.pointer_to(pointee_ty));
             }
             let child = self.pointee(source).ok_or(ElabErr.TypeMismatch)!;
             let observe = want == ty(TermId.ty_memory_view) and self.in_spec_context();
@@ -1565,4 +1594,33 @@ test packed_field_deref_by_value_method_allows_copy_and_rejects_address {
                 .is_err(),
         );
     std.panic.assert_eq(code, luna_base.diag_codes.E2211.number);
+}
+
+test binary_operator_propagates_scalar_type_into_conditional_literal_branches {
+    var code = 0u16;
+    let src =
+        "pure comptime fn adjust(mp: i64) -> i64 { "
+        "    let a: i64 = mp + (if mp < 10 { 3 } else { -9 }); "
+        "    let b: i64 = (if mp < 10 { 1 } else { 0 }) + a; "
+        "    b "
+        "} "
+        "fn run() -> i64 { comptime { adjust(5i64) } }";
+    let _ = expr_tests.program(src, code.ref)! {
+        err => std.panic.panic("conditional literal binary inference failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+}
+
+test rvalue_call_ref_peels_callee_reachability_refinement_for_pointer_receiver {
+    var code = 0u16;
+    let src =
+        "struct View { n: u32 } "
+        "impl View { fn touch(*self) -> u32 { self.n.* } } "
+        "struct Buf { n: u32 } "
+        "impl Buf { fn as_view(*self) -> &self View { View { n: self.n.* } } } "
+        "fn run(b: *Buf) -> u32 { b.as_view().ref.touch() }";
+    let _ = expr_tests.program(src, code.ref)! {
+        err => std.panic.panic("rvalue call .ref method dispatch failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
 }

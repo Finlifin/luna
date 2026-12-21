@@ -529,6 +529,35 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         checked
     }
 
+    fn inline_type_arm_matches(*self, pat_id: HirNodeId, target: TermId, depth: u32) -> !ElabErr ?bool {
+        return error ElabErr.BudgetExhausted while depth >= 64u32;
+        let pat_node = self.node(pat_id);
+        let .pattern(p) = pat_node.element else { return null; }
+        let tag = self.input.hir.*.pat_tag(p).unwrap();
+        tag match {
+            .wild => true,
+            .expr_as => {
+                let resolved? = self.resolve_pattern_type(pat_id)! else { return false; }
+                not resolved.has_runtime_env() and resolved.core == target
+            },
+            .or_pat => {
+                var unknown = false;
+                for j in 0usize..pat_node.children.len_usize() {
+                    let matched =
+                        self.inline_type_arm_matches(self.child(pat_node, j)!, target, depth + 1u32)!;
+                    if matched == true {
+                        return true;
+                    }
+                    if matched.is_none() {
+                        unknown = true;
+                    }
+                }
+                if unknown { null } else { false }
+            },
+            _ => null,
+        }
+    }
+
     fn inline_control(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         if self.phase() == .comptime_phase {
             let span = self.input.*.span(self.site.*);
@@ -587,6 +616,26 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             .if_expr => {
                 let yes = self.child(control, 1usize)!;
                 return error ElabErr.InvalidPattern while self.node(yes).element matches .pattern(_);
+                if self.node(yes).element matches .clause(.match_arm) {
+                    let concrete? = self
+                        .fold_selector(self.child(control, 0usize)!, ty(TermId.ty_type))! else {
+                        return self.defer_selector(n, id, want);
+                    }
+                    for i in 1usize..control.children.len_usize() {
+                        let arm = self.node(self.child(control, i)!);
+                        if arm.children.len_usize() != 2usize {
+                            return self.defer_selector(n, id, want);
+                        }
+                        let pat_id = self.child(arm, 0usize)!;
+                        let matched? = self.inline_type_arm_matches(pat_id, concrete, 0u32)! else {
+                            return self.defer_selector(n, id, want);
+                        }
+                        if matched {
+                            return self.check(self.child(arm, 1usize)!, want);
+                        }
+                    }
+                    return error ElabErr.NotExhaustive;
+                }
 
                 let active? = self.inline_selector(self.child(control, 0usize)!)! else {
                     return self.defer_selector(n, id, want);
@@ -1045,4 +1094,46 @@ test unrolled_inline_for_skips_contradictory_inline_if_observation_and_keeps_gen
         "    acc "
         "}";
     std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true).is_err());
+}
+
+test inline_if_type_is_do_refines_arms_and_specializes_concrete_type {
+    var code = 0u16;
+    let open =
+        "fn parse(comptime T: Type) -> T { "
+        "    inline if T is do { "
+        "        'u64 => 42u64, "
+        "        'i32 => 7i32, "
+        "        _ => { while true {} }, "
+        "    } "
+        "}";
+    let open_body = expr_tests.program(open, code.ref)! {
+        err => std.panic.panic("open inline if T is do failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(open_body.ref, RawOp.inline_control));
+
+    let closed =
+        "fn run() -> i32 { "
+        "    const T = i32; "
+        "    inline if T is do { "
+        "        'u64 => 42u64, "
+        "        'i32 => 7i32, "
+        "        _ => { while true {} }, "
+        "    } "
+        "}";
+    let closed_body = expr_tests.program(closed, code.ref)! {
+        err => std.panic.panic("closed inline if T is do failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(not expr_tests.contains(closed_body.ref, RawOp.inline_control));
+
+    -- Negative: mismatched arm body under `'u64` still rejects.
+    let bad =
+        "fn parse(comptime T: Type) -> T { "
+        "    inline if T is do { "
+        "        'u64 => true, "
+        "        _ => { while true {} }, "
+        "    } "
+        "}";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
 }

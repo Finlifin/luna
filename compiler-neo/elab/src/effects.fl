@@ -475,12 +475,17 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let target = if op.abi != 2u32 { ty(self.signature_term(op.sig, 0usize)!) } else { result }
         let outer = self.resume_type.*;
+        let outer_returns = self.returns.*;
         self.resume_type.* = ty(self.signature_term(op.sig, 0usize)!);
+        if op.abi == 3u32 {
+            self.returns.* = target;
+        }
 
         -- An arm runs outside its own boundary. Deliver Y by routing any
         -- computation through the ambient row before coercing its value.
         let checked = self.check(self.child(arm, 1usize)!, target, .deliver_value = true);
         self.resume_type.* = outer;
+        self.returns.* = outer_returns;
         let branch = checked!;
         words.push(.pat(pat));
         words.push(.absent);
@@ -1911,6 +1916,35 @@ test async_handler_arms_check_against_operation_output_not_handler_result {
             );
     let _ = expr_tests.program(ok_err.as_str(), code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert_eq(code, 0u16);
+
+    -- Early `return` inside an `async` handler arm returns the operation output, not the enclosing function result.
+    let ok_early_return =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick bool {{ "
+                "do {{ let h = double(4u32)#; h.await == 8u32 }}# {{ "
+                "async double(x) => {{ if x == 0u32 {{ return 0u32; }} x * 2u32 }}, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_early_return.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+
+    let bad_early_return =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick bool {{ "
+                "do {{ let h = double(4u32)#; h.await == 8u32 }}# {{ "
+                "async double(_x) => {{ return true; }}, }} }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_early_return.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 
     -- Wrong async arm type (matching the handler block's `u64` instead of operation's `u32`) must reject.
     let wrong_arm =

@@ -1010,7 +1010,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     -- by physical field ordinal. A field name is never a layout index.
     fn head_pattern(*self, n: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId {
         return error ElabErr.InvalidPattern while subject.core != TermId.ty_type
-            or self.phase() != .comptime_phase;
+            or (self.phase() != .comptime_phase and not self.checking_inline.*);
         let head = self.child(n, 0usize)!;
         let name = self.node(head).name.ok_or(ElabErr.InvalidPattern)!;
         let decl = sigs.reference(fc, self.input.*, head, name).ok_or(ElabErr.UnknownName)!;
@@ -1607,10 +1607,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let n = self.node(id);
         let .pattern(p) = n.element else { return null; }
         let tag = self.input.hir.*.pat_tag(p).unwrap();
-        if tag == .binding {
+        if tag == .binding or tag == .expr_as {
             let name? = n.name else { return null; }
-            return null while self.local(name).is_some();
+            return null while tag == .binding and self.local(name).is_some();
             if fc.strings.get(name) is text? do {
+                if sigs.primitive(text) is prim? do {
+                    return ty(prim);
+                }
                 if infra_scopes.integer_or_primitive(fc, text) is prim? do {
                     return ty(prim);
                 }
@@ -2469,6 +2472,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
             .code_splice => self.splice_pattern(n, subject)!,
             .const_pat => self.constant_pattern(n, subject)!,
+            .expr_as if subject.core == TermId.ty_type => {
+                return error ElabErr.InvalidPattern while self.phase() != .comptime_phase
+                    and not self.checking_inline.*;
+                let target? = self.resolve_pattern_type(id)! else { return error ElabErr.InvalidPattern; }
+                return error ElabErr.InvalidPattern while target.has_runtime_env();
+                self.literal_term(n, target.core)
+            },
             .projection => { self.variant_pattern(id, n, .symbol, subject, domains)! },
             .nf_pat => self.head_pattern(n, subject, domains)!,
             .tuple_pat => self.tuple_pattern(n, subject, domains)!,
@@ -3644,11 +3654,55 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 self.unit.*.slots.truncate(mark);
                 continue;
             }
-            var body = if effect_bound {
-                infra_contracts.effect_word(self, value_id, 0u32)!
-            } else {
-                self.check(value_id, result)!
+            var ptc_mark: ?luna_resolution.PtcMark = null;
+            var dead_type_arm = false;
+            if
+                shape.core == TermId.ty_type and (self.phase() == .comptime_phase or self.checking_inline.*)
+            {
+                let scrut_opt: ?TermId = if infra_contracts.compared_type(self, value) is s? do {
+                    s
+                } else if infra_contracts.condition_type(self, value) is ct? do {
+                    if ct.has_runtime_env() { null } else { ct.core }
+                } else {
+                    null
+                }
+                if scrut_opt is scrut_ty? do {
+                    let pat_node = self.node(pattern_id);
+                    if pat_node.element is .pattern(pat_idx) do {
+                        if self.input.hir.*.pat_tag(pat_idx) == .expr_as {
+                            if self.resolve_pattern_type(pattern_id)! is pat_ty? do {
+                                if not pat_ty.has_runtime_env() {
+                                    let both_closed =
+                                        luna_pool.closed_identity(fc.pool, scrut_ty)
+                                            and luna_pool.closed_identity(fc.pool, pat_ty.core);
+                                    if both_closed and scrut_ty != pat_ty.core {
+                                        dead_type_arm = self.observing_inline.*;
+                                    } else {
+                                        ptc_mark = self.unit.*.ptc.checkpoint();
+                                        self.unit.*.ptc.assume(.ty_eq(scrut_ty, pat_ty.core));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
+            if dead_type_arm {
+                let dummy = self.emit(arm, RawOp.unit, 0u64, result.unwrap_or(ty(TermId.ty_noreturn)));
+                arms.push(MatchArm { pattern: p, body: dummy });
+                arm_sources.push(i);
+                self.unit.*.slots.truncate(mark);
+                continue;
+            }
+            let arm_body = if effect_bound {
+                infra_contracts.effect_word(self, value_id, 0u32)
+            } else {
+                self.check(value_id, result)
+            }
+            if ptc_mark is pm? do {
+                self.unit.*.ptc.rollback(pm);
+            }
+            var body = arm_body!;
             let t = self.value_type(body);
 
             if result.is_none() and t.core != TermId.ty_noreturn {

@@ -911,27 +911,47 @@ fn index_view_path(
         _ => return null,
     }
     let member = binder.member(selected, view_name).or_opt(binder.member(iface, view_name))?;
-    let file = input.for_decl(member)?;
-    let view_roots = transparent_view_roots_with_fuel(pt, file, member, fuel - 1u32);
+    let view_roots = if input.for_decl(member) is file? do {
+        transparent_view_roots_with_fuel(pt, file, member, fuel - 1u32)
+    } else {
+        mounted_transparent_view_roots(fc, member)
+    }
     return null while view_roots.len() != 1usize;
     let raw_root = view_roots.get(0usize).unwrap();
     return null while fc.pool.tag_of(raw_root) == RawTermTag.comptime_call;
     let rebased = on_receiver(fc, raw_root, base_path, 0u32)?;
 
-    let iface_file = input.for_decl(iface)?;
-    let iface_owner = iface_file.owner(iface)?;
-    let iface_root = iface_file.hir.node(iface_owner.node)?;
-    var assoc_idx = 0u16;
     var found_assoc: ?u16 = null;
-    for i in 0usize..iface_root.children.len_usize() {
-        let child = iface_file.hir.child(iface_owner.node, i)?;
-        let .item(item) = iface_file.hir.element(child)? else { continue; }
-        let entry = iface_file.hir.owner(item)?;
-        if entry.item_tag == .assoc_decl and entry.name == out_name {
-            found_assoc = assoc_idx;
-            break;
+    if input.for_decl(iface) is iface_file? do {
+        let iface_owner = iface_file.owner(iface)?;
+        let iface_root = iface_file.hir.node(iface_owner.node)?;
+        var assoc_idx = 0u16;
+        for i in 0usize..iface_root.children.len_usize() {
+            let child = iface_file.hir.child(iface_owner.node, i)?;
+            let .item(item) = iface_file.hir.element(child)? else { continue; }
+            let entry = iface_file.hir.owner(item)?;
+            if entry.item_tag == .assoc_decl and entry.name == out_name {
+                found_assoc = assoc_idx;
+                break;
+            }
+            assoc_idx += 1u16;
         }
-        assoc_idx += 1u16;
+    } else {
+        let iface_md = fc.metadata(iface)! {
+            _ => return null,
+        }
+        for i in 0usize..iface_md.associated.len_usize() {
+            let entry = fc.associated(iface, i)! {
+                _ => return null,
+            }
+            let child_md = fc.metadata(entry)! {
+                _ => return null,
+            }
+            if child_md.name == out_name {
+                found_assoc = i.as(u16);
+                break;
+            }
+        }
     }
     let output_idx = found_assoc?;
     let resolved =
@@ -953,6 +973,73 @@ fn index_view_path(
     }
     return null while elem.has_runtime_env();
     (rebased, fc.pool.alloc_term(RawTermTag.pointer, elem.core.raw_u32()))
+}
+
+fn mounted_transparent_view_roots(fc: *Fcu, decl: DeclId) -> Vec<TermId> {
+    var roots = Vec<TermId>.new();
+    return roots while not sigs.is_spec_decl(fc, decl);
+    if fc.forwarded_views(decl) is fwd_opt! do {
+        if fwd_opt is fwd? do {
+            if not fwd.is_empty() {
+                return fwd;
+            }
+        }
+    }
+    let contract = fc.contract_words(decl)! {
+        _ => return roots,
+    }
+    let words? = contract else { return roots; }
+    let width = 9usize;
+    return roots while words.len() % width != 0usize;
+    let base = fc.pool.try_bound(0u32, 0u32, 2u32)! {
+        _ => return roots,
+    }
+    var j = 0usize;
+    while j < words.len() {
+        let action = words.get(j).unwrap();
+        if action == 8u32 {
+            let first = words.get(j + 1usize).unwrap();
+            let root = first'bitvec[0..8].as(u32);
+            let carried = first'bitvec[8..9].as(u32) != 0u32;
+            let ordinal = words.get(j + 2usize).unwrap();
+            let packed = words.get(j + 3usize).unwrap();
+            let depth = packed'bitvec[0..8].as(u32);
+            let indirect = packed'bitvec[8..16].as(u32) + first'bitvec[9..16].as(u32).wrapping_shl(8u32);
+            let path =
+                words.get(j + 4usize).unwrap().as(u64)
+                    + packed'bitvec[16..32].as(u64).wrapping_shl(32u32)
+                    + first'bitvec[16..32].as(u64).wrapping_shl(48u32);
+            if
+                root != 6u32
+                    or carried
+                    or ordinal != 0u32
+                    or depth > 15u32
+                    or indirect.wrapping_shr(depth) != 0u32
+            {
+                return Vec<TermId>.new();
+            }
+            let stride = if depth <= 8u32 { 8u32 } else { 64u32 / depth }
+            if stride * depth < 64u32 and path.wrapping_shr(stride * depth) != 0u64 {
+                return Vec<TermId>.new();
+            }
+            let mask = 1u64.wrapping_shl(stride) - 1u64;
+            var cur = base;
+            for step in 0u32..depth {
+                let offset = depth - 1u32 - step;
+                let ind = builtin.math.bit_and(indirect.wrapping_shr(offset), 1u32) != 0u32;
+                let field = builtin.math.bit_and(path.wrapping_shr(stride * offset), mask).as(u32);
+                if ind and field != 0u32 {
+                    return Vec<TermId>.new();
+                }
+                let slot = if ind { u32.MAX } else { field }
+                let pair = [cur.raw_u32(), slot];
+                cur = fc.pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice());
+            }
+            push_unique_term(roots.ref, cur);
+        }
+        j += width;
+    }
+    roots
 }
 
 fn reach_view_path(
@@ -1019,9 +1106,13 @@ fn forwarded_method_views(
     let selected = infra_inherent.lookup(binder.ref, ty, name, true)! {
         _ => return .not_method,
     }
-    let file? = input.for_decl(selected) else { return .rejected; }
-    let target_owner? = file.owner(selected) else { return .rejected; }
-    return .rejected while not target_owner.modifiers.is_spec;
+    let local_file = input.for_decl(selected);
+    if local_file is file? do {
+        let target_owner? = file.owner(selected) else { return .rejected; }
+        return .rejected while not target_owner.modifiers.is_spec;
+    } else {
+        return .rejected while not sigs.is_spec_decl(fc, selected);
+    }
     let saved_sig? = sigs.published_sig(fc, selected) else { return .rejected; }
     let sig? = sigs.function_core(fc, saved_sig) else { return .rejected; }
     return .rejected while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
@@ -1047,7 +1138,11 @@ fn forwarded_method_views(
         return .handled;
     }
 
-    let sub_roots = transparent_view_roots_with_fuel(pt, file, selected, fuel - 1u32);
+    let sub_roots = if local_file is file? do {
+        transparent_view_roots_with_fuel(pt, file, selected, fuel - 1u32)
+    } else {
+        mounted_transparent_view_roots(fc, selected)
+    }
     return .rejected while sub_roots.is_empty();
     for i in 0usize..sub_roots.len() {
         let sub = sub_roots.get(i).unwrap();
@@ -1097,19 +1192,19 @@ fn transparent_view_roots_with_fuel(
         if h.node(id) is row? do {
             if row.element is .expr(e) do {
                 if h.expr_tag(e) == .if_expr {
-                    -- Only unfold an `if` that forms a monotone `empty_view()` + `union_view(...)` fold;
-                    -- arbitrary conditional branches or non-union recursion stay symbolic.
+                    -- Unfold an `if` when one branch is `empty_view()`. Non-union
+                    -- self-recursion still fails closed in `forwarded_method_views`.
                     return Vec<TermId>.new() while row.children.len != 3u32;
                     let then_raw = h.child(id, 1usize).unwrap();
                     let else_raw = h.child(id, 2usize).unwrap();
                     let then_id = single_expression(input, then_raw).unwrap_or(then_raw);
                     let else_id = single_expression(input, else_raw).unwrap_or(else_raw);
-                    if empty_projection(fc, input, then_id).is_some() and is_pack_call(fc, input, else_id) {
+                    if empty_projection(fc, input, then_id).is_some() {
                         branched = true;
                         pending.push(else_id);
                         continue;
                     }
-                    if empty_projection(fc, input, else_id).is_some() and is_pack_call(fc, input, then_id) {
+                    if empty_projection(fc, input, else_id).is_some() {
                         branched = true;
                         pending.push(then_id);
                         continue;
@@ -3201,4 +3296,76 @@ test recursive_union_view_unfolds_exact_element_buffers_and_rejects_shifted_recu
     std.panic.assert(transparent_view_roots(pt.ref, input, shifted.unwrap()).is_empty());
     std.panic.assert(transparent_view_roots(pt.ref, input, bad.unwrap()).is_empty());
     std.panic.assert(transparent_view_roots(pt.ref, input, prefix_fn.unwrap()).is_empty());
+}
+
+test single_branch_empty_view_if_and_mounted_contract_words_decode_roots {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub const convert = .mem_addr_ptr'builtin; "
+        "pub spec fn ptr_from_addr(x: usize) -> *T where T { convert(x) } "
+        "pub const mem_empty_view: spec fn() -> MemoryView = .mem_empty_view'builtin; "
+        "pub spec fn empty_view() -> MemoryView { mem_empty_view() } "
+        "pub trait Index where Idx: Type { assoc Output: Type; spec fn index_view(*self) -> MemoryView { self } "
+        "    fn index(*self, i: Idx) -> *Self.Output; } "
+        "pub struct Buf where T: Type { raw_addr: usize, len: usize } "
+        "impl Buf<T> where T: Type { "
+        "    pub spec fn buffer(*self) -> MemoryView { ptr_from_addr<T>(self.raw_addr.*)'refcell } "
+        "    pub spec fn length(*self) -> usize { self.len.* } "
+        "} "
+        "impl Index<usize> for Buf<T> where T: Type { "
+        "    assoc Output: Type = T; "
+        "    spec fn index_view(*self) -> MemoryView { self.buffer() } "
+        "    fn index(*self, i: usize) -> *T { ptr_from_addr<T>(self.raw_addr.*) } "
+        "} "
+        "pub struct Dom { boundaries: Buf<Buf<u32>> } "
+        "impl Dom { "
+        "    pub spec fn frontier_buffer(*self, i: usize) -> MemoryView { "
+        "        if i < self.boundaries.length() { self.boundaries[i].buffer() } else { empty_view() } "
+        "    } "
+        "}";
+    let hir = expr_tests.frontend(src, fc.ref.strings);
+    let range = ingest.ingest_file(fc.ref, hir.ref);
+    var input = UnitInput.new(hir.ref, range).unwrap();
+    input.builtin_root = hir.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var candidates = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, candidates.ref)# {
+        luna_base.emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = candidates.freeze();
+    var target: ?DeclId = null;
+    for j in 0usize..input.range.len_usize() {
+        let row = input.hir.owners_slice()[j].*;
+        continue while row.item_tag != .fn_def or not row.modifiers.is_spec;
+        if fc.ref.strings.get(row.name) == "frontier_buffer" {
+            target = input.decl(j);
+        }
+    }
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        let roots = transparent_view_roots(pt.ref, input, target.unwrap());
+        std.panic.assert_eq(roots.len(), 1usize);
+    }
+
+    -- Verify `mounted_transparent_view_roots` decodes a published `contract_words` `param(0).0.*` root.
+    let spec_name = fc.ref.strings.intern("mounted_buf").unwrap();
+    let mounted = fc.ref.decls.add(.name = spec_name, .exported = true);
+    std.panic.assert(fc.ref.decls.mark_spec(mounted));
+
+    -- Encoded Fact: action=8 (.returned), place=(root=6 .param, ordinal=0, depth=2, indirect=0b01, path=0x0000), target=EXTERNAL.
+    let encoded_fact = [8u32, 6u32, 0u32, 2u32 + 256u32, 0u32, 5u32, 0u32, 0u32, 0u32];
+    std.panic.assert(fc.ref.decls.set_contract(mounted, encoded_fact.as_slice()));
+    let decoded = mounted_transparent_view_roots(fc.ref, mounted);
+    std.panic.assert_eq(decoded.len(), 1usize);
+    let leaf = decoded.get(0usize).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(leaf), RawTermTag.runtime_field);
+    std.panic.assert_eq(fc.ref.pool.extra_word(leaf, 1usize), u32.MAX);
+    let mid = TermId.from_raw(fc.ref.pool.extra_word(leaf, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(mid), RawTermTag.runtime_field);
+    std.panic.assert_eq(fc.ref.pool.extra_word(mid, 1usize), 0u32);
 }

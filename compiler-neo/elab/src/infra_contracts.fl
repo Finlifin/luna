@@ -715,17 +715,38 @@ fn declared_protocol(
         return fc.strings.get(key) while path and input.builtin_root.is_none();
         return null;
     }
-    let file = input.for_decl(decl)?;
-    let row = file.owner(decl)?;
-    return null while not row.modifiers.is_spec;
+    if input.for_decl(decl) is file? do {
+        let row = file.owner(decl)?;
+        return null while not row.modifiers.is_spec;
 
-    -- A use alias changes the caller's spelling, never the selected operation.
-    let operation = fc.strings.get(row.name)?;
-    if file.package_name is pkg? do {
-        return operation while fc.strings.get(pkg) == "builtin" or fc.strings.get(pkg) == "verification";
+        -- A use alias changes the caller's spelling, never the selected operation.
+        let operation = fc.strings.get(row.name)?;
+        if file.package_name is pkg? do {
+            return operation while fc.strings.get(pkg) == "builtin"
+                or fc.strings.get(pkg) == "verification";
+            return null;
+        }
+        return operation while input.builtin_root == file.hir.module.*;
         return null;
     }
-    return operation while input.builtin_root == file.hir.module.*;
+    return null while not sigs.is_spec_decl(fc, decl);
+    let md = fc.metadata(decl)! {
+        _ => return null,
+    }
+    let operation = fc.strings.get(md.name)?;
+    if input.module_names is paths? do {
+        if paths.get(md.module.as(usize)) is mod_sym? do {
+            let path = fc.strings.get(mod_sym)?;
+            if
+                path == "builtin"
+                    or path.starts_with("builtin.")
+                    or path == "verification"
+                    or path.starts_with("verification.")
+            {
+                return operation;
+            }
+        }
+    }
     null
 }
 
