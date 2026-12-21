@@ -247,12 +247,21 @@ impl Draft {
                 d.behavior.flags.is_spec = true;
                 d.behavior.purity = d.behavior.purity.max(3u8);
             }
-        } else if fc.summary(id) is found! do {
-            if found is s? do {
-                if s.flags.is_spec {
-                    d.behavior.flags.is_spec = true;
-                    d.behavior.purity = d.behavior.purity.max(3u8);
+        } else {
+            var is_spec = false;
+            if fc.metadata(id) is meta! do {
+                is_spec = meta.is_spec;
+            }
+            if not is_spec {
+                if fc.summary(id) is found! do {
+                    if found is s? do {
+                        is_spec = s.flags.is_spec;
+                    }
                 }
+            }
+            if is_spec {
+                d.behavior.flags.is_spec = true;
+                d.behavior.purity = d.behavior.purity.max(3u8);
             }
         }
         var contract = fc.contract_words(id)! {

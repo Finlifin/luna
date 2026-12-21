@@ -56,7 +56,9 @@ fn prepare(
     let cleanup =
         affine_cleanup
             .check_locals(pt, body, graph.ref, overlay, private_group, .assumptions = assumptions)!;
-    let views = select_empty_views(pt, body, overlay)!;
+    var views = select_empty_views(pt, body, overlay)!;
+    select_drop_empty_views(pt, body, overlay, cleanup.sites.as_slice(), views.ref)!;
+    select_drop_empty_views(pt, body, overlay, cleanup.drop_calls.sites.as_slice(), views.ref)!;
     let clone_trait = overlay.lookup(.resource(.clone));
     LocalEvidence {
         cfg: graph,
@@ -590,11 +592,21 @@ pub fn verify_group(
 -- These proofs are local to a call and never cross a publication
 -- boundary. A missing, imported or unresolved selector retains the
 -- entire receiver footprint, including the usual read-only checks.
+struct DropEmptyView {
+    wi: luna_body_ir.WitnessIdx,
+    env: luna_pool.RuntimeEnvId,
+    place: places.Place,
+    member: DeclId,
+}
+
+derive Clone, Copy, Eq for DropEmptyView;
+
 struct EmptyViews {
     sites: Vec<ExprId> = Vec<ExprId>.new(),
     receivers: Vec<places.Place> = Vec<places.Place>.new(),
     members: Vec<DeclId> = Vec<DeclId>.new(),
     pure_trait_sites: Vec<ExprId> = Vec<ExprId>.new(),
+    drop_entries: Vec<DropEmptyView> = Vec<DropEmptyView>.new(),
 }
 
 impl EmptyViews {
@@ -613,6 +625,29 @@ impl EmptyViews {
                 and self.members.get(i) == member;
         }
         false
+    }
+
+    fn add_drop(
+        *self,
+        wi: luna_body_ir.WitnessIdx,
+        env: luna_pool.RuntimeEnvId,
+        place: places.Place,
+        member: DeclId,
+    ) {
+        return while self.includes_drop(wi, env, place, member);
+        self.drop_entries.push(DropEmptyView { wi: wi, env: env, place: place, member: member });
+    }
+
+    fn includes_drop(
+        *self,
+        wi: luna_body_ir.WitnessIdx,
+        env: luna_pool.RuntimeEnvId,
+        place: places.Place,
+        member: DeclId,
+    ) -> bool {
+        return false while place.depth != 0u32;
+        let want = DropEmptyView { wi: wi, env: env, place: place, member: member }
+        self.drop_entries.as_slice().contains(want.ref)
     }
 
     fn add_pure_trait_site(*self, site: ExprId) {
@@ -1486,4 +1521,93 @@ fn select_empty_views(
         }
     }
     result
+}
+
+fn drop_receiver_subject(
+    fc: *Fcu,
+    body: *BodyIr,
+    w: luna_body_ir.BodyWitnessRecord,
+    env: luna_pool.RuntimeEnvId,
+    place: Place,
+) -> !VerifyErr ?luna_pool.TypeRef {
+    place.root match {
+        .impl_quote => {
+            let args = luna_body_ir.InstanceArgs { types: w.impl_subst, runtime: env }
+            let actual? = args.get(body.extra_slice(), place.ordinal.as(usize)) else { return null; }
+            let tag = fc.pool.tag_of(actual.core);
+            if tag == luna_pool.RawTermTag.runtime_global {
+                return global_subject(fc, fc.pool.data_of(actual.core));
+            }
+            if tag == luna_pool.RawTermTag.hole and fc.pool.sort(actual.core) == .runtime_val {
+                let hole = fc.pool.data_of(actual.core)'bitvec[0..16].as(usize);
+                let atom? = fc.pool.env_atom(actual.env, hole) else { return null; }
+                return atom_subject(fc, body, atom);
+            }
+            null
+        },
+        .env_param => {
+            let plan = drop_effects.witness_env(body, w, place.ordinal)!;
+            if plan is source? do {
+                return delivery_subject(fc, body, source);
+            }
+            if not env.is_empty() {
+                if fc.pool.env_atom(env, place.ordinal.as(usize)) is atom? do {
+                    return atom_subject(fc, body, atom);
+                }
+            }
+            null
+        },
+        _ => null,
+    }
+}
+
+fn select_drop_empty_views(
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    sites: Slice<CleanupSite>,
+    out: *EmptyViews,
+) -> !VerifyErr void where quote fc: *Fcu {
+    let records = body.witnesses_slice();
+    for i in 0usize..sites.len() {
+        let site = sites[i].*;
+        let wi? = site.witness else { continue; }
+        continue while wi.index() >= records.len();
+        let w = records[wi.index()].*;
+        let decl? = drop_effects.drop_method(fc, w)! else { continue; }
+        let env_source = site.kind match {
+            .drop_local(x) or .drop_trait_object(x) or .drop_field { local: x, field_idx: _ } => {
+                continue while x.index() >= body.locals_slice().len();
+                body.locals_slice()[x.index()].ty.env.*
+            },
+            .drop_temporary(id) => {
+                let ty? = body.ty_of(id) else { continue; }
+                ty.env
+            },
+        }
+        let env = if w.subject.env.is_empty() { env_source } else { w.subject.env }
+        let views_opt = fc.effect_views(decl)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let views? = views_opt else { continue; }
+        return error VerifyErr.CfgMalformed while views.len() % 3usize != 0usize;
+        let words_opt = fc.contract_words(decl)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let words = words_opt.ok_or(VerifyErr.CfgMalformed)!;
+        for j in 0usize..views.len() / 3usize {
+            let index = views.get(3usize * j).unwrap().as(usize);
+            let fact = Fact.decode(words.as_slice(), index * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+            continue while not (fact.action matches .read or .write or .kill) or fact.place.depth != 0u32;
+            let member = DeclId.new(views.get(3usize * j + 1usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
+            let iface = DeclId.new(views.get(3usize * j + 2usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
+            var receiver = fact.place;
+            receiver.projection = member;
+            continue while out.includes_drop(wi, env, receiver, member);
+            let subject? = drop_receiver_subject(fc, body, w, env, fact.place)! else { continue; }
+            if (empty_override(pt, overlay, subject, iface, member)!) {
+                out.add_drop(wi, env, receiver, member);
+            }
+        }
+    }
 }

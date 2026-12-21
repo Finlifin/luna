@@ -260,6 +260,7 @@ fn implicit_drop(
     wi: WitnessIdx,
     paths: Slice<u32>,
     .projected: bool = false,
+    .empty_views: ?*pipeline.EmptyViews = null,
 ) -> !VerifyErr void {
     let records = body.witnesses_slice();
     return error VerifyErr.MissingWitness while wi.index() >= records.len();
@@ -305,16 +306,14 @@ fn implicit_drop(
     }
 
     for i in 0usize..result.facts.len() {
-        binding
-            .apply(
-                body,
-                fc.pool,
-                resources,
-                deps,
-                result.facts.get(i).unwrap(),
-                .fc = fc,
-                .projected = projected,
-            )!;
+        let fact = result.facts.get(i).unwrap();
+        if empty_views is ev? do {
+            if fact.place.projection is member? do {
+                continue while (fact.action matches .read or .write or .kill)
+                    and ev.includes_drop(wi, env, fact.place, member);
+            }
+        }
+        binding.apply(body, fc.pool, resources, deps, fact, .fc = fc, .projected = projected)!;
     }
 }
 

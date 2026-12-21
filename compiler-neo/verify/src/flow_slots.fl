@@ -30,6 +30,7 @@ struct Event {
     path: ExtraSlice = ExtraSlice.EMPTY,
     action: Transfer = .none,
     barrier: bool = false,
+    barrier_handle: ?ExprId = null,
     error_exit: bool = false,
     returns: bool = false,
     loop_exit: ?ExprId = null,
@@ -432,35 +433,114 @@ fn direct_effects_handled(fc: *Fcu, body: *BodyIr, graph: *Cfg, id: ExprId, row:
     true
 }
 
-fn effectful(fc: *Fcu, body: *BodyIr, id: ExprId) -> !VerifyErr bool {
+-- True iff `handle` is an enclosing direct `effect_handle` strictly inside `scope`,
+-- so exiting `handle` without resuming (e.g. `break` in a `for` loop) always
+-- returns control inside `scope` and cannot abandon a `Linear` binding declared
+-- at `scope`.
+fn barrier_within_scope(graph: *Cfg, handle: ?ExprId, scope: ExprId) -> bool {
+    let h? = handle else { return false; }
+    return false while h == scope;
+    var cur = graph.parent(h);
+    while cur is at? do {
+        return true while at == scope;
+        cur = graph.parent(at);
+    }
+    false
+}
+
+fn direct_request_handler(body: *BodyIr, graph: *Cfg, id: ExprId, op: DeclId) -> ?ExprId {
+    let words = body.extra_slice();
+    var child = id;
+    while graph.parent(child) is parent? do {
+        let raw? = body.op_of(parent) else { break; }
+        break while raw == RawOp.closure;
+        if raw == RawOp.effect_handle {
+            let v = BodyExprView<.body = body> { id: parent }
+            if v is .effect_op(.handle { computation, handlers, ... }) do {
+                if child == computation {
+                    var at = handlers.start_usize();
+                    while at + 7usize <= handlers.end_usize() {
+                        if words[at + 2usize].* <= 1u32 {
+                            if DeclId.new(words[at].*) is decl? do {
+                                if decl == op {
+                                    return parent;
+                                }
+                            }
+                        }
+                        at += 7usize + words[at + 6usize].*.as(usize) * 3usize;
+                    }
+                }
+            }
+        }
+        child = parent;
+    }
+    null
+}
+
+-- If every non-`direct_passing` operation in `row` is direct (`abi == 0`) and
+-- caught by an enclosing direct `effect_handle` without crossing a closure
+-- boundary, return the outermost such `effect_handle` needed to cover `row`.
+-- Capturing (`abi >= 2`), async, or uncaught effects return `null` (full barrier).
+fn direct_barrier_handle(fc: *Fcu, body: *BodyIr, graph: *Cfg, id: ExprId, row: EffectRowId) -> ?ExprId {
+    return null while row == EffectRowId.EMPTY or non_direct_row(fc, row);
+    let pool = fc.pool;
+    let n = pool.extra_slice(row.term()).len_usize();
+    var outermost: ?ExprId = null;
+    for i in 1usize..n.max(1usize) {
+        let op? = TermId.from_raw(pool.extra_word(row.term(), i).unwrap()) else { return null; }
+        let decl? = effect_decl(pool, op) else { return null; }
+        let meta = fc.metadata(decl)! {
+            _ => return null,
+        }
+        let abi? = meta.operation_abi else { return null; }
+        continue while abi == 1u8;
+        let handler? = direct_request_handler(body, graph, id, decl) else { return null; }
+        if outermost is prev? do {
+            if prev != handler and barrier_within_scope(graph, prev, handler) {
+                outermost = handler;
+            }
+        } else {
+            outermost = handler;
+        }
+    }
+    outermost
+}
+
+fn effectful(fc: *Fcu, body: *BodyIr, graph: *Cfg, id: ExprId) -> !VerifyErr Tuple<bool, ?ExprId> {
     let view = BodyExprView<.body = body> { id: id }
     view match {
-        .effect_op(.request { abi, ... }) => return abi != 1u8,
-        .effect_op(.async_op(_)) => return true,
+        .effect_op(.request { abi, operation, ... }) => {
+            return (false, null) while abi == 1u8;
+            if abi == 0u8 {
+                return (true, direct_request_handler(body, graph, id, operation));
+            }
+            (true, null)
+        },
+        .effect_op(.async_op(_)) => (true, null),
         .effect_op(.propagate(value)) or .effect_op(.run { computation: value, slots: _ }) => {
             let t = body.ty_of(value).unwrap().core;
             var sig = Signature.empty();
             sig.read_result(fc.pool, t)!;
-
-            return nonreturning(fc, sig.effects);
+            return (false, null) while not nonreturning(fc, sig.effects);
+            (true, direct_barrier_handle(fc, body, graph, id, sig.effects))
         },
         .call(.simple { callee, arguments: _ }) or .call(.general { callee, ... }) => {
             let sig = Signature.decode(fc.pool, body.ty_of(callee).unwrap().core)!;
-
-            return nonreturning(fc, sig.effects);
+            return (false, null) while not nonreturning(fc, sig.effects);
+            (true, direct_barrier_handle(fc, body, graph, id, sig.effects))
         },
         .call(.dyn_call { member, ... }) => {
             let sig = Signature.read(fc, member)!;
-
-            return nonreturning(fc, sig.effects);
+            return (false, null) while not nonreturning(fc, sig.effects);
+            (true, direct_barrier_handle(fc, body, graph, id, sig.effects))
         },
         .call_witness(_) => {
             var sig = Signature.empty();
             sig.read_result(fc.pool, body.ty_of(id).unwrap().core)!;
-
-            return nonreturning(fc, sig.effects);
+            return (false, null) while not nonreturning(fc, sig.effects);
+            (true, direct_barrier_handle(fc, body, graph, id, sig.effects))
         },
-        _ => false,
+        _ => (false, null),
     }
 }
 
@@ -633,7 +713,10 @@ impl Program {
                 Event {}
             },
             .error_op(.propagate(_)) => Event { error_exit: true },
-            _ => Event { barrier: effectful(fc, body, id)! },
+            _ => {
+                let (barrier, handle) = effectful(fc, body, graph, id)!;
+                Event { barrier: barrier, barrier_handle: handle }
+            },
         }
     }
 

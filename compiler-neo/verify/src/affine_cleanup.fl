@@ -242,7 +242,7 @@ impl CleanupPlan {
         self.save(site, slot.ty.core);
     }
 
-    fn check(*self, slot: Slot, id: ExprId, event: Event, before: State) -> !VerifyErr State {
+    fn check(*self, graph: *Cfg, slot: Slot, id: ExprId, event: Event, before: State) -> !VerifyErr State {
         var state = before;
         let action = slot.action(event);
         if action == Transfer.move or action == Transfer.borrow {
@@ -262,11 +262,14 @@ impl CleanupPlan {
         }
         return state while state == State.absent or state == State.vacant;
 
-        if event.barrier or event.error_exit {
+        let barrier =
+            event.barrier
+                and not flow_slots.barrier_within_scope(graph, event.barrier_handle, slot.life.scope);
+        if barrier or event.error_exit {
             return error VerifyErr
                 .LinearAcrossEffect(
                     OwnershipIssue { id: id, local: slot.local },
-                ) while slot.linear and event.barrier;
+                ) while slot.linear and barrier;
             return error VerifyErr
                 .UnconsumedLinear(OwnershipIssue { id: id, local: slot.local }) while slot.linear;
             self.append(slot, id, state, true);
@@ -488,11 +491,14 @@ impl Machine {
                     );
             }
 
-            let left = self.plan.check(slot, id, event, before)!;
+            let left = self.plan.check(graph, slot, id, event, before)!;
 
             -- An error return or abandoned continuation can leave
             -- before a later reinitialization on the normal path.
-            if slot.life.capture and (slot.closes(id, event) or event.error_exit or event.barrier) {
+            let barrier =
+                event.barrier
+                    and not flow_slots.barrier_within_scope(graph, event.barrier_handle, slot.life.scope);
+            if slot.life.capture and (slot.closes(id, event) or event.error_exit or barrier) {
                 retained = join_state(retained, left);
             }
         }

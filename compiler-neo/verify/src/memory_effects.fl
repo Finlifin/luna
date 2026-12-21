@@ -337,6 +337,7 @@ impl Analysis {
             return error VerifyErr.CfgMalformed while packet.end_usize() - pos < 4usize;
             let local = LocalIdx.new(words[pos].*).ok_or(VerifyErr.CfgMalformed)!;
             graph.set_isolated(local, false);
+            graph.set_unescaped_addr(local, false);
             let source = if ExprId.new(words[pos + 3usize].*) is init? do {
                 Slot.register(init)
             } else {
@@ -393,6 +394,7 @@ impl Analysis {
             for j in 0usize..origins.len() {
                 let origin = origins.get(j).unwrap();
                 graph.clear_isolated_place(origin);
+                graph.clear_unescaped_addr(origin);
                 self
                     .output
                     .resources
@@ -604,6 +606,7 @@ impl Analysis {
                 for i in 0usize..origins.len() {
                     let origin = origins.get(i).unwrap();
                     graph.clear_isolated_place(origin);
+                    graph.clear_unescaped_addr(origin);
                     let target = Place { root: .env_param, ordinal: capture.raw_u32() }
                     self
                         .output
@@ -681,6 +684,11 @@ impl Analysis {
                     )
                 {
                     graph.transfer(.register(value), reg, id)!;
+                } else {
+                    let origins = graph.origins(.register(value), id)!;
+                    for i in 0usize..origins.len() {
+                        graph.clear_unescaped_addr(origins.get(i).unwrap());
+                    }
                 }
             },
 
@@ -828,7 +836,16 @@ impl Analysis {
 
                 self.errors(graph, handlers, value, id)!;
             },
-            .effect_op(.request { arguments, ... }) => self.aggregate(graph, id, arguments, 1usize)!,
+            .effect_op(.request { arguments, ... }) => {
+                for i in 0usize..arguments.len_usize() {
+                    let arg = extra_expr(body, arguments, i)!;
+                    let origins = graph.origins(.register(arg), id)!;
+                    for j in 0usize..origins.len() {
+                        graph.clear_unescaped_addr(origins.get(j).unwrap());
+                    }
+                }
+                self.aggregate(graph, id, arguments, 1usize)!;
+            },
             .effect_op(.handle { computation, handlers, ... }) => {
                 graph.transfer(.register(computation), reg, id)!;
                 self.effects(graph, handlers, computation, id)!;
@@ -926,7 +943,14 @@ impl Analysis {
         (value, left)
     }
 
-    fn origins(*self, graph: *DependencyGraph, site: Call, id: ExprId, p: Place) -> !VerifyErr Vec<Place> {
+    fn origins(
+        *self,
+        graph: *DependencyGraph,
+        site: Call,
+        id: ExprId,
+        p: Place,
+        .widen_budget: bool = true,
+    ) -> !VerifyErr Vec<Place> {
         let body = self.body.*;
         var out = Vec<Place>.new();
         if p.root == .impl_quote {
@@ -981,7 +1005,23 @@ impl Analysis {
         let paths = graph.origins(.register(operand), id)!;
         for i in 0usize..paths.len() {
             let source = paths.get(i).unwrap();
-            var mapped = if left == p.depth { p.rebase(source, id)! } else { p.tail(left, source, id)! }
+            var mapped = if left == p.depth {
+                p.rebase(source, id)! {
+                    .MemoryBudgetExceeded(at) => {
+                        return error VerifyErr.MemoryBudgetExceeded(at) while not widen_budget;
+                        source
+                    },
+                    err => return error err,
+                }
+            } else {
+                p.tail(left, source, id)! {
+                    .MemoryBudgetExceeded(at) => {
+                        return error VerifyErr.MemoryBudgetExceeded(at) while not widen_budget;
+                        source
+                    },
+                    err => return error err,
+                }
+            }
 
             -- A view projection proven bounded by its receiver's reachable
             -- storage (via explicit `sub_view` contract, non-overridable
@@ -1186,7 +1226,7 @@ impl Analysis {
         if f.action == .sub_view {
             return while self.empty_carried(site, f.place)!;
         }
-        let to = self.origins(graph, site, id, f.target)!;
+        let to = self.origins(graph, site, id, f.target, .widen_budget = f.action != .sub_view)!;
 
         -- A recursive return may still lack its draft origins. Once the
         -- component stabilizes every separation claim must be justified.
@@ -1348,6 +1388,7 @@ impl Analysis {
                 idx,
                 fields,
                 .projected = projected,
+                .empty_views = self.empty_views.*,
             )!;
         }
     }
@@ -1650,9 +1691,10 @@ impl Analysis {
                     }
                 } else if
                     fact.action == .kill
-                        and fact.place.root == .param
-                        and fact.place.indirect != 0u32
-                        and d.renewed_results.get(0usize).unwrap().ordinal == fact.place.ordinal
+                        and (fact.place.root == .heap
+                            or (fact.place.root == .param
+                                and fact.place.indirect != 0u32
+                                and d.renewed_results.get(0usize).unwrap().ordinal == fact.place.ordinal))
                 {
                     self.relocate(graph, site, id, fact, previous.ref)!;
                     continue;
@@ -1945,6 +1987,7 @@ fn run_region(
                         wi,
                         paths,
                         .projected = projected,
+                        .empty_views = ctx.empty_views.*,
                     )!;
                 }
             }

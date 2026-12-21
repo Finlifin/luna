@@ -436,6 +436,12 @@ struct DependencyGraph {
     -- isolated values with zero external origins (e.g. `Vec.new()`).
     -- Cleared on any mutation or connect, and intersected at joins.
     isolated_mask: u64 = 0u64,
+
+    -- Bitmask of local slots (< 64) whose stack-slot address (`&local`) has
+    -- never escaped via connect, pointer-write, capture, copy, ptr-to-int, or
+    -- opaque call. Unlike `isolated_mask`, mutating a local's value without
+    -- connecting its address preserves `unescaped_addr_mask`.
+    unescaped_addr_mask: u64 = u64.MAX,
     edges: Vec<Link> = Vec<Link>.new(),
 }
 
@@ -444,7 +450,12 @@ impl DependencyGraph {
     fn copy(*self) -> Self {
         var edges = Vec<Link>.with_capacity(self.edges.len());
         edges.extend_from_slice(self.edges.as_slice());
-        Self { edges: edges, entry_preserved: self.entry_preserved.*, isolated_mask: self.isolated_mask.* }
+        Self {
+            edges: edges,
+            entry_preserved: self.entry_preserved.*,
+            isolated_mask: self.isolated_mask.*,
+            unescaped_addr_mask: self.unescaped_addr_mask.*,
+        }
     }
 
     ^attrs.compilation.inline_always
@@ -467,6 +478,25 @@ impl DependencyGraph {
     }
 
     ^attrs.compilation.inline_always
+    fn set_unescaped_addr(*self, local: LocalIdx, unescaped: bool) {
+        let ord = local.raw_u32();
+        return while ord >= 64u32;
+        let bit = 1u64.wrapping_shl(ord);
+        if unescaped {
+            self.unescaped_addr_mask.* = builtin.math.bit_or(self.unescaped_addr_mask.*, bit);
+        } else {
+            self.unescaped_addr_mask.* = builtin.math.bit_and(self.unescaped_addr_mask.*, u64.MAX - bit);
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    fn clear_unescaped_addr(*self, p: Place) {
+        return while p.root != .stack or p.ordinal >= 64u32;
+        let bit = 1u64.wrapping_shl(p.ordinal);
+        self.unescaped_addr_mask.* = builtin.math.bit_and(self.unescaped_addr_mask.*, u64.MAX - bit);
+    }
+
+    ^attrs.compilation.inline_always
     fn is_isolated_local(*self, local: LocalIdx) -> bool {
         let ord = local.raw_u32();
         return false while ord >= 64u32;
@@ -481,7 +511,8 @@ impl DependencyGraph {
 
     fn is_isolated_direct(*self, p: Place) -> bool {
         return false while p.root != .stack or p.indirect != 0u32 or p.ordinal >= 64u32;
-        return false while builtin.math.bit_and(self.isolated_mask.*, 1u64.wrapping_shl(p.ordinal)) == 0u64;
+        return false while builtin.math.bit_and(self.unescaped_addr_mask.*, 1u64.wrapping_shl(p.ordinal))
+            == 0u64;
         for i in 0usize..self.edges.len() {
             let link = self.edges[i].*;
             continue while link.place.root != .stack or link.place.ordinal != p.ordinal;
@@ -531,11 +562,15 @@ impl DependencyGraph {
 
     fn join(*self, incoming: *Self) -> bool {
         let next_isolated = builtin.math.bit_and(self.isolated_mask.*, incoming.isolated_mask.*);
+        let next_unescaped =
+            builtin.math.bit_and(self.unescaped_addr_mask.*, incoming.unescaped_addr_mask.*);
         var changed =
             (self.entry_preserved.* and not incoming.entry_preserved.*)
-                or next_isolated != self.isolated_mask.*;
+                or next_isolated != self.isolated_mask.*
+                or next_unescaped != self.unescaped_addr_mask.*;
         self.entry_preserved.* = self.entry_preserved.* and incoming.entry_preserved.*;
         self.isolated_mask.* = next_isolated;
+        self.unescaped_addr_mask.* = next_unescaped;
         let n = incoming.edges.len();
         for i in 0usize..n {
             changed = self.insert(incoming.edges[i].*) or changed;
@@ -627,7 +662,10 @@ impl DependencyGraph {
             }
             if link.structural {
                 if component is path? do {
-                    p = path.rebase(p, id)!;
+                    p = path.rebase(p, id)! {
+                        .MemoryBudgetExceeded(_) => p,
+                        err => return error err,
+                    }
                 }
             }
             var region = link.layout_owner;
@@ -677,7 +715,11 @@ impl DependencyGraph {
             -- fields of the element on every pack/unpack iteration.
             if link.structural {
                 if component is path? do {
-                    list.push(path.rebase(link.place, id)!);
+                    let rebased = path.rebase(link.place, id)! {
+                        .MemoryBudgetExceeded(_) => link.place,
+                        err => return error err,
+                    }
+                    list.push(rebased);
                     continue;
                 }
             }
@@ -800,6 +842,7 @@ impl DependencyGraph {
             .write => self.invalidate(fact.place, at, .layout_only = true),
             .connect => {
                 self.clear_isolated_place(fact.place);
+                self.clear_unescaped_addr(fact.place);
                 if fact.target.root == .stack {
                     self.clear_isolated_place(fact.target);
                     let slot = LocalIdx.new(fact.target.ordinal).ok_or(VerifyErr.CfgMalformed)!;

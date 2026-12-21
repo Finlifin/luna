@@ -91,6 +91,12 @@ fn read_only_view_type(fc: *luna_fcu.Fcu, core: TermId, .depth: u32 = 0u32) -> b
     false
 }
 
+fn origin_is_read_only_param(fc: *luna_fcu.Fcu, body: *luna_body_ir.BodyIr, p: Place) -> bool {
+    return false while p.root != .param or p.depth != 0u32 or p.indirect != 0u32;
+    let tref? = alias_domain.param_type_ref(body, p.ordinal) else { return false; }
+    read_only_view_type(fc, tref.core)
+}
+
 -- Relative paths from a pointer to the active storage and to the value
 -- inside it. The former governs invalidation, the latter result provenance.
 struct BorrowedSum {
@@ -464,6 +470,7 @@ impl:origins Analysis {
             if
                 not observe
                     and not read_only_view_type(self.fc.*, carrier)
+                    and (not origin_is_read_only_param(self.fc.*, body, p) or pointer)
                     and (p.root != .constant or pointer)
             {
                 self
@@ -476,6 +483,10 @@ impl:origins Analysis {
                         .fc = self.fc.*,
                     )!;
                 graph.invalidate(p, id, .layout_only = true);
+            }
+
+            if not observe {
+                graph.clear_unescaped_addr(p);
             }
 
             if not observe and unknown_contract {
@@ -640,6 +651,10 @@ impl:origins Analysis {
         op match {
             .mem_ptr_addr => {
                 return error VerifyErr.CfgMalformed while result != TypeRef.pure_core(TermId.ty_usize);
+                let origins = graph.origins(.register(base), id)!;
+                for i in 0usize..origins.len() {
+                    graph.clear_unescaped_addr(origins.get(i).unwrap());
+                }
             },
             .mem_ptr_read => {
                 return error VerifyErr.CfgMalformed while self.fc.*.pool.data_of(ptr.core)
@@ -703,6 +718,7 @@ impl:origins Analysis {
             for j in 0usize..snapshot.len() {
                 let link = snapshot.get(j).unwrap();
                 graph.clear_isolated_place(link.place);
+                graph.clear_unescaped_addr(link.place);
                 self
                     .output
                     .resources

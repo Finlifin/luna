@@ -411,6 +411,9 @@ impl Signature {
         if fc.decls.source(member) is source? do {
             return while source.owner.modifiers.is_spec;
         } else if fc.upstream(member).is_some() {
+            if fc.metadata(member) is meta! do {
+                return while meta.is_spec;
+            }
             if fc.summary(member) is found! do {
                 if found is summary? do {
                     return while summary.flags.is_spec;
@@ -468,6 +471,8 @@ impl Signature {
             var selected = view_decl;
             if types != 0usize {
                 let concrete? = conformance.view_member(fc, member, view_decl)! else { continue; }
+                selected = concrete;
+            } else if (conformance.view_member(fc, member, view_decl)!) is concrete? do {
                 selected = concrete;
             }
 
