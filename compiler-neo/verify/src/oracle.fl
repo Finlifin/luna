@@ -412,7 +412,7 @@ impl Draft {
         var kill_target = false;
         for i in 0usize..self.facts.len() {
             let fact = self.facts.get(i).unwrap();
-            if fact.action == .write and path.reached_through(fact.place) {
+            if fact.action == .write and (fact.place == path or path.reached_through(fact.place)) {
                 write_owner = true;
             }
             if
@@ -508,6 +508,21 @@ fn published_scope(fc: *Fcu, caller: DeclId, callee: DeclId) -> !VerifyErr bool 
     a.module == b.module
 }
 
+fn is_spec_decl(fc: *Fcu, id: DeclId) -> bool {
+    if fc.decls.source(id) is src? do {
+        return src.owner.modifiers.is_spec;
+    }
+    if fc.metadata(id) is meta! do {
+        return true while meta.is_spec;
+    }
+    if fc.summary(id) is found! do {
+        if found is s? do {
+            return s.flags.is_spec;
+        }
+    }
+    false
+}
+
 impl Oracle {
     fn resolve(*self, fc: *Fcu, caller: DeclId, id: DeclId) -> !VerifyErr Draft {
         -- An SCC draft contains concrete effects, not ordered callback
@@ -524,7 +539,8 @@ impl Oracle {
         }
         let local_private = not boundary(fc, id);
         let mounted = fc.decls.metadata(id).is_none();
-        if local_private or mounted {
+        let caller_spec = is_spec_decl(fc, caller);
+        if local_private or mounted or caller_spec {
             if (published_scope(fc, caller, id)!) {
                 let cert = fc.certificate(id)! {
                     _ => return error VerifyErr.CfgMalformed,
@@ -535,7 +551,15 @@ impl Oracle {
                     -- Mounted declarations include public exports and trait methods
                     -- (`contract_boundary != 0`), which remain checked against their
                     -- declared interface contracts rather than their body summaries.
-                    if local_private or s.contract_boundary == 0u8 {
+                    -- Inside a ghost `spec fn`, concrete verified P3+ read-only
+                    -- observers (e.g. `Vec.index`) may use their verified summary.
+                    let spec_read_only =
+                        caller_spec
+                            and s.purity >= 3u8
+                            and s.flags.no_sync
+                            and s.flags.no_free
+                            and s.memory_effect <= 1u8;
+                    if local_private or s.contract_boundary == 0u8 or spec_read_only {
                         let bytes: ?u32 = if s.stack_bound_kind != 0u8 { s.stack_bytes } else { null }
                         var d = Draft {
                             behavior: Behavior { purity: s.purity, flags: s.flags, stack: bytes },

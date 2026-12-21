@@ -27,6 +27,7 @@ derive Clone, Copy, Eq, Debug for StorageRegion;
 struct PlaceStorage {
     region: StorageRegion = .opaque_buffer,
     elems: Vec<TermId> = Vec<TermId>.new(),
+    elem_env: Vec<TermId> = Vec<TermId>.new(),
     env: Vec<TermId> = Vec<TermId>.new(),
     owner_env: Vec<TermId> = Vec<TermId>.new(),
     ty_env: RuntimeEnvId = RuntimeEnvId.empty,
@@ -528,7 +529,14 @@ fn extract_quote_handle_ty(
     arg: TermId,
 ) -> ?TermId {
     let ir? = body else { return null; }
-    return null while pool.tag_of(arg) != RawTermTag.hole or ty_env.is_empty();
+    let tag = pool.tag_of(arg);
+    if tag == RawTermTag.rigid_runtime {
+        let tref? = formal_type_ref(ir, .env_param, pool.data_of(arg)) else { return null; }
+        let peeled = peel_type(pool, tref.core);
+        return null while pool.tag_of(peeled) != RawTermTag.pointer;
+        return TermId.from_raw(pool.data_of(peeled));
+    }
+    return null while tag != RawTermTag.hole or ty_env.is_empty();
     let data = pool.data_of(arg);
     return null while data / 65_536u32 != 2u32;
     let hole_idx = (data % 65_536u32).as(usize);
@@ -538,11 +546,11 @@ fn extract_quote_handle_ty(
             let local? = ir.locals_slice().get(atom.payload_a.as(usize)) else { return null; }
             local.ty.core
         },
-        .bound_var if atom.inherited_slot().is_none() => {
+        .bound_var => {
             let tref? = formal_type_ref(ir, .env_param, atom.payload_a) else { return null; }
             tref.core
         },
-        .rigid_param if atom.payload_a == ir.owner.*.raw_u32() => {
+        .rigid_param => {
             let tref? = formal_type_ref(ir, .env_param, atom.payload_b) else { return null; }
             tref.core
         },
@@ -552,6 +560,16 @@ fn extract_quote_handle_ty(
     let peeled = peel_type(pool, handle_core);
     return null while pool.tag_of(peeled) != RawTermTag.pointer;
     TermId.from_raw(pool.data_of(peeled))
+}
+
+fn is_global_singleton_quote_arg(pool: *SemanticPool, ty_env: RuntimeEnvId, arg: TermId) -> bool {
+    return true while pool.tag_of(arg) == RawTermTag.runtime_global;
+    return false while pool.tag_of(arg) != RawTermTag.hole or ty_env.is_empty();
+    let data = pool.data_of(arg);
+    return false while data / 65_536u32 != 2u32;
+    let hole_idx = (data % 65_536u32).as(usize);
+    let atom? = pool.env_atom(ty_env, hole_idx) else { return false; }
+    atom.kind == RuntimeAtomKind.global_singleton
 }
 
 fn is_quote_handle_arg(
@@ -590,12 +608,12 @@ fn is_quote_handle_arg(
     }
 
     -- Must pair with the immediately following runtime quote handle
-    -- (`lift *arg` local slot or concrete `.runtime_global`).
+    -- (`lift *arg` local/env/rigid slot or concrete global singleton).
     let rarg = resolved_args[arg_idx + 1usize].*;
     if extract_quote_handle_ty(pool, body, ty_env, rarg) is hty? do {
         return hty == arg;
     }
-    pool.tag_of(rarg) == RawTermTag.runtime_global and not is_opaque_or_raw(pool, arg, true)
+    is_global_singleton_quote_arg(pool, ty_env, rarg) and not is_opaque_or_raw(pool, arg, true)
 }
 
 fn resolve_nominal_args(
@@ -823,6 +841,9 @@ fn container_owns_buffer_of_elem(
     .body: ?*luna_body_ir.BodyIr = null,
     .ty_env: RuntimeEnvId = RuntimeEnvId.empty,
     .directional: bool = false,
+    .drop_trait: ?DeclId = null,
+    .non_owning_only: bool = false,
+    .target_env: Slice<TermId> = Slice<TermId>.empty(),
 ) -> bool {
     return true while depth > 8u32;
     let rt = resolve_in_env(fc.pool, raw_container, env);
@@ -830,7 +851,15 @@ fn container_owns_buffer_of_elem(
     return true while not expand_subobjects(fc, rt, step.ref);
     if step.nominal_decl is decl? do {
         let meta = step.nominal_meta.unwrap();
-        if nominal_has_direct_addr_field(fc, decl, meta) {
+        let skip_owning =
+            non_owning_only
+                and (if drop_trait is dt? do {
+                    luna_pool.all_closed(fc.pool, [rt.core].as_slice())
+                        and closed_type_has_direct_impl(fc, dt, rt.core)
+                } else {
+                    false
+                });
+        if not skip_owning and nominal_has_direct_addr_field(fc, decl, meta) {
             let pool = fc.pool;
             for i in 0usize..step.nominal_args.len() {
                 let a = step.nominal_args.get(i).unwrap();
@@ -847,9 +876,9 @@ fn container_owns_buffer_of_elem(
                 );
                 if directional {
                     return true while a == target
-                        or is_opaque_or_raw(pool, target, true)
+                        or is_opaque_or_raw(pool, target, false)
                         or is_opaque_or_raw(pool, a, false)
-                        or type_contains_aliasing_subobject(fc, target, a, Slice<TermId>.empty(), 1u32);
+                        or type_contains_aliasing_subobject(fc, target, a, target_env, 1u32);
                 } else {
                     return true while a == target
                         or type_contains_aliasing_subobject(fc, a, target, Slice<TermId>.empty(), 1u32);
@@ -872,6 +901,9 @@ fn container_owns_buffer_of_elem(
             .body = body,
             .ty_env = ty_env,
             .directional = directional,
+            .drop_trait = drop_trait,
+            .non_owning_only = non_owning_only,
+            .target_env = target_env,
         );
     }
     false
@@ -921,24 +953,127 @@ fn collect_pointer_targets(
     true
 }
 
-fn subobject_pair_may_alias(fc: *luna_fcu.Fcu, a: TermId, b: TermId) -> bool {
-    let empty = Slice<TermId>.empty();
-    type_contains_aliasing_subobject(fc, a, b, empty, 0u32)
-        or type_contains_aliasing_subobject(fc, b, a, empty, 0u32)
+fn subobject_pair_may_alias(
+    fc: *luna_fcu.Fcu,
+    a: TermId,
+    b: TermId,
+    .a_env: Slice<TermId> = Slice<TermId>.empty(),
+    .b_env: Slice<TermId> = Slice<TermId>.empty(),
+    .allow_raw_byte: bool = false,
+) -> bool {
+    let d = allow_raw_byte.select(0u32, 1u32);
+    let ra = resolve_in_env(fc.pool, a, a_env);
+    let rb = resolve_in_env(fc.pool, b, b_env);
+    let a_has_cap = not ra.env.is_empty() and term_mentions_bound_index(fc.pool, ra.core, null, 0u32);
+    let b_has_cap = not rb.env.is_empty() and term_mentions_bound_index(fc.pool, rb.core, null, 0u32);
+    let ab = if b_has_cap {
+        true
+    } else {
+        type_contains_aliasing_subobject(fc, ra.core, rb.core, ra.env, d)
+    }
+    return true while ab;
+    return true while a_has_cap;
+    type_contains_aliasing_subobject(fc, rb.core, ra.core, rb.env, d)
 }
 
-fn any_target_aliased_by(fc: *luna_fcu.Fcu, outer: TermId, targets: Slice<TermId>) -> bool {
-    let empty = Slice<TermId>.empty();
+fn any_target_aliased_by(
+    fc: *luna_fcu.Fcu,
+    outer: TermId,
+    targets: Slice<TermId>,
+    .outer_env: Slice<TermId> = Slice<TermId>.empty(),
+) -> bool {
     for i in 0usize..targets.len() {
-        return true while type_contains_aliasing_subobject(fc, outer, targets[i].*, empty, 0u32);
+        return true while type_contains_aliasing_subobject(fc, outer, targets[i].*, outer_env, 1u32);
     }
     false
 }
 
-fn pointer_targets_aliased_by(fc: *luna_fcu.Fcu, e_p: TermId, container: TermId) -> bool {
+fn pointer_targets_aliased_by(
+    fc: *luna_fcu.Fcu,
+    e_p: TermId,
+    container: TermId,
+    .e_p_env: Slice<TermId> = Slice<TermId>.empty(),
+    .container_env: Slice<TermId> = Slice<TermId>.empty(),
+) -> bool {
     var ptrs = Vec<TermId>.new();
-    return true while not collect_pointer_targets(fc, container, Slice<TermId>.empty(), ptrs.ref, 0u32);
-    any_target_aliased_by(fc, e_p, ptrs.as_slice())
+    return true while not collect_pointer_targets(fc, container, container_env, ptrs.ref, 0u32);
+    any_target_aliased_by(fc, e_p, ptrs.as_slice(), .outer_env = e_p_env)
+}
+
+fn is_single_field_raw_handle(fc: *luna_fcu.Fcu, raw_ty: TermId, .allow_typed_ptr: bool = false) -> bool {
+    let pool = fc.pool;
+    let fty = peel_type(pool, raw_ty);
+    let ftag = pool.tag_of(fty);
+    return false while not (ftag matches .nominal or .nominal_nullary);
+    return false while not luna_pool.all_closed(pool, [fty].as_slice());
+    let fdecl? = luna_resolution.nominal_head(fc, fty) else { return false; }
+    let fmeta = fc.metadata(fdecl)! {
+        _ => return false,
+    }
+    return false while fmeta.kind != .structure or fmeta.fields.len_usize() != 1usize;
+    let inner_fty? = fc.field_type(fdecl, 0usize) else { return false; }
+    let peeled_inner = peel_type(pool, inner_fty);
+    peeled_inner == TermId.ty_usize or (allow_typed_ptr and pool.tag_of(peeled_inner) == RawTermTag.pointer)
+}
+
+fn collect_buffer_elems(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    cont: TermId,
+    parent_args: Slice<TermId>,
+    ty_env: RuntimeEnvId,
+    out_elems: *Vec<TermId>,
+) -> bool {
+    let pool = fc.pool;
+    let decl? = luna_resolution.nominal_head(fc, cont) else { return false; }
+    let meta = fc.metadata(decl)! {
+        _ => return false,
+    }
+    out_elems.clear();
+    for ai in 0usize..parent_args.len() {
+        let a = parent_args[ai].*;
+        continue while pool.sort(a) != .ty or (pool.tag_of(a) matches .runtime_global or .hole or .lift_op);
+
+        -- On a buffer-deref site (`raw_addr.*`, `data.*.1.0`), exclude any
+        -- quote-bound allocator handle param — including an allocator-only
+        -- buffer struct (`RawBytes<SystemAllocator, global_alloc>`) so `elems`
+        -- becomes empty and fails closed instead of misclassifying the
+        -- allocator as the element.
+        continue while is_quote_handle_arg(
+            fc,
+            body,
+            decl,
+            meta,
+            parent_args,
+            ty_env,
+            ai,
+            .require_other_ty = false,
+        );
+        out_elems.push(a);
+    }
+    true
+}
+
+fn is_optional_some_tail(place: Place, step: u32) -> bool {
+    return true while step + 1u32 == place.depth;
+    return false while step + 3u32 != place.depth;
+    let ind1 = builtin.math.bit_and(place.indirect.wrapping_shr(1u32), 1u32);
+    let ind2 = builtin.math.bit_and(place.indirect, 1u32);
+    ind1 == 0u32
+        and ind2 == 0u32
+        and place.field_from_end(1u32) == 1u32
+        and place.field_from_end(0u32) == 0u32
+}
+
+fn place_root_type_ref(body: *luna_body_ir.BodyIr, place: Place) -> ?TypeRef {
+    if place.root matches .param or .env_param {
+        return formal_type_ref(body, place.root, place.ordinal);
+    }
+    if place.root == .stack {
+        let meta? = body.locals_slice().get(place.ordinal.as(usize)) else { return null; }
+        return meta.ty;
+    }
+    null
 }
 
 fn resolve_place_storage(
@@ -946,9 +1081,11 @@ fn resolve_place_storage(
     body: *luna_body_ir.BodyIr,
     place: Place,
     out: *PlaceStorage,
+    .allow_stack: bool = false,
 ) -> bool {
-    return false while not (place.root matches .param or .env_param);
-    let tref? = formal_type_ref(body, place.root, place.ordinal) else { return false; }
+    return false while not (place.root matches .param or .env_param)
+        and not (allow_stack and place.root == .stack);
+    let tref? = place_root_type_ref(body, place) else { return false; }
     let pool = fc.pool;
     let ty_env = tref.env;
     var cur = peel_type(pool, tref.core);
@@ -961,6 +1098,7 @@ fn resolve_place_storage(
     var owner_env = Vec<TermId>.new();
     var parent_nominal: ?TermId = null;
     var parent_args = Vec<TermId>.new();
+    var parent_args_env = Vec<TermId>.new();
     var step = 0u32;
     while step < place.depth {
         let is_deref =
@@ -978,7 +1116,33 @@ fn resolve_place_storage(
                 let (r_in, rep_in)? = resolve_unary_child(pool, cur, cur_env.as_slice()) else {
                     return false;
                 }
-                return false while pool.tag_of(r_in) != RawTermTag.pointer;
+                if pool.tag_of(r_in) != RawTermTag.pointer {
+                    if is_single_field_raw_handle(fc, r_in) and is_optional_some_tail(place, step) {
+                        let cont? = parent_nominal else { return false; }
+                        var elems = Vec<TermId>.new();
+                        return false while not collect_buffer_elems(
+                            fc,
+                            body,
+                            cont,
+                            parent_args.as_slice(),
+                            ty_env,
+                            elems.ref,
+                        );
+                        if elems.is_empty() {
+                            out.region.* = .opaque_buffer;
+                            out.ty_env.* = ty_env;
+                            return true;
+                        }
+                        out.region.* = .typed_buffer { owner: cont }
+                        out.elems.clear();
+                        out.elems.extend_from_slice(elems.as_slice());
+                        out.elem_env.clear();
+                        out.elem_env.extend_from_slice(parent_args_env.as_slice());
+                        out.ty_env.* = ty_env;
+                        return true;
+                    }
+                    return false;
+                }
                 cur = r_in;
                 if rep_in {
                     cur_env.clear();
@@ -997,37 +1161,21 @@ fn resolve_place_storage(
                 owner_env.extend_from_slice(cur_env.as_slice());
                 parent_nominal = null;
                 parent_args.clear();
+                parent_args_env.clear();
                 step += 1u32;
                 continue;
             }
-            if cur == TermId.ty_usize {
+            if cur == TermId.ty_usize or is_single_field_raw_handle(fc, cur) {
                 let cont? = parent_nominal else { return false; }
-                let decl? = luna_resolution.nominal_head(fc, cont) else { return false; }
-                let meta = fc.metadata(decl)! {
-                    _ => return false,
-                }
                 var elems = Vec<TermId>.new();
-                for ai in 0usize..parent_args.len() {
-                    let a = parent_args.get(ai).unwrap();
-                    continue while pool.sort(a) != .ty
-                        or (pool.tag_of(a) matches .runtime_global or .hole or .lift_op);
-
-                    -- On a buffer-deref site (`raw_addr.*`), exclude any quote-bound
-                    -- allocator handle param — including an allocator-only buffer struct
-                    -- (`RawBytes<SystemAllocator, global_alloc>`) so `elems` becomes empty
-                    -- and fails closed instead of misclassifying the allocator as the element.
-                    continue while is_quote_handle_arg(
-                        fc,
-                        body,
-                        decl,
-                        meta,
-                        parent_args.as_slice(),
-                        ty_env,
-                        ai,
-                        .require_other_ty = false,
-                    );
-                    elems.push(a);
-                }
+                return false while not collect_buffer_elems(
+                    fc,
+                    body,
+                    cont,
+                    parent_args.as_slice(),
+                    ty_env,
+                    elems.ref,
+                );
                 if elems.is_empty() {
                     out.region.* = .opaque_buffer;
                     out.ty_env.* = ty_env;
@@ -1037,16 +1185,21 @@ fn resolve_place_storage(
                     out.region.* = .typed_buffer { owner: cont }
                     out.elems.clear();
                     out.elems.extend_from_slice(elems.as_slice());
+                    out.elem_env.clear();
+                    out.elem_env.extend_from_slice(parent_args_env.as_slice());
                     out.ty_env.* = ty_env;
                     return true;
                 }
                 return false while elems.len() != 1usize;
                 cur = elems.get(0usize).unwrap();
                 cur_env.clear();
+                cur_env.extend_from_slice(parent_args_env.as_slice());
                 owner_ty = cur;
                 owner_env.clear();
+                owner_env.extend_from_slice(parent_args_env.as_slice());
                 parent_nominal = null;
                 parent_args.clear();
+                parent_args_env.clear();
                 step += 1u32;
                 continue;
             }
@@ -1087,6 +1240,7 @@ fn resolve_place_storage(
             }
             parent_nominal = null;
             parent_args.clear();
+            parent_args_env.clear();
             step += 2u32;
             continue;
         }
@@ -1103,6 +1257,7 @@ fn resolve_place_storage(
             }
             parent_nominal = null;
             parent_args.clear();
+            parent_args_env.clear();
             step += 1u32;
             continue;
         }
@@ -1112,22 +1267,27 @@ fn resolve_place_storage(
                 _ => return false,
             }
             return false while meta.kind != .structure or field_idx.as(usize) >= meta.fields.len_usize();
+            let fty? = fc.field_type(decl, field_idx.as(usize)) else { return false; }
+            let field_uses_bound = term_mentions_bound_index(pool, fty, null, 0u32);
             var args = Vec<TermId>.new();
             return false while not resolve_nominal_args(
                 pool,
                 cur,
                 cur_env.as_slice(),
                 args.ref,
-                .reject_captured_bound = true,
+                .reject_captured_bound = field_uses_bound,
             );
-            let fty? = fc.field_type(decl, field_idx.as(usize)) else { return false; }
             parent_nominal = cur;
             parent_args.clear();
             parent_args.extend_from_slice(args.as_slice());
+            parent_args_env.clear();
+            parent_args_env.extend_from_slice(cur_env.as_slice());
             let next_f = resolve_in_env(pool, fty, args.as_slice());
             cur = next_f.core;
             cur_env.clear();
-            cur_env.extend_from_slice(next_f.env);
+            if field_uses_bound {
+                cur_env.extend_from_slice(next_f.env);
+            }
             step += 1u32;
             continue;
         }
@@ -1173,52 +1333,50 @@ fn raw_storage_handle_step(
     let fty_raw? = unit.field_type(decl, field_idx.as(usize)) else { return false; }
     let fty = peel_type(pool, fty_raw, .unwrap_optional = true);
     return true while fty == TermId.ty_usize or pool.tag_of(fty) == RawTermTag.pointer;
-    let ftag = pool.tag_of(fty);
-    return false while not (ftag matches .nominal or .nominal_nullary);
-    return false while not luna_pool.all_closed(pool, [fty].as_slice());
-    let fdecl? = luna_resolution.nominal_head(unit, fty) else { return false; }
-    let fmeta = unit.metadata(fdecl)! {
-        _ => return false,
-    }
-    return false while fmeta.kind != .structure or fmeta.fields.len_usize() != 1usize;
-    let inner_fty? = unit.field_type(fdecl, 0usize) else { return false; }
-    let peeled_inner = peel_type(pool, inner_fty);
-    peeled_inner == TermId.ty_usize or pool.tag_of(peeled_inner) == RawTermTag.pointer
+    is_single_field_raw_handle(unit, fty, .allow_typed_ptr = true)
 }
 
 fn buffer_elem_may_invalidate_target(
     fc: *luna_fcu.Fcu,
     e_p: TermId,
+    e_p_env: Slice<TermId>,
     raw_target: TermId,
     target_env: Slice<TermId>,
+    .target_is_raw_ptr: bool = false,
 ) -> bool {
     let rt = resolve_in_env(fc.pool, raw_target, target_env);
     return true while not rt.env.is_empty() and term_mentions_bound_index(fc.pool, rt.core, null, 0u32);
-    type_contains_aliasing_subobject(fc, e_p, rt.core, Slice<TermId>.empty(), 0u32)
+    return true while target_is_raw_ptr and rt.core == TermId.ty_u8;
+    type_contains_aliasing_subobject(fc, e_p, rt.core, e_p_env, 1u32)
 }
 
-fn buffer_elem_may_back_str(fc: *luna_fcu.Fcu, e_p: TermId) -> bool {
-    return true while is_opaque_or_raw(fc.pool, e_p, true) or e_p == TermId.ty_str;
-    let empty = Slice<TermId>.empty();
-    type_contains_aliasing_subobject(fc, e_p, TermId.ty_str, empty, 1u32)
-        or container_owns_buffer_of_elem(fc, e_p, TermId.ty_u8, empty, 1u32)
+fn buffer_elem_may_back_str(fc: *luna_fcu.Fcu, e_p: TermId, e_p_env: Slice<TermId>) -> bool {
+    let rp = resolve_in_env(fc.pool, e_p, e_p_env);
+    return true while is_opaque_or_raw(fc.pool, rp.core, true) or rp.core == TermId.ty_str;
+    type_contains_aliasing_subobject(fc, rp.core, TermId.ty_str, rp.env, 1u32)
+        or container_owns_buffer_of_elem(fc, rp.core, TermId.ty_u8, rp.env, 1u32)
 }
 
 fn buffer_elem_may_invalidate_view_slot(
     fc: *luna_fcu.Fcu,
     body: *luna_body_ir.BodyIr,
     e_p: TermId,
+    e_p_env: Slice<TermId>,
     sq_ty: TermId,
     sq_env: Slice<TermId>,
     sq_ty_env: RuntimeEnvId,
     link: graphs.Link,
+    .drop_trait: ?DeclId = null,
 ) -> bool {
     let empty = Slice<TermId>.empty();
+    let rp = resolve_in_env(fc.pool, e_p, e_p_env);
+    let e_p_has_cap = not rp.env.is_empty() and term_mentions_bound_index(fc.pool, rp.core, null, 0u32);
     let slot_ty? = slot_type(body, link.slot) else {
+        return true while e_p_has_cap;
         return container_owns_buffer_of_elem(
             fc,
             sq_ty,
-            e_p,
+            rp.core,
             sq_env,
             0u32,
             .body = body,
@@ -1227,35 +1385,39 @@ fn buffer_elem_may_invalidate_view_slot(
         );
     }
     let view_ty = peel_type(fc.pool, slot_ty);
-    return buffer_elem_may_back_str(fc, e_p) while memory_flow.read_only_view_type(fc, view_ty);
+    return buffer_elem_may_back_str(fc, e_p, e_p_env) while memory_flow.read_only_view_type(fc, view_ty);
     var view_ptrs = Vec<TermId>.new();
     return true while not collect_pointer_targets(fc, view_ty, empty, view_ptrs.ref, 0u32);
     for k in 0usize..view_ptrs.len() {
         let vp = view_ptrs.get(k).unwrap();
-        return true while type_contains_aliasing_subobject(fc, e_p, vp, empty, 0u32)
-            or (memory_flow.read_only_view_type(fc, vp) and buffer_elem_may_back_str(fc, e_p))
+        return true while type_contains_aliasing_subobject(fc, rp.core, vp, rp.env, 1u32)
+            or (memory_flow.read_only_view_type(fc, vp) and buffer_elem_may_back_str(fc, e_p, e_p_env))
             or container_owns_buffer_of_elem(
                 fc,
                 vp,
-                e_p,
+                rp.core,
                 empty,
                 0u32,
                 .body = body,
                 .ty_env = sq_ty_env,
                 .directional = true,
+                .drop_trait = drop_trait,
+                .non_owning_only = true,
+                .target_env = rp.env,
             )
-            or pointer_targets_aliased_by(fc, e_p, vp);
+            or pointer_targets_aliased_by(fc, rp.core, vp, .e_p_env = rp.env);
     }
-    type_contains_aliasing_subobject(fc, e_p, view_ty, empty, 0u32)
+    type_contains_aliasing_subobject(fc, rp.core, view_ty, rp.env, 1u32)
         or container_owns_buffer_of_elem(
             fc,
             view_ty,
-            e_p,
+            rp.core,
             empty,
             0u32,
             .body = body,
             .ty_env = sq_ty_env,
             .directional = true,
+            .target_env = rp.env,
         )
 }
 
@@ -1265,40 +1427,57 @@ fn regions_may_alias(
     sp: *PlaceStorage,
     sq: *PlaceStorage,
     link: graphs.Link,
+    .drop_trait: ?DeclId = null,
+    .q_is_ptr: bool = false,
 ) -> bool {
-    let empty = Slice<TermId>.empty();
     let p_elems = sp.elems.as_slice();
+    let p_elem_env = sp.elem_env.as_slice();
     let sp_ty_env = sp.ty_env.*;
     let sq_ty_env = sq.ty_env.*;
     sq.region.* match {
         .opaque_buffer => true,
         .typed_buffer { owner: _ } => {
             let q_elems = sq.elems.as_slice();
+            let q_elem_env = sq.elem_env.as_slice();
             for i in 0usize..p_elems.len() {
                 let e_p = p_elems[i].*;
                 for j in 0usize..q_elems.len() {
                     let e_q = q_elems[j].*;
-                    return true while subobject_pair_may_alias(fc, e_p, e_q)
+                    return true while subobject_pair_may_alias(
+                        fc,
+                        e_p,
+                        e_q,
+                        .a_env = p_elem_env,
+                        .b_env = q_elem_env,
+                    )
                         or container_owns_buffer_of_elem(
                             fc,
                             e_q,
                             e_p,
-                            empty,
+                            q_elem_env,
                             0u32,
                             .body = body,
                             .ty_env = sq_ty_env,
                             .directional = true,
+                            .target_env = p_elem_env,
                         )
                         or container_owns_buffer_of_elem(
                             fc,
                             e_p,
                             e_q,
-                            empty,
+                            p_elem_env,
                             0u32,
                             .body = body,
                             .ty_env = sp_ty_env,
+                            .target_env = q_elem_env,
                         )
-                        or pointer_targets_aliased_by(fc, e_p, e_q);
+                        or pointer_targets_aliased_by(
+                            fc,
+                            e_p,
+                            e_q,
+                            .e_p_env = p_elem_env,
+                            .container_env = q_elem_env,
+                        );
                 }
             }
             false
@@ -1317,19 +1496,37 @@ fn regions_may_alias(
                 return true while buffer_elem_may_invalidate_target(
                     fc,
                     e_p,
+                    p_elem_env,
                     sq_owner_ty,
                     sq.owner_env.as_slice(),
+                    .target_is_raw_ptr = q_is_ptr,
                 )
-                    or any_target_aliased_by(fc, e_p, leaf_ptrs.as_slice())
+                    or any_target_aliased_by(fc, e_p, leaf_ptrs.as_slice(), .outer_env = p_elem_env)
+                    or (not q_is_ptr
+                        and container_owns_buffer_of_elem(
+                            fc,
+                            sq_ty,
+                            e_p,
+                            sq.env.as_slice(),
+                            0u32,
+                            .body = body,
+                            .ty_env = sq_ty_env,
+                            .directional = true,
+                            .drop_trait = drop_trait,
+                            .non_owning_only = true,
+                            .target_env = p_elem_env,
+                        ))
                     or (not link.structural
                         and buffer_elem_may_invalidate_view_slot(
                             fc,
                             body,
                             e_p,
+                            p_elem_env,
                             sq_ty,
                             sq.env.as_slice(),
                             sq_ty_env,
                             link,
+                            .drop_trait = drop_trait,
                         ));
             }
             false
@@ -1346,7 +1543,7 @@ fn pointee_types_may_alias(
     env_b: RuntimeEnvId,
 ) -> bool {
     let empty = Slice<TermId>.empty();
-    return true while subobject_pair_may_alias(fc, a, b)
+    return true while subobject_pair_may_alias(fc, a, b, .allow_raw_byte = true)
         or container_owns_buffer_of_elem(fc, a, b, empty, 0u32, .body = body, .ty_env = env_a)
         or container_owns_buffer_of_elem(fc, b, a, empty, 0u32, .body = body, .ty_env = env_b);
     var ptrs_a = Vec<TermId>.new();
@@ -1355,13 +1552,149 @@ fn pointee_types_may_alias(
         or not collect_pointer_targets(fc, b, empty, ptrs_b.ref, 0u32);
     for i in 0usize..ptrs_a.len() {
         let ta = ptrs_a.get(i).unwrap();
-        return true while subobject_pair_may_alias(fc, ta, b);
+        return true while subobject_pair_may_alias(fc, ta, b, .allow_raw_byte = true);
         for j in 0usize..ptrs_b.len() {
-            return true while subobject_pair_may_alias(fc, ta, ptrs_b.get(j).unwrap());
+            return true while subobject_pair_may_alias(
+                fc,
+                ta,
+                ptrs_b.get(j).unwrap(),
+                .allow_raw_byte = true,
+            );
         }
     }
     for j in 0usize..ptrs_b.len() {
-        return true while subobject_pair_may_alias(fc, a, ptrs_b.get(j).unwrap());
+        return true while subobject_pair_may_alias(fc, a, ptrs_b.get(j).unwrap(), .allow_raw_byte = true);
+    }
+    false
+}
+
+fn typed_buffer_disjoint_from_direct_local_ordered(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    buf_place: Place,
+    local_place: Place,
+) -> bool {
+    return false while local_place.root != .stack or local_place.indirect != 0u32;
+    var sp = PlaceStorage {}
+    return false while not resolve_place_storage(fc, body, buf_place, sp.ref, .allow_stack = true);
+    return false while not (sp.region matches .typed_buffer { ... });
+    var sq = PlaceStorage {}
+    return false while not resolve_place_storage(fc, body, local_place, sq.ref, .allow_stack = true);
+    let .direct_slot { ty: sq_ty, owner_ty: sq_owner_ty } = sq.region else { return false; }
+    let rt_owner = resolve_in_env(fc.pool, sq_owner_ty, sq.owner_env.as_slice());
+    return false while not rt_owner.env.is_empty()
+        and term_mentions_bound_index(fc.pool, rt_owner.core, null, 0u32);
+    var leaf_ptrs = Vec<TermId>.new();
+    return false while not collect_pointer_targets(fc, sq_ty, sq.env.as_slice(), leaf_ptrs.ref, 0u32);
+    let empty = Slice<TermId>.empty();
+    let p_elems = sp.elems.as_slice();
+    let p_elem_env = sp.elem_env.as_slice();
+    for i in 0usize..p_elems.len() {
+        let e_p = p_elems[i].*;
+        return false while subobject_pair_may_alias(fc, e_p, rt_owner.core, .a_env = p_elem_env)
+            or any_target_aliased_by(fc, e_p, leaf_ptrs.as_slice(), .outer_env = p_elem_env)
+            or container_owns_buffer_of_elem(
+                fc,
+                rt_owner.core,
+                e_p,
+                empty,
+                0u32,
+                .body = body,
+                .ty_env = sq.ty_env,
+                .directional = true,
+                .target_env = p_elem_env,
+            );
+    }
+    true
+}
+
+-- Symmetric type-disjointness proof for `separated(a, b)` when one operand is
+-- a direct stack local (e.g. `file: File`) and the other is a typed backing
+-- buffer (e.g. `bytes.raw_addr.*` of `Vec<u8>`). Fails closed on any subobject
+-- match, pointer target match, or owning/borrowed buffer match.
+fn typed_buffer_disjoint_from_direct_local(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    a: Place,
+    b: Place,
+) -> bool {
+    return false while a.overlaps(b);
+    typed_buffer_disjoint_from_direct_local_ordered(fc, body, a, b)
+        or typed_buffer_disjoint_from_direct_local_ordered(fc, body, b, a)
+}
+
+fn impl_entry_has_memory_view_spec(fc: *luna_fcu.Fcu, impl_decl: DeclId) -> bool {
+    let meta = fc.metadata(impl_decl)! {
+        _ => return true,
+    }
+    for i in 0usize..meta.associated.len_usize() {
+        let member = fc.associated(impl_decl, i)! {
+            _ => return true,
+        }
+        continue while not oracle.is_spec_decl(fc, member);
+        let saved = fc.signature(member)! {
+            _ => return true,
+        }
+        let sig_ty? = saved else { return true; }
+        let core? = fc.pool.function_core(sig_ty.term()) else { return true; }
+        let ret_raw? = fc.pool.extra_word(core, 0usize) else { return true; }
+        return true while ret_raw == TermId.ty_memory_view.raw_u32();
+    }
+    false
+}
+
+-- True iff `raw_ty` (or any by-value subobject) declares a `spec fn -> MemoryView`
+-- protocol/inherent view or carries quote runtime parameters (fail-closed on
+-- depth overflow, open types, closures, or missing metadata).
+fn nominal_has_memory_view_spec(fc: *luna_fcu.Fcu, raw_ty: TermId, env: Slice<TermId>, depth: u32) -> bool {
+    return true while depth >= 8u32;
+    let rt = resolve_in_env(fc.pool, raw_ty, env);
+    let pool = fc.pool;
+    return false while element_origins.scalar(pool, rt.core);
+    return true while is_opaque_or_raw(pool, rt.core, false);
+    let tag = pool.tag_of(rt.core);
+    return true while tag
+        matches .pointer
+        or .contextual_closure
+        or .closure_qualified
+        or .closure_context_value
+        or .trait_object
+        or .trait_object_nullary;
+    if tag matches .nominal or .nominal_nullary or .normal_form_type {
+        let decl? = luna_resolution.nominal_head(fc, rt.core) else { return true; }
+        let meta = fc.metadata(decl)! {
+            _ => return true,
+        }
+        return true while meta.has_quote_params;
+        let total_lanes = 1usize + fc.mounted_image_count();
+        for k in 0usize..total_lanes {
+            let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+            let count = fc.impl_count(lane)! {
+                _ => return true,
+            }
+            for i in 0usize..count {
+                let entry = fc.impl_entry(lane, i)! {
+                    _ => return true,
+                }
+                continue while entry.negative or luna_resolution.nominal_head(fc, entry.subject) != decl;
+                return true while impl_entry_has_memory_view_spec(fc, entry.impl_decl);
+            }
+        }
+    }
+    var step = SubobjectStep {}
+    return true while not expand_subobjects(fc, rt, step.ref);
+    let child_env = step.env_kind match {
+        .inherit => rt.env,
+        .empty => Slice<TermId>.empty(),
+        .nominal_args => step.nominal_args.as_slice(),
+    }
+    for i in 0usize..step.items.len() {
+        return true while nominal_has_memory_view_spec(
+            fc,
+            step.items.get(i).unwrap(),
+            child_env,
+            depth + 1u32,
+        );
     }
     false
 }
@@ -1375,6 +1708,7 @@ fn kill_may_invalidate_view(
     p: Place,
     link: graphs.Link,
     .ptc: ?*luna_resolution.PtcSolver = null,
+    .drop_trait: ?DeclId = null,
 ) -> bool {
     let q = link.place;
     return true while not (p.root matches .param or .env_param)
@@ -1434,7 +1768,15 @@ fn kill_may_invalidate_view(
                 }
                 var sq = PlaceStorage {}
                 if resolve_place_storage(fc, body, q, sq.ref) {
-                    return regions_may_alias(fc, body, sp.ref, sq.ref, link);
+                    return regions_may_alias(
+                        fc,
+                        body,
+                        sp.ref,
+                        sq.ref,
+                        link,
+                        .drop_trait = drop_trait,
+                        .q_is_ptr = q_is_ptr,
+                    );
                 }
             },
             .direct_slot { ty: _, owner_ty: _ } => {},

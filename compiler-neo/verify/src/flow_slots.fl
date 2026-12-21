@@ -25,6 +25,7 @@ derive Clone, Copy, Eq for Transfer;
 
 struct Event {
     captured: ExtraSlice = ExtraSlice.EMPTY,
+    borrowed: ExtraSlice = ExtraSlice.EMPTY,
     local: ?LocalIdx = null,
     field: ?u32 = null,
     path: ExtraSlice = ExtraSlice.EMPTY,
@@ -98,11 +99,82 @@ struct Program {
     captures: ExtraSlice = ExtraSlice.EMPTY,
     paths: Vec<u32> = Vec<u32>.new(),
     moved: Vec<LocalIdx> = Vec<LocalIdx>.new(),
+    env_borrows: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     events: Vec<Event>,
     locals: Vec<Lifetime>,
     arm_consumes: Vec<ArmConsume> = Vec<ArmConsume>.new(),
     arm_fields: Vec<u32> = Vec<u32>.new(),
     guard_arms: HashMap<u32, u32> = HashMap<u32, u32>.new(),
+}
+
+fn is_call_env_operand(body: *BodyIr, graph: *Cfg, id: ExprId) -> bool {
+    var cur = id;
+    if graph.parent(cur) is parent? do {
+        let pv = BodyExprView<.body = body> { id: parent }
+        if pv is .memory(.unary { op, value: _ }) do {
+            if op == RawOp.address_of {
+                cur = parent;
+            }
+        }
+    }
+    let call_id? = graph.parent(cur) else { return false; }
+    let cv = BodyExprView<.body = body> { id: call_id }
+    let envs = cv match {
+        .call(.general { environments, ... }) => environments,
+        .call_witness(w) => w.environments,
+        _ => return false,
+    }
+    let words = body.extra_slice();
+    for i in envs.start_usize()..envs.end_usize() {
+        return true while words[i].* == cur.raw_u32();
+    }
+    false
+}
+
+fn pattern_declares_local(body: *BodyIr, pat: PatId, target: LocalIdx, depth: usize) -> bool {
+    return false while depth >= 256usize;
+    let node = pattern_tree.Node.read(body, pat)! {
+        _ => return false,
+    }
+    return true while node.local == target;
+    for i in 0usize..node.children {
+        let child = node.child(body, i)! {
+            _ => continue,
+        }
+        return true while pattern_declares_local(body, child, target, depth + 1usize);
+    }
+    false
+}
+
+fn is_outer_local_in_closure(body: *BodyIr, graph: *Cfg, region: Region, local: LocalIdx) -> bool {
+    if region.closure is owner? do {
+        let cv = BodyExprView<.body = body> { id: owner }
+        if cv is .closure(c) do {
+            let words = body.extra_slice();
+            for pos in c.parameters.start_usize()..c.parameters.end_usize() {
+                return false while words[pos].* == local.raw_u32();
+            }
+            var pos = c.captures.start_usize();
+            while pos < c.captures.end_usize() {
+                return false while words[pos].* == local.raw_u32();
+                pos += 4usize;
+            }
+        }
+    }
+    let meta = body.locals_slice()[local.index()].*;
+    return true while meta.is_param or meta.is_env_param;
+    for i in 0usize..body.expr_count() {
+        let e = ExprId.new(i.as(u32)).unwrap();
+        continue while graph.active(e, region);
+        let v = BodyExprView<.body = body> { id: e }
+        v match {
+            .local_write(.bind { local: slot, ... }) if slot == local => return true,
+            .local_write(.pattern { pattern, ... })
+                if pattern_declares_local(body, pattern, local, 0usize) => return true,
+            _ => {},
+        }
+    }
+    false
 }
 
 fn scope_for(body: *BodyIr, graph: *Cfg, id: ExprId, root: ExprId) -> ExprId {
@@ -571,6 +643,13 @@ impl Program {
             if self.moved[i].* == local {
                 event.local = local;
                 event.action = .move;
+                return event;
+            }
+        }
+        for i in event.borrowed.start_usize()..event.borrowed.end_usize() {
+            if self.env_borrows[i].* == local {
+                event.local = local;
+                event.action = .borrow;
                 break;
             }
         }
@@ -593,7 +672,17 @@ impl Program {
     ) -> !VerifyErr Event {
         let view = BodyExprView<.body = body> { id: id }
         view match {
-            .local_read(local) => projected(body, graph, id, local, self.paths, copy_locals),
+            .local_read(local) => {
+                if
+                    self.region.closure.*.is_some()
+                        and not self.locals[local.index()].param.*
+                        and is_call_env_operand(body, graph, id)
+                        and is_outer_local_in_closure(body, graph, self.region.*, local)
+                {
+                    return Event {}
+                }
+                projected(body, graph, id, local, self.paths, copy_locals)
+            },
             .capture(
                 .load(slot),
             ) => projected(body, graph, id, self.capture(body, slot.raw_u32())!, self.paths, copy_locals),
@@ -603,6 +692,9 @@ impl Program {
             .closure(c) => {
                 -- Explicit initializers already appear in the outer region.
                 -- Implicit captures transfer their owning local exactly once.
+                -- Outer locals referenced only via `quote` call environments
+                -- inside the closure body are borrowed at closure creation so
+                -- uninitialized/moved outer quote roots remain rejected.
                 let words = body.extra_slice();
                 let first = self.moved.len();
                 var pos = c.captures.start_usize();
@@ -618,11 +710,41 @@ impl Program {
 
                     pos += 4usize;
                 }
+                let borrow_first = self.env_borrows.len();
+                for r in 0usize..graph.regions.len() {
+                    let sub = graph.regions[r].*;
+                    continue while sub.closure != id;
+                    for ei in 0usize..body.expr_count() {
+                        let expr = ExprId.new(ei.as(u32)).unwrap();
+                        continue while not graph.active(expr, sub);
+                        let ev_view = BodyExprView<.body = body> { id: expr }
+                        if ev_view is .local_read(loc) do {
+                            continue while not is_call_env_operand(body, graph, expr);
+                            continue while not is_outer_local_in_closure(body, graph, sub, loc);
+                            var dup = false;
+                            for bi in borrow_first..self.env_borrows.len() {
+                                if self.env_borrows[bi].* == loc {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if not dup {
+                                self.env_borrows.push(loc);
+                                self.locals[loc.index()].active.* = true;
+                            }
+                        }
+                    }
+                    break;
+                }
                 let items =
                     ExtraSlice
                         .new(first.as(u32), (self.moved.len() - first).as(u32))
                         .ok_or(VerifyErr.CfgMalformed)!;
-                Event { captured: items }
+                let borrows =
+                    ExtraSlice
+                        .new(borrow_first.as(u32), (self.env_borrows.len() - borrow_first).as(u32))
+                        .ok_or(VerifyErr.CfgMalformed)!;
+                Event { captured: items, borrowed: borrows }
             },
 
             .local_write(.bind { local, value }) => {

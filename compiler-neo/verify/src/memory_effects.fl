@@ -1258,8 +1258,9 @@ impl Analysis {
                             and ((graph.is_isolated_indirect(p) and isolated_disjoint(t, p.ordinal))
                                 or (graph.is_isolated_indirect(t) and isolated_disjoint(p, t.ordinal))
                                 or (graph.is_isolated_direct(p) and isolated_direct_disjoint(t, p.ordinal))
-                                or (graph.is_isolated_direct(t)
-                                    and isolated_direct_disjoint(p, t.ordinal)));
+                                or (graph.is_isolated_direct(t) and isolated_direct_disjoint(p, t.ordinal))
+                                or alias_domain
+                                    .typed_buffer_disjoint_from_direct_local(self.fc.*, self.body.*, p, t));
                     if not isolated_sep {
                         self.output.resources.require_separation(p, t, id, .fc = self.fc.*)!;
                     }
@@ -2066,6 +2067,7 @@ fn analyze(
     .empty_views: ?*pipeline.EmptyViews = null,
     .ptc: ?*luna_resolution.PtcSolver = null,
     .clone_trait: ?DeclId = null,
+    .drop_trait: ?DeclId = null,
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool)!;
@@ -2090,6 +2092,7 @@ fn analyze(
         requirement: requirement,
         collect_returns: true,
         clone_trait: clone_trait,
+        drop_trait: drop_trait,
     }
 
     -- Inferred private footprints still carry their preconditions.

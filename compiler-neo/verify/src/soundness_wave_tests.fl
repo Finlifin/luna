@@ -9119,3 +9119,452 @@ test wave31a_scoped_direct_effect_linear_barrier_and_negatives {
         }
     }
 }
+
+test wave32a_typed_u8_buffer_and_soavec_alias_disjointness_and_negatives {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let site = ExprId.new(0u32).unwrap();
+
+    -- Nominal `Vec<T>` { raw_addr: usize, raw_len: usize, raw_cap: usize }
+    let vec_decl = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(
+            fc.decls.set_fields(vec_decl, [TermId.ty_usize, TermId.ty_usize, TermId.ty_usize].as_slice()),
+        );
+
+    -- Nominal `NonNull<T>` { addr: usize }
+    let nn_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(nn_decl, [TermId.ty_usize].as_slice()));
+    let nn_u8 =
+        pool.intern(RawTermTag.nominal, 0u32, [nn_decl.raw_u32(), 0u32, TermId.ty_u8.raw_u32()].as_slice());
+    let opt_nn_u8 = pool.alloc_term(RawTermTag.optional, nn_u8.raw_u32());
+
+    -- Nominal `SoaVec<T>` { data: ?NonNull<u8>, raw_len: usize, raw_cap: usize }
+    let soa_decl = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(fc.decls.set_fields(soa_decl, [opt_nn_u8, TermId.ty_usize, TermId.ty_usize].as_slice()));
+
+    -- Nominal `File` { handle: i64 }, `HotRow` { tag: i64 }, `HasByte` { b: u8 }
+    let file_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(file_decl, [TermId.ty_i64].as_slice()));
+    let file_ty = pool.alloc_term(RawTermTag.nominal_nullary, file_decl.raw_u32());
+    let hot_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(hot_decl, [TermId.ty_i64].as_slice()));
+    let hot_ty = pool.alloc_term(RawTermTag.nominal_nullary, hot_decl.raw_u32());
+    let byte_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(byte_decl, [TermId.ty_u8].as_slice()));
+    let byte_ty = pool.alloc_term(RawTermTag.nominal_nullary, byte_decl.raw_u32());
+
+    let vec_u8 =
+        pool
+            .intern(
+                RawTermTag.nominal,
+                0u32,
+                [vec_decl.raw_u32(), 0u32, TermId.ty_u8.raw_u32()].as_slice(),
+            );
+    let vec_u32 =
+        pool
+            .intern(
+                RawTermTag.nominal,
+                0u32,
+                [vec_decl.raw_u32(), 0u32, TermId.ty_u32.raw_u32()].as_slice(),
+            );
+    let vec_file =
+        pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 0u32, file_ty.raw_u32()].as_slice());
+    let soa_hot =
+        pool.intern(RawTermTag.nominal, 0u32, [soa_decl.raw_u32(), 0u32, hot_ty.raw_u32()].as_slice());
+
+    let ptr_vec_u8 = pool.alloc_term(RawTermTag.pointer, vec_u8.raw_u32());
+    let ptr_file = pool.alloc_term(RawTermTag.pointer, file_ty.raw_u32());
+    let ptr_vec_file = pool.alloc_term(RawTermTag.pointer, vec_file.raw_u32());
+    let ptr_soa_hot = pool.alloc_term(RawTermTag.pointer, soa_hot.raw_u32());
+    let ptr_vec_u32 = pool.alloc_term(RawTermTag.pointer, vec_u32.raw_u32());
+    let ptr_i64 = pool.alloc_term(RawTermTag.pointer, TermId.ty_i64.raw_u32());
+    let ptr_u8 = pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+
+    let owner = fc.decls.add();
+    var b = BodyIrBuilder.new(owner);
+    let _p0 = b.push_local(param_meta(ty(ptr_vec_u8))).unwrap();
+    let _p1 = b.push_local(param_meta(ty(ptr_file))).unwrap();
+    let _p2 = b.push_local(param_meta(ty(ptr_vec_file))).unwrap();
+    let _p3 = b.push_local(param_meta(ty(ptr_soa_hot))).unwrap();
+    let _p4 = b.push_local(param_meta(ty(ptr_vec_u32))).unwrap();
+    let _p5 = b.push_local(param_meta(ty(ptr_i64))).unwrap();
+    let _p6 = b.push_local(param_meta(ty(ptr_u8))).unwrap();
+    let _p7 = b.push_local(param_meta(ty(TermId.ty_str))).unwrap();
+    let loc_file = b.push_local(local_meta(ty(file_ty))).unwrap();
+    let loc_byte = b.push_local(local_meta(ty(byte_ty))).unwrap();
+    let loc_vec_u8 = b.push_local(local_meta(ty(vec_u8))).unwrap();
+    let str_slot = b.push_local(local_meta(ty(TermId.ty_str))).unwrap();
+    let root = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
+    let body = b.finish(root).unwrap();
+
+    let kill_vec_u8 =
+        Place { root: .param, ordinal: 0u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    let view_file = graphs.Link {
+        slot: .local(_p1),
+        place: Place { root: .param, ordinal: 1u32 },
+        structural: true,
+    }
+    let view_vec_file_buf = graphs.Link {
+        slot: .local(_p2),
+        place: Place { root: .param, ordinal: 2u32 }.project(0u32, site).unwrap().pointee(site).unwrap(),
+        structural: false,
+    }
+    let view_str = graphs.Link {
+        slot: .local(str_slot),
+        place: Place { root: .param, ordinal: 1u32 },
+        structural: false,
+    }
+    let view_raw_u8 = graphs.Link {
+        slot: .local(_p6),
+        place: Place { root: .param, ordinal: 6u32 },
+        structural: true,
+    }
+
+    -- Positive A: `Vec<u8>` buffer kill does NOT invalidate `*File` or `Vec<File>` buffer.
+    std.panic.assert(not alias_domain.kill_may_invalidate_view(fc, body.ref, kill_vec_u8, view_file));
+    std
+        .panic
+        .assert(not alias_domain.kill_may_invalidate_view(fc, body.ref, kill_vec_u8, view_vec_file_buf));
+
+    -- Negative A: `Vec<u8>` buffer kill STILL invalidates `str` view and `*u8`!
+    std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, kill_vec_u8, view_str));
+    std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, kill_vec_u8, view_raw_u8));
+
+    -- Negative B: Raw `*u8` pointer kill STILL invalidates `*File` (top-level raw-byte wildcard preserved).
+    std
+        .panic
+        .assert(
+            alias_domain
+                .kill_may_invalidate_view(fc, body.ref, Place { root: .param, ordinal: 6u32 }, view_file),
+        );
+
+    -- Positive B + Negative C: `SoaVec<HotRow>.data.*.1.0` disjoint from `*Vec<u32>`, aliases `*i64`.
+    let kill_soa =
+        Place { root: .param, ordinal: 3u32 }
+            .project(0u32, site)
+            .unwrap()
+            .pointee(site)
+            .unwrap()
+            .project(1u32, site)
+            .unwrap()
+            .project(0u32, site)
+            .unwrap();
+    let view_vec_u32 = graphs.Link {
+        slot: .local(_p4),
+        place: Place { root: .param, ordinal: 4u32 },
+        structural: true,
+    }
+    let view_i64 = graphs.Link {
+        slot: .local(_p5),
+        place: Place { root: .param, ordinal: 5u32 },
+        structural: true,
+    }
+    std.panic.assert(not alias_domain.kill_may_invalidate_view(fc, body.ref, kill_soa, view_vec_u32));
+    std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, kill_soa, view_i64));
+
+    -- Positive C + Negative D: `separated(file, bytes.raw_addr.*)` vs `separated(has_byte, bytes.raw_addr.*)`.
+    let stack_file = Place { root: .stack, ordinal: loc_file.raw_u32() }
+    let stack_byte = Place { root: .stack, ordinal: loc_byte.raw_u32() }
+    let stack_vec_buf =
+        Place { root: .stack, ordinal: loc_vec_u8.raw_u32() }
+            .project(0u32, site)
+            .unwrap()
+            .pointee(site)
+            .unwrap();
+    std
+        .panic
+        .assert(
+            alias_domain.typed_buffer_disjoint_from_direct_local(fc, body.ref, stack_file, stack_vec_buf),
+        );
+    std
+        .panic
+        .assert(
+            not alias_domain
+                .typed_buffer_disjoint_from_direct_local(fc, body.ref, stack_byte, stack_vec_buf),
+        );
+
+    -- Negative E (`#1985`): `struct Cell { p: *i32 }` inside `struct Boxed<u64> { h: ?Cell }`
+    -- MUST NOT be misclassified as `.typed_buffer(u64)`: `kill(b.h.*.1.0)` MUST alias `*i32`.
+    let ptr_i32 = pool.alloc_term(RawTermTag.pointer, TermId.ty_i32.raw_u32());
+    let cell_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(cell_decl, [ptr_i32].as_slice()));
+    let cell_ty = pool.alloc_term(RawTermTag.nominal_nullary, cell_decl.raw_u32());
+    let opt_cell = pool.alloc_term(RawTermTag.optional, cell_ty.raw_u32());
+    let boxed_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(boxed_decl, [opt_cell].as_slice()));
+    let boxed_u64 =
+        pool
+            .intern(
+                RawTermTag.nominal,
+                0u32,
+                [boxed_decl.raw_u32(), 0u32, TermId.ty_u64.raw_u32()].as_slice(),
+            );
+    let ptr_boxed = pool.alloc_term(RawTermTag.pointer, boxed_u64.raw_u32());
+    var b2 = BodyIrBuilder.new(fc.decls.add());
+    let _b0 = b2.push_local(param_meta(ty(ptr_boxed))).unwrap();
+    let b1 = b2.push_local(param_meta(ty(ptr_i32))).unwrap();
+    let r2 = b2.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
+    let body2 = b2.finish(r2).unwrap();
+    let kill_cell =
+        Place { root: .param, ordinal: 0u32 }
+            .project(0u32, site)
+            .unwrap()
+            .pointee(site)
+            .unwrap()
+            .project(1u32, site)
+            .unwrap()
+            .project(0u32, site)
+            .unwrap();
+    let view_i32 = graphs.Link {
+        slot: .local(b1),
+        place: Place { root: .param, ordinal: 1u32 },
+        structural: true,
+    }
+    std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body2.ref, kill_cell, view_i32));
+}
+
+test wave32a_optional_take_cell_replacement_and_spec_fn_observer {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let site = ExprId.new(0u32).unwrap();
+
+    -- Part A: `Draft.replaces(self.*)` holds for `write(self.*) + kill(self.*)` (e.g. `OptionalOps.take`).
+    let self_cell = Place { root: .param, ordinal: 0u32 }.pointee(site).unwrap();
+    var d_take = oracle.Draft.seed();
+    d_take.facts.push(Fact { action: .write, place: self_cell });
+    d_take.facts.push(Fact { action: .kill, place: self_cell });
+    std.panic.assert(d_take.replaces(self_cell));
+
+    -- Negative: missing `write` or missing `kill` MUST return `false`.
+    var d_no_write = oracle.Draft.seed();
+    d_no_write.facts.push(Fact { action: .kill, place: self_cell });
+    std.panic.assert(not d_no_write.replaces(self_cell));
+    var d_no_kill = oracle.Draft.seed();
+    d_no_kill.facts.push(Fact { action: .write, place: self_cell });
+    std.panic.assert(not d_no_kill.replaces(self_cell));
+
+    -- Part B: `spec fn` caller gets verified P3 read-only summary (`Vec.index`); non-spec caller does not.
+    let pkg0 = luna_base.PackageId.new(0u16).unwrap();
+    let spec_caller = fc.decls.add(.exported = true);
+    let pure_caller = fc.decls.add(.exported = true);
+    let idx_callee = fc.decls.add(.exported = true);
+    let mut_callee = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(fc.decls.set_source(spec_caller, wave21a_source(pkg0, 0u32, spec_caller, .is_spec = true)));
+    let fn_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_u32);
+    std.panic.assert(fc.decls.set_signature(idx_callee, TypeId.from_term(pool, fn_sig).unwrap()));
+    std.panic.assert(fc.decls.set_signature(mut_callee, TypeId.from_term(pool, fn_sig).unwrap()));
+
+    var ro_sum = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    ro_sum.purity = 3u8;
+    ro_sum.memory_effect = 1u8;
+    ro_sum.contract_boundary = 3u8;
+    ro_sum.flags = luna_fcu.VerifyFlags.EMPTY;
+    ro_sum.flags.no_sync = true;
+    ro_sum.flags.no_free = true;
+    var ro_cert = VerifyOutput {
+        summary: ro_sum,
+        effect_members: Vec<u32>.new(),
+        extra_words: Vec<u32>.new(),
+        cleanup_sites: Vec<CleanupSite>.new(),
+        drop_glue_roots: Vec<TermId>.new(),
+    }
+    publish_cert(fc, idx_callee, ro_cert.ref);
+
+    var mut_sum = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    mut_sum.purity = 0u8;
+    mut_sum.memory_effect = 3u8;
+    mut_sum.contract_boundary = 3u8;
+    mut_sum.flags = luna_fcu.VerifyFlags.EMPTY;
+    var mut_cert = VerifyOutput {
+        summary: mut_sum,
+        effect_members: Vec<u32>.new(),
+        extra_words: Vec<u32>.new(),
+        cleanup_sites: Vec<CleanupSite>.new(),
+        drop_glue_roots: Vec<TermId>.new(),
+    }
+    publish_cert(fc, mut_callee, mut_cert.ref);
+
+    var orc = oracle.Oracle {}
+    let d_spec_ro = orc.resolve(fc, spec_caller, idx_callee).unwrap();
+    std.panic.assert(d_spec_ro.behavior.purity >= 3u8 and not d_spec_ro.default_bound);
+    let d_pure_ro = orc.resolve(fc, pure_caller, idx_callee).unwrap();
+    std.panic.assert(d_pure_ro.behavior.purity == 0u8 and d_pure_ro.default_bound);
+    let d_spec_mut = orc.resolve(fc, spec_caller, mut_callee).unwrap();
+    std.panic.assert(d_spec_mut.behavior.purity == 0u8 and d_spec_mut.default_bound);
+}
+
+test wave32a_scalar_flow_comptime_value_and_closure_quote_env_borrow {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+
+    -- Part A: `scalar_flow` decodes `RawOp.comptime_value` (`val_int(8)`) for `asserts`.
+    for want in [8u64, 7u64] {
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let v8 = pool.alloc_term(RawTermTag.val_int, 8u32);
+        let lhs = b.push_expr(RawOp.comptime_value, v8.raw_u32().as(u64), ty(TermId.ty_usize));
+        let rhs = b.push_expr(RawOp.lit_u64, want, ty(TermId.ty_usize));
+        let eq = b.binary(RawOp.int_eq, lhs, rhs, ty(TermId.ty_bool)).unwrap();
+        let chk =
+            b
+                .push_expr(
+                    RawOp.predicate_op,
+                    pack_sub(luna_body_ir.PredicateRole.assertion.code(), eq.raw_u32()),
+                    ty(TermId.ty_void),
+                );
+        let body = b.finish(chk).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res = verify_scalar_flow(pool, body.ref, cfg.ref);
+        if want == 8u64 {
+            std.panic.assert(res.is_ok());
+        } else {
+            std.panic.assert(res matches error VerifyErr.UnprovedAssertion(_));
+        }
+    }
+
+    -- Part B: Outer local `fc` passed only as a `call.environments` operand inside a closure
+    -- passes when initialized before closure creation, and STILL fails `.uninitialized` when not.
+    let fcu_decl = fc.decls.add();
+    let fcu_ty = ty(pool.alloc_term(RawTermTag.nominal_nullary, fcu_decl.raw_u32()));
+    let ptr_fcu = ty(pool.alloc_term(RawTermTag.pointer, fcu_ty.core.raw_u32()));
+    let fn_ty = ty(make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_void));
+    let callee_decl = fc.decls.add();
+    var pt = PerThread<fc>.new(0u8);
+    var ov = ImplOverlay.new();
+
+    for init_outer in [true, false] {
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let outer_fc =
+            b.push_local(if init_outer { param_meta(fcu_ty) } else { local_meta(fcu_ty) }).unwrap();
+        let fn_ref = b.push_expr(RawOp.function, callee_decl.raw_u32().as(u64), fn_ty);
+        let fc_read = b.local_read(outer_fc).unwrap();
+        let fc_addr = b.push_expr(RawOp.address_of, fc_read.raw_u32().as(u64), ptr_fcu);
+        let call_pkt = [BodyOperand.word(0u32), .word(1u32), .word(0u32), .expr(fc_addr)];
+        let inner_call =
+            b.packet_expr(RawOp.call, .expr(fn_ref), call_pkt.as_slice(), ty(TermId.ty_void)).unwrap();
+        let clo_pkt = [BodyOperand.word(0u32), .word(0u32)];
+        let clo = b.packet_expr(RawOp.closure, .expr(inner_call), clo_pkt.as_slice(), fn_ty).unwrap();
+        let body = b.finish(clo).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res = verify_affine_cleanup(pt.ref, body.ref, cfg.ref, ov.ref);
+        if init_outer {
+            std.panic.assert(res.is_ok());
+        } else {
+            let uninit = res match {
+                error VerifyErr.UseAfterMove(
+                    issue,
+                ) => issue.local == outer_fc and issue.kind == .uninitialized,
+                _ => false,
+            }
+            std.panic.assert(uninit);
+        }
+    }
+}
+
+test wave32a_two_hop_as_cell_struct_fields_return_and_slice_negative {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let site = ExprId.new(0u32).unwrap();
+    let pkg0 = luna_base.PackageId.new(0u16).unwrap();
+
+    let mod_decl = fc.decls.add(.exported = true);
+    let mod_ty = pool.alloc_term(RawTermTag.nominal_nullary, mod_decl.raw_u32());
+    let ptr_mod = pool.alloc_term(RawTermTag.pointer, mod_ty.raw_u32());
+
+    -- `RawHandle { raw: usize }` (no `spec fn -> MemoryView` impl, mirrors `c.Ptr<c.void>`).
+    let raw_handle_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(raw_handle_decl, [TermId.ty_usize].as_slice()));
+    let raw_handle_ty = pool.alloc_term(RawTermTag.nominal_nullary, raw_handle_decl.raw_u32());
+
+    -- `FakeSlice { addr: usize }` WITH a `spec fn buffer(*self) -> MemoryView` impl!
+    let fake_slice_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(fake_slice_decl, [TermId.ty_usize].as_slice()));
+    let fake_slice_ty = pool.alloc_term(RawTermTag.nominal_nullary, fake_slice_decl.raw_u32());
+    let slice_impl = fc.decls.add(.exported = true);
+    let slice_buf_spec = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    slice_buf_spec,
+                    wave21a_source(
+                        pkg0,
+                        0u32,
+                        slice_buf_spec,
+                        .is_spec = true,
+                        .lexical_parent = slice_impl,
+                    ),
+                ),
+        );
+    let ptr_fs = pool.alloc_term(RawTermTag.pointer, fake_slice_ty.raw_u32());
+    let sb_sig = make_fn_sig_exact(fc, [ptr_fs].as_slice(), TermId.ty_memory_view);
+    std.panic.assert(fc.decls.set_signature(slice_buf_spec, TypeId.from_term(pool, sb_sig).unwrap()));
+    std.panic.assert(fc.decls.set_associated(slice_impl, [slice_buf_spec].as_slice()));
+    var idx_builder = ImplIndexBuilder.new();
+    std
+        .panic
+        .assert(
+            idx_builder
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: slice_impl,
+                        trait_decl: fake_slice_decl,
+                        subject: fake_slice_ty,
+                        phase: .runtime,
+                        inherent: true,
+                    },
+                ),
+        );
+    fc.impl_index.* = idx_builder.freeze();
+
+    -- `Value { module: *Module, raw: RawHandle }`
+    let val_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(val_decl, [ptr_mod, raw_handle_ty].as_slice()));
+    let val_ty = pool.alloc_term(RawTermTag.nominal_nullary, val_decl.raw_u32());
+
+    -- `TwoPtrs { a: *Module, b: *Module }`
+    let two_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(two_decl, [ptr_mod, ptr_mod].as_slice()));
+    let two_ty = pool.alloc_term(RawTermTag.nominal_nullary, two_decl.raw_u32());
+
+    -- `Sneaky { module: *Module, s: FakeSlice }`
+    let sneaky_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(sneaky_decl, [ptr_mod, fake_slice_ty].as_slice()));
+    let sneaky_ty = pool.alloc_term(RawTermTag.nominal_nullary, sneaky_decl.raw_u32());
+
+    -- `CallSite { instruction: Value, pair: TwoPtrs, sneaky: Sneaky }`
+    let cs_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(cs_decl, [val_ty, two_ty, sneaky_ty].as_slice()));
+    let cs_ty = pool.alloc_term(RawTermTag.nominal_nullary, cs_decl.raw_u32());
+
+    var b = BodyIrBuilder.new(fc.decls.add());
+    let _p0 = b.push_local(param_meta(ty(cs_ty))).unwrap();
+    let root = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
+    let body = b.finish(root).unwrap();
+
+    for mode in 0u32..3u32 {
+        let field_place = Place { root: .param, ordinal: 0u32 }.project(mode, site).unwrap();
+        let bound_place = field_place.project(0u32, site).unwrap();
+        var rg = graphs.ResourceGraph { interface: true, explicit_return: true }
+        rg.obligations.push(Fact { action: .returned, place: bound_place });
+        let res =
+            rg.record(Fact { action: .returned, place: field_place }, root, .fc = fc, .body = body.ref);
+        if mode == 0u32 {
+            std.panic.assert(res.is_ok());
+        } else {
+            std.panic.assert(res matches error VerifyErr.UndeclaredReachability(_));
+        }
+    }
+}

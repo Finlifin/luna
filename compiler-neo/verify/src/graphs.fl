@@ -24,6 +24,7 @@ struct ResourceGraph {
     value_receiver: bool = false,
     indirect_read: bool = false,
     clone_trait: ?luna_base.DeclId = null,
+    drop_trait: ?luna_base.DeclId = null,
     result_views: Vec<luna_pool.TermId> = Vec<luna_pool.TermId>.new(),
 }
 
@@ -149,6 +150,55 @@ impl ResourceGraph {
         false
     }
 
+    -- When an explicit return bound expands through multi-hop `AsCell` (e.g.
+    -- `CallSite -> Value -> Value.module`) to a specific pointer field while
+    -- returning the enclosing by-value struct (`self.instruction`), permit the
+    -- return iff the struct has at least one view-carrying field and EVERY
+    -- view-carrying / memory-view-spec field is covered by the obligations.
+    fn permits_struct_fields_return(
+        *self,
+        p: Place,
+        id: ExprId,
+        fc: ?*luna_fcu.Fcu,
+        body: ?*luna_body_ir.BodyIr,
+        .depth: u32 = 0u32,
+    ) -> !VerifyErr bool {
+        return false while depth >= 4u32 or not self.explicit_return.*;
+        let unit? = fc else { return false; }
+        let ir? = body else { return false; }
+        var st = alias_domain.PlaceStorage {}
+        return false while not alias_domain.resolve_place_storage(unit, ir, p, st.ref);
+        let .direct_slot { ty, owner_ty: _ } = st.region else { return false; }
+        let pool = unit.pool;
+        let rt = alias_domain.resolve_in_env(pool, ty, st.env.as_slice());
+        return false while not (pool.tag_of(rt.core) matches .nominal or .nominal_nullary);
+        let decl? = luna_resolution.nominal_head(unit, rt.core) else { return false; }
+        let meta = unit.metadata(decl)! {
+            _ => return false,
+        }
+        return false while meta.kind != .structure or meta.has_quote_params or meta.fields.is_empty();
+        var args = Vec<luna_pool.TermId>.new();
+        return false while not alias_domain
+            .resolve_nominal_args(pool, rt.core, rt.env, args.ref, .reject_captured_bound = true);
+        var checked_view_field = false;
+        let empty = Slice<luna_pool.TermId>.empty();
+        for fi in 0usize..meta.fields.len_usize() {
+            let raw_fty? = unit.field_type(decl, fi) else { return false; }
+            let fty = alias_domain.resolve_in_env(pool, raw_fty, args.as_slice());
+            continue while element_origins.scalar(pool, fty.core);
+            continue while fty.env.is_empty()
+                and not memory_effects.carries_view(unit, luna_pool.TypeRef.pure_core(fty.core), 0u32)
+                and not alias_domain.nominal_has_memory_view_spec(unit, fty.core, empty, 0u32);
+            checked_view_field = true;
+            let fp = p.project(fi.as(u32), id)!;
+            let field_fact = Fact { action: .returned, place: fp }
+            continue while field_fact.permits(self.obligations.as_slice());
+            return false while not self
+                .permits_struct_fields_return(fp, id, fc, body, .depth = depth + 1u32)!;
+        }
+        checked_view_field
+    }
+
     fn record(
         *self,
         fact: Fact,
@@ -215,6 +265,9 @@ impl ResourceGraph {
             }
             if not permitted {
                 permitted = self.permits_indirect_return(p, id, fc, body)!;
+            }
+            if not permitted {
+                permitted = self.permits_struct_fields_return(p, id, fc, body)!;
             }
             if not permitted {
                 return error VerifyErr.UndeclaredReachability(issue) while not self.collect_returns.*;
@@ -809,7 +862,14 @@ impl DependencyGraph {
                         continue while alias_domain.param_is_open_by_value(unit, ir, p)
                             or alias_domain.param_is_open_by_value(unit, ir, link.place);
                         continue while not alias_domain
-                            .kill_may_invalidate_view(unit, ir, p, link, .ptc = ptc);
+                            .kill_may_invalidate_view(
+                                unit,
+                                ir,
+                                p,
+                                link,
+                                .ptc = ptc,
+                                .drop_trait = proof.drop_trait.*,
+                            );
                     }
                 }
                 link.alias = p;

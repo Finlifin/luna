@@ -33,6 +33,7 @@ struct LocalEvidence {
     sig: Signature,
     empty_views: EmptyViews,
     clone_trait: ?DeclId = null,
+    drop_trait: ?DeclId = null,
 }
 
 struct Certified {
@@ -60,6 +61,7 @@ fn prepare(
     select_drop_empty_views(pt, body, overlay, cleanup.sites.as_slice(), views.ref)!;
     select_drop_empty_views(pt, body, overlay, cleanup.drop_calls.sites.as_slice(), views.ref)!;
     let clone_trait = overlay.lookup(.resource(.clone));
+    let drop_trait = overlay.lookup(.resource(.drop));
     LocalEvidence {
         cfg: graph,
         scalar: scalar,
@@ -68,6 +70,7 @@ fn prepare(
         sig: sig,
         empty_views: views,
         clone_trait: clone_trait,
+        drop_trait: drop_trait,
     }
 }
 
@@ -95,6 +98,7 @@ fn solve(
             .empty_views = proof.empty_views,
             .ptc = ptc,
             .clone_trait = proof.clone_trait.*,
+            .drop_trait = proof.drop_trait.*,
             .runtime = runtime,
         )!;
     let required =

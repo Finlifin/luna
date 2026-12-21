@@ -204,6 +204,31 @@ fn discriminant(body: *BodyIr, ordinal: u32) -> ?u32 {
     extra[high.as(usize)].*
 }
 
+fn decode_comptime_scalar(pool: *SemanticPool, t: TermId) -> ?Fact {
+    let tag = pool.tag_of(t);
+    if tag == RawTermTag.val_bool {
+        return Fact.exact((pool.data_of(t) != 0u32).select(1i128, 0i128));
+    }
+    if tag == RawTermTag.val_int {
+        return Fact.exact(pool.data_of(t)'bitvec.as(i32).as(i128));
+    }
+    return null while tag != RawTermTag.val_int_big;
+    let header = pool.extra_word(t, 0usize)?;
+    let neg = header >= 0x8000_0000u32;
+    let limbs = header'bitvec[0..31].as(u32);
+    if limbs == 1u32 {
+        let mag = pool.extra_word(t, 1usize)?.as(i128);
+        return Fact.exact(if neg { 0i128 - mag } else { mag });
+    }
+    if limbs == 2u32 {
+        let low = pool.extra_word(t, 1usize)?.as(i128);
+        let high = pool.extra_word(t, 2usize)?.as(i128);
+        let mag = low + high.wrapping_shl(32u32);
+        return Fact.exact(if neg { 0i128 - mag } else { mag });
+    }
+    null
+}
+
 impl Analysis {
     fn local(*self, frame: usize, idx: LocalIdx, fallback: Fact) -> Fact {
         var cursor = frame;
@@ -299,27 +324,26 @@ impl Analysis {
 
             return Fact {}
         }
+        let left_ty = body.ty_of(left).unwrap().core;
+        let is_int_cmp = op matches .int_eq or .int_ne or .int_lt or .int_le or .int_gt or .int_ge;
+        let ptr_sized_int = left_ty == TermId.ty_usize or left_ty == TermId.ty_isize;
         if
-            (op
-                matches .int_eq
-                or .int_ne
-                or .int_lt
-                or .int_le
-                or .int_gt
-                or .int_ge
-                or .float_neg
-                or .float_add
-                or .float_sub
-                or .float_mul
-                or .float_div
-                or .float_rem
-                or .scalar_eq
-                or .template_eq
-                or .scalar_le
-                or .scalar_lt
-                or .scalar_gt
-                or .scalar_ge)
-                and limits(pool, body.ty_of(left).unwrap().core).is_none()
+            (is_int_cmp
+                or (op
+                    matches .float_neg
+                    or .float_add
+                    or .float_sub
+                    or .float_mul
+                    or .float_div
+                    or .float_rem
+                    or .scalar_eq
+                    or .template_eq
+                    or .scalar_le
+                    or .scalar_lt
+                    or .scalar_gt
+                    or .scalar_ge))
+                and limits(pool, left_ty).is_none()
+                and not (is_int_cmp and ptr_sized_int)
         {
             return Fact {}
         }
@@ -375,6 +399,16 @@ impl Analysis {
                     .boolean(v) => result = Fact.exact(v.select(1i128, 0i128)),
                     .present(_) => result.tag = 1u32,
                     .absent => result.tag = 0u32,
+                    .term(t) => {
+                        if decode_comptime_scalar(pool, t) is exact? do {
+                            result = exact;
+                        }
+                    },
+                    .comptime_value(tr) if tr.env.is_empty() => {
+                        if decode_comptime_scalar(pool, tr.core) is exact? do {
+                            result = exact;
+                        }
+                    },
                     _ => {},
                 },
 

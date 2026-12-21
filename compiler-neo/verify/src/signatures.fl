@@ -484,7 +484,7 @@ impl Signature {
                 if roots.is_empty() {
                     self.proved_empty.* = true;
                 } else {
-                    continue while count != 1usize;
+                    continue while count == 0usize;
                     let actual = term(pool, call, 4usize + types)!;
                     let base? = return_root(pool, actual)! else { continue; }
                     let site = luna_body_ir.ExprId.new(0u32).unwrap();
