@@ -1383,3 +1383,92 @@ test recursive_comptime_predicate_impl_and_is_bitvec_blanket {
                 matches error ElabErr.TypeMismatch,
         );
 }
+
+test deferred_bound_reduces_unpublished_comptime_predicates {
+    let source =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "const list_len: comptime fn(comptime T: Type, List<T>) -> Integer = .list_length'builtin; "
+        "const list_cat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> = .list_concat'builtin; "
+        "pub pure comptime fn TupleElemType(es: List<Type>, idx: Integer) -> Type { es[idx] } "
+        "pub pure comptime fn non_empty(es: List<Type>) -> bool { list_len(Type, es) > 0 } "
+        "pub pure comptime fn tail_types(es: List<Type>) -> List<Type> { "
+        "    let n = list_len(Type, es); "
+        "    var out: List<Type> = []; "
+        "    var i: Integer = 1; "
+        "    while i < n { out = list_cat(Type, out, [es[i]]); i += 1; } "
+        "    out "
+        "} "
+        "pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
+        "impl Eq for u64 { fn eq(*self, other: *Self) -> bool { self.* == other.* } } "
+        "impl Eq for Tuple<> { fn eq(*self, _other: *Self) -> bool { true } } "
+        "impl Eq for Tuple<.Es = Es> "
+        "where Es: List<Type>, requires non_empty(Es), "
+        "requires TupleElemType(Es, 0) :- Eq, "
+        "requires Tuple<.Es = tail_types(Es)> :- Eq "
+        "{ fn eq(*self, _other: *Self) -> bool { true } } "
+        "struct NoEq { x: u64 } "
+        "pub fn check_eq(a: T, b: T) -> bool where T: Type, requires T :- Eq { a.as(Eq).eq(b.ref) } "
+        "fn run_ok(a: Tuple<u64, u64>, b: Tuple<u64, u64>) -> bool { check_eq(a, b) } "
+        "fn run_bad(a: Tuple<u64, NoEq>, b: Tuple<u64, NoEq>) -> bool { check_eq(a, b) }";
+
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    let range = fc.ref.decls.register_hir(file.ref);
+    var unit_in = UnitInput.new(file.ref, range).unwrap();
+    unit_in.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, unit_in);
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        for i in 0usize..range.len_usize() {
+            let decl = unit_in.decl(i).unwrap();
+            continue while unit_in.owner(decl).unwrap().item_tag
+                matches .mod_def or .use_stmt or .impl_use_stmt;
+            let sig = infra_headers.elaborate_decl_sig(pt.ref, unit_in, decl)# {
+                luna_base.emit_diag(_) => {},
+            }
+            std
+                .panic
+                .assert(
+                    fc
+                        .ref
+                        .decls
+                        .set_signature(
+                            decl,
+                            luna_pool.TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap(),
+                        ),
+                );
+        }
+    }
+    for i in 0usize..range.len_usize() {
+        let decl = unit_in.decl(i).unwrap();
+        let row = unit_in.owner(decl).unwrap();
+        continue while row.item_tag != .const_def or ingest.compiler_symbol(unit_in, decl).is_none();
+        let term = infra_eval.builtin_value(fc.ref, unit_in, decl, row.body.unwrap()).unwrap();
+        let value = luna_pool.FrozenConstant.from_term(fc.ref.pool, term).unwrap();
+        std.panic.assert(fc.ref.decls.set_const_value(decl, value));
+    }
+    var candidates = luna_fcu.ImplIndexBuilder.new();
+    let built = infra_impls.collect_impls(fc.ref, unit_in, candidates.ref)# {
+        luna_base.emit_diag(_) => {},
+    }
+    std.panic.assert(built matches _!);
+    fc.ref.impl_index.* = candidates.freeze();
+
+    -- Deliberately elaborate `run_ok` / `run_bad` BEFORE `TupleElemType` / `non_empty` / `tail_types`
+    -- bodies are published in `fc.decls`, mirroring `driver/src/jobs.fl`'s local-before-public order.
+    var pt = PerThread<fc.ref>.new(0u8);
+    let ok_id = infra_tests.find(fc.ref, unit_in, "run_ok");
+    let ok_res = freeze.elaborate_fn_body(pt.ref, unit_in, ok_id)# {
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("unpublished deferred bound failed {} {}", d.code.number, d.message.as_str()),
+    }
+    std.panic.assert(ok_res matches _!);
+
+    let bad_id = infra_tests.find(fc.ref, unit_in, "run_bad");
+    let bad_res = freeze.elaborate_fn_body(pt.ref, unit_in, bad_id)# {
+        luna_base.emit_diag(_) => {},
+    }
+    std.panic.assert(bad_res matches error ElabErr.TypeMismatch);
+}

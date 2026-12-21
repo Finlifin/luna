@@ -38,6 +38,9 @@ derive Clone, Copy for Bound;
 fn resume_bound(
     pt: *PerThread<fc>,
     u: *UnitElab,
+    input: UnitInput,
+    caller: DeclId,
+    site: HirNodeId,
     goal: Bound,
     wait: WaitKey,
     seen: u64,
@@ -48,7 +51,7 @@ fn resume_bound(
         .freeze_to_type_ref(fc.pool, goal.subject, u.body.body.locals_slice().len().as(u32))! {
         _ => return .rejected(.UnresolvedMandatoryObligation),
     }
-    var query = requirements.TraitQuery<fc> { pt: pt, u: u }
+    var query = requirements.TraitQuery<fc> { pt: pt, u: u, input: input, caller: caller, site: site }
     query.check_trait(subject, goal.iface, Slice<TypeRef>.empty(), goal.phase)! {
         e => return .rejected(e),
     }
@@ -86,13 +89,20 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .runtime_phase
         }
 
+        let input = self.input.*;
+        let caller = self.source_owner();
+        let site = self.site.*;
         let query = Bound { subject: open, iface: iface, phase: phase }
         let answer =
             select_infer_impl(pt, open, iface, Slice<TypeRef>.empty(), phase, u.overlay, u.inf, u.ptc);
         let .blocked { wait_key, observed_gen, ... } = answer else { return; }
         u
             .scheduler
-            .submit(|| -> #await_fact GoalStep { resume_bound(pt, u, query, wait_key, observed_gen)# })! {
+            .submit(
+                || -> #await_fact GoalStep {
+                    resume_bound(pt, u, input, caller, site, query, wait_key, observed_gen)#
+                },
+            )! {
             e => return error failed(e),
         }
     }

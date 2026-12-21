@@ -55,15 +55,19 @@ where
         let start = self.locals.len();
         for i in 0usize..ast.child_count(node) {
             let child = ast.child(node, i).unwrap();
-            let tag = ast.tag(child) match {
-                .clause_param? => HirExprTag.resolved_clause_param,
-                .param_node? => HirExprTag.resolved_param,
-                _ => continue,
+            ast.tag(child) match {
+                .clause_param? => {
+                    generic = true;
+                    if ast.symbol(child) is name? do {
+                        self.declare_local(start, name, .resolved_clause_param, self.name_site(child))!;
+                    }
+                },
+                .param_node? => {
+                    let mode = self.parameter_mode(child);
+                    generic = generic or mode.is_comptime or mode.is_quote;
+                },
+                _ => {},
             }
-            let mode = self.parameter_mode(child);
-            generic = generic or tag == .resolved_clause_param or mode.is_comptime or mode.is_quote;
-            let name? = ast.symbol(child) else { continue; }
-            self.declare_local(start, name, tag, self.name_site(child))!;
         }
         generic
     }
@@ -582,4 +586,38 @@ test block_local_use_binds_single_grouped_aliased_and_respects_block_exit {
     }
     std.panic.assert_eq(unresolved_alpha_refs, 1usize);
     std.panic.assert_eq(unresolved_b_refs, 0usize);
+}
+
+test param_name_does_not_shadow_module_in_own_type_annotation {
+    var strings = luna_base.StringPool.new();
+    let hir =
+        regression
+            .build(
+                "mod unit { pub struct IirUnit {} } "
+                "fn inspect(unit: *unit.IirUnit, tag: u32) -> bool { let _ = unit; let _ = tag; true }",
+                strings.ref,
+            );
+    let unit_sym = strings.lookup("unit").unwrap();
+    let iir_sym = strings.lookup("IirUnit").unwrap();
+    var resolved_mod = 0usize;
+    var resolved_iir = 0usize;
+    var resolved_param = 0usize;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let .expr(expr) = node.element else { continue; }
+        let tag = hir.expr_tag(expr).unwrap();
+        if node.name == unit_sym {
+            if tag == HirExprTag.resolved_module {
+                resolved_mod += 1usize;
+            } else if tag == HirExprTag.resolved_param {
+                resolved_param += 1usize;
+            }
+        }
+        if node.name == iir_sym and tag == HirExprTag.resolved_def {
+            resolved_iir += 1usize;
+        }
+    }
+    std.panic.assert_eq(resolved_mod, 1usize);
+    std.panic.assert_eq(resolved_iir, 1usize);
+    std.panic.assert_eq(resolved_param, 1usize);
 }

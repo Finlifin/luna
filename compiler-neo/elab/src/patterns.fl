@@ -250,26 +250,63 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         fallback: ?str,
     ) -> !ElabErr ?TypeRef {
         let u = self.unit.*;
-        let scope? = self.input.*.for_decl(iface) else { return null; }
-        let owner = scope.owner(iface).unwrap();
-        let root = scope.hir.node(owner.node).unwrap();
         var fallback_index: ?u16 = null;
-        var index = 0u16;
 
-        for i in 0usize..root.children.len_usize() {
-            let id = scope.hir.child(owner.node, i).unwrap();
-            let .item(item) = scope.hir.element(id).unwrap() else { continue; }
-            let entry = scope.hir.owner(item).unwrap();
+        if self.input.*.for_decl(iface) is scope? do {
+            let owner = scope.owner(iface).unwrap();
+            let root = scope.hir.node(owner.node).unwrap();
+            var index = 0u16;
 
-            if entry.item_tag == .assoc_decl {
-                let text = fc.strings.get(entry.name);
+            for i in 0usize..root.children.len_usize() {
+                let id = scope.hir.child(owner.node, i).unwrap();
+                let .item(item) = scope.hir.element(id).unwrap() else { continue; }
+                let entry = scope.hir.owner(item).unwrap();
+
+                if entry.item_tag == .assoc_decl {
+                    let text = fc.strings.get(entry.name);
+                    if text == primary {
+                        let resolved =
+                            normalize_assoc_type(
+                                self.pt.*,
+                                subject,
+                                iface,
+                                index,
+                                self.phase(),
+                                u.overlay,
+                                u.inf,
+                                u.ptc,
+                            );
+                        let .normalized(t) = resolved else { return null; }
+                        return t;
+                    }
+                    if fallback is alt? do {
+                        if text == alt and fallback_index.is_none() {
+                            fallback_index = index;
+                        }
+                    }
+                }
+                index += 1u16;
+            }
+        } else {
+            let meta = fc.metadata(iface)! {
+                _ => return null,
+            }
+            for i in 0usize..meta.associated.len_usize() {
+                break while i > u16.MAX.as(usize);
+                let member = fc.associated(iface, i)! {
+                    _ => return null,
+                }
+                let child = fc.metadata(member)! {
+                    _ => continue,
+                }
+                let text = fc.strings.get(child.name);
                 if text == primary {
                     let resolved =
                         normalize_assoc_type(
                             self.pt.*,
                             subject,
                             iface,
-                            index,
+                            i.as(u16),
                             self.phase(),
                             u.overlay,
                             u.inf,
@@ -280,11 +317,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 }
                 if fallback is alt? do {
                     if text == alt and fallback_index.is_none() {
-                        fallback_index = index;
+                        fallback_index = i.as(u16);
                     }
                 }
             }
-            index += 1u16;
         }
         if fallback_index is alt_idx? do {
             let resolved =
@@ -561,6 +597,29 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         let bare = kind == .symbol;
+        if witness is w_slot? do {
+            let tag_pat = self
+                .unit
+                .*
+                .body
+                .variant_pattern(decl, index, Slice<PatId>.empty(), .span = n.span)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+            return tag_pat while bare;
+            return self
+                .variant_view_payload_pattern(
+                    n,
+                    kind,
+                    target_subject,
+                    shape,
+                    w_slot,
+                    name,
+                    tag_pat,
+                    borrowed,
+                    domains,
+                );
+        }
+
         let named = kind == .app_struct;
         let decl_meta = fc.metadata(decl)! {
             _ => return error ElabErr.InvalidDeclaration,
@@ -904,12 +963,180 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
+    fn resolve_variant_view_output(
+        *self,
+        raw_out: TypeRef,
+        shape: TypeRef,
+        iface: DeclId,
+        sym_term: TermId,
+    ) -> !ElabErr TypeRef {
+        var out = raw_out;
+        let peeled = self.value_operand(out).unwrap_or(out);
+        let tag = fc.pool.tag_of(peeled.core);
+        if tag == RawTermTag.associated_type_call {
+            let view_fn = if self.phase() == .comptime_phase {
+                self.pattern_assoc_type(shape, iface, "ViewComptime", "View")!
+            } else {
+                self.pattern_assoc_type(shape, iface, "View", null)!
+            }
+            if view_fn is fn_ref? do {
+                let fn_tag = fc.pool.tag_of(fn_ref.core);
+                var words = Vec<u32>.new();
+                if fn_tag == RawTermTag.val_fn_nullary {
+                    words.push(fc.pool.data_of(fn_ref.core));
+                    words.push(TermId.ty_type.raw_u32());
+                    words.push(0u32);
+                    words.push(1u32);
+                    words.push(sym_term.raw_u32());
+                    let call = fc.pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice());
+                    out = TypeRef.with_env(call, fn_ref.env);
+                } else if fn_tag == RawTermTag.val_fn {
+                    let fn_decl = fc.pool.extra_word(fn_ref.core, 0usize).unwrap();
+                    let cap_count = fc.pool.extra_word(fn_ref.core, 1usize).unwrap().as(usize);
+                    words.push(fn_decl);
+                    words.push(TermId.ty_type.raw_u32());
+                    words.push(cap_count.as(u32));
+                    words.push(1u32);
+                    for ci in 0usize..cap_count {
+                        words.push(fc.pool.extra_word(fn_ref.core, 2usize + ci).unwrap());
+                    }
+                    words.push(sym_term.raw_u32());
+                    let call = fc.pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice());
+                    out = TypeRef.with_env(call, fn_ref.env);
+                }
+            }
+        } else if tag == RawTermTag.associated_type {
+            var scope = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            out = infra_methods.resolve_projection_ref(scope.ref, self.unit.*, peeled)!;
+        } else if tag == RawTermTag.comptime_call and self.phase() == .comptime_phase {
+            let pair = [shape, ty(sym_term)];
+            out = fc.pool.subst_term(out.core, pair.as_slice());
+        }
+        self.reduce_type_call(out)
+    }
+
+    fn variant_view_apply(
+        *self,
+        n: HirNode,
+        call: expr_protocol_calls.ProtocolCall,
+        method: ExprId,
+        args: Slice<ExprId>,
+        shape: TypeRef,
+        sym_term: TermId,
+    ) -> !ElabErr ExprId {
+        let signature = self.value_type(method);
+        let sig = self.callable(signature.core).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != args.len().as(u32);
+        var values = Vec<ExprId>.new();
+        values.push(method);
+        for i in 0usize..args.len() {
+            let value = args[i].*;
+            let term = self.signature_term(sig, 2usize + i)!;
+            let expected =
+                self.value_operand(TypeRef.with_env(term, signature.env)).ok_or(ElabErr.InvalidType)!;
+            let actual = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while self.component(actual, actual.core)
+                != self.component(expected, expected.core);
+            values.push(value);
+        }
+        let result = self.signature_term(sig, 0usize)!;
+        let raw_out = self.component(signature, result);
+        let out = self.resolve_variant_view_output(raw_out, shape, call.record.trait_decl, sym_term)!;
+        self.unit.*.body.call_witness(call.slot, values.as_slice(), out, .span = n.span)! {
+            _ => return error ElabErr.InvalidCall,
+        }
+    }
+
+    fn variant_view_payload_pattern(
+        *self,
+        n: HirNode,
+        kind: HirPatTag,
+        target_subject: TypeRef,
+        shape: TypeRef,
+        w_slot: WitnessIdx,
+        name: SymId,
+        tag_pat: PatId,
+        borrowed: bool,
+        domains: *PatternDomains,
+    ) -> !ElabErr PatId {
+        let record = self.unit.*.body.body.witness_of(w_slot).ok_or(ElabErr.InvalidPattern)!;
+        let call = expr_protocol_calls.ProtocolCall { slot: w_slot, record: record }
+        let sym_term = fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32());
+        let payload_m = if self.phase() == .comptime_phase {
+            self.protocol_member(n, call, "variant_pattern_view_payload_comptime", null)! {
+                .InvalidCall =>
+                    self.protocol_member(n, call, "variant_pattern_view_payload", ty(sym_term))!,
+                err => return error err,
+            }
+        } else {
+            self.protocol_member(n, call, "variant_pattern_view_payload", ty(sym_term))!
+        }
+
+        -- Observe the scrutinee after the tag check succeeds so payload
+        -- extraction never runs on a mismatched variant and the match
+        -- matrix still merges all arms into one tag switch.
+        let local = luna_body_ir.LocalMeta {
+            name: SymId.empty,
+            ty: target_subject,
+            is_mutable: false,
+            is_comptime: self.phase() == .comptime_phase,
+            is_param: false,
+            is_env_param: false,
+        }
+        let obs_slot = self.unit.*.body.push_local(local)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let obs_pat = self.unit.*.body.bind_pattern(obs_slot, tag_pat, .observe = true, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let scrut_read = self.emit(n, RawOp.local, obs_slot.raw_u32().as(u64), target_subject);
+        let borrowed_ty: ?TypeRef = if borrowed { shape } else { null }
+        let recv = self.list_receiver(n, payload_m, scrut_read, shape, borrowed_ty)!;
+        let tag_e = self.emit(n, RawOp.lit_sym, name.raw_u32().as(u64), ty(TermId.ty_symbol));
+        let call_args = [recv, tag_e];
+        let payload_e = self.variant_view_apply(n, call, payload_m, call_args.as_slice(), shape, sym_term)!;
+        let payload_ty = self.value_type(payload_e);
+        return error ElabErr.InvalidPattern while payload_ty.core == TermId.ty_noreturn;
+
+        let inner_pat = if kind == .app_struct {
+            self.record_pattern(n, payload_ty, false, domains, .start_at = 1usize)!
+        } else {
+            let arity = n.children.len_usize() - 1usize;
+            if arity == 0usize {
+                return error ElabErr.InvalidPattern while payload_ty.core != TermId.ty_void
+                    and payload_ty.core != TermId.ty_unit;
+                self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span)
+            } else if arity == 1usize {
+                self.pattern(self.child(n, 1usize)!, payload_ty, domains)!
+            } else {
+                let peeled = self.value_operand(payload_ty).ok_or(ElabErr.InvalidType)!;
+                let concrete = self.proven_concrete_type(peeled).unwrap_or(peeled);
+                let tuple_shape = self.shape(concrete)!;
+                return error ElabErr.InvalidPattern while tuple_shape.element.is_some()
+                    or tuple_shape.len != arity;
+                var parts = Vec<PatId>.new();
+                for i in 0usize..arity {
+                    let child = self.child(n, 1usize + i)!;
+                    parts.push(self.pattern(child, tuple_shape.at(i).unwrap(), domains)!);
+                }
+                self.unit.*.body.tuple_pattern(parts.as_slice(), .span = n.span)! {
+                    _ => return error ElabErr.InvalidPattern,
+                }
+            }
+        }
+
+        self.unit.*.body.then_pattern(obs_pat, payload_e, inner_pat, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+    }
+
     fn record_pattern(
         *self,
         node: HirNode,
         subject: TypeRef,
         named: bool,
         domains: *PatternDomains,
+        .start_at: ?usize = null,
     ) -> !ElabErr PatId {
         let peeled = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
         let subject = self.proven_concrete_type(peeled).unwrap_or(peeled);
@@ -928,7 +1155,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         var rest = false;
-        let start = named.select(1usize, 0usize);
+        let start = start_at.unwrap_or(named.select(1usize, 0usize));
         for i in start..node.children.len_usize() {
             let child = self.child(node, i)!;
             let item = self.node(child);
@@ -3682,4 +3909,109 @@ test module_qualified_error_variant_patterns_on_concrete_and_deferred_rows {
                 matches error ElabErr.InvalidPattern,
         );
     std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+}
+
+test variant_pattern_view_payload_tuple_struct_and_let_else {
+    var code = 0u16;
+    let defs =
+        "pub enum NodeTag { empty, num, pair, item, dead, } "
+        "pub struct PairData { pub lhs: u32, pub rhs: u32, } "
+        "pub struct ItemData { pub kind: u32, pub id: u32, } "
+        "pub pure comptime fn NodePayload(tag: Symbol) -> Type { "
+        "    tag match { "
+        "        .empty => void, "
+        "        .num => u32, "
+        "        .pair => PairData, "
+        "        .item => ItemData, "
+        "        _ => NoReturn, "
+        "    } "
+        "} "
+        "pub trait VariantPatternView { "
+        "    assoc Tag: Type; "
+        "    assoc View: pure comptime fn(Symbol) -> Type; "
+        "    fn variant_pattern_view_tag(*self) -> Tag; "
+        "    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag); "
+        "} "
+        "pub unsafe trait StableVariantPatternView :- VariantPatternView {} "
+        "pub struct NodeHandle { pub raw: u32, } "
+        "impl VariantPatternView for NodeHandle { "
+        "    assoc Tag: Type = NodeTag; "
+        "    assoc View: pure comptime fn(Symbol) -> Type = NodePayload; "
+        "    fn variant_pattern_view_tag(*self) -> NodeTag { .empty } "
+        "    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) { "
+        "        inline when { "
+        "            tag == .empty => (), "
+        "            tag == .num => self.raw.*, "
+        "            tag == .pair => PairData { lhs: self.raw.*, rhs: self.raw.* }, "
+        "            tag == .item => ItemData { kind: self.raw.*, id: self.raw.* }, "
+        "            else => loop {}, "
+        "        } "
+        "    } "
+        "} "
+        "unsafe impl StableVariantPatternView for NodeHandle {} ";
+
+    -- Positive 1: exhaustive StableVariantPatternView match with struct, tuple, wildcard, and bare arms.
+    let ok_match =
+        std
+            .fmt
+            .format(
+                "{}fn eval(h: NodeHandle) -> u32 {{ "
+                "    h match {{ "
+                "        .pair {{ lhs: l, rhs: r }} => l + r, "
+                "        .num(v) => v, "
+                "        .item(_) => 1u32, "
+                "        .empty => 0u32, "
+                "        .dead => 2u32, "
+                "    }} "
+                "}}",
+                defs,
+            );
+    let body = expr_tests.program(ok_match.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("variant view match failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert(body.match_plans_slice()[0usize].is_exhaustive.*);
+
+    -- Positive 2: `let .item(info) = h else ...` and `let .pair { lhs, rhs } = h else ...`.
+    let ok_let =
+        std
+            .fmt
+            .format(
+                "{}fn pick(h: NodeHandle) -> u32 {{ "
+                "    let .item(info) = h else {{ "
+                "        let .pair {{ lhs, rhs }} = h else {{ return 0u32; }} "
+                "        return lhs + rhs; "
+                "    }} "
+                "    info.kind + info.id "
+                "}}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_let.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("variant view let-else failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative 1: unknown struct field on payload type rejects.
+    let bad_field =
+        std
+            .fmt
+            .format(
+                "{}fn bad(h: NodeHandle) -> u32 {{ let .pair {{ bogus }} = h else {{ return 0u32; }} bogus }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad_field.as_str(), code.ref, .builtin_protocols = true).is_err());
+
+    -- Negative 2: payload extraction on a `NoReturn` tag rejects with InvalidPattern.
+    let bad_dead =
+        std
+            .fmt
+            .format(
+                "{}fn bad(h: NodeHandle) -> u32 {{ let .dead(x) = h else {{ return 0u32; }} 1u32 }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_dead.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.InvalidPattern,
+        );
 }

@@ -346,6 +346,16 @@ where
                     .try_push(Storage { name: name, decl: target, local_start: self.locals.len() })!;
             }
         }
+        if frame.tag == AstTag.param_node and not self.stack.is_empty() {
+            let parent = self.stack.get(self.stack.len() - 1usize).unwrap();
+            if
+                parent.decl.is_some() or parent.tag == AstTag.expr_lambda or parent.tag == AstTag.expr_ty_fn
+            {
+                if self.ast.*.symbol(frame.node) is name? do {
+                    self.declare_local(parent.saved, name, .resolved_param, self.name_site(frame.node))!;
+                }
+            }
+        }
         if frame.tag matches .expr_let or .expr_var or .expr_const_stmt or .expr_attributed {
             self.bind_statement(id)!;
         }
