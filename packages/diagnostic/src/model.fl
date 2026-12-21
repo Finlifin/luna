@@ -114,7 +114,7 @@ impl Label {
     -- GlobalSpan always indexes bytes. Select IndexType.byte when rendering it.
     pub fn from_span(
         sources: *SourceMap<.A = A, .allocator = alloc>,
-        span: GlobalSpan<span_map>,
+        span: GlobalSpan<span_map, .A = A, .allocator = alloc>,
         .message: ?str = null,
         .color: Color = Color.plain,
         .order: i32 = 0i32,
@@ -124,7 +124,7 @@ impl Label {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        quote span_map: *SourceMap,
+        quote span_map: *SourceMap<.A = A, .allocator = alloc>,
         requires Id<span_map> == Id<sources>,
     {
         let (file, start, end) = sources.resolve_span(span)?;

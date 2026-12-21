@@ -69,7 +69,7 @@ where
     pub fn try_insert(*self, key: K, value: V) -> !AllocErr ?V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell, value'reach)
                 and verification.read(key'reach, value'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)
@@ -98,7 +98,7 @@ where
     pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell, value'reach)
                 and verification.read(key'reach, value'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)

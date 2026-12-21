@@ -198,7 +198,7 @@ test source_many_snapshots_and_custom_allocator {
         std.panic.assert(map.latest("v").contains(next));
     }
     std.panic.assert(map.text(first).unwrap_or("") == "original");
-    let original = SourceSpan<map.ref, first> { start: 1u34, len: 3u30 }
+    let original = SourceSpan<map.ref, first, .A = std.mem.ArenaAllocator, .allocator = arena.ref> { start: 1u34, len: 3u30 }
     std.panic.assert(original.text().unwrap_or("") == "rig");
 }
 

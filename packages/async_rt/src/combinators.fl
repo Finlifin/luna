@@ -417,8 +417,7 @@ where
             let dst_ptr = unsafe { builtin.mem.raw_ptr(Vec<AsyncMutex<?U>>, dst_addr) }
             let item = take_item<T>(src_ptr[n - 1usize - idx])#;
             let value = callback.*(item)#;
-            let guard = dst_ptr[idx].lock()#;
-            let _ = unsafe { builtin.mem.replace(guard.get(), value) }
+            put_item<U>(dst_ptr[idx], value)#;
         },
     }
     var result = Vec<U>.with_capacity(n);
@@ -429,6 +428,12 @@ where
     }
     result.reverse();
     result
+}
+
+fn put_item(slot: *AsyncMutex<?U>, value: U) -> #AsyncRuntimeOps void where U {
+    let guard = slot.lock()#;
+    let old = unsafe { builtin.mem.replace(guard.get(), value) }
+    builtin.mem.drop(old);
 }
 
 fn take_item(slot: *AsyncMutex<?T>) -> #AsyncRuntimeOps T where T {

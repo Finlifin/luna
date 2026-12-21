@@ -153,6 +153,7 @@ where
     SA: Type,
     requires SA :- Allocator,
     quote salloc: lift *SA,
+    requires separated(hash, stack),
 {
     let base = stack.len();
     stack.try_push(root)!;

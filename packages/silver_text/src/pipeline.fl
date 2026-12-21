@@ -120,7 +120,7 @@ impl TextStyle {
 }
 
 pub pure fn classify_script(cp: u32) -> ScriptKind {
-    if (cp >= 0x0590u32 and cp <= 0x05FFu32) {
+    if cp >= 0x0590u32 and cp <= 0x05FFu32 {
         return ScriptKind.hebrew;
     }
     if (cp >= 0x0600u32 and cp <= 0x06FFu32) or (cp >= 0x0750u32 and cp <= 0x077Fu32) {
