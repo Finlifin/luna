@@ -968,7 +968,27 @@ impl Analysis {
         let paths = graph.origins(.register(operand), id)!;
         for i in 0usize..paths.len() {
             let source = paths.get(i).unwrap();
-            out.push(if left == p.depth { p.rebase(source, id)! } else { p.tail(left, source, id)! });
+            var mapped = if left == p.depth { p.rebase(source, id)! } else { p.tail(left, source, id)! }
+
+            -- Cloning through a pointer whose provenance is an abstract trait
+            -- view (`source.projection`) produces a value whose borrowed view is
+            -- bounded by that same abstract view rather than widening to the
+            -- entire owning field.
+            if
+                left == p.depth
+                    and p.depth == 0u32
+                    and source.projection.is_some()
+                    and mapped.projection.is_none()
+            {
+                if p.projection is member? do {
+                    if self.output.resources.clone_trait.* is ct? do {
+                        if pipeline.trait_owns_member(self.fc.*, ct, member) {
+                            mapped.projection = source.projection;
+                        }
+                    }
+                }
+            }
+            out.push(mapped);
         }
         out
     }

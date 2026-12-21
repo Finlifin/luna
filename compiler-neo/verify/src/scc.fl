@@ -115,8 +115,9 @@ struct PrivateGroup {
     order: Vec<Component>,
 }
 
--- Recovery only. Include nested and unreachable calls conservatively
--- because the caller has no verified CFG yet.
+-- Recovery and invalidation only. Include nested and unreachable
+-- calls as well as function-value references conservatively because
+-- the caller has no verified CFG yet.
 pub fn uses_local_summary(fc: *Fcu, owner: DeclId, .unavailable: ?Slice<usize> = null) -> !VerifyErr bool {
     let guard = fc.decls.body(owner).ok_or(VerifyErr.CfgMalformed)!;
     let body = guard.view();
@@ -124,10 +125,14 @@ pub fn uses_local_summary(fc: *Fcu, owner: DeclId, .unavailable: ?Slice<usize> =
     let owner_src = fc.decls.source(body.owner.*);
     for i in 0usize..body.expr_count() {
         let id = ExprId.new(i.as(u32)).ok_or(VerifyErr.CfgMalformed)!;
-        let call? = Call.read(body, id)! else { continue; }
-        let target? = call.callee else { continue; }
+        let target_opt: ?DeclId = if (Call.read(body, id)!) is call? do {
+            call.callee
+        } else {
+            calls.target(body, id)
+        }
+        let target? = target_opt else { continue; }
         continue while boundary(fc, target);
-        let info = fc.decls.metadata(target).ok_or(VerifyErr.CfgMalformed)!;
+        let info? = fc.decls.metadata(target) else { continue; }
         if unavailable is failed? do {
             return true while failed.contains(info.module.as(usize).ref);
         } else {

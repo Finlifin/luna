@@ -74,9 +74,10 @@ impl ResourceGraph {
             continue while ob.action != .returned;
 
             -- An explicit indirect return obligation `&prefix.*` (e.g. `&self.*`
-            -- or `&self.rows.*`) covers any view reached through at least one
-            -- indirection below `prefix` (paired with the exact caller-side Galois
-            -- dual `indirect_view_covers_kill` in `DependencyGraph.invalidate`).
+            -- or `&self.rows.*`) covers views reached through an indirection
+            -- below a field of `prefix`, NOT a second-level heap buffer behind
+            -- `prefix.*` itself (`p.reached_through(ob.place)`), paired with the
+            -- exact caller-side Galois dual `indirect_view_covers_kill`.
             -- For unannotated generic functions relying on automatic element
             -- transport (`explicit_return == false`), only allow stepping into a
             -- raw backing storage handle (`usize`, `*T`, or a closed single-field
@@ -89,7 +90,7 @@ impl ResourceGraph {
                     and ob.place.field_from_end(0u32) == 0u32
             {
                 let prefix = ob.place.prefix(ob.place.depth - 1u32, id)!;
-                continue while not p.reached_through(prefix);
+                continue while not p.reached_through(prefix) or p.reached_through(ob.place);
                 return true while self.explicit_return.* or raw_storage_handle_step(fc, body, prefix, p);
             }
         }
@@ -844,10 +845,14 @@ fn extract_quote_handle_ty(
 }
 
 -- Exact Galois dual of `permits_indirect_return` for `&prefix.*` views:
--- because `&prefix.*` authorizes returning any view `q` with
--- `q.reached_through(prefix)`, killing `p` with `p.reached_through(prefix)`
+-- because `&prefix.*` authorizes returning a view `q` with
+-- `q.reached_through(prefix) and not q.reached_through(prefix.*)`, killing
+-- `p` with `p.reached_through(prefix) and not p.reached_through(prefix.*)`
 -- must invalidate a non-structural, non-transported view recorded as
--- `prefix.*` across all roots (including `.stack` and `.global`).
+-- `prefix.*` across all roots (including `.stack` and `.global`), while
+-- killing a second-level heap buffer through `*view` (e.g. `store.trail.pop()`
+-- at `self.stores.raw_addr.*.4.0.*` when `view = self.stores.raw_addr.*`)
+-- never frees `*view` itself.
 fn indirect_view_covers_kill(view: Place, kill_place: Place) -> bool {
     return false while view.projection.is_some()
         or view.depth == 0u32
@@ -857,7 +862,7 @@ fn indirect_view_covers_kill(view: Place, kill_place: Place) -> bool {
     let prefix = view.prefix(view.depth - 1u32, site)! {
         _ => return false,
     }
-    kill_place.reached_through(prefix)
+    kill_place.reached_through(prefix) and not kill_place.reached_through(view)
 }
 
 fn raw_storage_handle_step(

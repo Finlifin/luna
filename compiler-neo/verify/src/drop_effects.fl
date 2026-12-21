@@ -509,6 +509,7 @@ fn owned_place(
     paths: Slice<u32>,
     bindings: Slice<contracts.Binding>,
     sources: Slice<?LocalIdx>,
+    .choices: ?*Vec<Place> = null,
 ) -> !VerifyErr ?Place {
     var local = site.kind match {
         .drop_local(x) or .drop_trait_object(x) or .drop_field { local: x, ... } => x,
@@ -557,6 +558,18 @@ fn owned_place(
         let fields = owned.Members.of(fc, ty)!;
         return error VerifyErr.CfgMalformed while index.as(usize) >= fields.len();
         let tag = fc.pool.tag_of(fc.pool.callback_base(ty.core));
+        if choices is selected? do {
+            let branch: ?u32 = tag match {
+                .optional => 1u32,
+                .error_qualified => (index != 0u32).select(1u32, 0u32),
+                _ => null,
+            }
+            if branch is arm? do {
+                if not outcome_cases.excluded(selected.as_slice(), place, arm) {
+                    selected.push(place.project(arm, site.site_expr)!);
+                }
+            }
+        }
         place = tag match {
             .optional => place.payload(1u32, 0u32, site.site_expr)!,
             .error_qualified => place.payload(index, 0u32, site.site_expr)!,
@@ -578,7 +591,15 @@ fn permission(
 ) -> !VerifyErr ?Fact {
     var entry = outcome_cases.Entry.new(body, .pool = fc.pool)!;
     entry.ref.at_site(body, graph, at)!;
-    let path? = owned_place(fc, body, site, paths, entry.bindings.as_slice(), sources)! else {
+    let path? = owned_place(
+        fc,
+        body,
+        site,
+        paths,
+        entry.bindings.as_slice(),
+        sources,
+        .choices = entry.choices.ref,
+    )! else {
         return null;
     }
     var allowed = Vec<Fact>.new();

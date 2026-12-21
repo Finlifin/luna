@@ -354,9 +354,14 @@ fn analyze_single_worker(
     var unavailable = Vec<usize>.new();
     while start < local.len() {
         let pkg = local[start].pkg.*;
+        let start_module = local[start].module.*;
         var end = start + 1usize;
 
-        while end < local.len() and local[end].pkg.* == pkg {
+        while
+            end < local.len()
+                and local[end].pkg.* == pkg
+                and (pkg != usize.MAX or local[end].module.* == start_module)
+        {
             end += 1usize;
         }
 
@@ -560,9 +565,14 @@ fn analyze(
     var unavailable = Vec<usize>.new();
     while start < local.len() {
         let pkg = local[start].pkg.*;
+        let start_module = local[start].module.*;
         var end = start + 1usize;
 
-        while end < local.len() and local[end].pkg.* == pkg {
+        while
+            end < local.len()
+                and local[end].pkg.* == pkg
+                and (pkg != usize.MAX or local[end].module.* == start_module)
+        {
             end += 1usize;
         }
 
@@ -768,6 +778,8 @@ test package_private_cross_module_calls_share_one_scc_group {
         "pub fn entry() -> u32 { caller() }";
     let peer_src =
         "use helper.ping; "
+        "fn noop_cb(_x: usize) {} "
+        "pub fn take_cb() -> fn(usize) -> void { noop_cb } "
         "fn pong(k: u32) -> u32 { if k == 0u32 { 0u32 } else { ping(k - 1u32) } }";
     let helper_ok =
         "use peer.pong; "
@@ -793,11 +805,16 @@ test package_private_cross_module_calls_share_one_scc_group {
         let ok = compiler.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(ok.exit_code, 0i32);
 
-        -- Negative: stack escape in `helper.fl` fails with E7306 attributed to `helper.fl`.
+        -- Negative: stack escape in `helper.fl` fails with E7306 attributed to `helper.fl`,
+        -- and public functions referencing private function values in sibling modules are
+        -- cleanly skipped instead of emitting spurious E2901 CfgMalformed diagnostics.
         std.fs.write_str(helper.as_str(), helper_bad).unwrap();
         let bad = compiler.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(bad.exit_code, 1i32);
         std.panic.assert_eq(bad.diagnostics[0usize].code.number.*, 7306u16);
+        for d in 0usize..bad.diagnostics.len() {
+            std.panic.assert(bad.diagnostics[d].code.number.* != 2901u16);
+        }
     }
     std.fs.remove_file(peer.as_str()).unwrap();
     std.fs.remove_file(helper.as_str()).unwrap();

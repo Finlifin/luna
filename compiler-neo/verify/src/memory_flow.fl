@@ -255,6 +255,7 @@ impl:origins Analysis {
             let preserves_sum_view =
                 unwrapped_sum
                     and address.is_none()
+                    and not element_origins.scalar(self.fc.*.pool, t.core)
                     and not proven_scalar(self.fc.*.pool, t.core, self.ptc.*)
                     and graph.has_origin(.register(source))
                     and not graph.intact(.register(source));
