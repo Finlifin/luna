@@ -917,6 +917,10 @@ fn check_locals(
             let id = ExprId.new(cursor.as(u32)).unwrap();
             continue while not graph.active(id, region);
             let consumer? = graph.parent(id) else { continue; }
+
+            -- A borrowed local read does not transfer ownership into a temporary;
+            -- the owning local retains its full linear and drop obligations.
+            continue while program.events[id.index()].action.* == .borrow;
             let unused = discarded(body, graph, id);
             continue while not unused and not holds_operands(body, consumer);
 

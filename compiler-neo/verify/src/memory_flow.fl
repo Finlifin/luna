@@ -596,6 +596,13 @@ impl:origins Analysis {
             return true;
         }
 
+        if op matches .mem_manually_drop_wrap or .mem_manually_drop_unwrap {
+            return error VerifyErr.CfgMalformed while inputs.len_usize() != op.arity();
+            let value = extra_expr(self.body.*, inputs, 0usize)!;
+            graph.transfer(.register(value), .register(id), id)!;
+            return true;
+        }
+
         return false while not (op
             matches .mem_ptr_addr or .mem_ptr_read or .mem_borrow_str or .mem_representation_byte);
         return error VerifyErr.CfgMalformed while inputs.len_usize() != op.arity();

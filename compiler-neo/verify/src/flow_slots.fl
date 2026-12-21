@@ -71,6 +71,32 @@ fn scope_for(body: *BodyIr, graph: *Cfg, id: ExprId, root: ExprId) -> ExprId {
     root
 }
 
+fn pattern_binds_value(body: *BodyIr, pat: PatId, depth: usize) -> bool {
+    return true while depth >= 256usize;
+    let node = pattern_tree.Node.read(body, pat)! {
+        _ => return true,
+    }
+    return true while node.op matches .binding or .code_evidence;
+    for i in 0usize..node.children {
+        let child = node.child(body, i)! {
+            _ => return true,
+        }
+        return true while pattern_binds_value(body, child, depth + 1usize);
+    }
+    false
+}
+
+fn match_consumes_scrutinee(body: *BodyIr, plan: luna_body_ir.MatchPlanIdx) -> bool {
+    let p? = body.plan_of(plan) else { return true; }
+    return true while p.arms.end_usize() > body.arms_slice().len();
+    for i in p.arms.start_usize()..p.arms.end_usize() {
+        let arm = body.arms_slice()[i].*;
+        continue while not arm.reachable;
+        return true while pattern_binds_value(body, arm.pattern, 0usize);
+    }
+    false
+}
+
 fn projected(body: *BodyIr, graph: *Cfg, id: ExprId, local: LocalIdx, paths: *Vec<u32>) -> Event {
     var event = Event { local: local, action: .move }
     let start = paths.len();
@@ -92,6 +118,10 @@ fn projected(body: *BodyIr, graph: *Cfg, id: ExprId, local: LocalIdx, paths: *Ve
             .memory(.unary { op, value: _ }) if op == RawOp.address_of => event.action = .borrow,
             .memory(.index { value, index: _ }) if at == value => event.action = .borrow,
             .take_view(_) => event.action = .borrow,
+            .control_flow(.select_arm { scrutinee, plan, ... })
+                if scrutinee == at and not match_consumes_scrutinee(body, plan) => event.action = .borrow,
+            .arithmetic(.binary { op, ... })
+                if op matches .int_eq or .int_ne or .scalar_eq => event.action = .borrow,
             .call(.dyn_call { receiver, by_value, ... })
                 if receiver == at and not by_value => event.action = .borrow,
             .call(.simple { callee, ... }) or .call(.general { callee, ... })

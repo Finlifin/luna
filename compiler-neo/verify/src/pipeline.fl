@@ -603,17 +603,198 @@ fn trait_owns_member(fc: *Fcu, trait_decl: DeclId, member: DeclId) -> bool {
     false
 }
 
+fn find_impl_entry(
+    fc: *Fcu,
+    owner: DeclId,
+    trait_decl: DeclId,
+    subject: luna_pool.TypeRef,
+) -> ?luna_fcu.ImplEntry {
+    if fc.impl_index.unique_row(owner) is row? do {
+        return fc.impl_index.entry(row);
+    }
+    let total_lanes = 1usize + fc.mounted_image_count();
+    for k in 0usize..total_lanes {
+        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+        for pass in 0usize..3usize {
+            let bucket = when {
+                pass
+                    == 0usize =>
+                    fc.impl_bucket_for(lane, trait_decl, subject.core)! {
+                        _ => continue,
+                    },
+                pass
+                    == 1usize =>
+                    fc.impl_bucket(lane, trait_decl, luna_fcu.BLANKET)! {
+                        _ => continue,
+                    },
+                else =>
+                    fc.impl_bucket(lane, owner, luna_fcu.NAMED)! {
+                        _ => continue,
+                    },
+            }
+            for i in bucket.start_usize()..bucket.end_usize() {
+                let entry = fc.impl_entry(lane, i)! {
+                    _ => break,
+                }
+                return entry while entry.impl_decl == owner;
+            }
+        }
+    }
+    null
+}
+
+fn decode_impl_subst(body: *BodyIr, range: ExtraSlice) -> ?Vec<luna_pool.TypeRef> {
+    return null while range.len_usize() % 2usize != 0usize;
+    let words = body.extra_slice();
+    return null while range.end_usize() > words.len();
+    var out = Vec<luna_pool.TypeRef>.with_capacity(range.len_usize() / 2usize);
+    var pos = range.start_usize();
+    while pos + 1usize < range.end_usize() {
+        let core = luna_pool.TermId.from_raw(words[pos].*)?;
+        let env = luna_pool.RuntimeEnvId.new(words[pos + 1usize].*)?;
+        out.push(luna_pool.TypeRef.with_env(core, env));
+        pos += 2usize;
+    }
+    out
+}
+
+fn check_impl_subst_read_only(
+    pt: *PerThread<fc>,
+    overlay: *ImplOverlay,
+    owner: DeclId,
+    trait_decl: DeclId,
+    subject: luna_pool.TypeRef,
+    subst: Slice<luna_pool.TypeRef>,
+    method_name: luna_base.SymId,
+    depth: u32,
+    .use_trait_bound: bool = false,
+) -> !VerifyErr bool where quote fc: *Fcu {
+    return false while depth >= 16u32;
+    let found = find_impl_entry(fc, owner, trait_decl, subject);
+    if found is entry? do {
+        var checked_constraint = false;
+        for i in entry.constraints.start_usize()..entry.constraints.end_usize() {
+            let clause = fc.impl_requirement(entry.lane, i)! {
+                _ => return false,
+            }
+            clause match {
+                .either(_, _) => return false,
+                .satisfies(subj_t, req_trait) => {
+                    continue while req_trait != trait_decl;
+                    let elem = fc.pool.subst_term(subj_t, subst);
+                    return false while not trait_method_is_read_only(
+                        pt,
+                        overlay,
+                        elem,
+                        req_trait,
+                        Slice<luna_pool.TypeRef>.empty(),
+                        method_name,
+                        depth + 1u32,
+                        .use_trait_bound = use_trait_bound,
+                    )!;
+                    checked_constraint = true;
+                },
+                .applied(subj_t, head_t) => {
+                    return false while fc.pool.tag_of(head_t) != luna_pool.RawTermTag.nominal;
+                    let req_raw? = fc.pool.extra_word(head_t, 0usize) else { return false; }
+                    let req_trait? = DeclId.new(req_raw) else { return false; }
+                    continue while req_trait != trait_decl;
+                    let n? = fc.pool.extra_word(head_t, 1usize) else { return false; }
+                    return false while n == 0u32;
+                    var req_args = Vec<luna_pool.TypeRef>.with_capacity(n.as(usize));
+                    for k in 0usize..n.as(usize) {
+                        let w? = fc.pool.extra_word(head_t, 2usize + k) else { return false; }
+                        let arg_t? = luna_pool.TermId.from_raw(w) else { return false; }
+                        req_args.push(fc.pool.subst_term(arg_t, subst));
+                    }
+                    let elem = fc.pool.subst_term(subj_t, subst);
+                    return false while not trait_method_is_read_only(
+                        pt,
+                        overlay,
+                        elem,
+                        req_trait,
+                        req_args.as_slice(),
+                        method_name,
+                        depth + 1u32,
+                        .use_trait_bound = use_trait_bound,
+                    )!;
+                    checked_constraint = true;
+                },
+                _ => {},
+            }
+        }
+        return true while checked_constraint;
+
+        -- Fallback when an impl has no direct `trait_decl` constraint (e.g.
+        -- supertrait bound or synthetic impl entry): inspect each type
+        -- substitution argument using the impl's own trait-argument arity.
+        let self_arg = if entry.args.is_empty() {
+            false
+        } else if entry.args.len_usize() == 1usize {
+            let arg0 = fc.impl_term(entry.lane, entry.args.start_usize())! {
+                _ => return false,
+            }
+            return false while arg0 != entry.subject;
+            true
+        } else {
+            return false;
+        }
+        var any_ty = false;
+        for i in 0usize..subst.len() {
+            let elem = subst[i].*;
+            continue while fc.pool.sort(elem.core) != .ty;
+            any_ty = true;
+            let self_slice = [elem];
+            let args = if self_arg { self_slice.as_slice() } else { Slice<luna_pool.TypeRef>.empty() }
+            return false while not trait_method_is_read_only(
+                pt,
+                overlay,
+                elem,
+                trait_decl,
+                args,
+                method_name,
+                depth + 1u32,
+                .use_trait_bound = use_trait_bound,
+            )!;
+        }
+        return any_ty;
+    }
+
+    var any_ty = false;
+    for i in 0usize..subst.len() {
+        let elem = subst[i].*;
+        continue while fc.pool.sort(elem.core) != .ty;
+        any_ty = true;
+        return false while not trait_method_is_read_only(
+            pt,
+            overlay,
+            elem,
+            trait_decl,
+            Slice<luna_pool.TypeRef>.empty(),
+            method_name,
+            depth + 1u32,
+            .use_trait_bound = use_trait_bound,
+        )!;
+    }
+    any_ty
+}
+
 fn trait_method_is_read_only(
     pt: *PerThread<fc>,
     overlay: *ImplOverlay,
     subject: luna_pool.TypeRef,
     trait_decl: DeclId,
+    trait_args: Slice<luna_pool.TypeRef>,
     method_name: luna_base.SymId,
     depth: u32,
     .use_trait_bound: bool = false,
 ) -> !VerifyErr bool where quote fc: *Fcu {
     return false while depth >= 16u32
         or not luna_pool.closed_identity(fc.pool, subject.core, .env = subject.env);
+    for i in 0usize..trait_args.len() {
+        let arg = trait_args[i].*;
+        return false while not luna_pool.closed_identity(fc.pool, arg.core, .env = arg.env);
+    }
     var inf = luna_pool.InferenceArena.new();
     var solver = luna_resolution.PtcSolver.new();
     var scratch = luna_body_ir.BodyIrBuilder.new(trait_decl);
@@ -623,7 +804,7 @@ fn trait_method_is_read_only(
                 pt,
                 subject,
                 trait_decl,
-                Slice<luna_pool.TypeRef>.empty(),
+                trait_args,
                 .runtime_phase,
                 overlay,
                 inf.ref,
@@ -676,26 +857,18 @@ fn trait_method_is_read_only(
         return false;
     }
     return false while not has_te;
-    let words = scratch.body.extra_slice();
-    var any_ty = false;
-    var pos = witness.impl_subst.start_usize();
-    while pos + 1usize < witness.impl_subst.end_usize() {
-        let core? = luna_pool.TermId.from_raw(words[pos].*) else { return false; }
-        let env? = luna_pool.RuntimeEnvId.new(words[pos + 1usize].*) else { return false; }
-        pos += 2usize;
-        continue while fc.pool.sort(core) != .ty;
-        any_ty = true;
-        return false while not trait_method_is_read_only(
-            pt,
-            overlay,
-            luna_pool.TypeRef.with_env(core, env),
-            trait_decl,
-            method_name,
-            depth + 1u32,
-            .use_trait_bound = use_trait_bound,
-        )!;
-    }
-    any_ty
+    let subst? = decode_impl_subst(scratch.body.ref, witness.impl_subst) else { return false; }
+    check_impl_subst_read_only(
+        pt,
+        overlay,
+        owner,
+        trait_decl,
+        subject,
+        subst.as_slice(),
+        method_name,
+        depth,
+        .use_trait_bound = use_trait_bound,
+    )
 }
 
 fn empty_override(
@@ -768,26 +941,22 @@ fn impl_subst_trait_methods_read_only(
     method_name: luna_base.SymId,
     .use_trait_bound: bool = false,
 ) -> !VerifyErr bool where quote fc: *Fcu {
-    let words = body.extra_slice();
-    var any_ty = false;
-    var pos = record.impl_subst.start_usize();
-    while pos + 1usize < record.impl_subst.end_usize() {
-        let core? = luna_pool.TermId.from_raw(words[pos].*) else { return false; }
-        let env? = luna_pool.RuntimeEnvId.new(words[pos + 1usize].*) else { return false; }
-        pos += 2usize;
-        continue while fc.pool.sort(core) != .ty;
-        any_ty = true;
-        return false while not trait_method_is_read_only(
-            pt,
-            overlay,
-            luna_pool.TypeRef.with_env(core, env),
-            record.trait_decl,
-            method_name,
-            0u32,
-            .use_trait_bound = use_trait_bound,
-        )!;
+    let owner = record.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        _ => return false,
     }
-    any_ty
+    let subst? = decode_impl_subst(body, record.impl_subst) else { return false; }
+    check_impl_subst_read_only(
+        pt,
+        overlay,
+        owner,
+        record.trait_decl,
+        record.subject,
+        subst.as_slice(),
+        method_name,
+        0u32,
+        .use_trait_bound = use_trait_bound,
+    )
 }
 
 -- Resolve an unoverridden default trait method (such as `Eq.ne` on

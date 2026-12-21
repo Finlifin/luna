@@ -125,7 +125,9 @@ fn non_sync_memory_intrinsic(code: ?u32, count: usize) -> bool {
         or .mem_read_unaligned
         or .mem_compare_bytes
         or .mem_zeroed
-        or .mem_uninit => true,
+        or .mem_uninit
+        or .mem_manually_drop_wrap
+        or .mem_manually_drop_unwrap => true,
         _ => false,
     }
 }

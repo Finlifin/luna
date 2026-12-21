@@ -2947,3 +2947,1065 @@ test wave17_default_trait_method_read_only_delegation_and_negative_control {
         }
     }
 }
+
+-- ── Wave 18A: Parameterized trait read-only resolution, ManuallyDrop purity,
+--    synthetic enum_variant_field_ptr / concrete clone_view projections,
+--    discriminant-only match borrows, and temporary dereference return paths.
+test wave18_parameterized_trait_eq_read_only_and_adversarial_controls {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ov = ImplOverlay.new();
+
+    -- Parameterized `trait Eq where .Rhs: Type = Self` (`entry.args = [subject]`, len == 1).
+    let eq_trait = fc.decls.add();
+    let other_trait = fc.decls.add();
+    let eq_eff_name = fc.strings.intern("eq_effect").unwrap();
+    let eq_name = fc.strings.intern("eq").unwrap();
+    let ne_name = fc.strings.intern("ne").unwrap();
+    let eq_eff = fc.decls.add(.name = eq_eff_name, .exported = true);
+    let trait_eq = fc.decls.add(.name = eq_name, .exported = true);
+    let trait_ne = fc.decls.add(.name = ne_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(eq_trait, [eq_eff, trait_eq, trait_ne].as_slice()));
+
+    let p0 = Place { root: .param, ordinal: 0u32 }
+    let p1 = Place { root: .param, ordinal: 1u32 }
+    var te_words = Vec<u32>.new();
+    Fact { action: .read, place: p0 }.encode(te_words.ref);
+    Fact { action: .read, place: p1 }.encode(te_words.ref);
+    Fact { action: .trait_effect, place: p0, target: Place { root: .global, ordinal: eq_eff.raw_u32() } }
+        .encode(te_words.ref);
+    std.panic.assert(fc.decls.set_contract(trait_eq, te_words.as_slice()));
+    std.panic.assert(fc.decls.set_contract(trait_ne, te_words.as_slice()));
+
+    var ro_words = Vec<u32>.new();
+    Fact { action: .read, place: p0 }.encode(ro_words.ref);
+    Fact { action: .read, place: p1 }.encode(ro_words.ref);
+
+    var wr_words = Vec<u32>.new();
+    Fact { action: .write, place: p0 }.encode(wr_words.ref);
+
+    -- `impl Eq<.Rhs = u8> for u8` (read-only trait bound).
+    let impl_u8 = fc.decls.add();
+    let u8_eq = fc.decls.add(.name = eq_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(impl_u8, [u8_eq].as_slice()));
+    std.panic.assert(fc.decls.set_contract(u8_eq, Slice<u32>.empty(), .trait_bound = ro_words.as_slice()));
+
+    -- `impl Eq<.Rhs = BadMut> for BadMut` (impure write bound).
+    let bad_decl = fc.decls.add();
+    let bad_t = fc.pool.alloc_term(RawTermTag.nominal_nullary, bad_decl.raw_u32());
+    let impl_bad = fc.decls.add();
+    let bad_eq = fc.decls.add(.name = eq_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(impl_bad, [bad_eq].as_slice()));
+    std.panic.assert(fc.decls.set_contract(bad_eq, Slice<u32>.empty(), .trait_bound = wr_words.as_slice()));
+
+    -- Generic `impl Eq<.Rhs = Array<T, N>> for Array<T, N> where T :- Eq<.Rhs = T>`.
+    let t_var = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let n_var = fc.pool.try_bound(0u32, 1u32, 1u32).unwrap();
+    let tag_var = fc.pool.try_bound(0u32, 1u32, 0u32).unwrap();
+    let arr_decl = fc.decls.add();
+    let arr_gen = make_nominal(fc, arr_decl, [t_var, n_var].as_slice());
+    let impl_arr = fc.decls.add();
+    let arr_eq = fc.decls.add(.name = eq_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(impl_arr, [arr_eq].as_slice()));
+    std.panic.assert(fc.decls.set_contract(arr_eq, Slice<u32>.empty(), .trait_bound = te_words.as_slice()));
+
+    -- Generic `impl Eq<.Rhs = Pair<T, Tag>> for Pair<T, Tag> where T :- Eq<.Rhs = T>, Tag :- Other`.
+    let pair_decl = fc.decls.add();
+    let pair_gen = make_nominal(fc, pair_decl, [t_var, tag_var].as_slice());
+    let impl_pair = fc.decls.add();
+    let pair_eq = fc.decls.add(.name = eq_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(impl_pair, [pair_eq].as_slice()));
+    std
+        .panic
+        .assert(fc.decls.set_contract(pair_eq, Slice<u32>.empty(), .trait_bound = te_words.as_slice()));
+
+    -- Disjunctive `.either` constraint impl (must fail closed!).
+    let or_decl = fc.decls.add();
+    let or_gen = make_nominal(fc, or_decl, [t_var].as_slice());
+    let impl_or = fc.decls.add();
+    let or_eq = fc.decls.add(.name = eq_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(impl_or, [or_eq].as_slice()));
+    std.panic.assert(fc.decls.set_contract(or_eq, Slice<u32>.empty(), .trait_bound = te_words.as_slice()));
+
+    let tag_decl = fc.decls.add();
+    let tag_t = fc.pool.alloc_term(RawTermTag.nominal_nullary, tag_decl.raw_u32());
+    let four = fc.pool.alloc_term(RawTermTag.val_int, 4u32);
+    let two = fc.pool.alloc_term(RawTermTag.val_int, 2u32);
+    let arr_u8 = make_nominal(fc, arr_decl, [TermId.ty_u8, four].as_slice());
+    let arr_bad = make_nominal(fc, arr_decl, [bad_t, four].as_slice());
+    let nested_u8 = make_nominal(fc, arr_decl, [arr_u8, two].as_slice());
+    let nested_bad = make_nominal(fc, arr_decl, [arr_bad, two].as_slice());
+    let pair_u8 = make_nominal(fc, pair_decl, [TermId.ty_u8, tag_t].as_slice());
+    let or_u8 = make_nominal(fc, or_decl, [TermId.ty_u8].as_slice());
+
+    let eq_of_t = fc.pool.application(RawTermTag.nominal, eq_trait, [t_var].as_slice());
+    var idx = ImplIndexBuilder.new();
+    let args_u8 = idx.ref.terms([TermId.ty_u8].as_slice());
+    let args_bad = idx.ref.terms([bad_t].as_slice());
+    let args_arr = idx.ref.terms([arr_gen].as_slice());
+    let args_pair = idx.ref.terms([pair_gen].as_slice());
+    let args_or = idx.ref.terms([or_gen].as_slice());
+    let req_t_eq = idx.ref.requirements([luna_fcu.ImplRequirement.applied(t_var, eq_of_t)].as_slice());
+    let req_pair =
+        idx
+            .ref
+            .requirements(
+                [
+                    luna_fcu.ImplRequirement.applied(t_var, eq_of_t),
+                    luna_fcu.ImplRequirement.satisfies(tag_var, other_trait),
+                ]
+                    .as_slice(),
+            );
+    let req_or =
+        idx
+            .ref
+            .requirements(
+                [
+                    luna_fcu.ImplRequirement.either(1u32, 1u32),
+                    luna_fcu.ImplRequirement.applied(t_var, eq_of_t),
+                    luna_fcu.ImplRequirement.satisfies(t_var, other_trait),
+                ]
+                    .as_slice(),
+            );
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    fc.pool,
+                    ImplEntry {
+                        impl_decl: impl_u8,
+                        trait_decl: eq_trait,
+                        subject: TermId.ty_u8,
+                        phase: .runtime,
+                        args: args_u8,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    fc.pool,
+                    ImplEntry {
+                        impl_decl: impl_bad,
+                        trait_decl: eq_trait,
+                        subject: bad_t,
+                        phase: .runtime,
+                        args: args_bad,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    fc.pool,
+                    ImplEntry {
+                        impl_decl: impl_arr,
+                        trait_decl: eq_trait,
+                        subject: arr_gen,
+                        phase: .runtime,
+                        params: 2u32,
+                        args: args_arr,
+                        constraints: req_t_eq,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    fc.pool,
+                    ImplEntry {
+                        impl_decl: impl_pair,
+                        trait_decl: eq_trait,
+                        subject: pair_gen,
+                        phase: .runtime,
+                        params: 2u32,
+                        args: args_pair,
+                        constraints: req_pair,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    fc.pool,
+                    ImplEntry {
+                        impl_decl: impl_or,
+                        trait_decl: eq_trait,
+                        subject: or_gen,
+                        phase: .runtime,
+                        params: 1u32,
+                        args: args_or,
+                        constraints: req_or,
+                    },
+                ),
+        );
+    fc.impl_index.* = idx.freeze();
+    var pt = PerThread<fc>.new(0u8);
+
+    -- Modes 0..4 PASS: Array<u8,4>.eq, Array<u8,4>.ne, Array<Array<u8,4>,2>.eq, Pair<u8,Tag>.eq.
+    -- Modes 4..8 FAIL: Array<BadMut,4>.eq, Array<BadMut,4>.ne, Array<Array<BadMut,4>,2>.eq, OrBad<u8>.eq.
+    for mode in 0u32..8u32 {
+        let (
+            subj,
+            owner,
+            callee,
+            subst_a,
+            subst_b,
+        ): Tuple<TermId, DeclId, DeclId, TermId, ?TermId> = mode match {
+            0u32 => (arr_u8, impl_arr, trait_eq, TermId.ty_u8, four),
+            1u32 => (arr_u8, impl_arr, trait_ne, TermId.ty_u8, four),
+            2u32 => (nested_u8, impl_arr, trait_eq, arr_u8, two),
+            3u32 => (pair_u8, impl_pair, trait_eq, TermId.ty_u8, tag_t),
+            4u32 => (arr_bad, impl_arr, trait_eq, bad_t, four),
+            5u32 => (arr_bad, impl_arr, trait_ne, bad_t, four),
+            6u32 => (nested_bad, impl_arr, trait_eq, arr_bad, two),
+            _ => (or_u8, impl_or, trait_eq, TermId.ty_u8, null),
+        }
+        let ptr_subj = ptr_of(fc, subj);
+        let caller = fc.decls.add(.exported = true);
+        let sig = make_fn_sig_exact(fc, [ptr_subj.core, ptr_subj.core].as_slice(), TermId.ty_bool);
+        std.panic.assert(fc.decls.set_signature(caller, TypeId.from_term(fc.pool, sig).unwrap()));
+        var b = BodyIrBuilder.new(caller);
+        let a0 = b.push_local(param_meta(ptr_subj)).unwrap();
+        let a1 = b.push_local(param_meta(ptr_subj)).unwrap();
+        var w = witness_rec(ty(subj), eq_trait);
+        w.kind = .frozen_impl(owner);
+        var subst = Vec<TypeRef>.new();
+        subst.push(ty(subst_a));
+        if subst_b is second? do {
+            subst.push(ty(second));
+        }
+        let w_slot =
+            b.install_witness(w, subst.as_slice(), Slice<luna_body_ir.RuntimeDelivery>.empty()).unwrap();
+        let head = b.push_expr(RawOp.function, callee.raw_u32().as(u64), ty(TermId.ty_bool));
+        let ra0 = b.local_read(a0).unwrap();
+        let ra1 = b.local_read(a1).unwrap();
+        let pkt =
+            [
+                BodyOperand.absent,
+                .word(2u32),
+                .word(0u32),
+                .env(luna_pool.RuntimeEnvId.empty),
+                .expr(head),
+                .word(0u32),
+                .expr(ra0),
+                .word(256u32),
+                .expr(ra1),
+            ];
+        let call_expr =
+            b
+                .packet_expr(RawOp.call_trait_witness, .witness(w_slot), pkt.as_slice(), ty(TermId.ty_bool))
+                .unwrap();
+
+        let eff_ty = ty(TermId.ty_memory_effect);
+        let ca0 = b.local_read(a0).unwrap();
+        let ca1 = b.local_read(a1).unwrap();
+        let e0 =
+            b
+                .packet_expr(
+                    RawOp.mem_effect_atomic,
+                    .word(0u32),
+                    [BodyOperand.expr(ca0), .word(u32.MAX)].as_slice(),
+                    eff_ty,
+                )
+                .unwrap();
+        let e1 =
+            b
+                .packet_expr(
+                    RawOp.mem_effect_atomic,
+                    .word(0u32),
+                    [BodyOperand.expr(ca1), .word(u32.MAX)].as_slice(),
+                    eff_ty,
+                )
+                .unwrap();
+        let joined = b.push_expr(RawOp.mem_effect_join, pack2(e0.raw_u32(), e1.raw_u32()), eff_ty);
+        var c = BodyContracts.EMPTY;
+        c.outcomes_exprs = b.push_exprs([joined].as_slice()).unwrap();
+        b.set_contracts(c).unwrap();
+        let body = b.finish(call_expr).unwrap();
+        let res = verify_fn_unit(pt.ref, caller, body.ref, ov.ref)# {
+            emit_diag(_) => {},
+        }
+        if mode < 4u32 {
+            std.panic.assert(res matches _!);
+        } else {
+            std.panic.assert(res matches error VerifyErr.FootprintExceeded(_));
+        }
+    }
+}
+
+test wave18_manually_drop_intrinsics_are_pure_value_transfers_preserving_origins {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    var pt = PerThread<fc>.new(0u8);
+    let ov = ImplOverlay.new();
+    let fam = fc.decls.add();
+    let ptr_u8 = ty(TermId.ty_ptr_u8);
+    let eff_ty = ty(TermId.ty_memory_effect);
+
+    -- 1. Wrapping + unwrapping a `*u8` param with `outcomes empty_effect()` succeeds
+    --    (no false pointer write and preserves `no_sync`/`no_free`).
+    let ok_decl = fc.decls.add(.exported = true);
+    let formal0 = fc.pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let reach_ret =
+        fc
+            .pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [TermId.ty_ptr_u8.raw_u32(), TermId.ty_reachability.raw_u32(), formal0.raw_u32()]
+                    .as_slice(),
+            );
+    let ok_sig = make_fn_sig_exact(fc, [TermId.ty_ptr_u8].as_slice(), reach_ret);
+    std.panic.assert(fc.decls.set_signature(ok_decl, TypeId.from_term(fc.pool, ok_sig).unwrap()));
+    var b1 = BodyIrBuilder.new(ok_decl);
+    let p0 = b1.push_local(param_meta(ptr_u8)).unwrap();
+    let r0 = b1.local_read(p0).unwrap();
+    let wrap1 =
+        b1
+            .packet_expr(
+                RawOp.intrinsic_op,
+                .word(IntrinsicOperation.mem_manually_drop_wrap.code()),
+                [BodyOperand.decl(fam), .word(1u32), .word(1u32), .expr(r0)].as_slice(),
+                ptr_u8,
+            )
+            .unwrap();
+    let unwrap1 =
+        b1
+            .packet_expr(
+                RawOp.intrinsic_op,
+                .word(IntrinsicOperation.mem_manually_drop_unwrap.code()),
+                [BodyOperand.decl(fam), .word(1u32), .word(1u32), .expr(wrap1)].as_slice(),
+                ptr_u8,
+            )
+            .unwrap();
+    let safe1 = b1.push_expr(RawOp.unsafe_scope, unwrap1.raw_u32().as(u64), ptr_u8);
+    let empty_eff =
+        b1
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(6u32),
+                [BodyOperand.word(u32.MAX), .word(u32.MAX)].as_slice(),
+                eff_ty,
+            )
+            .unwrap();
+    var c1 = BodyContracts.EMPTY;
+    c1.outcomes_exprs = b1.push_exprs([empty_eff].as_slice()).unwrap();
+    b1.set_contracts(c1).unwrap();
+    let body1 = b1.finish(safe1).unwrap();
+    let out1 = verify_fn_unit(pt.ref, ok_decl, body1.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(out1 matches _!);
+
+    -- 2. Adversarial negative control: wrapping `&local` through `ManuallyDrop`
+    --    preserves stack origin and STILL fails with `StackEscape`.
+    let bad_decl = fc.decls.add(.exported = true);
+    let bad_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_ptr_u8);
+    std.panic.assert(fc.decls.set_signature(bad_decl, TypeId.from_term(fc.pool, bad_sig).unwrap()));
+    var b2 = BodyIrBuilder.new(bad_decl);
+    let loc = b2.push_local(local_meta(ty(TermId.ty_u8))).unwrap();
+    let init = b2.push_expr(RawOp.lit_u64, 9u64, ty(TermId.ty_u8));
+    let let_loc = b2.push_expr(RawOp.let_op, pack2(loc.raw_u32(), init.raw_u32()), ty(TermId.ty_void));
+    let rloc = b2.local_read(loc).unwrap();
+    let addr = b2.push_expr(RawOp.address_of, rloc.raw_u32().as(u64), ptr_u8);
+    let wrap2 =
+        b2
+            .packet_expr(
+                RawOp.intrinsic_op,
+                .word(IntrinsicOperation.mem_manually_drop_wrap.code()),
+                [BodyOperand.decl(fam), .word(1u32), .word(1u32), .expr(addr)].as_slice(),
+                ptr_u8,
+            )
+            .unwrap();
+    let unwrap2 =
+        b2
+            .packet_expr(
+                RawOp.intrinsic_op,
+                .word(IntrinsicOperation.mem_manually_drop_unwrap.code()),
+                [BodyOperand.decl(fam), .word(1u32), .word(1u32), .expr(wrap2)].as_slice(),
+                ptr_u8,
+            )
+            .unwrap();
+    let safe2 = b2.push_expr(RawOp.unsafe_scope, unwrap2.raw_u32().as(u64), ptr_u8);
+    let root2 = b2.block([let_loc].as_slice(), safe2, ptr_u8).unwrap();
+    let body2 = b2.finish(root2).unwrap();
+    let out2 = verify_fn_unit(pt.ref, bad_decl, body2.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(out2 matches error VerifyErr.StackEscape(_));
+}
+
+test wave18_enum_variant_field_ptr_optional_match_and_concrete_clone_view {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let site = ExprId.new(0u32).unwrap();
+    let m_ty = ty(TermId.ty_memory_view);
+    let ptr_str = ptr_of(fc, TermId.ty_str);
+    let opt_ptr_str = ty(pool.alloc_term(RawTermTag.optional, ptr_str.core.raw_u32()));
+    let p0 = Place { root: .param, ordinal: 0u32 }
+
+    -- Part A: `observe_variant_field_ptr(Self, self, 6, 0) match { fp? => fp.*, null => empty_view() }`
+    -- unwraps the synthetic optional without fabricating `.payload(1, 0)`.
+    let enum_decl = fc.decls.add();
+    let enum_ty = pool.alloc_term(RawTermTag.nominal_nullary, enum_decl.raw_u32());
+    let ptr_enum = ptr_of(fc, enum_ty);
+    for via_local in [false, true] {
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let p_self = b.push_local(param_meta(ptr_enum)).unwrap();
+        let r_self = b.local_read(p_self).unwrap();
+        let v_tag = b.push_expr(RawOp.lit_u64, 6u64, ty(TermId.ty_usize));
+        let f_idx = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
+        let proj =
+            b
+                .packet_expr(
+                    RawOp.enum_variant_field_ptr,
+                    .expr(r_self),
+                    [BodyOperand.expr(v_tag), .expr(f_idx)].as_slice(),
+                    opt_ptr_str,
+                )
+                .unwrap();
+        let fp_slot = b.push_local(local_meta(ptr_str, .mutable = false)).unwrap();
+        let wild = b.push_pattern(RawPatOp.wild, 0u64);
+        let bind_fp = b.bind_pattern(fp_slot, wild).unwrap();
+        let some_pat = b.push_pattern(RawPatOp.optional_present, bind_fp.raw_u32().as(u64));
+        let none_pat = b.push_pattern(RawPatOp.optional_absent, 0u64);
+        let r_fp = b.local_read(fp_slot).unwrap();
+        let deref_fp = b.push_expr(RawOp.read_ptr, r_fp.raw_u32().as(u64), ty(TermId.ty_str));
+        let empty_v = b.push_expr(RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), m_ty);
+        let arms =
+            [MatchArm { pattern: some_pat, body: deref_fp }, MatchArm { pattern: none_pat, body: empty_v }];
+        let plan = b.compile_match(opt_ptr_str, arms.as_slice()).unwrap();
+        let root = if via_local {
+            let fopt = b.push_local(local_meta(opt_ptr_str, .mutable = false)).unwrap();
+            let let_fopt =
+                b.push_expr(RawOp.let_op, pack2(fopt.raw_u32(), proj.raw_u32()), ty(TermId.ty_void));
+            let r_fopt = b.local_read(fopt).unwrap();
+            let m = b.match_expr(r_fopt, plan, m_ty).unwrap();
+            b.block([let_fopt].as_slice(), m, m_ty).unwrap()
+        } else {
+            b.match_expr(proj, plan, m_ty).unwrap()
+        }
+        let body = b.finish(root).unwrap();
+        var words = Vec<u32>.new();
+        let cert = contracts.append_view_decision(pool, body.ref, root, words.ref).unwrap();
+        std.panic.assert(cert.is_none());
+        std.panic.assert_eq(words.len(), Fact.WIDTH);
+        let expected = p0.project(0u32, site).unwrap().pointee(site).unwrap();
+        std
+            .panic
+            .assert_eq(
+                Fact.decode(words.as_slice(), 0usize).unwrap(),
+                Fact { action: .returned, place: expected },
+            );
+    }
+
+    -- Negative control for Part A: matching a real `?str` field (`ptr_field`, NOT
+    -- `enum_variant_field_ptr`) STILL retains `.payload(1, 0)`.
+    var b_real = BodyIrBuilder.new(fc.decls.add());
+    let p_real = b_real.push_local(param_meta(ptr_enum)).unwrap();
+    let r_real = b_real.local_read(p_real).unwrap();
+    let fld = b_real.push_expr(RawOp.ptr_field, pack2(r_real.raw_u32(), 0u32), opt_ptr_str);
+    let s_slot = b_real.push_local(local_meta(ptr_str, .mutable = false)).unwrap();
+    let w_real = b_real.push_pattern(RawPatOp.wild, 0u64);
+    let b_s = b_real.bind_pattern(s_slot, w_real).unwrap();
+    let p_some = b_real.push_pattern(RawPatOp.optional_present, b_s.raw_u32().as(u64));
+    let p_none = b_real.push_pattern(RawPatOp.optional_absent, 0u64);
+    let r_s = b_real.local_read(s_slot).unwrap();
+    let d_s = b_real.push_expr(RawOp.read_ptr, r_s.raw_u32().as(u64), ty(TermId.ty_str));
+    let e_real = b_real.push_expr(RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), m_ty);
+    let plan_real =
+        b_real
+            .compile_match(
+                opt_ptr_str,
+                [MatchArm { pattern: p_some, body: d_s }, MatchArm { pattern: p_none, body: e_real }]
+                    .as_slice(),
+            )
+            .unwrap();
+    let root_real = b_real.match_expr(fld, plan_real, m_ty).unwrap();
+    let body_real = b_real.finish(root_real).unwrap();
+    var real_words = Vec<u32>.new();
+    let _ = contracts.append_view_decision(pool, body_real.ref, root_real, real_words.ref).unwrap();
+    let expected_real =
+        p0.project(0u32, site).unwrap().payload(1u32, 0u32, site).unwrap().pointee(site).unwrap();
+    std
+        .panic
+        .assert_eq(
+            Fact.decode(real_words.as_slice(), 0usize).unwrap(),
+            Fact { action: .returned, place: expected_real },
+        );
+
+    -- Part B: Concrete `.frozen_impl` `clone_view` calls (nested `VersionRef`, proved-empty `Empty`,
+    -- multi-variant enum collision check, and opaque / generic negative controls).
+    let clone_trait = fc.decls.add();
+    let cv_name = fc.strings.intern("clone_view").unwrap();
+    let trait_cv = fc.decls.add(.name = cv_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(clone_trait, [trait_cv].as_slice()));
+
+    let ver_t = pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let impl_ver = fc.decls.add();
+    let ver_cv = fc.decls.add(.name = cv_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(impl_ver, [ver_cv].as_slice()));
+    var ver_words = Vec<u32>.new();
+    Fact { action: .returned, place: p0.project(3u32, site).unwrap().pointee(site).unwrap() }
+        .encode(ver_words.ref);
+    Fact { action: .returned, place: p0.project(4u32, site).unwrap().pointee(site).unwrap() }
+        .encode(ver_words.ref);
+    std.panic.assert(fc.decls.set_contract(ver_cv, ver_words.as_slice()));
+
+    let str_w_t = pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let impl_str_w = fc.decls.add();
+    let str_w_cv = fc.decls.add(.name = cv_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(impl_str_w, [str_w_cv].as_slice()));
+    var sw_words = Vec<u32>.new();
+    Fact { action: .returned, place: p0.project(0u32, site).unwrap().pointee(site).unwrap() }
+        .encode(sw_words.ref);
+    std.panic.assert(fc.decls.set_contract(str_w_cv, sw_words.as_slice()));
+
+    let empty_t = pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let impl_empty = fc.decls.add();
+    let empty_cv = fc.decls.add(.name = cv_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(impl_empty, [empty_cv].as_slice()));
+    std.panic.assert(fc.decls.set_contract(empty_cv, Slice<u32>.empty(), .proved_empty = true));
+
+    let opaque_t = pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let impl_opaque = fc.decls.add();
+    let opaque_cv = fc.decls.add(.name = cv_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(impl_opaque, [opaque_cv].as_slice()));
+
+    let gen_t = pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let impl_gen = fc.decls.add();
+    let gen_cv = fc.decls.add(.name = cv_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(impl_gen, [gen_cv].as_slice()));
+    let open_t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let open_recv = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let bad_fwd =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    trait_cv.raw_u32(),
+                    TermId.ty_memory_view.raw_u32(),
+                    1u32,
+                    1u32,
+                    open_t.raw_u32(),
+                    open_recv.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    std.panic.assert(fc.decls.set_contract(gen_cv, Slice<u32>.empty(), .forwarding = [bad_fwd].as_slice()));
+
+    -- 1. `Candidate.clone_view` with `field 0: Empty` (proved_empty) + `field 1: VersionRef` (reach-refined ptr).
+    let cand_t = pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let ptr_cand = ptr_of(fc, cand_t);
+    var bc = BodyIrBuilder.new(fc.decls.add());
+    let c_self = bc.push_local(param_meta(ptr_cand)).unwrap();
+    let formal0 = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let ptr_empty = ptr_of(fc, empty_t);
+    let ptr_ver_raw = ptr_of(fc, ver_t);
+    let ptr_ver_reach =
+        ty(
+            pool
+                .intern(
+                    RawTermTag.refinement,
+                    0u32,
+                    [ptr_ver_raw.core.raw_u32(), TermId.ty_reachability.raw_u32(), formal0.raw_u32()]
+                        .as_slice(),
+                ),
+        );
+    let rc0 = bc.local_read(c_self).unwrap();
+    let rc1 = bc.local_read(c_self).unwrap();
+    let fp0 = bc.push_expr(RawOp.ptr_field, pack2(rc0.raw_u32(), 0u32), ptr_empty);
+    let fp1 = bc.push_expr(RawOp.ptr_field, pack2(rc1.raw_u32(), 1u32), ptr_ver_reach);
+    var w_empty = witness_rec(ty(empty_t), clone_trait);
+    w_empty.kind = .frozen_impl(impl_empty);
+    let ws_empty =
+        bc
+            .install_witness(w_empty, Slice<TypeRef>.empty(), Slice<luna_body_ir.RuntimeDelivery>.empty())
+            .unwrap();
+    var w_ver = witness_rec(ty(ver_t), clone_trait);
+    w_ver.kind = .frozen_impl(impl_ver);
+    let ws_ver =
+        bc
+            .install_witness(w_ver, Slice<TypeRef>.empty(), Slice<luna_body_ir.RuntimeDelivery>.empty())
+            .unwrap();
+    let m_empty =
+        bc
+            .packet_expr(
+                RawOp.trait_method,
+                .decl(trait_cv),
+                [BodyOperand.decl(clone_trait), .word(0u32), .word(0u32), .ty(ty(empty_t))].as_slice(),
+                ty(TermId.ty_unit),
+            )
+            .unwrap();
+    let m_ver =
+        bc
+            .packet_expr(
+                RawOp.trait_method,
+                .decl(trait_cv),
+                [BodyOperand.decl(clone_trait), .word(0u32), .word(0u32), .ty(ty(ver_t))].as_slice(),
+                ty(TermId.ty_unit),
+            )
+            .unwrap();
+    let call_empty = bc.call_witness(ws_empty, [m_empty, fp0].as_slice(), m_ty).unwrap();
+    let call_ver = bc.call_witness(ws_ver, [m_ver, fp1].as_slice(), m_ty).unwrap();
+    let union_c =
+        bc
+            .packet_expr(
+                RawOp.mem_view_union,
+                .word(2u32),
+                [BodyOperand.expr(call_empty), .expr(call_ver)].as_slice(),
+                m_ty,
+            )
+            .unwrap();
+    let body_c = bc.finish(union_c).unwrap();
+    var c_words = Vec<u32>.new();
+    let recipes_c =
+        contracts.append_view_decision(pool, body_c.ref, union_c, c_words.ref).unwrap().unwrap();
+    let expanded_c = signatures.selected_projections(fc, recipes_c.as_slice()).unwrap().unwrap();
+    std.panic.assert_eq(expanded_c.len(), 2usize);
+    let want_v3 = p0.project(1u32, site).unwrap().project(3u32, site).unwrap().pointee(site).unwrap();
+    let want_v4 = p0.project(1u32, site).unwrap().project(4u32, site).unwrap().pointee(site).unwrap();
+    std.panic.assert(expanded_c.as_slice().contains(want_v3.ref));
+    std.panic.assert(expanded_c.as_slice().contains(want_v4.ref));
+
+    -- 2. Multi-variant enum collision check: TWO distinct concrete impls on the SAME `self.0` path
+    --    must BOTH survive `view_recipe` and expand to all 3 leaves (`self.0.0.*`, `self.0.3.*`, `self.0.4.*`).
+    var be = BodyIrBuilder.new(fc.decls.add());
+    let e_self = be.push_local(param_meta(ptr_cand)).unwrap();
+    let re0 = be.local_read(e_self).unwrap();
+    let re1 = be.local_read(e_self).unwrap();
+    let ep0 = be.push_expr(RawOp.ptr_field, pack2(re0.raw_u32(), 0u32), ptr_of(fc, str_w_t));
+    let ep1 = be.push_expr(RawOp.ptr_field, pack2(re1.raw_u32(), 0u32), ptr_ver_raw);
+    var w_sw = witness_rec(ty(str_w_t), clone_trait);
+    w_sw.kind = .frozen_impl(impl_str_w);
+    let ws_sw =
+        be
+            .install_witness(w_sw, Slice<TypeRef>.empty(), Slice<luna_body_ir.RuntimeDelivery>.empty())
+            .unwrap();
+    let ws_ver2 =
+        be
+            .install_witness(w_ver, Slice<TypeRef>.empty(), Slice<luna_body_ir.RuntimeDelivery>.empty())
+            .unwrap();
+    let m_sw =
+        be
+            .packet_expr(
+                RawOp.trait_method,
+                .decl(trait_cv),
+                [BodyOperand.decl(clone_trait), .word(0u32), .word(0u32), .ty(ty(str_w_t))].as_slice(),
+                ty(TermId.ty_unit),
+            )
+            .unwrap();
+    let m_ver2 =
+        be
+            .packet_expr(
+                RawOp.trait_method,
+                .decl(trait_cv),
+                [BodyOperand.decl(clone_trait), .word(0u32), .word(0u32), .ty(ty(ver_t))].as_slice(),
+                ty(TermId.ty_unit),
+            )
+            .unwrap();
+    let call_sw = be.call_witness(ws_sw, [m_sw, ep0].as_slice(), m_ty).unwrap();
+    let call_ver2 = be.call_witness(ws_ver2, [m_ver2, ep1].as_slice(), m_ty).unwrap();
+    let union_e =
+        be
+            .packet_expr(
+                RawOp.mem_view_union,
+                .word(2u32),
+                [BodyOperand.expr(call_sw), .expr(call_ver2)].as_slice(),
+                m_ty,
+            )
+            .unwrap();
+    let body_e = be.finish(union_e).unwrap();
+    var e_words = Vec<u32>.new();
+    let recipes_e =
+        contracts.append_view_decision(pool, body_e.ref, union_e, e_words.ref).unwrap().unwrap();
+    let expanded_e = signatures.selected_projections(fc, recipes_e.as_slice()).unwrap().unwrap();
+    std.panic.assert_eq(expanded_e.len(), 3usize);
+    let e_leaf0 = p0.project(0u32, site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
+    let e_leaf3 = p0.project(0u32, site).unwrap().project(3u32, site).unwrap().pointee(site).unwrap();
+    let e_leaf4 = p0.project(0u32, site).unwrap().project(4u32, site).unwrap().pointee(site).unwrap();
+    std.panic.assert(expanded_e.as_slice().contains(e_leaf0.ref));
+    std.panic.assert(expanded_e.as_slice().contains(e_leaf3.ref));
+    std.panic.assert(expanded_e.as_slice().contains(e_leaf4.ref));
+
+    -- 3. Adversarial negative controls: opaque spec AND unbound generic forwarding recipe both fail closed.
+    let self_term = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let opaque_impl_term = pool.alloc_term(RawTermTag.nominal_nullary, impl_opaque.raw_u32());
+    let opaque_recipe =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    trait_cv.raw_u32(),
+                    TermId.ty_memory_view.raw_u32(),
+                    2u32,
+                    1u32,
+                    opaque_t.raw_u32(),
+                    opaque_impl_term.raw_u32(),
+                    self_term.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    std.panic.assert(signatures.selected_projections(fc, [opaque_recipe].as_slice()).unwrap().is_none());
+
+    let gen_impl_term = pool.alloc_term(RawTermTag.nominal_nullary, impl_gen.raw_u32());
+    let gen_recipe =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    trait_cv.raw_u32(),
+                    TermId.ty_memory_view.raw_u32(),
+                    2u32,
+                    1u32,
+                    gen_t.raw_u32(),
+                    gen_impl_term.raw_u32(),
+                    self_term.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    std.panic.assert(signatures.selected_projections(fc, [gen_recipe].as_slice()).unwrap().is_none());
+
+    -- Non-`.param` root with ordinal 0 (e.g. `runtime_global(0)`) MUST be rejected before rebase.
+    let global_zero = pool.alloc_term(RawTermTag.runtime_global, 0u32);
+    let ver_impl_term = pool.alloc_term(RawTermTag.nominal_nullary, impl_ver.raw_u32());
+    let non_param_recipe =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    trait_cv.raw_u32(),
+                    TermId.ty_memory_view.raw_u32(),
+                    2u32,
+                    1u32,
+                    ver_t.raw_u32(),
+                    ver_impl_term.raw_u32(),
+                    global_zero.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    std.panic.assert(signatures.selected_projections(fc, [non_param_recipe].as_slice()).unwrap().is_none());
+}
+
+test wave18_discriminant_only_match_and_tag_eq_borrow_noncopy_locals_soundly {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let enum_decl = fc.decls.add();
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_fields(enum_decl, [TermId.ty_unit, TermId.ty_unit].as_slice(), .kind = .enumeration),
+        );
+    let enum_t = ty(fc.pool.alloc_term(RawTermTag.nominal_nullary, enum_decl.raw_u32()));
+    let unit_t = ty(TermId.ty_unit);
+    let domains = [VariantDomain { decl: enum_decl, tag_count: 2u32 }];
+    var pt = PerThread<fc>.new(0u8);
+    let affine_ov = ImplOverlay.new();
+
+    -- 1. Positive control (`writer.fl:35`): non-Copy fieldless enum matched in a loop without bindings.
+    var b1 = BodyIrBuilder.new(fc.decls.add());
+    let mode = b1.push_local(param_meta(enum_t)).unwrap();
+    let lbl = b1.push_local(local_meta(unit_t)).unwrap();
+    let r_mode = b1.local_read(mode).unwrap();
+    let p0 = b1.variant_pattern(enum_decl, 0u32, Slice<PatId>.empty()).unwrap();
+    let p1 = b1.variant_pattern(enum_decl, 1u32, Slice<PatId>.empty()).unwrap();
+    let u0 = b1.push_expr(RawOp.unit, 0u64, unit_t);
+    let u1 = b1.push_expr(RawOp.unit, 0u64, unit_t);
+    let plan1 =
+        b1
+            .compile_match(
+                enum_t,
+                [MatchArm { pattern: p0, body: u0 }, MatchArm { pattern: p1, body: u1 }].as_slice(),
+                .domains = domains.as_slice(),
+            )
+            .unwrap();
+    let m1 = b1.match_expr(r_mode, plan1, unit_t).unwrap();
+    let lp1 = b1.push_expr(RawOp.loop_op, pack2(lbl.raw_u32(), m1.raw_u32()), unit_t);
+    let body1 = b1.finish(lp1).unwrap();
+    let cfg1 = build_cfg(body1.ref).unwrap();
+    let _ = verify_affine_cleanup(pt.ref, body1.ref, cfg1.ref, affine_ov.ref).unwrap();
+
+    -- 2. Positive control (`rollup/main.fl:126`): non-Copy `Order` compared via discriminant match
+    --    and `int_eq`, then returned in `else { order }`.
+    var b2 = BodyIrBuilder.new(fc.decls.add());
+    let order = b2.push_local(param_meta(enum_t)).unwrap();
+    let r_ord1 = b2.local_read(order).unwrap();
+    let v0 = b2.variant_pattern(enum_decl, 0u32, Slice<PatId>.empty()).unwrap();
+    let v1 = b2.variant_pattern(enum_decl, 1u32, Slice<PatId>.empty()).unwrap();
+    let k0 = b2.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_u32));
+    let k1 = b2.push_expr(RawOp.lit_u64, 1u64, ty(TermId.ty_u32));
+    let plan2 =
+        b2
+            .compile_match(
+                enum_t,
+                [MatchArm { pattern: v0, body: k0 }, MatchArm { pattern: v1, body: k1 }].as_slice(),
+                .domains = domains.as_slice(),
+            )
+            .unwrap();
+    let tag_val = b2.match_expr(r_ord1, plan2, ty(TermId.ty_u32)).unwrap();
+    let rhs_k = b2.push_expr(RawOp.lit_u64, 1u64, ty(TermId.ty_u32));
+    let cmp = b2.push_expr(RawOp.int_eq, pack2(tag_val.raw_u32(), rhs_k.raw_u32()), ty(TermId.ty_bool));
+    let r_ord2 = b2.local_read(order).unwrap();
+    let root2 = b2.block([cmp].as_slice(), r_ord2, enum_t).unwrap();
+    let body2 = b2.finish(root2).unwrap();
+    let cfg2 = build_cfg(body2.ref).unwrap();
+    let _ = verify_affine_cleanup(pt.ref, body2.ref, cfg2.ref, affine_ov.ref).unwrap();
+
+    -- 3. Adversarial negative control: match in a loop WITH a binding STILL fails `LoopMove`.
+    var b3 = BodyIrBuilder.new(fc.decls.add());
+    let mode3 = b3.push_local(param_meta(enum_t)).unwrap();
+    let bound3 = b3.push_local(local_meta(enum_t, .mutable = false)).unwrap();
+    let lbl3 = b3.push_local(local_meta(unit_t)).unwrap();
+    let r_mode3 = b3.local_read(mode3).unwrap();
+    let w3 = b3.push_pattern(RawPatOp.wild, 0u64);
+    let bp3 = b3.bind_pattern(bound3, w3).unwrap();
+    let u3 = b3.push_expr(RawOp.unit, 0u64, unit_t);
+    let plan3 = b3.compile_match(enum_t, [MatchArm { pattern: bp3, body: u3 }].as_slice()).unwrap();
+    let m3 = b3.match_expr(r_mode3, plan3, unit_t).unwrap();
+    let lp3 = b3.push_expr(RawOp.loop_op, pack2(lbl3.raw_u32(), m3.raw_u32()), unit_t);
+    let body3 = b3.finish(lp3).unwrap();
+    let cfg3 = build_cfg(body3.ref).unwrap();
+    let loop_rejected = verify_affine_cleanup(pt.ref, body3.ref, cfg3.ref, affine_ov.ref) match {
+        error VerifyErr.UseAfterMove(issue) => issue.kind == .loop_move,
+        _ => false,
+    }
+    std.panic.assert(loop_rejected);
+
+    -- 3b. Adversarial negative control: `observe(obs, inner_binding)` inside a loop STILL moves (`LoopMove`),
+    --     whereas plain `observe(obs, wild)` borrows without moving.
+    for nested_bind in [false, true] {
+        var bo = BodyIrBuilder.new(fc.decls.add());
+        let mode_o = bo.push_local(param_meta(enum_t)).unwrap();
+        let obs_slot = bo.push_local(local_meta(enum_t, .mutable = false)).unwrap();
+        let inner_slot = bo.push_local(local_meta(enum_t, .mutable = false)).unwrap();
+        let lbl_o = bo.push_local(local_meta(unit_t)).unwrap();
+        let r_mode_o = bo.local_read(mode_o).unwrap();
+        let w_o = bo.push_pattern(RawPatOp.wild, 0u64);
+        let sub_pat = if nested_bind { bo.bind_pattern(inner_slot, w_o).unwrap() } else { w_o }
+        let obs_pat = bo.push_pattern(RawPatOp.observe, pack2(obs_slot.raw_u32(), sub_pat.raw_u32()));
+        let u_o = bo.push_expr(RawOp.unit, 0u64, unit_t);
+        let plan_o =
+            bo.compile_match(enum_t, [MatchArm { pattern: obs_pat, body: u_o }].as_slice()).unwrap();
+        let m_o = bo.match_expr(r_mode_o, plan_o, unit_t).unwrap();
+        let lp_o = bo.push_expr(RawOp.loop_op, pack2(lbl_o.raw_u32(), m_o.raw_u32()), unit_t);
+        let body_o = bo.finish(lp_o).unwrap();
+        let cfg_o = build_cfg(body_o.ref).unwrap();
+        let res_o = verify_affine_cleanup(pt.ref, body_o.ref, cfg_o.ref, affine_ov.ref);
+        if nested_bind {
+            let moved = res_o match {
+                error VerifyErr.UseAfterMove(issue) => issue.kind == .loop_move,
+                _ => false,
+            }
+            std.panic.assert(moved);
+        } else {
+            std.panic.assert(res_o matches _!);
+        }
+    }
+
+    -- 4. Adversarial negative controls: discriminant-only match on a `Linear` local MUST still
+    --    reject with `UnconsumedLinear`, and on a `Drop` local MUST still emit `drop_local`.
+    let res_iface = fc.decls.add();
+    var b4 = BodyIrBuilder.new(fc.decls.add());
+    let tok = b4.push_local(param_meta(enum_t)).unwrap();
+    let drop_w = b4.push_witness(witness_rec(enum_t, res_iface)).unwrap();
+    let r_tok = b4.local_read(tok).unwrap();
+    let w4 = b4.push_pattern(RawPatOp.wild, 0u64);
+    let u4 = b4.push_expr(RawOp.unit, 0u64, unit_t);
+    let plan4 = b4.compile_match(enum_t, [MatchArm { pattern: w4, body: u4 }].as_slice()).unwrap();
+    let root4 = b4.match_expr(r_tok, plan4, unit_t).unwrap();
+    let body4 = b4.finish(root4).unwrap();
+    let cfg4 = build_cfg(body4.ref).unwrap();
+
+    var linear_ov = ImplOverlay.new();
+    linear_ov.register(.resource(.linear), res_iface);
+    linear_ov
+        .push_local_impl(
+            LocalImplEntry {
+                local_id: fc.decls.add().raw_u32(),
+                trait_decl: res_iface,
+                subject: enum_t,
+                phase: .runtime_phase,
+            },
+        );
+    std
+        .panic
+        .assert(
+            verify_affine_cleanup(pt.ref, body4.ref, cfg4.ref, linear_ov.ref)
+                matches error VerifyErr.UnconsumedLinear(_),
+        );
+
+    var drop_ov = ImplOverlay.new();
+    drop_ov.register(.resource(.drop), res_iface);
+    drop_ov
+        .push_local_impl(
+            LocalImplEntry {
+                local_id: fc.decls.add().raw_u32(),
+                trait_decl: res_iface,
+                subject: enum_t,
+                phase: .runtime_phase,
+            },
+        );
+    let drop_plan = verify_affine_cleanup(pt.ref, body4.ref, cfg4.ref, drop_ov.ref).unwrap();
+    std.panic.assert_eq(drop_plan.sites.len(), 1usize);
+    std.panic.assert_eq(drop_plan.sites.get(0usize).unwrap().witness, drop_w);
+    std.panic.assert(drop_plan.sites.get(0usize).unwrap().kind matches .drop_local(_));
+}
+
+test wave18_temporary_deref_return_path_unwraps_origins_without_escaping_stack {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    var pt = PerThread<fc>.new(0u8);
+    let ov = ImplOverlay.new();
+
+    let box_decl = fc.decls.add();
+    let slice_decl = fc.decls.add();
+    let box_t = pool.alloc_term(RawTermTag.nominal_nullary, box_decl.raw_u32());
+    let slice_t = pool.alloc_term(RawTermTag.nominal_nullary, slice_decl.raw_u32());
+    let ptr_box = ptr_of(fc, box_t);
+    let ptr_slice = ptr_of(fc, slice_t);
+    let ptr_u8 = ty(TermId.ty_ptr_u8);
+
+    -- Callee `col(*Box) -> &self Slice`
+    let formal0 = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let col_ret =
+        pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [slice_t.raw_u32(), TermId.ty_reachability.raw_u32(), formal0.raw_u32()].as_slice(),
+            );
+    let col_fn = fc.decls.add(.exported = true);
+    let col_sig = make_fn_sig_exact(fc, [ptr_box.core].as_slice(), col_ret);
+    std.panic.assert(fc.decls.set_signature(col_fn, TypeId.from_term(pool, col_sig).unwrap()));
+
+    -- Callee `get(*Slice) -> &self.* *u8` (deref return path on temporary!)
+    let deref0 = pool.intern(RawTermTag.runtime_field, 0u32, [formal0.raw_u32(), u32.MAX].as_slice());
+    let get_ret =
+        pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [TermId.ty_ptr_u8.raw_u32(), TermId.ty_reachability.raw_u32(), deref0.raw_u32()].as_slice(),
+            );
+    let get_fn = fc.decls.add(.exported = true);
+    let get_sig = make_fn_sig_exact(fc, [ptr_slice.core].as_slice(), get_ret);
+    std.panic.assert(fc.decls.set_signature(get_fn, TypeId.from_term(pool, get_sig).unwrap()));
+
+    -- Callee `as_ptr(*Slice) -> &self *u8` (direct address return, `indirect == 0` -> MUST fail `[E7306]`!)
+    let ptr_ret =
+        pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [TermId.ty_ptr_u8.raw_u32(), TermId.ty_reachability.raw_u32(), formal0.raw_u32()]
+                    .as_slice(),
+            );
+    let as_ptr_fn = fc.decls.add(.exported = true);
+    let as_ptr_sig = make_fn_sig_exact(fc, [ptr_slice.core].as_slice(), ptr_ret);
+    std.panic.assert(fc.decls.set_signature(as_ptr_fn, TypeId.from_term(pool, as_ptr_sig).unwrap()));
+
+    -- 1. Positive control: `col(self).get()` unwraps `temporary.*` to `self` -> PASSES!
+    let ok_caller = fc.decls.add(.exported = true);
+    let ok_sig = make_fn_sig_exact(fc, [ptr_box.core].as_slice(), ptr_ret);
+    std.panic.assert(fc.decls.set_signature(ok_caller, TypeId.from_term(pool, ok_sig).unwrap()));
+    var b1 = BodyIrBuilder.new(ok_caller);
+    let p_self = b1.push_local(param_meta(ptr_box)).unwrap();
+    let r_self = b1.local_read(p_self).unwrap();
+    let h_col = b1.push_expr(RawOp.function, col_fn.raw_u32().as(u64), ty(col_sig));
+    let tmp = b1.call(h_col, [r_self].as_slice(), ty(slice_t)).unwrap();
+    let addr_tmp = b1.push_expr(RawOp.address_of, tmp.raw_u32().as(u64), ptr_slice);
+    let h_get = b1.push_expr(RawOp.function, get_fn.raw_u32().as(u64), ty(get_sig));
+    let call_get = b1.call(h_get, [addr_tmp].as_slice(), ptr_u8).unwrap();
+    let body1 = b1.finish(call_get).unwrap();
+    let res1 = verify_fn_unit(pt.ref, ok_caller, body1.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res1 matches _!);
+
+    -- 2. Adversarial negative control 1: `col(self).as_ptr()` (`indirect == 0`) STILL fails `StackEscape`.
+    let bad_caller1 = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(bad_caller1, TypeId.from_term(pool, ok_sig).unwrap()));
+    var b2 = BodyIrBuilder.new(bad_caller1);
+    let p_self2 = b2.push_local(param_meta(ptr_box)).unwrap();
+    let r_self2 = b2.local_read(p_self2).unwrap();
+    let h_col2 = b2.push_expr(RawOp.function, col_fn.raw_u32().as(u64), ty(col_sig));
+    let tmp2 = b2.call(h_col2, [r_self2].as_slice(), ty(slice_t)).unwrap();
+    let addr_tmp2 = b2.push_expr(RawOp.address_of, tmp2.raw_u32().as(u64), ptr_slice);
+    let h_ptr = b2.push_expr(RawOp.function, as_ptr_fn.raw_u32().as(u64), ty(as_ptr_sig));
+    let call_ptr = b2.call(h_ptr, [addr_tmp2].as_slice(), ptr_u8).unwrap();
+    let body2 = b2.finish(call_ptr).unwrap();
+    let res2 = verify_fn_unit(pt.ref, bad_caller1, body2.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res2 matches error VerifyErr.StackEscape(_));
+
+    -- 3. Adversarial negative control 2: `col(&local_box).get()` unwraps `temporary.*` to `stack(local_box)`
+    --    and STILL fails `StackEscape`.
+    let bad_caller2 = fc.decls.add(.exported = true);
+    let no_arg_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_ptr_u8);
+    std.panic.assert(fc.decls.set_signature(bad_caller2, TypeId.from_term(pool, no_arg_sig).unwrap()));
+    var b3 = BodyIrBuilder.new(bad_caller2);
+    let loc_box = b3.push_local(local_meta(ty(box_t))).unwrap();
+    let init_box =
+        b3
+            .packet_expr(RawOp.record, .decl(box_decl), [BodyOperand.word(0u32)].as_slice(), ty(box_t))
+            .unwrap();
+    let let_box =
+        b3.push_expr(RawOp.let_op, pack2(loc_box.raw_u32(), init_box.raw_u32()), ty(TermId.ty_void));
+    let r_loc = b3.local_read(loc_box).unwrap();
+    let addr_loc = b3.push_expr(RawOp.address_of, r_loc.raw_u32().as(u64), ptr_box);
+    let h_col3 = b3.push_expr(RawOp.function, col_fn.raw_u32().as(u64), ty(col_sig));
+    let tmp3 = b3.call(h_col3, [addr_loc].as_slice(), ty(slice_t)).unwrap();
+    let addr_tmp3 = b3.push_expr(RawOp.address_of, tmp3.raw_u32().as(u64), ptr_slice);
+    let h_get3 = b3.push_expr(RawOp.function, get_fn.raw_u32().as(u64), ty(get_sig));
+    let call_get3 = b3.call(h_get3, [addr_tmp3].as_slice(), ptr_u8).unwrap();
+    let root3 = b3.block([let_box].as_slice(), call_get3, ptr_u8).unwrap();
+    let body3 = b3.finish(root3).unwrap();
+    let res3 = verify_fn_unit(pt.ref, bad_caller2, body3.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res3 matches error VerifyErr.StackEscape(_));
+
+    -- 4. Adversarial negative control 3: self-referential `dyn_cast` temporary passed to `get(*Dyn) -> &self.*`
+    --    MUST fail cleanly with `StackEscape` (NOT `MemoryBudgetExceeded`).
+    let dyn_iface = fc.decls.add();
+    let dyn_t = ty(pool.alloc_term(RawTermTag.trait_object_nullary, dyn_iface.raw_u32()));
+    let ptr_dyn = ptr_of(fc, dyn_t.core);
+    let get_dyn_fn = fc.decls.add(.exported = true);
+    let get_dyn_sig = make_fn_sig_exact(fc, [ptr_dyn.core].as_slice(), get_ret);
+    std.panic.assert(fc.decls.set_signature(get_dyn_fn, TypeId.from_term(pool, get_dyn_sig).unwrap()));
+    let bad_caller3 = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(bad_caller3, TypeId.from_term(pool, no_arg_sig).unwrap()));
+    var b4 = BodyIrBuilder.new(bad_caller3);
+    let _ = b4.push_witness(witness_rec(ty(TermId.ty_u32), dyn_iface)).unwrap();
+    let val = b4.push_expr(RawOp.lit_u64, 7u64, ty(TermId.ty_u32));
+    let cast_pkt =
+        [BodyOperand.decl(dyn_iface), .word(1u32), .ty(ty(TermId.ty_u32)), .word(0u32), .word(0u32)];
+    let dyn_tmp = b4.packet_expr(RawOp.dyn_cast, .expr(val), cast_pkt.as_slice(), dyn_t).unwrap();
+    let addr_dyn = b4.push_expr(RawOp.address_of, dyn_tmp.raw_u32().as(u64), ptr_dyn);
+    let h_gd = b4.push_expr(RawOp.function, get_dyn_fn.raw_u32().as(u64), ty(get_dyn_sig));
+    let call_gd = b4.call(h_gd, [addr_dyn].as_slice(), ptr_u8).unwrap();
+    let body4 = b4.finish(call_gd).unwrap();
+    let res4 = verify_fn_unit(pt.ref, bad_caller3, body4.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res4 matches error VerifyErr.StackEscape(_));
+}

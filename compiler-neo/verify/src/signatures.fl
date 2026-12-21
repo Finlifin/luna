@@ -115,6 +115,71 @@ fn projection(
     result
 }
 
+-- A concrete trait-impl view recipe (`types == 2, count == 1`) retains
+-- the resolved impl declaration alongside the trait spec member and the
+-- receiver path so `selected_projections` can expand it soundly without
+-- leaking uninstantiated type parameters.
+fn concrete_projection(pool: *SemanticPool, call: TermId) -> !VerifyErr ?Tuple<Place, DeclId, DeclId> {
+    return null while pool.tag_of(call) != RawTermTag.comptime_call
+        or pool.extra_slice(call).len != 7u32
+        or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
+        or pool.extra_word(call, 2usize) != 2u32
+        or pool.extra_word(call, 3usize) != 1u32;
+    let impl_term = term(pool, call, 5usize)!;
+    return null while pool.tag_of(impl_term) != RawTermTag.nominal_nullary;
+    let impl_decl = DeclId.new(pool.data_of(impl_term)).ok_or(VerifyErr.CfgMalformed)!;
+    let path = term(pool, call, 6usize)!;
+    let p? = return_root(pool, path)! else { return null; }
+    let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+    let member = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+    var result = p;
+    result.projection = impl_decl;
+    (result, impl_decl, member)
+}
+
+fn impl_spec_member(fc: *Fcu, impl_decl: DeclId, member: DeclId) -> !VerifyErr ?DeclId {
+    let target = fc.metadata(member)! {
+        _ => return null,
+    }
+    let owner = fc.metadata(impl_decl)! {
+        _ => return null,
+    }
+    for j in 0usize..owner.associated.len_usize() {
+        let candidate = fc.associated(impl_decl, j)! {
+            _ => return null,
+        }
+        let meta = fc.metadata(candidate)! {
+            _ => continue,
+        }
+        return candidate while meta.name == target.name;
+    }
+    member
+}
+
+fn append_concrete_returned(
+    fc: *Fcu,
+    decl: DeclId,
+    base: Place,
+    site: luna_body_ir.ExprId,
+    out: *Vec<Place>,
+) -> !VerifyErr bool {
+    let contract = fc.contract_words(decl)! {
+        _ => return false,
+    }
+    let words? = contract else { return false; }
+    let width = places.Fact.WIDTH;
+    return error VerifyErr.CfgMalformed while words.len() % width != 0usize;
+    var found = false;
+    for j in 0usize..words.len() / width {
+        let f = places.Fact.decode(words.as_slice(), j * width).ok_or(VerifyErr.CfgMalformed)!;
+        continue while f.action != .returned;
+        return false while f.place.root != .param or f.place.ordinal != 0u32;
+        out.push(f.place.rebase(base, site)!);
+        found = true;
+    }
+    found
+}
+
 struct ViewOperand {
     term_id: TermId,
     receiver: Place,
@@ -140,6 +205,30 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
         fuel -= 1usize;
         let call = item.term_id;
         continue while empty_projection(pool, call);
+        if (concrete_projection(pool, call)!) is found? do {
+            let (proj, impl_decl, member) = found;
+            return null while proj.root != .param or proj.ordinal != 0u32;
+            var rel = proj;
+            rel.projection = null;
+            let base = rel.rebase(item.receiver, site)!;
+            let concrete? = impl_spec_member(fc, impl_decl, member)! else { return null; }
+            if fc.decls.forwarded_views(concrete) is next? do {
+                return error VerifyErr.MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
+                for j in 0usize..next.len() {
+                    let sub = next.get(j).unwrap();
+
+                    -- Fail closed if an inner concrete impl's recipe still
+                    -- references an uninstantiated generic type parameter.
+                    if pool.tag_of(sub) == RawTermTag.comptime_call {
+                        return null while (projection(pool, sub)!).is_some();
+                    }
+                    pending.push(ViewOperand { term_id: sub, receiver: base });
+                }
+                continue;
+            }
+            return null while not append_concrete_returned(fc, concrete, base, site, result.ref)!;
+            continue;
+        }
         let projected = if pool.tag_of(call) == RawTermTag.comptime_call {
             projection(pool, call, .selected = true)!
         } else {
@@ -160,11 +249,14 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
         let base = path.rebase(item.receiver, site)!;
         let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
         let decl = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
-        let next? = fc.decls.forwarded_views(decl) else { return null; }
-        return error VerifyErr.MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
-        for j in 0usize..next.len() {
-            pending.push(ViewOperand { term_id: next.get(j).unwrap(), receiver: base });
+        if fc.decls.forwarded_views(decl) is next? do {
+            return error VerifyErr.MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
+            for j in 0usize..next.len() {
+                pending.push(ViewOperand { term_id: next.get(j).unwrap(), receiver: base });
+            }
+            continue;
         }
+        return null while not append_concrete_returned(fc, decl, base, site, result.ref)!;
     }
     result
 }
