@@ -49,7 +49,6 @@ struct AstInput where quote map: *SourceMap, quote file: FileId {
 struct Context {
     macro_limits: MacroBudget,
     strings: *StringPool,
-    sources: *SourceMap,
 }
 
 struct Builder {
@@ -279,7 +278,12 @@ impl Builder {
         tree: *AstTree<map, file>,
         module: ModuleId,
         .standalone: bool = false,
-    ) -> #emit_diag !ResolveErr void where quote map: *SourceMap, quote file: FileId {
+    ) -> #emit_diag !ResolveErr void
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+        requires separated(self, map),
+    {
         self.register_ast(AstInput<map, file> { tree: tree }, module, .standalone = standalone)#
     }
 
@@ -288,7 +292,12 @@ impl Builder {
         input: AstInput<map, file>,
         module: ModuleId,
         .standalone: bool = false,
-    ) -> #emit_diag !ResolveErr void where quote map: *SourceMap, quote file: FileId {
+    ) -> #emit_diag !ResolveErr void
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+        requires separated(self, map),
+    {
         var remaining = self.index_items(input.tree)! {
             .ParseFailed => {
                 self
@@ -433,7 +442,12 @@ impl Builder {
         depth: usize,
         budget: *MacroBudget,
         source: *PackageSources,
-    ) -> #emit_diag !ResolveErr ?Changes where quote map: *SourceMap, quote file: FileId {
+    ) -> #emit_diag !ResolveErr ?Changes
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+        requires separated(self, map),
+    {
         var failed = false;
         let result = tokenize_file<map, file>(strings)# {
             emit_diag(d) => {
@@ -518,7 +532,15 @@ impl Builder {
         null
     }
 
-    fn add_packages(*self, packages: Slice<PackageSources>, ctx: Context) -> #emit_diag !ResolveErr void {
+    fn add_packages(
+        *self,
+        packages: Slice<PackageSources>,
+        sources: *SourceMap,
+        ctx: Context,
+    ) -> #emit_diag !ResolveErr void
+    where
+        requires separated(self, sources),
+    {
         -- Complete one package's identity range before reserving the next
         -- root. Inline modules and file modules then use the same order in
         -- a cold build and in any extension of its frozen prefix.
@@ -550,7 +572,7 @@ impl Builder {
                 var budget = ctx.macro_limits;
 
                 while true {
-                    let map = ctx.sources;
+                    let map = sources;
                     let file = current;
                     let changes? = self
                         .process<
@@ -559,7 +581,7 @@ impl Builder {
                         break;
                     }
 
-                    current = changes.publish(ctx.sources, ctx.strings, self.tree)!;
+                    current = changes.publish(sources, ctx.strings, self.tree)!;
                     depth += 1usize;
                 }
             }
@@ -648,7 +670,7 @@ fn build_package_set_internal(
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
-    b.add_packages(packages, Context { strings: strings, sources: sources, macro_limits: macro_limits })#!;
+    b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits })#!;
     let next_scope = b.ref.tree.module_count().as(u32);
     let next_decl = b.ref.tree.items.len().as(u32);
     var tree = b.tree;
@@ -733,7 +755,7 @@ where
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
-    b.add_packages(packages, Context { strings: strings, sources: sources, macro_limits: macro_limits })#!;
+    b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits })#!;
     var tree = b.tree;
     link_imports(tree.ref, strings, b.imports)#!;
     ResolvedPackageSet { tree: tree, upstream_decl_end: base.next_decl_raw.* }

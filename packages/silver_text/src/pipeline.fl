@@ -434,7 +434,10 @@ where
         self.cache_misses.*
     }
 
-    fn measure_advance(*self, atlas: *GlyphAtlas, cp: u32, style: TextStyle) -> !FontErr f32 {
+    fn measure_advance(*self, atlas: *GlyphAtlas, cp: u32, style: TextStyle) -> !FontErr f32
+    where
+        requires separated(self, atlas),
+    {
         let digit = style.tabular and cp >= 48u32 and cp <= 57u32;
         let scalar = if digit { 1114112u32 } else { cp }
         let key = (scalar.as(u64) * 131072u64) + style.font_px.as(u64) * 2u64 + if style.flags.monospace { 1u64 } else { 0u64 }
@@ -474,6 +477,7 @@ where
     -}
     pub fn layout_text(*self, atlas: *GlyphAtlas, text: str, style: TextStyle, max_width: f32, .raster_scale: f32 = 1.0f32) -> !FontErr TextLayout
     where
+        requires separated(self, atlas),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(text)

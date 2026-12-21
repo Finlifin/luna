@@ -24,6 +24,8 @@ where
     requires separated(ast, strings.meta_view()),
     requires separated(map, strings.buffer()),
     requires separated(map, strings.meta_view()),
+    requires separated(diags, strings.buffer()),
+    requires separated(diags, strings.meta_view()),
 {
     let pkg = PackageId.new(0u16)?;
     let root = strings.intern("root")! {
@@ -45,7 +47,11 @@ where
     }
 }
 
-fn analyze(path: str, strings: *StringPool, diags: *Diagnostics) -> ?FileHir {
+fn analyze(path: str, strings: *StringPool, diags: *Diagnostics) -> ?FileHir
+where
+    requires separated(diags, strings.buffer()),
+    requires separated(diags, strings.meta_view()),
+{
     var map = SourceMap.new();
     let file = map.load(path)! {
         _ => return null,

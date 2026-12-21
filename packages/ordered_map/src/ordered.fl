@@ -70,7 +70,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(key'reach, .heap)
+                and verification.read(key'reach, value'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)
@@ -99,7 +99,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(key'reach, .heap)
+                and verification.read(key'reach, value'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)

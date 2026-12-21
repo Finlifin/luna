@@ -67,6 +67,7 @@ pub fn emit_scene_to_stream(
     .draw_scrollbar: bool = true,
 ) -> !MarkdownErr GpuRenderStats
 where
+    requires separated(shaper, atlas),
     outcomes
         modify(scene, stream, shaper, atlas)
             and read(selection_rects)
@@ -103,7 +104,10 @@ fn emit_scene_inner(
     selection_rects: Slice<Rect>,
     draw_background: bool,
     draw_scrollbar: bool,
-) -> !MarkdownErr GpuRenderStats {
+) -> !MarkdownErr GpuRenderStats
+where
+    requires separated(shaper, atlas),
+{
     return error MarkdownErr.InvalidViewport while viewport.width <= 0.0f32 or viewport.height <= 0.0f32 or scale <= 0.0f32;
 
     let vp = Rect.new(viewport.x * scale, viewport.y * scale, viewport.width * scale, viewport.height * scale);

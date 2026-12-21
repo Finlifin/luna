@@ -323,8 +323,6 @@ impl MarkdownScene {
 
 -- ── Layout Context & Builder ─────────────────────────────────────────────────
 struct LayoutCtx {
-    shaper: *TextShaper,
-    atlas: *GlyphAtlas,
     theme: MarkdownTheme,
     direction: Direction,
     heading_counter: u32,
@@ -334,14 +332,17 @@ struct LayoutCtx {
 impl LayoutCtx {
     -- A scene retains geometry and text, never glyph coordinates. Only the
     -- renderer owning the atlas can discard earlier measurements on overflow.
-    fn measure(*self, text: str, font_px: u16, wrap: f32) -> !MarkdownErr Size {
+    fn measure(*self, shaper: *TextShaper, atlas: *GlyphAtlas, text: str, font_px: u16, wrap: f32) -> !MarkdownErr Size
+    where
+        requires separated(shaper, atlas),
+    {
         let style = TextStyle.new(font_px).with_direction(self.direction.*);
         return Size.new(0.0f32, style.line_height()) while text.len() == 0usize;
-        self.shaper.*.layout_text(self.atlas.*, text, style, wrap) match {
+        shaper.layout_text(atlas, text, style, wrap) match {
             error FontErr.AtlasFull => {
                 return error MarkdownErr.FontFailed(FontErr.AtlasFull) while not self.recycle_atlas.*;
-                self.atlas.*.reset();
-                let retry = self.shaper.*.layout_text(self.atlas.*, text, style, wrap).use(font_to_markdown_err)!;
+                atlas.reset();
+                let retry = shaper.layout_text(atlas, text, style, wrap).use(font_to_markdown_err)!;
                 retry.bounds()
             },
             error reason => return error MarkdownErr.FontFailed(reason),
@@ -349,12 +350,18 @@ impl LayoutCtx {
         }
     }
 
-    fn measure_single_line(*self, text: str, font_px: u16) -> !MarkdownErr Size {
-        self.measure(text, font_px, 0.0f32)
+    fn measure_single_line(*self, shaper: *TextShaper, atlas: *GlyphAtlas, text: str, font_px: u16) -> !MarkdownErr Size
+    where
+        requires separated(shaper, atlas),
+    {
+        self.measure(shaper, atlas, text, font_px, 0.0f32)
     }
 
-    fn measure_wrapped(*self, text: str, font_px: u16, max_width: f32) -> !MarkdownErr Size {
-        self.measure(text, font_px, f32_max(16.0f32, max_width))
+    fn measure_wrapped(*self, shaper: *TextShaper, atlas: *GlyphAtlas, text: str, font_px: u16, max_width: f32) -> !MarkdownErr Size
+    where
+        requires separated(shaper, atlas),
+    {
+        self.measure(shaper, atlas, text, font_px, f32_max(16.0f32, max_width))
     }
 }
 
@@ -373,6 +380,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(doc, scene),
+    requires separated(shaper, atlas),
     outcomes
         modify(doc, shaper, atlas, scene)
             and read(.heap)
@@ -406,6 +414,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(doc, scene),
+    requires separated(shaper, atlas),
 {
     return error MarkdownErr.InvalidViewport while not viewport_width.is_finite() or viewport_width < 48.0f32;
     scene.clear();
@@ -417,7 +426,7 @@ where
     let limit = theme.metrics.max_content_width;
     let inner_w = if limit > 0.0f32 { available.min(limit) } else { available }
     let left = (viewport_width - inner_w) * 0.5f32;
-    var ctx = LayoutCtx { shaper: shaper, atlas: atlas, theme: theme, direction: direction, heading_counter: 0u32, recycle_atlas: recycle_atlas }
+    var ctx = LayoutCtx { theme: theme, direction: direction, heading_counter: 0u32, recycle_atlas: recycle_atlas }
     var cursor_y = pad;
 
     let top_n = doc.top_block_count();
@@ -437,7 +446,7 @@ where
         let h_s = scene.hits.len();
         let y_top = cursor_y;
 
-        cursor_y = layout_block(doc, bid, left, cursor_y, inner_w, theme.ink, false, ctx.ref, scene)!;
+        cursor_y = layout_block(doc, bid, left, cursor_y, inner_w, theme.ink, false, ctx.ref, shaper, atlas, scene)!;
 
         scene
             .blocks
@@ -474,6 +483,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(shaper, atlas),
     outcomes modify(doc, shaper, atlas) and read(.heap) and write(.heap) and kill(shaper) and kill(atlas) and kill(.heap) and system(),
 {
     var scene = MarkdownScene.new();
@@ -491,6 +501,8 @@ fn layout_block(
     base_ink: u32,
     tight: bool,
     ctx: *LayoutCtx,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
@@ -498,6 +510,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(doc, scene),
+    requires separated(shaper, atlas),
 {
     let blk = doc.block(bid);
     let th = ctx.theme.*;
@@ -513,7 +526,21 @@ where
                 scene.anchors.push(AnchorPos { slug: String.from_str(slug_s), y: y, level: level });
             }
             let next_y =
-                layout_inline_range(doc, blk.inline_start.as(usize), blk.inline_count.as(usize), x, y, width, px, th.heading_ink, true, ctx, scene)!;
+                layout_inline_range(
+                    doc,
+                    blk.inline_start.as(usize),
+                    blk.inline_count.as(usize),
+                    x,
+                    y,
+                    width,
+                    px,
+                    th.heading_ink,
+                    true,
+                    ctx,
+                    shaper,
+                    atlas,
+                    scene,
+                )!;
             scene.hits.push(HitRegion { kind: HitKind.heading(hidx), rect: Rect.new(x, y, width, f32_max(1.0f32, next_y - y)) });
             if level == 1u8 {
                 let rule_y = next_y + 5.0f32;
@@ -523,15 +550,29 @@ where
             next_y
         },
         .paragraph =>
-            layout_inline_range(doc, blk.inline_start.as(usize), blk.inline_count.as(usize), x, y, width, m.body_px, base_ink, false, ctx, scene),
+            layout_inline_range(
+                doc,
+                blk.inline_start.as(usize),
+                blk.inline_count.as(usize),
+                x,
+                y,
+                width,
+                m.body_px,
+                base_ink,
+                false,
+                ctx,
+                shaper,
+                atlas,
+                scene,
+            ),
         .thematic_break => {
             let hr_y = y + 8.0f32;
             scene.push_quad(Rect.new(x, hr_y, width, 2.0f32), 1.0f32, FillStyle.solid(linear_rgb(th.hr_color)));
             hr_y + 10.0f32
         },
-        .code_block => layout_code_block(doc, bid, blk.text, blk.info, x, y, width, ctx, scene),
-        .math_block => layout_math_block(doc, blk.text, x, y, width, ctx, scene),
-        .html_block => layout_code_block(doc, bid, blk.text, types.TextSlice.empty(), x, y, width, ctx, scene),
+        .code_block => layout_code_block(doc, bid, blk.text, blk.info, x, y, width, ctx, shaper, atlas, scene),
+        .math_block => layout_math_block(doc, blk.text, x, y, width, ctx, shaper, atlas, scene),
+        .html_block => layout_code_block(doc, bid, blk.text, types.TextSlice.empty(), x, y, width, ctx, shaper, atlas, scene),
         .blockquote => {
             let pad_x = 14.0f32;
             let pad_y = 10.0f32;
@@ -551,7 +592,7 @@ where
                     cy += m.paragraph_gap;
                 }
                 first = false;
-                cy = layout_block(doc, cid, inner_x, cy, inner_w, th.quote_ink, false, ctx, scene)!;
+                cy = layout_block(doc, cid, inner_x, cy, inner_w, th.quote_ink, false, ctx, shaper, atlas, scene)!;
                 child = doc.block(cid).next_sibling;
             }
             let total_h = f32_max(28.0f32, cy + pad_y - y);
@@ -576,7 +617,7 @@ where
             -- Callout title header
             let custom_title = doc.slice_str(blk.text);
             let header_str = if custom_title.len() > 0usize { custom_title } else { MarkdownTheme.callout_label(ckind) }
-            let hdr_sz = ctx.measure_single_line(header_str, m.body_px)!;
+            let hdr_sz = ctx.measure_single_line(shaper, atlas, header_str, m.body_px)!;
             scene
                 .text_runs
                 .push(
@@ -603,7 +644,7 @@ where
                     cy += m.paragraph_gap;
                 }
                 first = false;
-                cy = layout_block(doc, cid, inner_x, cy, inner_w, th.ink, false, ctx, scene)!;
+                cy = layout_block(doc, cid, inner_x, cy, inner_w, th.ink, false, ctx, shaper, atlas, scene)!;
                 child = doc.block(cid).next_sibling;
             }
             let total_h = f32_max(44.0f32, cy + pad_y - y);
@@ -620,17 +661,17 @@ where
                 if idx > 0u32 {
                     cy += item_gap;
                 }
-                cy = layout_list_item(doc, cid, lkind, idx, is_tight, x, cy, width, base_ink, ctx, scene)!;
+                cy = layout_list_item(doc, cid, lkind, idx, is_tight, x, cy, width, base_ink, ctx, shaper, atlas, scene)!;
                 idx += 1u32;
                 child = doc.block(cid).next_sibling;
             }
             cy
         },
-        .list_item(_) => layout_list_item(doc, bid, ListKind.unordered(45u8), 0u32, tight, x, y, width, base_ink, ctx, scene),
-        .table(tid) => layout_table(doc, tid, x, y, width, ctx, scene),
+        .list_item(_) => layout_list_item(doc, bid, ListKind.unordered(45u8), 0u32, tight, x, y, width, base_ink, ctx, shaper, atlas, scene),
+        .table(tid) => layout_table(doc, tid, x, y, width, ctx, shaper, atlas, scene),
         .footnote_def(num) => {
             let label = std.fmt.format("[{}]", num);
-            let lsz = ctx.measure_single_line(label.as_str(), m.small_px)!;
+            let lsz = ctx.measure_single_line(shaper, atlas, label.as_str(), m.small_px)!;
             let gutter = f32_max(28.0f32, lsz.width + 8.0f32);
             scene
                 .text_runs
@@ -657,7 +698,7 @@ where
                     cy += 6.0f32;
                 }
                 first = false;
-                cy = layout_block(doc, cid, x + gutter, cy, f32_max(32.0f32, width - gutter), th.muted, true, ctx, scene)!;
+                cy = layout_block(doc, cid, x + gutter, cy, f32_max(32.0f32, width - gutter), th.muted, true, ctx, shaper, atlas, scene)!;
                 child = doc.block(cid).next_sibling;
             }
             f32_max(cy, y + lsz.height)
@@ -677,6 +718,8 @@ fn layout_list_item(
     width: f32,
     base_ink: u32,
     ctx: *LayoutCtx,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
@@ -684,6 +727,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(doc, scene),
+    requires separated(shaper, atlas),
 {
     let blk = doc.block(item_id);
     let th = ctx.theme.*;
@@ -705,7 +749,7 @@ where
         scene.push_quad(box_rect, 4.0f32, FillStyle.solid(linear_rgb(fill_rgb)), .border_width = 1.5f32, .border_color = linear_rgb(border_rgb));
         if filled {
             let glyph = if ts == TaskState.checked { "✓" } else { "−" }
-            let gsz = ctx.measure_single_line(glyph, 12u16)!;
+            let gsz = ctx.measure_single_line(shaper, atlas, glyph, 12u16)!;
             scene
                 .text_runs
                 .push(
@@ -740,7 +784,7 @@ where
                 if delim == 41u8 { std.fmt.format("{})", n) } else { std.fmt.format("{}.", n) }
             },
         }
-        let msz = ctx.measure_single_line(marker_str.as_str(), m.body_px)!;
+        let msz = ctx.measure_single_line(shaper, atlas, marker_str.as_str(), m.body_px)!;
         scene
             .text_runs
             .push(
@@ -770,7 +814,7 @@ where
             cy += if is_tight { 4.0f32 } else { m.paragraph_gap }
         }
         first = false;
-        cy = layout_block(doc, cid, body_x, cy, body_w, base_ink, is_tight, ctx, scene)!;
+        cy = layout_block(doc, cid, body_x, cy, body_w, base_ink, is_tight, ctx, shaper, atlas, scene)!;
         child = doc.block(cid).next_sibling;
     }
     f32_max(cy, y + TextStyle.new(m.body_px).line_height())
@@ -786,6 +830,8 @@ fn layout_code_block(
     y: f32,
     width: f32,
     ctx: *LayoutCtx,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
@@ -793,6 +839,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(doc, scene),
+    requires separated(shaper, atlas),
 {
     let th = ctx.theme.*;
     let m = th.metrics;
@@ -816,7 +863,7 @@ where
     let code_x = x + m.code_padding_x + gutter_w;
     let code_w = f32_max(32.0f32, width - m.code_padding_x * 2.0f32 - gutter_w);
 
-    let code_size = ctx.measure_wrapped(code_str, m.code_px, code_w)!;
+    let code_size = ctx.measure_wrapped(shaper, atlas, code_str, m.code_px, code_w)!;
     let body_h = f32_max(TextStyle.new(m.code_px).line_height(), code_size.height) + m.code_padding_y * 2.0f32;
     let total_h = header_h + body_h;
     let card_rect = Rect.new(x, y, width, total_h);
@@ -852,7 +899,7 @@ where
             );
         scene.push_quad(Rect.new(x, y + header_h, width, 1.0f32), 0.0f32, FillStyle.solid(linear_rgb(th.code_border)));
 
-        let lang_sz = ctx.measure_single_line(info_str, m.small_px)!;
+        let lang_sz = ctx.measure_single_line(shaper, atlas, info_str, m.small_px)!;
         scene
             .text_runs
             .push(
@@ -881,7 +928,7 @@ where
                 .border_width = 1.0f32,
                 .border_color = linear_rgb(th.code_border),
             );
-        let csz = ctx.measure_single_line("Copy", 11u16)!;
+        let csz = ctx.measure_single_line(shaper, atlas, "Copy", 11u16)!;
         scene
             .text_runs
             .push(
@@ -975,6 +1022,8 @@ fn layout_math_block(
     y: f32,
     width: f32,
     ctx: *LayoutCtx,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
@@ -982,12 +1031,13 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(doc, scene),
+    requires separated(shaper, atlas),
 {
     let th = ctx.theme.*;
     let m = th.metrics;
     let formula = doc.slice_str(math_slice);
     let inner_w = f32_max(32.0f32, width - 32.0f32);
-    let fsz = ctx.measure_wrapped(formula, m.body_px + 2u16, inner_w)!;
+    let fsz = ctx.measure_wrapped(shaper, atlas, formula, m.body_px + 2u16, inner_w)!;
     let total_h = f32_max(40.0f32, fsz.height + 24.0f32);
     scene
         .push_quad(
@@ -1027,6 +1077,8 @@ fn layout_table(
     y: f32,
     width: f32,
     ctx: *LayoutCtx,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
@@ -1034,6 +1086,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(doc, scene),
+    requires separated(shaper, atlas),
 {
     let th = ctx.theme.*;
     let m = th.metrics;
@@ -1086,6 +1139,8 @@ where
                     is_header,
                     align,
                     ctx,
+                    shaper,
+                    atlas,
                     scene,
                 )!;
             row_h = f32_max(row_h, cell_end_y + pad_y - cy);
@@ -1124,6 +1179,8 @@ fn layout_inline_range(
     base_ink: u32,
     force_bold: bool,
     ctx: *LayoutCtx,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
@@ -1131,8 +1188,9 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(doc, scene),
+    requires separated(shaper, atlas),
 {
-    layout_inline_range_aligned(doc, start, count, x, y, max_width, font_px, base_ink, force_bold, TableAlign.none, ctx, scene)
+    layout_inline_range_aligned(doc, start, count, x, y, max_width, font_px, base_ink, force_bold, TableAlign.none, ctx, shaper, atlas, scene)
 }
 
 fn layout_inline_range_aligned(
@@ -1147,6 +1205,8 @@ fn layout_inline_range_aligned(
     force_bold: bool,
     align: TableAlign,
     ctx: *LayoutCtx,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
     scene: *MarkdownScene,
 ) -> !MarkdownErr f32
 where
@@ -1154,6 +1214,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(doc, scene),
+    requires separated(shaper, atlas),
 {
     let lh = TextStyle.new(font_px).line_height();
     return y + lh while count == 0usize;
@@ -1164,7 +1225,7 @@ where
         let sp = doc.inline_at(start);
         if sp.kind == InlineKind.text and sp.style == InlineStyleBits.plain() and (sp.link matches null) {
             let txt = doc.slice_str(sp.text);
-            let sz = ctx.measure_wrapped(txt, font_px, max_width)!;
+            let sz = ctx.measure_wrapped(shaper, atlas, txt, font_px, max_width)!;
             let ox = align match {
                 .center => (x + f32_max(0.0f32, (max_width - sz.width) * 0.5f32)).round(),
                 .right => (x + f32_max(0.0f32, max_width - sz.width)).round(),
@@ -1224,7 +1285,7 @@ where
                 if scene.text_runs.len() > line_text_start {
                     scene.text_runs[scene.text_runs.len() - 1usize].join_after.* = InlineJoin.space;
                 }
-                let sp_sz = ctx.measure_single_line(" ", font_px)!;
+                let sp_sz = ctx.measure_single_line(shaper, atlas, " ", font_px)!;
                 if pen_x > 0.0f32 and pen_x + sp_sz.width <= max_width {
                     pen_x += sp_sz.width;
                 } else if pen_x > 0.0f32 {
@@ -1252,7 +1313,7 @@ where
                 let meta = doc.link_meta(lid);
                 let url = doc.slice_str(meta.url);
                 let caption = if alt.len() > 0usize { std.fmt.format("[Image] {}", alt) } else { std.fmt.format("[Image] {}", url) }
-                let csz = ctx.measure_single_line(caption.as_str(), th.metrics.small_px)!;
+                let csz = ctx.measure_single_line(shaper, atlas, caption.as_str(), th.metrics.small_px)!;
                 let frame_w = f32_min(max_width, f32_max(180.0f32, csz.width + 28.0f32));
                 let frame_h = 44.0f32;
                 let frect = Rect.new(x, cur_y, frame_w, frame_h);
@@ -1291,7 +1352,7 @@ where
             .footnote_ref(fnum) => {
                 let badge = std.fmt.format("[{}]", fnum);
                 let fpx = if font_px > 4u16 { font_px - 3u16 } else { font_px }
-                let bsz = ctx.measure_single_line(badge.as_str(), fpx)!;
+                let bsz = ctx.measure_single_line(shaper, atlas, badge.as_str(), fpx)!;
                 if pen_x > 0.0f32 and pen_x + bsz.width > max_width {
                     shift_line_for_align(scene, line_q0, line_t0, line_h0, pen_x, max_width, align);
                     pen_x = 0.0f32;
@@ -1326,7 +1387,7 @@ where
             .code_span => {
                 let txt = doc.slice_str(sp.text);
                 let cpx = if font_px > 1u16 { font_px - 1u16 } else { font_px }
-                let csz = ctx.measure_single_line(txt, cpx)!;
+                let csz = ctx.measure_single_line(shaper, atlas, txt, cpx)!;
                 let pad_x = 5.0f32;
                 let pill_w = csz.width + pad_x * 2.0f32;
                 if pen_x > 0.0f32 and pen_x + pill_w > max_width {
@@ -1371,7 +1432,7 @@ where
             },
             .math_inline => {
                 let txt = doc.slice_str(sp.text);
-                let csz = ctx.measure_single_line(txt, font_px)!;
+                let csz = ctx.measure_single_line(shaper, atlas, txt, font_px)!;
                 let pad_x = 5.0f32;
                 let pill_w = csz.width + pad_x * 2.0f32;
                 if pen_x > 0.0f32 and pen_x + pill_w > max_width {
@@ -1443,7 +1504,7 @@ where
                     -- SAFETY: `next_inline_atom` always splits on ASCII/UTF-8 character boundaries.
                     let atom_str = unsafe { builtin.text.from_utf8_unchecked(atom_sub.ref) }
                     let is_space = atom_str == " ";
-                    let asz = ctx.measure_single_line(atom_str, run_px)!;
+                    let asz = ctx.measure_single_line(shaper, atlas, atom_str, run_px)!;
                     let extra_if_first = if not seg_has_atoms and has_pill { pill_pad * 2.0f32 } else { 0.0f32 }
 
                     if (pen_x > 0.0f32 or seg_has_atoms) and pen_x + seg_w + asz.width + extra_if_first > max_width {

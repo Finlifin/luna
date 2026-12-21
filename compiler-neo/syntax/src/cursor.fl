@@ -59,6 +59,7 @@ where
         TA: Type,
         requires TA :- Allocator,
         quote talloc: lift *TA,
+        requires separated(self, tokens),
     {
         self.tree.atoms.try_reserve(tokens.len())!;
         for i in 0usize..tokens.len() {

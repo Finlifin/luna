@@ -16,12 +16,16 @@ fn runs_between(scene: *MarkdownScene, top: f32, bottom: f32) -> RunRange {
 
 pub fn hit_test_caret(scene: *MarkdownScene, point: Vec2, scroll_y: f32, shaper: *TextShaper, atlas: *GlyphAtlas) -> ?TextPos
 where
+    requires separated(shaper, atlas),
     outcomes modify(scene, shaper, atlas) and read(.heap) and write(.heap) and kill(shaper) and kill(atlas) and kill(.heap) and system(),
 {
     hit_test_caret_inner(scene, point, scroll_y, shaper, atlas)
 }
 
-fn hit_test_caret_inner(scene: *MarkdownScene, point: Vec2, scroll_y: f32, shaper: *TextShaper, atlas: *GlyphAtlas) -> ?TextPos {
+fn hit_test_caret_inner(scene: *MarkdownScene, point: Vec2, scroll_y: f32, shaper: *TextShaper, atlas: *GlyphAtlas) -> ?TextPos
+where
+    requires separated(shaper, atlas),
+{
     let doc = Vec2.new(point.x, point.y + scroll_y);
     let near = runs_between(scene, doc.y - 120.0f32, doc.y + 120.0f32);
     let candidate? = TextPos.hit_test(scene, near, doc, shaper, atlas) else {
@@ -32,6 +36,8 @@ fn hit_test_caret_inner(scene: *MarkdownScene, point: Vec2, scroll_y: f32, shape
 
 pub fn selection_rects(scene: *MarkdownScene, sel: TextSelection, shaper: *TextShaper, atlas: *GlyphAtlas) -> Vec<Rect>
 where
+    requires separated(scene, shaper),
+    requires separated(shaper, atlas),
     outcomes read(scene) and modify(shaper, atlas) and read(.heap) and write(.heap) and kill(shaper) and kill(atlas) and kill(.heap) and system(),
 {
     sel.rects(scene, RunRange.new(0usize, scene.text_runs.len()), shaper, atlas)

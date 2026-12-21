@@ -272,7 +272,7 @@ test silver_gui_async_rt_and_i18n_integration {
                 }
             },
         })
-            .use(rt);
+            .use(rt.ref);
     check(title.equals_str("Welcome to Silver"));
     check(rt.tasks_completed() == 1u64);
 }

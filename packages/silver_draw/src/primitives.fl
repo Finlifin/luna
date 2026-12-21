@@ -755,6 +755,7 @@ where
         .raster_scale: f32 = 1.0f32,
     ) -> !DecideAllocErr(alloc) !FontErr void
     where
+        requires separated(shaper, atlas),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), shaper, atlas)
                 and read(text, inks)
