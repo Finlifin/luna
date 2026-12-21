@@ -3,6 +3,29 @@
 use dsl.{UiNode, WidgetProps}
 use theme.theme_ctx;
 
+pub trait FixedNode {
+    fn into_node(self) -> &self UiNode;
+
+    fn resolve_fixed(*self, scope: *mounting.BindingSet<M, S, A>, model: *M) -> #[theme_ctx] !app.GuiErr void
+    where
+        M,
+        S :- Copy + Eq,
+        A :- Copy,
+        outcomes modify(self, scope, model) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system();
+
+    fn flatten_fixed(self, scene: *app.SilverApp) -> !app.GuiErr silver_layout.NodeId
+    where
+        outcomes modify(scene) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system();
+
+    fn patch_fixed(self, scene: *app.SilverApp, parent: silver_layout.NodeId) -> !app.GuiErr Tuple<bool, bool>
+    where
+        outcomes modify(scene) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system();
+}
+
+pub trait FixedSlot where N: Type {
+    fn accept_fixed(*self, declaration: *N);
+}
+
 pub struct Child where K: Symbol, .Parts: Type = Tuple<> {
     parts: Parts,
     node: UiNode,
@@ -14,6 +37,41 @@ impl Child<K, .Parts = T> where K: Symbol, T {
             return error app.GuiErr.InvalidFixedContainer while not empty_container(self.node);
         }
         app.SilverApp.validate_keys(self.node)
+    }
+}
+
+impl FixedNode for Child<K, .Parts = T>
+where
+    K: Symbol,
+    T,
+    requires Type.predicates.is_tuple(T),
+{
+    fn into_node(self) -> &self UiNode = into_tree(self.node, self.parts);
+
+    fn resolve_fixed(*self, scope: *mounting.BindingSet<M, S, A>, model: *M) -> #[theme_ctx] !app.GuiErr void
+    where
+        M,
+        S :- Copy + Eq,
+        A :- Copy,
+        outcomes modify(self, scope, model) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    {
+        scope.resolve(model, self.node)#;
+        self.validate()!;
+        scope.resolve_parts(model, self.parts)#!
+    }
+
+    fn flatten_fixed(self, scene: *app.SilverApp) -> !app.GuiErr silver_layout.NodeId
+    where
+        outcomes modify(scene) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    {
+        scene.flatten_parts(self.node, self.parts)
+    }
+
+    fn patch_fixed(self, scene: *app.SilverApp, parent: silver_layout.NodeId) -> !app.GuiErr Tuple<bool, bool>
+    where
+        outcomes modify(scene) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    {
+        scene.patch_parts(self.node, parent, self.parts)
     }
 }
 
@@ -83,7 +141,13 @@ where
         meta.compilation.err("fixed children and slots must have equal arity")
     } else {
         inline for i in 0usize..count {
-            slots.elem_ptr(i).accept(nodes.elem_ptr(i));
+            const Slot = H.ElementType(i);
+            const Node = T.ElementType(i);
+            inline if Slot :- FixedSlot<Node> {
+                slots.elem_ptr(i).as(FixedSlot<Node>).accept_fixed(nodes.elem_ptr(i));
+            } else {
+                meta.compilation.err("fixed slot and child declarations must match")
+            }
         }
     }
 }
@@ -96,7 +160,12 @@ where
 {
     var root = container;
     inline for child in children'tuple_enumerate {
-        root.children.push(into_tree(child.node, child.parts));
+        const E = child'type;
+        inline if E :- FixedNode {
+            root.children.push(child.as(FixedNode).into_node());
+        } else {
+            meta.compilation.err("fixed children must be fixed.Child declarations")
+        }
     }
     root
 }

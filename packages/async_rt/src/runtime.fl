@@ -2129,7 +2129,7 @@ fn execute_root_on_state(
     root_pool_nn: NonNull<u8>,
     root_launch: fn(usize, NonNull<u8>, fn(usize) -> #AsyncRuntimeOps void, usize) -> #AsyncRuntimeOps StepOutcome,
     body: %c fn() -> #AsyncRuntimeOps R,
-) -> R where R, c: Type.vars.Closure {
+) -> &body R where R, c: Type.vars.Closure {
     var result_slot = unsafe { MaybeUninit<R>.uninit() }
     var root_box = RootRunBox<R, %c fn() -> #AsyncRuntimeOps R> { body: body, out_ptr: result_slot.ref }
     let box_arg = unsafe { root_box.ref.addr() }
@@ -2322,7 +2322,7 @@ where
         }
     }
 
-    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R where R, c: Type.vars.Closure {
+    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body R where R, c: Type.vars.Closure {
         let state = self.state_ptr();
         let pool_nn = self.pool.* match {
             p? => p,
@@ -2338,7 +2338,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R where R, c: Type.vars.Closure {
+    fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body R where R, c: Type.vars.Closure {
         self.block_on(body)
     }
 }
@@ -2587,7 +2587,7 @@ where
         }
     }
 
-    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R where R, c: Type.vars.Closure {
+    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body R where R, c: Type.vars.Closure {
         let state = self.state_ptr();
         let rp_nn = self.root_pool.* match {
             p? => p,
@@ -2620,7 +2620,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R where R, c: Type.vars.Closure {
+    fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body R where R, c: Type.vars.Closure {
         self.block_on(body)
     }
 }

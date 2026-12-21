@@ -168,7 +168,12 @@ test cooperative_yield_interleaving_across_three_tasks {
         let c = ping_pong(3u32, 3u32)#;
         let _ = join3(a, b, c)#;
     }# {
-        async ping_pong(id, rounds) => play_rounds(log_ptr, id, rounds)#,
+        async ping_pong(id, rounds) => {
+            for _ in 0u32..rounds {
+                record_event(log_ptr, id);
+                yield_now()#;
+            }
+        },
     })
         .use(rt.ref);
     let log = events.values;
@@ -771,13 +776,6 @@ test par_map_and_bounded_runtime_zero_leak_reclamation {
 fn record_event(events: *EventLog, id: u32) {
     let idx = unsafe { builtin.atomics.atomic_fetch_add(events.len, 1usize, 0u8) }
     unsafe { builtin.atomics.atomic_store(events.values[idx], id, 2u8) };
-}
-
-fn play_rounds(events: *EventLog, id: u32, rounds: u32) -> #AsyncRuntimeOps void {
-    for _ in 0u32..rounds {
-        record_event(events, id);
-        yield_now()#;
-    }
 }
 
 fn produce_numbers(tx: Sender<u32>, count: u32) -> #AsyncRuntimeOps void {

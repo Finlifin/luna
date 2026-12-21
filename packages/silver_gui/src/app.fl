@@ -822,9 +822,9 @@ impl SilverApp {
         outcomes
             modify(self)
                 and modify(dirty_mask)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
                 and kill(self.mounted.buffer())
                 and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
@@ -889,8 +889,8 @@ impl SilverApp {
     where
         outcomes
             modify(self)
-                and read(.heap)
-                and write(.heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
                 and kill(self.mounted.buffer())
                 and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
@@ -902,7 +902,7 @@ impl SilverApp {
                 and kill(self.atlas)
                 and kill(self.shaper)
                 and kill(self.backend)
-                and kill(.heap)
+                and kill(.heap, .external)
                 and system(),
     {
         self.render_parts(root_ui, Tuple<>.default(), damage)
@@ -2166,9 +2166,14 @@ impl SilverApp {
     {
         let parent = self.flatten_ui_node(node)!;
         inline for child in children'tuple_enumerate {
-            let id = self.flatten_parts(child.node, child.parts)!;
-            self.scene.append_child(parent, id)! {
-                e => return error GuiErr.LayoutFailed(e),
+            const E = child'type;
+            inline if E :- fixed.FixedNode {
+                let id = child.as(fixed.FixedNode).flatten_fixed(self)!;
+                self.scene.append_child(parent, id)! {
+                    e => return error GuiErr.LayoutFailed(e),
+                }
+            } else {
+                meta.compilation.err("fixed children must be fixed.Child declarations")
             }
         }
         parent
@@ -2187,18 +2192,22 @@ impl SilverApp {
             var redraw = paint;
             var cursor = self.scene.first_child(parent);
             inline for declaration in children'tuple_enumerate {
-                let child = declaration.node;
-                if cursor is old? do {
-                    cursor = self.scene.next_sibling(old);
-                    let (l, p) = self.patch_parts(child, old, declaration.parts)!;
-                    resize = resize or l;
-                    redraw = redraw or p;
-                } else {
-                    let id = self.flatten_parts(child, declaration.parts)!;
-                    self.scene.append_child(parent, id)! {
-                        e => return error GuiErr.LayoutFailed(e),
+                const E = declaration'type;
+                inline if E :- fixed.FixedNode {
+                    if cursor is old? do {
+                        cursor = self.scene.next_sibling(old);
+                        let (l, p) = declaration.as(fixed.FixedNode).patch_fixed(self, old)!;
+                        resize = resize or l;
+                        redraw = redraw or p;
+                    } else {
+                        let id = declaration.as(fixed.FixedNode).flatten_fixed(self)!;
+                        self.scene.append_child(parent, id)! {
+                            e => return error GuiErr.LayoutFailed(e),
+                        }
+                        resize = true;
                     }
-                    resize = true;
+                } else {
+                    meta.compilation.err("fixed children must be fixed.Child declarations")
                 }
             }
             while cursor is old? do {
