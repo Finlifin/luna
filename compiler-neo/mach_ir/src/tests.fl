@@ -4751,3 +4751,236 @@ test spill_slot_liveness_tied_extension_global_brackets_and_post_ra_edit_alias {
     std.panic.assert(ddg4.has_edge(1usize, 2usize));
     std.panic.assert(ddg4.has_edge(0usize, 2usize));
 }
+
+test pre_ra_ddg_preserves_fixed_use_order_across_call_and_chordal_spills_fixed_use {
+    -- Wave-26J regression (#1591 / #1593):
+    -- 1. Pre-RA DDG must track local `.fixed_def`/`.fixed_use` hardware registers on ordinary
+    --    defs/uses so `schedule_pre_ra` never hoists a return copy (`r_copy`, `fixed_use(rax)`)
+    --    above a preceding `call [fixed_def(rax)]` when the return value is independent of the call.
+    -- 2. Defense-in-depth in Tier C `allocate_chordal`: `.fixed_use`-only VRegs (ordinary defs
+    --    and block parameters) live across an intervening clobber/`fixed_def` spill cleanly to
+    --    `.stack` and reload into their required register via `ra_spill.fl`, and spilled
+    --    `.fixed_use` peer conflicts against `fixed_def`-only VRegs spill the peer instead of
+    --    failing with `NoAllocatableRegister`.
+    var strings = StringPool.new();
+    let sym = strings.intern("demo.wave26j_fixed_use").unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let rax = PReg.gp(0u8).unwrap();
+    let rdi = PReg.gp(7u8).unwrap();
+
+    var copy_f = MachInstFlags.empty();
+    copy_f.is_copy = true;
+    var call_f = MachInstFlags.empty();
+    call_f.is_call = true;
+    call_f.has_side_effect = true;
+    call_f.defs_flags = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    -- Case 1: Pre-RA schedule + Tier A SPL-DP on `v_val; arg = copy; call drop [rax, rdi]; dead = ret0; r_copy = v_val; ret [rax]`.
+    var f1 = MachFunc.new(sym);
+    let b0 = f1.add_block().unwrap();
+    let v_val = f1.new_vreg(.gpr64).unwrap();
+    let v_ptr = f1.new_vreg(.gpr64).unwrap();
+    let v_arg = f1.new_vreg(.gpr64).unwrap();
+    let v_ret0 = f1.new_vreg(.gpr64).unwrap();
+    let v_dead = f1.new_vreg(.gpr64).unwrap();
+    let v_rcopy = f1.new_vreg(.gpr64).unwrap();
+
+    let i0 = f1.push_inst(3u16, [MachOperand.def_reg(v_val, .gpr64)].as_slice()).unwrap();
+    let i1 = f1.push_inst(3u16, [MachOperand.def_reg(v_ptr, .gpr64)].as_slice()).unwrap();
+    let i2 =
+        f1
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_arg, .gpr64), MachOperand.use_reg(v_ptr, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i3 =
+        f1
+            .push_inst(
+                9u16,
+                [
+                    MachOperand.fixed_def_reg(v_ret0, .gpr64, rax),
+                    MachOperand.fixed_use_reg(v_arg, .gpr64, rdi),
+                ]
+                    .as_slice(),
+                .flags = call_f,
+            )
+            .unwrap();
+    let i4 =
+        f1
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_dead, .gpr64), MachOperand.use_reg(v_ret0, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i5 =
+        f1
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_rcopy, .gpr64), MachOperand.use_reg(v_val, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i6 =
+        f1
+            .push_inst(8u16, [MachOperand.fixed_use_reg(v_rcopy, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+    f1
+        .set_block_contents(
+            b0,
+            [i0, i1, i2, i3, i4, i5, i6].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+    f1.spl_root = f1.add_spl(.leaf_block(b0)).unwrap();
+
+    let ddg1 = build_block_ddg(f1.ref, b0, test_latency, .post_ra = false, .target = target).unwrap();
+    std.panic.assert(ddg1.has_edge(3usize, 5usize));
+    std.panic.assert(ddg1.has_edge(4usize, 5usize));
+
+    let pre = schedule_pre_ra(f1.ref, b0, target, test_latency).unwrap();
+    f1
+        .set_block_contents(
+            b0,
+            pre.order.as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+    let h1 = allocate_hybrid_3tier(f1.ref, target, .zen4_5, test_sched_desc).unwrap();
+    std.panic.assert_eq(h1.spilled_vregs, 0u32);
+    verify_allocation(f1.ref, target).unwrap();
+
+    -- Case 2: `.fixed_use(rax)`-only VReg defined BEFORE `call [fixed_def(rax)]` spills cleanly in Tier C.
+    var f2 = MachFunc.new(sym);
+    let c0 = f2.add_block().unwrap();
+    let u_src = f2.new_vreg(.gpr64).unwrap();
+    let u_rcopy = f2.new_vreg(.gpr64).unwrap();
+    let u_call = f2.new_vreg(.gpr64).unwrap();
+
+    let j0 = f2.push_inst(3u16, [MachOperand.def_reg(u_src, .gpr64)].as_slice()).unwrap();
+    let j1 =
+        f2
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(u_rcopy, .gpr64), MachOperand.use_reg(u_src, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let j2 =
+        f2
+            .push_inst(9u16, [MachOperand.fixed_def_reg(u_call, .gpr64, rax)].as_slice(), .flags = call_f)
+            .unwrap();
+    let j3 =
+        f2
+            .push_inst(8u16, [MachOperand.fixed_use_reg(u_rcopy, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+    f2
+        .set_block_contents(
+            c0,
+            [j0, j1, j2, j3].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let r2 = allocate_chordal(f2.ref, target).unwrap();
+    std.panic.assert(r2.spilled_vregs >= 1u32);
+    std.panic.assert(f2.assigned_loc(u_rcopy).unwrap().is_stack());
+    std.panic.assert_eq(f2.assigned_loc(u_call).unwrap(), PhysLoc.from_reg(rax));
+    verify_allocation(f2.ref, target).unwrap();
+
+    -- Case 3: Block parameter with downstream `fixed_use(rax)` live across `call [fixed_def(rax)]`.
+    var f3 = MachFunc.new(sym);
+    let e0 = f3.add_block().unwrap();
+    let e1 = f3.add_block().unwrap();
+    let p_in = f3.new_vreg(.gpr64).unwrap();
+    let p_param = f3.new_vreg(.gpr64).unwrap();
+    let p_call = f3.new_vreg(.gpr64).unwrap();
+
+    var br_f = MachInstFlags.empty();
+    br_f.is_terminator = true;
+    let k0 = f3.push_inst(3u16, [MachOperand.def_reg(p_in, .gpr64)].as_slice()).unwrap();
+    let k1 = f3.push_inst(7u16, [MachOperand.branch_target(e1)].as_slice(), .flags = br_f).unwrap();
+    let k2 =
+        f3
+            .push_inst(9u16, [MachOperand.fixed_def_reg(p_call, .gpr64, rax)].as_slice(), .flags = call_f)
+            .unwrap();
+    let k3 =
+        f3
+            .push_inst(8u16, [MachOperand.fixed_use_reg(p_param, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+    f3
+        .set_block_contents(
+            e0,
+            [k0, k1].as_slice(),
+            Slice<VReg>.empty(),
+            [e1].as_slice(),
+            Slice<MachBlockId>.empty(),
+            [p_in].as_slice(),
+        )
+        .unwrap();
+    f3
+        .set_block_contents(
+            e1,
+            [k2, k3].as_slice(),
+            [p_param].as_slice(),
+            Slice<MachBlockId>.empty(),
+            [e0].as_slice(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let r3 = allocate_chordal(f3.ref, target).unwrap();
+    std.panic.assert(r3.spilled_vregs >= 1u32);
+    std.panic.assert(f3.assigned_loc(p_param).unwrap().is_stack());
+    verify_allocation(f3.ref, target).unwrap();
+
+    -- Case 4: Spilled `.fixed_use(rax)` with `fixed_def`-only peer `v_call` still in `rax` at the use site.
+    var f4 = MachFunc.new(sym);
+    let g0 = f4.add_block().unwrap();
+    let q_u = f4.new_vreg(.gpr64).unwrap();
+    let q_peer = f4.new_vreg(.gpr64).unwrap();
+
+    let m0 = f4.push_inst(3u16, [MachOperand.def_reg(q_u, .gpr64)].as_slice()).unwrap();
+    let m1 =
+        f4
+            .push_inst(9u16, [MachOperand.fixed_def_reg(q_peer, .gpr64, rax)].as_slice(), .flags = call_f)
+            .unwrap();
+    let m2 =
+        f4
+            .push_inst(
+                8u16,
+                [MachOperand.fixed_use_reg(q_u, .gpr64, rax), MachOperand.use_reg(q_peer, .gpr64)]
+                    .as_slice(),
+                .flags = ret_f,
+            )
+            .unwrap();
+    f4
+        .set_block_contents(
+            g0,
+            [m0, m1, m2].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let r4 = allocate_chordal(f4.ref, target).unwrap();
+    std.panic.assert(r4.spilled_vregs >= 2u32);
+    std.panic.assert(f4.assigned_loc(q_u).unwrap().is_stack());
+    std.panic.assert(f4.assigned_loc(q_peer).unwrap().is_stack());
+    verify_allocation(f4.ref, target).unwrap();
+}

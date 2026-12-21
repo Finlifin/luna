@@ -399,10 +399,33 @@ pub fn build_block_ddg_latencies(
     var arcs = Vec<RawArc>.new();
     let vcount = func.vreg_count();
 
-    -- Track local defining instruction index per VReg for SSA RAW edges.
+    -- Track local defining instruction index per VReg for SSA RAW edges, and in Pre-RA
+    -- mode map each VReg with a local `.fixed_def`/`.fixed_use` constraint to its hardware
+    -- register flat index so `schedule_pre_ra` never hoists/sinks fixed-register copies
+    -- across clobbering calls or conflicting fixed definitions.
     var vreg_def_local = Vec<?u16>.new();
+    var vreg_fixed_pf = Vec<?u8>.new();
     for _ in 0usize..vcount {
         vreg_def_local.push(null);
+        vreg_fixed_pf.push(null);
+    }
+    if not post_ra {
+        for i in 0usize..n {
+            let ops = func.inst_operands(insts[i].*);
+            for k in 0usize..ops.len() {
+                let op = ops[k].*;
+                if op.role == .fixed_def or op.role == .fixed_use {
+                    if op.as_vreg() is fv? do {
+                        if op.as_fixed_preg() is fp? do {
+                            let fi = fv.index();
+                            if fi < vcount and vreg_fixed_pf.get(fi).unwrap().is_none() {
+                                vreg_fixed_pf.set(fi, fp.flat_index().as(u8));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     -- Track last writer / ALL active readers per physical register (for fixed regs & Post-RA WAR/WAW).
@@ -629,6 +652,23 @@ pub fn build_block_ddg_latencies(
                     if preg_readers.get_ref(pf) is pr? do {
                         pr.push(i.as(u16));
                     }
+                } else if not post_ra {
+                    if op.as_vreg() is v? do {
+                        if v.index() < vcount {
+                            if vreg_fixed_pf.get(v.index()).unwrap() is pf_u8? do {
+                                let pf = pf_u8.as(usize);
+                                if pf == flags_pf {
+                                    explicit_flags_use = true;
+                                }
+                                if preg_last_def[pf].* is pd? do {
+                                    push_arc(arcs.ref, pd.as(usize), i, 1u16, .data_true, 1u8);
+                                }
+                                if preg_readers.get_ref(pf) is pr? do {
+                                    pr.push(i.as(u16));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -677,6 +717,18 @@ pub fn build_block_ddg_latencies(
                         explicit_flags_def = true;
                     }
                     record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
+                } else if not post_ra {
+                    if op.as_vreg() is v? do {
+                        if v.index() < vcount {
+                            if vreg_fixed_pf.get(v.index()).unwrap() is pf_u8? do {
+                                let pf = pf_u8.as(usize);
+                                if pf == flags_pf {
+                                    explicit_flags_def = true;
+                                }
+                                record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
+                            }
+                        }
+                    }
                 }
             } else if op.role == .clobber_preg {
                 if op.as_fixed_preg() is cp? do {
