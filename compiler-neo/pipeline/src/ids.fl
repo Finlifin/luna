@@ -2,9 +2,8 @@
     `luna_pipeline.ids` — Compact `discrete_tag` handles for domains, atomic CGUs,
     Pass DAG nodes, HydrationGraph nodes/groups, rule packages, and 3rd-party dialects.
 
-    Dense 32-bit/16-bit handles follow the uniform `{ invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF }`
-    (`0xFFFF` for 16-bit) layout so every ID fits in 4B/2B with full capacity and a typed
-    `.invalid` sentinel variant.
+    Dense 32-bit/16-bit handles leave the max bit-pattern (`0xFFFF_FFFF` / `0xFFFF`)
+    unused so `?Id` automatically reuses it as a zero-overhead `null` niche (4B / 2B).
 -}
 use builtin.fmt.{ByteWriter, Debug}
 use std.hash.{Hash, Hasher}
@@ -88,7 +87,6 @@ impl DomainId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum CguAtomId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -147,8 +145,6 @@ impl CguAtomId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -158,7 +154,6 @@ impl CguAtomId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum PassId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -217,8 +212,6 @@ impl PassId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -228,7 +221,6 @@ impl PassId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum HydrateNodeId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -287,8 +279,6 @@ impl HydrateNodeId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -300,7 +290,6 @@ impl HydrateNodeId {
 pub enum HydrateGroupId {
     primary: 0,
     at: 1..0xFFFF,
-    invalid: 0xFFFF,
 }
 
 impl Clone for HydrateGroupId {
@@ -358,8 +347,6 @@ impl HydrateGroupId {
         Self.new(i.as(u16))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -371,7 +358,6 @@ impl HydrateGroupId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum RulePkgId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -430,8 +416,6 @@ impl RulePkgId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -443,7 +427,6 @@ impl RulePkgId {
 pub enum DialectId {
     core: 0,
     at: 1..0xFFFF,
-    invalid: 0xFFFF,
 }
 
 impl Clone for DialectId {
@@ -500,8 +483,6 @@ impl DialectId {
         return null while i >= 0xFFFFusize;
         Self.new(i.as(u16))
     }
-
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
 

@@ -287,21 +287,24 @@ fn read_u64(buf: Slice<u8>, off: usize) -> u64 {
 
 test zero_niche_handles_and_lockfree_symtab {
     std.panic.assert_eq(Type.size_of(HydrationNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?HydrationNodeId), 4usize);
     std.panic.assert_eq(Type.size_of(GlobalSymId), 4usize);
+    std.panic.assert_eq(Type.size_of(?GlobalSymId), 4usize);
     std.panic.assert_eq(Type.size_of(InputCguId), 4usize);
+    std.panic.assert_eq(Type.size_of(?InputCguId), 4usize);
     std.panic.assert_eq(Type.size_of(OutputSecId), 4usize);
+    std.panic.assert_eq(Type.size_of(?OutputSecId), 4usize);
     std.panic.assert_eq(Type.size_of(GlobalSecId), 4usize);
+    std.panic.assert_eq(Type.size_of(?GlobalSecId), 4usize);
     std.panic.assert_eq(Type.size_of(LocalBbId), 4usize);
+    std.panic.assert_eq(Type.size_of(?LocalBbId), 4usize);
     std.panic.assert_eq(Type.size_of(?BranchBbTarget), 4usize);
 
-    std.panic.assert(not GlobalSecId.invalid.is_valid());
     std.panic.assert(GlobalSecId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert(GlobalSymId.new(0xFFFF_FFFFu32).is_none());
     let gsec = GlobalSecId.new(7u32).unwrap();
-    std.panic.assert(gsec.is_valid());
     let extracted = gsec match {
         .at(v) => v,
-        .invalid => 0u32,
     }
     std.panic.assert_eq(extracted, 7u32);
 

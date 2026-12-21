@@ -170,22 +170,29 @@ fn assert_balanced_sexpr(text: str) {
 
 test zero_niche_handles_and_layout_invariants {
     std.panic.assert_eq(Type.size_of(FlowNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?FlowNodeId), 4usize);
     std.panic.assert_eq(Type.size_of(FlowRegionId), 4usize);
+    std.panic.assert_eq(Type.size_of(?FlowRegionId), 4usize);
     std.panic.assert_eq(Type.size_of(?FlowValId), 4usize);
     std.panic.assert_eq(Type.size_of(StateChainId), 4usize);
+    std.panic.assert_eq(Type.size_of(?StateChainId), 4usize);
     std.panic.assert_eq(Type.size_of(DialectOpId), 4usize);
+    std.panic.assert_eq(Type.size_of(?DialectOpId), 4usize);
     std.panic.assert_eq(Type.size_of(NestNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?NestNodeId), 4usize);
     std.panic.assert_eq(Type.size_of(SplNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?SplNodeId), 4usize);
     std.panic.assert_eq(Type.size_of(FlowNodeFlags), 2usize);
 
-    -- 统一哨兵 .invalid = 0xFFFF_FFFF 必须被 new / from_index 拒绝；FlowValId 高位 niche 拒绝 0x8000_0000
-    std.panic.assert(FlowNodeId.invalid.is_invalid());
+    -- 自动 niche 哨兵 0xFFFF_FFFF 必须被 new / from_index 拒绝；FlowValId 高位 niche 拒绝 0x8000_0000
     std.panic.assert(FlowNodeId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert(FlowRegionId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert(FlowValId.new(0x8000_0000u32).is_none());
     std.panic.assert(StateChainId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert(StateChainId.root_io.is_root_io());
     std.panic.assert(DialectOpId.make(0xFFFFu16, 0xFFFFu16).is_none());
+    std.panic.assert(NestNodeId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert(SplNodeId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert_eq(FlowNodeId.at(7u32).index(), 7usize);
     std.panic.assert_eq(NestNodeId.at(11u32).index(), 11usize);
     std.panic.assert_eq(SplNodeId.at(13u32).index(), 13usize);

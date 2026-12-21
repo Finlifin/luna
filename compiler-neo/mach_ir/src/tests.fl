@@ -85,19 +85,20 @@ fn test_sched_desc(op: u16) -> SchedInstDesc {
 
 test zero_niche_handles_preserve_compact_sizes {
     std.panic.assert_eq(Type.size_of(VReg), 4usize);
-    std.panic.assert(VReg.invalid.is_invalid());
+    std.panic.assert_eq(Type.size_of(?VReg), 4usize);
     std.panic.assert(VReg.new(u32.MAX).is_none());
-    std.panic.assert(VReg.new(0x8000_0000u32).unwrap().is_valid());
+    std.panic.assert_eq(VReg.new(0x8000_0000u32).unwrap().raw_u32(), 0x8000_0000u32);
     std.panic.assert_eq(Type.size_of(PReg), 1usize);
     std.panic.assert_eq(Type.size_of(?PReg), 1usize);
     std.panic.assert_eq(Type.size_of(PhysLoc), 4usize);
     std.panic.assert_eq(Type.size_of(?PhysLoc), 4usize);
     std.panic.assert_eq(Type.size_of(MachInstId), 4usize);
-    std.panic.assert(MachInstId.invalid().is_invalid());
+    std.panic.assert_eq(Type.size_of(?MachInstId), 4usize);
     std.panic.assert(MachInstId.new(u32.MAX).is_none());
-    std.panic.assert(MachInstId.new(0x8000_0000u32).unwrap().is_valid());
+    std.panic.assert_eq(MachInstId.new(0x8000_0000u32).unwrap().raw_u32(), 0x8000_0000u32);
     std.panic.assert_eq(Type.size_of(MachBlockId), 4usize);
-    std.panic.assert(MachBlockId.invalid().is_invalid());
+    std.panic.assert_eq(Type.size_of(?MachBlockId), 4usize);
+    std.panic.assert(MachBlockId.new(u32.MAX).is_none());
     std.panic.assert(PReg.gp(0u8).unwrap().flat_index() == 0usize);
     std.panic.assert(PReg.vec_reg(3u8).unwrap().flat_index() == 35usize);
 }

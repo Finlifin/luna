@@ -94,11 +94,17 @@ test discrete_tag_handles_have_zero_niche_overhead_and_reject_high_bit {
     std.panic.assert_eq(Type.size_of(?DomainId), Type.size_of(DomainId));
     std.panic.assert_eq(Type.size_of(?DomainId), 2usize);
     std.panic.assert_eq(Type.size_of(CguAtomId), 4usize);
+    std.panic.assert_eq(Type.size_of(?CguAtomId), 4usize);
     std.panic.assert_eq(Type.size_of(PassId), 4usize);
+    std.panic.assert_eq(Type.size_of(?PassId), 4usize);
     std.panic.assert_eq(Type.size_of(HydrateNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?HydrateNodeId), 4usize);
     std.panic.assert_eq(Type.size_of(HydrateGroupId), 2usize);
+    std.panic.assert_eq(Type.size_of(?HydrateGroupId), 2usize);
     std.panic.assert_eq(Type.size_of(RulePkgId), 4usize);
+    std.panic.assert_eq(Type.size_of(?RulePkgId), 4usize);
     std.panic.assert_eq(Type.size_of(DialectId), 2usize);
+    std.panic.assert_eq(Type.size_of(?DialectId), 2usize);
 
     std.panic.assert(DomainId.new(0x8000u16).is_none());
     std.panic.assert(CguAtomId.new(0xFFFF_FFFFu32).is_none());
@@ -108,18 +114,13 @@ test discrete_tag_handles_have_zero_niche_overhead_and_reject_high_bit {
     std.panic.assert(RulePkgId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert(DialectId.new(0xFFFFu16).is_none());
 
-    std.panic.assert(not CguAtomId.invalid.is_valid());
-    std.panic.assert(CguAtomId.at(42u32).is_valid());
     let extracted = CguAtomId.at(42u32) match {
-        .invalid => 0u32,
         .at(idx) => idx,
     }
     std.panic.assert_eq(extracted, 42u32);
 
     std.panic.assert(HydrateGroupId.primary.is_primary());
-    std.panic.assert(not HydrateGroupId.invalid.is_valid());
     std.panic.assert(DialectId.core.is_core());
-    std.panic.assert(not DialectId.invalid.is_valid());
     std.panic.assert_eq(DomainId.HOST_NATIVE.raw_u16(), 0u16);
     std.panic.assert_eq(DomainId.WASM_PLUGIN.raw_u16(), 1u16);
     std.panic.assert_eq(DomainId.LLVM_ORACLE.raw_u16(), 2u16);

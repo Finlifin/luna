@@ -16,7 +16,6 @@ use term_ids.{RuntimeEnvId, Sort, TermId, TypeRef}
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum MetaId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -64,8 +63,6 @@ impl MetaId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -75,7 +72,6 @@ impl MetaId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum InferTermId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -123,8 +119,6 @@ impl InferTermId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -141,7 +135,7 @@ derive Clone, Copy, Eq, Debug for InferTerm;
 pub struct MetaSlot {
     pub sort: Sort,
     pub origin: ItemRelSpan,
-    pub solution: InferTermId,
+    pub solution: ?InferTermId = null,
     pub generation: u32,
 }
 
@@ -168,7 +162,7 @@ derive Clone, Copy, Eq, Debug for FreezeErr;
 
 struct UndoEntry {
     meta: MetaId,
-    prev_solution: InferTermId,
+    prev_solution: ?InferTermId,
     prev_gen: u32,
 }
 
@@ -266,7 +260,7 @@ where
     {
         let idx = self.metas.len();
         let id? = MetaId.from_index(idx) else { return error AllocErr.OutOfMemory; }
-        self.metas.try_push(MetaSlot { sort: sort, origin: origin, solution: .invalid, generation: 0u32 })!;
+        self.metas.try_push(MetaSlot { sort: sort, origin: origin, solution: null, generation: 0u32 })!;
         id
     }
 
@@ -353,7 +347,6 @@ where
 
     pub fn solution(*self, meta: MetaId) -> ?InferTermId {
         let slot? = self.metas.get(meta.index()) else { return null; }
-        return null while not slot.solution.is_valid();
         slot.solution
     }
 

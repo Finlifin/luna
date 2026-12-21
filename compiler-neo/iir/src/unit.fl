@@ -26,7 +26,6 @@ use std.sync.{Send, Sync}
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum IirInstId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -56,9 +55,6 @@ impl Hash for IirInstId {
 
 impl Debug for IirInstId {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        if self.* == Self.invalid {
-            return output.write_str("IirInstId.invalid");
-        }
         output.write_str("IirInstId(")!;
         let bits = self.*.raw_u32();
         bits.as(Debug).write_debug(output)!;
@@ -71,14 +67,6 @@ unsafe impl Send for IirInstId {}
 unsafe impl Sync for IirInstId {}
 
 impl IirInstId {
-    pub const INVALID: Self = Self.invalid;
-
-    ^attrs.compilation.inline_always
-    pub pure fn is_valid(self) -> bool = self != Self.invalid;
-
-    ^attrs.compilation.inline_always
-    pub pure fn is_invalid(self) -> bool = self == Self.invalid;
-
     ^attrs.compilation.inline_always
     pub pure fn new(raw: u32) -> ?Self {
         return null while raw == 0xFFFF_FFFFu32;

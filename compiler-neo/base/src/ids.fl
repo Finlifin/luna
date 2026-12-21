@@ -1,5 +1,6 @@
 {-
-    Dense indices reserve the max sentinel (`invalid: 0xFFFF` / `0xFFFF_FFFF`).
+    Dense indices leave the max bit-pattern (`0xFFFF` / `0xFFFF_FFFF`) unused so
+    `?Id` automatically uses it as a zero-overhead `null` niche.
     A zero symbol names the empty string and expansion zero denotes source text
     without expansion. Disk handles use the full word, with the high bit
     selecting imports.
@@ -13,7 +14,6 @@ use std.sync.{Send, Sync}
 ^attrs.layout.width(16)
 ^attrs.layout.discrete_tag
 pub enum PackageId {
-    invalid: 0xFFFF,
     at: 0..0xFFFF,
 }
 
@@ -65,8 +65,6 @@ impl PackageId {
         Self.at(i.as(u16))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -76,7 +74,6 @@ impl PackageId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum ModuleId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -128,8 +125,6 @@ impl ModuleId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -139,7 +134,6 @@ impl ModuleId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum DeclId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -190,8 +184,6 @@ impl DeclId {
         return null while i >= 0xFFFF_FFFFusize;
         Self.at(i.as(u32))
     }
-
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -262,7 +254,6 @@ impl SymId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum GlobalRuntimeId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -314,8 +305,6 @@ impl GlobalRuntimeId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -325,7 +314,6 @@ impl GlobalRuntimeId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum OpenInstanceId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -376,8 +364,6 @@ impl OpenInstanceId {
         return null while i >= 0xFFFF_FFFFusize;
         Self.at(i.as(u32))
     }
-
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 

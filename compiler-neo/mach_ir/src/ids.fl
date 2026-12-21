@@ -1,19 +1,18 @@
 {-
-    `luna_mach_ir.ids` — Compact dense sentinel handles using `discrete_tag`
-    (`invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`) and phantom domain wrappers,
-    plus bit-tagged `PReg` (1B) and `PhysLoc` (4B) unions with zero-overhead niches.
+    `luna_mach_ir.ids` — Compact zero-niche handles using `discrete_tag`
+    (`at: 0..0xFFFF_FFFF`, leaving `0xFFFF_FFFF` as the automatic `?Id` niche)
+    and phantom domain wrappers, plus bit-tagged `PReg` (1B) and `PhysLoc` (4B).
 -}
 use builtin.fmt.{ByteWriter, Debug}
 use std.hash.{Hash, Hasher}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
--- Virtual register handle: 4B dense index (`0..0xFFFF_FFFF`) with `invalid` sentinel (`0xFFFF_FFFF`).
+-- Virtual register handle: 4B dense index (`0..0xFFFF_FFFF`, automatic 4B `?VReg` niche).
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum VReg {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -67,10 +66,6 @@ impl VReg {
         return null while i >= u32.MAX.as(usize);
         Self.at(i.as(u32))
     }
-
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
-    pub pure fn is_invalid(self) -> bool = self matches .invalid;
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -257,12 +252,11 @@ impl PhysLoc {
     pub pure fn is_remat(self) -> bool = self matches .remat { const_id: _ };
 }
 
--- Shared 32-bit dense sentinel base wrapped in phantom domain tags (4B compact handle).
+-- Shared 32-bit dense base wrapped in phantom domain tags (4B handle and 4B `?MachId<Tag>` niche).
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 enum MachDenseU32 {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -317,14 +311,6 @@ unsafe impl Send for MachId<Tag> where Tag {}
 unsafe impl Sync for MachId<Tag> where Tag {}
 
 impl MachId<Tag> where Tag {
-    pub const INVALID: Self = Self { raw: .invalid }
-
-    pub pure fn invalid() -> Self = Self { raw: .invalid }
-
-    pub pure fn is_valid(self) -> bool = not (self.raw matches .invalid);
-
-    pub pure fn is_invalid(self) -> bool = self.raw matches .invalid;
-
     pub pure fn new(raw: u32) -> ?Self {
         return null while raw == u32.MAX;
         Self { raw: MachDenseU32.at(raw) }
