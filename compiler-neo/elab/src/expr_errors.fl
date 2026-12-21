@@ -357,75 +357,143 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         unit_elab.TypeTest { lhs: a, rhs: c, equal: op == "==" }
     }
 
-    -- A direct pure predicate with a single comparison is transparent
-    -- to branch reasoning. Use the checked arguments in formal order.
-    -- Never infer a fact from a function name or a partial body.
-    fn predicate_comparison(*self, condition: ExprId) -> ?unit_elab.TypeTest {
-        let body = self.unit.*.body.body;
-        let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
-        let .call(.simple { callee, arguments }) = view else { return null; }
-        let target = luna_body_ir.BodyExprView<.body = body> { id: callee }
-        let .constant(.function(decl)) = target else { return null; }
-        let source = self.input.*.for_decl(decl)?;
-        let owner = source.owner(decl)?;
-        return null while not owner.modifiers.is_pure
-            or not owner.modifiers.is_comptime
-            or owner.item_tag != .fn_def;
-        let root = owner.body?;
-        let block = source.hir.node(root)?;
-        let .expr(e) = block.element else { return null; }
-        return null while source.hir.expr_tag(e) != .block_expr
-            or block.flags != 0u16
-            or block.children.len_usize() != 1usize;
-        let children = source.hir.node(owner.node)?.children.len_usize();
-        var count = 0usize;
-        for i in 0usize..children {
-            let clause = source.hir.node(source.hir.child(owner.node, i)?)?;
-            continue while not (clause.element matches .clause(_));
-            return null while not (clause.element matches .clause(.parameter))
-                or not infra_binders.has(clause.flags, 1u16);
-            count += 1usize;
-        }
-        return null while count != arguments.len_usize();
-
-        var atoms = Vec<luna_pool.RuntimeAtom>.new();
-        var actuals = Vec<TypeRef>.new();
-        for i in arguments.start_usize()..arguments.end_usize() {
-            let id = ExprId.new(body.extra_slice()[i].*)?;
-            let arg = luna_body_ir.BodyExprView<.body = body> { id: id }
-            let leaf = arg match {
-                .residual(value) => value,
-                _ => id,
+    fn subst_holes(*self, term: TermId, repls: Slice<TermId>, depth: u32) -> !ElabErr TermId {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        let pool = fc.pool;
+        let tag = pool.tag_of(term);
+        if tag == RawTermTag.hole {
+            let data = pool.data_of(term);
+            if data / 65_536u32 == 2u32 {
+                let idx = data'bitvec[0..16].as(usize);
+                return repls[idx].* while idx < repls.len();
             }
-            let value = luna_body_ir.BodyExprView<.body = body> { id: leaf }
-            if value is .local_read(slot) do {
-                let origin = self.quote_local(slot, true).ok()?;
-                actuals.push(ty(fc.pool.runtime_hole(atoms.len().as(u16))));
-                atoms.push(origin);
+            return term;
+        }
+        if luna_pool.data_is_term(tag) {
+            let inner = TermId.from_raw(pool.data_of(term)).ok_or(ElabErr.InvalidType)!;
+            let mapped = self.subst_holes(inner, repls, depth + 1u32)!;
+            return term while mapped == inner;
+            return pool.alloc_term(tag, mapped.raw_u32());
+        }
+        let count = pool.extra_slice(term).len_usize();
+        return term while count == 0usize;
+        var words = Vec<u32>.with_capacity(count);
+        var changed = false;
+        for i in 0usize..count {
+            let raw = pool.extra_word(term, i).ok_or(ElabErr.InvalidType)!;
+            if pool.extra_is_term(term, i) {
+                let child = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
+                let mapped = self.subst_holes(child, repls, depth + 1u32)!;
+                changed = changed or mapped != child;
+                words.push(mapped.raw_u32());
             } else {
-                let .constant(.term(term)) = value else { return null; }
-
-                -- Impl-level quotes are rigid bound identities, not
-                -- function environment slots. Preserve their binder depth.
-                return null while fc.pool.sort(term) != .runtime_val
-                    or not (fc.pool.tag_of(term) matches .runtime_global or .bound or .bound_large);
-                actuals.push(ty(term));
+                words.push(raw);
             }
         }
-
-        var binder = sigs.Binder.open(fc, source, decl).ok()?;
-        binder.alias_args = actuals.as_slice();
-        let env = fc.pool.intern_env(atoms.as_slice());
-        self
-            .type_comparison(
-                binder.ref,
-                source.hir.child(root, 0usize)?,
-                TypeRef.with_env(TermId.ty_bool, env),
-            )
+        return term while not changed;
+        pool.intern(tag, 0u32, words.as_slice())
     }
 
-    fn row_condition(*self, b: *sigs.Binder, id: HirNodeId, recipe: TypeRef) -> ?bool {
-        let comparison = self.type_comparison(b, id, recipe)?;
+    fn body_subst_type(
+        *self,
+        t: TypeRef,
+        decl: DeclId,
+        actuals: Slice<TypeRef>,
+        where_count: usize,
+    ) -> !ElabErr ?TypeRef {
+        let pool = fc.pool;
+        return null while pool.sort(t.core) != .ty;
+        var cur = t;
+        if cur.has_runtime_env() {
+            let n = pool.env_len(cur.env);
+            let where_limit = if where_count < actuals.len() { where_count } else { actuals.len() }
+            var repls = Vec<TypeRef>.with_capacity(n);
+            for i in 0usize..n {
+                let atom? = pool.env_atom(cur.env, i) else { return null; }
+                let param_idx: ?usize = if atom.kind == .rigid_param and atom.payload_a == decl.raw_u32() {
+                    var seen = 0u32;
+                    var found: ?usize = null;
+                    for j in 0usize..where_limit {
+                        continue while pool.sort(actuals[j].core.*) != .runtime_val;
+                        if seen == atom.payload_b {
+                            found = j;
+                            break;
+                        }
+                        seen += 1u32;
+                    }
+                    found
+                } else if atom.kind == .local_slot and atom.payload_b == 0u32 {
+                    let pos = where_count + atom.payload_a.as(usize);
+                    if pos < actuals.len() { pos } else { null }
+                } else {
+                    null
+                }
+                if param_idx is idx? do {
+                    return null while idx >= actuals.len()
+                        or pool.sort(actuals[idx].core.*) != .runtime_val;
+                    repls.push(actuals[idx].*);
+                } else {
+                    let single = [atom];
+                    let one_env = pool.intern_env(single.as_slice());
+                    repls.push(TypeRef.with_env(pool.runtime_hole(0u16), one_env));
+                }
+            }
+            var cores = Vec<TermId>.new();
+            let merged_env = self.share_environment(repls.as_slice(), cores.ref);
+            let mapped_core = self.subst_holes(cur.core, cores.as_slice(), 0u32)!;
+            cur = TypeRef.with_env(mapped_core, merged_env);
+        }
+        return cur while luna_pool.all_closed(pool, [cur.core].as_slice());
+        let inst = pool.try_instantiate(cur, actuals)! {
+            _ => return null,
+        }
+        inst
+    }
+
+    fn body_type_comparison(
+        *self,
+        body: *luna_body_ir.BodyIr,
+        id: ExprId,
+        decl: DeclId,
+        actuals: Slice<TypeRef>,
+        where_count: usize,
+        depth: u32,
+    ) -> !ElabErr ?unit_elab.TypeTest {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        self.unit.*.budgets.spend(1u64)!;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+        view match {
+            .control_flow(.block { op: _, statements, result }) if statements.is_empty() => {
+                let tail? = result else { return null; }
+                self.body_type_comparison(body, tail, decl, actuals, where_count, depth + 1u32)
+            },
+            .arithmetic(.unary { op: .not_op, value }) => {
+                let inner? = self
+                    .body_type_comparison(body, value, decl, actuals, where_count, depth + 1u32)! else {
+                    return null;
+                }
+                unit_elab.TypeTest { lhs: inner.lhs, rhs: inner.rhs, equal: not inner.equal }
+            },
+            .type_op(.binary { op: .type_equal, left, right }) => {
+                let lv = luna_body_ir.BodyExprView<.body = body> { id: left }
+                let rv = luna_body_ir.BodyExprView<.body = body> { id: right }
+                let lt = lv match {
+                    .constant(.type_value(t)) => t,
+                    _ => return null,
+                }
+                let rt = rv match {
+                    .constant(.type_value(t)) => t,
+                    _ => return null,
+                }
+                let lhs? = self.body_subst_type(lt, decl, actuals, where_count)! else { return null; }
+                let rhs? = self.body_subst_type(rt, decl, actuals, where_count)! else { return null; }
+                unit_elab.TypeTest { lhs: lhs, rhs: rhs, equal: true }
+            },
+            _ => null,
+        }
+    }
+
+    fn decide_type_test(*self, comparison: unit_elab.TypeTest) -> ?bool {
         let a = comparison.lhs;
         let c = comparison.rhs;
 
@@ -453,6 +521,164 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return comparison.equal;
         }
         null
+    }
+
+    fn body_selected_row(
+        *self,
+        body: *luna_body_ir.BodyIr,
+        root: ExprId,
+        decl: DeclId,
+        actuals: Slice<TypeRef>,
+        where_count: usize,
+        members: *Vec<TermId>,
+    ) -> !ElabErr bool {
+        var current = root;
+        for _ in 0usize..128usize {
+            self.unit.*.budgets.spend(1u64)!;
+            let view = luna_body_ir.BodyExprView<.body = body> { id: current }
+            view match {
+                .control_flow(.block { op: _, statements, result }) if statements.is_empty() => {
+                    let tail? = result else { return false; }
+                    current = tail;
+                },
+                .control_flow(.branch { condition, yes, no }) => {
+                    let alt? = no else { return false; }
+                    let comparison? = self
+                        .body_type_comparison(body, condition, decl, actuals, where_count, 0u32)! else {
+                        return false;
+                    }
+                    let active? = self.decide_type_test(comparison) else { return false; }
+                    current = if active { yes } else { alt }
+                },
+                .aggregate(.sequence { op, items }) if op == RawOp.array or op == RawOp.type_list => {
+                    for i in items.start_usize()..items.end_usize() {
+                        let elem_id = ExprId.new(body.extra_slice()[i].*).ok_or(ElabErr.InvalidType)!;
+                        let elem = luna_body_ir.BodyExprView<.body = body> { id: elem_id }
+                        let raw_t = elem match {
+                            .constant(.type_value(t)) => t,
+                            .constant(.comptime_value(t)) => t,
+                            _ => return false,
+                        }
+                        let sub? = self.body_subst_type(raw_t, decl, actuals, where_count)! else {
+                            return false;
+                        }
+                        return false while sub.has_runtime_env()
+                            or not luna_pool.closed_identity(fc.pool, sub.core, .env = sub.env);
+                        members.push(sub.core);
+                    }
+                    return true;
+                },
+                .constant(.comptime_value(v)) if not v.has_runtime_env() => {
+                    self.frozen_list_members(v.core, members, 0u32)! {
+                        _ => return false,
+                    }
+                    return true;
+                },
+                .constant(.term(v)) => {
+                    self.frozen_list_members(v, members, 0u32)! {
+                        _ => return false,
+                    }
+                    return true;
+                },
+                _ => return false,
+            }
+        }
+        error ElabErr.BudgetExhausted
+    }
+
+    -- A direct pure predicate with a single comparison is transparent
+    -- to branch reasoning. Use the checked arguments in formal order.
+    -- Never infer a fact from a function name or a partial body.
+    fn predicate_comparison(*self, condition: ExprId) -> ?unit_elab.TypeTest {
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
+        let .call(.simple { callee, arguments }) = view else { return null; }
+        let target = luna_body_ir.BodyExprView<.body = body> { id: callee }
+        let .constant(.function(decl)) = target else { return null; }
+
+        var atoms = Vec<luna_pool.RuntimeAtom>.new();
+        var actuals = Vec<TypeRef>.new();
+        for i in arguments.start_usize()..arguments.end_usize() {
+            let id = ExprId.new(body.extra_slice()[i].*)?;
+            let arg = luna_body_ir.BodyExprView<.body = body> { id: id }
+            let leaf = arg match {
+                .residual(value) => value,
+                _ => id,
+            }
+            let value = luna_body_ir.BodyExprView<.body = body> { id: leaf }
+            if value is .local_read(slot) do {
+                let origin = self.quote_local(slot, true).ok()?;
+                actuals.push(ty(fc.pool.runtime_hole(atoms.len().as(u16))));
+                atoms.push(origin);
+            } else {
+                let .constant(.term(term)) = value else { return null; }
+
+                -- Impl-level quotes are rigid bound identities, not
+                -- function environment slots. Preserve their binder depth.
+                return null while fc.pool.sort(term) != .runtime_val
+                    or not (fc.pool.tag_of(term) matches .runtime_global or .bound or .bound_large);
+                actuals.push(ty(term));
+            }
+        }
+        let env = fc.pool.intern_env(atoms.as_slice());
+
+        if self.input.*.for_decl(decl) is source? do {
+            let owner = source.owner(decl)?;
+            return null while not owner.modifiers.is_pure
+                or not owner.modifiers.is_comptime
+                or owner.item_tag != .fn_def;
+            let root = owner.body?;
+            let block = source.hir.node(root)?;
+            let .expr(e) = block.element else { return null; }
+            return null while source.hir.expr_tag(e) != .block_expr
+                or block.flags != 0u16
+                or block.children.len_usize() != 1usize;
+            let children = source.hir.node(owner.node)?.children.len_usize();
+            var count = 0usize;
+            for i in 0usize..children {
+                let clause = source.hir.node(source.hir.child(owner.node, i)?)?;
+                continue while not (clause.element matches .clause(_));
+                return null while not (clause.element matches .clause(.parameter))
+                    or not infra_binders.has(clause.flags, 1u16);
+                count += 1usize;
+            }
+            return null while count != arguments.len_usize();
+
+            var binder = sigs.Binder.open(fc, source, decl).ok()?;
+            binder.alias_args = actuals.as_slice();
+            return self
+                .type_comparison(
+                    binder.ref,
+                    source.hir.child(root, 0usize)?,
+                    TypeRef.with_env(TermId.ty_bool, env),
+                );
+        }
+
+        return null while not sigs.is_pure_comptime_decl(fc, decl);
+        let sig_opt = fc.signature(decl)! {
+            _ => return null,
+        }
+        let sig = sig_opt?;
+        let core = sigs.function_core(fc, sig.term())?;
+        return null while fc.pool.extra_word(core, 1usize) != arguments.len;
+        let loaded = fc.body_or_load(decl)! {
+            _ => return null,
+        }
+        let guard = loaded?;
+        let pred_body = guard.view();
+        let pred_root = pred_body.root.*?;
+        var env_actuals = Vec<TypeRef>.with_capacity(actuals.len());
+        for i in 0usize..actuals.len() {
+            env_actuals.push(TypeRef.with_env(actuals.get(i).unwrap().core, env));
+        }
+        self.body_type_comparison(pred_body, pred_root, decl, env_actuals.as_slice(), 0usize, 0u32)! {
+            _ => null,
+        }
+    }
+
+    fn row_condition(*self, b: *sigs.Binder, id: HirNodeId, recipe: TypeRef) -> ?bool {
+        let comparison = self.type_comparison(b, id, recipe)?;
+        self.decide_type_test(comparison)
     }
 
     -- Row producers remain recipes in generic signatures. Only interpret
@@ -486,10 +712,6 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return null while pool.tag_of(recipe.core) != .comptime_call;
         let raw = pool.extra_word(recipe.core, 0usize).ok_or(ElabErr.InvalidType)!;
         let decl = DeclId.new(raw).ok_or(ElabErr.InvalidDeclaration)!;
-        let source? = self.input.*.for_decl(decl) else { return null; }
-        let owner = source.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
-        return null while not owner.modifiers.is_pure or not owner.modifiers.is_comptime;
-        let body? = owner.body else { return null; }
         let args = self.recipe_inputs(recipe)!;
         var all_closed = true;
         for i in 0usize..args.len() {
@@ -503,32 +725,59 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 break;
             }
         }
-        var b = sigs.Binder.open(fc, source, decl)!;
 
-        -- Check preconditions on the caller's substituted values before
-        -- interpreting a body. Never bypass a `requires` clause on open
-        -- arguments; an unconstrained producer may still reduce via an
-        -- active `inline if` / PTC equality fact in `selected_row`.
-        if requirements.constrained(source, owner.node) {
-            return null while not all_closed;
-            var values = Vec<TypeRef>.new();
-            for i in 0usize..args.len() {
-                values.push(self.component(recipe, args.get(i).unwrap().core));
+        if self.input.*.for_decl(decl) is source? do {
+            let owner = source.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+            return null while not owner.modifiers.is_pure or not owner.modifiers.is_comptime;
+            let body? = owner.body else { return null; }
+            var b = sigs.Binder.open(fc, source, decl)!;
+
+            -- Check preconditions on the caller's substituted values before
+            -- interpreting a body. Never bypass a `requires` clause on open
+            -- arguments; an unconstrained producer may still reduce via an
+            -- active `inline if` / PTC equality fact in `selected_row`.
+            if requirements.constrained(source, owner.node) {
+                return null while not all_closed;
+                var values = Vec<TypeRef>.new();
+                for i in 0usize..args.len() {
+                    values.push(self.component(recipe, args.get(i).unwrap().core));
+                }
+                requirements.check(self.pt.*, self.unit.*, b.ref, owner.node, values.as_slice())!;
+            } else if not all_closed and self.unit.*.type_tests.is_empty() {
+                return null;
             }
-            requirements.check(self.pt.*, self.unit.*, b.ref, owner.node, values.as_slice())!;
-        } else if not all_closed and self.unit.*.type_tests.is_empty() {
-            return null;
+            b.alias_args = args.as_slice();
+            let row? = self.selected_row(b.ref, body, recipe)! else { return null; }
+            let count = source.hir.node(row).unwrap().children.len_usize();
+            var members = Vec<TermId>.new();
+            for i in 0usize..count {
+                let item = b.resolve(b.child(row, i)!)!;
+                return error ElabErr.InvalidType while pool.sort(item) != .ty;
+                return null while not luna_pool.closed_identity(pool, item, .env = recipe.env);
+                members.push(item);
+            }
+            return pool.error_result(success, members.as_slice());
         }
-        b.alias_args = args.as_slice();
-        let row? = self.selected_row(b.ref, body, recipe)! else { return null; }
-        let count = source.hir.node(row).unwrap().children.len_usize();
+
+        return null while not sigs.is_pure_comptime_decl(fc, decl);
+        return null while not all_closed and self.unit.*.type_tests.is_empty();
+        let loaded = fc.body_or_load(decl)! {
+            _ => return null,
+        }
+        let guard? = loaded else { return null; }
+        let mounted_body = guard.view();
+        let mounted_root? = mounted_body.root.* else { return null; }
+        let where_count = pool.extra_word(recipe.core, 2usize).ok_or(ElabErr.InvalidType)!.as(usize);
         var members = Vec<TermId>.new();
-        for i in 0usize..count {
-            let item = b.resolve(b.child(row, i)!)!;
-            return error ElabErr.InvalidType while pool.sort(item) != .ty;
-            return null while not luna_pool.closed_identity(pool, item, .env = recipe.env);
-            members.push(item);
-        }
+        return null while not (self
+            .body_selected_row(
+                mounted_body,
+                mounted_root,
+                decl,
+                args.as_slice(),
+                where_count,
+                members.ref,
+            )!);
         pool.error_result(success, members.as_slice())
     }
 
@@ -2301,4 +2550,56 @@ test multi_error_handler_bare_binding_specializes_per_member {
     let _ = expr_tests.program(ok.as_str(), code.ref)! {
         err => std.panic.panic("multi-error handler bare binding failed {} {}", code, err'tag_name),
     }
+}
+
+test deferred_error_result_infers_payload_for_concrete_error_formal_and_rejects_uncovered {
+    var code = 0u16;
+    let defs =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "enum AllocErr { OutOfMemory } "
+        "enum OtherErr { Boom } "
+        "struct Alloc {} "
+        "static GLOBAL: Alloc = Alloc {} "
+        "struct Id where quote v: lift Type.vars.Any {} "
+        "pure comptime fn DecideAllocErr(quote alloc: lift Type.vars.Any) -> List<Type> { "
+        "    if Id<alloc> == Id<GLOBAL.ref> { [] } else { [AllocErr] } "
+        "} "
+        "fn deliver_alloc(result: !AllocErr T) -> !DecideAllocErr(alloc) T "
+        "where quote alloc: lift Type.vars.Any, T: Type; "
+        "fn make_buf() -> !DecideAllocErr(alloc) u32 where quote alloc: lift Type.vars.Any; "
+        "fn make_opt() -> ?u32; "
+        "fn bad_buf() -> !OtherErr u32; ";
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> !DecideAllocErr(alloc) u32 where quote alloc: lift Type.vars.Any {{ "
+                "let x: !DecideAllocErr(alloc) u32 = deliver_alloc<alloc>(make_buf<alloc>()); "
+                "inline if Id<alloc> == Id<GLOBAL.ref> {{ "
+                "let z: u32 = deliver_alloc<alloc>(make_buf<alloc>()); "
+                "let y: ?u32 = deliver_alloc<alloc>(make_opt()); "
+                "y match {{ v? => z + v, null => z, }} "
+                "}} else {{ x }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("deliver_alloc deferred inference failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: uncovered `!OtherErr u32` passed to `deliver_alloc` expecting `!AllocErr T` still rejects.
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> !DecideAllocErr(alloc) u32 where quote alloc: lift Type.vars.Any {{ "
+                "deliver_alloc<alloc>(bad_buf()) }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                .is_err(),
+        );
 }

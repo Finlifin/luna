@@ -286,8 +286,14 @@ fn family_callee(b: *Binder, call: TermId) -> !ElabErr ?Tuple<DeclId, TermId> {
     let pool = fc.pool;
     return null while pool.tag_of(call) != RawTermTag.associated_type_call;
     let member = DeclId.new(pool.extra_word(call, 1usize).unwrap()).ok_or(ElabErr.InvalidType)!;
-    let file? = b.input.*.for_decl(member) else { return null; }
-    let name = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!.name;
+    let name = if b.input.*.for_decl(member) is file? do {
+        file.owner(member).ok_or(ElabErr.InvalidDeclaration)!.name
+    } else {
+        let md = fc.metadata(member)! {
+            _ => return null,
+        }
+        md.name
+    }
     let source? = b.self_projection(name)! else { return null; }
     return null while pool.tag_of(source) != RawTermTag.associated_value;
     for i in 0usize..pool.extra_slice(source).len_usize() {
@@ -309,6 +315,18 @@ fn family_callee(b: *Binder, call: TermId) -> !ElabErr ?Tuple<DeclId, TermId> {
     let arg =
         TermId.from_raw(pool.extra_word(call, 5usize + iface_args).unwrap()).ok_or(ElabErr.InvalidType)!;
     (decl, arg)
+}
+
+fn pure_family_call(pool: *luna_pool.SemanticPool, decl: DeclId, n: usize, args: Slice<TypeRef>) -> TermId {
+    var data = Vec<u32>.new();
+    data.push(decl.raw_u32());
+    data.push(TermId.ty_type.raw_u32());
+    data.push(n.as(u32));
+    data.push((args.len() - n).as(u32));
+    for k in 0usize..args.len() {
+        data.push(args[k].core.*.raw_u32());
+    }
+    pool.intern(RawTermTag.comptime_call, 0u32, data.as_slice())
 }
 
 -- Only an ordinary function whose result is Type can justify a lexical
@@ -375,17 +393,7 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
     }
 
     if b.input.*.for_decl(decl).is_none() {
-        if sigs.is_pure_comptime_decl(fc, decl) {
-            var data = Vec<u32>.new();
-            data.push(decl.raw_u32());
-            data.push(TermId.ty_type.raw_u32());
-            data.push(n.as(u32));
-            data.push((args.len() - n).as(u32));
-            for k in 0usize..args.len() {
-                data.push(args.get(k).unwrap().core.raw_u32());
-            }
-            return pool.intern(RawTermTag.comptime_call, 0u32, data.as_slice());
-        }
+        return pure_family_call(pool, decl, n, args.as_slice()) while sigs.is_pure_comptime_decl(fc, decl);
         return null;
     }
 
@@ -400,23 +408,13 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
             values.slice(n, values.len()).unwrap(),
         );
     }
+    let is_pure_comptime_fn =
+        callee.owner.item_tag == .fn_def
+            and callee.owner.modifiers.is_pure
+            and callee.owner.modifiers.is_comptime;
     let body = pure_expression(callee.ref, args.as_slice(), n)! {
         .Unsupported => {
-            if
-                callee.owner.item_tag == .fn_def
-                    and callee.owner.modifiers.is_pure
-                    and callee.owner.modifiers.is_comptime
-            {
-                var data = Vec<u32>.new();
-                data.push(decl.raw_u32());
-                data.push(TermId.ty_type.raw_u32());
-                data.push(n.as(u32));
-                data.push((args.len() - n).as(u32));
-                for k in 0usize..args.len() {
-                    data.push(args.get(k).unwrap().core.raw_u32());
-                }
-                return pool.intern(RawTermTag.comptime_call, 0u32, data.as_slice());
-            }
+            return pure_family_call(pool, decl, n, args.as_slice()) while is_pure_comptime_fn;
             return null;
         },
         e => return error e,
@@ -424,7 +422,10 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
 
     callee.alias_args = args.as_slice();
     let result = callee.ref.resolve(body)! {
-        .Unsupported or .InvalidExpression or .InvalidCall or .InvalidType => return null,
+        .Unsupported or .InvalidExpression or .InvalidCall or .InvalidType => {
+            return pure_family_call(pool, decl, n, args.as_slice()) while is_pure_comptime_fn;
+            return null;
+        },
         e => return error e,
     }
 
@@ -1733,4 +1734,22 @@ test lazy_associated_lambda_lookup_never_deadlocks_under_live_body_read {
 
     -- Confirm the read guard remained live across both lazy lookups.
     std.panic.assert_eq(guard.view().owner.*, impl_method);
+}
+
+test associated_type_family_match_fn_equates_direct_return_in_impl_method {
+    var code = 0u16;
+    let src =
+        "pub pure comptime fn Payload(tag: Symbol) -> Type { tag match { .a => u32, _ => bool, } } "
+        "trait ViewTrait { assoc View: pure comptime fn(Symbol) -> Type; "
+        "fn get(*self, comptime tag: Symbol) -> View(tag); } "
+        "struct Item {} "
+        "fn helper(comptime tag: Symbol) -> Payload(tag); "
+        "impl ViewTrait for Item { "
+        "assoc View: pure comptime fn(Symbol) -> Type = Payload; "
+        "fn get(*self, comptime tag: Symbol) -> View(tag) = helper(tag); "
+        "}";
+    let _ = expr_tests.program(src, code.ref, .nested_owner = true)! {
+        err => std.panic.panic("match-fn assoc family direct return failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
 }

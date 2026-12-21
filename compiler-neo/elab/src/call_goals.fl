@@ -348,6 +348,18 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
+    fn error_payload(*self, value: TypeRef) -> ?TypeRef {
+        var cur = self.value_operand(value)?;
+        for _ in 0usize..128usize {
+            let tag = fc.pool.tag_of(cur.core);
+            return cur while not (tag matches .error_qualified or .deferred_error_result);
+            let slot = if tag == RawTermTag.deferred_error_result { 1usize } else { 0usize }
+            let inner = TermId.from_raw(fc.pool.extra_word(cur.core, slot)?)?;
+            cur = self.value_operand(self.component(cur, inner))?;
+        }
+        null
+    }
+
     fn gather(
         *self,
         sig: TermId,
@@ -539,7 +551,35 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 } else {
                     self.value_operand(actual).ok_or(ElabErr.InvalidType)!
                 }
-                self.infer_argument(formal, argument, metas, env)!;
+                let formal_inner =
+                    self.value_operand(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
+                let error_formal =
+                    fc.pool.tag_of(formal_inner.core) matches .error_qualified or .deferred_error_result;
+                let inf_mark = self.unit.*.inf.checkpoint();
+                let inferred = self.infer_argument(formal, argument, metas, env);
+                inferred! {
+                    ElabErr.TypeMismatch => {
+                        self.unit.*.inf.rollback(inf_mark);
+                        return error ElabErr.TypeMismatch while not error_formal;
+                        let formal_payload =
+                            self.error_payload(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
+                        let actual_payload = self.error_payload(argument).ok_or(ElabErr.InvalidType)!;
+                        self
+                            .infer_argument(
+                                formal_payload.core,
+                                actual_payload,
+                                metas,
+                                formal_payload.env,
+                            )!;
+                        let applied? = self.apply_type(formal, metas, env) else {
+                            return error ElabErr.TypeMismatch;
+                        }
+                        let target_ty = self.reduce_type_call(applied)!;
+                        args[i].value.* = self.coerce(self.node(a.source), value, target_ty)!;
+                        continue;
+                    },
+                    err => return error err,
+                }
             }
 
             args[i].value.* = value;

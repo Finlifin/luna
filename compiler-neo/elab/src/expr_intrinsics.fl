@@ -1023,6 +1023,35 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return value;
         }
 
+        if name == "comptime_integer_div_trunc" or name == "comptime_integer_rem_trunc" {
+            let declared = self.signature(d)!;
+            let unqualified = if fc.pool.tag_of(declared) == RawTermTag.pure_function {
+                TermId.from_raw(fc.pool.data_of(declared)).ok_or(ElabErr.InvalidDeclaration)!
+            } else {
+                declared
+            }
+            let core = sigs.function_core(fc, declared).ok_or(ElabErr.InvalidDeclaration)!;
+            return error ElabErr.InvalidDeclaration while fc.pool.tag_of(unqualified)
+                != RawTermTag.comptime_function
+                or fc.pool.extra_word(core, 1usize) != 2u32
+                or self.signature_term(core, 0usize)! != TermId.ty_integer
+                or self.signature_term(core, 2usize)! != TermId.ty_integer
+                or self.signature_term(core, 3usize)! != TermId.ty_integer;
+            return error ElabErr.InvalidCall while n.children.len_usize() != 3usize;
+            let mark = self.unit.*.body.checkpoint();
+            let lhs = self.check(self.child(n, 1usize)!, ty(TermId.ty_integer))!;
+            let rhs = self.check(self.child(n, 2usize)!, ty(TermId.ty_integer))!;
+            let op = if name == "comptime_integer_div_trunc" {
+                RawOp.int_div_trunc
+            } else {
+                RawOp.int_rem_trunc
+            }
+            let value =
+                self.emit(n, op, luna_body_ir.pack2(lhs.raw_u32(), rhs.raw_u32()), ty(TermId.ty_integer));
+            return self.fold_call(n, value, mark) while self.phase() == .runtime_phase;
+            return value;
+        }
+
         if IntrinsicOperation.from_names("object", name) is op? do {
             return self.object_call(n, d, op);
         }
@@ -1696,4 +1725,54 @@ test trusted_derivation_strategy_permits_intrinsics_in_user_package {
     -- A derivation expanded from a trusted sysroot strategy is permitted.
     let body = check_with_strategy(2u8).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.intrinsic_op));
+}
+
+test comptime_integer_div_rem_intrinsics_resolve_through_const_aliases_and_fold_big_ints {
+    var code = 0u16;
+    let defs =
+        "pub const to_u64: comptime fn(Integer) -> u64 = .comptime_integer_convert'builtin; "
+        "pub const integer_div_trunc: comptime fn(Integer, Integer) -> Integer = "
+        ".comptime_integer_div_trunc'builtin; "
+        "pub const integer_rem_trunc: comptime fn(Integer, Integer) -> Integer = "
+        ".comptime_integer_rem_trunc'builtin; "
+        "pub const div_trunc: comptime fn(Integer, Integer) -> Integer = integer_div_trunc; "
+        "pub const rem_trunc: comptime fn(Integer, Integer) -> Integer = integer_rem_trunc; "
+        "const POW2_128: Integer = 340282366920938463463374607431768211456; "
+        "const Q: Integer = div_trunc(POW2_128, 2); "
+        "const R: Integer = rem_trunc(POW2_128 + 7, 10); ";
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u64 {{ comptime {{ to_u64(R + div_trunc(100, 7) * 10 + rem_trunc(100, 7)) }} }}",
+                defs,
+            );
+    let body = expr_tests
+        .program(
+            ok.as_str(),
+            code.ref,
+            .builtin_protocols = true,
+            .load_bindings = true,
+            .eval_consts = true,
+        )! {
+        err => std.panic.panic("comptime_integer_div_rem failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.comptime_value));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.function));
+
+    let div_zero = std.fmt.format("{}fn run() -> u64 {{ comptime {{ to_u64(div_trunc(10, 0)) }} }}", defs);
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    div_zero.as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                    .load_bindings = true,
+                    .eval_consts = true,
+                )
+                matches error ElabErr.ComptimeFailed,
+        );
 }
