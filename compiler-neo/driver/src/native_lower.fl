@@ -1923,3 +1923,100 @@ test mounted_upstream_decl_metadata_resolves_symbol_names {
     std.panic.assert_eq(fc.strings.get(sym_direct).unwrap_or(""), "X86");
     std.fs.remove_file(path.as_str()).unwrap();
 }
+
+fn push_test_intrinsic(
+    ir: *IirUnit,
+    target: DeclId,
+    op: IntrinsicOperation,
+    vals: Slice<IirInstId>,
+    out: TypeId,
+) -> IirInstId {
+    let binding = [target.raw_u32(), 0u32, op.code(), 0u32];
+    let pkt = ir.encode(vals, binding.as_slice());
+    ir.append(luna_iir.RawIirOp.intrinsic_op, pkt, out, luna_pool.RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC)
+}
+
+test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fn_name = fc.strings.intern("scalar_intrinsics_probe").unwrap();
+    let target_name = fc.strings.intern("Scalar").unwrap();
+    let owner = fc.decls.add(.name = fn_name, .exported = true);
+    let target = fc.decls.add(.name = target_name);
+    let pool = fc.ref.pool;
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).unwrap();
+    let ty_i64 = TypeId.from_term(pool, TermId.ty_i64).unwrap();
+    let ty_u32 = TypeId.from_term(pool, TermId.ty_u32).unwrap();
+    let ty_u8 = TypeId.from_term(pool, TermId.ty_u8).unwrap();
+    let ty_bool = TypeId.from_term(pool, TermId.ty_bool).unwrap();
+    let opt_char_term = pool.alloc_term(RawTermTag.optional, TermId.ty_char.raw_u32());
+    let ty_opt_char = TypeId.from_term(pool, opt_char_term).unwrap();
+    let opt_u8_term = pool.alloc_term(RawTermTag.optional, TermId.ty_u8.raw_u32());
+    let ty_opt_u8 = TypeId.from_term(pool, opt_u8_term).unwrap();
+    let opt_usize_term = pool.alloc_term(RawTermTag.optional, TermId.ty_usize.raw_u32());
+    let ty_opt_usize = TypeId.from_term(pool, opt_usize_term).unwrap();
+
+    let env = luna_pool.RuntimeEnvId.empty;
+    let key = luna_iir.MonoKey {
+        decl: owner,
+        type_args: ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
+    }
+    let phys = PhysicalCodegenKey {
+        decl: owner,
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .zero_default_alloc,
+        dispatch_hash: Digest128.ZERO,
+    }
+    var ir = IirUnit.new(key, phys, ty_u64);
+    ir.symbol = fn_name;
+    ir.unsafe_function = true;
+
+    let a_u64 = ir.append(luna_iir.RawIirOp.lit_u64, 1u64, ty_u64, env, ItemRelSpan.SYNTHETIC);
+    let b_u64 = ir.append(luna_iir.RawIirOp.lit_u64, 7u64, ty_u64, env, ItemRelSpan.SYNTHETIC);
+    let a_i64 = ir.append(luna_iir.RawIirOp.lit_i64, 10u64, ty_i64, env, ItemRelSpan.SYNTHETIC);
+    let b_i64 = ir.append(luna_iir.RawIirOp.lit_i64, 20u64, ty_i64, env, ItemRelSpan.SYNTHETIC);
+    let a_u32 = ir.append(luna_iir.RawIirOp.lit_u64, 65u64, ty_u32, env, ItemRelSpan.SYNTHETIC);
+    let a_u8 = ir.append(luna_iir.RawIirOp.lit_u64, 200u64, ty_u8, env, ItemRelSpan.SYNTHETIC);
+    let b_u8 = ir.append(luna_iir.RawIirOp.lit_u64, 100u64, ty_u8, env, ItemRelSpan.SYNTHETIC);
+
+    let c1 = push_test_intrinsic(ir.ref, target, .reverse_bits, [a_u64].as_slice(), ty_u64);
+    let c2 = push_test_intrinsic(ir.ref, target, .scalar_add_sat, [a_u8, b_u8].as_slice(), ty_u8);
+    let c3 = push_test_intrinsic(ir.ref, target, .scalar_sub_sat, [c1, a_u64].as_slice(), ty_u64);
+    let c4 = push_test_intrinsic(ir.ref, target, .scalar_add_sat, [a_i64, b_i64].as_slice(), ty_i64);
+    let c5 = push_test_intrinsic(ir.ref, target, .scalar_add_overflow, [a_u64, b_u64].as_slice(), ty_bool);
+    let c6 = push_test_intrinsic(ir.ref, target, .scalar_sub_overflow, [a_i64, b_i64].as_slice(), ty_bool);
+    let c7 = push_test_intrinsic(ir.ref, target, .scalar_mul_overflow, [a_i64, b_i64].as_slice(), ty_bool);
+    let c8 = push_test_intrinsic(ir.ref, target, .scalar_fshl, [a_u64, b_u64, b_u64].as_slice(), ty_u64);
+    let c9 = push_test_intrinsic(ir.ref, target, .scalar_fshr, [a_u8, b_u8, a_u8].as_slice(), ty_u8);
+    let c10 = push_test_intrinsic(ir.ref, target, .try_integer_convert, [a_u32].as_slice(), ty_opt_char);
+    let c11 = push_test_intrinsic(ir.ref, target, .try_integer_convert, [a_i64].as_slice(), ty_opt_u8);
+    let c12 = push_test_intrinsic(ir.ref, target, .try_integer_convert, [a_u64].as_slice(), ty_opt_usize);
+    let stmts = [c1, c2, c3, c4, c5, c6, c7, c9, c10, c11, c12, c8];
+    let blk = ir.encode(stmts.as_slice(), [1u32].as_slice());
+    ir.root = ir.append(luna_iir.RawIirOp.block, blk, ty_u64, env, ItemRelSpan.SYNTHETIC);
+
+    var syms = UnitSymTable.from_units(fc.ref, Slice<IirUnit>.empty());
+    var info = CodegenInfo {
+        strings: fc.ref.strings,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    var layouts = PoolLayoutWorld.new(fc.ref.pool);
+    var rodata = RodataTable.new();
+    let out =
+        lower_unit_structured(
+            fc.ref,
+            ir.ref,
+            syms.ref,
+            info.ref,
+            fn_name,
+            null,
+            Slice<u32>.empty(),
+            layouts.ref,
+            rodata.ref,
+            false,
+        )
+            .unwrap();
+    std.panic.assert_eq(out.import_syms.len(), 0usize);
+}

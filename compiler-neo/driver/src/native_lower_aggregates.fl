@@ -437,16 +437,15 @@ impl:aggregates FlowLowerer {
         self.emit_const_int(rid, ty, sentinel, span)
     }
 
-    fn lower_optional_present(
+    fn lower_optional_present_val(
         *self,
         rid: FlowRegionId,
-        inner_inst: IirInstId,
+        v: FlowValId,
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
         let pool = self.fc.*.pool;
-        let v = self.lower_inst(rid, inner_inst)!;
         let opt_core = ty.term();
         if pool.tag_of(opt_core) != RawTermTag.optional {
             let vin = [v];
@@ -482,6 +481,18 @@ impl:aggregates FlowLowerer {
             pack_agg_field_desc((pay_off * 8u32).min(63u32).as(u8), (child_sz * 8u32).min(64u32).as(u8));
         let pack_aux = [FLOW_AGG_PACK_MAGIC, 2u32, d0, d1];
         self.emit_pure_packet(rid, .record_make, ty, pack_in.as_slice(), pack_aux.as_slice(), span, inst)
+    }
+
+    fn lower_optional_present(
+        *self,
+        rid: FlowRegionId,
+        inner_inst: IirInstId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let v = self.lower_inst(rid, inner_inst)!;
+        self.lower_optional_present_val(rid, v, ty, span, inst)
     }
 
     fn emit_leaf_matches_cond(
