@@ -17,6 +17,7 @@ fn closed_instance_term(
     env: RuntimeEnvId,
     frames: u32,
     depth: u32,
+    allow_rigid_env: bool,
 ) -> bool {
     return false while depth >= 64u32;
     let tag = pool.tag_of(term);
@@ -28,7 +29,10 @@ fn closed_instance_term(
         let data = pool.data_of(term);
         return false while data / 65_536u32 != 2u32;
         let atom? = pool.env_atom(env, data'bitvec[0..16].as(usize)) else { return false; }
-        return atom.kind matches .local_slot or .rigid_param or .global_singleton;
+        if allow_rigid_env {
+            return atom.kind matches .local_slot or .rigid_param or .global_singleton;
+        }
+        return atom.kind == .global_singleton;
     }
     return false while tag
         matches .rigid_runtime
@@ -40,19 +44,19 @@ fn closed_instance_term(
         or .associated_type_call;
     if data_is_term(tag) {
         let inner? = TermId.from_raw(pool.data_of(term)) else { return false; }
-        return closed_instance_term(pool, inner, env, frames, depth + 1u32);
+        return closed_instance_term(pool, inner, env, frames, depth + 1u32, allow_rigid_env);
     }
     let inner = frames + (tag == RawTermTag.function).select(1u32, 0u32);
     for i in 0usize..pool.extra_slice(term).len_usize() {
         continue while not pool.extra_is_term(term, i);
         let child? = TermId.from_raw(pool.extra_word(term, i).unwrap()) else { return false; }
-        return false while not closed_instance_term(pool, child, env, inner, depth + 1u32);
+        return false while not closed_instance_term(pool, child, env, inner, depth + 1u32, allow_rigid_env);
     }
     true
 }
 
-fn closed_instance_type(pool: *SemanticPool, t: TypeRef) -> bool {
-    closed_instance_term(pool, t.core, t.env, 0u32, 0u32)
+fn closed_instance_type(pool: *SemanticPool, t: TypeRef, .allow_rigid_env: bool = true) -> bool {
+    closed_instance_term(pool, t.core, t.env, 0u32, 0u32, allow_rigid_env)
 }
 
 impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
@@ -126,27 +130,27 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.emit(n, RawOp.inline_control, body.raw_u32().as(u64), self.value_type(body))
     }
 
-    fn known_instance_bool(*self, id: ExprId, depth: u32) -> ?bool {
+    fn known_instance_bool(*self, id: ExprId, depth: u32, allow_rigid_env: bool) -> ?bool {
         return null while depth >= 32u32;
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: id }
         view match {
             .constant(.boolean(flag)) => return flag,
             .arithmetic(.unary { op: .not_op, value }) => {
-                return not self.known_instance_bool(value, depth + 1u32)?;
+                return not self.known_instance_bool(value, depth + 1u32, allow_rigid_env)?;
             },
             .arithmetic(.binary { op: .and_op, left, right }) => {
-                let lhs = self.known_instance_bool(left, depth + 1u32);
+                let lhs = self.known_instance_bool(left, depth + 1u32, allow_rigid_env);
                 return false while lhs == false;
-                let rhs = self.known_instance_bool(right, depth + 1u32);
+                let rhs = self.known_instance_bool(right, depth + 1u32, allow_rigid_env);
                 return false while rhs == false;
                 return true while lhs == true and rhs == true;
                 return null;
             },
             .arithmetic(.binary { op: .or_op, left, right }) => {
-                let lhs = self.known_instance_bool(left, depth + 1u32);
+                let lhs = self.known_instance_bool(left, depth + 1u32, allow_rigid_env);
                 return true while lhs == true;
-                let rhs = self.known_instance_bool(right, depth + 1u32);
+                let rhs = self.known_instance_bool(right, depth + 1u32, allow_rigid_env);
                 return true while rhs == true;
                 return false while lhs == false and rhs == false;
                 return null;
@@ -156,15 +160,15 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 let rhs = luna_body_ir.BodyExprView<.body = body> { id: right }
                 let .constant(.type_value(tl)) = lhs else { return null; }
                 let .constant(.type_value(tr)) = rhs else { return null; }
-                return null while not closed_instance_type(fc.pool, tl)
-                    or not closed_instance_type(fc.pool, tr);
+                return null while not closed_instance_type(fc.pool, tl, .allow_rigid_env = allow_rigid_env)
+                    or not closed_instance_type(fc.pool, tr, .allow_rigid_env = allow_rigid_env);
                 return tl == tr;
             },
             _ => {},
         }
         if self.predicate_comparison(id) is cmp? do {
-            return null while not closed_instance_type(fc.pool, cmp.lhs)
-                or not closed_instance_type(fc.pool, cmp.rhs);
+            return null while not closed_instance_type(fc.pool, cmp.lhs, .allow_rigid_env = allow_rigid_env)
+                or not closed_instance_type(fc.pool, cmp.rhs, .allow_rigid_env = allow_rigid_env);
             return cmp.lhs == cmp.rhs == cmp.equal;
         }
         null
@@ -183,10 +187,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             let value = luna_resolution.type_kind(fc, t.core, selector.as(u32))?;
             return value.select(TermId.val_true, TermId.val_false);
         }
-        if self.unit.*.normalized_instance.* {
-            if self.known_instance_bool(id, 0u32) is flag? do {
-                return flag.select(TermId.val_true, TermId.val_false);
-            }
+        if self.known_instance_bool(id, 0u32, self.unit.*.normalized_instance.*) is flag? do {
+            return flag.select(TermId.val_true, TermId.val_false);
         }
         null
     }
@@ -564,7 +566,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 return self.checked_iteration(iteration);
             }
 
-            let _ = self.observe_type(self.site.*, want)!;
+            if not self.unit.*.normalized_instance.* and self.indices.is_empty() {
+                let _ = self.observe_type(self.site.*, want)!;
+            }
             return self.expand_iteration(iteration);
         }
 
@@ -573,8 +577,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
 
         -- The generic proof covers both branches with their respective
-        -- refinements. A concrete substitution may contradict one of them.
-        if not self.unit.*.normalized_instance.* {
+        -- refinements. A concrete substitution (specialization or an unrolled
+        -- `inline for` iteration) may contradict one of them.
+        if not self.unit.*.normalized_instance.* and self.indices.is_empty() {
             let _ = self.observe_type(id, want)!;
         }
         let control = self.node(id);
@@ -914,4 +919,130 @@ test multilevel_enum_tag_names_emit_full_dotted_paths {
     for i in 0usize..expected_pkt.len() {
         std.panic.assert_eq(seen_pkt.get(i).unwrap(), expected_pkt[i].*);
     }
+}
+
+test unrolled_inline_for_skips_contradictory_inline_if_observation_and_keeps_generic_check {
+    -- Wave-28C regression: inside an unrolled concrete `inline for`, `observe_type` already
+    -- verified the generic loop body once with an open loop index. Per-iteration concrete
+    -- substitutions (`F = bool`, `u32`, `Scalar`, `?Scalar`, `?u32`, `Buf` with global singleton
+    -- runtime env) must not re-run `observe_type` on contradictory untaken `inline if` branches,
+    -- while a genuinely ill-typed untaken branch inside `inline for` stays rejected.
+    var code = 0u16;
+    let positive =
+        "pub trait Copy {} "
+        "impl Copy for bool {} "
+        "impl Copy for u32 {} "
+        "pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
+        "impl Eq for bool { fn eq(*self, other: *bool) -> bool { self.* == other.* } } "
+        "impl Eq for u32 { fn eq(*self, other: *u32) -> bool { self.* == other.* } } "
+        "impl Eq for ?T where T :- Eq { fn eq(*self, other: *?T) -> bool { true } } "
+        "pub enum Order { less, equal, greater, } "
+        "pub trait TotalOrd { fn total_cmp(*self, other: *Self) -> Order; } "
+        "impl TotalOrd for bool { fn total_cmp(*self, other: *bool) -> Order { .equal } } "
+        "impl TotalOrd for u32 { fn total_cmp(*self, other: *u32) -> Order { .equal } } "
+        "pub struct Scalar { v: u32, } "
+        "impl Copy for Scalar {} "
+        "impl Copy for ?T where T :- Copy {} "
+        "impl Eq for Scalar { fn eq(*self, other: *Scalar) -> bool { self.*.v == other.*.v } } "
+        "impl Scalar { pub fn total_cmp(self, other: Scalar) -> Order { if self.v == other.v { .equal } else { .less } } } "
+        "pub struct Alloc {} "
+        "static GLOBAL: Alloc = Alloc {} "
+        "pub struct Buf where quote .a: lift *Alloc = GLOBAL.ref { len: u32, } "
+        "impl Eq for Buf<.a = a> where quote a: lift *Alloc { fn eq(*self, other: *Self) -> bool { self.*.len == other.*.len } } "
+        "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const field_names: pure comptime fn(Type) -> Seq<Symbol> = .struct_field_names'builtin; "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "pure fn field_ptr(ptr: *S, comptime k: Symbol) -> &ptr *FieldType(S, k) where S; "
+        "pub struct Mixed { flag: bool, count: u32, weight: Scalar, opt_w: ?Scalar, opt_n: ?u32, buf: Buf, } "
+        "pub fn visual_eq(lhs: *Mixed, rhs: *Mixed) -> bool { "
+        "    const names = field_names(Mixed); "
+        "    inline for i in 0..6 { "
+        "        const name: Symbol = names[i]; "
+        "        const F = FieldType(Mixed, name); "
+        "        let a = field_ptr(lhs, name); "
+        "        let b = field_ptr(rhs, name); "
+        "        inline if F == Scalar { "
+        "            return false while not (a.*.total_cmp(b.*) matches .equal); "
+        "        } else { "
+        "            inline if F == ?Scalar { "
+        "                a.* match { "
+        "                    x? => { "
+        "                        let y? = b.* else { return false; } "
+        "                        return false while not (x.total_cmp(y) matches .equal); "
+        "                    }, "
+        "                    null => return false while (b.* match { _? => true, null => false }), "
+        "                } "
+        "            } else { "
+        "                return false while not a.as(Eq).eq(b); "
+        "            } "
+        "        } "
+        "    } "
+        "    true "
+        "}";
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(positive, fc.ref.strings);
+    let range = ingest.ingest_file(fc.ref, file.ref);
+    var unit_in = input.UnitInput.new(file.ref, range).unwrap();
+    unit_in.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, unit_in);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        for i in 0usize..range.len_usize() {
+            let decl = unit_in.decl(i).unwrap();
+            let sig = infra_headers.elaborate_decl_sig(pt.ref, unit_in, decl)# {
+                luna_base.emit_diag(
+                    d,
+                ) => std.panic.panic("visual_eq sig[{}] {} {}", i, d.code.number, d.message.as_str()),
+            }
+            let tid = luna_pool.TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap();
+            std.panic.assert(fc.ref.decls.set_signature(decl, tid));
+        }
+    }
+    for i in 0usize..range.len_usize() {
+        let decl = unit_in.decl(i).unwrap();
+        let row = unit_in.owner(decl).unwrap();
+        continue while row.item_tag != .const_def or ingest.compiler_symbol(unit_in, decl).is_none();
+        let term = infra_eval.builtin_value(fc.ref, unit_in, decl, row.body.unwrap()).unwrap();
+        let value = luna_pool.FrozenConstant.from_term(fc.ref.pool, term).unwrap();
+        std.panic.assert(fc.ref.decls.set_const_value(decl, value));
+    }
+    var candidates = luna_fcu.ImplIndexBuilder.new();
+    let built = infra_impls.collect_impls(fc.ref, unit_in, candidates.ref)# {
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("visual_eq impl {} {}", d.code.number, d.message.as_str()),
+    }
+    built.unwrap();
+    fc.ref.impl_index.* = candidates.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let ft_decl = infra_tests.find(fc.ref, unit_in, "FieldType");
+    let _ =
+        freeze.elaborate_and_publish_body(pt.ref, unit_in, ft_decl)# {
+            luna_base.emit_diag(
+                d,
+            ) => std.panic.panic("visual_eq FieldType {} {}", d.code.number, d.message.as_str()),
+        }
+            .unwrap();
+    let veq_decl = infra_tests.find(fc.ref, unit_in, "visual_eq");
+    let body =
+        freeze.elaborate_fn_body(pt.ref, unit_in, veq_decl)# {
+            luna_base.emit_diag(
+                d,
+            ) => std.panic.panic("visual_eq body {} {}", d.code.number, d.message.as_str()),
+        }
+            .unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.inline_control));
+
+    -- Negative control: dead untaken branch inside `inline for` is still checked by the generic proof.
+    code = 0u16;
+    let bad =
+        "fn broken() -> u32 { "
+        "    var acc = 0u32; "
+        "    inline for _ in 0usize..2usize { "
+        "        let v: u32 = inline if true { 1u32 } else { false }; "
+        "        acc += v; "
+        "    } "
+        "    acc "
+        "}";
+    std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true).is_err());
 }

@@ -2143,6 +2143,34 @@ impl:closed_guards Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase:
         let h = file.hir;
         var goals = Vec<HirNodeId>.new();
         var binder = sigs.Binder.open(fc, file, decl)!;
+        var impl_frame: ?luna_body_ir.ImplFrame = null;
+        if binder.ref.parent() is outer_id? do {
+            if file.owner(outer_id) is outer? do {
+                if outer.item_tag matches .impl_def or .impl_trait_def {
+                    var frame = luna_body_ir.ImplFrame {
+                        ordinary: 0u32,
+                        quotes: 0u32,
+                        nested: binder.ref.has_method_frame(),
+                    }
+                    for pi in 0usize..h.node(outer.node).unwrap().children.len_usize() {
+                        let pn = h.node(h.child(outer.node, pi).unwrap()).unwrap();
+                        continue while not (pn.element matches .clause(.clause_parameter));
+                        if has(pn.flags, 1u16) {
+                            frame.quotes += 1u32;
+                        } else {
+                            frame.ordinary += 1u32;
+                        }
+                    }
+                    impl_frame = frame;
+                }
+            }
+        }
+        var checked = unit_elab.UnitElab.new(decl);
+        checked.normalized_instance = true;
+        checked.ref.subst.extend_from_slice(actual.as_slice());
+        checked.ref.body.body.impl_frame.* = impl_frame;
+        binder.evidence = checked.ref;
+        binder.alias_args = sigs.unit_alias_args(checked.ref);
         for i in 0usize..h.node(item.node).unwrap().children.len_usize() {
             let clause = h.child(item.node, i).unwrap();
             let node = h.node(clause).unwrap();
@@ -2160,7 +2188,6 @@ impl:closed_guards Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase:
                         let arg = h.child(id, 1usize).unwrap();
                         let .expr(a) = h.element(arg).unwrap() else { continue; }
                         continue while h.expr_tag(a) != .resolved_clause_param;
-                        binder.alias_args = actual.as_slice();
                         let t = binder.ref.resolve(arg)!;
                         let verdict = if axis < 16u32 {
                             luna_resolution.type_qualifier(fc.pool.tag_of(t), axis)
@@ -2181,9 +2208,6 @@ impl:closed_guards Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase:
             }
         }
         return while goals.is_empty();
-        var checked = unit_elab.UnitElab.new(decl);
-        checked.normalized_instance = true;
-        checked.ref.subst.extend_from_slice(actual.as_slice());
         sigs.bind_parameters<fc>(file, checked.ref)!;
         var state = Expressions<fc, exprs.RuntimeOwner> {
             pt: self.pt.*,
@@ -2221,6 +2245,68 @@ test closed_guards_see_the_selected_type_and_value_arguments {
     let _ = expr_tests.program(valid, code.ref).unwrap();
     let rejected = expr_tests.program(invalid, code.ref);
     std.panic.assert(rejected matches error ElabErr.TypeMismatch);
+
+    -- Generic method inside a generic `impl` must resolve method-local clause params against the
+    -- suffix after `impl_frame.prefix()` and enclosing impl params against the prefix.
+    let prefix =
+        "struct Types where T {} "
+        "pub const Product: pure comptime fn<...Es: Types<Type>> -> Type = .Tuple'builtin; "
+        "struct Scope where M, S, A {} "
+        "impl Scope<M, S, A> where M, S, A { "
+        "    fn accept(*self, h: H, t: T) -> u32 where H, T, "
+        "        requires Type.predicates.is_tuple(H), "
+        "        requires Type.predicates.is_tuple(T), "
+        "        requires Type.predicates.is_int(M), { 1u32 } "
+        "} ";
+    let method_ok =
+        std
+            .fmt
+            .format(
+                "{} fn run(s: *Scope<usize, bool, u8>) -> u32 {{ s.accept((1u32, true), (2u8, 3u16)) }}",
+                prefix,
+            );
+    let method_bad_local =
+        std
+            .fmt
+            .format(
+                "{} fn run(s: *Scope<usize, bool, u8>) -> u32 {{ s.accept(1u32, (2u8, 3u16)) }}",
+                prefix,
+            );
+    let method_bad_impl =
+        std
+            .fmt
+            .format(
+                "{} fn run(s: *Scope<bool, bool, u8>) -> u32 {{ s.accept((1u32, true), (2u8, 3u16)) }}",
+                prefix,
+            );
+    let _ = expr_tests
+        .program(method_ok.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("method_ok failed {} {}", code, err'tag_name),
+    }
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    method_bad_local.as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                    .load_bindings = true,
+                )
+                matches error ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    method_bad_impl.as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                    .load_bindings = true,
+                )
+                matches error ElabErr.TypeMismatch,
+        );
 }
 
 test unconstrained_extended_variadic_argument_infers_structural_record {

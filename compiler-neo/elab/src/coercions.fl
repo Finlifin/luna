@@ -339,6 +339,35 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         null
     }
 
+    fn open_comptime_call_compatible(*self, raw_actual: TypeRef, raw_target: TypeRef) -> bool {
+        return false while not self.checking_inline.*;
+        var actual = raw_actual;
+        var target = raw_target;
+        for _ in 0usize..16usize {
+            let a? = self.value_operand(actual) else { return false; }
+            let t? = self.value_operand(target) else { return false; }
+            return false while a.env != t.env;
+            let a_tag = fc.pool.tag_of(a.core);
+            let t_tag = fc.pool.tag_of(t.core);
+            if a_tag == RawTermTag.comptime_call and t_tag == RawTermTag.comptime_call {
+                return not luna_pool.all_closed(fc.pool, [a.core].as_slice())
+                    and not luna_pool.all_closed(fc.pool, [t.core].as_slice());
+            }
+            if
+                (a_tag == RawTermTag.pointer and t_tag == RawTermTag.pointer)
+                    or (a_tag == RawTermTag.optional and t_tag == RawTermTag.optional)
+            {
+                let a_inner? = TermId.from_raw(fc.pool.data_of(a.core)) else { return false; }
+                let t_inner? = TermId.from_raw(fc.pool.data_of(t.core)) else { return false; }
+                actual = self.component(a, a_inner);
+                target = self.component(t, t_inner);
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
     fn coerce(*self, n: HirNode, e: ExprId, expected: TypeRef) -> !ElabErr ExprId {
         let target = self.value_operand(expected).ok_or(ElabErr.InvalidType)!;
         let actual = self.value_operand(self.value_type(e)).ok_or(ElabErr.InvalidType)!;
@@ -370,14 +399,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if self.equal_operand(n, e, actual, target)! is equal? do {
             return equal;
         }
-        if
-            self.checking_inline.*
-                and actual.env == target.env
-                and fc.pool.tag_of(actual.core) == RawTermTag.comptime_call
-                and fc.pool.tag_of(target.core) == RawTermTag.comptime_call
-                and not luna_pool.all_closed(fc.pool, [actual.core].as_slice())
-                and not luna_pool.all_closed(fc.pool, [target.core].as_slice())
-        {
+        if self.open_comptime_call_compatible(actual, target) {
             return self.unit.*.body.block(Slice<ExprId>.empty(), e, target, .span = n.span)! {
                 _ => return error ElabErr.InvalidExpression,
             }
@@ -963,4 +985,93 @@ test reachability_qualified_value_satisfies_trait_refinement {
             expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test open_comptime_call_coercion_peels_matching_pointer_wrappers_in_inline_loops {
+    var code = 0u16;
+    let header =
+        "struct List where T {} "
+        "impl List<T> where T { pub pure comptime fn len(self) -> usize { 1usize } } "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "pub pure comptime fn TupleElemType(es: List<Type>, idx: usize) -> Type { u32 } "
+        "fn mk_elem_ptr(p: *S) -> &p *R where S, R; "
+        "impl Tuple<.Es = Es> where Es: List<Type> { "
+        "    pub pure comptime fn arity() -> usize { Es.len() } "
+        "    pub pure comptime fn ElementType(index: usize) -> Type { TupleElemType(Es, index) } "
+        "    pub fn elem_ptr(*self, comptime index: usize) -> &self *TupleElemType(Es, index) { "
+        "        mk_elem_ptr<Self, TupleElemType(Es, index)>(self) "
+        "    } "
+        "} "
+        "pub trait FixedSlot where N: Type { fn accept_fixed(*self, declaration: *N); } ";
+
+    -- Positive: `*TupleElemType(Es, i)` (with `&nodes` reachability) matches `*T.ElementType(i)`
+    -- inside an open `inline for` loop body.
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn connect(slots: *H, nodes: *T) where H: Type, T: Type, "
+                "requires Type.predicates.is_tuple(H), requires Type.predicates.is_tuple(T) {{ "
+                "    const count = T.arity(); "
+                "    inline for i in 0usize..count {{ "
+                "        const Slot = H.ElementType(i); "
+                "        const Node = T.ElementType(i); "
+                "        inline if Slot :- FixedSlot<Node> {{ "
+                "            slots.elem_ptr(i).as(FixedSlot<Node>).accept_fixed(nodes.elem_ptr(i)); "
+                "        }} "
+                "    }} "
+                "}}",
+                header,
+            );
+    let _ = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("open pointer comptime_call coercion failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative 1: concrete `*u32` must NOT coerce to `*T.ElementType(i)`.
+    code = 0u16;
+    let bad_concrete =
+        std
+            .fmt
+            .format(
+                "{}fn bad(slots: *H, nodes: *T, x: *u32) where H: Type, T: Type, "
+                "requires Type.predicates.is_tuple(H), requires Type.predicates.is_tuple(T) {{ "
+                "    const count = T.arity(); "
+                "    inline for i in 0usize..count {{ "
+                "        const Slot = H.ElementType(i); "
+                "        const Node = T.ElementType(i); "
+                "        inline if Slot :- FixedSlot<Node> {{ "
+                "            slots.elem_ptr(i).as(FixedSlot<Node>).accept_fixed(x); "
+                "        }} "
+                "    }} "
+                "}}",
+                header,
+            );
+    std
+        .panic
+        .assert(expr_tests.program(bad_concrete.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+
+    -- Negative 2: mismatched pointer depth (`TupleElemType` value vs `*ElementType`) must NOT coerce.
+    code = 0u16;
+    let bad_depth =
+        std
+            .fmt
+            .format(
+                "{}fn read_val(p: *X) -> X where X; "
+                "fn bad(slots: *H, nodes: *T) where H: Type, T: Type, "
+                "requires Type.predicates.is_tuple(H), requires Type.predicates.is_tuple(T) {{ "
+                "    const count = T.arity(); "
+                "    inline for i in 0usize..count {{ "
+                "        const Slot = H.ElementType(i); "
+                "        const Node = T.ElementType(i); "
+                "        inline if Slot :- FixedSlot<Node> {{ "
+                "            let v = read_val(nodes.elem_ptr(i)); "
+                "            slots.elem_ptr(i).as(FixedSlot<Node>).accept_fixed(v); "
+                "        }} "
+                "    }} "
+                "}}",
+                header,
+            );
+    std.panic.assert(expr_tests.program(bad_depth.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
 }
