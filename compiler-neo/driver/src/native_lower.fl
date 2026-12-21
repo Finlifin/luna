@@ -1104,10 +1104,27 @@ fn mark_pattern_bound_locals(unit: *IirUnit, pat: PatId, needs: *Vec<bool>, dept
                 }
             }
         },
-        op == RawPatOp.optional_present or op == RawPatOp.error_result => {
+        op == RawPatOp.optional_present
+            or op == RawPatOp.error_result
+            or op == RawPatOp.guard
+            or op == RawPatOp.remap => {
             if PatId.new(lo) is child? do {
                 if child.index() < pat.index() {
                     mark_pattern_bound_locals(unit, child, needs, depth + 1u32);
+                }
+            }
+        },
+        op == RawPatOp.then_op => {
+            if PatId.new(lo) is first? do {
+                if first.index() < pat.index() {
+                    mark_pattern_bound_locals(unit, first, needs, depth + 1u32);
+                }
+            }
+            if unit.pattern_word(hi.as(usize) + 1usize) is second_raw? do {
+                if PatId.new(second_raw) is second? do {
+                    if second.index() < pat.index() {
+                        mark_pattern_bound_locals(unit, second, needs, depth + 1u32);
+                    }
                 }
             }
         },

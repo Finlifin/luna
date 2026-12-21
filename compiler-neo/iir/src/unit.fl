@@ -520,6 +520,21 @@ pub struct MatchLeafDrop {
 
 derive Clone, Copy, Eq, Debug for MatchLeafDrop;
 
+pub struct SwitchTagViewCall {
+    pub switch_inst: ?IirInstId = null,
+    pub decision_idx: u32,
+    pub method: DeclId,
+    pub iface: DeclId,
+    pub is_default: bool = false,
+    pub subject: TypeRef,
+    pub type_args: ExtraSlice,
+    pub carried_insts: ExtraSlice = ExtraSlice.EMPTY,
+    pub tag_term: TermId,
+    pub callee: ?PhysicalCodegenKey = null,
+}
+
+derive Clone, Copy, Eq, Debug for SwitchTagViewCall;
+
 pub struct IirHotRow {
     pub op: RawIirOp,
     pub data: u64,
@@ -582,6 +597,8 @@ where
     pub match_leaf_drops: Vec<MatchLeafDrop, .A = A, .allocator = allocator>,
     pub match_leaf_words: Vec<u32, .A = A, .allocator = allocator>,
     pub local_is_copy: Vec<bool, .A = A, .allocator = allocator>,
+    pub switch_tag_calls: Vec<SwitchTagViewCall, .A = A, .allocator = allocator>,
+    pub switch_tag_env_insts: Vec<IirInstId, .A = A, .allocator = allocator>,
 }
 
 impl IirUnit<.A = A, .allocator = alloc>
@@ -598,6 +615,14 @@ where
         for i in 0usize..self.match_leaf_drops.len() {
             let item = self.match_leaf_drops.get(i).unwrap();
             return item while item.leaf_body == leaf_body;
+        }
+        null
+    }
+
+    pub fn find_switch_tag_call(*self, switch_inst: IirInstId, decision_idx: u32) -> ?SwitchTagViewCall {
+        for i in 0usize..self.switch_tag_calls.len() {
+            let item = self.switch_tag_calls.get(i).unwrap();
+            return item while item.switch_inst == switch_inst and item.decision_idx == decision_idx;
         }
         null
     }
@@ -635,6 +660,14 @@ where
 
     ^attrs.compilation.inline_always
     pub fn pattern_word(*self, i: usize) -> ?u32 = self.patterns.extra.get(i);
+
+    fn set_pattern_word(*self, i: usize, word: u32) {
+        let _ = self.patterns.extra.set(i, word);
+    }
+
+    fn set_pattern_data(*self, id: PatId, data: u64) {
+        std.panic.assert(self.patterns.hot.col_set(.data, id.index(), data));
+    }
 
     ^attrs.compilation.inline_always
     pub fn op_of(*self, id: IirInstId) -> ?RawIirOp = self.hot.col_get(.op, id.index());
@@ -682,6 +715,8 @@ where
             match_leaf_drops: Vec<MatchLeafDrop, .A = A, .allocator = alloc>.new(),
             match_leaf_words: Vec<u32, .A = A, .allocator = alloc>.new(),
             local_is_copy: Vec<bool, .A = A, .allocator = alloc>.new(),
+            switch_tag_calls: Vec<SwitchTagViewCall, .A = A, .allocator = alloc>.new(),
+            switch_tag_env_insts: Vec<IirInstId, .A = A, .allocator = alloc>.new(),
         }
     }
 

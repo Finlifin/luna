@@ -212,7 +212,7 @@ pub struct CodegenConfig {
     pub info: ?*CodegenInfo = null,
 }
 
-derive Clone, Copy, Eq, Debug for CodegenConfig;
+derive Clone, Copy for CodegenConfig;
 
 pub struct CguUnit
 where

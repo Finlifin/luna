@@ -139,6 +139,22 @@ fn pattern_is_refutable(unit: *IirUnit, pat: PatId, depth: u32) -> bool {
             }
             false
         },
+        op == RawPatOp.then_op => {
+            if PatId.new(lo) is first? do {
+                if first.index() < pat.index() {
+                    return true while pattern_is_refutable(unit, first, depth + 1u32);
+                }
+            }
+            if unit.pattern_word(hi.as(usize) + 1usize) is second_raw? do {
+                if PatId.new(second_raw) is second? do {
+                    if second.index() < pat.index() {
+                        return pattern_is_refutable(unit, second, depth + 1u32);
+                    }
+                }
+            }
+            false
+        },
+        op == RawPatOp.guard => true,
         else => true,
     }
 }
@@ -1541,6 +1557,66 @@ impl:aggregates FlowLowerer {
                         depth,
                     )!;
             },
+            op == RawPatOp.then_op => {
+                let first_pat = self.child_pattern_id(lo, id)!;
+                let expr_raw = u.pattern_word(hi.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+                let second_raw = u.pattern_word(hi.as(usize) + 1usize).ok_or(DriverErr.CompilationFailed)!;
+                let second_pat = self.child_pattern_id(second_raw, id)!;
+                let expr_inst = IirInstId.new(expr_raw).ok_or(DriverErr.CompilationFailed)!;
+                self.match_pattern_rec(rid, first_pat, v, t, matched_slot, span, origin, depth + 1u32)!;
+                if matched_slot is ms? do {
+                    let ok_v = self.emit_mem_load(rid, ms, 0i32, self.ty_u64.*, false, span, origin);
+                    let yes_rid = self.alloc_child_region(rid, .gamma);
+                    let no_rid = self.alloc_child_region(rid, .gamma);
+                    let next_v = self.lower_inst(yes_rid, expr_inst)!;
+                    let next_term = u.ty_of(expr_inst).map(|ty| ty.term()).unwrap_or(TermId.ty_u64);
+                    self
+                        .match_pattern_rec(
+                            yes_rid,
+                            second_pat,
+                            next_v,
+                            next_term,
+                            matched_slot,
+                            span,
+                            origin,
+                            depth + 1u32,
+                        )!;
+                    let _ = self.emit_gamma_branch(rid, ok_v, yes_rid, no_rid, true, span, origin)!;
+                } else {
+                    let next_v = self.lower_inst(rid, expr_inst)!;
+                    let next_term = u.ty_of(expr_inst).map(|ty| ty.term()).unwrap_or(TermId.ty_u64);
+                    self
+                        .match_pattern_rec(
+                            rid,
+                            second_pat,
+                            next_v,
+                            next_term,
+                            null,
+                            span,
+                            origin,
+                            depth + 1u32,
+                        )!;
+                }
+            },
+            op == RawPatOp.guard => {
+                let inner_pat = self.child_pattern_id(lo, id)!;
+                let cond_inst = IirInstId.new(hi).ok_or(DriverErr.CompilationFailed)!;
+                self.match_pattern_rec(rid, inner_pat, v, t, matched_slot, span, origin, depth + 1u32)!;
+                if matched_slot is ms? do {
+                    let ok_v = self.emit_mem_load(rid, ms, 0i32, self.ty_u64.*, false, span, origin);
+                    let yes_rid = self.alloc_child_region(rid, .gamma);
+                    let no_rid = self.alloc_child_region(rid, .gamma);
+                    let cond_v = self.lower_inst(yes_rid, cond_inst)!;
+                    self.emit_mem_store(yes_rid, ms, cond_v, self.ty_u64.*, 0i32, false, span, cond_inst);
+                    let _ = self.emit_gamma_branch(rid, ok_v, yes_rid, no_rid, true, span, origin)!;
+                } else {
+                    let cond_v = self.lower_inst(rid, cond_inst)!;
+                    let yes_rid = self.alloc_child_region(rid, .gamma);
+                    let no_rid = self.alloc_child_region(rid, .gamma);
+                    self.emit_pattern_fail_store(no_rid, null, span, origin);
+                    let _ = self.emit_gamma_branch(rid, cond_v, yes_rid, no_rid, true, span, origin)!;
+                }
+            },
             else => return error DriverErr.CompilationFailed,
         }
     }
@@ -1606,6 +1682,62 @@ impl:aggregates FlowLowerer {
                                 origin,
                                 depth + 1u32,
                             );
+                    }
+                }
+            },
+            op == RawPatOp.guard => {
+                if PatId.new(lo) is child? do {
+                    if child.index() < pat.index() {
+                        self
+                            .clear_let_pattern_moves_rec(
+                                rid,
+                                child,
+                                source,
+                                field_path,
+                                in_sum,
+                                span,
+                                origin,
+                                depth + 1u32,
+                            );
+                    }
+                }
+            },
+            op == RawPatOp.then_op => {
+                if PatId.new(lo) is first? do {
+                    if first.index() < pat.index() {
+                        self
+                            .clear_let_pattern_moves_rec(
+                                rid,
+                                first,
+                                source,
+                                field_path,
+                                in_sum,
+                                span,
+                                origin,
+                                depth + 1u32,
+                            );
+                    }
+                }
+                if u.pattern_word(hi.as(usize)) is expr_raw? do {
+                    if u.pattern_word(hi.as(usize) + 1usize) is second_raw? do {
+                        if IirInstId.new(expr_raw) is next_src? do {
+                            if PatId.new(second_raw) is second? do {
+                                if second.index() < pat.index() {
+                                    var next_path = Vec<u32>.new();
+                                    self
+                                        .clear_let_pattern_moves_rec(
+                                            rid,
+                                            second,
+                                            next_src,
+                                            next_path.ref,
+                                            false,
+                                            span,
+                                            origin,
+                                            depth + 1u32,
+                                        );
+                                }
+                            }
+                        }
                     }
                 }
             },

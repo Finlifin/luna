@@ -11,7 +11,8 @@
     - Multi-level `break`/`continue` updates `cont_slot` and `iter_active_slot` from
       innermost loop up to the target label so interior jumps never fall through.
 -}
-use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use engine.DriverEngine;
+use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
 use luna_body_ir.{DecisionIdx, LocalIdx, Projection, RawPatOp}
 use luna_flow_ir.{FlowCmpKind, FlowNodeFlags, FlowRegionId, FlowValId}
 use luna_iir.{Branch, IirInstId, IirInstView, IirUnit, InstList, Leave, Loop, Switch}
@@ -27,7 +28,7 @@ use native_lower.{
     layout_member_term,
 }
 use native_lower_aggregates.compute_str_match_hash32;
-use requests.DriverErr;
+use requests.{BackendKind, DriverErr, SemanticRequest, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
 
 struct StrSwitchEntry {
@@ -513,6 +514,8 @@ impl:loops FlowLowerer {
         *self,
         rid: FlowRegionId,
         sw: Switch,
+        at: DecisionIdx,
+        implementation: ?DeclId,
         domain: u32,
         targets: ExtraSlice,
         fallback: ?DecisionIdx,
@@ -527,9 +530,46 @@ impl:loops FlowLowerer {
         origin: IirInstId,
     ) -> !DriverErr void {
         let pool = self.fc.*.pool;
-        let tag_v = self.emit_tag_value(rid, proj_val, proj_term, domain, span, origin)!;
+        let tag_v = if implementation.is_some() {
+            let tag_call =
+                self
+                    .unit
+                    .*
+                    .find_switch_tag_call(origin, at.index().as(u32))
+                    .ok_or(DriverErr.CompilationFailed)!;
+            let callee = tag_call.callee.ok_or(DriverErr.CompilationFailed)!;
+            let sym = self.lookup_key_symbol(callee);
+            let recv_ptr = if pool.tag_of(proj_term) == RawTermTag.pointer {
+                proj_val
+            } else {
+                let proj_ty = TypeId.from_term(pool, proj_term).unwrap_or(self.ty_u64.*);
+                let proj_sz = flow_value_size_bytes(pool, self.layouts.*, proj_term);
+                let slot = self.alloc_root_stack_slot(if proj_sz == 0u32 { 1u32 } else { proj_sz }, span);
+                if proj_sz > 0u32 {
+                    self.emit_mem_store(rid, slot, proj_val, proj_ty, 0i32, false, span, origin);
+                }
+                slot
+            }
+            var args = Vec<FlowValId>.with_capacity(1usize + tag_call.carried_insts.len_usize());
+            args.push(recv_ptr);
+            if callee.env_abi_kind != .zero_default_alloc {
+                for ci in tag_call.carried_insts.start_usize()..tag_call.carried_insts.end_usize() {
+                    let env_inst =
+                        self.unit.*.switch_tag_env_insts.get(ci).ok_or(DriverErr.CompilationFailed)!;
+                    args.push(self.lower_inst(rid, env_inst)!);
+                }
+            }
+            let ret_ty = TypeId.from_term(pool, tag_call.tag_term).unwrap_or(self.ty_u64.*);
+            let tag_val = self.emit_apply_direct(rid, sym, ret_ty, args.as_slice(), span, origin);
+            self.emit_tag_value(rid, tag_val, tag_call.tag_term, domain, span, origin)!
+        } else {
+            self.emit_tag_value(rid, proj_val, proj_term, domain, span, origin)!
+        }
         let row_term = self.pattern_row(proj_term).unwrap_or(proj_term);
-        let is_err_row_switch = domain == 0u32 and pool.tag_of(row_term) == RawTermTag.error_qualified;
+        let is_err_row_switch =
+            implementation.is_none()
+                and domain == 0u32
+                and pool.tag_of(row_term) == RawTermTag.error_qualified;
 
         let n_cases = targets.len_usize() / 2usize;
         var arm_rids = Vec<FlowRegionId>.with_capacity(n_cases + 1usize);
@@ -1016,11 +1056,12 @@ impl:loops FlowLowerer {
                 let _ = self.emit_gamma_branch(rid, cond_v, yes_rid, no_rid, true, span, origin)!;
             },
             .switch_tag { implementation, domain, targets, fallback } => {
-                return error DriverErr.CompilationFailed while implementation.is_some();
                 self
                     .lower_decision_switch_tag(
                         rid,
                         sw,
+                        at,
+                        implementation,
                         domain,
                         targets,
                         fallback,
@@ -1733,5 +1774,260 @@ impl:loops FlowLowerer {
             self.clear_move_flag(rid, rv, span, inst);
         }
         self.finish_return_expr(rid, val_opt, span, inst)
+    }
+}
+
+test wave29e_variant_pattern_view_match_if_and_let_e2e {
+    let src_path = std.fmt.format("/tmp/luna-w29e-vpv-{}.fl", std.process.id());
+    let sysroot = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let builtin_path = "compiler-neo/driver/fixtures/wave5/sysroot/builtin/lib.fl";
+    let base_builtin = std.fs.read_to_string(builtin_path)! {
+        _ => std.panic.panic("read wave5 sysroot builtin"),
+    }
+    var full_builtin = String.from_str(base_builtin.as_str());
+    full_builtin
+        .push_str(
+            "\npub trait Linear {}\n"
+            "pub trait Once :- Linear {}\n"
+            "impl Once for T where T {}\n"
+            "pub trait Clone :- Once {}\n"
+            "pub trait Copy :- Clone {}\n"
+            "impl Clone for void {}\n"
+            "impl Copy for void {}\n"
+            "impl Clone for bool {}\n"
+            "impl Copy for bool {}\n"
+            "impl Clone for u8 {}\n"
+            "impl Copy for u8 {}\n"
+            "impl Clone for u32 {}\n"
+            "impl Copy for u32 {}\n"
+            "impl Clone for i32 {}\n"
+            "impl Copy for i32 {}\n"
+            "impl Clone for i64 {}\n"
+            "impl Copy for i64 {}\n"
+            "impl Clone for *T where T {}\n"
+            "impl Copy for *T where T {}\n"
+            "pub trait VariantPatternView {\n"
+            "    assoc Tag: Type;\n"
+            "    assoc View: pure comptime fn(Symbol) -> Type;\n"
+            "    fn variant_pattern_view_tag(*self) -> Tag;\n"
+            "    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag);\n"
+            "}\n"
+            "pub unsafe trait StableVariantPatternView :- VariantPatternView {}\n",
+        );
+
+    let source =
+        "use builtin.{Clone, Copy, StableVariantPatternView, VariantPatternView};\n"
+        "enum ExprTag {\n"
+        "    lit,\n"
+        "    add,\n"
+        "    neg,\n"
+        "    empty,\n"
+        "}\n"
+        "struct AddPayload {\n"
+        "    lhs: i64,\n"
+        "    rhs: i64,\n"
+        "}\n"
+        "struct NodeArena {\n"
+        "    t0: u8,\n"
+        "    t1: u8,\n"
+        "    t2: u8,\n"
+        "    t3: u8,\n"
+        "    a0: i64,\n"
+        "    a1: i64,\n"
+        "    a2: i64,\n"
+        "    a3: i64,\n"
+        "    b0: i64,\n"
+        "    b1: i64,\n"
+        "    b2: i64,\n"
+        "    b3: i64,\n"
+        "}\n"
+        "fn arena_tag(arena: *NodeArena, idx: u32) -> u8 {\n"
+        "    when {\n"
+        "        idx == 0u32 => arena.t0.*,\n"
+        "        idx == 1u32 => arena.t1.*,\n"
+        "        idx == 2u32 => arena.t2.*,\n"
+        "        else => arena.t3.*,\n"
+        "    }\n"
+        "}\n"
+        "fn arena_a(arena: *NodeArena, idx: u32) -> i64 {\n"
+        "    when {\n"
+        "        idx == 0u32 => arena.a0.*,\n"
+        "        idx == 1u32 => arena.a1.*,\n"
+        "        idx == 2u32 => arena.a2.*,\n"
+        "        else => arena.a3.*,\n"
+        "    }\n"
+        "}\n"
+        "fn arena_b(arena: *NodeArena, idx: u32) -> i64 {\n"
+        "    when {\n"
+        "        idx == 0u32 => arena.b0.*,\n"
+        "        idx == 1u32 => arena.b1.*,\n"
+        "        idx == 2u32 => arena.b2.*,\n"
+        "        else => arena.b3.*,\n"
+        "    }\n"
+        "}\n"
+        "pure comptime fn node_payload_ty(tag: Symbol) -> Type {\n"
+        "    tag match {\n"
+        "        .lit => i64,\n"
+        "        .add => AddPayload,\n"
+        "        .neg => i64,\n"
+        "        _ => void,\n"
+        "    }\n"
+        "}\n"
+        "struct NodeView where quote arena: *NodeArena {\n"
+        "    idx: u32,\n"
+        "}\n"
+        "impl Clone for NodeView<.arena = arena> where quote arena: *NodeArena {}\n"
+        "impl Copy for NodeView<.arena = arena> where quote arena: *NodeArena {}\n"
+        "impl VariantPatternView for NodeView<.arena = arena> where quote arena: *NodeArena {\n"
+        "    assoc Tag: Type = ExprTag;\n"
+        "    assoc View: pure comptime fn(Symbol) -> Type = node_payload_ty;\n"
+        "    fn variant_pattern_view_tag(*self) -> ExprTag {\n"
+        "        let k = arena_tag(arena, self.idx.*);\n"
+        "        when {\n"
+        "            k == 0u8 => .lit,\n"
+        "            k == 1u8 => .add,\n"
+        "            k == 2u8 => .neg,\n"
+        "            else => .empty,\n"
+        "        }\n"
+        "    }\n"
+        "    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n"
+        "        let idx = self.idx.*;\n"
+        "        inline when {\n"
+        "            tag == .lit => arena_a(arena, idx),\n"
+        "            tag == .add => AddPayload { lhs: arena_a(arena, idx), rhs: arena_b(arena, idx) },\n"
+        "            tag == .neg => arena_a(arena, idx),\n"
+        "            else => (),\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "unsafe impl StableVariantPatternView for NodeView<.arena = arena> where quote arena: *NodeArena {}\n"
+        "enum SimpleTag {\n"
+        "    zero,\n"
+        "    nonzero,\n"
+        "}\n"
+        "pure comptime fn simple_payload_ty(tag: Symbol) -> Type {\n"
+        "    tag match {\n"
+        "        .nonzero => i64,\n"
+        "        _ => void,\n"
+        "    }\n"
+        "}\n"
+        "struct SimpleView {\n"
+        "    raw: i64,\n"
+        "}\n"
+        "impl VariantPatternView for SimpleView {\n"
+        "    assoc Tag: Type = SimpleTag;\n"
+        "    assoc View: pure comptime fn(Symbol) -> Type = simple_payload_ty;\n"
+        "    fn variant_pattern_view_tag(*self) -> SimpleTag {\n"
+        "        if self.raw.* == 0i64 { .zero } else { .nonzero }\n"
+        "    }\n"
+        "    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n"
+        "        inline when {\n"
+        "            tag == .nonzero => self.raw.*,\n"
+        "            else => (),\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "unsafe impl StableVariantPatternView for SimpleView {}\n"
+        "fn eval_node(v: NodeView<.arena = arena>) -> i64 where quote arena: *NodeArena {\n"
+        "    v match {\n"
+        "        .lit(x) => x,\n"
+        "        .add { lhs, rhs } => lhs + rhs,\n"
+        "        .neg(x) => 0i64 - x,\n"
+        "        .empty => 7i64,\n"
+        "    }\n"
+        "}\n"
+        "fn check_nested_match(a: NodeView<.arena = arena>, b: NodeView<.arena = arena>) -> i64\n"
+        "where\n"
+        "    quote arena: *NodeArena,\n"
+        "{\n"
+        "    a match {\n"
+        "        .add { lhs, rhs } => b match {\n"
+        "            .lit(x) => lhs + rhs + x,\n"
+        "            .neg(x) => lhs + rhs - x,\n"
+        "            _ => -1i64,\n"
+        "        },\n"
+        "        _ => -2i64,\n"
+        "    }\n"
+        "}\n"
+        "fn check_if_is(v: NodeView<.arena = arena>) -> i64 where quote arena: *NodeArena {\n"
+        "    if v is .add { lhs, rhs } do {\n"
+        "        return lhs * 10i64 + rhs;\n"
+        "    }\n"
+        "    -1i64\n"
+        "}\n"
+        "fn check_let_else(v: NodeView<.arena = arena>) -> i64 where quote arena: *NodeArena {\n"
+        "    let .add { lhs, rhs } = v else {\n"
+        "        return -5i64;\n"
+        "    }\n"
+        "    lhs * 100i64 + rhs\n"
+        "}\n"
+        "fn check_let_unit(v: NodeView<.arena = arena>) -> i64 where quote arena: *NodeArena {\n"
+        "    let .empty = v else {\n"
+        "        return 0i64;\n"
+        "    }\n"
+        "    1i64\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let arena = NodeArena {\n"
+        "        t0: 0u8, t1: 1u8, t2: 2u8, t3: 3u8,\n"
+        "        a0: 11i64, a1: 20i64, a2: 9i64, a3: 0i64,\n"
+        "        b0: 0i64, b1: 5i64, b2: 0i64, b3: 0i64,\n"
+        "    };\n"
+        "    let v0 = NodeView<.arena = arena.ref> { idx: 0u32 };\n"
+        "    let v1 = NodeView<.arena = arena.ref> { idx: 1u32 };\n"
+        "    let v2 = NodeView<.arena = arena.ref> { idx: 2u32 };\n"
+        "    let v3 = NodeView<.arena = arena.ref> { idx: 3u32 };\n"
+        "    let direct = v1 match {\n"
+        "        .add { lhs, rhs } => lhs + rhs,\n"
+        "        _ => -99i64,\n"
+        "    };\n"
+        "    if direct != 25i64 { return 1i32; }\n"
+        "    if eval_node(v0) != 11i64 { return 2i32; }\n"
+        "    if eval_node(v1) != 25i64 { return 3i32; }\n"
+        "    if eval_node(v2) != -9i64 { return 4i32; }\n"
+        "    if eval_node(v3) != 7i64 { return 5i32; }\n"
+        "    if check_nested_match(v1, v0) != 36i64 { return 6i32; }\n"
+        "    if check_nested_match(v1, v2) != 16i64 { return 7i32; }\n"
+        "    if check_if_is(v1) != 205i64 { return 8i32; }\n"
+        "    if check_if_is(v0) != -1i64 { return 9i32; }\n"
+        "    if check_let_else(v1) != 2005i64 { return 10i32; }\n"
+        "    if check_let_else(v0) != -5i64 { return 11i32; }\n"
+        "    if check_let_unit(v3) != 1i64 { return 12i32; }\n"
+        "    if check_let_unit(v1) != 0i64 { return 13i32; }\n"
+        "    let s0 = SimpleView { raw: 0i64 };\n"
+        "    let s1 = SimpleView { raw: 17i64 };\n"
+        "    let sr0 = s0 match { .zero => 3i64, .nonzero(x) => x };\n"
+        "    let sr1 = s1 match { .zero => 3i64, .nonzero(x) => x };\n"
+        "    if sr0 != 3i64 or sr1 != 17i64 { return 14i32; }\n"
+        "    42i32\n"
+        "}\n";
+
+    for mode in 0u8..2u8 {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.no_sysroot = false;
+        if mode == 0u8 {
+            opts.backend = BackendKind.tpde;
+            opts.opt_level = 0u8;
+        } else {
+            opts.backend = BackendKind.max_opt;
+            opts.opt_level = 3u8;
+            opts.target_cpu = TargetCpuProfile.x86_64_v3;
+        }
+        var eng = DriverEngine.new(opts);
+        eng.set_overlay(builtin_path, full_builtin.as_str()).unwrap();
+        eng.set_overlay(src_path.as_str(), source).unwrap();
+        let req = SemanticRequest { path: src_path.as_str(), sysroot: sysroot }
+        let reply = eng.execute_semantic(.run_cmd, req).unwrap();
+        if not reply.diagnostics.is_empty() {
+            let d = reply.diagnostics[0usize];
+            eprintln("mode={} [E{}] {}", mode, d.code.*.number, d.message.as_str()).unwrap();
+            std.panic.panic("wave29e diagnostics");
+        }
+        if reply.exit_code != 42i32 {
+            eprintln("mode={} exit_code={} payload={}", mode, reply.exit_code, reply.payload.as_str())
+                .unwrap();
+            std.panic.panic("wave29e runtime mismatch");
+        }
     }
 }

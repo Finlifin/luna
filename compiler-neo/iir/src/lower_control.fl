@@ -4,15 +4,111 @@
     source priority. Cleanup edges follow the verified order verbatim.
 -}
 use lower.{Frame, Lower, Packet}
-use luna_base.ExtraSlice;
-use luna_body_ir.{BodyIr, ControlExpr, DecisionIdx, ExprId, MatchPlanIdx, PatId, RawOp, RawPatOp}
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.{
+    BodyIr,
+    ControlExpr,
+    DecisionIdx,
+    ExprId,
+    InstanceArgs,
+    MatchPlanIdx,
+    PatId,
+    RawOp,
+    RawPatOp,
+}
 use luna_fcu.{Fcu, PerThread}
-use luna_pool.{InferenceArena, RawTermTag, RuntimeEnvId, TermId, TypeId, TypeRef}
+use luna_pool.{InferenceArena, RawTermTag, RuntimeAtom, RuntimeEnvId, TermId, TypeId, TypeRef}
 use luna_resolution.{ImplOverlay, PtcSolver, resource_report}
 
 use pipeline.IirVerifyErr;
 use std.prelude.*;
-use unit.{IirInstId, MatchLeafDrop, RawIirOp}
+use unit.{IirInstId, MatchLeafDrop, RawIirOp, SwitchTagViewCall}
+
+fn resolve_view_tag_method(
+    fc: *Fcu,
+    impl_decl: DeclId,
+    iface: DeclId,
+) -> !IirVerifyErr ?Tuple<DeclId, bool> {
+    if impl_decl != iface {
+        let meta = fc.metadata(impl_decl)! {
+            _ => return null,
+        }
+        for i in 0usize..meta.associated.len_usize() {
+            let decl = fc.associated(impl_decl, i)! {
+                _ => return null,
+            }
+            let item = fc.metadata(decl)! {
+                _ => continue,
+            }
+            if fc.strings.get(item.name) is name? do {
+                return (decl, false) while name == "variant_pattern_view_tag";
+            }
+        }
+    }
+    let iface_meta = fc.metadata(iface)! {
+        _ => return null,
+    }
+    for i in 0usize..iface_meta.associated.len_usize() {
+        let decl = fc.associated(iface, i)! {
+            _ => return null,
+        }
+        let item = fc.metadata(decl)! {
+            _ => continue,
+        }
+        if fc.strings.get(item.name) is name? do {
+            if name == "variant_pattern_view_tag" {
+                let inherited = discovery.default_body(fc, iface, decl)! {
+                    _ => return null,
+                }
+                return (decl, true) while inherited;
+            }
+        }
+    }
+    null
+}
+
+fn view_tag_return_term(
+    fc: *Fcu,
+    method: DeclId,
+    type_args: Slice<TypeRef>,
+    pat_op: ?RawPatOp,
+    pat_data: u64,
+) -> !IirVerifyErr TermId {
+    if dynamic.runtime_signature(fc, method)! is sig? do {
+        if fc.pool.extra_word(sig, 0usize) is ret_raw? do {
+            if TermId.from_raw(ret_raw) is ret_core? do {
+                var t =
+                    fc
+                        .pool
+                        .try_instantiate(TypeRef.pure_core(ret_core), type_args)
+                        .unwrap_or(TypeRef.pure_core(ret_core))
+                        .core;
+                for _ in 0usize..8usize {
+                    let tag = fc.pool.tag_of(t);
+                    break while tag != RawTermTag.effect_qualified and tag != RawTermTag.refinement;
+                    let inner_raw? = fc.pool.extra_word(t, 0usize) else { break; }
+                    let inner? = TermId.from_raw(inner_raw) else { break; }
+                    t = inner;
+                }
+                if
+                    fc.pool.tag_of(t)
+                        matches .nominal_nullary
+                        or .nominal
+                        or .primitive
+                        or .primitive_bitvec
+                        or .normal_form_type
+                {
+                    return t;
+                }
+            }
+        }
+    }
+    if pat_op == RawPatOp.variant_unit or pat_op == RawPatOp.variant_op {
+        let decl_raw = pat_data'bitvec[0..32].as(u32);
+        return fc.pool.alloc_term(RawTermTag.nominal_nullary, decl_raw);
+    }
+    TermId.ty_u32
+}
 
 fn target(t: ?DecisionIdx, first: usize) -> u32 {
     let x? = t else { return u32.MAX; }
@@ -253,8 +349,17 @@ impl:control Lower {
                 var p = Packet.new();
                 let scrut_inst = self.visit(scrutinee)!;
                 p.push(scrut_inst);
-                self.decisions(p.ref, plan, .scrut_inst = scrut_inst)!;
-                self.emit(f, RawIirOp.match_op, p.ref)
+                let before_tag_calls = self.out.*.switch_tag_calls.len();
+                self.decisions(p.ref, plan, .scrut_inst = scrut_inst, .frame = f)!;
+                let sw_inst = self.emit(f, RawIirOp.match_op, p.ref);
+                for k in before_tag_calls..self.out.*.switch_tag_calls.len() {
+                    var item = self.out.*.switch_tag_calls.get(k).unwrap();
+                    if item.switch_inst.is_none() {
+                        item.switch_inst = sw_inst;
+                        let _ = self.out.*.switch_tag_calls.set(k, item);
+                    }
+                }
+                sw_inst
             },
 
             .cycle {
@@ -501,6 +606,7 @@ impl:control Lower {
         p: *Packet,
         id: MatchPlanIdx,
         .scrut_inst: ?IirInstId = null,
+        .frame: ?Frame = null,
     ) -> !IirVerifyErr void {
         let body = self.body.*;
         let plan = body.plan_of(id).ok_or(IirVerifyErr.InvalidControlTarget)!;
@@ -593,26 +699,154 @@ impl:control Lower {
                     let start = n.value'bitvec[0..32].as(usize);
                     let count = n.value'bitvec[32..64].as(usize) / 2usize;
                     var implementation = u32.MAX;
+                    let pat = n.pattern.ok_or(IirVerifyErr.InvalidControlTarget)!;
 
                     if n.witness is w? do {
                         let evidence = body.witness_of(w).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
-                        implementation = evidence.kind match {
-                            .frozen_impl(d) or .mounted_named_impl(d) => d.raw_u32(),
-                            .local_impl(local) => local,
-                            .builtin_canonical(_) => evidence.trait_decl.raw_u32(),
-                            .caller_assumption(_)
-                            or .dependent_member(
-                                _,
-                            ) =>
+                        var impl_decl: ?DeclId = null;
+                        var subject = TypeRef.pure_core(TermId.ty_unit);
+                        var type_args_vec = Vec<TypeRef>.new();
+                        evidence.kind match {
+                            .frozen_impl(d) or .mounted_named_impl(d) => {
+                                implementation = d.raw_u32();
+                                impl_decl = d;
+                                subject = self.specialize(evidence.subject)!;
+                                let inst_args = InstanceArgs {
+                                    types: evidence.impl_subst,
+                                    runtime: evidence.subject.env,
+                                }
+                                for ti in 0usize..inst_args.len() {
+                                    let raw_t =
+                                        inst_args
+                                            .get(body.extra_slice(), ti)
+                                            .ok_or(IirVerifyErr.MalformedTypeRef)!;
+                                    type_args_vec.push(self.specialize(raw_t)!);
+                                }
+                            },
+                            .local_impl(local) => {
+                                implementation = local;
+                                if DeclId.new(local) is d? do {
+                                    impl_decl = d;
+                                    subject = self.specialize(evidence.subject)!;
+                                    let inst_args = InstanceArgs {
+                                        types: evidence.impl_subst,
+                                        runtime: evidence.subject.env,
+                                    }
+                                    for ti in 0usize..inst_args.len() {
+                                        let raw_t =
+                                            inst_args
+                                                .get(body.extra_slice(), ti)
+                                                .ok_or(IirVerifyErr.MalformedTypeRef)!;
+                                        type_args_vec.push(self.specialize(raw_t)!);
+                                    }
+                                }
+                            },
+                            .builtin_canonical(_) => {
+                                implementation = evidence.trait_decl.raw_u32();
+                                impl_decl = evidence.trait_decl;
+                                subject = self.specialize(evidence.subject)!;
+                            },
+                            .caller_assumption(_) or .dependent_member(_) => {
+                                let selected = self.select_witness_impl(evidence, Slice<TypeRef>.empty())!;
+                                implementation = selected.impl_decl.raw_u32();
+                                impl_decl = selected.impl_decl;
+                                subject = selected.subject;
+                                type_args_vec.extend_from_slice(selected.impl_subst.as_slice());
+                            },
+                        }
+                        if impl_decl is id? do {
+                            if
+                                resolve_view_tag_method(self.fc.*, id, evidence.trait_decl)! is resolved? do
+                            {
+                                let (method, is_default) = resolved;
+                                let arg_start = self.out.*.drop_types.len();
+                                if not is_default {
+                                    self.out.*.drop_types.extend_from_slice(type_args_vec.as_slice());
+                                }
+                                let type_args =
+                                    ExtraSlice
+                                        .new(
+                                            arg_start.as(u32),
+                                            (self.out.*.drop_types.len() - arg_start).as(u32),
+                                        )
+                                        .ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+
+                                let pool = self.fc.*.pool;
+                                var carried = Vec<RuntimeAtom>.new();
+                                if not is_default {
+                                    for ti in 0usize..type_args_vec.len() {
+                                        let t = type_args_vec.get(ti).unwrap();
+                                        for ai in 0usize..pool.env_len(t.env) {
+                                            let atom =
+                                                pool
+                                                    .env_atom(t.env, ai)
+                                                    .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                                            if
+                                                atom.kind != .global_singleton
+                                                    and not carried.as_slice().contains(atom.ref)
+                                            {
+                                                carried.push(atom);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for ai in 0usize..pool.env_len(subject.env) {
+                                        let atom =
+                                            pool
+                                                .env_atom(subject.env, ai)
+                                                .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                                        if
+                                            atom.kind != .global_singleton
+                                                and not carried.as_slice().contains(atom.ref)
+                                        {
+                                            carried.push(atom);
+                                        }
+                                    }
+                                }
+                                let env_start = self.out.*.switch_tag_env_insts.len();
+                                if frame is fr? do {
+                                    for ci in 0usize..carried.len() {
+                                        let c_inst = self.carry(fr, carried.get(ci).unwrap())!;
+                                        self.out.*.switch_tag_env_insts.push(c_inst);
+                                    }
+                                }
+                                let carried_insts =
+                                    ExtraSlice
+                                        .new(
+                                            env_start.as(u32),
+                                            (self.out.*.switch_tag_env_insts.len() - env_start).as(u32),
+                                        )
+                                        .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+
+                                let tag_term =
+                                    view_tag_return_term(
+                                        self.fc.*,
+                                        method,
+                                        type_args_vec.as_slice(),
+                                        body.pat_op(pat),
+                                        body.pat_data(pat).unwrap_or(0u64),
+                                    )!;
                                 self
-                                    .select_witness_impl(evidence, Slice<TypeRef>.empty())!
-                                    .impl_decl
-                                    .raw_u32(),
+                                    .out
+                                    .*
+                                    .switch_tag_calls
+                                    .push(
+                                        SwitchTagViewCall {
+                                            decision_idx: (i - first).as(u32),
+                                            method: method,
+                                            iface: evidence.trait_decl,
+                                            is_default: is_default,
+                                            subject: subject,
+                                            type_args: type_args,
+                                            carried_insts: carried_insts,
+                                            tag_term: tag_term,
+                                        },
+                                    );
+                            }
                         }
                     }
 
                     let domain = self.read(start - 1usize)!;
-                    let pat = n.pattern.ok_or(IirVerifyErr.InvalidControlTarget)!;
                     let errors = body.pat_op(pat) == RawPatOp.error_result;
                     var row: ?TermId = null;
                     if errors and domain != 0u32 {
