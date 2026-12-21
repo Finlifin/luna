@@ -183,7 +183,9 @@ fn expand(
         let sources? = bindings.pipeline.sources else {
             return error failure(fc, id, "specialization", "the declaration source is unavailable");
         }
-        let actuals = queue.arguments(item.key).ok_or(DriverErr.CompilationFailed)!;
+        let actuals? = queue.arguments(item.key) else {
+            return error failure(fc, id, "specialization", "missing monomorphization arguments");
+        }
         var recv_ty: ?luna_pool.TermId = null;
         var recv_iface: ?DeclId = null;
         if item.key.receiver is r? do {
@@ -191,7 +193,9 @@ fn expand(
             recv_iface = r.iface;
         }
         sources.ensure_hydrated(fc, id, .actuals = actuals, .receiver = recv_ty, .iface = recv_iface)!;
-        let input = sources.input(id).ok_or(DriverErr.CompilationFailed)!;
+        let input? = sources.input(id) else {
+            return error failure(fc, id, "specialization", "the declaration source is unavailable");
+        }
         var pt = luna_fcu.PerThread<fc>.new(0u8);
         let expanded = luna_elab
             .elaborate_verified_instance(pt.ref, input, id, actuals, .runtime = item.runtime)# {
@@ -215,6 +219,7 @@ fn expand(
                     "could not bind the declaration constraints",
                 ),
         }
+        var reported = false;
         let check = luna_verify
             .verify_fn_unit(
                 pt.ref,
@@ -225,10 +230,20 @@ fn expand(
                 .assumptions = scope.ref,
                 .runtime = item.runtime,
             )# {
-            luna_base.emit_diag(diag) => fc.report(diag),
+            luna_base.emit_diag(diag) => {
+                if diag.severity == .error_sev {
+                    reported = true;
+                }
+                fc.report(diag);
+            },
         }
         let proof = check! {
-            _ => return error DriverErr.CompilationFailed,
+            err => {
+                if not reported {
+                    return error failure(fc, id, "verification", err'tag_name);
+                }
+                return error DriverErr.CompilationFailed;
+            },
         }
         let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
         return lower_verified(queue, item, bindings, body.ref, local.ref);

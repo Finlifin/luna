@@ -310,7 +310,17 @@ fn publish_upstream_cache(
         let (kind, key, decl, aux) = item_records.get(i).unwrap();
         protocols.push(luna_resolve.FlresProtocolEntry { kind: kind, key: key, decl: decl, aux: aux });
     }
-    for i in 0usize..links.len() {
+
+    -- Persist links ONLY for resolved `ModuleTree.items` IDs (`0..next_decl_raw`).
+    -- Ephemeral `HirDeclId`s minted by `derivations.expand` (`>= next_decl_raw`)
+    -- are never referenced by source HIR nodes and would otherwise collide with
+    -- downstream `extend_package_set` pushing new user items at `tree.items.len()`.
+    let link_limit = if next_decl_raw.as(usize) < links.len() {
+        next_decl_raw.as(usize)
+    } else {
+        links.len()
+    }
+    for i in 0usize..link_limit {
         let mapped? = links.get(i).unwrap() else { continue; }
         protocols
             .push(
@@ -429,7 +439,7 @@ where
     let user_pkgs =
         pkgs_slice.slice(tier.upstream_count, project.packages.len()).ok_or(DriverErr.CompilationFailed)!;
     var base = bundle.base;
-    let next_decl_raw = base.next_decl_raw;
+    let resolved_item_count = base.next_decl_raw.as(usize);
     let extend_res = luna_resolve.extend_package_set(base.ref, user_pkgs, sources, fc.strings)# {
         luna_base.emit_diag(d) => frontend.record(diags, d),
     }
@@ -472,8 +482,10 @@ where
     let t_elab = timings.mark_opt(prof);
 
     -- Reconstruct links, LanguageItems, AllocationContract, and upstream file tables from `.flres`.
-    var links = Vec<?DeclId>.with_capacity(next_decl_raw.as(usize));
-    for _ in 0usize..next_decl_raw.as(usize) {
+    -- Guard `idx < resolved_item_count` so legacy `.up.flres` files containing derived
+    -- scratch IDs (`>= tree.items.len()`) never collide with downstream `extend_package_set` items.
+    var links = Vec<?DeclId>.with_capacity(resolved_item_count);
+    for _ in 0usize..resolved_item_count {
         links.push(null);
     }
     var item_records = Vec<Tuple<u32, SymId, DeclId, u32>>.new();
@@ -484,10 +496,9 @@ where
             item_records.push((p.kind, p.key, p.decl, p.aux));
         } else if p.kind == UP_PROTO_LINK {
             let idx = p.aux.as(usize);
-            while links.len() <= idx {
-                links.push(null);
+            if idx < resolved_item_count {
+                links[idx].* = p.decl;
             }
-            links[idx].* = p.decl;
         } else if p.kind == UP_PROTO_DERIVER_FILE {
             let _ = deriver_starts.insert(p.decl.raw_u32(), true);
         }
@@ -622,7 +633,24 @@ where
     for i in pre_user_count..all_files.len() {
         let range = ingest_file(fc, all_files[i]);
         let input = UnitInput.new(all_files[i], range).unwrap();
-        link_owners(input, links.ref)!;
+        link_owners(input, links.ref)! {
+            err => {
+                if not has_errors(diags) {
+                    let primary_file = project.packages[project.primary.*.index()].entry.*;
+                    diags
+                        .push(
+                            CompilerDiag
+                                .new(
+                                    diag_codes.E4009,
+                                    .error_sev,
+                                    DiagSpan.new(primary_file, 0u32, 0u32),
+                                    "duplicate declaration link while mounting upstream cache",
+                                ),
+                        );
+                }
+                return error err;
+            },
+        }
         luna_elab.prepare_literals(fc, input);
 
         if not entry.is_empty() and input.hir.pkg.* == primary {
@@ -680,7 +708,7 @@ where
                 scope.ref,
                 all_files.ref,
                 all_ranges.ref,
-                links.as_slice(),
+                links.ref,
                 upstream_files.ref,
                 upstream_derived.ref,
                 upstream_decl_end,
@@ -706,9 +734,16 @@ where
     let snapshot = luna_elab.BuildInputs.capture(fc, project.build_mode.*)! {
         _ => return error DriverErr.CompilationFailed,
     }
-    let source_names = luna_elab.SourceNames.collect(all_files.as_slice(), all_ranges.as_slice());
 
+    -- `SourceNames` indexes strictly local (`>= first_local()`) declarations; mounted
+    -- upstream declarations (`0..first_local()`) are scanned from `.flimg` metadata in
+    -- `sigs.lookup` and `expr_methods.trait_layer` and must not be duplicated here.
     let user_start = all_files.len() - user_file_count;
+    let files_all = all_files.as_slice();
+    let ranges_all = all_ranges.as_slice();
+    let user_files_slice = files_all.slice(user_start, files_all.len()).unwrap();
+    let user_ranges_slice = ranges_all.slice(user_start, ranges_all.len()).unwrap();
+    let source_names = luna_elab.SourceNames.collect(user_files_slice, user_ranges_slice);
     let sysroot_count = bundle.meta.sysroot_count.as(usize);
     let builtin_root = bundle.meta.builtin_root;
     let attrs_root = bundle.meta.attrs_root;
@@ -1812,5 +1847,162 @@ test upstream_cache_invalidates_on_upstream_edit_and_honors_no_cache {
     assert_ok_response(second.ref, "second");
     std.panic.assert_eq(std.fs.read_dir(cache.as_str()).unwrap().len(), 4usize);
 
+    cleanup_upstream_fixture(root.as_str());
+}
+
+test upstream_cache_with_upstream_derives_builds_and_tests_natively {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-up-derive-{}-{}", std.process.id(), stamp);
+    let dep_dir = std.fmt.format("{}/dep/src", root.as_str());
+    let app_dir = std.fmt.format("{}/app/src", root.as_str());
+    let cache_dir = std.fmt.format("{}/cache", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(dep_dir.as_str()).unwrap();
+    std.fs.create_dir_all(app_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/package.fl", root.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"derdep\", version: \"1.0.0\", entry: \"src/lib.fl\" }",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/src/lib.fl", root.as_str()).as_str(),
+            "pub const default_mark = { __flurry_derivation_default: true }\n"
+            "pub trait Ping { fn ping(*self) -> u32; }\n"
+            "^default_mark\n"
+            "pub derive fn auto_ping for Ping { fn ping(*self) -> u32 { 7u32 } }\n"
+            "pub struct UpItem { pub x: u32 }\n"
+            "derive Ping for UpItem;\n"
+            "pub fn up_score() -> u32 { let u = UpItem { x: 2u32 }; u.ping() + u.x }\n",
+        )
+        .unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/package.fl", root.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"app\", version: \"1.0.0\", entry: \"src/lib.fl\", "
+            "dependencies: { derdep: { path: \"../dep\" } } }",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/src/lib.fl", root.as_str()).as_str(),
+            "use derdep.{Ping, UpItem, up_score};\n"
+            "pub struct LocalItem { pub v: u32 }\n"
+            "derive Ping for LocalItem;\n"
+            "pub fn main() -> i32 {\n"
+            "    let u = UpItem { x: 1u32 };\n"
+            "    let l = LocalItem { v: 3u32 };\n"
+            "    (up_score() + u.ping() + l.ping() + l.v).as(i32)\n"
+            "}\n"
+            "test warm_derive_works {\n"
+            "    let u = UpItem { x: 1u32 };\n"
+            "    let l = LocalItem { v: 3u32 };\n"
+            "    let _ = up_score() + u.ping() + l.ping() + l.v;\n"
+            "}\n",
+        )
+        .unwrap();
+
+    let app = std.fmt.format("{}/app", root.as_str());
+    let out_bin = join_paths(out_dir.as_str(), "app_bin");
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.backend = requests.BackendKind.tpde;
+    opts.opt_level = 0u8;
+
+    -- 1. Cold build publishes upstream `.up.flimg` + `.up.flres` including derived impl links.
+    let build_req = SemanticRequest {
+        path: app.as_str(),
+        cache_dir: cache_dir.as_str(),
+        output: out_bin.as_str(),
+    }
+    let cold_build = process(.build_cmd(.native_object), build_req, opts).unwrap();
+    assert_ok_response(cold_build.ref, "cold-derive-build");
+    var cold_cmd = std.process.Command.new(out_bin.as_str());
+    std.panic.assert_eq(linker.exit_code(cold_cmd.status().unwrap()), 26i32);
+
+    -- 2. Edit ONLY the downstream package and verify warm mount skips upstream elaboration
+    --    without colliding user HIR DeclIds with upstream derived `UP_PROTO_LINK` entries.
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/src/lib.fl", root.as_str()).as_str(),
+            "use derdep.{Ping, UpItem, up_score};\n"
+            "pub struct LocalItem { pub v: u32 }\n"
+            "derive Ping for LocalItem;\n"
+            "pub fn main() -> i32 {\n"
+            "    let u = UpItem { x: 1u32 };\n"
+            "    let l = LocalItem { v: 6u32 };\n"
+            "    (up_score() + u.ping() + l.ping() + l.v).as(i32)\n"
+            "}\n"
+            "test warm_derive_works {\n"
+            "    let u = UpItem { x: 1u32 };\n"
+            "    let l = LocalItem { v: 6u32 };\n"
+            "    let _ = up_score() + u.ping() + l.ping() + l.v;\n"
+            "}\n",
+        )
+        .unwrap();
+
+    var sources = SourceMap.new();
+    var diags = Vec<CompilerDiag>.new();
+    var fc = Fcu.new(opts.target);
+    let proj = read_project(build_req, opts, sources.ref, fc.ref.strings).unwrap();
+    let tier = select_upstream_tier(proj.ref).unwrap();
+    var bindings = codegen.Bindings {}
+    var exps = Vec<luna_resolve.ExpansionRecord>.new();
+    let attempt =
+        compile_mounted(
+            fc.ref,
+            proj.ref,
+            sources.ref,
+            diags.ref,
+            opts.jobs,
+            build_req.fuel,
+            "",
+            false,
+            bindings.ref,
+            exps.ref,
+            tier,
+            cache_dir.as_str(),
+            opts.target,
+        )
+            .unwrap();
+    std.panic.assert(attempt matches .compiled(_));
+    std.panic.assert_eq(fc.ref.mounted_image_count(), 1usize);
+    std.panic.assert(diags.is_empty());
+
+    -- 3. Warm native `build` and `test` both succeed via the mounted upstream cache.
+    let warm_build = process(.build_cmd(.native_object), build_req, opts).unwrap();
+    assert_ok_response(warm_build.ref, "warm-derive-build");
+    var warm_cmd = std.process.Command.new(out_bin.as_str());
+    std.panic.assert_eq(linker.exit_code(warm_cmd.status().unwrap()), 29i32);
+
+    let test_req = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str() }
+    let warm_test = process(.test_cmd, test_req, opts).unwrap();
+    assert_ok_response(warm_test.ref, "warm-derive-test");
+    std.panic.assert(warm_test.payload.as_str().contains("1 passed; 0 failed"));
+
+    std.fs.read_dir(out_dir.as_str()) match {
+        entries! => {
+            for i in 0usize..entries.len() {
+                let p = join_paths(out_dir.as_str(), entries[i].file_name());
+                std.fs.remove_file(p.as_str())! {
+                    _ => {},
+                }
+            }
+        },
+        error _ => {},
+    }
+    std.fs.remove_dir(out_dir.as_str())! {
+        _ => {},
+    }
     cleanup_upstream_fixture(root.as_str());
 }

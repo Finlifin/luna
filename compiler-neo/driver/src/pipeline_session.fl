@@ -470,12 +470,27 @@ fn is_blanket_or_structural_subject(pool: *luna_pool.SemanticPool, subject: Term
     }
 }
 
+fn register_derived_links(hir: *luna_hir.FileHir, range: ExtraSlice, links: *Vec<?DeclId>) {
+    let owners = hir.owners_slice();
+    for k in 0usize..owners.len() {
+        if DeclId.new(range.start + k.as(u32)) is mapped_decl? do {
+            let src_idx = owners[k].decl_id.*.index();
+            while links.len() <= src_idx {
+                links.push(null);
+            }
+            if links.get(src_idx).unwrap().is_none() {
+                links[src_idx].* = mapped_decl;
+            }
+        }
+    }
+}
+
 fn hydrate_closure(
     fc: *Fcu,
     scope: *luna_resolve.ResolvedPackageSet,
     files: *Vec<luna_hir.FileHir>,
     ranges: *Vec<ExtraSlice>,
-    links: Slice<?DeclId>,
+    links: *Vec<?DeclId>,
     upstream_files: *Vec<UpstreamFileEntry>,
     upstream_derived: *Vec<UpstreamDerivedEntry>,
     upstream_decl_end: u32,
@@ -598,14 +613,21 @@ fn hydrate_closure(
                         sources,
                         original_files,
                     )!;
-                scan_hir_refs(hir.ref, links, upstream_decl_end, include_runtime_bodies, queue.ref, null);
+                scan_hir_refs(
+                    hir.ref,
+                    links.as_slice(),
+                    upstream_decl_end,
+                    include_runtime_bodies,
+                    queue.ref,
+                    null,
+                );
                 insert_sorted_hir(files, ranges, hir, entry_range);
                 upstream_files[fidx].hydrated.* = true;
                 upstream_files[fidx].body_scanned.* = include_runtime_bodies;
                 added = true;
             } else if include_runtime_bodies and not already_body_scanned {
                 if find_range_index(ranges.as_slice(), d) is pos? do {
-                    scan_hir_refs(files[pos], links, upstream_decl_end, true, queue.ref, null);
+                    scan_hir_refs(files[pos], links.as_slice(), upstream_decl_end, true, queue.ref, null);
                 }
                 upstream_files[fidx].body_scanned.* = true;
             }
@@ -619,7 +641,14 @@ fn hydrate_closure(
             if already_hydrated {
                 if include_runtime_bodies and not already_body_scanned {
                     if find_range_index(ranges.as_slice(), d) is pos? do {
-                        scan_hir_refs(files[pos], links, upstream_decl_end, true, queue.ref, null);
+                        scan_hir_refs(
+                            files[pos],
+                            links.as_slice(),
+                            upstream_decl_end,
+                            true,
+                            queue.ref,
+                            null,
+                        );
                     }
                     upstream_derived[didx].body_scanned.* = true;
                 }
@@ -650,7 +679,7 @@ fn hydrate_closure(
                         )!;
                     scan_hir_refs(
                         u_hir.ref,
-                        links,
+                        links.as_slice(),
                         upstream_decl_end,
                         include_runtime_bodies,
                         queue.ref,
@@ -685,7 +714,7 @@ fn hydrate_closure(
                         )!;
                     scan_hir_refs(
                         u_hir.ref,
-                        links,
+                        links.as_slice(),
                         upstream_decl_end,
                         include_runtime_bodies,
                         queue.ref,
@@ -712,15 +741,17 @@ fn hydrate_closure(
                     continue while upstream_derived[di].source_file.* != target_file
                         or upstream_derived[di].ordinal.* != ord;
                     if not upstream_derived[di].hydrated.* {
+                        let derived_range = upstream_derived[di].range.*;
+                        register_derived_links(candidate.ref, derived_range, links);
                         scan_hir_refs(
                             candidate.ref,
-                            links,
+                            links.as_slice(),
                             upstream_decl_end,
                             include_runtime_bodies,
                             queue.ref,
                             null,
                         );
-                        insert_sorted_hir(files, ranges, candidate, upstream_derived[di].range.*);
+                        insert_sorted_hir(files, ranges, candidate, derived_range);
                         upstream_derived[di].hydrated.* = true;
                         upstream_derived[di].body_scanned.* = include_runtime_bodies;
                         added = true;
@@ -854,13 +885,17 @@ impl Sources {
         return while all_ready;
 
         let scope? = self.upstream_scope else { return; }
-        let added =
+
+        -- `hydrate_closure` only inserts upstream (`< upstream_decl_end`) files, whereas
+        -- `self.index` (`SourceNames`) indexes strictly local (`>= upstream_decl_end`)
+        -- declarations so `sigs.lookup` never sees duplicate upstream entries.
+        let _ =
             hydrate_closure(
                 fc,
                 scope,
                 self.files,
                 self.ranges,
-                self.links.as_slice(),
+                self.links,
                 self.upstream_files,
                 self.upstream_derived,
                 up_end,
@@ -870,9 +905,6 @@ impl Sources {
                 0usize,
                 true,
             )!;
-        if added {
-            self.index.* = luna_elab.SourceNames.collect(self.files.as_slice(), self.ranges.as_slice());
-        }
     }
 
     fn input(*self, d: DeclId) -> &self ?luna_elab.UnitInput {
