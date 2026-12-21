@@ -4,16 +4,219 @@
     source priority. Cleanup edges follow the verified order verbatim.
 -}
 use lower.{Frame, Lower, Packet}
-use luna_body_ir.{ControlExpr, DecisionIdx, ExprId, MatchPlanIdx, RawOp, RawPatOp}
-use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeId, TypeRef}
+use luna_base.ExtraSlice;
+use luna_body_ir.{BodyIr, ControlExpr, DecisionIdx, ExprId, MatchPlanIdx, PatId, RawOp, RawPatOp}
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{InferenceArena, RawTermTag, RuntimeEnvId, TermId, TypeId, TypeRef}
+use luna_resolution.{ImplOverlay, PtcSolver, resource_report}
 
 use pipeline.IirVerifyErr;
 use std.prelude.*;
-use unit.{IirInstId, RawIirOp}
+use unit.{IirInstId, MatchLeafDrop, RawIirOp}
 
 fn target(t: ?DecisionIdx, first: usize) -> u32 {
     let x? = t else { return u32.MAX; }
     (x.index() - first).as(u32)
+}
+
+fn iir_pat_child(body: *BodyIr, pat: PatId, raw: u32) -> ?PatId {
+    return null while raw.as(usize) >= pat.index();
+    PatId.new(raw)
+}
+
+fn iir_pat_moves_scrutinee(
+    body: *BodyIr,
+    pat: PatId,
+    copy_locals: Slice<bool>,
+    projected: bool,
+    depth: usize,
+) -> bool {
+    return true while depth >= 256usize;
+    let op? = body.pat_op(pat) else { return true; }
+    let data = body.pat_data(pat).unwrap_or(0u64);
+    let lo = data'bitvec[0..32].as(u32);
+    let hi = data'bitvec[32..64].as(usize);
+    op match {
+        .observe => {
+            if iir_pat_child(body, pat, hi.as(u32)) is inner? do {
+                return iir_pat_moves_scrutinee(body, inner, copy_locals, projected, depth + 1usize);
+            }
+            false
+        },
+        .code_evidence => true,
+        .binding => {
+            let is_copy = copy_locals.get(lo.as(usize)).unwrap_or(false);
+            return true while not projected or not is_copy;
+            if iir_pat_child(body, pat, hi.as(u32)) is inner? do {
+                return iir_pat_moves_scrutinee(body, inner, copy_locals, projected, depth + 1usize);
+            }
+            false
+        },
+        .optional_present or .error_result => {
+            if iir_pat_child(body, pat, lo) is inner? do {
+                return iir_pat_moves_scrutinee(body, inner, copy_locals, true, depth + 1usize);
+            }
+            false
+        },
+        .guard or .remap => {
+            if iir_pat_child(body, pat, lo) is inner? do {
+                return iir_pat_moves_scrutinee(body, inner, copy_locals, projected, depth + 1usize);
+            }
+            false
+        },
+        .then_op => {
+            if iir_pat_child(body, pat, lo) is first? do {
+                return iir_pat_moves_scrutinee(body, first, copy_locals, projected, depth + 1usize);
+            }
+            false
+        },
+        .or_op => {
+            let extra = body.pat_extra_slice();
+            for i in 0usize..lo.as(usize) {
+                let raw? = extra.get(hi + i) else { return true; }
+                let child? = iir_pat_child(body, pat, raw) else { return true; }
+                return true while iir_pat_moves_scrutinee(
+                    body,
+                    child,
+                    copy_locals,
+                    projected,
+                    depth + 1usize,
+                );
+            }
+            false
+        },
+        .variant_op => {
+            let extra = body.pat_extra_slice();
+            let count = extra.get(hi + 1usize).unwrap_or(0u32).as(usize);
+            for i in 0usize..count {
+                let raw? = extra.get(hi + 2usize + i) else { return true; }
+                let child? = iir_pat_child(body, pat, raw) else { return true; }
+                return true while iir_pat_moves_scrutinee(body, child, copy_locals, true, depth + 1usize);
+            }
+            false
+        },
+        .record or .nominal_type or .normal_form => {
+            let extra = body.pat_extra_slice();
+            let count = extra.get(hi).unwrap_or(0u32).as(usize);
+            for i in 0usize..count {
+                let raw? = extra.get(hi + 1usize + i) else { return true; }
+                let child? = iir_pat_child(body, pat, raw) else { return true; }
+                return true while iir_pat_moves_scrutinee(body, child, copy_locals, true, depth + 1usize);
+            }
+            false
+        },
+        .tuple or .type_tuple => {
+            let extra = body.pat_extra_slice();
+            for i in 0usize..lo.as(usize) {
+                let raw? = extra.get(hi + i) else { return true; }
+                let child? = iir_pat_child(body, pat, raw) else { return true; }
+                return true while iir_pat_moves_scrutinee(body, child, copy_locals, true, depth + 1usize);
+            }
+            false
+        },
+        .anon_record => {
+            let extra = body.pat_extra_slice();
+            for i in 0usize..lo.as(usize) {
+                let raw? = extra.get(hi + i * 2usize + 1usize) else { return true; }
+                let child? = iir_pat_child(body, pat, raw) else { return true; }
+                return true while iir_pat_moves_scrutinee(body, child, copy_locals, true, depth + 1usize);
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn iir_collect_bound_locals(
+    body: *BodyIr,
+    pat: PatId,
+    copy_locals: Slice<bool>,
+    out: *Vec<u32>,
+    depth: usize,
+) {
+    return while depth >= 256usize;
+    let op? = body.pat_op(pat) else { return; }
+    let data = body.pat_data(pat).unwrap_or(0u64);
+    let lo = data'bitvec[0..32].as(u32);
+    let hi = data'bitvec[32..64].as(usize);
+    op match {
+        .binding => {
+            if not copy_locals.get(lo.as(usize)).unwrap_or(false) {
+                var seen = false;
+                for i in 0usize..out.len() {
+                    if out.get(i) == lo {
+                        seen = true;
+                        break;
+                    }
+                }
+                if not seen {
+                    out.push(lo);
+                }
+            }
+            if iir_pat_child(body, pat, hi.as(u32)) is inner? do {
+                iir_collect_bound_locals(body, inner, copy_locals, out, depth + 1usize);
+            }
+        },
+        .observe => {
+            if iir_pat_child(body, pat, hi.as(u32)) is inner? do {
+                iir_collect_bound_locals(body, inner, copy_locals, out, depth + 1usize);
+            }
+        },
+        .optional_present or .error_result or .guard or .remap => {
+            if iir_pat_child(body, pat, lo) is inner? do {
+                iir_collect_bound_locals(body, inner, copy_locals, out, depth + 1usize);
+            }
+        },
+        .then_op => {
+            if iir_pat_child(body, pat, lo) is first? do {
+                iir_collect_bound_locals(body, first, copy_locals, out, depth + 1usize);
+            }
+            if body.pat_extra_slice().get(hi + 1usize) is raw? do {
+                if iir_pat_child(body, pat, raw) is next? do {
+                    iir_collect_bound_locals(body, next, copy_locals, out, depth + 1usize);
+                }
+            }
+        },
+        .or_op or .tuple or .type_tuple => {
+            for i in 0usize..lo.as(usize) {
+                if body.pat_extra_slice().get(hi + i) is raw? do {
+                    if iir_pat_child(body, pat, raw) is child? do {
+                        iir_collect_bound_locals(body, child, copy_locals, out, depth + 1usize);
+                    }
+                }
+            }
+        },
+        .variant_op => {
+            let count = body.pat_extra_slice().get(hi + 1usize).unwrap_or(0u32).as(usize);
+            for i in 0usize..count {
+                if body.pat_extra_slice().get(hi + 2usize + i) is raw? do {
+                    if iir_pat_child(body, pat, raw) is child? do {
+                        iir_collect_bound_locals(body, child, copy_locals, out, depth + 1usize);
+                    }
+                }
+            }
+        },
+        .record or .nominal_type or .normal_form => {
+            let count = body.pat_extra_slice().get(hi).unwrap_or(0u32).as(usize);
+            for i in 0usize..count {
+                if body.pat_extra_slice().get(hi + 1usize + i) is raw? do {
+                    if iir_pat_child(body, pat, raw) is child? do {
+                        iir_collect_bound_locals(body, child, copy_locals, out, depth + 1usize);
+                    }
+                }
+            }
+        },
+        .anon_record => {
+            for i in 0usize..lo.as(usize) {
+                if body.pat_extra_slice().get(hi + i * 2usize + 1usize) is raw? do {
+                    if iir_pat_child(body, pat, raw) is child? do {
+                        iir_collect_bound_locals(body, child, copy_locals, out, depth + 1usize);
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
 }
 
 impl:control Lower {
@@ -48,8 +251,9 @@ impl:control Lower {
             },
             .select_arm { scrutinee, plan, arms: _ } => {
                 var p = Packet.new();
-                p.push(self.visit(scrutinee)!);
-                self.decisions(p.ref, plan)!;
+                let scrut_inst = self.visit(scrutinee)!;
+                p.push(scrut_inst);
+                self.decisions(p.ref, plan, .scrut_inst = scrut_inst)!;
                 self.emit(f, RawIirOp.match_op, p.ref)
             },
 
@@ -181,7 +385,123 @@ impl:control Lower {
         row
     }
 
-    fn decisions(*self, p: *Packet, id: MatchPlanIdx) -> !IirVerifyErr void {
+    fn ensure_local_copy_table_in(*self) where quote fc: *Fcu {
+        let out = self.out.*;
+        return while not out.local_is_copy.is_empty() or out.locals.is_empty();
+        var pt = PerThread<fc>.new(0u8);
+        var inf = InferenceArena.new();
+        var ptc = PtcSolver.new();
+        var fallback = ImplOverlay.new();
+        fallback.use_standalone_primitives();
+        let world = if self.overlay.* is registered? do { registered } else { fallback.ref }
+        for i in 0usize..out.locals.len() {
+            let ty = out.locals.get(i).unwrap();
+            let copy = resource_report(pt.ref, ty, world, inf.ref, ptc.ref) match {
+                rep! => rep.traits.is_copy,
+                error _ => false,
+            }
+            out.local_is_copy.push(copy);
+        }
+    }
+
+    fn record_match_leaf_drop(
+        *self,
+        pat: PatId,
+        scrut_inst: IirInstId,
+        body_inst: IirInstId,
+    ) -> !IirVerifyErr void {
+        return while self.cleanup_sites.is_empty();
+        let out = self.out.*;
+        return while out.find_match_leaf_drop(body_inst).is_some();
+        let fc = self.fc.*;
+        self.ensure_local_copy_table_in<fc>();
+        let body = self.body.*;
+        var consumes_whole = false;
+        var field_tmp = Vec<u32>.new();
+        var bound_tmp = Vec<u32>.new();
+        let copy_locals = out.local_is_copy.as_slice();
+        if iir_pat_moves_scrutinee(body, pat, copy_locals, false, 0usize) {
+            consumes_whole = true;
+            if body.pat_op(pat) is root_op? do {
+                if root_op matches .record or .tuple or .anon_record {
+                    let data = body.pat_data(pat).unwrap_or(0u64);
+                    let lo = data'bitvec[0..32].as(u32);
+                    let hi = data'bitvec[32..64].as(usize);
+                    let extra = body.pat_extra_slice();
+                    let count = if root_op == RawPatOp.record {
+                        extra.get(hi).unwrap_or(0u32).as(usize)
+                    } else {
+                        lo.as(usize)
+                    }
+                    var all_move = count > 0usize;
+                    for fi in 0usize..count {
+                        let (fidx, raw_opt) = when {
+                            root_op == RawPatOp.record => (fi.as(u32), extra.get(hi + 1usize + fi)),
+                            root_op
+                                == RawPatOp.anon_record =>
+                                (
+                                    extra.get(hi + fi * 2usize).unwrap_or(fi.as(u32)),
+                                    extra.get(hi + fi * 2usize + 1usize),
+                                ),
+                            else => (fi.as(u32), extra.get(hi + fi)),
+                        }
+                        if raw_opt is raw? do {
+                            if iir_pat_child(body, pat, raw) is child? do {
+                                if iir_pat_moves_scrutinee(body, child, copy_locals, true, 1usize) {
+                                    field_tmp.push(fidx);
+                                } else {
+                                    all_move = false;
+                                }
+                            }
+                        }
+                    }
+                    if not all_move {
+                        consumes_whole = false;
+                    } else {
+                        field_tmp.truncate(0usize);
+                    }
+                }
+            }
+        }
+        iir_collect_bound_locals(body, pat, copy_locals, bound_tmp.ref, 0usize);
+
+        let field_start = out.match_leaf_words.len();
+        for fi in 0usize..field_tmp.len() {
+            out.match_leaf_words.push(field_tmp.get(fi).unwrap());
+        }
+        let consumed_fields =
+            ExtraSlice
+                .new(field_start.as(u32), (out.match_leaf_words.len() - field_start).as(u32))
+                .ok_or(IirVerifyErr.InvalidControlTarget)!;
+
+        let bound_start = out.match_leaf_words.len();
+        for bi in 0usize..bound_tmp.len() {
+            out.match_leaf_words.push(bound_tmp.get(bi).unwrap());
+        }
+        let bound_locals =
+            ExtraSlice
+                .new(bound_start.as(u32), (out.match_leaf_words.len() - bound_start).as(u32))
+                .ok_or(IirVerifyErr.InvalidControlTarget)!;
+        return while not consumes_whole and consumed_fields.is_empty() and bound_locals.is_empty();
+        out
+            .match_leaf_drops
+            .push(
+                MatchLeafDrop {
+                    leaf_body: body_inst,
+                    scrutinee: scrut_inst,
+                    consumes_whole: consumes_whole,
+                    consumed_fields: consumed_fields,
+                    bound_locals: bound_locals,
+                },
+            );
+    }
+
+    fn decisions(
+        *self,
+        p: *Packet,
+        id: MatchPlanIdx,
+        .scrut_inst: ?IirInstId = null,
+    ) -> !IirVerifyErr void {
         let body = self.body.*;
         let plan = body.plan_of(id).ok_or(IirVerifyErr.InvalidControlTarget)!;
         return error IirVerifyErr.InvalidControlTarget while not body.validate_plan(plan);
@@ -250,8 +570,12 @@ impl:control Lower {
 
                 .leaf_arm => {
                     let arm = body.arms_slice()[n.value.as(usize)].*;
+                    let body_inst = self.visit(arm.body)!;
                     p.word(p.inputs.len().as(u32));
-                    p.push(self.visit(arm.body)!);
+                    p.push(body_inst);
+                    if scrut_inst is si? do {
+                        self.record_match_leaf_drop(arm.pattern, si, body_inst)!;
+                    }
                 },
 
                 .guard => {
@@ -314,6 +638,8 @@ impl:control Lower {
     fn cleanup(*self, frame: Frame, raw: IirInstId) -> !IirVerifyErr IirInstId {
         var next = self.cleanup_heads.get(frame.source.index()).unwrap();
         return raw while next.is_none();
+        let fc = self.fc.*;
+        self.ensure_local_copy_table_in<fc>();
         let mut_ty = TypeId.from_term(self.fc.*.pool, TermId.ty_unit).unwrap();
         var scope = Packet.new();
         scope.push(raw);

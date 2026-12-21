@@ -510,6 +510,16 @@ pub struct IirParam {
 
 derive Clone, Copy, Debug for IirParam;
 
+pub struct MatchLeafDrop {
+    pub leaf_body: IirInstId,
+    pub scrutinee: IirInstId,
+    pub consumes_whole: bool,
+    pub consumed_fields: ExtraSlice,
+    pub bound_locals: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for MatchLeafDrop;
+
 pub struct IirHotRow {
     pub op: RawIirOp,
     pub data: u64,
@@ -569,6 +579,9 @@ where
     pub instance_drops: Vec<InstanceDrop, .A = A, .allocator = allocator>,
     pub drop_types: Vec<TypeRef, .A = A, .allocator = allocator>,
     pub c_barriers: Vec<IirInstId, .A = A, .allocator = allocator>,
+    pub match_leaf_drops: Vec<MatchLeafDrop, .A = A, .allocator = allocator>,
+    pub match_leaf_words: Vec<u32, .A = A, .allocator = allocator>,
+    pub local_is_copy: Vec<bool, .A = A, .allocator = allocator>,
 }
 
 impl IirUnit<.A = A, .allocator = alloc>
@@ -579,6 +592,18 @@ where
 {
     pub spec fn hot_view(*self) -> MemoryView {
         self.hot.buffer()
+    }
+
+    pub fn find_match_leaf_drop(*self, leaf_body: IirInstId) -> ?MatchLeafDrop {
+        for i in 0usize..self.match_leaf_drops.len() {
+            let item = self.match_leaf_drops.get(i).unwrap();
+            return item while item.leaf_body == leaf_body;
+        }
+        null
+    }
+
+    pub fn is_local_copy(*self, local: usize) -> bool {
+        self.local_is_copy.get(local).unwrap_or(false)
     }
 
     -- No drop frame or thunk in functions without live unwind edges.
@@ -654,6 +679,9 @@ where
             instance_drops: Vec<InstanceDrop, .A = A, .allocator = alloc>.new(),
             drop_types: Vec<TypeRef, .A = A, .allocator = alloc>.new(),
             c_barriers: Vec<IirInstId, .A = A, .allocator = alloc>.new(),
+            match_leaf_drops: Vec<MatchLeafDrop, .A = A, .allocator = alloc>.new(),
+            match_leaf_words: Vec<u32, .A = A, .allocator = alloc>.new(),
+            local_is_copy: Vec<bool, .A = A, .allocator = alloc>.new(),
         }
     }
 

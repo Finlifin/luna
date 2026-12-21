@@ -10,6 +10,7 @@ use luna_fcu.Fcu;
 use luna_pool.{EffectRowId, RawTermTag, TermId}
 use passes.VerifyErr;
 use signatures.Signature;
+use std.collections.HashMap;
 use std.prelude.*;
 
 enum Transfer {
@@ -52,6 +53,45 @@ struct Lifetime {
 
 derive Clone, Copy for Lifetime;
 
+enum SumKind {
+    none,
+    optional,
+    error_qualified,
+    enumeration,
+}
+
+derive Clone, Copy, Eq for SumKind;
+
+enum SumExclusion {
+    none,
+    optional_absent,
+    error_ok,
+    error_err,
+    enum_variant(u32),
+}
+
+derive Clone, Copy, Eq for SumExclusion;
+
+struct EdgeConsume {
+    at: ExprId,
+    partial: bool,
+}
+
+derive Clone, Copy for EdgeConsume;
+
+struct ArmConsume {
+    scrutinee: ?LocalIdx = null,
+    match_expr: ?ExprId = null,
+    arm_body: ?ExprId = null,
+    guard: ?ExprId = null,
+    consumes: bool = false,
+    whole: bool = false,
+    fields: ExtraSlice = ExtraSlice.EMPTY,
+    sum_exclusion: SumExclusion = SumExclusion.none,
+}
+
+derive Clone, Copy for ArmConsume;
+
 struct Program {
     region: Region,
     captures: ExtraSlice = ExtraSlice.EMPTY,
@@ -59,6 +99,9 @@ struct Program {
     moved: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     events: Vec<Event>,
     locals: Vec<Lifetime>,
+    arm_consumes: Vec<ArmConsume> = Vec<ArmConsume>.new(),
+    arm_fields: Vec<u32> = Vec<u32>.new(),
+    guard_arms: HashMap<u32, u32> = HashMap<u32, u32>.new(),
 }
 
 fn scope_for(body: *BodyIr, graph: *Cfg, id: ExprId, root: ExprId) -> ExprId {
@@ -71,33 +114,192 @@ fn scope_for(body: *BodyIr, graph: *Cfg, id: ExprId, root: ExprId) -> ExprId {
     root
 }
 
-fn pattern_binds_value(body: *BodyIr, pat: PatId, depth: usize) -> bool {
-    return true while depth >= 256usize;
-    let node = pattern_tree.Node.read(body, pat)! {
-        _ => return true,
-    }
-    return true while node.op matches .binding or .code_evidence;
-    for i in 0usize..node.children {
-        let child = node.child(body, i)! {
-            _ => return true,
-        }
-        return true while pattern_binds_value(body, child, depth + 1usize);
+fn is_in_subtree(graph: *Cfg, node: ExprId, ancestor: ExprId, stop: ExprId) -> bool {
+    var cur: ?ExprId = node;
+    while cur is at? do {
+        return true while at == ancestor;
+        return false while at == stop;
+        cur = graph.parent(at);
     }
     false
 }
 
-fn match_consumes_scrutinee(body: *BodyIr, plan: luna_body_ir.MatchPlanIdx) -> bool {
+fn collect_inline_guards(
+    body: *BodyIr,
+    pat: PatId,
+    arm_idx: u32,
+    guard_arms: *HashMap<u32, u32>,
+    depth: usize,
+) -> ?ExprId {
+    return null while depth >= 256usize;
+    let node = pattern_tree.Node.read(body, pat)! {
+        _ => return null,
+    }
+    var found: ?ExprId = null;
+    if node.op == RawPatOp.guard {
+        if ExprId.new(node.first.as(u32)) is g? do {
+            let _ = guard_arms.insert(g.raw_u32(), arm_idx);
+            found = g;
+        }
+    }
+    for i in 0usize..node.children {
+        let child = node.child(body, i)! {
+            _ => continue,
+        }
+        if collect_inline_guards(body, child, arm_idx, guard_arms, depth + 1usize) is g? do {
+            if found.is_none() {
+                found = g;
+            }
+        }
+    }
+    found
+}
+
+fn pattern_moves_scrutinee(
+    body: *BodyIr,
+    pat: PatId,
+    copy_locals: Slice<bool>,
+    projected: bool,
+    depth: usize,
+) -> bool {
+    return true while depth >= 256usize;
+    let node = pattern_tree.Node.read(body, pat)! {
+        _ => return true,
+    }
+    node.op match {
+        .observe => {
+            if node.direct is inner_raw? do {
+                if inner_raw.as(usize) < node.id.index() {
+                    if PatId.new(inner_raw) is inner? do {
+                        return pattern_moves_scrutinee(body, inner, copy_locals, projected, depth + 1usize);
+                    }
+                }
+            }
+            false
+        },
+        .code_evidence => true,
+        .binding => {
+            let is_copy = if node.local is loc? do {
+                copy_locals.get(loc.index()).unwrap_or(false)
+            } else {
+                false
+            }
+            return true while not projected or not is_copy;
+            if node.direct is inner_raw? do {
+                if inner_raw.as(usize) < node.id.index() {
+                    if PatId.new(inner_raw) is inner? do {
+                        return pattern_moves_scrutinee(body, inner, copy_locals, projected, depth + 1usize);
+                    }
+                }
+            }
+            false
+        },
+        .variant_op
+        or .optional_present
+        or .error_result
+        or .record
+        or .tuple
+        or .type_tuple
+        or .nominal_type
+        or .normal_form
+        or .anon_record => {
+            for i in 0usize..node.children {
+                let child = node.child(body, i)! {
+                    _ => return true,
+                }
+                return true while pattern_moves_scrutinee(body, child, copy_locals, true, depth + 1usize);
+            }
+            false
+        },
+        .guard or .remap or .or_op => {
+            for i in 0usize..node.children {
+                let child = node.child(body, i)! {
+                    _ => return true,
+                }
+                return true while pattern_moves_scrutinee(
+                    body,
+                    child,
+                    copy_locals,
+                    projected,
+                    depth + 1usize,
+                );
+            }
+            false
+        },
+        .then_op => {
+            let first = node.child(body, 0usize)! {
+                _ => return true,
+            }
+            pattern_moves_scrutinee(body, first, copy_locals, projected, depth + 1usize)
+        },
+        _ => false,
+    }
+}
+
+fn pattern_sum_exclusion(body: *BodyIr, pat: PatId, depth: usize) -> SumExclusion {
+    return .none while depth >= 64usize;
+    let node = pattern_tree.Node.read(body, pat)! {
+        _ => return .none,
+    }
+    node.op match {
+        .optional_absent => .optional_absent,
+        .error_result => if node.first.as(u32) != u32.MAX { .error_err } else { .error_ok },
+        .variant_unit => .enum_variant(node.first.as(u32)),
+        .variant_op => if node.variant is v? do { .enum_variant(v) } else { .none },
+        .guard or .remap or .observe => {
+            let child = node.child(body, 0usize)! {
+                _ => return .none,
+            }
+            pattern_sum_exclusion(body, child, depth + 1usize)
+        },
+        .then_op => {
+            let first = node.child(body, 0usize)! {
+                _ => return .none,
+            }
+            pattern_sum_exclusion(body, first, depth + 1usize)
+        },
+        .or_op => {
+            return .none while node.children == 0usize;
+            let first = node.child(body, 0usize)! {
+                _ => return .none,
+            }
+            let expected = pattern_sum_exclusion(body, first, depth + 1usize);
+            return .none while expected == .none;
+            for i in 1usize..node.children {
+                let child = node.child(body, i)! {
+                    _ => return .none,
+                }
+                return .none while pattern_sum_exclusion(body, child, depth + 1usize) != expected;
+            }
+            expected
+        },
+        _ => .none,
+    }
+}
+
+fn match_consumes_scrutinee(
+    body: *BodyIr,
+    plan: luna_body_ir.MatchPlanIdx,
+    copy_locals: Slice<bool>,
+) -> bool {
     let p? = body.plan_of(plan) else { return true; }
     return true while p.arms.end_usize() > body.arms_slice().len();
     for i in p.arms.start_usize()..p.arms.end_usize() {
         let arm = body.arms_slice()[i].*;
         continue while not arm.reachable;
-        return true while pattern_binds_value(body, arm.pattern, 0usize);
+        return true while pattern_moves_scrutinee(body, arm.pattern, copy_locals, false, 0usize);
     }
     false
 }
 
-fn projected(body: *BodyIr, graph: *Cfg, id: ExprId, local: LocalIdx, paths: *Vec<u32>) -> Event {
+fn projected(
+    body: *BodyIr,
+    graph: *Cfg,
+    id: ExprId,
+    local: LocalIdx,
+    paths: *Vec<u32>,
+    copy_locals: Slice<bool>,
+) -> Event {
     var event = Event { local: local, action: .move }
     let start = paths.len();
     var at = id;
@@ -118,8 +320,13 @@ fn projected(body: *BodyIr, graph: *Cfg, id: ExprId, local: LocalIdx, paths: *Ve
             .memory(.unary { op, value: _ }) if op == RawOp.address_of => event.action = .borrow,
             .memory(.index { value, index: _ }) if at == value => event.action = .borrow,
             .take_view(_) => event.action = .borrow,
-            .control_flow(.select_arm { scrutinee, plan, ... })
-                if scrutinee == at and not match_consumes_scrutinee(body, plan) => event.action = .borrow,
+            .control_flow(.select_arm { scrutinee, plan, ... }) if scrutinee == at => {
+                -- A direct local scrutinee is consumed per arm on CFG edges so
+                -- non-consuming arms and failed guards keep the scrutinee live.
+                if at == id or not match_consumes_scrutinee(body, plan, copy_locals) {
+                    event.action = .borrow;
+                }
+            },
             .arithmetic(.binary { op, ... })
                 if op matches .int_eq or .int_ne or .scalar_eq => event.action = .borrow,
             .call(.dyn_call { receiver, by_value, ... })
@@ -223,13 +430,20 @@ impl Program {
         LocalIdx.new(body.extra_slice()[at].*).ok_or(VerifyErr.CfgMalformed)
     }
 
-    fn event(*self, fc: *Fcu, body: *BodyIr, graph: *Cfg, id: ExprId) -> !VerifyErr Event {
+    fn event(
+        *self,
+        fc: *Fcu,
+        body: *BodyIr,
+        graph: *Cfg,
+        id: ExprId,
+        copy_locals: Slice<bool>,
+    ) -> !VerifyErr Event {
         let view = BodyExprView<.body = body> { id: id }
         view match {
-            .local_read(local) => projected(body, graph, id, local, self.paths),
+            .local_read(local) => projected(body, graph, id, local, self.paths, copy_locals),
             .capture(
                 .load(slot),
-            ) => projected(body, graph, id, self.capture(body, slot.raw_u32())!, self.paths),
+            ) => projected(body, graph, id, self.capture(body, slot.raw_u32())!, self.paths, copy_locals),
             .capture(
                 .store { capture, ... },
             ) => Event { local: self.capture(body, capture.raw_u32())!, action: .install },
@@ -350,14 +564,171 @@ impl Program {
         }
     }
 
+    fn arm_matches_slot(*self, ac: ArmConsume, slot_local: LocalIdx, slot_field: ?u16) -> bool {
+        return false while not ac.consumes or ac.scrutinee != slot_local;
+        return true while ac.whole;
+        let sf? = slot_field else { return false; }
+        let target = sf.as(u32);
+        for i in ac.fields.start_usize()..ac.fields.end_usize() {
+            return true while self.arm_fields[i].* == target;
+        }
+        false
+    }
+
+    fn consumes_on_edge(
+        *self,
+        graph: *Cfg,
+        slot_local: LocalIdx,
+        slot_field: ?u16,
+        from_id: ExprId,
+        to_id: ExprId,
+        edge: cfg.EdgeKind,
+    ) -> ?EdgeConsume {
+        let arm_idx = edge match {
+            .arm(n) or .guard_miss(n) => n.as(usize),
+            .yes => {
+                return null while self.guard_arms.is_empty();
+                let idx? = self.guard_arms.get(from_id.raw_u32()) else { return null; }
+                idx.as(usize)
+            },
+            _ => return null,
+        }
+        return null while arm_idx >= self.arm_consumes.len();
+        let ac = self.arm_consumes[arm_idx].*;
+        return null while not self.arm_matches_slot(ac, slot_local, slot_field);
+        let arm_body? = ac.arm_body else { return null; }
+        let match_expr? = ac.match_expr else { return null; }
+        return EdgeConsume {
+            at: match_expr,
+            partial: not ac.whole,
+        } while is_in_subtree(graph, to_id, arm_body, match_expr);
+        null
+    }
+
+    fn vacates_on_edge(
+        *self,
+        graph: *Cfg,
+        slot_local: LocalIdx,
+        slot_field: ?u16,
+        sum_kind: SumKind,
+        from_id: ExprId,
+        to_id: ExprId,
+        edge: cfg.EdgeKind,
+    ) -> bool {
+        return false while sum_kind == .none;
+        let sf? = slot_field else { return false; }
+        let arm_idx = edge match {
+            .arm(n) or .guard_miss(n) => n.as(usize),
+            .yes => {
+                return false while self.guard_arms.is_empty();
+                let idx? = self.guard_arms.get(from_id.raw_u32()) else { return false; }
+                idx.as(usize)
+            },
+            _ => return false,
+        }
+        return false while arm_idx >= self.arm_consumes.len();
+        let ac = self.arm_consumes[arm_idx].*;
+        return false while ac.scrutinee != slot_local or ac.sum_exclusion == .none;
+        let arm_body? = ac.arm_body else { return false; }
+        let match_expr? = ac.match_expr else { return false; }
+        return false while not is_in_subtree(graph, to_id, arm_body, match_expr);
+        let f = sf.as(u32);
+        (sum_kind, ac.sum_exclusion) match {
+            (.optional, .optional_absent) => f == 0u32,
+            (.error_qualified, .error_ok) => f != 0u32,
+            (.error_qualified, .error_err) => f == 0u32,
+            (.enumeration, .enum_variant(v)) => f != v,
+            _ => false,
+        }
+    }
+
+    fn record_arm_consumption(
+        *self,
+        body: *BodyIr,
+        graph: *Cfg,
+        arm_idx: usize,
+        arm: luna_body_ir.MatchArm,
+        copy_locals: Slice<bool>,
+    ) -> !VerifyErr void {
+        let match_expr? = graph.parent(arm.body) else { return; }
+        let mview = BodyExprView<.body = body> { id: match_expr }
+        let .control_flow(.select_arm { scrutinee, ... }) = mview else { return; }
+        let sview = BodyExprView<.body = body> { id: scrutinee }
+        let scrut_local = sview match {
+            .local_read(local) => local,
+            .capture(.load(slot)) => self.capture(body, slot.raw_u32())!,
+            _ => return,
+        }
+        let moves = pattern_moves_scrutinee(body, arm.pattern, copy_locals, false, 0usize);
+        let excl = pattern_sum_exclusion(body, arm.pattern, 0usize);
+        return while not moves and excl == .none;
+
+        var whole = false;
+        var fields = ExtraSlice.EMPTY;
+        if moves {
+            whole = true;
+            let node = pattern_tree.Node.read(body, arm.pattern)!;
+            if node.op matches .record or .tuple or .anon_record {
+                let start = self.arm_fields.len();
+                var all_move = node.children > 0usize;
+                for fi in 0usize..node.children {
+                    let child = node.child(body, fi)!;
+                    if pattern_moves_scrutinee(body, child, copy_locals, true, 1usize) {
+                        let fidx = if node.op == RawPatOp.anon_record {
+                            body.pat_extra_slice().get(node.first + fi * 2usize).unwrap_or(fi.as(u32))
+                        } else {
+                            fi.as(u32)
+                        }
+                        self.arm_fields.push(fidx);
+                    } else {
+                        all_move = false;
+                    }
+                }
+                if not all_move {
+                    whole = false;
+                    fields =
+                        ExtraSlice
+                            .new(start.as(u32), (self.arm_fields.len() - start).as(u32))
+                            .ok_or(VerifyErr.CfgMalformed)!;
+                } else {
+                    self.arm_fields.truncate(start);
+                }
+            }
+        }
+        let inline_g = collect_inline_guards(body, arm.pattern, arm_idx.as(u32), self.guard_arms, 0usize);
+        let eff_guard: ?ExprId = if arm.guard is g? do {
+            let _ = self.guard_arms.insert(g.raw_u32(), arm_idx.as(u32));
+            g
+        } else {
+            inline_g
+        }
+        self.arm_consumes[arm_idx].* = ArmConsume {
+            scrutinee: scrut_local,
+            match_expr: match_expr,
+            arm_body: arm.body,
+            guard: eff_guard,
+            consumes: moves,
+            whole: whole,
+            fields: fields,
+            sum_exclusion: excl,
+        }
+    }
+
     -- Pattern inputs become live on dispatch. A branch ending in return
     -- or break can have a reachable entry with no normal exit at arm.body.
-    fn arm_bindings(*self, body: *BodyIr, graph: *Cfg, region: Region) -> !VerifyErr void {
+    fn arm_bindings(
+        *self,
+        body: *BodyIr,
+        graph: *Cfg,
+        region: Region,
+        copy_locals: Slice<bool>,
+    ) -> !VerifyErr void {
         let arms = body.arms_slice();
         return while arms.is_empty();
         var entered = Vec<bool>.new();
         for _ in 0usize..arms.len() {
             entered.push(false);
+            self.arm_consumes.push(ArmConsume {});
         }
 
         for i in 0usize..body.expr_count() {
@@ -376,11 +747,18 @@ impl Program {
                 let arm = arms[index].*;
                 let life = Lifetime { scope: arm.body, arm: index.as(u32), guard: arm.guard }
                 self.bindings(body, arm.pattern.raw_u32(), body.pat_count(), life, 0usize)!;
+                self.record_arm_consumption(body, graph, index, arm, copy_locals)!;
             }
         }
     }
 
-    fn new(fc: *Fcu, body: *BodyIr, graph: *Cfg, region: Region) -> !VerifyErr Self {
+    fn new(
+        fc: *Fcu,
+        body: *BodyIr,
+        graph: *Cfg,
+        region: Region,
+        copy_locals: Slice<bool>,
+    ) -> !VerifyErr Self {
         let root = region.root;
         var program = Self { region: region, events: Vec<Event>.new(), locals: Vec<Lifetime>.new() }
         let table = body.locals_slice();
@@ -419,11 +797,15 @@ impl Program {
             }
         }
 
-        program.arm_bindings(body, graph, region)!;
+        program.arm_bindings(body, graph, region, copy_locals)!;
 
         for i in 0usize..body.expr_count() {
             let id = ExprId.new(i.as(u32)).unwrap();
-            let ev = if graph.active(id, region) { program.event(fc, body, graph, id)! } else { Event {} }
+            let ev = if graph.active(id, region) {
+                program.event(fc, body, graph, id, copy_locals)!
+            } else {
+                Event {}
+            }
 
             if ev.local is slot? do {
                 return error VerifyErr.CfgMalformed while slot.index() >= table.len();

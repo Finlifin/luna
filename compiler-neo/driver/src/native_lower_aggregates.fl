@@ -1545,10 +1545,186 @@ impl:aggregates FlowLowerer {
         }
     }
 
+    fn clear_let_pattern_moves_rec(
+        *self,
+        rid: FlowRegionId,
+        pat: PatId,
+        source: IirInstId,
+        field_path: *Vec<u32>,
+        in_sum: bool,
+        span: ItemRelSpan,
+        origin: IirInstId,
+        depth: u32,
+    ) {
+        return while depth > 64u32 or self.drop_cells.is_empty();
+        let u = self.unit.*;
+        let op? = u.pattern_op(pat) else { return; }
+        let data = u.pattern_data(pat).unwrap_or(0u64);
+        let lo = data'bitvec[0..32].as(u32);
+        let hi = data'bitvec[32..64].as(u32);
+        when {
+            op == RawPatOp.binding => {
+                let is_copy = u.is_local_copy(lo.as(usize));
+                let is_whole = not in_sum and field_path.is_empty();
+                if is_whole or not is_copy {
+                    if is_whole or in_sum {
+                        self.clear_move_source_flag(rid, source, span, origin);
+                    } else {
+                        self.clear_move_source_flag_at(rid, source, field_path.as_slice(), span, origin);
+                    }
+                }
+                if not is_copy {
+                    self.set_local_drop_flags(rid, lo.as(usize), 1u64, span, origin);
+                }
+                if PatId.new(hi) is child? do {
+                    if child.index() < pat.index() {
+                        self
+                            .clear_let_pattern_moves_rec(
+                                rid,
+                                child,
+                                source,
+                                field_path,
+                                in_sum,
+                                span,
+                                origin,
+                                depth + 1u32,
+                            );
+                    }
+                }
+            },
+            op == RawPatOp.observe => {
+                if PatId.new(hi) is child? do {
+                    if child.index() < pat.index() {
+                        self
+                            .clear_let_pattern_moves_rec(
+                                rid,
+                                child,
+                                source,
+                                field_path,
+                                in_sum,
+                                span,
+                                origin,
+                                depth + 1u32,
+                            );
+                    }
+                }
+            },
+            op == RawPatOp.optional_present or op == RawPatOp.error_result => {
+                if PatId.new(lo) is child? do {
+                    if child.index() < pat.index() {
+                        self
+                            .clear_let_pattern_moves_rec(
+                                rid,
+                                child,
+                                source,
+                                field_path,
+                                true,
+                                span,
+                                origin,
+                                depth + 1u32,
+                            );
+                    }
+                }
+            },
+            op == RawPatOp.variant_op => {
+                let count = u.pattern_word(hi.as(usize) + 1usize).unwrap_or(0u32).as(usize);
+                var cursor = hi.as(usize) + 2usize;
+                for _ in 0usize..count {
+                    let raw? = u.pattern_word(cursor) else { break; }
+                    cursor += 1usize;
+                    if PatId.new(raw) is child? do {
+                        if child.index() < pat.index() {
+                            self
+                                .clear_let_pattern_moves_rec(
+                                    rid,
+                                    child,
+                                    source,
+                                    field_path,
+                                    true,
+                                    span,
+                                    origin,
+                                    depth + 1u32,
+                                );
+                        }
+                    }
+                }
+            },
+            op == RawPatOp.or_op => {
+                for k in 0usize..lo.as(usize) {
+                    let raw? = u.pattern_word(hi.as(usize) + k) else { break; }
+                    if PatId.new(raw) is child? do {
+                        if child.index() < pat.index() {
+                            self
+                                .clear_let_pattern_moves_rec(
+                                    rid,
+                                    child,
+                                    source,
+                                    field_path,
+                                    in_sum,
+                                    span,
+                                    origin,
+                                    depth + 1u32,
+                                );
+                        }
+                    }
+                }
+            },
+            op == RawPatOp.tuple or op == RawPatOp.record or op == RawPatOp.anon_record => {
+                var count = lo.as(usize);
+                var cursor = hi.as(usize);
+                if op == RawPatOp.record {
+                    count = u.pattern_word(cursor).unwrap_or(0u32).as(usize);
+                    cursor += 1usize;
+                }
+                for fi in 0usize..count {
+                    var fidx = fi.as(u32);
+                    if op == RawPatOp.anon_record {
+                        fidx = u.pattern_word(cursor).unwrap_or(fidx);
+                        cursor += 1usize;
+                    }
+                    let raw? = u.pattern_word(cursor) else { break; }
+                    cursor += 1usize;
+                    if PatId.new(raw) is child? do {
+                        if child.index() < pat.index() {
+                            let saved = field_path.len();
+                            if not in_sum {
+                                field_path.push(fidx);
+                            }
+                            self
+                                .clear_let_pattern_moves_rec(
+                                    rid,
+                                    child,
+                                    source,
+                                    field_path,
+                                    in_sum,
+                                    span,
+                                    origin,
+                                    depth + 1u32,
+                                );
+                            field_path.truncate(saved);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
     fn lower_assign_place(
         *self,
         rid: FlowRegionId,
         st: Store,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        self.lower_assign_place_with_drops(rid, st, null, span, inst)
+    }
+
+    fn lower_assign_place_with_drops(
+        *self,
+        rid: FlowRegionId,
+        st: Store,
+        drops_opt: ?InstList,
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
@@ -1567,6 +1743,10 @@ impl:aggregates FlowLowerer {
             let idx_inst = u.input(parts.inputs, 0usize).ok_or(DriverErr.CompilationFailed)!;
             let idx_v = self.lower_inst(rid, idx_inst)!;
             let rhs = self.lower_inst(rid, st.value)!;
+            self.clear_move_flag(rid, st.value, span, inst);
+            if drops_opt is drops? do {
+                self.emit_cleanup_drops(rid, drops)!;
+            }
             let stride = layout_elem_stride_bytes(self.layouts.*, self.fc.*, self.info.*, local_core);
             let vin = [slot, idx_v];
             let aux = [stride, 0u32];
@@ -1586,6 +1766,10 @@ impl:aggregates FlowLowerer {
         }
 
         let rhs = self.lower_inst(rid, st.value)!;
+        self.clear_move_flag(rid, st.value, span, inst);
+        if drops_opt is drops? do {
+            self.emit_cleanup_drops(rid, drops)!;
+        }
         var byte_off = 0i32;
         if st.path.len_usize() >= 2usize {
             let mode = self.unit.*.extra_slice().get(pos + 1usize).unwrap_or(0u32);
@@ -1603,6 +1787,7 @@ impl:aggregates FlowLowerer {
             }
         }
         self.emit_mem_store(rid, slot, rhs, vty, byte_off, false, span, inst);
+        self.set_place_drop_flags(rid, st.target.raw_u32(), st.path, span, inst);
         self.emit_const_unit(rid, span)
     }
 
@@ -1624,6 +1809,8 @@ impl:aggregates FlowLowerer {
 
         if not guarded and else_opt.is_none() and not pattern_is_refutable(u, pb.pat, 0u32) {
             self.match_pattern_rec(rid, pb.pat, src_val, src_term, null, span, inst, 0u32)!;
+            var fpath = Vec<u32>.new();
+            self.clear_let_pattern_moves_rec(rid, pb.pat, source, fpath.ref, false, span, inst, 0u32);
             return self.emit_const_unit(rid, span);
         }
 
@@ -1645,6 +1832,8 @@ impl:aggregates FlowLowerer {
         let final_ok = self.emit_mem_load(rid, matched_slot, 0i32, self.ty_u64.*, false, span, inst);
         let ok_rid = self.alloc_child_region(rid, .gamma);
         let fail_rid = self.alloc_child_region(rid, .gamma);
+        var fpath = Vec<u32>.new();
+        self.clear_let_pattern_moves_rec(ok_rid, pb.pat, source, fpath.ref, false, span, inst, 0u32);
         if else_opt is alt_inst? do {
             let _ = self.lower_inst(fail_rid, alt_inst)!;
         } else {

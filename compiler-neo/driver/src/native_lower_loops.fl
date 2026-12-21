@@ -847,6 +847,34 @@ impl:loops FlowLowerer {
                 }
             },
             .leaf(arm_body) => {
+                if not self.drop_cells.is_empty() {
+                    if self.unit.*.find_match_leaf_drop(arm_body) is leaf_drop? do {
+                        if leaf_drop.consumes_whole {
+                            self.clear_move_source_flag(rid, leaf_drop.scrutinee, span, origin);
+                        } else {
+                            for
+                                fi in leaf_drop
+                                    .consumed_fields
+                                    .start_usize()..leaf_drop.consumed_fields.end_usize()
+                            {
+                                let fidx = self.unit.*.match_leaf_words.get(fi).unwrap();
+                                let fpath = [fidx];
+                                self
+                                    .clear_move_source_flag_at(
+                                        rid,
+                                        leaf_drop.scrutinee,
+                                        fpath.as_slice(),
+                                        span,
+                                        origin,
+                                    );
+                            }
+                        }
+                        for bi in leaf_drop.bound_locals.start_usize()..leaf_drop.bound_locals.end_usize() {
+                            let lraw = self.unit.*.match_leaf_words.get(bi).unwrap();
+                            self.set_local_drop_flags(rid, lraw.as(usize), 1u64, span, origin);
+                        }
+                    }
+                }
                 let val = self.lower_inst(rid, arm_body)!;
                 if merge_slot is slot? do {
                     let vty = self.unit.*.ty_of(arm_body).unwrap_or(self.ty_u64.*);
@@ -1591,21 +1619,25 @@ impl:loops FlowLowerer {
         self.emit_const_unit(rid, span)
     }
 
-    fn lower_break_expr(
+    fn finish_break_expr(
         *self,
         rid: FlowRegionId,
         lv: Leave,
+        val_opt: ?FlowValId,
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> FlowValId {
         let u = self.unit.*;
         if self.find_active_loop_idx(lv.label) is target_idx? do {
             let target = self.loops.get(target_idx).unwrap();
-            if lv.result is rv? do {
-                let val = self.lower_inst(rid, rv)!;
+            if val_opt is val? do {
                 if target.result_slot is slot? do {
-                    let rty = u.ty_of(rv).unwrap_or(self.ty_u64.*);
+                    let rty = if lv.result is rv? do {
+                        u.ty_of(rv).unwrap_or(self.ty_u64.*)
+                    } else {
+                        self.ty_u64.*
+                    }
                     self.emit_mem_store(rid, slot, val, rty, 0i32, false, span, inst);
                 }
             }
@@ -1623,12 +1655,24 @@ impl:loops FlowLowerer {
             }
             return self.emit_const_unit(rid, span);
         }
+        self.emit_early_exit(rid, .break_loop, val_opt, ty, span, inst);
+        self.emit_const_unit(rid, span)
+    }
+
+    fn lower_break_expr(
+        *self,
+        rid: FlowRegionId,
+        lv: Leave,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
         var val_opt: ?FlowValId = null;
         if lv.result is rv? do {
             val_opt = self.lower_inst(rid, rv)!;
+            self.clear_move_flag(rid, rv, span, inst);
         }
-        self.emit_early_exit(rid, .break_loop, val_opt, ty, span, inst);
-        self.emit_const_unit(rid, span)
+        self.finish_break_expr(rid, lv, val_opt, ty, span, inst)
     }
 
     fn lower_continue_expr(
@@ -1660,6 +1704,22 @@ impl:loops FlowLowerer {
         self.emit_const_unit(rid, span)
     }
 
+    fn finish_return_expr(
+        *self,
+        rid: FlowRegionId,
+        val_opt_in: ?FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        var val_opt = val_opt_in;
+        if val_opt.is_none() and self.fc.*.pool.tag_of(self.fn_ret_term.*) == RawTermTag.error_qualified {
+            val_opt = self.emit_err_wrap_node(rid, null, 0u32, 0u32, self.fn_ret_ty.*, span, inst);
+        }
+        self.emit_restore_all_effect_scopes(rid, span, inst);
+        self.emit_early_exit(rid, .ret_val, val_opt, self.fn_ret_ty.*, span, inst);
+        self.emit_const_unit(rid, span)
+    }
+
     fn lower_return_expr(
         *self,
         rid: FlowRegionId,
@@ -1670,12 +1730,8 @@ impl:loops FlowLowerer {
         var val_opt: ?FlowValId = null;
         if maybe_val is rv? do {
             val_opt = self.lower_inst(rid, rv)!;
+            self.clear_move_flag(rid, rv, span, inst);
         }
-        if val_opt.is_none() and self.fc.*.pool.tag_of(self.fn_ret_term.*) == RawTermTag.error_qualified {
-            val_opt = self.emit_err_wrap_node(rid, null, 0u32, 0u32, self.fn_ret_ty.*, span, inst);
-        }
-        self.emit_restore_all_effect_scopes(rid, span, inst);
-        self.emit_early_exit(rid, .ret_val, val_opt, self.fn_ret_ty.*, span, inst);
-        self.emit_const_unit(rid, span)
+        self.finish_return_expr(rid, val_opt, span, inst)
     }
 }
