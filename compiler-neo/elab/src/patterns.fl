@@ -29,7 +29,17 @@ struct PatternDomains {
     variants: Vec<VariantDomain> = Vec<VariantDomain>.new(),
     errors: ErrorRows = ErrorRows {},
     direct_view_tags: bool = false,
+    mutable: bool = false,
 }
+
+struct MultiErrorCatchAll {
+    row: TypeRef,
+    err_node: HirNodeId,
+    bind_node: HirNodeId,
+    guard: ?HirNodeId,
+}
+
+derive Copy, Clone for MultiErrorCatchAll;
 
 struct ErrorRows {
     ids: Vec<PatId> = Vec<PatId>.new(),
@@ -100,9 +110,9 @@ fn module_path_matches(mod_path: str, prefix: str, same_pkg: bool) -> bool {
 }
 
 impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn pattern_slot(*self, name: SymId, subject: TypeRef) -> !ElabErr LocalIdx {
+    fn pattern_slot(*self, name: SymId, subject: TypeRef, .mutable: bool = false) -> !ElabErr LocalIdx {
         let scope? = self.alternatives.* else {
-            let slot = self.declare(name, subject, false, false)!;
+            let slot = self.declare(name, subject, mutable, false)!;
             if self.observing_pattern.* {
                 self.observed_slots.push(slot);
             }
@@ -475,12 +485,21 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             if self.input.hir.*.pat_tag(pp).unwrap() == .nf_pat {
                 let applied = self.local_type(type_node, .pattern_owner = true)!;
                 return error ElabErr.TypeMismatch while applied != tags;
-            } else {
-                let prefix_ty? = self.resolve_pattern_type(type_node)! else {
-                    return error ElabErr.InvalidPattern;
-                }
+            } else if self.resolve_pattern_type(type_node)! is prefix_ty? do {
                 return error ElabErr.TypeMismatch while self.nominal(prefix_ty.core)
                     != self.nominal(tags.core);
+            } else {
+                var matched_name = false;
+                if self.input.hir.*.pat_tag(pp) == .binding {
+                    if pnode.name is pname? do {
+                        if self.nominal(tags.core) is tdecl? do {
+                            if fc.metadata(tdecl) is tmeta! do {
+                                matched_name = tmeta.name == pname;
+                            }
+                        }
+                    }
+                }
+                return error ElabErr.InvalidPattern while not matched_name;
             }
         }
 
@@ -806,6 +825,22 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             let matched_key? = unique else { return false; }
                             return matched_key == selected.key;
                         }
+                    } else if head_tag == .binding {
+                        if owner.name is pname? do {
+                            var unique: ?TermId = null;
+                            for i in 2usize..fc.pool.extra_slice(selected.row.core).len_usize() {
+                                let key = self.signature_term(selected.row.core, i)!;
+                                let member_decl? = self.nominal(key) else { continue; }
+                                let meta = fc.metadata(member_decl)! {
+                                    _ => continue,
+                                }
+                                continue while meta.name != pname;
+                                return error ElabErr.Ambiguous while unique.is_some();
+                                unique = key;
+                            }
+                            let matched_key? = unique else { return false; }
+                            return matched_key == selected.key;
+                        }
                     }
                 }
             }
@@ -831,6 +866,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let selected = expr_errors.ErrorCase { row: subject, key: label }
             continue while not self.error_member_accepted(child, selected, 0u32)!;
             if not alternatives.is_empty() {
+                if borrowed.is_some() and end > start {
+                    return error self
+                        .reject(
+                            .InvalidPattern,
+                            luna_base.diag_codes.E2236,
+                            "cannot borrow a multi-error catch-all union in place; match specific error types or dereference the scrutinee",
+                        );
+                }
                 self.alternatives.* = Alternatives { start: start, end: end }
             }
             let payload = self.component(subject, label);
@@ -1266,8 +1309,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let decl = self.nominal(subject.core);
         if named {
             let head = self.child(node, 0usize)!;
-            let name = self.node(head).name.ok_or(ElabErr.InvalidPattern)!;
-            let requested = sigs.reference(fc, self.input.*, head, name).ok_or(ElabErr.UnknownName)!;
+            let requested = if self.resolve_pattern_type(head)! is resolved? do {
+                self.nominal(resolved.core).ok_or(ElabErr.InvalidPattern)!
+            } else {
+                let name = self.node(head).name.ok_or(ElabErr.InvalidPattern)!;
+                sigs.reference(fc, self.input.*, head, name).ok_or(ElabErr.UnknownName)!
+            }
             return error ElabErr.TypeMismatch while decl != requested;
         }
 
@@ -1325,7 +1372,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let text =
             fc.strings.get(literal.token.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.InvalidPattern)!;
         if literal.name is name? do {
-            let suffix = sigs.primitive(fc.strings.get(name).unwrap()).ok_or(ElabErr.InvalidPattern)!;
+            let suffix =
+                infra_scopes
+                    .integer_or_primitive(fc, fc.strings.get(name).unwrap())
+                    .ok_or(ElabErr.InvalidPattern)!;
             return error ElabErr.TypeMismatch while suffix != shape.core;
         }
 
@@ -2381,7 +2431,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .wild => self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span),
             .binding or .as_bind => {
                 let name? = n.name else { return error ElabErr.InvalidPattern; }
-                let slot = self.pattern_slot(name, subject)!;
+                let slot = self.pattern_slot(name, subject, .mutable = domains.mutable.*)!;
                 let inner = if n.children.is_empty() {
                     self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span)
                 } else {
@@ -2425,11 +2475,22 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .list_pat => self.list_pattern(n, subject, domains)!,
             .struct_pat => self.record_pattern(n, subject, false, domains)!,
             .app_struct => {
-                let head = self.node(self.child(n, 0usize)!);
+                let head_id = self.child(n, 0usize)!;
+                let head = self.node(head_id);
                 let .pattern(p) = head.element else { return error ElabErr.InvalidPattern; }
+                let head_tag = self.input.hir.*.pat_tag(p).unwrap();
 
-                if self.input.hir.*.pat_tag(p) == .binding {
+                if head_tag == .binding {
                     return self.record_pattern(n, subject, true, domains);
+                }
+                if head_tag == .projection {
+                    if self.resolve_pattern_type(head_id)! is resolved? do {
+                        if self.nominal(resolved.core) is resolved_decl? do {
+                            if not self.is_enum_decl(resolved_decl) {
+                                return self.record_pattern(n, subject, true, domains);
+                            }
+                        }
+                    }
                 }
 
                 self.variant_pattern(id, n, kind, subject, domains)!
@@ -2482,8 +2543,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         pattern: HirNodeId,
         value: ExprId,
         otherwise: ?ExprId,
+        .mutable: bool = false,
     ) -> !ElabErr ExprId {
-        var domains = PatternDomains { direct_view_tags: true }
+        var domains = PatternDomains { direct_view_tags: true, mutable: mutable }
         let p = self.pattern(pattern, self.value_type(value), domains.ref)!;
         let items = [BodyOperand.expr(value), BodyOperand.absent, BodyOperand.word(encoded(otherwise))];
         self
@@ -2728,12 +2790,261 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
+    -- Recognize a non-borrowed multi-error catch-all binding (`error e` or
+    -- `error e if guard`) on `![E1, E2, ...] T` so arm-level elaboration can
+    -- specialize one arm per member with `e: E_i` instead of unifying `E1 == E2`.
+    -- Borrowed `*![E1, E2] T` is intentionally excluded so `error_row_pattern`
+    -- keeps rejecting in-place catch-all union borrows with `E2236`.
+    fn multi_error_catch_all(*self, pat_id: HirNodeId, subject: TypeRef) -> ?MultiErrorCatchAll {
+        return null while self.pointee(subject).is_some();
+        let row = self.value_operand(subject)?;
+        return null while fc.pool.tag_of(row.core) != RawTermTag.error_qualified
+            or fc.pool.extra_slice(row.core).len_usize() <= 3usize;
+        var cur = pat_id;
+        var guard: ?HirNodeId = null;
+        let node = self.node(cur);
+        let .pattern(p0) = node.element else { return null; }
+        if self.input.hir.*.pat_tag(p0) == .guard_pat {
+            guard = self.child(node, 1usize)! {
+                _ => return null,
+            }
+            cur = self.child(node, 0usize)! {
+                _ => return null,
+            }
+        }
+        let err_node = self.node(cur);
+        let .pattern(pe) = err_node.element else { return null; }
+        return null while self.input.hir.*.pat_tag(pe) != .err_err;
+        let child_id = self.child(err_node, 0usize)! {
+            _ => return null,
+        }
+        let child = self.node(child_id);
+        let .pattern(pc) = child.element else { return null; }
+        return null while self.input.hir.*.pat_tag(pc) != .binding or not child.children.is_empty();
+        MultiErrorCatchAll { row: row, err_node: cur, bind_node: child_id, guard: guard }
+    }
+
+    fn multi_error_member_pattern(
+        *self,
+        pat_id: HirNodeId,
+        catch_all: MultiErrorCatchAll,
+        label: TermId,
+        domains: *PatternDomains,
+        observing: bool,
+    ) -> !ElabErr PatId {
+        let payload = self.component(catch_all.row, label);
+        let previous = self.observing_pattern.*;
+        self.observing_pattern.* = observing;
+        let inner_res = self.pattern(catch_all.bind_node, payload, domains);
+        self.observing_pattern.* = previous;
+        let inner = inner_res!;
+        let wrapped =
+            self
+                .result_pattern(
+                    self.node(catch_all.err_node),
+                    catch_all.row.core,
+                    inner,
+                    label.raw_u32(),
+                    domains,
+                );
+        if catch_all.guard is guard_id? do {
+            let cond = self.check(guard_id, ty(TermId.ty_bool))!;
+            return self
+                .unit
+                .*
+                .body
+                .push_pattern(
+                    RawPatOp.guard,
+                    pack2(wrapped.raw_u32(), cond.raw_u32()),
+                    .span = self.node(pat_id).span,
+                );
+        }
+        wrapped
+    }
+
+    fn pattern_if_multi_error(
+        *self,
+        n: HirNode,
+        value: ExprId,
+        pat_id: HirNodeId,
+        catch_all: MultiErrorCatchAll,
+        yes_id: HirNodeId,
+        want: ?TypeRef,
+        exit: ?LocalIdx,
+    ) -> !ElabErr ExprId {
+        let has_else = exit.is_none() and n.children.len == 4u32;
+        let two = exit.is_some() or n.children.len == 4u32;
+        let count = fc.pool.extra_slice(catch_all.row.core).len_usize();
+        let mark = self.unit.*.slots.len();
+        var domains = PatternDomains {}
+        var arms = Vec<MatchArm>.new();
+
+        if has_else and want.is_none() {
+            let else_id = self.child(n, 3usize)!;
+            let yes_null = self.is_null_branch(yes_id);
+            let no_null = self.is_null_branch(else_id);
+            if yes_null and not no_null {
+                let no_raw = self.check(else_id, null)!;
+                let b = self.value_operand(self.value_type(no_raw)).ok_or(ElabErr.InvalidType)!;
+                let opt_ty: ?TypeRef = if b.core != TermId.ty_noreturn { self.optional_of(b) } else { null }
+                let no_val = if opt_ty is target? do {
+                    self.coerce(self.node(else_id), no_raw, target)!
+                } else {
+                    no_raw
+                }
+                for j in 2usize..count {
+                    let label = self.signature_term(catch_all.row.core, j)!;
+                    let p = self.multi_error_member_pattern(pat_id, catch_all, label, domains.ref, false)!;
+                    let yes_val = self.check(yes_id, opt_ty)!;
+                    self.unit.*.slots.truncate(mark);
+                    arms.push(MatchArm { pattern: p, body: yes_val });
+                }
+                let out = self.joined(arms.get(0usize).unwrap().body, no_val)!;
+                let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+                arms.push(MatchArm { pattern: wild, body: no_val });
+                return self
+                    .finish_match(
+                        n,
+                        value,
+                        arms.as_slice(),
+                        domains.variants.as_slice(),
+                        out,
+                        false,
+                        .error_domains = domains.errors.view(),
+                    );
+            }
+            if not yes_null and no_null {
+                var target_yes: ?TypeRef = null;
+                for j in 2usize..count {
+                    let label = self.signature_term(catch_all.row.core, j)!;
+                    let p = self.multi_error_member_pattern(pat_id, catch_all, label, domains.ref, false)!;
+                    let yes_raw = self.check(yes_id, target_yes)!;
+                    self.unit.*.slots.truncate(mark);
+                    let a = self.value_operand(self.value_type(yes_raw)).ok_or(ElabErr.InvalidType)!;
+                    if target_yes.is_none() and a.core != TermId.ty_noreturn {
+                        target_yes = self.value_type(yes_raw);
+                    }
+                    arms.push(MatchArm { pattern: p, body: yes_raw });
+                }
+                let opt_ty: ?TypeRef = if target_yes is known? do {
+                    let a = self.value_operand(known).ok_or(ElabErr.InvalidType)!;
+                    if a.core != TermId.ty_noreturn { self.optional_of(a) } else { null }
+                } else {
+                    null
+                }
+                if opt_ty is lifted? do {
+                    for k in 0usize..arms.len() {
+                        var arm = arms.get(k).unwrap();
+                        arm.body = self.coerce(self.node(yes_id), arm.body, lifted)!;
+                        arms.set(k, arm);
+                    }
+                }
+                let no_val = self.check(else_id, opt_ty)!;
+                var first_typed = arms.get(0usize).unwrap().body;
+                for k in 0usize..arms.len() {
+                    let body = arms.get(k).unwrap().body;
+                    if self.value_type(body).core != TermId.ty_noreturn {
+                        first_typed = body;
+                        break;
+                    }
+                }
+                let out = self.joined(first_typed, no_val)!;
+                let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+                arms.push(MatchArm { pattern: wild, body: no_val });
+                return self
+                    .finish_match(
+                        n,
+                        value,
+                        arms.as_slice(),
+                        domains.variants.as_slice(),
+                        out,
+                        false,
+                        .error_domains = domains.errors.view(),
+                    );
+            }
+        }
+
+        var expected = if two { want } else { null }
+        var first_typed: ?ExprId = null;
+        for j in 2usize..count {
+            let label = self.signature_term(catch_all.row.core, j)!;
+            let p = self.multi_error_member_pattern(pat_id, catch_all, label, domains.ref, false)!;
+            let yes_val = self.check(yes_id, expected)!;
+            self.unit.*.slots.truncate(mark);
+            let yt = self.value_type(yes_val);
+            if first_typed.is_none() and yt.core != TermId.ty_noreturn {
+                first_typed = yes_val;
+                if two and expected.is_none() {
+                    expected = yt;
+                }
+            }
+            arms.push(MatchArm { pattern: p, body: yes_val });
+        }
+        var rep_yes = first_typed.unwrap_or(arms.get(0usize).unwrap().body);
+        var no = if exit is label? do {
+            self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.ty_noreturn))
+        } else if n.children.len == 4u32 {
+            var other = want;
+            let a = self.value_type(rep_yes);
+            if other.is_none() and a.core != TermId.ty_noreturn {
+                other = a;
+            }
+            self.check(self.child(n, 3usize)!, other)!
+        } else {
+            self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
+        }
+        if has_else {
+            let x = self.value_operand(self.value_type(rep_yes)).ok_or(ElabErr.InvalidType)!;
+            let y = self.value_operand(self.value_type(no)).ok_or(ElabErr.InvalidType)!;
+            if x != y and x.core != TermId.ty_noreturn and y.core != TermId.ty_noreturn {
+                if fc.pool.tag_of(x.core) == RawTermTag.optional and self.operand_type(x) == y {
+                    no = self.coerce(n, no, x)!;
+                } else if fc.pool.tag_of(y.core) == RawTermTag.optional and self.operand_type(y) == x {
+                    for k in 0usize..arms.len() {
+                        var arm = arms.get(k).unwrap();
+                        arm.body = self.coerce(n, arm.body, y)!;
+                        arms.set(k, arm);
+                    }
+                    rep_yes = arms.get(0usize).unwrap().body;
+                    for k in 0usize..arms.len() {
+                        let body = arms.get(k).unwrap().body;
+                        if self.value_type(body).core != TermId.ty_noreturn {
+                            rep_yes = body;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if not two {
+            for k in 0usize..arms.len() {
+                let _ = self.joined(arms.get(k).unwrap().body, no)!;
+            }
+        }
+        let out = self.joined(rep_yes, no)!;
+        let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+        arms.push(MatchArm { pattern: wild, body: no });
+        self
+            .finish_match(
+                n,
+                value,
+                arms.as_slice(),
+                domains.variants.as_slice(),
+                out,
+                false,
+                .error_domains = domains.errors.view(),
+            )
+    }
+
     -- Pattern selection observes a delivered value. Route any
     -- computation once, before evaluating a candidate or its guard.
     fn pattern_if(*self, n: HirNode, want: ?TypeRef, .exit: ?LocalIdx = null) -> !ElabErr ExprId {
         let value = self.check(self.child(n, 0usize)!, null, .deliver_value = true)!;
         let pat_id = self.child(n, 1usize)!;
         let yes_id = self.child(n, 2usize)!;
+        if self.multi_error_catch_all(pat_id, self.value_type(value)) is catch_all? do {
+            return self.pattern_if_multi_error(n, value, pat_id, catch_all, yes_id, want, exit);
+        }
         let has_else = exit.is_none() and n.children.len == 4u32;
 
         if has_else and want.is_none() {
@@ -2982,13 +3293,23 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var domains = PatternDomains {}
 
         if tag == .matches_expr {
-            let p = self.pattern(self.child(n, 1usize)!, subject, domains.ref)!;
-            self.unit.*.slots.truncate(mark);
-
-            let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+            let pat_id = self.child(n, 1usize)!;
             let yes = self.emit(n, RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
             let no = self.emit(n, RawOp.lit_bool, 0u64, ty(TermId.ty_bool));
-            arms.push(MatchArm { pattern: p, body: yes });
+            if self.multi_error_catch_all(pat_id, subject) is catch_all? do {
+                for j in 2usize..fc.pool.extra_slice(catch_all.row.core).len_usize() {
+                    let label = self.signature_term(catch_all.row.core, j)!;
+                    let p = self.multi_error_member_pattern(pat_id, catch_all, label, domains.ref, false)!;
+                    self.unit.*.slots.truncate(mark);
+                    arms.push(MatchArm { pattern: p, body: yes });
+                }
+            } else {
+                let p = self.pattern(pat_id, subject, domains.ref)!;
+                self.unit.*.slots.truncate(mark);
+                arms.push(MatchArm { pattern: p, body: yes });
+            }
+
+            let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
             arms.push(MatchArm { pattern: wild, body: no });
 
             return self
@@ -3018,12 +3339,58 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         for i in 1usize..n.children.len_usize() {
             let arm = self.node(self.child(n, i)!);
             let pattern_id = self.child(arm, 0usize)!;
+            let value_id = self.child(arm, 1usize)!;
+            if self.multi_error_catch_all(pattern_id, subject) is catch_all? do {
+                for j in 2usize..fc.pool.extra_slice(catch_all.row.core).len_usize() {
+                    let label = self.signature_term(catch_all.row.core, j)!;
+                    let p =
+                        self
+                            .multi_error_member_pattern(
+                                pattern_id,
+                                catch_all,
+                                label,
+                                domains.ref,
+                                observing,
+                            )!;
+                    if has_null_arm and result.is_none() and self.is_null_arm_expr(value_id) {
+                        pending_nulls.push((arms.len(), value_id));
+                        arms.push(MatchArm { pattern: p, body: value });
+                        self.unit.*.slots.truncate(mark);
+                        continue;
+                    }
+                    var body = if effect_bound {
+                        infra_contracts.effect_word(self, value_id, 0u32)!
+                    } else {
+                        self.check(value_id, result)!
+                    }
+                    let t = self.value_type(body);
+
+                    if result.is_none() and t.core != TermId.ty_noreturn {
+                        let peeled = self.value_operand(t).unwrap_or(t);
+                        if has_null_arm and fc.pool.tag_of(peeled.core) != RawTermTag.optional {
+                            let lifted =
+                                TypeRef
+                                    .with_env(
+                                        fc.pool.alloc_term(RawTermTag.optional, peeled.core.raw_u32()),
+                                        peeled.env,
+                                    );
+                            body = self.coerce(n, body, lifted)!;
+                            result = lifted;
+                        } else {
+                            result = t;
+                        }
+                    }
+
+                    arms.push(MatchArm { pattern: p, body: body });
+                    self.unit.*.slots.truncate(mark);
+                }
+                continue;
+            }
             let previous = self.observing_pattern.*;
             self.observing_pattern.* = observing;
             let checked = self.pattern(pattern_id, subject, domains.ref);
             self.observing_pattern.* = previous;
             let p = checked!;
-            let value_id = self.child(arm, 1usize)!;
             if has_null_arm and result.is_none() and self.is_null_arm_expr(value_id) {
                 pending_nulls.push((arms.len(), value_id));
                 arms.push(MatchArm { pattern: p, body: value });
@@ -4265,4 +4632,90 @@ test pattern_if_joins_unannotated_optional_and_null_branches {
                 defs,
             );
     std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test multi_error_catch_all_specializes_per_member_and_keeps_borrowed_rejected {
+    var code = 0u16;
+    let defs =
+        "enum ErrA { A1 } enum ErrB { B1 } "
+        "fn work() -> ![ErrA, ErrB] u32 { 1u32 } ";
+
+    let match_ok =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> ![ErrA, ErrB] u32 {{ "
+                "work() match {{ v! => v, error e => return error e, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(match_ok.as_str(), code.ref)! {
+        err => std.panic.panic("multi-error match catch-all failed {} {}", code, err'tag_name),
+    }
+
+    let if_ok =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> ![ErrA, ErrB] u32 {{ "
+                "let r = work(); if r is error e do {{ return error e; }} 0u32 }}",
+                defs,
+            );
+    let _ = expr_tests.program(if_ok.as_str(), code.ref)! {
+        err => std.panic.panic("multi-error if-is catch-all failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: borrowed `*![ErrA, ErrB] u32` catch-all must STILL reject with E2236.
+    code = 0u16;
+    let bad_borrow =
+        std
+            .fmt
+            .format(
+                "{}fn run(p: *![ErrA, ErrB] u32) -> u32 {{ "
+                "p match {{ _! => 1u32, error e => 0u32, }} }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad_borrow.as_str(), code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2236.number);
+}
+
+test arbitrary_width_integer_literal_patterns_and_var_pattern_mutability {
+    var code = 0u16;
+    let prims = "pub typealias u3 = .u3'builtin; pub typealias u4 = .u4'builtin; ";
+    let u3_ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(x: u3) -> u32 {{ x match {{ 0u3 => 1u32, 7u3 => 2u32, _ => 0u32, }} }}",
+                prims,
+            );
+    let _ = expr_tests.program(u3_ok.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("u3 literal pattern failed {} {}", code, err'tag_name),
+    }
+    let u3_bad =
+        std.fmt.format("{}fn run(x: u4) -> u32 {{ x match {{ 0u3 => 1u32, _ => 0u32, }} }}", prims);
+    std
+        .panic
+        .assert(
+            expr_tests.program(u3_bad.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    let var_ok = "fn run(opt: ?u32) -> u32 { var v? = opt else { return 0u32; } v = v + 1u32; v }";
+    let _ = expr_tests.program(var_ok, code.ref)! {
+        err => std.panic.panic("var pattern else mutability failed {} {}", code, err'tag_name),
+    }
+    code = 0u16;
+    let let_bad = "fn run(opt: ?u32) -> u32 { let v? = opt else { return 0u32; } v = v + 1u32; v }";
+    std.panic.assert(expr_tests.program(let_bad, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2261.number);
+}
+
+test module_qualified_record_pattern_destructures_struct {
+    var code = 0u16;
+    let ok =
+        "mod inner { pub struct Pair { pub a: u32, pub b: u32, } } "
+        "fn run(p: inner.Pair) -> u32 { let inner.Pair { a, b } = p; a + b }";
+    let _ = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("module-qualified record pattern failed {} {}", code, err'tag_name),
+    }
 }

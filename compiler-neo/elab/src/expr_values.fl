@@ -228,6 +228,9 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return value;
         }
         if fc.pool.sort(sig) == .ty {
+            if input.for_decl(d) is file? do {
+                return error ElabErr.InvalidDeclaration while file.owner(d).unwrap().item_tag == .const_def;
+            }
             var binder = Binder.open(fc, input, self.source_owner())!;
             binder.evidence = self.unit.*;
             let term = binder.ref.named(d)! {
@@ -599,12 +602,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return Vec<TypeRef>.new() while self.field_defaults.is_empty();
         let (instance, _) = self.field_defaults.get(self.field_defaults.len() - 1usize).unwrap();
         return Vec<TypeRef>.new() while self.nominal(instance.core) != decl;
-        let args = self.nominal_arguments(instance)!;
         var values = Vec<TypeRef>.new();
-        for i in 0usize..args.len() {
-            let t = args.get(i).unwrap();
-            if fc.pool.sort(t.core) != .runtime_val {
-                values.push(t);
+        let core = instance.core;
+        if fc.pool.tag_of(core) == RawTermTag.nominal {
+            let count = fc.pool.extra_word(core, 1usize).unwrap().as(usize);
+            for i in 0usize..count {
+                let child = self.signature_term(core, i + 2usize)!;
+                values.push(TypeRef.with_env(child, instance.env));
             }
         }
         values
@@ -1297,4 +1301,28 @@ test struct_and_record_field_shorthand_binds_matching_names {
         "struct Rgb8 { r: u8, g: u8, b: u8, } "
         "fn make(r: u8, g: u8, b: u8) -> Rgb8 { Rgb8 { r, r: 0u8, g, b } }";
     std.panic.assert(expr_tests.program(dup, code.ref).is_err());
+}
+
+test generic_field_default_with_quote_param_preserves_runtime_arg {
+    var code = 0u16;
+    let ok =
+        "struct Alloc {} "
+        "static GLOBAL: Alloc = Alloc {} "
+        "struct Bag where T: Type, .A: Type = Alloc, quote .alloc: lift *A = GLOBAL.ref { n: u32, } "
+        "impl Bag<T, .A = A, .alloc = alloc> where T: Type, A: Type, quote alloc: lift *A { "
+        "    fn empty() -> Self { Self { n: 0u32 } } "
+        "} "
+        "struct Response where .A: Type = Alloc, quote .alloc: lift *A = GLOBAL.ref { "
+        "    code: i32, "
+        "    bag: Bag<u32, .A = A, .alloc = alloc> = Bag<u32, .A = A, .alloc = alloc>.empty(), "
+        "} "
+        "fn make() -> u32 { "
+        "    let r0 = Response { code: 0i32 }; "
+        "    let a = Alloc {}; "
+        "    let r1 = Response<.A = Alloc, .alloc = a.ref> { code: 1i32 }; "
+        "    r0.bag.n + r1.bag.n "
+        "}";
+    let _ = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("quote-param struct field default failed {} {}", code, err'tag_name),
+    }
 }

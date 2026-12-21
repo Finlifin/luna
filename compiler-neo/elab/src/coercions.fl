@@ -402,6 +402,15 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if actual.env == target.env and fc.pool.callback_base(actual.core) == target.core {
             return e;
         }
+        if self.pointee(actual) is ap? do {
+            if self.pointee(target) is tp? do {
+                if self.value_operand(ap) is ap_base? do {
+                    if ap_base != ap and self.value_operand(tp) == tp and ap_base == tp {
+                        return e;
+                    }
+                }
+            }
+        }
         if
             actual.env == target.env
                 and fc.pool.tag_of(actual.core) == RawTermTag.contextual_code
@@ -1095,4 +1104,28 @@ test open_comptime_call_coercion_peels_matching_pointer_wrappers_in_inline_loops
             );
     std.panic.assert(expr_tests.program(bad_depth.as_str(), code.ref, .builtin_protocols = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+}
+
+test pointer_to_reachability_refined_pointee_widens_to_plain_pointer {
+    var code = 0u16;
+    let defs =
+        "struct Slice { n: u32, } "
+        "struct Buf { n: u32, } "
+        "impl Buf { fn as_slice(*self) -> &self Slice { Slice { n: self.n.* } } } "
+        "fn accept(p: *Slice) -> u32 { p.n.* } ";
+    let ok = std.fmt.format("{}fn run(b: *Buf) -> u32 {{ let s = b.as_slice(); accept(s.ref) }}", defs);
+    let _ = expr_tests.program(ok.as_str(), code.ref)! {
+        err => std.panic.panic("pointer reachability widening failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: plain `*Slice` must NOT narrow to `*&b Slice`.
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn need(b: *Buf, p: *&b Slice) -> u32 {{ p.n.* }} "
+                "fn run(b: *Buf, plain: *Slice) -> u32 {{ need(b, plain) }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }

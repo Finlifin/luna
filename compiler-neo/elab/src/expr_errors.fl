@@ -887,15 +887,30 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let path_tag = self.input.hir.*.pat_tag(head).unwrap();
         if path_tag == .binding {
             let name = owner.name.ok_or(ElabErr.InvalidPattern)!;
-            let decl = sigs.reference(fc, self.input.*, path, name).ok_or(ElabErr.UnknownName)!;
-            var unique: ?TermId = null;
-            for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
-                let key = self.signature_term(row.core, i)!;
-                continue while self.nominal(key) != decl;
-                return error ElabErr.Ambiguous while unique.is_some();
-                unique = key;
+            if sigs.reference(fc, self.input.*, path, name) is decl? do {
+                var unique: ?TermId = null;
+                for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+                    let key = self.signature_term(row.core, i)!;
+                    continue while self.nominal(key) != decl;
+                    return error ElabErr.Ambiguous while unique.is_some();
+                    unique = key;
+                }
+                return unique while unique.is_some();
+            } else {
+                var unique: ?TermId = null;
+                for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+                    let key = self.signature_term(row.core, i)!;
+                    let member_decl? = self.nominal(key) else { continue; }
+                    let meta = fc.metadata(member_decl)! {
+                        _ => continue,
+                    }
+                    continue while meta.name != name;
+                    return error ElabErr.Ambiguous while unique.is_some();
+                    unique = key;
+                }
+                return unique while unique.is_some();
+                return error ElabErr.UnknownName;
             }
-            return unique while unique.is_some();
         }
         if path_tag == .projection {
             if self.resolve_pattern_type(path)! is resolved_ty? do {
@@ -938,6 +953,22 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let owner = self.error_head(id, selected.row)!;
         owner.is_none() or owner == selected.key
+    }
+
+    fn is_per_member_binding_pattern(*self, id: HirNodeId) -> bool {
+        let n = self.node(id);
+        let .pattern(p) = n.element else { return false; }
+        let kind = self.input.hir.*.pat_tag(p).unwrap();
+        return true while kind == .binding and n.children.is_empty();
+        if kind == .guard_pat {
+            let inner_id = self.child(n, 0usize)! {
+                _ => return false,
+            }
+            let inner = self.node(inner_id);
+            let .pattern(ip) = inner.element else { return false; }
+            return self.input.hir.*.pat_tag(ip) == .binding and inner.children.is_empty();
+        }
+        false
     }
 
     -- Rebind the same local slots across all plans for this arm. Thus a
@@ -1181,7 +1212,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let arm = self.node(indices[j].*);
                 let root = self.child(arm, 0usize)!;
                 continue while not self.accepts_pattern(root, selected, 0u32)!;
-                let p = if bindings.get(j).unwrap() is range? do {
+                let p = if self.is_per_member_binding_pattern(root) {
+                    self.pattern(root, member, member_domains.ref, .selected = selected)!
+                } else if bindings.get(j).unwrap() is range? do {
                     for k in range.start..range.end {
                         self.unit.*.slots.push(exports.get(k).unwrap());
                     }
@@ -1379,7 +1412,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let arm = self.node(indices.get(j).unwrap());
                 let root = self.child(arm, 0usize)!;
                 continue while not self.accepts_pattern(root, selected, 0u32)!;
-                let p = if bindings.get(j).unwrap() is range? do {
+                let p = if self.is_per_member_binding_pattern(root) {
+                    self.pattern(root, member, domains.ref, .selected = selected)!
+                } else if bindings.get(j).unwrap() is range? do {
                     for k in range.start..range.end {
                         self.unit.*.slots.push(exports.get(k).unwrap());
                     }
@@ -2102,5 +2137,23 @@ test inline_if_allocator_identity_collapses_deferred_error_row {
         "}";
     let _ = expr_tests.program(ok, code.ref, .builtin_protocols = true, .load_bindings = true)! {
         err => std.panic.panic("inline if DecideAllocErr collapse failed {} {}", code, err'tag_name),
+    }
+}
+
+test multi_error_handler_bare_binding_specializes_per_member {
+    var code = 0u16;
+    let defs =
+        "enum AllocErr { OutOfMemory } enum LayoutErr { UnsizedType, Cycle } "
+        "fn work() -> ![AllocErr, LayoutErr] u32 { 1u32 } ";
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> ![AllocErr, LayoutErr] u32 {{ "
+                "work()! {{ .UnsizedType => 0u32, e => return error e, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok.as_str(), code.ref)! {
+        err => std.panic.panic("multi-error handler bare binding failed {} {}", code, err'tag_name),
     }
 }

@@ -170,7 +170,7 @@ fn project_method(
 
     for i in 0usize..inputs.len() {
         return failed() while inputs[i].*.has_runtime_env();
-        words.push(inputs[i].core.*.raw_u32());
+        words.push(inputs[i].*.core.raw_u32());
     }
     .ready(ComptimeVal.from_term_id(pool.intern(luna_pool.RawTermTag.val_fn, 0u32, words.as_slice())))
 }

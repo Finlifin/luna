@@ -540,7 +540,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             return self.emit(n, RawOp.let_op, pack2(idx.raw_u32(), value.raw_u32()), void_ty);
         }
-        self.bind_pattern(n, pattern, value, otherwise)
+        self.bind_pattern(n, pattern, value, otherwise, .mutable = tag == .var_stmt)
     }
 
     fn is_null_branch(*self, id: HirNodeId) -> bool {

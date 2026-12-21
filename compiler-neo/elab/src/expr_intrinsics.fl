@@ -579,7 +579,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let subject = source!;
         let selector = if name { 12u8 } else { 11u8 }
         let data = luna_body_ir.pack_sub(selector, subject.raw_u32());
-        let call = self.emit(n, RawOp.reflect_unary, data, ty(out))!;
+        let call = self.emit(n, RawOp.reflect_unary, data, ty(out));
         if self.phase() == .runtime_phase { self.fold_call(n, call, mark) } else { call }
     }
 
@@ -781,7 +781,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.staging.* = before;
         let packet = self.argument_tuple(n, Slice<ExprId>.empty(), args.as_slice())!;
         let data = luna_body_ir.pack_sub(RawOp.ABI_FN_TYPE, packet.raw_u32());
-        let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_type))!;
+        let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_type));
         return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
         call
     }
@@ -926,7 +926,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 self.staging.* = before;
                 let value = source!;
                 let data = luna_body_ir.pack_sub(RawOp.REFLECT_CALLABLE, value.raw_u32());
-                let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_object))!;
+                let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_object));
                 return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
                 return call;
             },
@@ -947,7 +947,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 self.staging.* = before;
                 let value = source!;
                 let data = luna_body_ir.pack_sub(RawOp.VALUE_TYPE, value.raw_u32());
-                let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_type))!;
+                let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_type));
                 return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
                 return call;
             },
@@ -969,7 +969,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 self.staging.* = before;
                 let value = source!;
                 let data = luna_body_ir.pack_sub(RawOp.BOUNDED_STACK_BYTES, value.raw_u32());
-                let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_opt_usize))!;
+                let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_opt_usize));
                 return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
                 return call;
             },
@@ -1018,7 +1018,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             let mark = self.unit.*.body.checkpoint();
             let src = self.check(self.child(n, 1usize)!, ty(TermId.ty_integer))!;
             let data = luna_body_ir.pack_sub(6u8, src.raw_u32());
-            let value = self.emit(n, RawOp.unary_conv, data, ty(target))!;
+            let value = self.emit(n, RawOp.unary_conv, data, ty(target));
             return self.fold_call(n, value, mark) while self.phase() == .runtime_phase;
             return value;
         }
@@ -1041,8 +1041,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
             let mark = self.unit.*.body.checkpoint();
             let message = self.check(self.child(n, 1usize)!, ty(TermId.ty_str))!;
-            let call =
-                self.emit(n, RawOp.compile_error, message.raw_u32().as(u64), ty(TermId.ty_noreturn))!;
+            let call = self.emit(n, RawOp.compile_error, message.raw_u32().as(u64), ty(TermId.ty_noreturn));
             return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
 
             return call;

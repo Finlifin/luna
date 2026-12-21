@@ -923,7 +923,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let plan = unit
             .body
             .compile_match(
-                row,
+                self.value_type(work),
                 arms.as_slice(),
                 .errors = row_errors.as_slice(),
                 .error_domains = domains.errors.view(),
@@ -1981,4 +1981,21 @@ test async_runtime_run_async_peels_return_reachability_refinement {
         .assert(
             expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.InvalidType,
         );
+}
+
+test use_error_adapter_accepts_reachability_refined_error_result {
+    var code = 0u16;
+    let ok =
+        "pub trait HandleError where E, R { fn handle_error(*self, value: E) -> R; } "
+        "enum InnerErr { Bad } enum OuterErr { Wrapped } "
+        "struct Adapt {} "
+        "impl HandleError<InnerErr, !OuterErr T> for Adapt where T { "
+        "    fn handle_error(*self, err: InnerErr) -> !OuterErr T { error OuterErr.Wrapped } "
+        "} "
+        "struct Buf { v: u32, } "
+        "fn produce(b: *Buf) -> &b !InnerErr u32 { b.v.* } "
+        "fn run(b: *Buf) -> !OuterErr u32 { var a = Adapt {}; produce(b).use(a.ref) }";
+    let _ = expr_tests.program(ok, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("reachability .use error adapter failed {} {}", code, err'tag_name),
+    }
 }

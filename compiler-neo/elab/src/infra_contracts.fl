@@ -577,29 +577,29 @@ where
         let name? = clause.name else { continue; }
         let t? = b.binding(name)! else { continue; }
         continue while fc.pool.sort(t) != .ty;
-        let every =
-            requirements.by_cases<fc>(file, unit, 0u32) do || -> !ElabErr bool {
-                let actual? = unit.ptc.proven_constructor(fc.pool, t) else { return false; }
-                var pt = luna_fcu.PerThread<fc>.new(0u8);
-                let outcome =
-                    luna_resolution
-                        .select_trait_impl(
-                            pt.ref,
-                            TypeRef.pure_core(actual),
-                            iface,
-                            Slice<TypeRef>.empty(),
-                            .runtime_phase,
-                            unit.overlay,
-                            unit.inf,
-                            unit.ptc,
-                        );
-                outcome match {
-                    .selected(_) => true,
-                    .budget_exceeded => error ElabErr.BudgetExhausted,
-                    _ => false,
-                }
-            }!;
-        if every {
+        let every = requirements.by_cases<fc>(file, unit, 0u32) do || -> !ElabErr bool {
+            let actual? = unit.ptc.proven_constructor(fc.pool, t) else { return false; }
+            var pt = luna_fcu.PerThread<fc>.new(0u8);
+            let outcome =
+                luna_resolution
+                    .select_trait_impl(
+                        pt.ref,
+                        TypeRef.pure_core(actual),
+                        iface,
+                        Slice<TypeRef>.empty(),
+                        .runtime_phase,
+                        unit.overlay,
+                        unit.inf,
+                        unit.ptc,
+                    );
+            outcome match {
+                .selected(_) => true,
+                .budget_exceeded => error ElabErr.BudgetExhausted,
+                _ => false,
+            }
+        }
+        let ok = every!;
+        if ok {
             provide_trait<fc>(file, unit, t, iface, Slice<TermId>.empty(), .runtime_phase, 0u32)!;
         }
     }

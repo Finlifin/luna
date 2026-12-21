@@ -444,6 +444,21 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             return self.emit(n, RawOp.comptime_value, value.term().raw_u32().as(u64), ty(sig));
         }
+        if self.input.*.for_decl(d) is source? do {
+            let item = source.owner(d).unwrap();
+            if item.item_tag == .const_def {
+                if ingest.compiler_symbol(source, d) is sym? do {
+                    if fc.strings.get(sym) is key? do {
+                        if key == "build_mode" or key == "build_target" {
+                            if self.input.build_inputs.* is snapshot? do {
+                                let term = snapshot.value(fc, key, sig)!;
+                                return self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), ty(sig));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         null
     }
 

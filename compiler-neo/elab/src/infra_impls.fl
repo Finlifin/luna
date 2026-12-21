@@ -371,7 +371,24 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
         );
     }
     let body = pure_expression(callee.ref, args.as_slice(), n)! {
-        .Unsupported => return null,
+        .Unsupported => {
+            if
+                callee.owner.item_tag == .fn_def
+                    and callee.owner.modifiers.is_pure
+                    and callee.owner.modifiers.is_comptime
+            {
+                var data = Vec<u32>.new();
+                data.push(decl.raw_u32());
+                data.push(TermId.ty_type.raw_u32());
+                data.push(n.as(u32));
+                data.push((args.len() - n).as(u32));
+                for k in 0usize..args.len() {
+                    data.push(args.get(k).unwrap().core.raw_u32());
+                }
+                return pool.intern(RawTermTag.comptime_call, 0u32, data.as_slice());
+            }
+            return null;
+        },
         e => return error e,
     }
 
