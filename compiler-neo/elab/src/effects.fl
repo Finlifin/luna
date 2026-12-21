@@ -473,7 +473,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             _ => return error ElabErr.InvalidPattern,
         }
 
-        let target = if op.abi < 2u32 { ty(self.signature_term(op.sig, 0usize)!) } else { result }
+        let target = if op.abi != 2u32 { ty(self.signature_term(op.sig, 0usize)!) } else { result }
         let outer = self.resume_type.*;
         self.resume_type.* = ty(self.signature_term(op.sig, 0usize)!);
 
@@ -1300,7 +1300,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let op = self.operation(op_id, Slice<TermId>.empty())! {
                 _ => continue,
             }
-            continue while op.abi < 2u32;
+            continue while op.abi != 2u32;
 
             let body_mark = self.unit.*.body.checkpoint();
             let slots_mark = self.unit.*.slots.len();
@@ -1847,4 +1847,87 @@ test async_runtime_use_installs_ops_row_and_dispatches_run_async {
         .panic
         .assert(expr_tests.program(bad_provider.as_str(), code.ref, .builtin_protocols = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2220.number);
+}
+
+test async_handler_arms_check_against_operation_output_not_handler_result {
+    var code = 0u16;
+    let defs =
+        "pub struct AsyncHandle where T { value: T, } "
+        "struct Pair { a: u32, b: u32, } "
+        "inline effect tick(); "
+        "pub trait Await { assoc Output: Type; fn await_value(self) -> #tick Self.Output; } "
+        "impl Await for AsyncHandle<T> where T { assoc Output: Type = T; "
+        "fn await_value(self) -> #tick T { self.value } } "
+        "async effect double(x: u32) -> u32; "
+        "async effect log_msg(x: u32); "
+        "enum DivErr { Zero } "
+        "async effect safe_div(a: u32, b: u32) -> !DivErr u32; "
+        "effect abort(code: u32, catch k: Continuation) -> NoReturn; ";
+
+    -- Async arms returning `u32`, `void`, and `!DivErr u32` inside blocks returning
+    -- unrelated types (`Tuple<u32, u32>`, `u64`, `u32`) must check against each
+    -- operation's declared output rather than the enclosing handler result.
+    let ok_tuple =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick Pair {{ "
+                "do {{ let a = double(3u32)#; let b = double(4u32)#; Pair {{ a: a.await, b: b.await }} }}# {{ "
+                "async double(x) => x * 2u32, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_tuple.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+
+    let ok_void =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick u64 {{ "
+                "do {{ let h = log_msg(1u32)#; h.await; 99u64 }}# {{ "
+                "async log_msg(_x) => {{}}, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_void.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+
+    let ok_err =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick u32 {{ "
+                "do {{ let h = safe_div(10u32, 0u32)#; "
+                "h.await! {{ .Zero => 0u32, }} }}# {{ "
+                "async safe_div(a, b) => if b == 0u32 {{ error DivErr.Zero }} else {{ a / b }}, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_err.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+
+    -- Wrong async arm type (matching the handler block's `u64` instead of operation's `u32`) must reject.
+    let wrong_arm =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick u64 {{ "
+                "do {{ let h = double(2u32)#; let _ = h.await; 7u64 }}# {{ "
+                "async double(_x) => 7u64, }} }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(wrong_arm.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Control: `catch k` continuation arms (`abi == 2`) still check against handler block result.
+    let ok_catch =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u64 {{ do {{ abort(1u32)#; 0u64 }}# {{ abort(c, _k) => c.as(u64), }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_catch.as_str(), code.ref, .builtin_protocols = true).unwrap();
 }

@@ -9,7 +9,7 @@ use input.UnitInput;
 use luna_base.{DeclId, StagePhase}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
-use luna_pool.{TermId, TypeRef}
+use luna_pool.{RawTermTag, TermId, TypeRef, data_is_term}
 use luna_resolution.{PtcProp, select_trait_impl}
 use sigs.Binder;
 use std.prelude.*;
@@ -269,8 +269,26 @@ impl Requirements<fc> where quote fc: *Fcu {
     }
 
     fn normalize(*self, term: TypeRef) -> !ElabErr TypeRef {
-        return term while fc.pool.tag_of(term.core) != luna_pool.RawTermTag.associated_type;
-        infra_methods.resolve_projection_ref(self.binder.*, self.u.*, term)
+        var current = term;
+        if fc.pool.tag_of(current.core) == RawTermTag.associated_type {
+            current = infra_methods.resolve_projection_ref(self.binder.*, self.u.*, current)!;
+        }
+        if has_comptime_call(fc.pool, current.core, 0u32) {
+            var state = exprs.Expressions<fc, exprs.RuntimeOwner> {
+                pt: self.pt.*,
+                input: self.binder.*.input.*,
+                unit: self.u.*,
+                returns: self.u.*.result.*,
+                site: self.binder.*.owner.node.*,
+                checking_contract: false,
+                frames: Vec<closures.Frame>.new(),
+            }
+            current = state.ref.reduce_type_call(current)!;
+            if fc.pool.tag_of(current.core) == RawTermTag.associated_type {
+                current = infra_methods.resolve_projection_ref(self.binder.*, self.u.*, current)!;
+            }
+        }
+        current
     }
 
     fn satisfy(*self, subject: TermId, bound: HirNodeId, depth: u32) -> !ElabErr void {
@@ -337,6 +355,11 @@ impl Requirements<fc> where quote fc: *Fcu {
                 let flipped = if inner_op == "==" { "!=" } else { "==" }
                 if lhs.env == rhs.env {
                     return while self.proved(flipped, lhs.core, rhs.core)!;
+                }
+                let a = self.normalize(lhs)!;
+                let z = self.normalize(rhs)!;
+                if a.env == z.env and (a != lhs or z != rhs) {
+                    return while self.proved(flipped, a.core, z.core)!;
                 }
                 return error ElabErr.TypeMismatch;
             }
@@ -781,7 +804,7 @@ fn append_formals(
 
         let sort = b.domain_sort(id, param);
         var actual = TypeRef.pure_core(b.formal_term(inputs.len().as(u32), sort)!);
-        if sort == 0u32 and param.name.is_some() {
+        if (sort == 0u32 or sort == 1u32) and param.name.is_some() {
             for j in 0usize..args.len() {
                 continue while args[j].index.* != slot;
 
@@ -790,11 +813,14 @@ fn append_formals(
                     break;
                 }
 
-                let value = args[j].value.*.ok_or(ElabErr.InvalidCall)!;
-                let view = luna_body_ir.BodyExprView<.body = body> { id: value }
-                view match {
-                    .constant(.type_value(t)) or .constant(.comptime_value(t)) => actual = t,
-                    _ => return error ElabErr.UnresolvedMandatoryObligation,
+                if args[j].value.* is value? do {
+                    let view = luna_body_ir.BodyExprView<.body = body> { id: value }
+                    view match {
+                        .constant(.type_value(t)) or .constant(.comptime_value(t)) => actual = t,
+                        _ => return error ElabErr.UnresolvedMandatoryObligation while sort == 0u32,
+                    }
+                } else {
+                    return error ElabErr.InvalidCall while sort == 0u32;
                 }
                 break;
             }
@@ -802,6 +828,23 @@ fn append_formals(
 
         inputs.push(actual);
     }
+}
+
+fn has_comptime_call(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
+    return false while depth >= 64u32;
+    let tag = pool.tag_of(term);
+    return true while tag == RawTermTag.comptime_call;
+    return false while (tag matches .primitive or .function) or pool.sort(term) != .ty;
+    if data_is_term(tag) {
+        let inner? = TermId.from_raw(pool.data_of(term)) else { return false; }
+        return has_comptime_call(pool, inner, depth + 1u32);
+    }
+    for i in 0usize..pool.extra_slice(term).len_usize() {
+        continue while not pool.extra_is_term(term, i);
+        let child? = TermId.from_raw(pool.extra_word(term, i).unwrap()) else { continue; }
+        return true while has_comptime_call(pool, child, depth + 1u32);
+    }
+    false
 }
 
 test generic_methods_forward_their_enclosing_disjunction_to_inherent_heads {
@@ -965,4 +1008,32 @@ test comptime_requirements_read_runtime_associated_types_without_phase_dispatch 
     let _ = expr_tests.program(ok.as_str(), code.ref).unwrap();
     let wrong = std.fmt.format("{}{}", head, "pure comptime fn run() -> u8 { take(42u8) }");
     std.panic.assert(expr_tests.program(wrong.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test comptime_value_param_requirements_reduce_type_calls_before_trait_dispatch {
+    let head =
+        "pub trait Copy {} impl Copy for u32 {} impl Copy for f32 {} "
+        "struct NonCopy { id: u32, } "
+        "struct Particle { x: f32, tag: NonCopy, } "
+        "pub pure comptime fn FieldType(comptime S: Type, comptime name: Symbol) -> Type "
+        "{ .struct_field_type'builtin(S, name) } "
+        "struct Holder where T: Type { marker: u8, } "
+        "impl Holder<T> where T: Type { "
+        "    pub fn get_field(*self, comptime field: Symbol) -> ?FieldType(T, field) "
+        "    where requires FieldType(T, field) :- Copy { null } "
+        "} ";
+    var code = 0u16;
+    let ok = std.fmt.format("{}fn run(h: *Holder<Particle>) -> ?f32 {{ h.get_field(.x) }}", head);
+    let _ = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("comptime_call requirement failed {} {}", code, err'tag_name),
+    }
+
+    let bad_non_copy =
+        std.fmt.format("{}fn run(h: *Holder<Particle>) -> ?NonCopy {{ h.get_field(.tag) }}", head);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_non_copy.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

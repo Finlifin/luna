@@ -1378,54 +1378,6 @@ fn condition_type(
     null
 }
 
-fn check_trait_branch(
-    state: *Expressions<fc, OwnerPhase>,
-    subject: TypeRef,
-    iface: DeclId,
-    arguments: ExtraSlice,
-    item: HirNodeId,
-    want: ?TypeRef,
-) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    let u = state.unit.*;
-    let words = u.body.body.extra_slice();
-    var args = Vec<TermId>.new();
-    for i in arguments.start_usize()..arguments.end_usize() {
-        args.push(TermId.from_raw(words[i].*).ok_or(ElabErr.InvalidType)!);
-    }
-
-    -- Existing evidence already justifies the branch. Do not create a
-    -- second receiver instance for the same argument vector.
-    var actual = Vec<TypeRef>.new();
-    for i in 0usize..args.len() {
-        actual.push(state.component(subject, args.get(i).unwrap()));
-    }
-    let phase = trait_phase(fc, iface, state.phase());
-    let evidence = state.trial_method(subject, iface, actual.as_slice(), false, .requested = phase)!;
-    return state.check(item, want) while evidence.is_some();
-
-    let overlay = u.overlay.checkpoint();
-    let mark = u.ptc.checkpoint();
-    let given =
-        provide_trait<
-            fc>(
-            state.input.*,
-            u,
-            subject.core,
-            iface,
-            args.as_slice(),
-            state.phase(),
-            0u32,
-            .env = subject.env,
-        );
-    let checked = given match {
-        _! => state.check(item, want),
-        error err => error err,
-    }
-    u.ptc.rollback(mark);
-    u.overlay.rollback(overlay);
-    checked
-}
-
 -- During ordinary checking a strategy can already be attached to a
 -- concrete impl. Rebind only the formals whose declarations depend on
 -- Self. A distinct parameter with the same concrete type stays unchanged.
@@ -1604,6 +1556,221 @@ fn check_branch(
     checked
 }
 
+struct BranchFact {
+    fact: unit_elab.TypeTest,
+    assume_ptc: bool,
+}
+
+derive Clone, Copy for BranchFact;
+
+struct BranchDisjunct {
+    expr: ExprId,
+    truth: bool,
+}
+
+derive Clone, Copy for BranchDisjunct;
+
+fn collect_disjuncts(
+    body: *luna_body_ir.BodyIr,
+    condition: ExprId,
+    truth: bool,
+    out: *Vec<BranchDisjunct>,
+    depth: u32,
+) -> bool {
+    return false while depth >= 32u32 or out.len() >= 8usize;
+    let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
+    view match {
+        .arithmetic(.unary { op: .not_op, value }) => {
+            return collect_disjuncts(body, value, not truth, out, depth + 1u32);
+        },
+        .arithmetic(.binary { op, left, right }) => {
+            if (truth and op == RawOp.or_op) or (not truth and op == RawOp.and_op) {
+                return false while not collect_disjuncts(body, left, truth, out, depth + 1u32);
+                return collect_disjuncts(body, right, truth, out, depth + 1u32);
+            }
+        },
+        _ => {},
+    }
+    return false while out.len() >= 8usize;
+    out.push(BranchDisjunct { expr: condition, truth: truth });
+    true
+}
+
+fn has_positive_refinement(
+    state: *Expressions<fc, OwnerPhase>,
+    condition: ExprId,
+    truth: bool,
+    depth: u32,
+) -> bool where quote fc: *Fcu, OwnerPhase: Type {
+    return false while depth >= 32u32;
+    let body = state.unit.*.body.body;
+    let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
+    view match {
+        .arithmetic(
+            .unary { op: .not_op, value },
+        ) => { has_positive_refinement(state, value, not truth, depth + 1u32) },
+        .arithmetic(.binary { op, left, right }) if op == RawOp.and_op or op == RawOp.or_op => {
+            has_positive_refinement(state, left, truth, depth + 1u32)
+                or has_positive_refinement(state, right, truth, depth + 1u32)
+        },
+        .type_op(.trait_test { ... }) => truth,
+        .reflection(.query { op: .type_kind, ... }) => truth,
+        .type_op(
+            .binary { op: .type_equal, left, right },
+        ) => { truth and condition_type(state, left).is_some() and condition_type(state, right).is_some() },
+        _ => false,
+    }
+}
+
+fn collect_branch_facts(
+    state: *Expressions<fc, OwnerPhase>,
+    condition: ExprId,
+    truth: bool,
+    facts: *Vec<BranchFact>,
+    traits: *Vec<ExprId>,
+    depth: u32,
+) -> !ElabErr void where quote fc: *Fcu, OwnerPhase: Type {
+    return error ElabErr.BudgetExhausted while depth >= 128u32;
+    let body = state.unit.*.body.body;
+    let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
+    view match {
+        .arithmetic(.unary { op: .not_op, value }) => {
+            return collect_branch_facts(state, value, not truth, facts, traits, depth + 1u32);
+        },
+        .arithmetic(.binary { op, left, right }) => {
+            if (truth and op == RawOp.and_op) or (not truth and op == RawOp.or_op) {
+                collect_branch_facts(state, left, truth, facts, traits, depth + 1u32)!;
+                return collect_branch_facts(state, right, truth, facts, traits, depth + 1u32);
+            }
+            return;
+        },
+        .type_op(.trait_test { ... }) => {
+            if truth {
+                traits.push(condition);
+            }
+            return;
+        },
+        _ => {},
+    }
+
+    if state.predicate_comparison(condition) is comparison? do {
+        var entry = comparison;
+        entry.equal = truth == comparison.equal;
+        facts.push(BranchFact { fact: entry, assume_ptc: false });
+        return;
+    }
+
+    let .type_op(.binary { op, left, right }) = view else { return; }
+    return while op != RawOp.type_equal;
+    let lhs? = condition_type(state, left) else { return; }
+    let rhs? = condition_type(state, right) else { return; }
+    facts
+        .push(
+            BranchFact {
+                fact: unit_elab.TypeTest { lhs: lhs, rhs: rhs, equal: truth },
+                assume_ptc: not lhs.has_runtime_env() and not rhs.has_runtime_env(),
+            },
+        );
+}
+
+fn assume_trait_test(
+    state: *Expressions<fc, OwnerPhase>,
+    expr: ExprId,
+) -> !ElabErr void where quote fc: *Fcu, OwnerPhase: Type {
+    var iface_opt: ?DeclId = null;
+    var subject = ty(TermId.ty_void);
+    var args = Vec<TermId>.new();
+    do {
+        let body = state.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: expr }
+        let .type_op(.trait_test { iface, subject: subj, arguments }) = view else { return; }
+        iface_opt = iface;
+        subject = subj;
+        let words = body.extra_slice();
+        for i in arguments.start_usize()..arguments.end_usize() {
+            args.push(TermId.from_raw(words[i].*).ok_or(ElabErr.InvalidType)!);
+        }
+    }
+    let iface? = iface_opt else { return; }
+    var actual = Vec<TypeRef>.new();
+    for i in 0usize..args.len() {
+        actual.push(state.component(subject, args.get(i).unwrap()));
+    }
+    let phase = trait_phase(fc, iface, state.phase());
+    let evidence = state.trial_method(subject, iface, actual.as_slice(), false, .requested = phase)!;
+    return while evidence.is_some();
+    provide_trait<
+        fc>(
+        state.input.*,
+        state.unit.*,
+        subject.core,
+        iface,
+        args.as_slice(),
+        state.phase(),
+        0u32,
+        .env = subject.env,
+    )
+}
+
+fn check_disjunctive_inline_branch(
+    state: *Expressions<fc, OwnerPhase>,
+    disjuncts: Slice<BranchDisjunct>,
+    item: HirNodeId,
+    want: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    for i in 0usize..disjuncts.len() - 1usize {
+        let d = disjuncts[i].*;
+        let mark = state.unit.*.begin_trial();
+        let warnings = state.unreachable.len();
+        let issues = state.issues.len();
+        let checks = state.null_checks.len();
+        let indices = state.indices.len();
+        let saved_site = state.site.*;
+        var exits = Vec<control.LoopScope>.new();
+        for j in 0usize..state.loops.len() {
+            exits.push(state.loops.get(j).unwrap());
+        }
+        let frames = state.frame_marks();
+        var versions = Vec<u32>.new();
+        for j in 0usize..state.local_versions.len() {
+            versions.push(state.local_versions.get(j).unwrap());
+        }
+        var aliased = Vec<bool>.new();
+        for j in 0usize..state.aliased_locals.len() {
+            aliased.push(state.aliased_locals.get(j).unwrap());
+        }
+
+        let probe = check_branch(state, d.expr, d.truth, item, want);
+
+        state.unit.*.rollback_trial(mark);
+        state.unreachable.truncate(warnings);
+        state.null_checks.truncate(checks);
+        state.indices.truncate(indices);
+        state.site.* = saved_site;
+        state.loops.truncate(exits.len());
+        for j in 0usize..exits.len() {
+            state.loops.set(j, exits.get(j).unwrap());
+        }
+        state.restore_frames(frames.as_slice());
+        state.local_versions.truncate(versions.len());
+        for j in 0usize..versions.len() {
+            state.local_versions.set(j, versions.get(j).unwrap());
+        }
+        state.aliased_locals.truncate(aliased.len());
+        for j in 0usize..aliased.len() {
+            state.aliased_locals.set(j, aliased.get(j).unwrap());
+        }
+
+        probe match {
+            error err => return error err,
+            _! => state.issues.truncate(issues),
+        }
+    }
+
+    let last = disjuncts[disjuncts.len() - 1usize].*;
+    check_branch(state, last.expr, last.truth, item, want)
+}
+
 fn check_branch_inner(
     state: *Expressions<fc, OwnerPhase>,
     condition: ExprId,
@@ -1619,9 +1786,31 @@ fn check_branch_inner(
         }
     }
 
-    if view is .type_op(.trait_test { iface, subject, arguments }) do {
-        return state.check(item, want) while not truth;
-        return check_trait_branch(state, subject, iface, arguments, item, want);
+    -- For a disjunctive open `inline if` (such as `inline if D == F or D == ?F`),
+    -- every disjunct must typecheck `item` independently since specialization
+    -- selects one disjunct at instantiation time.
+    if state.checking_inline.* {
+        if view is .arithmetic(.binary { op, left: _, right: _ }) do {
+            if (truth and op == RawOp.or_op) or (not truth and op == RawOp.and_op) {
+                var disjuncts = Vec<BranchDisjunct>.new();
+                if
+                    collect_disjuncts(body, condition, truth, disjuncts.ref, 0u32)
+                        and disjuncts.len() >= 2usize
+                {
+                    var any_positive = false;
+                    for i in 0usize..disjuncts.len() {
+                        let d = disjuncts.get(i).unwrap();
+                        if has_positive_refinement(state, d.expr, d.truth, 0u32) {
+                            any_positive = true;
+                            break;
+                        }
+                    }
+                    if any_positive {
+                        return check_disjunctive_inline_branch(state, disjuncts.as_slice(), item, want);
+                    }
+                }
+            }
+        }
     }
 
     let products = state.tuple_domains.len();
@@ -1633,76 +1822,97 @@ fn check_branch_inner(
             return error err;
         },
     }
-    if state.tuple_domains.len() != products or state.shape_tests.len() != tests_before {
+
+    var branch_facts = Vec<BranchFact>.new();
+    var trait_tests = Vec<ExprId>.new();
+    collect_branch_facts(state, condition, truth, branch_facts.ref, trait_tests.ref, 0u32)! {
+        err => {
+            state.tuple_domains.truncate(products);
+            state.shape_tests.truncate(tests_before);
+            return error err;
+        },
+    }
+
+    if branch_facts.is_empty() and trait_tests.is_empty() {
         let branch = state.check(item, want);
         state.tuple_domains.truncate(products);
         state.shape_tests.truncate(tests_before);
         return branch;
     }
 
-    if state.predicate_comparison(condition) is comparison? do {
-        let tests = state.unit.*.type_tests.len();
-        var fact = comparison;
-        fact.equal = truth == comparison.equal;
-        state.unit.*.type_tests.push(fact);
-        let result = state.check(item, want);
-        state.unit.*.type_tests.truncate(tests);
-        return result;
-    }
-
-    let .type_op(.binary { op, left, right }) = view else { return state.check(item, want); }
-    return state.check(item, want) while op != RawOp.type_equal;
-    let lhs? = condition_type(state, left) else { return state.check(item, want); }
-    let rhs? = condition_type(state, right) else { return state.check(item, want); }
-    let tests = state.unit.*.type_tests.len();
-    state.unit.*.type_tests.push(unit_elab.TypeTest { lhs: lhs, rhs: rhs, equal: truth });
-    let checked = if lhs.has_runtime_env() or rhs.has_runtime_env() {
-        state.check(item, want)
-    } else {
-        check_equation(state, lhs.core, rhs.core, truth, item, want)
-    }
-    state.unit.*.type_tests.truncate(tests);
-    checked
-}
-
-fn check_equation(
-    state: *Expressions<fc, OwnerPhase>,
-    a: TermId,
-    b: TermId,
-    truth: bool,
-    item: HirNodeId,
-    want: ?TypeRef,
-) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    if truth {
-        if receiver_guard(state, a, b) is subject? do {
-            if state.unit.*.ptc.prove(.ty_eq(a, b), .pool = fc.pool) matches .refuted(_) {
-                return check_receiver_branch(state, subject, item, want);
+    if trait_tests.is_empty() and branch_facts.len() == 1usize {
+        let single = branch_facts.get(0usize).unwrap();
+        if single.assume_ptc and single.fact.equal {
+            if receiver_guard(state, single.fact.lhs.core, single.fact.rhs.core) is subject? do {
+                if
+                    state
+                        .unit
+                        .*
+                        .ptc
+                        .prove(.ty_eq(single.fact.lhs.core, single.fact.rhs.core), .pool = fc.pool)
+                        matches .refuted(_)
+                {
+                    let tests_mark = state.unit.*.type_tests.len();
+                    state.unit.*.type_tests.push(single.fact);
+                    let checked = check_receiver_branch(state, subject, item, want);
+                    state.unit.*.type_tests.truncate(tests_mark);
+                    state.tuple_domains.truncate(products);
+                    state.shape_tests.truncate(tests_before);
+                    return checked;
+                }
             }
         }
     }
-    let mark = state.unit.*.ptc.checkpoint();
 
-    if truth {
-        state.unit.*.ptc.assume(.ty_eq(a, b));
-    } else {
-        state.unit.*.ptc.assume(.ty_neq(a, b));
+    let type_tests_mark = state.unit.*.type_tests.len();
+    let ptc_mark = state.unit.*.ptc.checkpoint();
+    let overlay_mark = state.unit.*.overlay.checkpoint();
+    let facts_mark = state.facts.len();
+    let cond_span = state.input.*.span(state.site.*);
+
+    for i in 0usize..branch_facts.len() {
+        let entry = branch_facts.get(i).unwrap();
+        state.unit.*.type_tests.push(entry.fact);
+        if entry.assume_ptc {
+            if entry.fact.equal {
+                state.unit.*.ptc.assume(.ty_eq(entry.fact.lhs.core, entry.fact.rhs.core));
+            } else {
+                state.unit.*.ptc.assume(.ty_neq(entry.fact.lhs.core, entry.fact.rhs.core));
+            }
+            state
+                .facts
+                .push(
+                    diagnostics.Refinement {
+                        left: entry.fact.lhs.core,
+                        right: entry.fact.rhs.core,
+                        equal: entry.fact.equal,
+                        condition: cond_span,
+                    },
+                );
+        }
     }
 
-    let index = state.facts.len();
-    state
-        .facts
-        .push(
-            diagnostics.Refinement {
-                left: a,
-                right: b,
-                equal: truth,
-                condition: state.input.*.span(state.site.*),
+    var setup_err: ?ElabErr = null;
+    for i in 0usize..trait_tests.len() {
+        assume_trait_test(state, trait_tests.get(i).unwrap())! {
+            err => {
+                setup_err = err;
+                break;
             },
-        );
-    let result = state.check(item, want);
-    state.facts[index].active.* = false;
-    state.unit.*.ptc.rollback(mark);
-    result
+        }
+    }
+
+    let checked: !ElabErr ExprId = if setup_err is err? do { error err } else { state.check(item, want) }
+
+    for k in facts_mark..state.facts.len() {
+        state.facts[k].active.* = false;
+    }
+    state.unit.*.ptc.rollback(ptc_mark);
+    state.unit.*.overlay.rollback(overlay_mark);
+    state.unit.*.type_tests.truncate(type_tests_mark);
+    state.tuple_domains.truncate(products);
+    state.shape_tests.truncate(tests_before);
+    checked
 }
 
 test branches_refine_only_the_guarded_type_equality {
@@ -1936,12 +2146,17 @@ test only_ordinary_associated_lambdas_prove_their_tail_type {
         "trait Make { assoc Slot: pure comptime fn(Type) -> Type; fn init() -> Slot(S) where S; } "
         "struct Box {} impl Make for Box { assoc Slot: pure comptime fn(Type) -> Type = "
         "|s:Type| -> Type { void } fn init() -> Slot(S) where S { () } } fn run() {}";
-    let normal =
+    let forall_lambda =
         "trait Make { assoc Slot: for<S:Type> Type; fn init() -> Slot<S> where S; } "
         "struct Box {} impl Make for Box { assoc Slot: for<S:Type> Type = "
         "|s:Type| -> Type { void } fn init() -> Slot<S> where S { () } } fn run() {}";
+    let normal =
+        "trait Make { assoc Slot: pure comptime fn<S:Type> -> Type; fn init() -> Slot<S> where S; } "
+        "struct Box {} impl Make for Box { assoc Slot: pure comptime fn<S:Type> -> Type = "
+        "|s:Type| -> Type { void } fn init() -> Slot<S> where S { () } } fn run() {}";
     var code = 0u16;
     let _ = expr_tests.program(ordinary, code.ref, .nested_owner = true).unwrap();
+    let _ = expr_tests.program(forall_lambda, code.ref, .nested_owner = true).unwrap();
     std
         .panic
         .assert(
@@ -1982,4 +2197,88 @@ test destructor_projection_retains_its_operand_without_a_runtime_drop {
     let invalid =
         expr_tests.program("fn project(value:u32) -> MemoryEffect { value'drop_outcomes }", code.ref);
     std.panic.assert(invalid matches error ElabErr.InvalidExpression);
+}
+
+test compound_inline_type_equalities_refine_conjunctions_and_disjunctions {
+    var code = 0u16;
+    let prelude =
+        "pub trait Copy {} impl Copy for f32 {} impl Copy for u32 {} impl Copy for bool {} "
+        "struct Insets { all: f32, } impl Copy for Insets {} "
+        "impl Insets { fn uniform(v: f32) -> Insets { Insets { all: v } } } ";
+
+    -- Conjunctions refine all constituent `type_equal` facts simultaneously
+    -- (including optional target injection `D == ?f32`).
+    let conj_ok =
+        std
+            .fmt
+            .format(
+                "{}fn apply(target: *D, value: *F) where F :- Copy, D {{ "
+                "inline if F == f32 and D == Insets {{ target.* = Insets.uniform(value.*); }} "
+                "else {{ inline if F == f32 and D == ?f32 {{ target.* = value.*; }} }} }}",
+                prelude,
+            );
+    let _ = expr_tests.program(conj_ok.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("compound conjunction failed {} {}", code, err'tag_name),
+    }
+
+    -- Disjunctive `inline if D == F or D == ?F` typechecks when every disjunct justifies the body.
+    let disj_ok =
+        std
+            .fmt
+            .format(
+                "{}fn assign(target: *D, value: *F) where F :- Copy, D {{ "
+                "inline if D == F or D == ?F {{ target.* = value.*; }} }}",
+                prelude,
+            );
+    let _ = expr_tests.program(disj_ok.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("disjunctive inline if failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative control: if ANY disjunct fails to justify the body (in either order), reject!
+    let disj_bad_second =
+        std
+            .fmt
+            .format(
+                "{}fn assign(target: *D, value: *F) where F :- Copy, D {{ "
+                "inline if D == F or D == bool {{ target.* = value.*; }} }}",
+                prelude,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(disj_bad_second.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    let disj_bad_first =
+        std
+            .fmt
+            .format(
+                "{}fn assign(target: *D, value: *F) where F :- Copy, D {{ "
+                "inline if D == bool or D == F {{ target.* = value.*; }} }}",
+                prelude,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(disj_bad_first.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Negative control: the `else` branch of a conjunction must NOT inherit its positive equalities.
+    let conj_else_leak =
+        std
+            .fmt
+            .format(
+                "{}fn apply(target: *D, value: *F) where F :- Copy, D {{ "
+                "inline if F == f32 and D == Insets {{}} "
+                "else {{ target.* = Insets.uniform(value.*); }} }}",
+                prelude,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(conj_else_leak.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

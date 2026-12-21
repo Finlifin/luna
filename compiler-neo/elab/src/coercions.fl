@@ -339,13 +339,31 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return self.refine_value(n, e, target);
         }
 
-        if head matches .optional or .error_qualified or .deferred_error_result {
-            let child? = self.operand_type(target) else { return error ElabErr.InvalidType; }
+        let carrier = if
+            not target.has_runtime_env()
+                and (head
+                    matches .rigid_type
+                    or .bound
+                    or .bound_large
+                    or .associated_type
+                    or .associated_type_call)
+        {
+            if self.unit.*.ptc.proven_constructor(fc.pool, target.core) is concrete? do {
+                TypeRef.with_env(concrete, target.env)
+            } else {
+                target
+            }
+        } else {
+            target
+        }
+        let carrier_head = fc.pool.tag_of(carrier.core);
+        if carrier_head matches .optional or .error_qualified or .deferred_error_result {
+            let child? = self.operand_type(carrier) else { return error ElabErr.InvalidType; }
             if
-                head != RawTermTag.optional
+                carrier_head != RawTermTag.optional
                     and (fc.pool.tag_of(actual.core) matches .error_qualified or .deferred_error_result)
             {
-                self.accepts_row(target, actual)!;
+                self.accepts_row(carrier, actual)!;
 
                 -- Formal reach paths name slots in different signatures.
                 -- Compare the payloads and keep the conversion edge for
@@ -359,11 +377,11 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
             let inner = self.coerce(n, e, child)!;
 
-            if head == RawTermTag.refinement and fc.pool.extra_slice(target.core).len == 2u32 {
+            if carrier_head == RawTermTag.refinement and fc.pool.extra_slice(carrier.core).len == 2u32 {
                 return self.refine_value(n, e, target);
             }
 
-            if head == RawTermTag.optional {
+            if carrier_head == RawTermTag.optional {
                 return self.emit(n, RawOp.optional_present, inner.raw_u32().as(u64), target);
             }
 
@@ -659,4 +677,28 @@ test reach_qualified_pointer_adapts_as_cell_memory_view {
         .assert(
             expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch,
         );
+}
+
+test proven_optional_constructor_allows_payload_injection_into_rigid_target {
+    var code = 0u16;
+    let direct =
+        expr_tests.program("fn wrap(x: F) -> D where F, D, requires D == ?F { x }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(direct.ref, RawOp.optional_present));
+
+    let transitive =
+        expr_tests
+            .program("fn wrap(x: F) -> D where F, D, requires F == f32, requires D == ?f32 { x }", code.ref)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(transitive.ref, RawOp.optional_present));
+
+    let wrong =
+        expr_tests
+            .program(
+                "fn wrap(x: F) -> D where F, D, requires F == f32, requires D == ?u64 { x }",
+                code.ref,
+            );
+    std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+
+    let unrelated = expr_tests.program("fn wrap(x: F) -> D where F, D, requires D == bool { x }", code.ref);
+    std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
 }

@@ -611,6 +611,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 invocation.substitutions.push(actual);
             }
         }
+
+        -- Generic or impl-scoped type functions bake their `where`/`impl`
+        -- substitutions into the elaborated body without passing them in
+        -- `invocation.args`. Disable shared `ComptimeMemo` caching whenever
+        -- `n > 0` (or substitutions differ from positional args) so distinct
+        -- instantiations such as `Tuple<A, B>.ElementType(0)` vs
+        -- `Tuple<C, D>.ElementType(0)` cannot alias one another in the cache.
+        if n > 0usize or invocation.substitutions.len() != invocation.args.len() {
+            source.memo = null;
+        }
         requirements
             .check(
                 self.pt.*,
@@ -2126,4 +2136,47 @@ test type_call_reduces_on_receiver_with_runtime_env {
             expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test generic_inherent_type_call_does_not_poison_shared_comptime_memo {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "struct Pair where A: Type, B: Type { a: A, b: B, } "
+        "impl Pair<A, B> where A: Type, B: Type { "
+        "    pub pure comptime fn Pick(idx: usize) -> Type { if idx == 0usize { A } else { B } } "
+        "    pub fn put(*self, comptime idx: usize, v: Pair<A, B>.Pick(idx)) -> bool { let _ = v; true } "
+        "} "
+        "fn run(p1: *Pair<f32, u64>, p2: *Pair<bool, u8>) -> bool { "
+        "    p1.put(0usize, 1.0f32) and p2.put(0usize, true) and p2.put(1usize, 7u8) "
+        "} "
+        "fn bad(p1: *Pair<f32, u64>, p2: *Pair<bool, u8>) -> bool { "
+        "    p1.put(0usize, 1.0f32) and p2.put(0usize, 2.0f32) "
+        "}";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var memo = luna_comptime.ComptimeMemo.new();
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.memo = memo.ref;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        luna_base.emit_diag(d) => std.panic.panic("memo impl diag {}", d.code.number),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let run_id = infra_tests.find(fc.ref, input, "run");
+    let ok = freeze.elaborate_and_publish_body(pt.ref, input, run_id)# {
+        luna_base.emit_diag(d) => std.panic.panic("memo run diag {} {}", d.code.number, d.message.as_str()),
+    }
+    ok.unwrap();
+    let bad_id = infra_tests.find(fc.ref, input, "bad");
+    let rejected = freeze.elaborate_and_publish_body(pt.ref, input, bad_id)# {
+        luna_base.emit_diag(_) => {},
+    }
+    std.panic.assert(rejected matches error ElabErr.TypeMismatch);
 }
