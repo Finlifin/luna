@@ -844,7 +844,12 @@ impl Analysis {
                         graph.clear_unescaped_addr(origins.get(j).unwrap());
                     }
                 }
-                self.aggregate(graph, id, arguments, 1usize)!;
+                if
+                    not element_origins
+                        .dependency_free(self.fc.*, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!)
+                {
+                    self.aggregate(graph, id, arguments, 1usize)!;
+                }
             },
             .effect_op(.handle { computation, handlers, ... }) => {
                 graph.transfer(.register(computation), reg, id)!;
@@ -1694,8 +1699,9 @@ impl Analysis {
                     fact.action == .kill
                         and (fact.place.root == .heap
                             or (fact.place.root == .param
-                                and fact.place.indirect != 0u32
-                                and d.renewed_results.get(0usize).unwrap().ordinal == fact.place.ordinal))
+                                and d.renewed_results.get(0usize).unwrap().ordinal == fact.place.ordinal
+                                and (fact.place.indirect != 0u32
+                                    or d.renewed_results.get(0usize).unwrap().reached_through(fact.place))))
                 {
                     self.relocate(graph, site, id, fact, previous.ref)!;
                     continue;

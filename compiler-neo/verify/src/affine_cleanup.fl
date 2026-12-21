@@ -932,7 +932,7 @@ fn check_locals(
         m.backedge.push(false);
     }
 
-    let is_spec = if fc.decls.source(body.owner.*) is src? do { src.owner.modifiers.is_spec } else { false }
+    let is_spec = oracle.is_spec_decl(fc, body.owner.*);
 
     var copy_locals = Vec<bool>.with_capacity(locals.len());
     for i in 0usize..locals.len() {

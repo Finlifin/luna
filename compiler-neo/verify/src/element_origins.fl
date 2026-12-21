@@ -206,7 +206,12 @@ fn fields(fc: *Fcu, t: TermId) -> !VerifyErr Vec<TermId> {
     items
 }
 
-fn parameters(fc: *Fcu, result: TermId, .proof: ?*PtcSolver = null) -> !VerifyErr Vec<TermId> {
+fn parameters(
+    fc: *Fcu,
+    result: TermId,
+    .proof: ?*PtcSolver = null,
+    .include_rigid: bool = false,
+) -> !VerifyErr Vec<TermId> {
     var out = Vec<TermId>.new();
     var pending = Vec<TermId>.new();
     var seen = Vec<TermId>.new();
@@ -225,7 +230,10 @@ fn parameters(fc: *Fcu, result: TermId, .proof: ?*PtcSolver = null) -> !VerifyEr
                 continue;
             }
         }
-        if open_parameter(fc.pool, item) {
+        if
+            open_parameter(fc.pool, item)
+                or (include_rigid and fc.pool.tag_of(item) == RawTermTag.rigid_type)
+        {
             out.push(item);
             if proof is solver? do {
                 if solver.proven_constructor(fc.pool, item) is concrete? do {
@@ -390,7 +398,7 @@ fn abstract_inputs(fc: *Fcu, function: TermId) -> !VerifyErr Vec<Place> {
         continue while pool.tag_of(inner) != RawTermTag.rigid_type;
         if roots.is_empty() {
             let result = term(pool, function, 0usize)!;
-            let keys = parameters(fc, result)!;
+            let keys = parameters(fc, result, .include_rigid = true)!;
             return roots while keys.is_empty();
         }
         let path = Place { root: .param, ordinal: i.as(u32) }

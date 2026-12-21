@@ -52,7 +52,12 @@ fn prepare(
     let sig = Signature.read(fc, body.owner.*)!;
     let graph = build_cfg(body)!;
     purity_stack.safety(fc, body, graph.ref, sig.ref)!;
-    let scalar = verify_scalar_flow(fc.pool, body, graph.ref)!;
+    let is_verified = if fc.decls.source(body.owner.*) is src? do {
+        src.owner.modifiers.is_verified
+    } else {
+        true
+    }
+    let scalar = verify_scalar_flow(fc.pool, body, graph.ref, .require_static_assertions = is_verified)!;
     let text = verify_text_regions(fc.pool, body, graph.ref)!;
     let cleanup =
         affine_cleanup

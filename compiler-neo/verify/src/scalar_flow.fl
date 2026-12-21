@@ -380,7 +380,13 @@ impl Analysis {
         range
     }
 
-    fn step(*self, pool: *SemanticPool, body: *BodyIr, id: ExprId) -> usize {
+    fn step(
+        *self,
+        pool: *SemanticPool,
+        body: *BodyIr,
+        id: ExprId,
+        .require_static_assertions: bool = true,
+    ) -> usize {
         let i = id.index();
         var frame = self.frames[i].*;
         let range = limits(pool, body.ty_of(id).unwrap().core).unwrap_or(Fact {});
@@ -449,7 +455,10 @@ impl Analysis {
             .spec_op(.condition_check { role, condition }) => {
                 let proof = self.facts[condition.index()].*;
                 self.safe[i].* = proof.nonzero();
-                self.invalid[i].* = role == .assertion and not self.safe[i].*;
+                let statically_false = proof.single() and not proof.nonzero();
+                self.invalid[i].* =
+                    role == .assertion
+                        and (statically_false or (require_static_assertions and not self.safe[i].*));
             },
 
             _ => {},
@@ -459,7 +468,12 @@ impl Analysis {
     }
 }
 
-pub fn verify_scalar_flow(pool: *SemanticPool, body: *BodyIr, graph: *Cfg) -> !VerifyErr ScalarFlow {
+pub fn verify_scalar_flow(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    graph: *Cfg,
+    .require_static_assertions: bool = true,
+) -> !VerifyErr ScalarFlow {
     let n = body.expr_count();
     var a = Analysis {
         frames: Vec<usize>.new(),
@@ -521,7 +535,11 @@ pub fn verify_scalar_flow(pool: *SemanticPool, body: *BodyIr, graph: *Cfg) -> !V
             a.frames[i].* = EMPTY;
         }
 
-        let frame = if live { a.step(pool, body, id) } else { EMPTY }
+        let frame = if live {
+            a.step(pool, body, id, .require_static_assertions = require_static_assertions)
+        } else {
+            EMPTY
+        }
         let edges = graph.outgoing(id);
         for j in 0usize..edges.len() {
             let edge = edges[j].*;

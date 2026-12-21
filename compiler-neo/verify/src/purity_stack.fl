@@ -180,7 +180,7 @@ fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior
         let op = ops[i].*;
         if
             (op.code() >= RawOp.int_neg.code() and op.code() <= RawOp.int_rem_trunc.code())
-                or (op matches .bit_index or .bit_window or .index)
+                or (op matches .bit_index or .bit_window or .index or .predicate_op)
         {
             if not scalar.proven(id) {
                 flags.no_trap_or_unwind = false;

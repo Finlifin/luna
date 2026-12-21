@@ -418,6 +418,7 @@ impl Draft {
             if
                 fact.action == .kill
                     and (fact.place == path
+                        or path.reached_through(fact.place)
                         or (fact.place.root == path.root
                             and fact.place.ordinal == path.ordinal
                             and fact.place.indirect != 0u32
@@ -571,6 +572,16 @@ impl Oracle {
                         d.decode(s.words(value.words.as_slice(), 1usize).ok_or(VerifyErr.CfgMalformed)!)!;
                         if s.contract_boundary == 0u8 and s.reachability.len != 0u32 {
                             d.restore_projection(fc, id)!;
+                            let decl_sig = Signature.declared(fc, id)!;
+                            if not decl_sig.declares_reach {
+                                if decl_sig.function is callable? do {
+                                    let qualified = signatures.term(fc.pool, callable, 0usize)!;
+                                    let transported = element_origins.transport(fc, qualified, callable)!;
+                                    if not transported.is_empty() {
+                                        d.transports_elements = true;
+                                    }
+                                }
+                            }
                         }
                         return d;
                     }
