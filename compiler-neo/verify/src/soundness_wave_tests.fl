@@ -6265,3 +6265,250 @@ test wave23f_view_bounded_by_receiver_and_alias_domain_regions {
     std.panic.assert_eq(alias_domain.peel_type(pool, lift_opt_u32), opt_u32);
     std.panic.assert_eq(alias_domain.peel_type(pool, lift_opt_u32, .unwrap_optional = true), TermId.ty_u32);
 }
+
+fn make_const_source(pkg: luna_base.PackageId, decl: DeclId) -> luna_fcu.DeclSource {
+    var src = wave21a_source(pkg, 0u32, decl);
+    var owner = src.owner;
+    owner.item_tag = luna_hir.HirItemTag.const_def;
+    src.owner = owner;
+    src
+}
+
+fn publish_private_projected_cert(fc: *Fcu, decl: DeclId, place: Place, member: ?DeclId) {
+    var words = Vec<u32>.new();
+    Fact { action: .write, place: place }.encode(words.ref);
+    var summary = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    summary.contract_boundary = 0u8;
+    summary.footprint = ExtraSlice.new(0u32, Fact.WIDTH.as(u32)).unwrap();
+    let sealed = summary.seal(fc.pool, words.as_slice()).unwrap();
+    var members = Vec<u32>.new();
+    if member is view? do {
+        members.push(0u32);
+        members.push(view.raw_u32());
+    }
+    let rec = luna_fcu.VerificationRecord {
+        decl: decl,
+        summary: sealed,
+        words: words.as_slice(),
+        effect_members: members.as_slice(),
+    }
+    std.panic.assert(fc.decls.publish_verified(fc.pool, [rec].as_slice()));
+}
+
+fn run_priv_instance_call(
+    pt: *PerThread<fc>,
+    ov: *ImplOverlay,
+    fn_void_sig: TermId,
+    callee: DeclId,
+    pkt: Slice<BodyOperand>,
+) -> !VerifyErr VerifyOutput where quote fc: *Fcu {
+    let caller = fc.decls.add(.module = 0u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(caller, TypeId.from_term(fc.pool, fn_void_sig).unwrap()));
+    var b = BodyIrBuilder.new(caller);
+    let f_ref = b.packet_expr(RawOp.function_instance, .decl(callee), pkt, ty(fn_void_sig)).unwrap();
+    let call = b.call(f_ref, Slice<ExprId>.empty(), ty(TermId.ty_void)).unwrap();
+    let body = b.finish(call).unwrap();
+    verify_fn_unit(pt, caller, body.ref, ov)# {
+        emit_diag(_) => {},
+    }
+}
+
+test wave24_private_callee_empty_view_discharge_and_stateful_rejection {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let pkg0 = luna_base.PackageId.new(0u16).unwrap();
+
+    let view_name = fc.strings.intern("state_view").unwrap();
+    let iface = fc.decls.add(.exported = true);
+    let view_member = fc.decls.add(.name = view_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(iface, [view_member].as_slice()));
+    std.panic.assert_eq(pipeline.owning_trait(fc, view_member).unwrap(), iface);
+
+    let stateless_decl = fc.decls.add(.exported = true);
+    let stateless_ty = pool.alloc_term(RawTermTag.nominal_nullary, stateless_decl.raw_u32());
+    let stateful_decl = fc.decls.add(.exported = true);
+    let stateful_ty = pool.alloc_term(RawTermTag.nominal_nullary, stateful_decl.raw_u32());
+
+    -- Read-only `const` storage instances (matching `SystemAllocator.GLOBAL`).
+    let global_stateless = fc.decls.add(.exported = false);
+    std
+        .panic
+        .assert(fc.decls.set_signature(global_stateless, TypeId.from_term(pool, stateless_ty).unwrap()));
+    std.panic.assert(fc.decls.set_source(global_stateless, make_const_source(pkg0, global_stateless)));
+
+    let global_stateful = fc.decls.add(.exported = false);
+    std.panic.assert(fc.decls.set_signature(global_stateful, TypeId.from_term(pool, stateful_ty).unwrap()));
+    std.panic.assert(fc.decls.set_source(global_stateful, make_const_source(pkg0, global_stateful)));
+
+    -- `impl Allocator for StatelessAlloc` overrides `state_view` with `empty_view()` (`proved_empty`).
+    let impl_stateless = fc.decls.add();
+    let stateless_view = fc.decls.add(.name = view_name);
+    std.panic.assert(fc.decls.set_associated(impl_stateless, [stateless_view].as_slice()));
+    std.panic.assert(fc.decls.set_contract(stateless_view, Slice<u32>.empty(), .proved_empty = true));
+
+    -- Non-trait members (inherent / impl / free) must return `null` immediately from `owning_trait`.
+    let free_spec = fc.decls.add();
+    std
+        .panic
+        .assert(fc.decls.set_source(free_spec, wave21a_source(pkg0, 0u32, free_spec, .is_spec = true)));
+    std.panic.assert(pipeline.owning_trait(fc, free_spec).is_none());
+    let inh_spec = fc.decls.add();
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    inh_spec,
+                    wave21a_source(pkg0, 0u32, inh_spec, .is_spec = true, .lexical_parent = stateless_decl),
+                    .inherent_member = true,
+                ),
+        );
+    std.panic.assert(pipeline.owning_trait(fc, inh_spec).is_none());
+
+    -- `impl Allocator for StatefulAlloc` keeps a non-empty `state_view` (no `proved_empty`).
+    let impl_stateful = fc.decls.add();
+    let stateful_view = fc.decls.add(.name = view_name);
+    std.panic.assert(fc.decls.set_associated(impl_stateful, [stateful_view].as_slice()));
+
+    var idx_builder = ImplIndexBuilder.new();
+    std
+        .panic
+        .assert(
+            idx_builder
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: impl_stateless,
+                        trait_decl: iface,
+                        subject: stateless_ty,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            idx_builder
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: impl_stateful,
+                        trait_decl: iface,
+                        subject: stateful_ty,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    fc.impl_index.* = idx_builder.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+
+    let fn_void_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_void);
+
+    -- Private helper 1 (`Vec.reserve_slow` shape): inferred `write(impl_quote(1))` projected via `view_member`.
+    let priv_impl = fc.decls.add(.module = 0u32, .exported = false);
+    std.panic.assert(fc.decls.set_signature(priv_impl, TypeId.from_term(pool, fn_void_sig).unwrap()));
+    publish_private_projected_cert(fc, priv_impl, Place { root: .impl_quote, ordinal: 1u32 }, view_member);
+
+    -- Private helper 2 (`std.env.args_alloc` shape): inferred `write(env_param(0))` projected via `view_member`.
+    let priv_env = fc.decls.add(.module = 0u32, .exported = false);
+    std.panic.assert(fc.decls.set_signature(priv_env, TypeId.from_term(pool, fn_void_sig).unwrap()));
+    publish_private_projected_cert(fc, priv_env, Place { root: .env_param, ordinal: 0u32 }, view_member);
+
+    -- Private helper 3 (adversarial): UNPROJECTED `write(impl_quote(1))` with empty `effect_members`.
+    let priv_raw = fc.decls.add(.module = 0u32, .exported = false);
+    std.panic.assert(fc.decls.set_signature(priv_raw, TypeId.from_term(pool, fn_void_sig).unwrap()));
+    publish_private_projected_cert(fc, priv_raw, Place { root: .impl_quote, ordinal: 1u32 }, null);
+
+    var ov = ImplOverlay.new();
+    let rt_stateless = pool.alloc_term(RawTermTag.runtime_global, global_stateless.raw_u32());
+    let rt_stateful = pool.alloc_term(RawTermTag.runtime_global, global_stateful.raw_u32());
+    let env_stateless =
+        pool
+            .intern_env(
+                [
+                    RuntimeAtom {
+                        kind: .global_singleton,
+                        payload_a: global_stateless.raw_u32(),
+                        payload_b: 0u32,
+                    },
+                ]
+                    .as_slice(),
+            );
+    let env_stateful =
+        pool
+            .intern_env(
+                [
+                    RuntimeAtom {
+                        kind: .global_singleton,
+                        payload_a: global_stateful.raw_u32(),
+                        payload_b: 0u32,
+                    },
+                ]
+                    .as_slice(),
+            );
+    let hole0 = pool.runtime_hole(0u16);
+
+    -- Case A1: `priv_impl` called with direct `runtime_global(GLOBAL_STATELESS)` -> PASS.
+    let pkt_a1 =
+        [
+            BodyOperand.word(2u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .ty(ty(stateless_ty)),
+            .ty(ty(rt_stateless)),
+        ];
+    std
+        .panic
+        .assert(run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_impl, pkt_a1.as_slice()).is_ok());
+
+    -- Case A2: `priv_impl` called with `(hole(0), [global_singleton(GLOBAL_STATELESS)])` -> PASS.
+    let pkt_a2 =
+        [
+            BodyOperand.word(2u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .ty(ty(stateless_ty)),
+            .ty(TypeRef.with_env(hole0, env_stateless)),
+        ];
+    std
+        .panic
+        .assert(run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_impl, pkt_a2.as_slice()).is_ok());
+
+    -- Case B: `priv_env` called with `runtime = [global_singleton(GLOBAL_STATELESS)]` -> PASS.
+    let pkt_b = [BodyOperand.word(1u32), .env(env_stateless), .ty(ty(stateless_ty))];
+    std
+        .panic
+        .assert(run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_env, pkt_b.as_slice()).is_ok());
+
+    -- Adversarial C1: `priv_impl` with read-only `GLOBAL_STATEFUL` MUST fail with `ReadOnlyWrite`.
+    let pkt_c1 =
+        [
+            BodyOperand.word(2u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .ty(ty(stateful_ty)),
+            .ty(ty(rt_stateful)),
+        ];
+    std
+        .panic
+        .assert(
+            run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_impl, pkt_c1.as_slice())
+                matches error VerifyErr.ReadOnlyWrite(_),
+        );
+
+    -- Adversarial C2: `priv_env` with read-only `GLOBAL_STATEFUL` MUST fail with `ReadOnlyWrite`.
+    let pkt_c2 = [BodyOperand.word(1u32), .env(env_stateful), .ty(ty(stateful_ty))];
+    std
+        .panic
+        .assert(
+            run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_env, pkt_c2.as_slice())
+                matches error VerifyErr.ReadOnlyWrite(_),
+        );
+
+    -- Adversarial D: UNPROJECTED `write(impl_quote(1))` MUST STILL fail with `ReadOnlyWrite` even for `GLOBAL_STATELESS`.
+    std
+        .panic
+        .assert(
+            run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_raw, pkt_a1.as_slice())
+                matches error VerifyErr.ReadOnlyWrite(_),
+        );
+}
