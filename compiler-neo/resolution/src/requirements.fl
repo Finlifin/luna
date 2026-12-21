@@ -487,9 +487,13 @@ where
             ) while not (query.phase matches .runtime_phase)
             or query.args.len() != 0usize
             or self.world.*.standalone.*;
-        return search
-            .Choice
-            .failure(.no_matching_impl) while self.world.*.lookup(.resource(.copy)) != query.trait_decl;
+        let copy_id? = self.world.*.lookup(.resource(.copy)) else {
+            return search.Choice.failure(.no_matching_impl);
+        }
+        let canonical_marker =
+            copy_id == query.trait_decl
+                or (self.bitwise_clone_ok.* and self.world.*.lookup(.resource(.clone)) == query.trait_decl);
+        return search.Choice.failure(.no_matching_impl) while not canonical_marker;
 
         let unit = self.unit.*;
         let tag = unit.pool.tag_of(query.subject.core);
@@ -507,9 +511,13 @@ where
         self.fuel.* -= 1u32;
         for i in 0usize..repr.owned.len() {
             let elem = repr.owned.get(i).unwrap();
+
+            -- Bitwise Clone on a product requires every owned element to be
+            -- strictly `Copy` (never `Drop`, `Linear`, or `Clone`-only),
+            -- matching `search.fl`'s canonical scalar marker rule.
             let sub_query = Query {
                 subject: elem,
-                trait_decl: query.trait_decl,
+                trait_decl: copy_id,
                 args: query.args,
                 phase: query.phase,
             }

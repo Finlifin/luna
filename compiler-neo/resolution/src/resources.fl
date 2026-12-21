@@ -1476,6 +1476,247 @@ test product_structural_copy_and_clone_respect_element_resources {
                 ptc.ref,
             );
     std.panic.assert(sel_open matches .no_matching_impl);
+
+    -- 7. Direct Clone method dispatch on `Tuple<u32, bool>` (outside classification,
+    --    `bitwise_clone_ok == false`) stays rejected so no methodless witness escapes.
+    let sel_clone_dispatch =
+        solver
+            .select_trait_impl(
+                pt.ref,
+                tup_copy,
+                clone_trait,
+                Slice<TypeRef>.empty(),
+                .runtime_phase,
+                world.ref,
+                inf.ref,
+                ptc.ref,
+            );
+    std.panic.assert(sel_clone_dispatch matches .no_matching_impl);
+}
+
+test optional_and_error_product_copy_and_clone_agree_without_exposing_clone_dispatch {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let decls = unit.ref.decls;
+    let pool = unit.ref.pool;
+
+    let copy_trait = decls.add();
+    let clone_trait = decls.add();
+    let drop_trait = decls.add();
+    let linear_trait = decls.add();
+    let once_trait = decls.add();
+    let product_decl = decls.add();
+    std.panic.assert(decls.set_fields(product_decl, Slice<TermId>.empty(), .kind = .product));
+    let list_decl = decls.add();
+    let drop_decl = decls.add();
+    let lin_decl = decls.add();
+    let drop_ty = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, drop_decl.raw_u32()));
+    let lin_ty = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, lin_decl.raw_u32()));
+
+    var world = ImplOverlay.new();
+    let u32_ty = TypeRef.pure_core(TermId.ty_u32);
+    let bool_ty = TypeRef.pure_core(TermId.ty_bool);
+    protocol_tests.bind(world.ref, .resource(.copy), copy_trait, u32_ty);
+    protocol_tests.bind(world.ref, .resource(.clone), clone_trait, u32_ty);
+    protocol_tests.bind(world.ref, .resource(.copy), copy_trait, bool_ty);
+    protocol_tests.bind(world.ref, .resource(.clone), clone_trait, bool_ty);
+    protocol_tests.bind(world.ref, .resource(.drop), drop_trait, drop_ty);
+    protocol_tests.bind(world.ref, .resource(.clone), clone_trait, drop_ty);
+    protocol_tests.bind(world.ref, .resource(.linear), linear_trait, lin_ty);
+    world.ref.register(.resource(.once), once_trait);
+
+    let bound_t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let bound_e = pool.try_bound(0u32, 1u32, 0u32).unwrap();
+    let opt_t = pool.alloc_term(RawTermTag.optional, bound_t.raw_u32());
+    let err_et = pool.error_result(bound_t, [bound_e].as_slice());
+
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let opt_copy_impl = decls.add();
+    let opt_clone_impl = decls.add();
+    let err_copy_impl = decls.add();
+    let err_clone_impl = decls.add();
+    let req_t_copy = builder.ref.requirements([ImplRequirement.satisfies(bound_t, copy_trait)].as_slice());
+    let req_t_clone =
+        builder.ref.requirements([ImplRequirement.satisfies(bound_t, clone_trait)].as_slice());
+    let req_et_copy =
+        builder
+            .ref
+            .requirements(
+                [
+                    ImplRequirement.satisfies(bound_e, copy_trait),
+                    ImplRequirement.satisfies(bound_t, copy_trait),
+                ]
+                    .as_slice(),
+            );
+    let req_et_clone =
+        builder
+            .ref
+            .requirements(
+                [
+                    ImplRequirement.satisfies(bound_e, clone_trait),
+                    ImplRequirement.satisfies(bound_t, clone_trait),
+                ]
+                    .as_slice(),
+            );
+    std
+        .panic
+        .assert(
+            builder
+                .ref
+                .add_for(
+                    pool,
+                    luna_fcu.ImplEntry {
+                        impl_decl: opt_copy_impl,
+                        trait_decl: copy_trait,
+                        subject: opt_t,
+                        params: 1u32,
+                        phase: .runtime,
+                        constraints: req_t_copy,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            builder
+                .ref
+                .add_for(
+                    pool,
+                    luna_fcu.ImplEntry {
+                        impl_decl: opt_clone_impl,
+                        trait_decl: clone_trait,
+                        subject: opt_t,
+                        params: 1u32,
+                        phase: .runtime,
+                        constraints: req_t_clone,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            builder
+                .ref
+                .add_for(
+                    pool,
+                    luna_fcu.ImplEntry {
+                        impl_decl: err_copy_impl,
+                        trait_decl: copy_trait,
+                        subject: err_et,
+                        params: 2u32,
+                        phase: .runtime,
+                        constraints: req_et_copy,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            builder
+                .ref
+                .add_for(
+                    pool,
+                    luna_fcu.ImplEntry {
+                        impl_decl: err_clone_impl,
+                        trait_decl: clone_trait,
+                        subject: err_et,
+                        params: 2u32,
+                        phase: .runtime,
+                        constraints: req_et_clone,
+                    },
+                ),
+        );
+    unit.ref.impl_index.* = builder.freeze();
+
+    let list_copy =
+        pool
+            .intern(
+                RawTermTag.val_nominal,
+                0u32,
+                [list_decl.raw_u32(), u32.MAX, 2u32, TermId.ty_u32.raw_u32(), TermId.ty_bool.raw_u32()]
+                    .as_slice(),
+            );
+    let tup_copy =
+        TypeRef
+            .pure_core(pool.application(RawTermTag.normal_form_type, product_decl, [list_copy].as_slice()));
+    let list_nested =
+        pool
+            .intern(
+                RawTermTag.val_nominal,
+                0u32,
+                [list_decl.raw_u32(), u32.MAX, 2u32, tup_copy.core.raw_u32(), TermId.ty_u32.raw_u32()]
+                    .as_slice(),
+            );
+    let tup_nested =
+        TypeRef
+            .pure_core(
+                pool.application(RawTermTag.normal_form_type, product_decl, [list_nested].as_slice()),
+            );
+    let list_drop =
+        pool
+            .intern(
+                RawTermTag.val_nominal,
+                0u32,
+                [list_decl.raw_u32(), u32.MAX, 2u32, TermId.ty_u32.raw_u32(), drop_ty.core.raw_u32()]
+                    .as_slice(),
+            );
+    let tup_drop =
+        TypeRef
+            .pure_core(pool.application(RawTermTag.normal_form_type, product_decl, [list_drop].as_slice()));
+    let list_lin =
+        pool
+            .intern(
+                RawTermTag.val_nominal,
+                0u32,
+                [list_decl.raw_u32(), u32.MAX, 2u32, TermId.ty_u32.raw_u32(), lin_ty.core.raw_u32()]
+                    .as_slice(),
+            );
+    let tup_lin =
+        TypeRef
+            .pure_core(pool.application(RawTermTag.normal_form_type, product_decl, [list_lin].as_slice()));
+
+    let opt_tup_copy = TypeRef.pure_core(pool.alloc_term(RawTermTag.optional, tup_copy.core.raw_u32()));
+    let opt_tup_nested = TypeRef.pure_core(pool.alloc_term(RawTermTag.optional, tup_nested.core.raw_u32()));
+    let err_tup_copy = TypeRef.pure_core(pool.error_result(tup_copy.core, [TermId.ty_u32].as_slice()));
+    let opt_tup_drop = TypeRef.pure_core(pool.alloc_term(RawTermTag.optional, tup_drop.core.raw_u32()));
+    let opt_tup_lin = TypeRef.pure_core(pool.alloc_term(RawTermTag.optional, tup_lin.core.raw_u32()));
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+
+    -- Positive: `?Tuple<u32, bool>`, `?Tuple<Tuple<u32, bool>, u32>`, and `!u32 Tuple<u32, bool>`
+    -- satisfy both Copy and Clone during classification (no `InvalidCopy(.missing_clone)`).
+    let rep_opt_copy = classify_resource_traits(pt.ref, opt_tup_copy, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(rep_opt_copy.is_copy and rep_opt_copy.is_clone and not rep_opt_copy.needs_drop);
+
+    let rep_opt_nested =
+        classify_resource_traits(pt.ref, opt_tup_nested, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(rep_opt_nested.is_copy and rep_opt_nested.is_clone and not rep_opt_nested.needs_drop);
+
+    let rep_err_copy = classify_resource_traits(pt.ref, err_tup_copy, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(rep_err_copy.is_copy and rep_err_copy.is_clone and not rep_err_copy.needs_drop);
+
+    -- Negative: `?Tuple<u32, DropType>` never receives bitwise Clone or Copy, and `?Tuple<u32, Linear>` stays Linear.
+    let rep_opt_drop = classify_resource_traits(pt.ref, opt_tup_drop, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not rep_opt_drop.is_copy and not rep_opt_drop.is_clone and rep_opt_drop.needs_drop);
+
+    let rep_opt_lin = classify_resource_traits(pt.ref, opt_tup_lin, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(rep_opt_lin.is_linear and not rep_opt_lin.is_copy and not rep_opt_lin.is_clone);
+
+    -- Negative: direct Clone dispatch on `?Tuple<u32, bool>` stays rejected outside classification.
+    let sel_opt_clone =
+        solver
+            .select_trait_impl(
+                pt.ref,
+                opt_tup_copy,
+                clone_trait,
+                Slice<TypeRef>.empty(),
+                .runtime_phase,
+                world.ref,
+                inf.ref,
+                ptc.ref,
+            );
+    std.panic.assert(sel_opt_clone matches .no_matching_impl);
 }
 
 test associated_type_call_normalizes_published_constant_lambda_during_resource_walk {
