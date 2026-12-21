@@ -809,7 +809,7 @@ fn append_formals(
                 continue while args[j].index.* != slot;
 
                 if args[j].semantic.* is term? do {
-                    actual = TypeRef.pure_core(term);
+                    actual = term;
                     break;
                 }
 

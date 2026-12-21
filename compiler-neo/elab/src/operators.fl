@@ -304,9 +304,25 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
     }
 
-    fn apply_binary(*self, n: HirNode, a: ExprId, right: ExprId) -> !ElabErr ExprId {
-        let t = self.value_type(a);
-        let rhs = self.value_type(right);
+    fn apply_binary(*self, n: HirNode, raw_a: ExprId, raw_right: ExprId) -> !ElabErr ExprId {
+        let raw_t = self.value_type(raw_a);
+        let raw_rhs = self.value_type(raw_right);
+        let t = self.value_operand(raw_t).ok_or(ElabErr.InvalidType)!;
+        let rhs = self.value_operand(raw_rhs).ok_or(ElabErr.InvalidType)!;
+        let a = if raw_t == t {
+            raw_a
+        } else {
+            self.unit.*.body.block(Slice<ExprId>.empty(), raw_a, t, .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+        }
+        let right = if raw_rhs == rhs {
+            raw_right
+        } else {
+            self.unit.*.body.block(Slice<ExprId>.empty(), raw_right, rhs, .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+        }
 
         -- Only identity evidence can make the operands homogeneous.
         -- Arbitrary conversions would preempt heterogeneous overloads.
@@ -398,7 +414,24 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let metadata = fc.metadata(d)! {
             _ => return null,
         }
-        metadata.encoding?.base
+        if metadata.encoding is repr? do {
+            return repr.base;
+        }
+        return null while metadata.kind != .enumeration or metadata.fields.is_empty();
+        for j in 0usize..metadata.fields.len_usize() {
+            let payload = fc.field_type(d, j)?;
+            return null while payload != TermId.ty_unit;
+        }
+        let scope = self.input.*.for_decl(d)?;
+        var binder = sigs.Binder.open(fc, scope, d)! {
+            _ => return null,
+        }
+        let attrs = infra_attrs.read(binder.ref)! {
+            _ => return null,
+        }
+        let base = attrs.enum_base?;
+        return null while base == TermId.ty_symbol or int_info(fc, base).is_none();
+        base
     }
 
     fn representation(*self, t: TypeRef) -> !ElabErr ?TypeRef {
@@ -475,14 +508,14 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let infer_right = self.contextual_literal(b) or shorthand_right;
             if infer_left and not infer_right {
                 let right = self.check(b, null)!;
-                let t = self.value_type(right);
+                let t = self.value_operand(self.value_type(right)).ok_or(ElabErr.InvalidType)!;
                 let numeric = int_info(fc, t.core).is_some() or is_float(t.core) or self.bit_vector(t);
                 let left = self.check(a, if shorthand_left or numeric { t } else { null })!;
 
                 return self.apply_binary(n, left, right);
             }
             let left = self.check(a, if infer_left { context } else { null })!;
-            let t = self.value_type(left);
+            let t = self.value_operand(self.value_type(left)).ok_or(ElabErr.InvalidType)!;
             let hint: ?TypeRef = when {
                 shorthand_right or (self.kind(b) matches .null_val or .symbol) => t,
                 infer_right
@@ -503,7 +536,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if tag == .cast_expr {
             let value = self.check_place(a)!;
             let t = self.type_at(self.child(n, 1usize)!)!;
-            let src = self.value_type(value).core;
+            let src = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!.core;
 
             if self.kind(a) == .deref and self.needs_move(self.value_type(value)) {
                 let representation = self.representation(self.value_type(value))!;
@@ -1425,6 +1458,70 @@ test discrete_tag_casts_to_base_and_scalars_while_gating_non_exhaustive_reverse 
         .panic
         .assert(
             expr_tests.program(bad_bool.as_str(), code.ref, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test reachability_qualified_optional_compares_with_payload {
+    var code = 0u16;
+    let src =
+        "trait Eq where .Rhs: Type = Self { fn eq(*self, other: *Rhs) -> bool; } "
+        "impl Eq for str { fn eq(*self, other: *str) -> bool { true } } "
+        "impl Eq for ?T where T :- Eq { fn eq(*self, other: *?T) -> bool { true } } "
+        "struct Buf { s: ?str } "
+        "impl Buf { fn text(*self) -> &self ?str { self.s.* } } "
+        "fn run(b: *Buf) -> bool { b.text() == \"open\" }";
+    let _ = expr_tests.program(src, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("reachability optional == payload failed {} {}", code, err'tag_name),
+    }
+}
+
+test base_type_unit_enum_casts_to_base_and_scalars {
+    var code = 0u16;
+    let header =
+        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+        "^attrs.base_type(u32) enum VkFormat { undef = 0, r8 = 9, srgb = 43 } ";
+
+    -- Positive: base_type unit enum casts to its declared base and other scalar integers.
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(f: VkFormat) -> usize {{ let r: u32 = f.as(u32); let u: usize = f.as(usize); r.as(usize) + u }}",
+                header,
+            );
+    let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true)! {
+        err => std.panic.panic("base_type unit enum cast failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.unary_conv));
+
+    -- Negative 1: reverse integer -> sparse unit enum cast must still reject.
+    let bad_rev = std.fmt.format("{}fn run(raw: u32) -> VkFormat {{ raw.as(VkFormat) }}", header);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_rev.as_str(), code.ref, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Negative 2: payload enum with base_type must NOT allow raw scalar bitcast.
+    let bad_payload =
+        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+        "^attrs.base_type(u32) enum Tagged { a, b(u32) } "
+        "fn run(t: Tagged) -> u32 { t.as(u32) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_payload, code.ref, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Negative 3: unit enum without base_type attribute remains rejected.
+    let bad_plain = "enum Plain { a, b } fn run(p: Plain) -> u32 { p.as(u32) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_plain, code.ref, .attrs_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
 }

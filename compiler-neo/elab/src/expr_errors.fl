@@ -301,6 +301,12 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return fact.equal == comparison.equal;
             }
         }
+        if
+            a.env == c.env
+                and self.unit.*.ptc.prove(.ty_eq(a.core, c.core), .pool = fc.pool) matches .proved(_)
+        {
+            return comparison.equal;
+        }
         null
     }
 
@@ -340,24 +346,33 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return null while not owner.modifiers.is_pure or not owner.modifiers.is_comptime;
         let body? = owner.body else { return null; }
         let args = self.recipe_inputs(recipe)!;
+        var all_closed = true;
         for i in 0usize..args.len() {
             let actual = args.get(i).unwrap();
             let closed =
                 luna_pool.closed_identity(pool, actual.core, .env = actual.env)
                     or (self.unit.*.normalized_instance.*
                         and expr_inline.closed_instance_type(pool, actual));
-            return null while not closed;
+            if not closed {
+                all_closed = false;
+                break;
+            }
         }
         var b = sigs.Binder.open(fc, source, decl)!;
 
         -- Check preconditions on the caller's substituted values before
-        -- interpreting a body. The binder itself still names formals.
+        -- interpreting a body. Never bypass a `requires` clause on open
+        -- arguments; an unconstrained producer may still reduce via an
+        -- active `inline if` / PTC equality fact in `selected_row`.
         if requirements.constrained(source, owner.node) {
+            return null while not all_closed;
             var values = Vec<TypeRef>.new();
             for i in 0usize..args.len() {
                 values.push(self.component(recipe, args.get(i).unwrap().core));
             }
             requirements.check(self.pt.*, self.unit.*, b.ref, owner.node, values.as_slice())!;
+        } else if not all_closed and self.unit.*.type_tests.is_empty() {
+            return null;
         }
         b.alias_args = args.as_slice();
         let row? = self.selected_row(b.ref, body, recipe)! else { return null; }
@@ -754,18 +769,107 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.error_convert, pack_sub(1u8, value.raw_u32()), result)
     }
 
+    fn member_has_variant(*self, member: TypeRef, segs: Slice<SymId>) -> !ElabErr bool {
+        return false while segs.is_empty();
+        let decl? = self.nominal(member.core) else { return false; }
+        let meta = fc.metadata(decl)! {
+            _ => return false,
+        }
+        return false while meta.kind != .enumeration;
+        if segs.len() == 1usize {
+            self.variant(member, segs[0usize].*)! {
+                .InvalidPattern or .UnknownName => return false,
+                err => return error err,
+            }
+            return true;
+        }
+        let scope? = self.input.*.for_decl(decl) else { return false; }
+        let owner = scope.owner(decl).unwrap();
+        var variants = Vec<HirNodeId>.new();
+        var paths = infra_headers.VariantPaths { strings: fc.strings }
+        infra_headers.leaves(scope, owner.node, variants.ref, 0u32, .paths = paths.ref)!;
+        var wanted = String.new();
+        for i in 0usize..segs.len() {
+            if i != 0usize {
+                wanted.push_str(".");
+            }
+            wanted.push_str(fc.strings.get(segs[i].*).unwrap_or(""));
+        }
+        for i in 0usize..paths.names.len() {
+            return true while paths.names.get_ref(i).unwrap().as_str() == wanted.as_str();
+        }
+        false
+    }
+
+    fn unique_variant_member(*self, row: TypeRef, segs: Slice<SymId>) -> !ElabErr ?TermId {
+        let count = fc.pool.extra_slice(row.core).len_usize();
+        var unique: ?TermId = null;
+        for i in 2usize..count {
+            let key = self.signature_term(row.core, i)!;
+            let member = self.component(row, key);
+            continue while not self.member_has_variant(member, segs)!;
+            return error ElabErr.Ambiguous while unique.is_some();
+            unique = key;
+        }
+        return unique while unique.is_some();
+        return null while count <= 3usize;
+        error ElabErr.UnknownName
+    }
+
     -- Retain the actual row key, including its arguments. A bare
-    -- enum owner may infer its arguments only from a unique member.
+    -- enum or struct owner may infer its arguments only from a unique member.
     fn error_head(*self, id: HirNodeId, row: TypeRef) -> !ElabErr ?TermId {
         let n = self.node(id);
         let .pattern(p) = n.element else { return error ElabErr.InvalidPattern; }
         let kind = self.input.hir.*.pat_tag(p).unwrap();
-        if kind matches .app_tuple or .app_struct or .guard_pat {
+        if kind == .guard_pat {
             return self.error_head(self.child(n, 0usize)!, row);
+        }
+        if kind matches .app_tuple or .app_struct {
+            let head_id = self.child(n, 0usize)!;
+            let head_node = self.node(head_id);
+            let .pattern(hp) = head_node.element else { return error ElabErr.InvalidPattern; }
+            let head_tag = self.input.hir.*.pat_tag(hp).unwrap();
+            if head_tag == .binding {
+                let name = head_node.name.ok_or(ElabErr.InvalidPattern)!;
+                let decl = sigs.reference(fc, self.input.*, head_id, name).ok_or(ElabErr.UnknownName)!;
+                var unique: ?TermId = null;
+                for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+                    let key = self.signature_term(row.core, i)!;
+                    continue while self.nominal(key) != decl;
+                    return error ElabErr.Ambiguous while unique.is_some();
+                    unique = key;
+                }
+                return unique while unique.is_some();
+                return error ElabErr.InvalidPattern;
+            }
+            if head_tag == .nf_pat {
+                let applied = self.local_type(head_id, .pattern_owner = true)!;
+                for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+                    let key = self.signature_term(row.core, i)!;
+                    return key while self.component(row, key) == applied;
+                }
+                return error ElabErr.InvalidPattern;
+            }
+            if head_tag == .projection {
+                if self.local_type(head_id, .pattern_owner = true) is applied! do {
+                    for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+                        let key = self.signature_term(row.core, i)!;
+                        return key while self.component(row, key) == applied;
+                    }
+                }
+            }
+            return self.error_head(head_id, row);
+        }
+        if kind == .symbol {
+            let name = n.name.ok_or(ElabErr.InvalidPattern)!;
+            return self.unique_variant_member(row, [name].as_slice());
         }
         return null while kind != .projection;
         var segs = Vec<SymId>.new();
-        let path? = self.pattern_variant_path(id, segs.ref)! else { return null; }
+        let path? = self.pattern_variant_path(id, segs.ref)! else {
+            return self.unique_variant_member(row, segs.as_slice());
+        }
         let owner = self.node(path);
         let .pattern(head) = owner.element else { return error ElabErr.InvalidPattern; }
         if self.input.hir.*.pat_tag(head) == .binding {
@@ -1885,4 +1989,90 @@ test error_handler_arm_maps_error_into_deferred_and_concrete_return_rows {
             expr_tests.program(non_err_ctx.as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test multi_error_patterns_dispatch_struct_errors_and_leading_dot_variants {
+    var code = 0u16;
+    let defs =
+        "enum AllocErr { OutOfMemory, InvalidLayout } "
+        "struct RejectErr {} "
+        "enum ResolveErr { PrivateImport, AmbiguousName } "
+        "fn write_op() -> ![AllocErr, RejectErr] void; "
+        "fn resolve_op() -> ![AllocErr, ResolveErr] u32; ";
+
+    -- Positive 1: matching a struct error in a multi-error row succeeds.
+    let ok_struct =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> bool {{ write_op() match {{ error RejectErr {{}} => true, _ => false, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_struct.as_str(), code.ref)! {
+        err => std.panic.panic("struct error pattern failed {} {}", code, err'tag_name),
+    }
+
+    -- Positive 2: unqualified leading-dot variants route to the unique owning error enum.
+    let ok_dot =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> !AllocErr u32 {{ "
+                "resolve_op()! {{ "
+                "    AllocErr.OutOfMemory => return error AllocErr.OutOfMemory, "
+                "    AllocErr.InvalidLayout => return error AllocErr.InvalidLayout, "
+                "    .PrivateImport or .AmbiguousName => return 0u32, "
+                "}} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_dot.as_str(), code.ref)! {
+        err => std.panic.panic("leading-dot multi-error catch failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative 1: unknown leading-dot variant in a multi-error row must reject.
+    let bad_unknown =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> !AllocErr u32 {{ "
+                "resolve_op()! {{ .Bogus => return 0u32, _ => return 1u32, }} }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad_unknown.as_str(), code.ref) matches error ElabErr.UnknownName);
+
+    -- Negative 2: ambiguous leading-dot variant shared by two error enums must reject.
+    let bad_ambig =
+        "enum ErrA { Shared } "
+        "enum ErrB { Shared } "
+        "fn op() -> ![ErrA, ErrB] u32; "
+        "fn run() -> u32 { op()! { .Shared => 0u32, } }";
+    std.panic.assert(expr_tests.program(bad_ambig, code.ref) matches error ElabErr.Ambiguous);
+}
+
+test inline_if_allocator_identity_collapses_deferred_error_row {
+    var code = 0u16;
+    let ok =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "struct SysAlloc {} "
+        "static GLOBAL: SysAlloc = SysAlloc {} "
+        "struct Id where quote x: lift Type.vars.Any {} "
+        "enum AllocErr { OutOfMemory } "
+        "enum DomainErr { Failed } "
+        "pure comptime fn DecideAllocErr(quote a: lift Type.vars.Any) -> List<Type> { "
+        "    if Id<a> == Id<GLOBAL.ref> { [] } else { [AllocErr] } "
+        "} "
+        "fn deliver_alloc(r: !AllocErr T) -> !DecideAllocErr(alloc) T "
+        "where quote alloc: lift Type.vars.Any, T: Type; "
+        "fn run(r: ![AllocErr, DomainErr] T) -> !DecideAllocErr(alloc) !DomainErr T "
+        "where quote alloc: lift Type.vars.Any, T: Type { "
+        "    inline if Id<alloc> == Id<GLOBAL.ref> { "
+        "        r! { AllocErr.OutOfMemory => { "
+        "            let f: !AllocErr T = error AllocErr.OutOfMemory; "
+        "            deliver_alloc<alloc>(f) "
+        "        }, } "
+        "    } else { r } "
+        "}";
+    let _ = expr_tests.program(ok, code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("inline if DecideAllocErr collapse failed {} {}", code, err'tag_name),
+    }
 }

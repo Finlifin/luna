@@ -189,7 +189,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         read
     }
 
-    fn prove_refinement(*self, target: TypeRef, subject: TypeRef) -> !ElabErr void {
+    fn prove_refinement(*self, target: TypeRef, raw_subject: TypeRef) -> !ElabErr void {
+        let subject = self.value_operand(raw_subject).ok_or(ElabErr.InvalidType)!;
         let raw =
             TermId.from_raw(fc.pool.extra_word(target.core, 1usize).unwrap()).ok_or(ElabErr.InvalidType)!;
         let condition = self.component(target, raw);
@@ -238,8 +239,15 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             )
     }
 
-    fn satisfies_refined_type(*self, actual: TypeRef, target: TypeRef, depth: u32) -> !ElabErr bool {
+    fn satisfies_refined_type(
+        *self,
+        raw_actual: TypeRef,
+        raw_target: TypeRef,
+        depth: u32,
+    ) -> !ElabErr bool {
         return error ElabErr.BudgetExhausted while depth >= 32u32;
+        let actual = self.value_operand(raw_actual).ok_or(ElabErr.InvalidType)!;
+        let target = self.value_operand(raw_target).ok_or(ElabErr.InvalidType)!;
         return true while actual == target or actual.core == TermId.ty_noreturn;
         return true while target.core == TermId.ty_any and not target.has_runtime_env();
         if
@@ -921,6 +929,38 @@ test structural_refined_product_coercion_and_deferred_carrier_specialization {
         .assert(
             expr_tests
                 .program(bad_optional.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test reachability_qualified_value_satisfies_trait_refinement {
+    var code = 0u16;
+    let defs =
+        "pub typealias Any = .Any'builtin; "
+        "trait Show { fn show(self) -> u32; } "
+        "impl Show for str { fn show(self) -> u32 { 1u32 } } "
+        "struct Buf { s: str } "
+        "impl Buf { fn view(*self) -> &self str { self.s.* } } "
+        "fn accept(x: refines { Itself :- Show } Any) -> u32 { 0u32 } ";
+    let ok = std.fmt.format("{}fn run(b: *Buf) -> u32 {{ accept(b.view()) }}", defs);
+    let _ = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("reachability trait refinement failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: reachability-qualified value whose underlying type lacks Show must still reject.
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}struct NoShow {{}} "
+                "impl Buf {{ fn raw(*self) -> &self NoShow {{ NoShow {{}} }} }} "
+                "fn run(b: *Buf) -> u32 {{ accept(b.raw()) }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
                 matches error ElabErr.TypeMismatch,
         );
 }

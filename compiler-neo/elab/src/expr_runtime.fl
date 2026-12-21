@@ -21,7 +21,7 @@ struct RuntimeScope {
     slots: Slice<LocalIdx>,
     locals: Slice<luna_body_ir.LocalMeta>,
     atoms: Vec<RuntimeAtom> = Vec<RuntimeAtom>.new(),
-    carriers: Vec<TermId> = Vec<TermId>.new(),
+    carriers: Vec<TypeRef> = Vec<TypeRef>.new(),
 }
 
 impl RuntimeScope {
@@ -48,10 +48,12 @@ impl RuntimeScope {
                 or self.atoms.len() > u16.MAX.as(usize);
             let hole = pool.runtime_hole(self.atoms.len().as(u16));
             var atom = RuntimeAtom.local_slot(slot.raw_u32());
-            var carrier = entry.ty.core;
+            var carrier = entry.ty;
             if address {
                 atom.payload_b = 1u32;
-                carrier = pool.alloc_term(RawTermTag.pointer, carrier.raw_u32());
+                carrier =
+                    TypeRef
+                        .with_env(pool.alloc_term(RawTermTag.pointer, carrier.core.raw_u32()), carrier.env);
             }
             self.atoms.push(atom);
             self.carriers.push(carrier);
@@ -106,7 +108,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
             scope.atoms.push(atom);
-            scope.carriers.push(formals[i].ty.*);
+            let formal_carrier = if formals[i].local.*.index() < body.locals_slice().len() {
+                body.locals_slice()[formals[i].local.*.index()].ty.*
+            } else {
+                TypeRef.pure_core(formals[i].ty.*)
+            }
+            scope.carriers.push(formal_carrier);
         }
 
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
@@ -492,8 +499,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         receiver: RuntimeEnvId,
         clauses: *Clauses,
         args: *Vec<calls.Argument>,
+        .extra_env: RuntimeEnvId = RuntimeEnvId.empty,
     ) -> !ElabErr RuntimeEnvId {
-        let open_env = fc.pool.compose_env(receiver, clauses.env.*);
+        var open_env = fc.pool.compose_env(receiver, clauses.env.*);
+        if not extra_env.is_empty() {
+            open_env = fc.pool.compose_env(open_env, extra_env);
+        }
         var atoms = Vec<RuntimeAtom>.new();
         for i in 0usize..fc.pool.env_len(clauses.env.*) {
             atoms.push(fc.pool.env_atom(clauses.env.*, i).unwrap());
@@ -525,7 +536,10 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             count += 1usize;
         }
         clauses.env.* = fc.pool.intern_env(atoms.as_slice());
-        let env = fc.pool.compose_env(receiver, clauses.env.*);
+        var env = fc.pool.compose_env(receiver, clauses.env.*);
+        if not extra_env.is_empty() {
+            env = fc.pool.compose_env(env, extra_env);
+        }
         for i in 0usize..args.len() {
             let a = args.get(i).unwrap();
             let v? = a.value else { continue; }
@@ -1019,4 +1033,60 @@ test quote_param_specialization_instantiates_carrier_and_resolves_inline_identit
     let custom_body = custom_spec.unwrap();
     std.panic.assert(not custom_body.flags.has_inline_control);
     std.panic.assert(not expr_tests.contains(custom_body.ref, RawOp.error_elim));
+}
+
+test dependent_quote_struct_carrier_preserves_env_and_rejects_mismatch {
+    var code = 0u16;
+    let defs =
+        "struct SysAlloc {} "
+        "struct ArenaAlloc {} "
+        "static GLOBAL: SysAlloc = SysAlloc {} "
+        "struct Tree where .A: Type = SysAlloc, quote .alloc: lift *A = GLOBAL.ref { x: u32 } "
+        "struct View where .A: Type = SysAlloc, quote .alloc: lift *A = GLOBAL.ref, "
+        "quote tree: *Tree<.A = A, .alloc = alloc> { id: u32 } "
+        "struct DefaultOnlyView where quote tree: *Tree { id: u32 } ";
+
+    -- Positive 1: default global allocator nested dependent quote struct literal.
+    let ok_default =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ let t = Tree {{ x: 1u32 }}; let v = View<.tree = t.ref> {{ id: 2u32 }}; v.id }}",
+                defs,
+            );
+    let b1 = expr_tests.program(ok_default.as_str(), code.ref)! {
+        err => std.panic.panic("default dependent quote struct failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(b1.ref, RawOp.record));
+
+    -- Positive 2: custom local allocator nested dependent quote struct literal.
+    let ok_custom =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let a = ArenaAlloc {{}}; "
+                "let t = Tree<.A = ArenaAlloc, .alloc = a.ref> {{ x: 1u32 }}; "
+                "let v = View<.A = ArenaAlloc, .alloc = a.ref, .tree = t.ref> {{ id: 3u32 }}; "
+                "v.id }}",
+                defs,
+            );
+    let b2 = expr_tests.program(ok_custom.as_str(), code.ref)! {
+        err => std.panic.panic("custom dependent quote struct failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(b2.ref, RawOp.record));
+
+    -- Negative: passing an arena-backed Tree where DefaultOnlyView requires default allocator must fail.
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let a = ArenaAlloc {{}}; "
+                "let t = Tree<.A = ArenaAlloc, .alloc = a.ref> {{ x: 1u32 }}; "
+                "let v = DefaultOnlyView<t.ref> {{ id: 4u32 }}; "
+                "v.id }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }

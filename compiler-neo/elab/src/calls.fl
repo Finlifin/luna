@@ -40,7 +40,7 @@ struct Argument {
     c_argument: bool = false,
     static_input: bool = false,
     value: ?ExprId = null,
-    semantic: ?TermId = null,
+    semantic: ?TypeRef = null,
 }
 
 derive Clone, Copy for Argument;
@@ -258,6 +258,62 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(word);
         }
         return t while not changed;
+        if tag == RawTermTag.error_qualified and words.len() >= 2usize {
+            let success = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
+            var errors = Vec<TermId>.new();
+            for i in 2usize..words.len() {
+                errors.push(TermId.from_raw(words.get(i).unwrap()).unwrap());
+            }
+            return fc.pool.error_result(success, errors.as_slice());
+        }
+        fc.pool.intern(tag, 0u32, words.as_slice())
+    }
+
+    fn shift_runtime_holes(*self, t: TermId, offset: u32, depth: u32) -> !ElabErr TermId {
+        return t while offset == 0u32;
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        self.unit.*.budgets.spend(1u64)!;
+        let tag = fc.pool.tag_of(t);
+        if tag == RawTermTag.hole {
+            let data = fc.pool.data_of(t);
+            if data / 65_536u32 == 2u32 {
+                let idx = data'bitvec[0..16].as(u32) + offset;
+                return error ElabErr.BudgetExhausted while idx > u16.MAX.as(u32);
+                return fc.pool.runtime_hole(idx.as(u16));
+            }
+            return t;
+        }
+        if data_is_term(tag) {
+            let raw = fc.pool.data_of(t);
+            let sub = self.shift_runtime_holes(TermId.from_raw(raw).unwrap(), offset, depth + 1u32)!;
+            return t while sub.raw_u32() == raw;
+            return fc.pool.alloc_term(tag, sub.raw_u32());
+        }
+        let n = fc.pool.extra_slice(t).len_usize();
+        return t while n == 0usize;
+        var words = Vec<u32>.new();
+        var changed = false;
+        for i in 0usize..n {
+            let old = fc.pool.extra_word(t, i).unwrap();
+            var word = old;
+            if fc.pool.extra_is_term(t, i) {
+                word =
+                    self
+                        .shift_runtime_holes(TermId.from_raw(old).unwrap(), offset, depth + 1u32)!
+                        .raw_u32();
+                changed = changed or word != old;
+            }
+            words.push(word);
+        }
+        return t while not changed;
+        if tag == RawTermTag.error_qualified and words.len() >= 2usize {
+            let success = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
+            var errors = Vec<TermId>.new();
+            for i in 2usize..words.len() {
+                errors.push(TermId.from_raw(words.get(i).unwrap()).unwrap());
+            }
+            return fc.pool.error_result(success, errors.as_slice());
+        }
         fc.pool.intern(tag, 0u32, words.as_slice())
     }
 
@@ -294,6 +350,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         args: Slice<Argument>,
         params: Slice<HirNodeId>,
         first: usize,
+        base_env: RuntimeEnvId,
+        pos_env: *RuntimeEnvId,
     ) -> !ElabErr TermId {
         let decl = source.default_owner;
         let owner = if decl is target? do { source.owner(target) } else { null }
@@ -337,20 +395,32 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     let a = args[j].*;
                     continue while a.index != i or a.via_protocol;
 
-                    let resolved = if a.defaulted {
-                        sigs.resolve_type(fc, source, decl.ok_or(ElabErr.InvalidCall)!, a.source)
+                    let resolved_ty = if a.defaulted {
+                        let t = sigs.resolve_type(fc, source, decl.ok_or(ElabErr.InvalidCall)!, a.source)! {
+                            _ => break,
+                        }
+                        TypeRef.pure_core(t)
+                    } else if is_type {
+                        self.local_type(a.source)! {
+                            _ => break,
+                        }
                     } else {
-                        self.type_at(a.source)
+                        let t = self.type_at(a.source)! {
+                            _ => break,
+                        }
+                        TypeRef.pure_core(t)
                     }
 
-                    let t = resolved! {
-                        _ => break,
-                    }
-
-                    break while fc.pool.sort(t)
+                    break while fc.pool.sort(resolved_ty.core)
                         != (if is_type { luna_pool.Sort.ty } else { luna_pool.Sort.comptime_val });
-                    actual = t;
-                    args[j].semantic.* = t;
+                    args[j].semantic.* = resolved_ty;
+                    if resolved_ty.has_runtime_env() {
+                        let offset = (fc.pool.env_len(base_env) + fc.pool.env_len(pos_env.*)).as(u32);
+                        actual = self.shift_runtime_holes(resolved_ty.core, offset, 0u32)!;
+                        pos_env.* = fc.pool.compose_env(pos_env.*, resolved_ty.env);
+                    } else {
+                        actual = resolved_ty.core;
+                    }
                     break;
                 }
             }
@@ -457,7 +527,18 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             words.set(i, changed.raw_u32());
         }
-        let updated = if words.is_empty() { term } else { pool.intern(tag, 0u32, words.as_slice()) }
+        let updated = if words.is_empty() {
+            term
+        } else if tag == RawTermTag.error_qualified and words.len() >= 2usize {
+            let success = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
+            var errors = Vec<TermId>.new();
+            for i in 2usize..words.len() {
+                errors.push(TermId.from_raw(words.get(i).unwrap()).unwrap());
+            }
+            pool.error_result(success, errors.as_slice())
+        } else {
+            pool.intern(tag, 0u32, words.as_slice())
+        }
         return self.invoke_type(updated)! while tag == RawTermTag.comptime_call;
         return null while term == updated;
         updated
@@ -1054,11 +1135,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return error ElabErr.InvalidCall while domain.has_runtime_env();
                 let body = self.unit.*.body.body;
                 let view = BodyExprView<.body = body> { id: expr }
-                let term = if a.semantic is bound? do {
+                let bound_ty = if a.semantic is bound? do {
                     bound
                 } else {
                     view match {
-                        .constant(.comptime_value(t)) or .constant(.type_value(t)) => t.core,
+                        .constant(.comptime_value(t)) or .constant(.type_value(t)) => t,
                         .residual(_) if not self.unit.*.normalized_instance.* => {
                             -- No physical key exists yet. The caller is replayed
                             -- under its own instance before call discovery.
@@ -1068,8 +1149,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         _ => return error ElabErr.ComptimeFailed,
                     }
                 }
-                return error ElabErr.InvalidCall while fc.pool.sort(term) == .runtime_val;
-                actuals.push(ty(term));
+                return error ElabErr.InvalidCall while fc.pool.sort(bound_ty.core) == .runtime_val;
+                actuals.push(bound_ty);
                 break;
             }
         }
@@ -1370,7 +1451,21 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
         }
-        sig = self.positional_signature(sig, clauses.input, args.as_slice(), params, metas.len())!;
+        var pos_env = RuntimeEnvId.empty;
+        sig =
+            self
+                .positional_signature(
+                    sig,
+                    clauses.input,
+                    args.as_slice(),
+                    params,
+                    metas.len(),
+                    env,
+                    pos_env.ref,
+                )!;
+        if not pos_env.is_empty() {
+            env = fc.pool.compose_env(env, pos_env);
+        }
         if invoke.receiver is receiver? do {
             if not clauses.infer_runtime {
                 let formal = self.signature_term(sig, 2usize)!;
@@ -1379,7 +1474,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         if clauses.infer_runtime {
-            env = self.infer_runtime_arguments(n, sig, self.value_type(callee).env, clauses.ref, args.ref)!;
+            env =
+                self
+                    .infer_runtime_arguments(
+                        n,
+                        sig,
+                        self.value_type(callee).env,
+                        clauses.ref,
+                        args.ref,
+                        .extra_env = pos_env,
+                    )!;
         }
         let result = self.signature_term(sig, 0usize)!;
 
@@ -2194,4 +2298,68 @@ test generic_inherent_type_call_does_not_poison_shared_comptime_memo {
         luna_base.emit_diag(_) => {},
     }
     std.panic.assert(rejected matches error ElabErr.TypeMismatch);
+}
+
+test positional_comptime_type_resorts_error_row_and_preserves_runtime_env {
+    var code = 0u16;
+
+    -- C3: substituting positional `comptime D: Type` into `![AllocErr, D] T` must
+    -- re-sort the error row so `infer_argument` unifies cleanly when `want == null`.
+    let resort =
+        "enum AllocErr { Oom } "
+        "fn forward(comptime D: Type, r: ![AllocErr, D] T) -> !D T where T: Type { "
+        "    r! { AllocErr.Oom => while true {}, } "
+        "} "
+        "enum ResolveErr { Missing } "
+        "fn produce() -> ![AllocErr, ResolveErr] ?u32 { 7u32 } "
+        "fn run() -> !ResolveErr u32 { "
+        "    let v? = forward(ResolveErr, produce())! else { return 0u32; } "
+        "    v "
+        "}";
+    let b_resort = expr_tests.program(resort, code.ref)! {
+        err => std.panic.panic("error row resort failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(b_resort.ref, RawOp.error_propagate));
+
+    -- C4: positional `comptime T: Type` with dependent runtime env works for both
+    -- local slots and quote parameters, while rejecting mismatched runtime env.
+    let env_defs =
+        "struct Map {} "
+        "struct Tree where quote m: *Map { x: u32 } "
+        "fn raw_ptr(comptime T: Type, addr: usize) -> *T; "
+        "fn take_ptr(p: *Tree<m>) -> u32 where quote m: *Map { 1u32 } ";
+    let ok_local =
+        std
+            .fmt
+            .format(
+                "{}fn run(addr: usize) -> u32 {{ let m = Map {{}}; let p = raw_ptr(Tree<m.ref>, addr); take_ptr<m.ref>(p) }}",
+                env_defs,
+            );
+    let b_local = expr_tests.program(ok_local.as_str(), code.ref)! {
+        err => std.panic.panic("local runtime env raw_ptr failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(b_local.ref, RawOp.type_value));
+
+    let ok_quote =
+        std
+            .fmt
+            .format(
+                "{}fn run(addr: usize) -> u32 where quote m: *Map {{ let p = raw_ptr(Tree<m>, addr); take_ptr<m>(p) }}",
+                env_defs,
+            );
+    let b_quote = expr_tests.program(ok_quote.as_str(), code.ref)! {
+        err => std.panic.panic("quote runtime env raw_ptr failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(b_quote.ref, RawOp.type_value));
+
+    let bad_env =
+        std
+            .fmt
+            .format(
+                "{}fn run(addr: usize) -> u32 {{ "
+                "let m1 = Map {{}}; let m2 = Map {{}}; "
+                "let p = raw_ptr(Tree<m1.ref>, addr); take_ptr<m2.ref>(p) }}",
+                env_defs,
+            );
+    std.panic.assert(expr_tests.program(bad_env.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }
