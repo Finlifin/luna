@@ -793,7 +793,7 @@ pure comptime fn verify_official_attr_constructors() -> bool {
     let ok_sec = a_sec.get(.__flurry_pipeline_section, str) == ".rodata.hot";
     let ok_aln = a_aln.get(.__flurry_pipeline_align_section, usize) == 64usize;
     let ok_frame = a_frame.get(.__flurry_codegen_max_frame, usize) == 512usize;
-    let ok_naked = a_naked.__flurry_naked == true;
+    let ok_naked = a_naked.get(.__flurry_naked, bool) == true;
 
     ok_proj
         and ok_rules

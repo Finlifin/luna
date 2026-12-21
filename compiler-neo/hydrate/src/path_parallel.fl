@@ -96,6 +96,19 @@ where
             and kill(strings.buffer(), strings.meta_view(), .heap)
             and system(),
 {
+    let entry_copy = String.try_from_str(config.entry_symbol)!;
+    let owned_cfg = LinkConfig {
+        base_vaddr: config.base_vaddr,
+        entry_symbol: entry_copy.as_str(),
+        is_pie: config.is_pie,
+        enable_gc: config.enable_gc,
+        enable_icf: config.enable_icf,
+        enable_ipra: config.enable_ipra,
+        enable_ext_tsp: config.enable_ext_tsp,
+        emit_got_for_globals: config.emit_got_for_globals,
+        fast_debug_link: config.fast_debug_link,
+    }
+
     let n = products.len();
     var keys = Vec<CguAtomKey>.try_with_capacity(n)!;
     for i in 0usize..n {
@@ -109,7 +122,7 @@ where
         hdr_ptrs.try_push(products[idx].*.header)!;
     }
 
-    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, config)!;
+    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_cfg)!;
     let total_bytes = plan.elf_layout.total_file_bytes.as(usize);
     var image = alloc_zeroed_bytes(total_bytes)!;
 

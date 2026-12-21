@@ -659,6 +659,7 @@ where
     quote alloc: lift *A,
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and read(alloc)
             and kill(func.state_view(), .heap)
             and system(),
 {

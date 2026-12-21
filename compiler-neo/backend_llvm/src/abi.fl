@@ -374,6 +374,7 @@ test large_c_aggregate_crosses_both_byval_and_sret_boundaries {
 
 fn check_c_call(obj: Slice<u8>, indirect: bool) {
     var strings = StringPool.new();
+    let name = strings.intern("combine").unwrap();
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
@@ -381,7 +382,6 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
         digest: Digest256.ZERO,
     }
 
-    let name = strings.intern("combine").unwrap();
     let decl = CodegenDecl {
         name: name,
         kind: .structure,

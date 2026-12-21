@@ -10,4 +10,4 @@ pub pure comptime fn max_frame(bytes: usize) -> Object {
 }
 
 {- Emit a naked function with zero compiler-generated prologue/epilogue (e.g. `flurry_rt._start`). -}
-pub const naked = { __flurry_naked: true }
+pub const naked: Object = { __flurry_naked: true }

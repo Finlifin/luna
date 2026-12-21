@@ -365,12 +365,16 @@ fn record_edit_move_deps(
         if dst_s < slot_count {
             for s in 0usize..slot_count {
                 if spill_slots_alias(func, s, dst_s) {
-                    if slot_readers.get_ref(s) is sr? do {
-                        for ri in 0usize..sr.len() {
-                            push_arc(arcs, sr.get(ri).unwrap().as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+                    if s < slot_readers.len() {
+                        let count = slot_readers.get_ref(s).unwrap().len();
+                        for ri in 0usize..count {
+                            let reader = slot_readers.get_ref(s).unwrap().get(ri).unwrap().as(usize);
+                            push_arc(arcs, reader, i, 1u16, .ho_dosl_mem, 1u8);
                         }
                         if s == dst_s {
-                            sr.clear();
+                            if slot_readers.get_ref(s) is sr? do {
+                                sr.clear();
+                            }
                         }
                     }
                     if slot_last_write.get(s).unwrap() is w? do {
