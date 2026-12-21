@@ -196,6 +196,8 @@ where
 {
     pub spec fn atoms_view(*self) -> MemoryView = self.atoms.buffer();
 
+    pub spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+
     pub fn new() -> Self {
         Self {
             atoms: Vec<CguAtomMeta, .A = A, .allocator = alloc>.new(),
@@ -276,7 +278,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.atoms_view(), .heap)
+                and kill(self.atoms_view(), self.buckets_view(), .heap)
                 and system(),
     {
         if self.find_by_key(key) is existing? do {
@@ -333,7 +335,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.atoms_view(), .heap)
+                and kill(self.atoms_view(), self.buckets_view(), .heap)
                 and system(),
     {
         deliver_alloc<alloc>(
@@ -362,7 +364,7 @@ where
             modify(self)
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.atoms_view(), .heap, .external)
+                and kill(self.atoms_view(), self.buckets_view(), .heap, .external)
                 and system(),
     {
         self.atoms.as_slice().sort_unstable_by(|a, b| a.key.cmp(b.key));

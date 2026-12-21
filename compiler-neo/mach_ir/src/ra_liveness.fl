@@ -179,9 +179,12 @@ impl LivenessInfo {
     }
 }
 
-pub fn compute_liveness_and_next_use(
-    func: *MachFunc<.A = A, .allocator = alloc>,
-) -> LivenessInfo where A :- Allocator, quote alloc: lift *A {
+pub fn compute_liveness_and_next_use(func: *MachFunc<.A = A, .allocator = alloc>) -> LivenessInfo
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and kill(.heap) and system(),
+{
     let nb = func.block_count();
     let vc = func.vreg_count();
     let total = nb * vc;
@@ -387,10 +390,12 @@ pub fn compute_liveness_and_next_use(
     }
 }
 
-pub fn find_fixed_constraint(
-    func: *MachFunc<.A = A, .allocator = alloc>,
-    target_v: VReg,
-) -> ?PReg where A :- Allocator, quote alloc: lift *A {
+pub fn find_fixed_constraint(func: *MachFunc<.A = A, .allocator = alloc>, target_v: VReg) -> ?PReg
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and system(),
+{
     for i in 0usize..func.operands.len() {
         let op = func.operands.get(i).unwrap();
         if op.role == .fixed_def or op.role == .fixed_use {
@@ -527,7 +532,12 @@ pub fn compute_inst_clobber_mask(
     func: *MachFunc<.A = A, .allocator = alloc>,
     iid: MachInstId,
     target: RegTargetConfig,
-) -> Array<u32, 4usize> where A :- Allocator, quote alloc: lift *A {
+) -> Array<u32, 4usize>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and system(),
+{
     var mask = Array<u32, 4usize>.from_repeat(0u32);
     let row = func.inst_row(iid).unwrap();
     if row.flags.is_call {
@@ -550,9 +560,12 @@ pub fn compute_inst_clobber_mask(
 }
 
 -- Compute dominator-tree preorder traversal of blocks (Cooper-Harvey-Kennedy iterative idom).
-pub fn compute_dom_preorder(
-    func: *MachFunc<.A = A, .allocator = alloc>,
-) -> Vec<usize> where A :- Allocator, quote alloc: lift *A {
+pub fn compute_dom_preorder(func: *MachFunc<.A = A, .allocator = alloc>) -> Vec<usize>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and kill(.heap) and system(),
+{
     let nb = func.block_count();
     var preorder = Vec<usize>.new();
     return preorder while nb == 0usize;
@@ -729,7 +742,12 @@ pub fn compute_block_last_use_inst(
     func: *MachFunc<.A = A, .allocator = alloc>,
     live: *LivenessInfo,
     bid: MachBlockId,
-) -> Vec<i32> where A :- Allocator, quote alloc: lift *A {
+) -> Vec<i32>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, live, .heap) and kill(.heap) and system(),
+{
     var last_use = Vec<i32>.new();
     fill_block_last_use_inst(func, live, bid, last_use.ref);
     last_use
@@ -741,7 +759,12 @@ pub fn compute_vreg_forbidden_masks(
     func: *MachFunc<.A = A, .allocator = alloc>,
     live: *LivenessInfo,
     target: RegTargetConfig,
-) -> Vec<Array<u32, 4usize>> where A :- Allocator, quote alloc: lift *A {
+) -> Vec<Array<u32, 4usize>>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, live, .heap) and kill(.heap) and system(),
+{
     let vc = func.vreg_count();
     let nb = func.block_count();
     var forbidden = Vec<Array<u32, 4usize>>.new();

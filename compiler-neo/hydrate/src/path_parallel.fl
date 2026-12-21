@@ -91,7 +91,7 @@ pub fn link_path_parallel_products(
 where
     outcomes
         modify(strings)
-            and read(products, config'reach, .heap)
+            and read(products, products'reach, config'reach, .heap)
             and write(.heap)
             and kill(strings.buffer(), strings.meta_view(), .heap)
             and system(),
@@ -146,7 +146,8 @@ where
             .native_sections { sections, relocs, debug_bytes: _ } => {
                 var sec_ptrs = Vec<*Vec<u8>>.try_with_capacity(sections.len())!;
                 for s in 0usize..sections.len() {
-                    sec_ptrs.try_push(sections.get_ref(s).unwrap().bytes)!;
+                    let sec? = sections.get_ref(s) else { return error HydrateErr.CorruptProductFormat; }
+                    sec_ptrs.try_push(sec.bytes)!;
                 }
                 emit_cgu_sections_and_relocs(
                     image.as_slice(),

@@ -237,11 +237,24 @@ pub fn link_path_streaming(
 where
     outcomes
         modify(strings)
-            and read(flprod_sources, .heap)
+            and read(flprod_sources, flprod_sources'reach, cfg'reach, .heap)
             and write(.heap)
             and kill(strings.buffer(), strings.meta_view(), .heap)
             and system(),
 {
+    let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
+    let link_base_vaddr = cfg.link.base_vaddr;
+    let link_is_pie = cfg.link.is_pie;
+    let link_enable_gc = cfg.link.enable_gc;
+    let link_enable_icf = cfg.link.enable_icf;
+    let link_enable_ipra = cfg.link.enable_ipra;
+    let link_enable_ext_tsp = cfg.link.enable_ext_tsp;
+    let link_emit_got = cfg.link.emit_got_for_globals;
+    let link_fast_debug = cfg.link.fast_debug_link;
+    let mem_budget_bytes = cfg.mem_budget_bytes;
+    let max_chunk_bytes = cfg.max_chunk_bytes;
+    let separate_debug = cfg.separate_debug;
+
     let n = flprod_sources.len();
 
     -- ── Phase A: Header-Only Streaming Scan (Region 0 ONLY — 0 payload bytes!) ──
@@ -268,7 +281,18 @@ where
         hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
     }
 
-    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, cfg.link)!;
+    let owned_link = LinkConfig {
+        base_vaddr: link_base_vaddr,
+        entry_symbol: entry_copy.as_str(),
+        is_pie: link_is_pie,
+        enable_gc: link_enable_gc,
+        enable_icf: link_enable_icf,
+        enable_ipra: link_enable_ipra,
+        enable_ext_tsp: link_enable_ext_tsp,
+        emit_got_for_globals: link_emit_got,
+        fast_debug_link: link_fast_debug,
+    }
+    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_link)!;
 
     -- ── Phase B: Pre-allocate skeleton + Windowed Streaming Relocate & Scatter ──
     let total_bytes = plan.elf_layout.total_file_bytes.as(usize);
@@ -285,8 +309,8 @@ where
         .use(elf_to_hydrate)!;
     write_got_entries(image.as_slice(), plan.ref)!;
 
-    let budget = StreamBudget.new(cfg.mem_budget_bytes);
-    let chunk_cap = cfg.max_chunk_bytes.min(cfg.mem_budget_bytes);
+    let budget = StreamBudget.new(mem_budget_bytes);
+    let chunk_cap = max_chunk_bytes.min(mem_budget_bytes);
     var arena = StreamingChunkArena.new();
     var windows_processed: usize = 0usize;
 
@@ -421,7 +445,7 @@ where
             r2_slices.as_slice(),
             cu_base_vaddrs.as_slice(),
             build_id,
-            DwarfStreamConfig { separate_sidecar: cfg.separate_debug, ring_buffer_bytes: 4_194_304usize },
+            DwarfStreamConfig { separate_sidecar: separate_debug, ring_buffer_bytes: 4_194_304usize },
         )!;
 
     let elf = LinkedElfOutput {
@@ -464,11 +488,25 @@ pub fn link_path_streaming_to_file(
 where
     outcomes
         modify(strings)
-            and read(flprod_sources, .heap)
+            and read(flprod_sources, flprod_sources'reach, out_path, cfg'reach, .heap)
             and write(.heap)
             and kill(strings.buffer(), strings.meta_view(), .heap)
             and system(),
 {
+    let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
+    let out_path_copy = String.try_from_str(out_path)!;
+    let link_base_vaddr = cfg.link.base_vaddr;
+    let link_is_pie = cfg.link.is_pie;
+    let link_enable_gc = cfg.link.enable_gc;
+    let link_enable_icf = cfg.link.enable_icf;
+    let link_enable_ipra = cfg.link.enable_ipra;
+    let link_enable_ext_tsp = cfg.link.enable_ext_tsp;
+    let link_emit_got = cfg.link.emit_got_for_globals;
+    let link_fast_debug = cfg.link.fast_debug_link;
+    let mem_budget_bytes = cfg.mem_budget_bytes;
+    let max_chunk_bytes = cfg.max_chunk_bytes;
+    let separate_debug = cfg.separate_debug;
+
     let n = flprod_sources.len();
 
     -- ── Phase A: Header-Only Streaming Scan (Region 0 ONLY — 0 payload bytes!) ──
@@ -491,10 +529,21 @@ where
         hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
     }
 
-    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, cfg.link)!;
+    let owned_link = LinkConfig {
+        base_vaddr: link_base_vaddr,
+        entry_symbol: entry_copy.as_str(),
+        is_pie: link_is_pie,
+        enable_gc: link_enable_gc,
+        enable_icf: link_enable_icf,
+        enable_ipra: link_enable_ipra,
+        enable_ext_tsp: link_enable_ext_tsp,
+        emit_got_for_globals: link_emit_got,
+        fast_debug_link: link_fast_debug,
+    }
+    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_link)!;
 
     -- ── Phase B: File-Backed `ftruncate` + Bounded-Window `pwrite` (ZERO full-image RAM!) ──
-    let tmp_path = std.fmt.format("{}.hydrate-{}.tmp", out_path, std.process.id());
+    let tmp_path = std.fmt.format("{}.hydrate-{}.tmp", out_path_copy.as_str(), std.process.id());
     let flags = builtin.math.bit_or(linux.read_write, builtin.math.bit_or(linux.create, linux.truncate));
     let fd_res = linux.open_str(tmp_path.as_str(), flags, 493u32); -- 0755 executable
     return error HydrateErr.IoFailed while linux.is_syscall_err(fd_res);
@@ -546,8 +595,8 @@ where
         }
     }
 
-    let budget = StreamBudget.new(cfg.mem_budget_bytes);
-    let chunk_cap = cfg.max_chunk_bytes.min(cfg.mem_budget_bytes);
+    let budget = StreamBudget.new(mem_budget_bytes);
+    let chunk_cap = max_chunk_bytes.min(mem_budget_bytes);
     var arena = StreamingChunkArena.new();
     var windows_processed: usize = 0usize;
 
@@ -731,7 +780,7 @@ where
         let _ = linux.unlink_str(tmp_path.as_str());
         return error HydrateErr.IoFailed;
     }
-    let ren_res = linux.rename_str(tmp_path.as_str(), out_path);
+    let ren_res = linux.rename_str(tmp_path.as_str(), out_path_copy.as_str());
     if linux.is_syscall_err(ren_res) {
         let _ = linux.unlink_str(tmp_path.as_str());
         return error HydrateErr.IoFailed;
@@ -759,7 +808,7 @@ where
             r2_slices.as_slice(),
             cu_base_vaddrs.as_slice(),
             build_id,
-            DwarfStreamConfig { separate_sidecar: cfg.separate_debug, ring_buffer_bytes: 4_194_304usize },
+            DwarfStreamConfig { separate_sidecar: separate_debug, ring_buffer_bytes: 4_194_304usize },
         )!;
 
     StreamingLinkFileOutput {
@@ -793,7 +842,11 @@ fn emit_pack_cgu_to_fd(
     sorted_i: usize,
 ) -> ![AllocErr, HydrateErr] void
 where
-    outcomes read(plan, pack_path, r0, .heap) and write(plan, .heap) and kill(.heap) and system(),
+    outcomes
+        read(plan, plan'reach, pack_path, r0, r0'reach, .heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let wire = r0.header.wire.*;
     let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
@@ -858,11 +911,25 @@ pub fn link_path_streaming_from_packs(
 where
     outcomes
         modify(strings)
-            and read(pack_paths, out_path, .heap)
+            and read(pack_paths, pack_paths'reach, out_path, cfg'reach, .heap)
             and write(.heap)
             and kill(strings.buffer(), strings.meta_view(), .heap)
             and system(),
 {
+    let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
+    let out_path_copy = String.try_from_str(out_path)!;
+    let link_base_vaddr = cfg.link.base_vaddr;
+    let link_is_pie = cfg.link.is_pie;
+    let link_enable_gc = cfg.link.enable_gc;
+    let link_enable_icf = cfg.link.enable_icf;
+    let link_enable_ipra = cfg.link.enable_ipra;
+    let link_enable_ext_tsp = cfg.link.enable_ext_tsp;
+    let link_emit_got = cfg.link.emit_got_for_globals;
+    let link_fast_debug = cfg.link.fast_debug_link;
+    let mem_budget_bytes = cfg.mem_budget_bytes;
+    let max_chunk_bytes = cfg.max_chunk_bytes;
+    let separate_debug = cfg.separate_debug;
+
     -- ── Phase A: Scan ONLY `.flpack` TOC + Region 0 headers (1 fd at a time, 0 VMAs!) ──
     var decoded_r0 = Vec<DecodedRegion0>.new();
     var keys = Vec<CguAtomKey>.new();
@@ -937,10 +1004,21 @@ where
         hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
     }
 
-    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, cfg.link)!;
+    let owned_link = LinkConfig {
+        base_vaddr: link_base_vaddr,
+        entry_symbol: entry_copy.as_str(),
+        is_pie: link_is_pie,
+        enable_gc: link_enable_gc,
+        enable_icf: link_enable_icf,
+        enable_ipra: link_enable_ipra,
+        enable_ext_tsp: link_enable_ext_tsp,
+        emit_got_for_globals: link_emit_got,
+        fast_debug_link: link_fast_debug,
+    }
+    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_link)!;
 
     -- ── Phase B: File-Backed `ftruncate` + Bounded-Window `pread -> relocate -> pwrite` ──
-    let tmp_path = std.fmt.format("{}.hydrate-pack-{}.tmp", out_path, std.process.id());
+    let tmp_path = std.fmt.format("{}.hydrate-pack-{}.tmp", out_path_copy.as_str(), std.process.id());
     let flags = builtin.math.bit_or(linux.read_write, builtin.math.bit_or(linux.create, linux.truncate));
     let out_fd_res = linux.open_str(tmp_path.as_str(), flags, 493u32);
     return error HydrateErr.IoFailed while linux.is_syscall_err(out_fd_res);
@@ -988,8 +1066,8 @@ where
         }
     }
 
-    let budget = StreamBudget.new(cfg.mem_budget_bytes);
-    let chunk_cap = cfg.max_chunk_bytes.min(cfg.mem_budget_bytes);
+    let budget = StreamBudget.new(mem_budget_bytes);
+    let chunk_cap = max_chunk_bytes.min(mem_budget_bytes);
     var arena = StreamingChunkArena.new();
     var windows_processed: usize = 0usize;
     var cursor: usize = 0usize;
@@ -1093,7 +1171,7 @@ where
         let _ = linux.unlink_str(tmp_path.as_str());
         return error HydrateErr.IoFailed;
     }
-    if linux.is_syscall_err(linux.rename_str(tmp_path.as_str(), out_path)) {
+    if linux.is_syscall_err(linux.rename_str(tmp_path.as_str(), out_path_copy.as_str())) {
         let _ = linux.unlink_str(tmp_path.as_str());
         return error HydrateErr.IoFailed;
     }
@@ -1133,7 +1211,7 @@ where
             r2_slices.as_slice(),
             cu_base_vaddrs.as_slice(),
             build_id,
-            DwarfStreamConfig { separate_sidecar: cfg.separate_debug, ring_buffer_bytes: 4_194_304usize },
+            DwarfStreamConfig { separate_sidecar: separate_debug, ring_buffer_bytes: 4_194_304usize },
         )!;
 
     StreamingLinkFileOutput {

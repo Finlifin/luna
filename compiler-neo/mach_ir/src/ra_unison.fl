@@ -35,7 +35,12 @@ pub fn is_unison_eligible(
     func: *MachFunc<.A = A, .allocator = alloc>,
     block: MachBlockId,
     cfg: UnisonConfig,
-) -> bool where A :- Allocator, quote alloc: lift *A {
+) -> bool
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and system(),
+{
     let n = func.block_inst_slice(block).len();
     n > 0usize and n <= cfg.max_insts and func.vreg_count() <= cfg.max_vregs
 }

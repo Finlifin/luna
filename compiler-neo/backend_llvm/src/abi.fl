@@ -451,13 +451,14 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
 test c_register_pair_after_odd_scalar_and_reordered_fields {
     let obj = companion();
     var strings = StringPool.new();
+    let name = strings.intern("combine_pair").unwrap();
+    let convention = strings.intern("c").unwrap();
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
         fields: Vec<TermId>.new(),
         digest: Digest256.ZERO,
     }
-    let name = strings.intern("combine_pair").unwrap();
     let decl = CodegenDecl {
         name: name,
         kind: .structure,
@@ -483,7 +484,6 @@ test c_register_pair_after_odd_scalar_and_reordered_fields {
     let indexes = [1u32, 0u32];
     let record = u.encode(terms.as_slice(), indexes.as_slice());
     let data = u.append(RawIirOp.anon_record, record, pair, e, span);
-    let convention = strings.intern("c").unwrap();
     let desc = [t.raw_u32(), 2u32, raw, t.raw_u32(), 10u32, convention.raw_u32()];
     let sig = pool.intern(RawTermTag.function, 0u32, desc.as_slice());
     let callable = u.append(RawIirOp.fn_ref, 1u64, TypeId.from_term(pool.ref, sig).unwrap(), e, span);
