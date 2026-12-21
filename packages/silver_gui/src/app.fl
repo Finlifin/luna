@@ -2740,23 +2740,28 @@ impl SilverApp {
             };
         }
 
+        var stroke_count = 0usize;
         if self.mounted[idx].strokes is paths? do {
-            let segments = paths.as_ptr();
+            stroke_count = paths.as_ptr().len();
+        }
+        if stroke_count > 0usize {
             let start = Vec2.new(rect.x, rect.y);
             self.stream.emit_push_clip(rect);
-            for i in 0usize..segments.len() {
-                let path = segments[i].*;
-                self
-                    .stream
-                    .emit_bezier(
-                        silver_draw.BezierPrimitive {
-                            a: start.add(path.a.scale(scale)),
-                            b: start.add(path.b.scale(scale)),
-                            c: start.add(path.c.scale(scale)),
-                            stroke_width: path.stroke_width * scale,
-                            color: path.color,
-                        },
-                    );
+            for i in 0usize..stroke_count {
+                if self.mounted[idx].strokes is paths? do {
+                    let path = paths.as_ptr()[i].*;
+                    self
+                        .stream
+                        .emit_bezier(
+                            silver_draw.BezierPrimitive {
+                                a: start.add(path.a.scale(scale)),
+                                b: start.add(path.b.scale(scale)),
+                                c: start.add(path.c.scale(scale)),
+                                stroke_width: path.stroke_width * scale,
+                                color: path.color,
+                            },
+                        );
+                }
             }
             self.stream.emit_pop_clip();
         }

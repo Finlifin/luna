@@ -68,6 +68,8 @@ pub fn emit_scene_to_stream(
 ) -> !MarkdownErr GpuRenderStats
 where
     requires separated(scene, stream),
+    requires separated(scene, shaper),
+    requires separated(scene, atlas),
     requires separated(shaper, atlas),
     outcomes
         modify(scene, stream, shaper, atlas)
@@ -108,6 +110,8 @@ fn emit_scene_inner(
 ) -> !MarkdownErr GpuRenderStats
 where
     requires separated(scene, stream),
+    requires separated(scene, shaper),
+    requires separated(scene, atlas),
     requires separated(shaper, atlas),
 {
     return error MarkdownErr.InvalidViewport while viewport.width <= 0.0f32 or viewport.height <= 0.0f32 or scale <= 0.0f32;

@@ -71,7 +71,9 @@ where
 }
 
 fn write_arg_annotations(
-    arg: *OwnedArgSpec<.A = A, .allocator = alloc>,
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    node_idx: usize,
+    arg_idx: usize,
     show_multiple: bool,
     out: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
@@ -79,7 +81,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(cmd_spec, out.buffer()),
 {
+    let node? = cmd_spec.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
+    let arg? = node.args.get_ref(arg_idx) else { return error AllocErr.InvalidLayout; }
     if arg.required.* {
         out.write_str(" [required]")!;
     }
@@ -193,12 +198,21 @@ where
     out.write_str(if arg.required.* { ">" } else { "]" })
 }
 
-fn write_positional_row(arg: *OwnedArgSpec<.A = A, .allocator = alloc>, pos_max_w: usize, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
+fn write_positional_row(
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    node_idx: usize,
+    arg_idx: usize,
+    pos_max_w: usize,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(cmd_spec, out.buffer()),
 {
+    let node? = cmd_spec.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
+    let arg? = node.args.get_ref(arg_idx) else { return error AllocErr.InvalidLayout; }
     if not arg.is_positional() {
         return;
     }
@@ -209,15 +223,24 @@ where
     out.write_byte(62u8)!;
     write_spaces(pad, out)!;
     out.write_str(arg.help_text.as_str())!;
-    write_arg_annotations(arg, false, out)
+    write_arg_annotations(cmd_spec, node_idx, arg_idx, false, out)
 }
 
-fn write_option_row(arg: *OwnedArgSpec<.A = A, .allocator = alloc>, opt_max_w: usize, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
+fn write_option_row(
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    node_idx: usize,
+    arg_idx: usize,
+    opt_max_w: usize,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(cmd_spec, out.buffer()),
 {
+    let node? = cmd_spec.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
+    let arg? = node.args.get_ref(arg_idx) else { return error AllocErr.InvalidLayout; }
     if arg.is_positional() {
         return;
     }
@@ -227,7 +250,7 @@ where
     write_option_signature(arg, out)!;
     write_spaces(pad, out)!;
     out.write_str(arg.help_text.as_str())!;
-    write_arg_annotations(arg, true, out)
+    write_arg_annotations(cmd_spec, node_idx, arg_idx, true, out)
 }
 
 fn write_commands_section(
@@ -300,14 +323,12 @@ where
     if m.pos_count > 0usize {
         out.write_str("\nArguments:\n")!;
         for i in 0usize..m.arg_count {
-            let arg? = node.args.get_ref(i) else { return error AllocErr.InvalidLayout; }
-            write_positional_row(arg, m.pos_max_w, out)!;
+            write_positional_row(cmd_spec, node_idx, i, m.pos_max_w, out)!;
         }
     }
     out.write_str("\nOptions:\n")!;
     for i in 0usize..m.arg_count {
-        let arg? = node.args.get_ref(i) else { return error AllocErr.InvalidLayout; }
-        write_option_row(arg, m.opt_max_w, out)!;
+        write_option_row(cmd_spec, node_idx, i, m.opt_max_w, out)!;
     }
     out.write_str("  -h, --help")!;
     write_spaces(m.opt_max_w - 10usize + 2usize, out)!;

@@ -73,6 +73,8 @@ where
         requires repeatable(seed),
         requires repeatable(join),
         requires repeatable(transfer),
+        requires returns_only(join),
+        requires returns_only(transfer),
         outcomes
             modify(self, seed'cell, join'cell, transfer'cell)
                 and verification.read(graph, .external)

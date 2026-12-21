@@ -86,10 +86,11 @@ where
             slot += 4usize;
         }
         let start = out.position();
-        header(out, entry.name, entry.bytes.len())!;
+        let body_len = entry.bytes.len();
+        header(out, entry.name, body_len)!;
         out.write_at(start + entry.name.len(), 1usize, 47u64)!;
         out.write(entry.bytes)!;
-        if entry.bytes.len() % 2usize != 0usize {
+        if body_len % 2usize != 0usize {
             out.write_byte(10u8)!;
         }
     }

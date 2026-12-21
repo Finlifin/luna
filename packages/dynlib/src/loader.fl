@@ -31,7 +31,7 @@ impl Binding<F> where F: Type {
 
     -- The signature, preconditions and any results that outlive the call
     -- remain the responsibility of the FFI caller.
-    pub unsafe fn get(*self) -> &self.* F
+    pub unsafe fn get(*self) -> &(self.*, self.function.*) F
     where
         requires F :- Copy,
     {

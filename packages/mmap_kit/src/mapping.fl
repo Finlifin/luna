@@ -27,7 +27,7 @@ pub enum Access {
 derive Clone, Copy, Eq, Debug for Access;
 
 ^attrs.abi(.c)
-fn msync(addr: *u8, len: usize, flags: i32) -> i32;
+fn msync(addr: usize, len: usize, flags: i32) -> i32;
 
 const MS_SYNC: i32 = 4;
 
@@ -112,7 +112,7 @@ impl Mapping {
         return error MapErr.NotShared while not (self.access.* matches .shared_write);
 
         -- The live mapping begins at a page boundary and spans len bytes.
-        let status = unsafe { msync(self.writable()!.ptr(), self.len(), MS_SYNC) }
+        let status = unsafe { msync(self.writable()!.ptr().addr(), self.len(), MS_SYNC) }
         return error MapErr.FlushFailed while status != 0i32;
     }
 }

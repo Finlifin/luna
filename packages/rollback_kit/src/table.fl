@@ -283,6 +283,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.external)
                 and verification.write(.external)
+                and connect(self, self)
                 and kill(self.names.buffer())
                 and kill(.external)
                 and system(),
@@ -298,6 +299,7 @@ where
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)
+                and connect(self, self)
                 and kill(self.names.buffer())
                 and kill(.heap)
                 and system(),
@@ -313,6 +315,7 @@ where
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)
+                and connect(self, self)
                 and kill(self.names.buffer())
                 and kill(.heap)
                 and system(),

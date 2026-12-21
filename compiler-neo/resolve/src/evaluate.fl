@@ -27,10 +27,12 @@ struct Evaluator where quote map: *SourceMap, quote file: FileId {
     states: OrderedMap<AstId, State>,
 }
 
-fn scan(
-    strings: *StringPool,
-    errors: *bool,
-) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+fn scan(strings: *StringPool, errors: *bool) -> !LexErr TokenStream<map, file>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    requires separated(errors, strings),
+{
     tokenize_file<map, file>(strings)# {
         emit_diag(d) => {
             errors.* = errors.* or d.severity == .error_sev;
@@ -38,11 +40,12 @@ fn scan(
     }
 }
 
-fn parse(
-    tokens: *TokenStream<map, file>,
-    strings: *StringPool,
-    errors: *bool,
-) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
+fn parse(tokens: *TokenStream<map, file>, strings: *StringPool, errors: *bool) -> AstTree<map, file>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    requires separated(errors, strings),
+{
     parse_file(tokens, strings)# {
         emit_diag(d) => {
             errors.* = errors.* or d.severity == .error_sev;
