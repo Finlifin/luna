@@ -263,11 +263,15 @@ fn record_preg_write(
     pf: usize,
     i: usize,
 ) {
-    if preg_readers.get_ref(pf) is pr? do {
-        for ri in 0usize..pr.len() {
-            push_arc(arcs, pr.get(ri).unwrap().as(usize), i, 0u16, .anti_war, 1u8);
+    if pf < preg_readers.len() {
+        let count = preg_readers.get_ref(pf).unwrap().len();
+        for ri in 0usize..count {
+            let reader = preg_readers.get_ref(pf).unwrap().get(ri).unwrap().as(usize);
+            push_arc(arcs, reader, i, 0u16, .anti_war, 1u8);
         }
-        pr.clear();
+        if preg_readers.get_ref(pf) is pr? do {
+            pr.clear();
+        }
     }
     if preg_last_def[pf].* is pd? do {
         push_arc(arcs, pd.as(usize), i, 1u16, .output_waw, 1u8);

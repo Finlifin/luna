@@ -106,25 +106,28 @@ struct Parsed {
 
 fn scan(
     strings: *StringPool,
-    errors: *bool,
-) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
-    tokenize_file<map, file>(strings)# {
+) -> !LexErr Tuple<TokenStream<map, file>, bool> where quote map: *SourceMap, quote file: FileId {
+    var failed = false;
+    let res = tokenize_file<map, file>(strings)# {
         emit_diag(d) => {
-            errors.* = errors.* or d.severity == .error_sev;
+            failed = failed or d.severity == .error_sev;
         },
     }
+    let tokens = res!;
+    (tokens, failed)
 }
 
 fn parse(
     tokens: *TokenStream<map, file>,
     strings: *StringPool,
-    errors: *bool,
-) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
-    parse_file(tokens, strings)# {
+) -> Tuple<AstTree<map, file>, bool> where quote map: *SourceMap, quote file: FileId {
+    var failed = false;
+    let tree = parse_file(tokens, strings)# {
         emit_diag(d) => {
-            errors.* = errors.* or d.severity == .error_sev;
+            failed = failed or d.severity == .error_sev;
         },
-    }
+    };
+    (tree, failed)
 }
 
 fn decode(source: str) -> !FormatErr Parsed {
@@ -134,13 +137,15 @@ fn decode(source: str) -> !FormatErr Parsed {
     }
 
     var pool = StringPool.new();
-    var failed = false;
-    var tokens = scan<map.ref, file>(pool.ref, failed.ref)! {
+    let (scanned, scan_failed) = scan<map.ref, file>(pool.ref)! {
         _ => return error FormatErr.ConfigInvalid,
     }
+    return error FormatErr.ConfigInvalid while scan_failed;
+    var tokens = scanned;
 
-    var tree = parse(tokens.ref, pool.ref, failed.ref);
-    return error FormatErr.ConfigInvalid while failed;
+    let (parsed_tree, parse_failed) = parse(tokens.ref, pool.ref);
+    return error FormatErr.ConfigInvalid while parse_failed;
+    var tree = parsed_tree;
     var parsed = Parsed { style: FormatConfig.default_config(), patterns: Vec<String>.new() }
     let items = tree.top_levels();
 

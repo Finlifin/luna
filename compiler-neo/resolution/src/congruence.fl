@@ -95,47 +95,67 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn expand(*self, context: ?*SemanticPool, start: usize) -> bool {
-        if context.is_none() {
-            return self.terms.is_empty() or self.unsupported();
-        }
+        let pool? = context else { return self.terms.is_empty() or self.unsupported(); }
+        let orig_len = self.terms.len();
+        var discovered = Vec<TermId, .A = A, .allocator = alloc>.new();
+        var seen = HashMap<TermId, usize, .A = A, .allocator = alloc>.new();
         var i = start;
-        while i < self.terms.len() {
-            let id = self.terms.get(i).unwrap();
-            i += 1usize;
-            let (n, data_child) = do {
-                let pool = context.unwrap();
-                return self.unsupported() while not pool.contains(id);
-                let tag = pool.tag_of(id);
-                let n = pool.extra_slice(id).len_usize();
-                return self
-                    .unsupported() while id == TermId.ty_memory_view
-                    or id == TermId.ty_memory_effect
-                    or id == TermId.ty_reachability
-                    or tag == RawTermTag.val_store_handle
-                    or (tag == RawTermTag.refinement and n == 3usize);
-                let child: ?TermId = if data_is_term(tag) {
-                    TermId.from_raw(pool.data_of(id)).unwrap()
-                } else {
-                    null
-                };
-                (n, child)
+        while i < orig_len + discovered.len() {
+            let id = if i < orig_len {
+                self.terms.get(i).unwrap()
+            } else {
+                discovered.get(i - orig_len).unwrap()
             }
-            if data_child is child? do {
-                return false while not self.add(child);
+            i += 1usize;
+            return self.unsupported() while not pool.contains(id);
+            let tag = pool.tag_of(id);
+            let n = pool.extra_slice(id).len_usize();
+            return self
+                .unsupported() while id == TermId.ty_memory_view
+                or id == TermId.ty_memory_effect
+                or id == TermId.ty_reachability
+                or tag == RawTermTag.val_store_handle
+                or (tag == RawTermTag.refinement and n == 3usize);
+            if data_is_term(tag) {
+                let child = TermId.from_raw(pool.data_of(id)).unwrap();
+                if not (self.ids.get(child) matches _?) and not (seen.get(child) matches _?) {
+                    return false while not self.tick();
+                    let next_idx = orig_len + discovered.len();
+                    let _ = seen.try_insert(child, next_idx)! {
+                        _ => return self.failed(),
+                    }
+                    discovered.try_push(child)! {
+                        _ => return self.failed(),
+                    }
+                }
             }
             for j in 0usize..n {
                 return false while not self.tick();
-                let child: ?TermId = do {
-                    let pool = context.unwrap();
-                    if pool.extra_is_term(id, j) {
-                        TermId.from_raw(pool.extra_word(id, j).unwrap()).unwrap()
-                    } else {
-                        null
+                continue while not pool.extra_is_term(id, j);
+                let term = TermId.from_raw(pool.extra_word(id, j).unwrap()).unwrap();
+                if not (self.ids.get(term) matches _?) and not (seen.get(term) matches _?) {
+                    return false while not self.tick();
+                    let next_idx = orig_len + discovered.len();
+                    let _ = seen.try_insert(term, next_idx)! {
+                        _ => return self.failed(),
+                    }
+                    discovered.try_push(term)! {
+                        _ => return self.failed(),
                     }
                 }
-                if child is term? do {
-                    return false while not self.add(term);
-                }
+            }
+        }
+        for k in 0usize..discovered.len() {
+            let term = discovered.get(k).unwrap();
+            let idx = self.terms.len();
+            let _ = self.ids.try_insert(term, idx)! {
+                _ => return self.failed(),
+            }
+            self.terms.try_push(term)! {
+                _ => {
+                    let _ = self.ids.remove(term);
+                    return self.failed();
+                },
             }
         }
         true
