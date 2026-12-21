@@ -444,6 +444,42 @@ fn declarations(
                 },
             );
     }
+
+    -- Summary effect-member pairs `(fact_index, member_decl)` follow
+    -- `direct_view` so mounted private summaries keep trait-projected
+    -- views such as `Allocator.alloc_state_view` on `Fcu.certificate`.
+    var member_size = 0u32;
+    for i in 0usize..table.len() {
+        let em = table.effect_members.get(i).unwrap();
+        continue while em.is_empty();
+        return error FlimgErr.InvalidRecord while em.len % 2u32 != 0u32;
+        member_size = member_size.checked_add(em.len).ok_or(FlimgErr.ImageTooLarge)!;
+    }
+
+    out.word(member_size);
+    var member_base = 0u32;
+    for i in 0usize..table.len() {
+        let em = table.effect_members.get(i).unwrap();
+        if not em.is_empty() {
+            out.word(member_base);
+            out.word(em.len);
+            member_base = member_base.checked_add(em.len).ok_or(FlimgErr.ImageTooLarge)!;
+        } else {
+            out.word(u32.MAX);
+            out.word(0u32);
+        }
+    }
+
+    for i in 0usize..table.len() {
+        let em = table.effect_members.get(i).unwrap();
+        continue while em.is_empty();
+        let pairs = em.len_usize() / 2usize;
+        for k in 0usize..pairs {
+            let off = em.start_usize() + 2usize * k;
+            out.word(table.contract_extra.get(off).unwrap());
+            out.word(plan.decl(table.contract_extra.get(off + 1usize).unwrap())!);
+        }
+    }
     (plan, out)
 }
 
@@ -529,7 +565,12 @@ impl:decl_access MappedFlimg {
         return error FlimgErr.InvalidRecord while fwd_min > d.byte_len;
         let fwd_count = self.word(.decl_table, fwd_end.as(usize))!;
         let direct_start = fwd_min + 4u64 * fwd_count.as(u64);
-        return error FlimgErr.InvalidRecord while direct_start + 4u64 * d.entry_count != d.byte_len;
+        let members_end = direct_start + 4u64 * d.entry_count;
+        let members_min = members_end + 4u64 + d.entry_count * 8u64;
+        return error FlimgErr.InvalidRecord while members_min > d.byte_len;
+        let member_count = self.word(.decl_table, members_end.as(usize))!;
+        return error FlimgErr.InvalidRecord while member_count % 2u32 != 0u32
+            or members_min + 4u64 * member_count.as(u64) != d.byte_len;
         v
     }
 
@@ -570,7 +611,7 @@ impl:decl_access MappedFlimg {
         *self,
         assoc_end: usize,
         offset_end: usize,
-    ) -> !FlimgErr Tuple<usize, usize, usize> {
+    ) -> !FlimgErr Tuple<usize, usize, usize, usize> {
         let count = self.section(.decl_table).entry_count.as(usize);
         let contract_end = count * STRIDE + assoc_end * 4usize + offset_end * 8usize;
         let contract_words_count = self.word(.decl_table, contract_end)!.as(usize);
@@ -579,7 +620,9 @@ impl:decl_access MappedFlimg {
         let fwd_end = views_end + 4usize + 8usize * count + view_count * 4usize;
         let fwd_count = self.word(.decl_table, fwd_end)!.as(usize);
         let direct_start = fwd_end + 4usize + 8usize * count + fwd_count * 4usize;
-        (views_end + 4usize, fwd_end + 4usize, direct_start)
+        let members_end = direct_start + 4usize * count;
+        let _ = self.word(.decl_table, members_end)!;
+        (views_end + 4usize, fwd_end + 4usize, direct_start, members_end + 4usize)
     }
 
     pub fn effect_views(
@@ -591,7 +634,7 @@ impl:decl_access MappedFlimg {
         let assoc_end = col(v, 18usize).as(usize);
         let offset_end = col(v, 19usize).as(usize);
         let count = self.section(.decl_table).entry_count.as(usize);
-        let (base, _, _) = self.contract_tail_offsets(assoc_end, offset_end)!;
+        let (base, _, _, _) = self.contract_tail_offsets(assoc_end, offset_end)!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
@@ -630,7 +673,7 @@ impl:decl_access MappedFlimg {
         let assoc_end = col(v, 18usize).as(usize);
         let offset_end = col(v, 19usize).as(usize);
         let count = self.section(.decl_table).entry_count.as(usize);
-        let (_, base, _) = self.contract_tail_offsets(assoc_end, offset_end)!;
+        let (_, base, _, _) = self.contract_tail_offsets(assoc_end, offset_end)!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
@@ -660,10 +703,46 @@ impl:decl_access MappedFlimg {
         let v = self.decl_view(index)!;
         let assoc_end = col(v, 18usize).as(usize);
         let offset_end = col(v, 19usize).as(usize);
-        let (_, _, direct_start) = self.contract_tail_offsets(assoc_end, offset_end)!;
+        let (_, _, direct_start, _) = self.contract_tail_offsets(assoc_end, offset_end)!;
         let raw = self.word(.decl_table, direct_start + 4usize * index.as(usize))!;
         return null while raw == u32.MAX;
         decode_term(pool, self.lane.*, raw)!
+    }
+
+    pub fn effect_members(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+    ) -> !FlimgErr Vec<u32> where A :- Allocator, quote a: lift *A {
+        let v = self.decl_view(index)!;
+        let assoc_end = col(v, 18usize).as(usize);
+        let offset_end = col(v, 19usize).as(usize);
+        let count = self.section(.decl_table).entry_count.as(usize);
+        let (_, _, _, base) = self.contract_tail_offsets(assoc_end, offset_end)!;
+        let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
+        let start = col(entry, 0usize);
+        let len = col(entry, 1usize);
+        var result = Vec<u32>.new();
+        return result while start == u32.MAX and len == 0u32;
+        return error FlimgErr.InvalidRecord while len % 2u32 != 0u32;
+        let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
+        let data =
+            self
+                .view(
+                    .decl_table,
+                    base + 8usize * count + range.start_usize() * 4usize,
+                    range.len_usize() * 4usize,
+                )!;
+        let pairs = range.len_usize() / 2usize;
+        for k in 0usize..pairs {
+            let off = 2usize * k;
+            let fact_idx = col(data, off);
+            let member =
+                pool.mapped_decl(self.lane.*, col(data, off + 1usize)).ok_or(FlimgErr.InvalidHandle)!;
+            result.push(fact_idx);
+            result.push(member.raw_u32());
+        }
+        result
     }
 
     pub fn metadata(
@@ -1024,6 +1103,11 @@ test indexed_vector_is_unique_even_with_valid_image_checksums {
     }
     for row in 0usize..2usize {
         decls.word(u32.MAX);
+    }
+    decls.word(0u32);
+    for row in 0usize..2usize {
+        decls.word(u32.MAX);
+        decls.word(0u32);
     }
     archive.add(decls).unwrap();
     archive.add(Section.new(.export_swiss_table, 0usize)).unwrap();

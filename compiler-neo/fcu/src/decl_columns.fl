@@ -51,7 +51,7 @@ struct DeclColumns {
     values: Vec<?TermId>,
     summaries: Vec<?FnVerificationSummary>,
 
-    -- Same lifetime as summaries, with no persistent image representation.
+    -- Persisted alongside declarations so mounted summaries keep trait-projected views.
     effect_members: Vec<ExtraSlice>,
     contracts: Vec<?Contract>,
     contract_extra: Vec<u32>,

@@ -289,6 +289,7 @@ test negative_impl_flag_survives_flimg_and_rejects_opposite_polarity_overlap {
 use luna_base.ExtraSlice;
 use luna_pool.TypeLayout;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use publication.VerificationRecord;
 use std.sync.Send;
 use verify_summary.FnVerificationSummary;
 
@@ -464,4 +465,70 @@ test ephemeral_staged_terms_are_excluded_from_flimg_export {
         );
 
     std.fs.remove_file(ok_path.as_str()).unwrap();
+}
+
+test certificate_effect_members_roundtrip_and_relocate_across_nonzero_decl_base {
+    let spacer_path = std.fmt.format("/tmp/luna-em-spacer-{}.flimg", std.process.id());
+    let prefix_path = std.fmt.format("/tmp/luna-em-prefix-{}.flimg", std.process.id());
+    let target_path = std.fmt.format("/tmp/luna-em-target-{}.flimg", std.process.id());
+
+    let spacer_key = save(spacer_path.as_str(), "Spacer").unwrap();
+    let prefix_key = do {
+        var pre = Fcu.new(TargetSpec.host_x86_64_linux());
+        let _ = pre.ref.decls.add(.name = pre.ref.strings.intern("pad0").unwrap(), .exported = true);
+        let _ =
+            pre.ref.decls.add(.name = pre.ref.strings.intern("imported_view").unwrap(), .exported = true);
+        let _ = pre.ref.decls.add(.name = pre.ref.strings.intern("pad2").unwrap(), .exported = true);
+        pre.export_flimg(PackageId.new(0u16).unwrap(), prefix_path.as_str()).unwrap()
+    }
+
+    let target_key = do {
+        var up = Fcu.new(TargetSpec.host_x86_64_linux());
+        up.mount_upstream_flimg(prefix_path.as_str(), prefix_key).unwrap();
+        let imported_view = DeclId.new(1u32).unwrap();
+        let local_view =
+            up.ref.decls.add(.name = up.ref.strings.intern("alloc_state_view").unwrap(), .exported = true);
+        let helper = up.ref.decls.add(.name = up.ref.strings.intern("args_alloc").unwrap());
+        let plain = up.ref.decls.add(.name = up.ref.strings.intern("plain").unwrap());
+
+        let words = [7u32, 8u32, 9u32];
+        var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+        cert.cleanup_sites = ExtraSlice.new(0u32, 3u32).unwrap();
+        let sealed = cert.seal(up.ref.pool, words.as_slice()).unwrap();
+        let em = [0u32, local_view.raw_u32(), 1u32, imported_view.raw_u32()];
+        let recs =
+            [
+                VerificationRecord {
+                    decl: helper,
+                    summary: sealed,
+                    words: words.as_slice(),
+                    effect_members: em.as_slice(),
+                },
+                VerificationRecord { decl: plain, summary: sealed, words: words.as_slice() },
+            ];
+        std.panic.assert(up.ref.decls.publish_verified(up.ref.pool, recs.as_slice()));
+        up.export_flimg(PackageId.new(1u16).unwrap(), target_path.as_str()).unwrap()
+    }
+
+    -- Mount `spacer` (0..1) ahead of `prefix` (1..4) and `target` (4..7) so
+    -- both local (`3 -> 4`) and imported (`1 -> 2`) `effect_members` relocate.
+    var reader = Fcu.new(TargetSpec.host_x86_64_linux());
+    reader.mount_upstream_flimg(spacer_path.as_str(), spacer_key).unwrap();
+    reader.mount_upstream_flimg(prefix_path.as_str(), prefix_key).unwrap();
+    reader.mount_upstream_flimg(target_path.as_str(), target_key).unwrap();
+
+    let mounted_helper = DeclId.new(5u32).unwrap();
+    let mounted_plain = DeclId.new(6u32).unwrap();
+    let cert_helper = reader.certificate(mounted_helper).unwrap().unwrap();
+    std.panic.assert_eq(cert_helper.effect_members.len(), 4usize);
+    std.panic.assert_eq(cert_helper.effect_members.get(0usize), 0u32);
+    std.panic.assert_eq(cert_helper.effect_members.get(1usize), 4u32);
+    std.panic.assert_eq(cert_helper.effect_members.get(2usize), 1u32);
+    std.panic.assert_eq(cert_helper.effect_members.get(3usize), 2u32);
+    let cert_plain = reader.certificate(mounted_plain).unwrap().unwrap();
+    std.panic.assert(cert_plain.effect_members.is_empty());
+
+    std.fs.remove_file(spacer_path.as_str()).unwrap();
+    std.fs.remove_file(prefix_path.as_str()).unwrap();
+    std.fs.remove_file(target_path.as_str()).unwrap();
 }
