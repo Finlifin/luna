@@ -138,7 +138,7 @@ where
         pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
 
     let query = Query { subject: subject, trait_decl: trait_decl, args: trait_args, phase: phase }
-    search.select(query, builder, delivery)
+    search.select_with_product(query, builder, delivery)
 }
 
 pub fn select_infer_impl(
@@ -178,7 +178,7 @@ where
         _ => return .no_matching_impl,
     }
     let query = Query { subject: ty, trait_decl: trait_decl, args: trait_args, phase: phase }
-    search.select(query, builder, delivery)
+    search.select_with_product(query, builder, delivery)
 }
 
 -- The member name and its visibility belong to the caller. Match a

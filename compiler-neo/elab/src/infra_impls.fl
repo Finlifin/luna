@@ -228,9 +228,12 @@ fn lambda_result(b: *Binder, captures: Slice<TypeRef>, args: Slice<TypeRef>) -> 
     let h = file.hir;
     let annotation = b.expression(b.owner.node.*, 0usize)?;
     let .expr(form) = h.element(annotation)? else { return null; }
-    return null while h.expr_tag(form) != .ty_fn;
-    let modifiers = h.node(annotation)?.flags'bitvec.as(luna_base.FnModifiers);
-    return null while not modifiers.is_pure or not modifiers.is_comptime;
+    let form_tag = h.expr_tag(form)?;
+    return null while not (form_tag matches .ty_fn or .ty_for);
+    if form_tag != .ty_for {
+        let modifiers = h.node(annotation)?.flags'bitvec.as(luna_base.FnModifiers);
+        return null while not modifiers.is_pure or not modifiers.is_comptime;
+    }
     let closure = b.owner.body.*?;
     let .expr(expr) = h.element(closure)? else { return null; }
     return null while h.expr_tag(expr) != .closure;
@@ -329,7 +332,8 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
     var signature = b.nested(member)!;
     let annotation = signature.expression(signature.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
     let .expr(kind) = signature.input.hir.element(annotation).unwrap() else { return null; }
-    return null while signature.input.hir.expr_tag(kind) != .ty_fn;
+    let kind_tag = signature.input.hir.expr_tag(kind).unwrap();
+    return null while not (kind_tag matches .ty_fn or .ty_for);
 
     let value? = implementation_value(b, name)! else { return null; }
     let tag = pool.tag_of(value);
@@ -517,6 +521,25 @@ fn associated_function(b: *Binder, member: DeclId, body: HirNodeId, applied: boo
     value
 }
 
+fn contains_rigid_type(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
+    return true while depth >= 64u32;
+    let tag = pool.tag_of(term);
+    return true while tag == RawTermTag.rigid_type;
+    if luna_pool.data_is_term(tag) {
+        if TermId.from_raw(pool.data_of(term)) is child? do {
+            return true while contains_rigid_type(pool, child, depth + 1u32);
+        }
+    }
+    let count = pool.extra_slice(term).len_usize();
+    for i in 0usize..count {
+        continue while not pool.extra_is_term(term, i);
+        if TermId.from_raw(pool.extra_word(term, i).unwrap()) is child? do {
+            return true while contains_rigid_type(pool, child, depth + 1u32);
+        }
+    }
+    false
+}
+
 -- An associated lambda is a function value. Its binder binds the closure
 -- parameters, while outer implementation arguments remain separate captures.
 -- In particular the closure body is not a type expression to resolve here.
@@ -540,7 +563,9 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermI
     let arity = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
     let count = h.node(body).unwrap().children.len_usize();
     return error ElabErr.TypeMismatch while count < arity + 1usize or count > arity + 2usize;
-    nested.frames += 1u32;
+    if arity > 0usize {
+        nested.frames += 1u32;
+    }
 
     for i in 0usize..arity {
         let child = nested.child(body, i)!;
@@ -560,6 +585,42 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermI
     if count == arity + 2usize {
         let result = nested.result_type(nested.child(body, arity)!)!;
         return error ElabErr.TypeMismatch while fc.pool.extra_word(sig, 0usize) != result.raw_u32();
+    }
+
+    -- Publish a symbolic type body on the associated declaration so downstream
+    -- resolution and mounted `.flimg` consumers can normalize `associated_type_call`
+    -- (e.g. `assoc Tmp: ... = |_s: Type| -> Type { void }`) without re-reading HIR.
+    if fc.pool.extra_word(sig, 0usize) == TermId.ty_type.raw_u32() {
+        if h.child(body, count - 1usize) is body_node? do {
+            var tail = body_node;
+            var ok = true;
+            if h.element(tail) is elem? do {
+                if elem is .expr(body_expr) do {
+                    if h.expr_tag(body_expr) == .block_expr {
+                        let block = h.node(tail).unwrap();
+                        if block.children.len == 1u32 and block.flags == 0u16 {
+                            tail = h.child(tail, 0usize).unwrap();
+                        } else {
+                            ok = false;
+                        }
+                    }
+                } else {
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+            if ok {
+                nested.invocations = null;
+                if nested.ref.resolve(tail) is raw! do {
+                    if fc.pool.sort(raw) == .ty and not contains_rigid_type(fc.pool, raw, 0u32) {
+                        if luna_pool.FrozenConstant.from_term(fc.pool, raw) is constant? do {
+                            let _ = fc.decls.set_const_value(decl, constant);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     var captures = Vec<TermId>.new();
@@ -1513,4 +1574,35 @@ test associated_type_family_with_match_body_stays_opaque_for_open_comptime_param
         "    } "
         "}";
     std.panic.assert(expr_tests.program(shadowed, code.ref, .nested_owner = true).is_err());
+}
+
+test associated_forall_lambda_normalizes_family_calls_and_publishes_body {
+    var code = 0u16;
+    let source =
+        "trait ExtendedCollector { "
+        "    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void } "
+        "    fn init() -> Tmp<Ps> where Ps; "
+        "} "
+        "struct Props where kind: Symbol { flag: bool, } "
+        "impl ExtendedCollector for Props<kind> where kind: Symbol { "
+        "    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void } "
+        "    fn init() -> Tmp<Ps> where Ps { () } "
+        "}";
+    let _ = expr_tests.program(source, code.ref, .nested_owner = true)! {
+        err => std.panic.panic("forall assoc lambda failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: mismatched return type against `Tmp<Ps>` (= void) must still be rejected.
+    code = 0u16;
+    let bad =
+        "trait ExtendedCollector { "
+        "    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void } "
+        "    fn init() -> Tmp<Ps> where Ps; "
+        "} "
+        "struct Props where kind: Symbol { flag: bool, } "
+        "impl ExtendedCollector for Props<kind> where kind: Symbol { "
+        "    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void } "
+        "    fn init() -> Tmp<Ps> where Ps { true } "
+        "}";
+    std.panic.assert(expr_tests.program(bad, code.ref, .nested_owner = true).is_err());
 }

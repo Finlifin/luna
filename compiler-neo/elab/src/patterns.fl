@@ -55,6 +55,49 @@ struct Alternatives {
 
 derive Copy, Clone for Alternatives;
 
+fn module_path_matches(mod_path: str, prefix: str, same_pkg: bool) -> bool {
+    let m = luna_base.str_as_bytes(mod_path);
+    let p = luna_base.str_as_bytes(prefix);
+    return false while p.is_empty() or m.len() < p.len();
+    if m.len() == p.len() {
+        var eq = true;
+        for i in 0usize..p.len() {
+            if m[i].* != p[i].* {
+                eq = false;
+                break;
+            }
+        }
+        return eq;
+    }
+    var starts = true;
+    for i in 0usize..p.len() {
+        if m[i].* != p[i].* {
+            starts = false;
+            break;
+        }
+    }
+    return true while starts and m[p.len()].* == 46u8;
+    return false while not same_pkg;
+    var pos = 0usize;
+    while pos + p.len() + 1usize <= m.len() {
+        if m[pos].* == 46u8 {
+            var matched = true;
+            for i in 0usize..p.len() {
+                if m[pos + 1usize + i].* != p[i].* {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                let after = pos + 1usize + p.len();
+                return true while after == m.len() or m[after].* == 46u8;
+            }
+        }
+        pos += 1usize;
+    }
+    false
+}
+
 impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn pattern_slot(*self, name: SymId, subject: TypeRef) -> !ElabErr LocalIdx {
         let scope? = self.alternatives.* else {
@@ -604,6 +647,108 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         id
     }
 
+    fn error_member_accepted(
+        *self,
+        id: HirNodeId,
+        selected: expr_errors.ErrorCase,
+        depth: u32,
+    ) -> !ElabErr bool {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        self.unit.*.budgets.spend(1u64)!;
+        let n = self.node(id);
+        let .pattern(p) = n.element else { return error ElabErr.InvalidPattern; }
+        let kind = self.input.hir.*.pat_tag(p).unwrap();
+        if kind == .or_pat {
+            for i in 0usize..n.children.len_usize() {
+                return true while self.error_member_accepted(self.child(n, i)!, selected, depth + 1u32)!;
+            }
+            return false;
+        }
+        if kind matches .as_bind or .guard_pat or .then_pat or .app_tuple or .app_struct {
+            return self.error_member_accepted(self.child(n, 0usize)!, selected, depth + 1u32);
+        }
+        if kind == .projection {
+            var segs = Vec<SymId>.new();
+            let path? = self.pattern_variant_path(id, segs.ref)! else { return true; }
+            let owner = self.node(path);
+            let .pattern(head) = owner.element else { return error ElabErr.InvalidPattern; }
+            let head_tag = self.input.hir.*.pat_tag(head).unwrap();
+            if head_tag != .nf_pat {
+                if self.resolve_pattern_type(path)! is resolved_ty? do {
+                    if self.nominal(resolved_ty.core) is decl? do {
+                        var unique: ?TermId = null;
+                        for i in 2usize..fc.pool.extra_slice(selected.row.core).len_usize() {
+                            let key = self.signature_term(selected.row.core, i)!;
+                            continue while self.nominal(key) != decl;
+                            return error ElabErr.Ambiguous while unique.is_some();
+                            unique = key;
+                        }
+                        let matched_key? = unique else { return false; }
+                        return matched_key == selected.key;
+                    }
+                }
+            }
+        }
+        self.accepts_pattern(id, selected, depth)
+    }
+
+    fn error_row_pattern(
+        *self,
+        n: HirNode,
+        subject: TypeRef,
+        borrowed: ?TypeRef,
+        child: HirNodeId,
+        domains: *PatternDomains,
+    ) -> !ElabErr ?PatId {
+        let outer = self.alternatives.*;
+        let slots = self.unit.*.slots;
+        let start = slots.len();
+        var end = start;
+        var alternatives = Vec<PatId>.new();
+        for i in 2usize..fc.pool.extra_slice(subject.core).len_usize() {
+            let label = self.signature_term(subject.core, i)!;
+            let selected = expr_errors.ErrorCase { row: subject, key: label }
+            continue while not self.error_member_accepted(child, selected, 0u32)!;
+            if not alternatives.is_empty() {
+                self.alternatives.* = Alternatives { start: start, end: end }
+            }
+            let payload = self.component(subject, label);
+            let value = if borrowed.is_some() { self.pointer_to(payload) } else { payload }
+            let result = self.pattern(child, value, domains, .selected = selected);
+            self.alternatives.* = outer;
+            let inner = result!;
+            if alternatives.is_empty() {
+                end = slots.len();
+            } else {
+                if borrowed.is_some() and end > start {
+                    return error self
+                        .reject(
+                            .InvalidPattern,
+                            luna_base.diag_codes.E2236,
+                            "cannot borrow a multi-error catch-all union in place; match specific error types or dereference the scrutinee",
+                        );
+                }
+                return error ElabErr.InvalidPattern while slots.len() - end != end - start;
+                slots.truncate(end);
+            }
+            alternatives.push(self.result_pattern(n, subject.core, inner, label.raw_u32(), domains));
+        }
+
+        return null while alternatives.is_empty();
+        if borrowed.is_some() and alternatives.len() > 1usize and end > start {
+            return error self
+                .reject(
+                    .InvalidPattern,
+                    luna_base.diag_codes.E2236,
+                    "cannot borrow a multi-error catch-all union in place; match specific error types or dereference the scrutinee",
+                );
+        }
+        return alternatives.get(0usize).unwrap() while alternatives.len() == 1usize;
+        self.unit.*.body.or_pattern(alternatives.as_slice(), .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+    }
+
     fn error_pattern(
         *self,
         n: HirNode,
@@ -636,6 +781,36 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if subject_tag == RawTermTag.deferred_error_result {
             let .pattern(p) = self.node(child).element else { return error ElabErr.InvalidPattern; }
             let ptag = self.input.hir.*.pat_tag(p).unwrap();
+
+            -- Unwrap stacked deferred error wrappers to match qualified/compound
+            -- variants against an inner concrete `error_qualified` row while keeping
+            -- wildcard `_` and bare binding `error e` on the outer deferred union.
+            if ptag != .wild and ptag != .binding {
+                var layers = Vec<TermId>.new();
+                var cursor = subject;
+                while
+                    fc.pool.tag_of(cursor.core) == RawTermTag.deferred_error_result
+                        and layers.len() < 64usize
+                {
+                    layers.push(cursor.core);
+                    cursor = self.component(cursor, self.signature_term(cursor.core, 1usize)!);
+                }
+                if fc.pool.tag_of(cursor.core) == RawTermTag.error_qualified {
+                    let mark = self.unit.*.slots.len();
+                    if self.error_row_pattern(n, cursor, borrowed, child, domains)! is inner_pat? do {
+                        var wrapped = inner_pat;
+                        var k = layers.len();
+                        while k > 0usize {
+                            k -= 1usize;
+                            wrapped =
+                                self.result_pattern(n, layers.get(k).unwrap(), wrapped, u32.MAX, domains);
+                        }
+                        return wrapped;
+                    }
+                    self.unit.*.slots.truncate(mark);
+                }
+            }
+
             if borrowed.is_some() and ptag != .wild {
                 return error self
                     .reject(
@@ -648,53 +823,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return self.result_pattern(n, subject.core, inner, 0u32, domains);
         }
 
-        let outer = self.alternatives.*;
-        let slots = self.unit.*.slots;
-        let start = slots.len();
-        var end = start;
-        var alternatives = Vec<PatId>.new();
-        for i in 2usize..fc.pool.extra_slice(subject.core).len_usize() {
-            let label = self.signature_term(subject.core, i)!;
-            let selected = expr_errors.ErrorCase { row: subject, key: label }
-            continue while not self.accepts_pattern(child, selected, 0u32)!;
-            if not alternatives.is_empty() {
-                self.alternatives.* = Alternatives { start: start, end: end }
-            }
-            let payload = self.component(subject, label);
-            let value = if borrowed.is_some() { self.pointer_to(payload) } else { payload }
-            let result = self.pattern(child, value, domains, .selected = selected);
-            self.alternatives.* = outer;
-            let inner = result!;
-            if alternatives.is_empty() {
-                end = slots.len();
-            } else {
-                if borrowed.is_some() and end > start {
-                    return error self
-                        .reject(
-                            .InvalidPattern,
-                            luna_base.diag_codes.E2236,
-                            "cannot borrow a multi-error catch-all union in place; match specific error types or dereference the scrutinee",
-                        );
-                }
-                return error ElabErr.InvalidPattern while slots.len() - end != end - start;
-                slots.truncate(end);
-            }
-            alternatives.push(self.result_pattern(n, subject.core, inner, label.raw_u32(), domains));
-        }
-
-        return error ElabErr.InvalidPattern while alternatives.is_empty();
-        if borrowed.is_some() and alternatives.len() > 1usize and end > start {
-            return error self
-                .reject(
-                    .InvalidPattern,
-                    luna_base.diag_codes.E2236,
-                    "cannot borrow a multi-error catch-all union in place; match specific error types or dereference the scrutinee",
-                );
-        }
-        return alternatives.get(0usize).unwrap() while alternatives.len() == 1usize;
-        self.unit.*.body.or_pattern(alternatives.as_slice(), .span = n.span)! {
-            _ => return error ElabErr.InvalidPattern,
-        }
+        self.error_row_pattern(n, subject, borrowed, child, domains)!.ok_or(ElabErr.InvalidPattern)
     }
 
     fn tuple_pattern(*self, node: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId {
@@ -945,6 +1074,106 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         null
     }
 
+    fn resolve_same_package_type(*self, name: SymId) -> !ElabErr ?TypeRef {
+        let files? = self.input.files.* else { return null; }
+        let ranges? = self.input.ranges.* else { return null; }
+        return null while files.len() != ranges.len();
+        let pkg = self.input.*.hir.pkg.*;
+        let cur_mod = self.input.*.hir.module.*;
+        var found: ?DeclId = null;
+        for i in 0usize..files.len() {
+            let file = files[i];
+            continue while file.pkg.* != pkg;
+            let base = ranges[i].*.start;
+            let owners = file.owners_slice();
+            for j in 0usize..owners.len() {
+                let row = owners[j].*;
+                continue while row.lexical_parent.is_some() or row.name != name;
+                continue while not (row.item_tag
+                    matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def);
+                continue while row.visibility == .private_vis and row.module != cur_mod;
+                let id? = DeclId.new(base + j.as(u32)) else { continue; }
+                return null while found.is_some();
+                found = id;
+            }
+        }
+        let d? = found else { return null; }
+        ty(self.signature(d)!)
+    }
+
+    fn collect_pattern_segments(*self, id: HirNodeId, out: *Vec<SymId>) -> bool {
+        var rev = Vec<SymId>.new();
+        var cur = id;
+        while true {
+            return false while rev.len() >= 64usize;
+            let node = self.node(cur);
+            let .pattern(p) = node.element else { return false; }
+            let tag = self.input.hir.*.pat_tag(p).unwrap();
+            let seg? = node.name else { return false; }
+            if tag == .binding {
+                rev.push(seg);
+                break;
+            }
+            return false while tag != .projection;
+            rev.push(seg);
+            let next = self.child(node, 0usize)! {
+                _ => return false,
+            }
+            cur = next;
+        }
+        var k = rev.len();
+        while k > 0usize {
+            k -= 1usize;
+            out.push(rev.get(k).unwrap());
+        }
+        not out.is_empty()
+    }
+
+    fn resolve_module_qualified_pattern_type(*self, base: HirNodeId, member: SymId) -> !ElabErr ?TypeRef {
+        let files? = self.input.files.* else { return null; }
+        let ranges? = self.input.ranges.* else { return null; }
+        let mod_names? = self.input.module_names.* else { return null; }
+        return null while files.len() != ranges.len();
+
+        var segs = Vec<SymId>.new();
+        return null while not self.collect_pattern_segments(base, segs.ref);
+        var prefix = String.new();
+        for i in 0usize..segs.len() {
+            if i > 0usize {
+                prefix.push_char('.');
+            }
+            let part? = fc.strings.get(segs.get(i).unwrap()) else { return null; }
+            prefix.push_str(part);
+        }
+        let prefix_str = prefix.as_str();
+        let pkg = self.input.*.hir.pkg.*;
+        let cur_mod = self.input.*.hir.module.*;
+        var found: ?DeclId = null;
+        for i in 0usize..files.len() {
+            let file = files[i];
+            let same_pkg = file.pkg.* == pkg;
+            let base_id = ranges[i].*.start;
+            let owners = file.owners_slice();
+            for j in 0usize..owners.len() {
+                let row = owners[j].*;
+                continue while row.lexical_parent.is_some() or row.name != member;
+                continue while not (row.item_tag
+                    matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def);
+                continue while not same_pkg and row.visibility != .public;
+                continue while same_pkg and row.visibility == .private_vis and row.module != cur_mod;
+                let midx = row.module.index();
+                continue while midx >= mod_names.len();
+                let mod_str? = fc.strings.get(mod_names[midx].*) else { continue; }
+                continue while not module_path_matches(mod_str, prefix_str, same_pkg);
+                let id? = DeclId.new(base_id + j.as(u32)) else { continue; }
+                return null while found.is_some();
+                found = id;
+            }
+        }
+        let d? = found else { return null; }
+        ty(self.signature(d)!)
+    }
+
     fn resolve_pattern_type(*self, id: HirNodeId) -> !ElabErr ?TypeRef {
         let n = self.node(id);
         let .pattern(p) = n.element else { return null; }
@@ -957,7 +1186,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     return ty(prim);
                 }
             }
-            let d? = sigs.reference(fc, self.input.*, id, name) else { return null; }
+            let d? = sigs.reference(fc, self.input.*, id, name) else {
+                return self.resolve_same_package_type(name);
+            }
             if self.input.*.for_decl(d) is scope? do {
                 let row = scope.owner(d).unwrap();
                 return null while not (row.item_tag
@@ -975,22 +1206,32 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
         if tag == .projection {
             let member? = n.name else { return null; }
+            let base = self.child(n, 0usize)!;
             var found: ?DeclId = self.input.*.resolved(id);
             if found.is_none() {
-                let base = self.child(n, 0usize)!;
                 if self.resolve_pattern_module_decl(base) is mod_decl? do {
                     if self.input.*.for_decl(mod_decl) is scope? do {
                         found = infra_scopes.child_named(scope, mod_decl, member);
                     }
                 }
             }
-            let d? = found else { return null; }
-            if self.input.*.for_decl(d) is scope? do {
-                let row = scope.owner(d).unwrap();
-                return null while not (row.item_tag
-                    matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def);
-                return ty(self.signature(d)!);
+            if found is d? do {
+                if self.input.*.for_decl(d) is scope? do {
+                    let row = scope.owner(d).unwrap();
+                    return null while not (row.item_tag
+                        matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def);
+                    return ty(self.signature(d)!);
+                }
+                let meta = fc.metadata(d)! {
+                    _ => return null,
+                }
+                return null while meta.is_module or meta.is_static;
+                if self.signature(d) is sig! do {
+                    return ty(sig) while self.nominal(sig).is_some();
+                }
+                return null;
             }
+            return self.resolve_module_qualified_pattern_type(base, member);
         }
         null
     }
@@ -3172,4 +3413,87 @@ test view_qualified_str_pointer_enum_and_discrete_tag_bit_patterns {
                 .program(bad_ptr_bit_tag, code.ref, .builtin_protocols = true, .attrs_protocols = true)
                 matches error ElabErr.InvalidPattern,
         );
+}
+
+test deferred_error_pattern_unwraps_inner_qualified_error_rows_and_preserves_borrow_safety {
+    -- Verify module path prefix/submodule matching rules directly.
+    std.panic.assert(module_path_matches("std.io.errors", "std.io", false));
+    std.panic.assert(module_path_matches("std.io", "std.io", false));
+    std.panic.assert(not module_path_matches("std.io_extra", "std.io", false));
+    std.panic.assert(module_path_matches("pretty_print.layout", "layout", true));
+    std.panic.assert(not module_path_matches("pretty_print.layout", "layout", false));
+
+    var code = 0u16;
+    let prelude =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "enum AllocErr { OutOfMemory } "
+        "enum LayoutErr { UnknownDoc, WidthOverflow } "
+        "pure comptime fn Decide(quote t: lift Type.vars.Any) -> Group<Type> { "
+        "    if true { [] } else { [AllocErr] } "
+        "} ";
+    let deferred_inner =
+        std
+            .fmt
+            .format(
+                "{}fn wrap(x: T) -> !Decide(t) T where quote t: lift *u32, T {{ x }} "
+                "fn check_inner(r: !LayoutErr u32) -> bool where quote t: lift *u32 {{ "
+                "    wrap<t, !LayoutErr u32>(r) matches error LayoutErr.UnknownDoc "
+                "}}",
+                prelude,
+            );
+    let _ = expr_tests.program(deferred_inner.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("deferred_inner failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: bogus variant on the inner error enum must still be rejected.
+    code = 0u16;
+    let bad_variant =
+        std
+            .fmt
+            .format(
+                "{}fn wrap(x: T) -> !Decide(t) T where quote t: lift *u32, T {{ x }} "
+                "fn check_inner(r: !LayoutErr u32) -> bool where quote t: lift *u32 {{ "
+                "    wrap<t, !LayoutErr u32>(r) matches error LayoutErr.NoSuchVariant "
+                "}}",
+                prelude,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_variant.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.InvalidPattern,
+        );
+
+    -- Wildcard fallback on a pure deferred error result still succeeds.
+    code = 0u16;
+    let deferred_wild =
+        std
+            .fmt
+            .format(
+                "{}fn make() -> !Decide(t) u32 where quote t: lift *u32 {{ 0u32 }} "
+                "fn check_wild() -> bool where quote t: lift *u32 {{ make<t>() matches error _ }}",
+                prelude,
+            );
+    let _ = expr_tests.program(deferred_wild.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("deferred_wild failed {} {}", code, err'tag_name),
+    }
+
+    -- Borrowed deferred-only error union still rejects non-wildcard binding with E2236.
+    code = 0u16;
+    let borrowed_bad =
+        std
+            .fmt
+            .format(
+                "{}fn check_borrow(p: *!Decide(t) u32) -> bool where quote t: lift *u32 {{ "
+                "    p matches error e "
+                "}}",
+                prelude,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(borrowed_bad.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.InvalidPattern,
+        );
+    std.panic.assert_eq(code, luna_base.diag_codes.E2236.number);
 }
