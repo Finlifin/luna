@@ -11,7 +11,7 @@ pub fn field_needs_quoting(text: str, delimiter: u8, quote_char: u8) -> bool {
     if len == 0usize {
         return false;
     }
-    let base = unsafe { text.ptr() };
+    let base = unsafe { text.ptr() }
     unsafe { find_csv_special(base, 0usize, len, delimiter, quote_char) < len }
 }
 
@@ -21,9 +21,13 @@ pub enum QuoteMode {
 }
 
 -- Both directions can emit a run and its first quote in one bulk write.
-pub fn write_quote_runs(text: str, quote_char: u8, mode: QuoteMode, out: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_quote_runs(text: str, quote_char: u8, mode: QuoteMode, out: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(out) and read(text, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     let len = text.len();
-    let base = unsafe { text.ptr() };
+    let base = unsafe { text.ptr() }
     var pos = 0usize;
     while pos < len {
         let hit = unsafe { find_byte_from(base, pos, len, quote_char) }
@@ -56,15 +60,21 @@ impl CsvWriter {
         CsvWriter { delimiter: delimiter, quote_char: quote_char, crlf: crlf, at_row_start: true }
     }
 
-    pub fn write_field(*self, text: str, out: *W) -> !W.Err void where W :- ByteWriter {
-        if not self.at_row_start.* {
-            out.write_byte(self.delimiter.*)!;
-        }
-        self.at_row_start.* = false;
-
+    pub fn write_field(*self, text: str, out: *W) -> !W.Err void
+    where
+        W :- ByteWriter,
+        outcomes modify(self, out) and read(text, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    {
         let delim = self.delimiter.*;
         let q = self.quote_char.*;
-        if not field_needs_quoting(text, delim, q) {
+        let at_start = self.at_row_start.*;
+        self.at_row_start.* = false;
+        let needs_quote = field_needs_quoting(text, delim, q);
+
+        if not at_start {
+            out.write_byte(delim)!;
+        }
+        if not needs_quote {
             return out.write_str(text);
         }
 
@@ -73,11 +83,16 @@ impl CsvWriter {
         out.write_byte(q)
     }
 
-    pub fn end_record(*self, out: *W) -> !W.Err void where W :- ByteWriter {
-        if self.crlf.* {
+    pub fn end_record(*self, out: *W) -> !W.Err void
+    where
+        W :- ByteWriter,
+        outcomes modify(self, out) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    {
+        let crlf = self.crlf.*;
+        self.at_row_start.* = true;
+        if crlf {
             out.write_byte(13u8)!;
         }
-        out.write_byte(10u8)!;
-        self.at_row_start.* = true;
+        out.write_byte(10u8)
     }
 }

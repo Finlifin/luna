@@ -2363,3 +2363,116 @@ test positional_comptime_type_resorts_error_row_and_preserves_runtime_env {
             );
     std.panic.assert(expr_tests.program(bad_env.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }
+
+test defaulted_comptime_arguments_resolve_earlier_comptime_params_on_specialization {
+    let src =
+        "impl *T where T: Type { "
+        "    pub unsafe fn cast_ptr(self, comptime Dst: Type, comptime .align: usize = Type.align_of(Dst)) -> *Dst { "
+        "        let _a = align; "
+        "        self.cast_ptr(Dst, .align = align) "
+        "    } "
+        "} "
+        "struct FixedBuf where T, N: usize { raw: *T, } "
+        "impl FixedBuf<T, N> where T, N: usize { "
+        "    pub unsafe fn as_ptr(*self) -> *T { "
+        "        self.cast_ptr(T) "
+        "    } "
+        "} "
+        "fn add_step(comptime base: usize, comptime .next: usize = base + 1usize) -> usize { next } "
+        "fn use_default(p: *FixedBuf<u64, 4usize>) -> usize { "
+        "    let _q = unsafe { p.as_ptr() }; "
+        "    add_step(41usize) "
+        "} ";
+
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    let range = ingest.ingest_file(fc.ref, file.ref);
+    let input = UnitInput.new(file.ref, range).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+    }
+
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let collected = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        luna_base.emit_diag(d) => std.panic.panic("default comptime impl diag {}", d.code.number),
+    }
+    collected.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+
+    var as_ptr_id: ?DeclId = null;
+    for i in 0usize..input.range.len_usize() {
+        let id = input.decl(i).unwrap();
+        let owner = input.owner(id).unwrap();
+        if owner.item_tag == .fn_def and fc.ref.strings.get(owner.name) == "as_ptr" {
+            as_ptr_id = id;
+            break;
+        }
+    }
+    let target_as_ptr = as_ptr_id.unwrap();
+    let use_id = infra_tests.find(fc.ref, input, "use_default");
+    let add_id = infra_tests.find(fc.ref, input, "add_step");
+
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let to_publish = [target_as_ptr, add_id, use_id];
+    for i in 0usize..to_publish.len() {
+        let id = to_publish[i].*;
+        let published = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+            luna_base.emit_diag(
+                d,
+            ) => std.panic.panic("default comptime body diag {} {}", d.code.number, d.message.as_str()),
+        }
+        published.unwrap();
+    }
+
+    let summary =
+        luna_fcu.FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
+    std.panic.assert(fc.ref.decls.set_summary(target_as_ptr, sealed));
+
+    -- Specialize `FixedBuf<u64, 4usize>.as_ptr`: `self.cast_ptr(T)` must bind
+    -- `Dst = u64` when evaluating `.align = Type.align_of(Dst)` -> `8usize`.
+    let four = fc.ref.pool.alloc_term(RawTermTag.val_int, 4u32);
+    let actuals = [TypeRef.pure_core(TermId.ty_u64), TypeRef.pure_core(four)];
+    let specialized = freeze
+        .elaborate_verified_instance(pt.ref, input, target_as_ptr, actuals.as_slice())# {
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("as_ptr spec diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let spec_body = specialized.unwrap();
+    std.panic.assert(not spec_body.flags.has_residual_comptime);
+    var saw_align_8 = false;
+    for i in 0usize..spec_body.expr_count() {
+        let eid = ExprId.new(i.as(u32)).unwrap();
+        let view = BodyExprView<.body = spec_body.ref> { id: eid }
+        if view is .constant(.comptime_value(val)) do {
+            if
+                fc.ref.pool.tag_of(val.core) == RawTermTag.val_int and fc.ref.pool.data_of(val.core) == 8u32
+            {
+                saw_align_8 = true;
+            }
+        }
+    }
+    std.panic.assert(saw_align_8);
+
+    -- Direct caller `add_step(41usize)` must also fold `.next = base + 1usize` -> `42usize`.
+    let use_guard = fc.ref.decls.body(use_id).unwrap();
+    let use_body = use_guard.view();
+    std.panic.assert(not use_body.flags.*.has_residual_comptime);
+    var saw_42 = false;
+    for i in 0usize..use_body.expr_count() {
+        let eid = ExprId.new(i.as(u32)).unwrap();
+        let view = BodyExprView<.body = use_body> { id: eid }
+        if view is .constant(.comptime_value(val)) do {
+            if
+                fc.ref.pool.tag_of(val.core) == RawTermTag.val_int
+                    and fc.ref.pool.data_of(val.core) == 42u32
+            {
+                saw_42 = true;
+            }
+        }
+    }
+    std.panic.assert(saw_42);
+}

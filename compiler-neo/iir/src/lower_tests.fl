@@ -1876,3 +1876,37 @@ test default_trait_method_resolves_sibling_witnesses_and_assoc_errors {
         );
     std.panic.assert(missing_required matches error IirVerifyErr.UnresolvedMetaOrEvidence);
 }
+
+test x86_scalar_intrinsics_verify_arity_and_unsafe_boundary {
+    var pool = luna_pool.SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let env = RuntimeEnvId.empty;
+    let ops = [luna_body_ir.IntrinsicOperation.x86_pause, .x86_syscall1, .x86_syscall3, .x86_prefetch_t0];
+    let variants = [7u32, 1u32, 3u32, 12u32];
+    for i in 0usize..ops.len() {
+        let op = ops[i].*;
+        var ir = tests.empty(ty);
+        var vals = Vec<IirInstId>.new();
+        for _ in 0usize..op.arity() {
+            vals.push(ir.append(RawIirOp.lit_u64, 0u64, ty, env, origin()));
+        }
+        let extra_arg = ir.append(RawIirOp.lit_u64, 1u64, ty, env, origin());
+        let binding = [1u32, variants[i].*, op.code(), 0u32];
+        let packet = ir.encode(vals.as_slice(), binding.as_slice());
+        let call = ir.append(RawIirOp.intrinsic_op, packet, ty, env, origin());
+
+        -- Outside `unsafe fn` / `unsafe_scope`: must fail closed with E8111.
+        ir.root = call;
+        tests.reject_code(ir.ref, pool.ref, luna_base.diag_codes.E8111, .located = true);
+
+        -- Inside an `unsafe fn` (`unsafe_function = true`): must pass with exact arity.
+        ir.unsafe_function = true;
+        verify_iir.verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+        -- Wrong arity (extra arg in valid postorder): must still fail closed with E8111.
+        vals.push(extra_arg);
+        let bad_packet = ir.encode(vals.as_slice(), binding.as_slice());
+        ir.rewrite(call, RawIirOp.intrinsic_op, bad_packet);
+        tests.reject_code(ir.ref, pool.ref, luna_base.diag_codes.E8111, .located = true);
+    }
+}

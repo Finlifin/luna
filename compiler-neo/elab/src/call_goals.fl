@@ -5,11 +5,11 @@
     Failed producers and errors discard this region before leaving the call.
 -}
 use calls.Argument;
-use exprs.Expressions;
+use exprs.{DefaultParamBinding, Expressions}
 use infra_binders.has;
 use input.UnitInput;
 use luna_base.{DeclId, StagePhase}
-use luna_body_ir.ExprId;
+use luna_body_ir.{BodyExprView, ExprId}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
 use luna_pool.{InferTermId, RawTermTag, RuntimeEnvId, TermId, TypeRef}
@@ -242,6 +242,102 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         .aborted
     }
 
+    fn bind_default_params(
+        *self,
+        source: UnitInput,
+        decl: DeclId,
+        target_index: usize,
+        args: Slice<Argument>,
+        metas: Slice<InferTermId>,
+    ) -> !ElabErr void {
+        let owner? = source.owner(decl) else { return; }
+        let hir = source.hir;
+        let root = hir.node(owner.node).unwrap();
+        let body = self.unit.*.body.body;
+        let local_limit = body.locals_slice().len().as(u32);
+        var param_idx = 0usize;
+        var clause_idx = 0usize;
+
+        for i in 0usize..root.children.len_usize() {
+            let child = hir.child(owner.node, i).unwrap();
+            let node = hir.node(child).unwrap();
+            if node.element matches .clause(.parameter) {
+                let idx = param_idx;
+                param_idx += 1usize;
+                continue while idx >= target_index;
+                let name? = node.name else { continue; }
+                for j in 0usize..args.len() {
+                    let arg = args[j].*;
+                    continue while arg.index != idx
+                        or (not arg.static_input and not owner.modifiers.is_comptime);
+                    let resolved: ?TypeRef = if arg.semantic is bound? do {
+                        bound
+                    } else if arg.value is expr? do {
+                        let view = BodyExprView<.body = body> { id: expr }
+                        view match {
+                            .constant(.comptime_value(t)) or .constant(.type_value(t)) => t,
+                            _ => null,
+                        }
+                    } else {
+                        null
+                    }
+                    let val? = resolved else { break; }
+                    break while val.has_runtime_env() and fc.pool.sort(val.core) != .ty;
+                    let domain = if arg.value is expr? do {
+                        self.value_type(expr)
+                    } else if fc.pool.sort(val.core) == .ty {
+                        TypeRef.pure_core(TermId.ty_type)
+                    } else {
+                        TypeRef.pure_core(TermId.ty_any)
+                    }
+                    self
+                        .default_params
+                        .push(
+                            DefaultParamBinding {
+                                owner: decl,
+                                name: name,
+                                domain: domain,
+                                value: val,
+                                is_clause: false,
+                            },
+                        );
+                    break;
+                }
+                continue;
+            }
+            if (node.element matches .clause(.clause_parameter)) and not has(node.flags, 1u16) {
+                let idx = clause_idx;
+                clause_idx += 1usize;
+                continue while idx >= metas.len();
+                let name? = node.name else { continue; }
+                let frozen = self.unit.*.inf.freeze_to_type_ref(fc.pool, metas[idx].*, local_limit)! {
+                    _ => continue,
+                }
+                continue while frozen.has_runtime_env() and fc.pool.sort(frozen.core) != .ty;
+                let domain = if fc.pool.sort(frozen.core) == .ty {
+                    TypeRef.pure_core(TermId.ty_type)
+                } else {
+                    var b = Binder.open(fc, source, decl)!;
+                    let dom = b.ref.clause_domain(name)! {
+                        _ => TermId.ty_any,
+                    }
+                    TypeRef.pure_core(dom)
+                }
+                self
+                    .default_params
+                    .push(
+                        DefaultParamBinding {
+                            owner: decl,
+                            name: name,
+                            domain: domain,
+                            value: frozen,
+                            is_clause: true,
+                        },
+                    );
+            }
+        }
+    }
+
     fn gather(
         *self,
         sig: TermId,
@@ -396,7 +492,21 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             -- elaborates its operands in the invocation's own phase.
             let previous = self.staging.*;
             self.staging.* = previous or staged;
+            let default_mark = self.default_params.len();
+            if a.defaulted {
+                if target is d? do {
+                    self.bind_default_params(source, d, a.index, args.as_slice(), metas)! {
+                        err => {
+                            self.default_params.truncate(default_mark);
+                            self.staging.* = previous;
+                            self.result_context.* = old;
+                            return error err;
+                        },
+                    }
+                }
+            }
             let result = self.check_argument(a, expected, source);
+            self.default_params.truncate(default_mark);
             self.staging.* = previous;
             self.result_context.* = old;
             let value = result! {
