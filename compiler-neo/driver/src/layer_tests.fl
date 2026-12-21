@@ -71,7 +71,6 @@ impl Task for SignatureJob {
                     do {
                         let _ = calls.fetch_add(1u64, .acq_rel);
                         let span = DiagSpan.new(file, key.id, 1u32);
-                        fcu.emit_diagnostic(diag_codes.E2902, span, "checked signature");
                         current
                             .observe(
                                 Observation
@@ -83,6 +82,7 @@ impl Task for SignatureJob {
                             );
 
                         let local = PoolLocal.new(current.tid.*).unwrap();
+                        fcu.emit_diagnostic(diag_codes.E2902, span, "checked signature");
                         let empty = Vec<u32>.new();
                         let frame =
                             fcu

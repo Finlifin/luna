@@ -132,6 +132,21 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         image.contract_words(id.raw_u32() - image.decl_base.*)
     }
 
+    pub fn effect_views(*self, id: DeclId) -> !FlimgErr ?Vec<u32> {
+        let image? = self.upstream(id) else { return self.decls.effect_views(id); }
+        image.effect_views(self.pool, id.raw_u32() - image.decl_base.*)
+    }
+
+    pub fn forwarded_views(*self, id: DeclId) -> !FlimgErr ?Vec<TermId> {
+        let image? = self.upstream(id) else { return self.decls.forwarded_views(id); }
+        image.forwarded_views(self.pool, id.raw_u32() - image.decl_base.*)
+    }
+
+    pub fn direct_view(*self, id: DeclId) -> !FlimgErr ?TermId {
+        let image? = self.upstream(id) else { return self.decls.direct_view(id); }
+        image.direct_view(self.pool, id.raw_u32() - image.decl_base.*)
+    }
+
     pub fn metadata(*self, id: DeclId) -> !FlimgErr DeclMeta {
         let img? = self.upstream(id) else { return self.decls.metadata(id).ok_or(FlimgErr.InvalidHandle); }
         img.metadata(self.pool, id.raw_u32() - img.decl_base.*)

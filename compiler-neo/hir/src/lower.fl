@@ -129,11 +129,13 @@ struct Local {
 
 derive Clone, Copy for Local;
 
--- Static members do not consume local slots. Remember the lexical boundary
--- so an inner parameter or let binding can still shadow a storage name.
+-- Static members and block-local imports do not consume local slots.
+-- Remember the lexical boundary so an inner parameter or let binding
+-- can still shadow an earlier storage or module binding.
 struct Storage {
     name: SymId,
-    decl: DeclId,
+    tag: HirExprTag,
+    raw: u32,
     local_start: usize,
 }
 
@@ -343,7 +345,14 @@ where
                 }
                 self
                     .storage
-                    .try_push(Storage { name: name, decl: target, local_start: self.locals.len() })!;
+                    .try_push(
+                        Storage {
+                            name: name,
+                            tag: HirExprTag.resolved_def,
+                            raw: target.raw_u32(),
+                            local_start: self.locals.len(),
+                        },
+                    )!;
             }
         }
         if frame.tag == AstTag.param_node and not self.stack.is_empty() {

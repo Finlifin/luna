@@ -26,23 +26,43 @@ struct MemoryBodyWire {
 impl luna_body_ir.BodyWordSink for MemoryBodyWire {
     assoc Err: Type = DriverErr;
 
-    fn put(*self, word: u32) -> !DriverErr void {
+    fn put(*self, word: u32) -> !DriverErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
         self.words.push(word);
     }
 
-    fn put_term(*self, term: luna_pool.TermId) -> !DriverErr void {
+    fn put_term(*self, term: luna_pool.TermId) -> !DriverErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
         self.words.push(term.raw_u32());
     }
 
-    fn put_env(*self, env: luna_pool.RuntimeEnvId) -> !DriverErr void {
+    fn put_env(*self, env: luna_pool.RuntimeEnvId) -> !DriverErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
         self.words.push(env.raw_u32());
     }
 
-    fn put_decl(*self, decl: DeclId) -> !DriverErr void {
+    fn put_decl(*self, decl: DeclId) -> !DriverErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
         self.words.push(decl.raw_u32());
     }
 
-    fn put_symbol(*self, symbol: luna_base.SymId) -> !DriverErr void {
+    fn put_symbol(*self, symbol: luna_base.SymId) -> !DriverErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
         self.words.push(symbol.raw_u32());
     }
 }

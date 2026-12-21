@@ -45,7 +45,16 @@ where
             let name? = ast.symbol(child) else { continue; }
             let token = ast.first_token(child).unwrap();
             let decl? = self.resolved.*.tree.decl_for_item(file, token) else { continue; }
-            self.storage.try_push(Storage { name: name, decl: decl, local_start: self.locals.len() })!;
+            self
+                .storage
+                .try_push(
+                    Storage {
+                        name: name,
+                        tag: HirExprTag.resolved_def,
+                        raw: decl.raw_u32(),
+                        local_start: self.locals.len(),
+                    },
+                )!;
         }
     }
 
@@ -143,15 +152,19 @@ where
     }
 
     fn bind_local_target(*self, name: SymId, target: BindingTarget) -> !AllocErr void {
-        let decl = target match {
-            .decl(d) or .macro_def(d) => d,
+        let (tag, raw) = target match {
+            .decl(d) or .macro_def(d) => (HirExprTag.resolved_def, d.raw_u32()),
             .named_impl(d) or .named_derive(d) => {
                 return while self.resolved.*.tree.mount_of(d).is_some();
-                d
+                (HirExprTag.resolved_def, d.raw_u32())
             },
-            _ => return,
+            .module_ref(child) => (HirExprTag.resolved_module, child.raw_u32()),
+            .package_ref(pkg) => {
+                let root? = self.resolved.*.tree.package_root(pkg) else { return; }
+                (HirExprTag.resolved_module, root.raw_u32())
+            },
         }
-        self.storage.try_push(Storage { name: name, decl: decl, local_start: self.locals.len() })
+        self.storage.try_push(Storage { name: name, tag: tag, raw: raw, local_start: self.locals.len() })
     }
 
     fn bind_local_use(*self, frame: Frame, node: AstId) -> !AllocErr void {
@@ -384,7 +397,7 @@ where
             }
         }
         if storage is target? do {
-            return (HirExprTag.resolved_def, target.decl.raw_u32().as(u64));
+            return (target.tag, target.raw.as(u64));
         }
         self.static_name(frame, name, null)
     }
@@ -620,4 +633,55 @@ test param_name_does_not_shadow_module_in_own_type_annotation {
     std.panic.assert_eq(resolved_mod, 1usize);
     std.panic.assert_eq(resolved_iir, 1usize);
     std.panic.assert_eq(resolved_param, 1usize);
+}
+
+test block_local_use_binds_module_and_aliased_module_and_respects_block_exit {
+    var strings = luna_base.StringPool.new();
+    let hir =
+        regression
+            .build(
+                "mod outer { pub mod codes { pub const E1: u32 = 1u32; } } "
+                "fn run() -> u32 { "
+                "    do { "
+                "        use outer.codes; "
+                "        use outer.codes as alias_codes; "
+                "        let _ = codes.E1; "
+                "        let _ = alias_codes.E1; "
+                "    } "
+                "    let _ = codes.E1; "
+                "    0u32 "
+                "}",
+                strings.ref,
+            );
+    let codes_sym = strings.lookup("codes").unwrap();
+    let alias_sym = strings.lookup("alias_codes").unwrap();
+    let e1_sym = strings.lookup("E1").unwrap();
+    var resolved_codes_mod = 0usize;
+    var resolved_alias_mod = 0usize;
+    var resolved_e1 = 0usize;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let .expr(expr) = node.element else { continue; }
+        let tag = hir.expr_tag(expr).unwrap();
+        if node.name == codes_sym and tag == HirExprTag.resolved_module {
+            resolved_codes_mod += 1usize;
+        }
+        if node.name == alias_sym and tag == HirExprTag.resolved_module {
+            resolved_alias_mod += 1usize;
+        }
+        if node.name == e1_sym and tag == HirExprTag.resolved_def {
+            resolved_e1 += 1usize;
+        }
+    }
+    std.panic.assert_eq(resolved_codes_mod, 1usize);
+    std.panic.assert_eq(resolved_alias_mod, 1usize);
+    std.panic.assert_eq(resolved_e1, 2usize);
+    var unresolved_codes = 0usize;
+    for i in 0usize..hir.unresolved.len() {
+        let (nid, _) = hir.unresolved[i].*;
+        if hir.node(nid).unwrap().name == codes_sym {
+            unresolved_codes += 1usize;
+        }
+    }
+    std.panic.assert_eq(unresolved_codes, 1usize);
 }

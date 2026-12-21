@@ -311,7 +311,6 @@ impl Task for Publish {
                 and kill(self.fc.decls.storage, .heap, .external)
                 and system(),
     {
-        let table = self.fc.decls;
         let id = DeclId.new(self.i).unwrap();
         let item = DeclId.new(63u32 - self.i).unwrap();
         let core = (self.i % 2u32 == 0u32).select(TermId.ty_u8, TermId.ty_u32);
@@ -326,22 +325,24 @@ impl Task for Publish {
             is_zst: false,
         }
 
-        std.panic.assert(table.set_signature(id, luna_pool.TypeId.from_term(self.fc.pool, core).unwrap()));
-        std.panic.assert(table.set_fields(id, fields.as_slice()));
-        std.panic.assert(table.set_layout(id, layout, offsets.as_slice()));
-        std.panic.assert(table.set_associated(id, assoc_items.as_slice()));
+        let sig_ty = luna_pool.TypeId.from_term(self.fc.pool, core).unwrap();
+        std.panic.assert(self.fc.decls.set_signature(id, sig_ty));
+        std.panic.assert(self.fc.decls.set_fields(id, fields.as_slice()));
+        std.panic.assert(self.fc.decls.set_layout(id, layout, offsets.as_slice()));
+        std.panic.assert(self.fc.decls.set_associated(id, assoc_items.as_slice()));
 
         let words = [self.i, item.raw_u32()];
         var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
-        cert.cleanup_sites = table.append_extra(words.as_slice());
+        cert.cleanup_sites = self.fc.decls.append_extra(words.as_slice());
 
-        let sealed = table.seal_summary(self.fc.pool, cert).unwrap();
-        std.panic.assert(table.set_summary(id, sealed));
-        std.panic.assert_eq(table.summary_word(sealed.cleanup_sites, 0usize), self.i);
-        std.panic.assert_eq(table.signature(id).unwrap().term(), core);
-        std.panic.assert_eq(table.field_type(id, 0usize), core);
-        std.panic.assert_eq(table.associated(id, 0usize), item);
-        std.panic.assert_eq(table.layout_offset(table.layout(id).unwrap(), 0usize), self.i.as(u64));
+        let sealed = self.fc.decls.seal_summary(self.fc.pool, cert).unwrap();
+        std.panic.assert(self.fc.decls.set_summary(id, sealed));
+        std.panic.assert_eq(self.fc.decls.summary_word(sealed.cleanup_sites, 0usize), self.i);
+        std.panic.assert_eq(self.fc.decls.signature(id).unwrap().term(), core);
+        std.panic.assert_eq(self.fc.decls.field_type(id, 0usize), core);
+        std.panic.assert_eq(self.fc.decls.associated(id, 0usize), item);
+        let saved_layout = self.fc.decls.layout(id).unwrap();
+        std.panic.assert_eq(self.fc.decls.layout_offset(saved_layout, 0usize), self.i.as(u64));
         Control.proceed
     }
 }
