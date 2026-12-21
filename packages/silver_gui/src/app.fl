@@ -707,24 +707,8 @@ impl SilverApp {
     where
         T: Type,
         requires T :- Component,
-        outcomes
-            modify(self)
-                and modify(component)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.mounted.buffer())
-                and kill(self.feedback.buffer())
-                and kill(self.widths.buffer())
-                and kill(self.free_nodes.buffer())
-                and kill(self.bindings.buffer())
-                and kill(self.raster)
-                and kill(self.stream)
-                and kill(self.scene)
-                and kill(self.atlas)
-                and kill(self.shaper)
-                and kill(self.backend)
-                and kill(.heap)
-                and system(),
+        requires separated(self, component),
+        outcomes modify(self) and modify(component) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
     {
         component.present(self)
     }
@@ -834,6 +818,7 @@ impl SilverApp {
     pub fn render_if_dirty(*self, dirty_mask: *DirtyMask, build_ui: %c fn() -> UiNode, damage: ?Rect) -> !GuiErr FrameSubmission
     where
         c: Type.vars.Closure,
+        requires separated(self, dirty_mask),
         outcomes
             modify(self)
                 and modify(dirty_mask)

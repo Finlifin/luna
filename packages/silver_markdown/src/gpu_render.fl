@@ -396,6 +396,7 @@ impl MarkdownGpuRenderer {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
+        requires separated(self, doc),
         outcomes
             modify(self, doc)
                 and read(.heap)

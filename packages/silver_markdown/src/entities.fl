@@ -403,6 +403,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(alloc, out.buffer()),
     outcomes
         modify(out, A.as(Allocator).alloc_state_view(alloc))
             and read(bytes)

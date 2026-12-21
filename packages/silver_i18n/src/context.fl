@@ -54,7 +54,7 @@ pub fn translate_plain(key: MessageKey) -> #[locale_ctx] !I18nErr String {
     translate(key, empty.as_slice())#
 }
 
-pub fn with_locale(ctx: LocaleCtx, body: fn() -> #[locale_ctx] R) -> R where R: Type {
+pub fn with_locale(ctx: LocaleCtx, body: fn() -> #[locale_ctx] R) -> &ctx R where R: Type {
     body()# {
         locale_ctx() => ctx,
     }

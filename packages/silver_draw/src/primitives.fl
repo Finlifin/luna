@@ -25,6 +25,27 @@ pub struct LayerFlags {
 
 derive Clone, Copy, Eq for LayerFlags;
 
+impl builtin.fmt.Debug for LayerFlags {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- builtin.fmt.ByteWriter {
+        let v = self.*;
+        output.write_str("LayerFlags { dma_surface: ")!;
+        output.write_str(if v.dma_surface { "true" } else { "false" })!;
+        output.write_str(", use_squircle: ")!;
+        output.write_str(if v.use_squircle { "true" } else { "false" })!;
+        output.write_str(", has_border: ")!;
+        output.write_str(if v.has_border { "true" } else { "false" })!;
+        output.write_str(", has_shadow: ")!;
+        output.write_str(if v.has_shadow { "true" } else { "false" })!;
+        output.write_str(", compositor_track1: ")!;
+        output.write_str(if v.compositor_track1 { "true" } else { "false" })!;
+        output.write_str(", occluded: ")!;
+        output.write_str(if v.occluded { "true" } else { "false" })!;
+        output.write_str(", hdr_bloom: ")!;
+        output.write_str(if v.hdr_bloom { "true" } else { "false" })!;
+        output.write_str(" }")
+    }
+}
+
 impl LayerFlags {
     pub pure fn standard() -> Self {
         LayerFlags {
@@ -411,7 +432,7 @@ where
     pub fn reuse_line(*self, text: str, px: u16, rect: Rect, align: f32, dy: f32, color: LinearColor) -> !DecideAllocErr(alloc) bool
     where
         outcomes
-            modify(self)
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(text)
                 and read(.heap)
                 and write(.heap)
@@ -542,14 +563,26 @@ where
 
     pub fn begin_layer(*self, slot: u32, bounds: Rect) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.commands.push(DrawCmd.begin_layer(slot, bounds))!;
     }
 
     pub fn end_layer(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.commands.push(DrawCmd.end_layer)!;
     }
@@ -592,28 +625,52 @@ where
 
     pub fn emit_clear(*self, color: LinearColor) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.commands.push(DrawCmd.clear(color))!;
     }
 
     pub fn emit_push_clip(*self, rect: Rect) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.commands.push(DrawCmd.push_clip(rect))!;
     }
 
     pub fn emit_pop_clip(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.commands.push(DrawCmd.pop_clip)!;
     }
 
     pub fn emit_shadow(*self, shadow: ShadowPrimitive) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.commands.push(DrawCmd.shadow(shadow))!;
         self.shadow_count.* = self.shadow_count.* + 1usize;
@@ -621,7 +678,13 @@ where
 
     pub fn emit_quad(*self, quad: QuadPrimitive) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.commands.push(DrawCmd.quad(quad))!;
         self.quad_count.* = self.quad_count.* + 1usize;
@@ -629,14 +692,26 @@ where
 
     pub fn emit_luma(*self, rect: Rect, radius: f32, paint: silver_raster.LumaPaint) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.commands.push(DrawCmd.luma(rect, radius, paint))!;
     }
 
     pub fn emit_bitmap(*self, entry: silver_text.GlyphEntry, origin: Vec2) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(.heap)
+                and system(),
     {
         let rect = Rect.new(origin.x.round(), origin.y.round(), entry.width.as(f32), entry.height.as(f32));
         self.commands.push(DrawCmd.bitmap(rect, entry.atlas_x, entry.atlas_y))!;
@@ -644,7 +719,13 @@ where
 
     pub fn emit_bezier(*self, bezier: BezierPrimitive) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.commands.push(DrawCmd.bezier(bezier))!;
     }
@@ -675,7 +756,7 @@ where
     ) -> !DecideAllocErr(alloc) !FontErr void
     where
         outcomes
-            modify(self, shaper, atlas)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), shaper, atlas)
                 and read(text, inks)
                 and read(.heap)
                 and write(.heap)
@@ -724,7 +805,7 @@ where
     ) -> !DecideAllocErr(alloc) void
     where
         outcomes
-            modify(self)
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
                 and kill(self.commands.buffer())

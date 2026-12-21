@@ -372,6 +372,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(doc, scene),
     outcomes
         modify(doc, shaper, atlas, scene)
             and read(.heap)
@@ -404,6 +405,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(doc, scene),
 {
     return error MarkdownErr.InvalidViewport while not viewport_width.is_finite() or viewport_width < 48.0f32;
     scene.clear();
@@ -495,6 +497,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(doc, scene),
 {
     let blk = doc.block(bid);
     let th = ctx.theme.*;
@@ -680,6 +683,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(doc, scene),
 {
     let blk = doc.block(item_id);
     let th = ctx.theme.*;
@@ -1027,6 +1031,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(doc, scene),
 {
     let th = ctx.theme.*;
     let m = th.metrics;
@@ -1123,6 +1128,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(doc, scene),
 {
     layout_inline_range_aligned(doc, start, count, x, y, max_width, font_px, base_ink, force_bold, TableAlign.none, ctx, scene)
 }
@@ -1145,6 +1151,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(doc, scene),
 {
     let lh = TextStyle.new(font_px).line_height();
     return y + lh while count == 0usize;
@@ -1433,6 +1440,7 @@ where
 
                     -- SAFETY: `next_inline_atom` always splits on ASCII/UTF-8 character boundaries.
                     let atom_str = unsafe { builtin.text.from_utf8_unchecked(atom_sub.ref) }
+                    let is_space = atom_str == " ";
                     let asz = ctx.measure_single_line(atom_str, run_px)!;
                     let extra_if_first = if not seg_has_atoms and has_pill { pill_pad * 2.0f32 } else { 0.0f32 }
 
@@ -1476,10 +1484,10 @@ where
                         if scene.text_runs.len() > line_text_start {
                             let last = scene.text_runs.len() - 1usize;
                             if scene.text_runs[last].join_after.* == InlineJoin.automatic {
-                                scene.text_runs[last].join_after.* = if atom_str == " " { InlineJoin.space } else { InlineJoin.adjacent }
+                                scene.text_runs[last].join_after.* = if is_space { InlineJoin.space } else { InlineJoin.adjacent }
                             }
                         }
-                        if atom_str == " " {
+                        if is_space {
                             pos = atom_end;
                             seg_start = pos;
                             continue;

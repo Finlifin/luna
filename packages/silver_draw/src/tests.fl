@@ -421,7 +421,10 @@ test glyph_ink_is_per_instance_and_resets_when_reusing_a_line {
     check(frame.batch.instance_at(1usize).color_a[1usize].* == 1.0f32);
 }
 
-fn check_capture(arena: *FrameArena, atlas: *GlyphAtlas) {
+fn check_capture(arena: *FrameArena, atlas: *GlyphAtlas)
+where
+    requires separated(arena, atlas),
+{
     var stream = PrimitiveStream.new();
     arena.capture(stream.ref, atlas, 100u32, 100u32, 1.0f32);
     let mask = atlas.mask_bytes();
@@ -523,7 +526,10 @@ test opaque_backdrop_keeps_repaint_edges_and_respects_clips {
     check(kept.instance_count() == 4u32);
 }
 
-fn verify_compact(arena: *FrameArena, atlas: *GlyphAtlas) {
+fn verify_compact(arena: *FrameArena, atlas: *GlyphAtlas)
+where
+    requires separated(arena, atlas),
+{
     var stream = PrimitiveStream.new();
     arena.capture(stream.ref, atlas, 220u32, 120u32, 1.0f32);
     check(arena.mask_w.* == atlas.r8_width() and arena.color_w.* == atlas.rgba_width());

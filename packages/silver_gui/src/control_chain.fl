@@ -532,7 +532,7 @@ impl SilverLoopDriver {
         self.vsync.wait_next_vsync()#
     }
 
-    pub fn next_event_now(*self) -> #AsyncRuntimeOps WidgetEvent {
+    pub fn next_event_now(*self) -> #AsyncRuntimeOps &self.rx.* WidgetEvent {
         self.rx.recv()# match {
             ev! => ev,
             error _ => WidgetEvent.unmount,

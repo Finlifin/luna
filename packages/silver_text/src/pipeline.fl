@@ -52,6 +52,25 @@ impl Eq for TextRunFlags {
     }
 }
 
+impl builtin.fmt.Debug for TextRunFlags {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- builtin.fmt.ByteWriter {
+        let v = self.*;
+        output.write_str("TextRunFlags { is_rtl: ")!;
+        output.write_str(if v.is_rtl { "true" } else { "false" })!;
+        output.write_str(", has_combining: ")!;
+        output.write_str(if v.has_combining { "true" } else { "false" })!;
+        output.write_str(", cjk_kinsoku: ")!;
+        output.write_str(if v.cjk_kinsoku { "true" } else { "false" })!;
+        output.write_str(", monospace: ")!;
+        output.write_str(if v.monospace { "true" } else { "false" })!;
+        output.write_str(", bold: ")!;
+        output.write_str(if v.bold { "true" } else { "false" })!;
+        output.write_str(", italic: ")!;
+        output.write_str(if v.italic { "true" } else { "false" })!;
+        output.write_str(" }")
+    }
+}
+
 pub struct TextStyle {
     tabular: bool = false,
     ellipsis_width: ?f32 = null,

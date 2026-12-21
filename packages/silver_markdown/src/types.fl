@@ -141,6 +141,35 @@ impl Eq for InlineStyleBits {
     }
 }
 
+impl builtin.fmt.Debug for InlineStyleBits {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- builtin.fmt.ByteWriter {
+        let v = self.*;
+        output.write_str("InlineStyleBits { bold: ")!;
+        output.write_str(if v.bold { "true" } else { "false" })!;
+        output.write_str(", italic: ")!;
+        output.write_str(if v.italic { "true" } else { "false" })!;
+        output.write_str(", code: ")!;
+        output.write_str(if v.code { "true" } else { "false" })!;
+        output.write_str(", strikethrough: ")!;
+        output.write_str(if v.strikethrough { "true" } else { "false" })!;
+        output.write_str(", underline: ")!;
+        output.write_str(if v.underline { "true" } else { "false" })!;
+        output.write_str(", highlight: ")!;
+        output.write_str(if v.highlight { "true" } else { "false" })!;
+        output.write_str(", link: ")!;
+        output.write_str(if v.link { "true" } else { "false" })!;
+        output.write_str(", math: ")!;
+        output.write_str(if v.math { "true" } else { "false" })!;
+        output.write_str(", kbd: ")!;
+        output.write_str(if v.kbd { "true" } else { "false" })!;
+        output.write_str(", superscript: ")!;
+        output.write_str(if v.superscript { "true" } else { "false" })!;
+        output.write_str(", subscript: ")!;
+        output.write_str(if v.subscript { "true" } else { "false" })!;
+        output.write_str(" }")
+    }
+}
+
 impl InlineStyleBits {
     pub pure fn plain() -> Self {
         InlineStyleBits {

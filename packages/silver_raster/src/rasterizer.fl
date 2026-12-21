@@ -179,6 +179,10 @@ impl RasterCanvas {
         self.flags.* = f;
     }
 
+    pub spec fn paint_buffers(*self) -> MemoryView {
+        union_view(self.tiles.buffer(), self.clip_stack.buffer(), self.image_bytes.buffer())
+    }
+
     pub fn push_clip(*self, clip: Rect)
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.clip_stack.buffer()) and kill(.heap) and system(),

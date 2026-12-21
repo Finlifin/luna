@@ -90,7 +90,7 @@ test async_handler_inherits_callers_effect_evidence {
         (fetch_with_offset(40u32)# {
             offset() => 2u32,
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(result, 42u32);
     check_eq_u64(rt.tasks_completed(), 1u64);
 }
@@ -117,7 +117,7 @@ test async_effect_double_concurrent_submit_then_await {
                 value * 2u32
             },
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(total, 42u32);
     check_eq_u32(ran_count, 2u32);
     check_eq_u64(rt.tasks_spawned(), 2u64);
@@ -138,7 +138,7 @@ test async_effect_error_row_preserved {
                 if denominator == 0u32 { error DivideErr.Zero } else { numerator / denominator }
             },
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(value, 0u32);
 }
 
@@ -154,7 +154,7 @@ test async_effect_unawaited_handle_drains_at_scope_exit {
             unsafe { builtin.atomics.atomic_store(obs_ptr, value, 2u8) };
         },
     })
-        .use(rt);
+        .use(rt.ref);
     check_eq_u32(observed, 7u32);
 }
 
@@ -170,7 +170,7 @@ test cooperative_yield_interleaving_across_three_tasks {
     }# {
         async ping_pong(id, rounds) => play_rounds(log_ptr, id, rounds)#,
     })
-        .use(rt);
+        .use(rt.ref);
     let log = events.values;
     check_eq_u64(events.len.as(u64), 9u64);
 
@@ -202,7 +202,7 @@ test virtual_clock_sleep_deterministic_ordering {
             record_event(order_ptr, tag);
         },
     })
-        .use(rt);
+        .use(rt.ref);
     let order = events.values;
     check_eq_u64(events.len.as(u64), 3u64);
     check_eq_u32(order[0].*, 10u32);
@@ -229,7 +229,7 @@ test affine_drop_probes_across_await_and_unawaited_handles {
                 DropProbe { id: id, drops_ptr: drops_ptr }
             },
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(sum, 30u32);
 
     -- All 3 DropProbes (p1, p2, and the unawaited probe) must be dropped exactly once.
@@ -259,7 +259,7 @@ test early_return_cancels_structured_scope_and_runs_osdc_drop {
     var rt = LocalRuntime.new_virtual();
     let done_ptr = done.ref;
     let drops_ptr = drops.ref;
-    let ret = (do { early_return_body(done_ptr, drops_ptr)# }).use(rt);
+    let ret = (do { early_return_body(done_ptr, drops_ptr)# }).use(rt.ref);
     check_eq_u32(ret, 77u32);
 
     -- Early return must cancel `_bg` (never reaching `done += v`), run its OSDCU DropProbe,
@@ -278,7 +278,7 @@ test ready_and_join2_and_multi_scope_reuse {
             let r = ready(15u32);
             r.await + 5u32
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(v1, 20u32);
 
     let (a, b) =
@@ -289,7 +289,7 @@ test ready_and_join2_and_multi_scope_reuse {
         }# {
             async double(x) => x * 2u32,
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(a, 12u32);
     check_eq_u32(b, 18u32);
 }
@@ -320,7 +320,7 @@ test oneshot_send_and_closed_semantics {
                 true
             },
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(res, 123u32);
 }
 
@@ -348,7 +348,7 @@ test bounded_channel_backpressure_and_fifo {
     }# {
         async produce_channel(tx) => produce_numbers(tx, 8u32)#,
     })
-        .use(rt);
+        .use(rt.ref);
 
     -- 0 + 1 + 2 + 3 + 4 + 5 + 6 + 7 = 28
     check_eq_u32(sum, 28u32);
@@ -366,13 +366,13 @@ test async_mutex_contention_across_yields {
     }# {
         async run_job(_) => increment_locked(mu_ptr)#,
     })
-        .use(rt);
+        .use(rt.ref);
     let final_val =
         (do {
             let g = mu_ptr.lock()#;
             g.get().*
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(final_val, 12u32);
 }
 
@@ -422,7 +422,7 @@ test cascading_nested_subtree_cancel_bottom_up_drop_order {
             }
         },
     })
-        .use(rt);
+        .use(rt.ref);
     let snap = rt.snapshot();
     check_eq_u64(snap.active_tasks().as(u64), 0u64);
     check_eq_u64(snap.timers_active().as(u64), 0u64);
@@ -453,7 +453,7 @@ test select_group_await_first_and_loser_drop_convergence {
                 val
             },
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(winner, 11u32);
     check_eq_u64(rt.now_ns(), 10_000_000u64);
     check_eq_u64(rt.snapshot().active_tasks().as(u64), 0u64);
@@ -482,7 +482,7 @@ test await_any_n_way_select_and_with_timeout {
                 val
             },
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u64(win_idx.as(u64), 2u64);
     check_eq_u32(win_val, 15u32);
     check_eq_u32(drops, 5u32);
@@ -500,7 +500,7 @@ test await_any_n_way_select_and_with_timeout {
                 val
             },
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(ok_val, 42u32);
 
     -- with_timeout: timeout elapses -> loser cancelled + DropProbe converged + TimeoutErr.Elapsed
@@ -518,7 +518,7 @@ test await_any_n_way_select_and_with_timeout {
                 val
             },
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(timed_out, 999u32);
     check_eq_u32(timeout_drops, 1u32);
     check_eq_u64(rt.snapshot().active_tasks().as(u64), 0u64);
@@ -560,7 +560,7 @@ test rendezvous_channel_zero_capacity_handoff_and_cancel {
     }# {
         async produce_channel(tx) => produce_numbers(tx, 6u32)#,
     })
-        .use(rt);
+        .use(rt.ref);
 
     -- 0+1+2+3+4+5 = 15
     check_eq_u32(sum, 15u32);
@@ -578,7 +578,7 @@ test rendezvous_channel_zero_capacity_handoff_and_cancel {
             true
         },
     })
-        .use(rt);
+        .use(rt.ref);
     check_eq_u32(rendezvous_drops.load(std.sync.AtomicOrdering.relaxed), 1u32);
 }
 
@@ -627,7 +627,7 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
                 let _ = g;
             },
         })
-            .use(rt);
+            .use(rt.ref);
 
     -- r1=10, r2=10, after=15 => 35
     check_eq_u32(rw_sum, 35u32);
@@ -655,7 +655,7 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
             let _ = permit;
         },
     })
-        .use(rt);
+        .use(rt.ref);
     check_eq_u32(max_active, 2u32);
     check_eq_u64(sem.available_permits().as(u64), 2u64);
 
@@ -676,7 +676,7 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
                 if r.is_leader() { 1u32 } else { 0u32 }
             },
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(leaders, 1u32);
 
     let bb_ptr = bar_broken.ref;
@@ -694,7 +694,7 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
         }# {
             async barrier_worker(_) => { bar_broken_wait(bb_ptr)# },
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(broken_obs, 777u32);
     check(bar_broken.is_broken());
 
@@ -722,7 +722,7 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
                 p.*
             },
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u32(init_runs, 1u32);
     check_eq_u32(once_sum, 165u32);
 }
@@ -754,7 +754,7 @@ test par_map_and_bounded_runtime_zero_leak_reclamation {
                 },
             )#
         })
-            .use(rt);
+            .use(rt.ref);
     check_eq_u64(out.len().as(u64), 64u64);
     var idx: usize = 0usize;
     while idx < 64usize {

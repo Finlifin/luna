@@ -543,9 +543,10 @@ impl FrameScheduler {
     where
         c: Type.vars.Closure,
         requires repeatable(build),
+        requires separated(build'reach, self),
         outcomes
             modify(self)
-                and read(keys'cell)
+                and read(keys)
                 and read(.heap)
                 and write(.heap)
                 and kill(self.lists.buffer())
@@ -591,6 +592,7 @@ impl FrameScheduler {
     where
         c: Type.vars.Closure,
         requires repeatable(build),
+        requires separated(build'reach, self),
         outcomes
             modify(self)
                 and read(.heap)

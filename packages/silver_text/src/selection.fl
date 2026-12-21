@@ -223,10 +223,12 @@ impl TextPos {
         let i? = best else { return null; }
         let run = source.run_at(i);
         let length = run.text.len();
+        let bx = run.bounds.x;
+        let by = run.bounds.y;
         let layout = shaper.layout_text(atlas, run.text, run.style, run.wrap_width)! {
             _ => return null,
         }
-        Self.new(i, layout.hit_test_caret(point.x - run.bounds.x, point.y - run.bounds.y).min(length))
+        Self.new(i, layout.hit_test_caret(point.x - bx, point.y - by).min(length))
     }
 
     pub fn word(self, text: str) -> TextSelection {

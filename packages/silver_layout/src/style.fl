@@ -185,7 +185,12 @@ impl ExtendedVariadicCollector for LayoutStyle {
         inline for i in 0..names.len() {
             const key: Symbol = names[i];
             inline if Type.predicates.has_field(Self, key) and Type.predicates.has_field(Ps, key) {
-                apply_property(meta.structs.field_ptr(style.ref, key), meta.structs.field_ptr(properties.ref, key));
+                const F = meta.structs.FieldType(Ps, key);
+                inline if F :- Copy {
+                    apply_property(meta.structs.field_ptr(style.ref, key), meta.structs.field_ptr(properties.ref, key));
+                } else {
+                    meta.compilation.err("layout_style property must be Copy")
+                }
             } else {
                 meta.compilation.err("unknown layout_style property")
             }
