@@ -17,7 +17,8 @@
       conversions, and BitVec operations.
 -}
 use builtin.math.{bit_and, bit_xor}
-use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, SymId}
+use engine.DriverEngine;
+use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, StringPool, SymId, TargetSpec}
 use luna_body_ir.{IntrinsicOperation, LocalIdx, PatId, RawOp, RawPatOp}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_flow_ir.{
@@ -39,7 +40,7 @@ use luna_flow_ir.{
 use luna_iir.{CodegenDecl, CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey}
 use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId, TypeId, TypeRef}
 use native_rodata.RodataTable;
-use requests.DriverErr;
+use requests.{BackendKind, DriverErr, SemanticRequest, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
 
 fn align_up_8_u32(n: u32) -> u32 {
@@ -139,6 +140,30 @@ fn unwrap_effect_term(pool: *SemanticPool, term: TermId) -> TermId {
         let inner_raw? = pool.extra_word(cur, 0usize) else { break; }
         let inner? = TermId.from_raw(inner_raw) else { break; }
         cur = inner;
+    }
+    cur
+}
+
+fn unwrap_callable_term(pool: *SemanticPool, term: TermId) -> TermId {
+    var cur = term;
+    for _ in 0usize..8usize {
+        let tag = pool.tag_of(cur);
+        if tag == RawTermTag.lift_op {
+            let inner? = TermId.from_raw(pool.data_of(cur)) else { break; }
+            cur = inner;
+            continue;
+        }
+        if
+            tag == RawTermTag.effect_qualified
+                or tag == RawTermTag.type_core
+                or tag == RawTermTag.refinement
+        {
+            let inner_raw? = pool.extra_word(cur, 0usize) else { break; }
+            let inner? = TermId.from_raw(inner_raw) else { break; }
+            cur = inner;
+            continue;
+        }
+        break;
     }
     cur
 }
@@ -249,6 +274,22 @@ fn layout_member_term(fc: *Fcu, info: *CodegenInfo, base_term: TermId, field_idx
         }
         return TermId.ty_u64;
     }
+    if d.kind == .product {
+        var remaining = field_idx;
+        let extra_len = pool.extra_slice(base_term).len_usize();
+        for i in 2usize..extra_len {
+            let rw? = pool.extra_word(base_term, i) else { break; }
+            let arg_term? = TermId.from_raw(rw) else { break; }
+            let items = pool.product_items(arg_term)! {
+                _ => return TermId.ty_u64,
+            }
+            if remaining < items.len() {
+                return items.get(remaining).unwrap();
+            }
+            remaining -= items.len();
+        }
+        return TermId.ty_u64;
+    }
     return TermId.ty_u64 while field_idx >= d.fields.len_usize();
     let input? = info.fields.get(d.fields.start_usize() + field_idx) else { return TermId.ty_u64; }
     return input while tag == RawTermTag.nominal_nullary;
@@ -264,6 +305,29 @@ fn layout_member_term(fc: *Fcu, info: *CodegenInfo, base_term: TermId, field_idx
         _ => return input,
     }
     inst.core
+}
+
+fn closure_fn_offset(world: *PoolLayoutWorld, fc: *Fcu, core: TermId) -> i32 {
+    if fc.pool.tag_of(core) == RawTermTag.contextual_closure {
+        return layout_field_byte_offset(world, fc, core, 1u32);
+    }
+    0i32
+}
+
+fn closure_capture_offset(world: *PoolLayoutWorld, fc: *Fcu, core: TermId, at: usize) -> i32 {
+    let pool = fc.pool;
+    let tag = pool.tag_of(core);
+    if tag == RawTermTag.closure_qualified {
+        return layout_field_byte_offset(world, fc, core, (at + 1usize).as(u32));
+    }
+    if tag == RawTermTag.contextual_closure {
+        if pool.extra_word(core, 0usize) is raw? do {
+            if TermId.from_raw(raw) is ctx_term? do {
+                return layout_field_byte_offset(world, fc, ctx_term, at.as(u32));
+            }
+        }
+    }
+    (at * 8usize).as(i32)
 }
 
 fn layout_elem_stride_bytes(
@@ -1469,4 +1533,76 @@ fn lower_unit_structured(
         import_syms: lowerer.import_syms,
         call_facts: lowerer.call_facts,
     }
+}
+
+test wave23c_layout_member_term_resolves_product_tuple_elements {
+    var fcu = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pool = fcu.ref.pool;
+    var strings = StringPool.new();
+    let tuple_sym = strings.intern("Tuple").unwrap();
+    let tuple_decl = DeclId.new(0u32).unwrap();
+    let list_words =
+        [
+            TermId.ty_unit.raw_u32(),
+            u32.MAX,
+            3u32,
+            TermId.ty_bool.raw_u32(),
+            TermId.ty_u16.raw_u32(),
+            TermId.ty_u64.raw_u32(),
+        ];
+    let elem_list = pool.intern(RawTermTag.val_nominal, 0u32, list_words.as_slice());
+    let tuple_ty = pool.application(RawTermTag.normal_form_type, tuple_decl, [elem_list].as_slice());
+
+    var decls = Vec<CodegenDecl>.new();
+    decls
+        .push(
+            CodegenDecl {
+                name: tuple_sym,
+                kind: .product,
+                fields: ExtraSlice.EMPTY,
+                value: null,
+                signature: null,
+            },
+        );
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: decls,
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+
+    std.panic.assert_eq(layout_member_term(fcu.ref, info.ref, tuple_ty, 0usize), TermId.ty_bool);
+    std.panic.assert_eq(layout_member_term(fcu.ref, info.ref, tuple_ty, 1usize), TermId.ty_u16);
+    std.panic.assert_eq(layout_member_term(fcu.ref, info.ref, tuple_ty, 2usize), TermId.ty_u64);
+}
+
+test wave23c_short_circuit_and_closure_capture_e2e {
+    let src_path = std.fmt.format("/tmp/luna-w23c-lang-{}.fl", std.process.id());
+    let source =
+        "fn mark(target: *bool) -> bool { target.* = true; true }\nstruct BoolPair { a: bool, b: bool }\npub fn main() -> i32 {\n    var touched = false;\n    let r1 = false and mark(touched.ref);\n    if r1 or touched { return 1i32; }\n    let r2 = true or mark(touched.ref);\n    if not r2 or touched { return 2i32; }\n    let r3 = true and mark(touched.ref);\n    if not r3 or not touched { return 3i32; }\n    let p = BoolPair { a: true, b: true }\n    let m1 = p match { { a, b: (x if a == x) } => x, _ => false }\n    if not m1 { return 4i32; }\n    let flag = true;\n    let c1 = || flag;\n    if not c1() { return 5i32; }\n    let x: i32 = 10i32;\n    let y: i32 = 30i32;\n    let c2 = |d: i32| x + y + d;\n    if c2(2i32) != 42i32 { return 6i32; }\n    let c0 = |v: i32| v + 1i32;\n    if c0(41i32) != 42i32 { return 7i32; }\n    let base: i32 = 100i32;\n    let outer = |k: i32| { let inner = |m: i32| base + k + m; inner(5i32) };\n    if outer(20i32) != 125i32 { return 8i32; }\n    42i32\n}\n";
+
+    var tpde_opts = SessionOptions.default_options();
+    tpde_opts.no_cache = true;
+    tpde_opts.no_sysroot = true;
+    tpde_opts.backend = BackendKind.tpde;
+    tpde_opts.opt_level = 0u8;
+    var tpde_engine = DriverEngine.new(tpde_opts);
+    tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let tpde_run =
+        tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(tpde_run.diagnostics.is_empty());
+    std.panic.assert_eq(tpde_run.exit_code, 42i32);
+
+    var opt_opts = SessionOptions.default_options();
+    opt_opts.no_cache = true;
+    opt_opts.no_sysroot = true;
+    opt_opts.backend = BackendKind.max_opt;
+    opt_opts.opt_level = 3u8;
+    opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
+    var opt_engine = DriverEngine.new(opt_opts);
+    opt_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let opt_run =
+        opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(opt_run.diagnostics.is_empty());
+    std.panic.assert_eq(opt_run.exit_code, 42i32);
 }

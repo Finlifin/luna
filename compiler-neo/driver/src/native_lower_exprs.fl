@@ -560,6 +560,29 @@ impl:exprs FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
+        if ty.term() == TermId.ty_bool {
+            let lhs = self.lower_inst(rid, b.left)!;
+            let then_rid = self.alloc_child_region(rid, .gamma);
+            let else_rid = self.alloc_child_region(rid, .gamma);
+            if op_code == 1u32 {
+                let yes_v = self.lower_inst(then_rid, b.right)!;
+                let res_yes = [yes_v];
+                self.set_region_results(then_rid, res_yes.as_slice())!;
+                let no_v = self.emit_const_int(else_rid, ty, 0u64, span);
+                let res_no = [no_v];
+                self.set_region_results(else_rid, res_no.as_slice())!;
+            } else {
+                let yes_v = self.emit_const_int(then_rid, ty, 1u64, span);
+                let res_yes = [yes_v];
+                self.set_region_results(then_rid, res_yes.as_slice())!;
+                let no_v = self.lower_inst(else_rid, b.right)!;
+                let res_no = [no_v];
+                self.set_region_results(else_rid, res_no.as_slice())!;
+            }
+            let gamma_nid =
+                self.emit_gamma_branch(rid, lhs, then_rid, else_rid, false, span, inst, .result_ty = ty)!;
+            return FlowValId.out_at(gamma_nid.raw_u32()).unwrap();
+        }
         let lhs = self.lower_inst(rid, b.left)!;
         let rhs = self.lower_inst(rid, b.right)!;
         let vin = [lhs, rhs];

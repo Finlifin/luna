@@ -17,9 +17,10 @@
       address-backed storage (`size > 8B`), and sign-extend narrow signed integers.
 -}
 use luna_base.{ItemRelSpan, str_as_bytes}
-use luna_body_ir.{PatId, RawPatOp}
+use luna_body_ir.{LocalIdx, PatId, RawPatOp}
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
+    FLOW_RET_ABI_SRET,
     FlowCmpKind,
     FlowIntBinOp,
     FlowNodeFlags,
@@ -29,6 +30,7 @@ use luna_flow_ir.{
     OverflowMode,
     StateChainId,
     pack_agg_field_desc,
+    verify_flow_graph,
 }
 use luna_iir.{
     Binary,
@@ -46,18 +48,26 @@ use luna_iir.{
 use luna_pool.{BitEncoding, CaptureFields, EnumRepr, NicheKind, RawTermTag, TermId, TypeId}
 use native_lower.{
     FlowLowerer,
+    SyntheticFlowUnit,
     bitvec_width_of_term,
+    closure_capture_offset,
+    closure_fn_offset,
     discriminant_bytes,
     error_row_tag_for,
     flow_value_size_bytes,
     int_bit_width,
     intern_driver_sym,
     is_signed_narrow_int,
+    is_void_or_unit_term,
     layout_elem_stride_bytes,
     layout_field_byte_offset,
     layout_member_term,
     layout_type_align_bytes,
     nominal_decl_for_term,
+    region_ends_with_exit,
+    ret_abi_for_term,
+    unwrap_callable_term,
+    unwrap_effect_term,
     width_hint_for_term,
 }
 use requests.DriverErr;
@@ -1933,33 +1943,187 @@ impl:aggregates FlowLowerer {
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
         let u = self.unit.*;
-        var vin = Vec<FlowValId>.with_capacity(cl.captures.len());
-        for k in 0usize..cl.captures.len() {
-            let cap = u.input(cl.captures, k).ok_or(DriverErr.CompilationFailed)!;
-            vin.push(self.lower_inst(rid, cap)!);
+        let pool = self.fc.*.pool;
+        let words = cl.parameters;
+        return error DriverErr.CompilationFailed while words.end_usize() > u.extra_slice().len()
+            or words.len < 2u32;
+        let base = words.start_usize();
+        let n_params = u.extra_slice()[base].*.as(usize);
+        let cap_count_pos = base + 1usize + n_params;
+        return error DriverErr.CompilationFailed while cap_count_pos >= words.end_usize();
+        let n_captures = u.extra_slice()[cap_count_pos].*.as(usize);
+
+        let core = unwrap_callable_term(pool, ty.term());
+        let core_tag = pool.tag_of(core);
+        let is_closure_struct =
+            core_tag == RawTermTag.closure_qualified or core_tag == RawTermTag.contextual_closure;
+        return error DriverErr.CompilationFailed while n_captures > 0usize and not is_closure_struct;
+
+        let serial = do {
+            let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+            synth.next_serial()
         }
-        let body_rid = self.alloc_child_region(rid, .fn_region);
-        let res = self.lower_inst(body_rid, cl.body)!;
-        let res_arr = [res];
-        self.set_region_results(body_rid, res_arr.as_slice())!;
-        let vout = [ty];
-        let aux = [body_rid.raw_u32()];
-        let (lnid, fv) =
-            self
-                .emit_packet(
-                    rid,
-                    .lambda_fn,
-                    FlowNodeFlags.PURE_PACKET,
-                    ty,
-                    vin.as_slice(),
-                    Slice<StateChainId>.empty(),
-                    vout.as_slice(),
-                    Slice<StateChainId>.empty(),
-                    aux.as_slice(),
-                    span,
-                    inst,
-                );
-        self.set_region_owner(body_rid, lnid)!;
-        fv
+        let name_str = std.fmt.format("flurry_lambda_{}", serial);
+        let thunk_sym = intern_driver_sym(self.fc.*, name_str.as_str())!;
+
+        let body_term = u.ty_of(cl.body).map(|t| t.term()).unwrap_or(TermId.ty_unit);
+        let needs_ctx = pool.tag_of(body_term) == RawTermTag.effect_qualified;
+        let ret_term = unwrap_effect_term(pool, body_term);
+        let ret_ty = TypeId.from_term(pool, ret_term).unwrap_or(self.ty_unit.*);
+        let (ret_abi, ret_bytes) = ret_abi_for_term(pool, self.layouts.*, ret_term);
+        let has_sret = ret_abi == FLOW_RET_ABI_SRET;
+
+        var child = self.new_child_thunk(name_str.as_str(), thunk_sym, u.locals.len(), ret_ty, ret_bytes)!;
+        child.fn_ret_term = ret_term;
+        child.fn_ret_ty = ret_ty;
+        child.fn_ret_abi = ret_abi;
+        child.fn_ret_bytes = ret_bytes;
+        let crid = child.root_rid;
+
+        -- Allocate lifted closure ABI args: `[sret_ptr?, env_ptr?, params..., ctx_ptr?]`.
+        let total_args =
+            (if has_sret { 1usize } else { 0usize })
+                + (if is_closure_struct { 1usize } else { 0usize })
+                + n_params
+                + (if needs_ctx { 1usize } else { 0usize });
+        var child_args = Vec<FlowValId>.with_capacity(total_args);
+        if has_sret {
+            let sv = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            child.sret_arg = sv;
+            child_args.push(sv);
+        }
+        var env_arg_opt: ?FlowValId = null;
+        if is_closure_struct {
+            let ev = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            env_arg_opt = ev;
+            child_args.push(ev);
+        }
+        let param_base = child_args.len();
+        for _ in 0usize..n_params {
+            let av = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            child_args.push(av);
+        }
+        if needs_ctx {
+            let cv = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            child.active_ctx = cv;
+            child_args.push(cv);
+        }
+        child.ref.set_region_args(crid, child_args.as_slice())!;
+        let _ = child.ref.emit_const_unit(crid, span);
+
+        -- Bind lifted parameter locals.
+        for i in 0usize..n_params {
+            let lraw = u.extra_slice()[base + 1usize + i].*;
+            let lidx = LocalIdx.new(lraw).ok_or(DriverErr.CompilationFailed)!;
+            let li = lidx.index();
+            let pterm = u.locals.get(li).ok_or(DriverErr.CompilationFailed)!.core;
+            let pty = TypeId.from_term(pool, pterm).unwrap_or(self.ty_u64.*);
+            while child.local_slots.len() <= li {
+                child.needs_slot.push(true);
+                child.local_ssa.push(null);
+                child.local_slots.push(null);
+            }
+            var arg_fv = child_args.get(param_base + i).unwrap();
+            if is_signed_narrow_int(pterm) {
+                arg_fv = child.ref.emit_canonicalize_int(crid, arg_fv, pty, span, null);
+            }
+            child.ref.bind_local_val(crid, li, arg_fv, pty, span, null);
+        }
+
+        -- Materialize closure image in parent and bind capture pointers in child.
+        let imp_idx = self.intern_import(thunk_sym);
+        let code_ptr = self.emit_inline(rid, .fn_addr, self.ty_u64.*, imp_idx.as(u64), span, inst);
+        let closure_sz = flow_value_size_bytes(pool, self.layouts.*, core);
+        let result_val = if is_closure_struct and closure_sz > 8u32 {
+            let slot = self.alloc_root_stack_slot(closure_sz, span);
+            let fn_off = closure_fn_offset(self.layouts.*, self.fc.*, core);
+            self.emit_mem_store(rid, slot, code_ptr, self.ty_u64.*, fn_off, false, span, inst);
+            for j in 0usize..n_captures {
+                let capture = u.capture_slot(cl, j).ok_or(DriverErr.CompilationFailed)!;
+                let cap_ty = TypeId.from_term(pool, capture.ty.core).unwrap_or(self.ty_u64.*);
+                let cap_val = if capture.initial is init? do {
+                    self.lower_inst(rid, init)!
+                } else {
+                    self.lower_local_read(rid, capture.local, cap_ty, span, inst)
+                }
+                let cap_off = closure_capture_offset(self.layouts.*, self.fc.*, core, j);
+                self.emit_mem_store(rid, slot, cap_val, cap_ty, cap_off, false, span, inst);
+
+                let env_arg = env_arg_opt.ok_or(DriverErr.CompilationFailed)!;
+                let cap_ptr = if cap_off == 0i32 {
+                    env_arg
+                } else {
+                    let vin = [env_arg];
+                    let aux = [cap_off'bitvec.as(u32)];
+                    child
+                        .ref
+                        .emit_pure_packet(
+                            crid,
+                            .ptr_field,
+                            child.ty_u64,
+                            vin.as_slice(),
+                            aux.as_slice(),
+                            span,
+                            null,
+                        )
+                }
+                let li = capture.local.index();
+                while child.local_slots.len() <= li {
+                    child.needs_slot.push(true);
+                    child.local_ssa.push(null);
+                    child.local_slots.push(null);
+                }
+                child.needs_slot.set(li, true);
+                child.local_slots.set(li, cap_ptr);
+            }
+            slot
+        } else {
+            -- Bare function pointer or 0-non-ZST-capture closure struct (`<= 8B`).
+            for j in 0usize..n_captures {
+                let capture = u.capture_slot(cl, j).ok_or(DriverErr.CompilationFailed)!;
+                if capture.initial is init? do {
+                    let _ = self.lower_inst(rid, init)!;
+                }
+                if env_arg_opt is env_arg? do {
+                    let li = capture.local.index();
+                    while child.local_slots.len() <= li {
+                        child.needs_slot.push(true);
+                        child.local_ssa.push(null);
+                        child.local_slots.push(null);
+                    }
+                    child.needs_slot.set(li, true);
+                    child.local_slots.set(li, env_arg);
+                }
+            }
+            code_ptr
+        }
+
+        let body_val = child.ref.lower_inst(crid, cl.body)!;
+        if not region_ends_with_exit(child.ref, crid) {
+            var tail_val: ?FlowValId = null;
+            if not is_void_or_unit_term(ret_term) {
+                tail_val = body_val;
+                let rv_arr = [body_val];
+                child.ref.set_region_results(crid, rv_arr.as_slice())!;
+            }
+            child.ref.emit_early_exit(crid, .ret_val, tail_val, ret_ty, span, cl.body);
+        }
+        child.ref.flush_all_regions()!;
+        verify_flow_graph(child.graph.ref)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let synth_out? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+        synth_out
+            .synth_units
+            .push(
+                SyntheticFlowUnit {
+                    sym: thunk_sym,
+                    graph: child.graph,
+                    import_syms: child.import_syms,
+                    call_facts: child.call_facts,
+                    is_rt_helper: false,
+                },
+            );
+        result_val
     }
 }

@@ -42,6 +42,7 @@ use luna_iir.{
     ErrorTransfer,
     Handler,
     IirInstId,
+    IirInstView,
     IirUnit,
     Indirect,
     Invocation,
@@ -55,6 +56,7 @@ use native_lower.{
     FlowLowerer,
     SyntheticFlowUnit,
     align_up_8_u32,
+    closure_fn_offset,
     error_row_err_max_payload_bytes,
     error_row_tag_for,
     error_rows_same_tag_map,
@@ -67,6 +69,7 @@ use native_lower.{
     nominal_decl_for_term,
     region_ends_with_exit,
     ret_abi_for_term,
+    unwrap_callable_term,
     unwrap_effect_term,
     width_hint_for_term,
 }
@@ -216,7 +219,38 @@ impl:calls FlowLowerer {
         self.call_facts.has_indirect_call.* = true;
         let u = self.unit.*;
         let pool = self.fc.*.pool;
-        let callee_v = self.lower_inst(rid, ind.callee)!;
+        let callee_ty = u.ty_of(ind.callee).unwrap_or(self.ty_u64.*);
+        let callee_core = unwrap_callable_term(pool, callee_ty.term());
+        let callee_tag = pool.tag_of(callee_core);
+        let is_closure_struct =
+            callee_tag == RawTermTag.closure_qualified or callee_tag == RawTermTag.contextual_closure;
+
+        let (code_ptr, env_ptr_opt): Tuple<FlowValId, ?FlowValId> = if is_closure_struct {
+            let closure_sz = flow_value_size_bytes(pool, self.layouts.*, callee_core);
+            if closure_sz > 8u32 {
+                let cview = IirInstView<.unit = u> { id: ind.callee }
+                let env_ptr = if cview is .local(lidx) do {
+                    let li = lidx.index();
+                    if li < self.needs_slot.len() and self.needs_slot.get(li).unwrap() {
+                        self.ensure_local_slot(li, callee_ty, span)
+                    } else {
+                        self.lower_inst(rid, ind.callee)!
+                    }
+                } else {
+                    self.lower_inst(rid, ind.callee)!
+                }
+                let fn_off = closure_fn_offset(self.layouts.*, self.fc.*, callee_core);
+                let fp = self.emit_mem_load(rid, env_ptr, fn_off, self.ty_u64.*, false, span, inst);
+                (fp, env_ptr)
+            } else {
+                let fp = self.lower_inst(rid, ind.callee)!;
+                let zero_env = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                (fp, zero_env)
+            }
+        } else {
+            (self.lower_inst(rid, ind.callee)!, null)
+        }
+
         let call_args = if u.indirect_call(ind) is inv? do {
             self.lower_invocation_args(rid, inv, span, inst)!
         } else {
@@ -231,11 +265,14 @@ impl:calls FlowLowerer {
         let val_ty = TypeId.from_term(pool, val_term).unwrap_or(ty);
         let (ret_abi, ret_bytes) = ret_abi_for_term(pool, self.layouts.*, val_term);
         let is_eff = pool.tag_of(ty.term()) == RawTermTag.effect_qualified;
-        var vin = Vec<FlowValId>.with_capacity(3usize + call_args.len());
-        vin.push(callee_v);
+        var vin = Vec<FlowValId>.with_capacity(4usize + call_args.len());
+        vin.push(code_ptr);
         if ret_abi == FLOW_RET_ABI_SRET {
             let sret_slot = self.alloc_root_stack_slot(ret_bytes, span);
             vin.push(sret_slot);
+        }
+        if env_ptr_opt is env_ptr? do {
+            vin.push(env_ptr);
         }
         for i in 0usize..call_args.len() {
             vin.push(call_args.get(i).unwrap());
