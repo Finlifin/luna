@@ -574,8 +574,28 @@ where
     quote alloc: lift *A,
 {
     let inst_slice = func.block_inst_slice(b_id);
+    let n_inst = inst_slice.len();
+    var flags_live_after = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_inst)!;
+    for _ in 0usize..n_inst {
+        flags_live_after.try_push(false)!;
+    }
+    var live_flags = false;
+    var scan = n_inst;
+    while scan > 0usize {
+        scan -= 1usize;
+        flags_live_after.set(scan, live_flags);
+        if func.inst_row(inst_slice[scan].*) is r? do {
+            if r.flags.defs_flags {
+                live_flags = false;
+            }
+            if r.flags.uses_flags {
+                live_flags = true;
+            }
+        }
+    }
+
     let hoist_plan = plan_taken_edge_hoist(func, b_id, inst_slice, live_in_gpr, live_in_vec);
-    for pos in 0usize..inst_slice.len() {
+    for pos in 0usize..n_inst {
         for ei in 0usize..func.edits.len() {
             let ed = func.edits.get(ei).unwrap();
             if ed.block == b_id and ed.pos_in_block == pos.as(u32) and ed.before_inst {
@@ -587,7 +607,7 @@ where
             if pos == hoist_pos {
                 try_emit_edge_copies_for(func, b_id, hoisted_taken_bb, code)!;
             }
-            if pos + 2usize == inst_slice.len() {
+            if pos + 2usize == n_inst {
                 skip_split_for_hoisted_jcc = true;
             }
         }
@@ -595,9 +615,10 @@ where
         let handled = if skip_split_for_hoisted_jcc {
             false
         } else {
-            try_handle_term_edge_split(func, b_id, bi, pos, inst_slice.len(), inst_id, bb_labels, code)!
+            try_handle_term_edge_split(func, b_id, bi, pos, n_inst, inst_id, bb_labels, code)!
         }
         if not handled {
+            let preserve_flags = flags_live_after.get(pos).unwrap_or(false);
             try_emit_mach_inst(
                 func,
                 inst_id,
@@ -606,6 +627,7 @@ where
                 has_frame,
                 emit_vzeroupper,
                 use_vex,
+                preserve_flags,
                 pending_tables,
                 code,
             )!;

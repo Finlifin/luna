@@ -11872,3 +11872,180 @@ test entry_abi_args_contiguous_prefix_pinned_across_sched_and_hybrid_ra_e2e {
     }
     std.panic.assert(out.code_bytes >= 20usize);
 }
+
+test emit_mov_ri32_zero_preserves_live_eflags_across_cmov {
+    let key = make_test_cgu_key();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+
+    -- Build a MachFunc where `mov_ri32(zero, 0)` is scheduled between `test_rr64` (defs_flags)
+    -- and `cmovcc_rr64` (uses_flags), plus a second `mov_ri32(dead_z, 0)` where EFLAGS is dead.
+    var mfunc = MachFunc.new(SymId.empty);
+    let b0 = mfunc.add_block(.exec_weight = 1u32, .loop_depth = 0u16, .is_loop_header = false)! {
+        _ => std.panic.panic("add_block b0 failed"),
+    }
+    let v_in = mfunc.new_vreg(RegClass.gpr64)! {
+        _ => std.panic.panic("new_vreg v_in failed"),
+    }
+    let v_one = mfunc.new_vreg(RegClass.gpr64)! {
+        _ => std.panic.panic("new_vreg v_one failed"),
+    }
+    let v_zero = mfunc.new_vreg(RegClass.gpr64)! {
+        _ => std.panic.panic("new_vreg v_zero failed"),
+    }
+    let v_res = mfunc.new_vreg(RegClass.gpr64)! {
+        _ => std.panic.panic("new_vreg v_res failed"),
+    }
+    let v_dead = mfunc.new_vreg(RegClass.gpr64)! {
+        _ => std.panic.panic("new_vreg v_dead failed"),
+    }
+
+    let i_arg = mfunc
+        .try_push_inst(
+            X86MachOp.nop.code(),
+            [MachOperand.fixed_def_reg(v_in, RegClass.gpr64, PReg.gp(7u8).unwrap())].as_slice(),
+        )! {
+        _ => std.panic.panic("push i_arg failed"),
+    }
+    let i_one = mfunc
+        .try_push_inst(
+            X86MachOp.mov_ri32.code(),
+            [MachOperand.def_reg(v_one, RegClass.gpr64), MachOperand.imm_i32(1i32)].as_slice(),
+        )! {
+        _ => std.panic.panic("push i_one failed"),
+    }
+    var tf = MachInstFlags.empty();
+    tf.defs_flags = true;
+    let i_test = mfunc
+        .try_push_inst(
+            X86MachOp.test_rr64.code(),
+            [MachOperand.use_reg(v_in, RegClass.gpr64), MachOperand.use_reg(v_in, RegClass.gpr64)]
+                .as_slice(),
+            .flags = tf,
+        )! {
+        _ => std.panic.panic("push i_test failed"),
+    }
+    let i_zero_live = mfunc
+        .try_push_inst(
+            X86MachOp.mov_ri32.code(),
+            [MachOperand.def_reg(v_zero, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+        )! {
+        _ => std.panic.panic("push i_zero_live failed"),
+    }
+    var cf = MachInstFlags.empty();
+    cf.is_two_addr = true;
+    cf.uses_flags = true;
+    let i_cmov = mfunc
+        .try_push_inst(
+            X86MachOp.cmovcc_rr64.code(),
+            [
+                MachOperand.def_reg(v_res, RegClass.gpr64),
+                MachOperand.tied_use(v_one, RegClass.gpr64, 0u8),
+                MachOperand.use_reg(v_zero, RegClass.gpr64),
+                MachOperand.imm_i32(CondCode.ne.raw_u8().as(i32)),
+            ]
+                .as_slice(),
+            .flags = cf,
+        )! {
+        _ => std.panic.panic("push i_cmov failed"),
+    }
+
+    -- Second zero-materialization AFTER `cmovcc` where EFLAGS is dead -> should still use `xor r32, r32`.
+    let i_zero_dead = mfunc
+        .try_push_inst(
+            X86MachOp.mov_ri32.code(),
+            [MachOperand.def_reg(v_dead, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+        )! {
+        _ => std.panic.panic("push i_zero_dead failed"),
+    }
+    var rf = MachInstFlags.empty();
+    rf.is_terminator = true;
+    let i_ret = mfunc.try_push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = rf)! {
+        _ => std.panic.panic("push i_ret failed"),
+    }
+
+    let insts = [i_arg, i_one, i_test, i_zero_live, i_cmov, i_zero_dead, i_ret];
+    mfunc
+        .set_block_contents(
+            b0,
+            insts.as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )! {
+        _ => std.panic.panic("set_block_contents b0 failed"),
+    }
+
+    -- Pin physical registers explicitly (`v_in=rdi`, `v_one=rax`, `v_zero=rcx`, `v_res=rax`, `v_dead=rdx`).
+    mfunc.assign_vreg(v_in, PhysLoc.from_reg(PReg.gp(7u8).unwrap()))! {
+        _ => std.panic.panic("assign_vreg v_in failed"),
+    }
+    mfunc.assign_vreg(v_one, PhysLoc.from_reg(PReg.gp(0u8).unwrap()))! {
+        _ => std.panic.panic("assign_vreg v_one failed"),
+    }
+    mfunc.assign_vreg(v_zero, PhysLoc.from_reg(PReg.gp(1u8).unwrap()))! {
+        _ => std.panic.panic("assign_vreg v_zero failed"),
+    }
+    mfunc.assign_vreg(v_res, PhysLoc.from_reg(PReg.gp(0u8).unwrap()))! {
+        _ => std.panic.panic("assign_vreg v_res failed"),
+    }
+    mfunc.assign_vreg(v_dead, PhysLoc.from_reg(PReg.gp(2u8).unwrap()))! {
+        _ => std.panic.panic("assign_vreg v_dead failed"),
+    }
+
+    let out = emit_mach_func_x86(
+        mfunc.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("mov_ri32 flags-live emit_mach failed"),
+    }
+    var checked = false;
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+
+        -- Must contain `mov ecx, 0` (`B9 00 00 00 00`) right before `cmovne rax, rcx` (`48 0F 45 C1`),
+        -- NEVER `xor ecx, ecx` (`31 C9`) before `cmovne`!
+        var found_mov_zero_before_cmovne = false;
+        var found_xor_before_cmovne = false;
+        var found_dead_xor_edx = false;
+        for i in 0usize..bytes.len() {
+            if i + 9usize <= bytes.len() {
+                if
+                    bytes[i].* == 0xB9u8
+                        and bytes[i + 1usize].* == 0x00u8
+                        and bytes[i + 2usize].* == 0x00u8
+                        and bytes[i + 3usize].* == 0x00u8
+                        and bytes[i + 4usize].* == 0x00u8
+                        and bytes[i + 5usize].* == 0x48u8
+                        and bytes[i + 6usize].* == 0x0Fu8
+                        and bytes[i + 7usize].* == 0x45u8
+                        and bytes[i + 8usize].* == 0xC1u8
+                {
+                    found_mov_zero_before_cmovne = true;
+                }
+            }
+            if i + 6usize <= bytes.len() {
+                if
+                    bytes[i].* == 0x31u8
+                        and bytes[i + 1usize].* == 0xC9u8
+                        and bytes[i + 2usize].* == 0x48u8
+                        and bytes[i + 3usize].* == 0x0Fu8
+                        and bytes[i + 4usize].* == 0x45u8
+                        and bytes[i + 5usize].* == 0xC1u8
+                {
+                    found_xor_before_cmovne = true;
+                }
+            }
+            if i + 2usize <= bytes.len() {
+                if bytes[i].* == 0x31u8 and bytes[i + 1usize].* == 0xD2u8 {
+                    found_dead_xor_edx = true;
+                }
+            }
+        }
+        std.panic.assert(found_mov_zero_before_cmovne);
+        std.panic.assert(not found_xor_before_cmovne);
+        std.panic.assert(found_dead_xor_edx);
+        checked = true;
+    }
+    std.panic.assert(checked);
+}
