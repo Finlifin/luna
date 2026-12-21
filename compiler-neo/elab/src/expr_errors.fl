@@ -287,8 +287,11 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- Decide a closed comparison after substituting the producer's
         -- arguments. Open identities still need a caller branch proof.
         if
-            luna_pool.closed_identity(fc.pool, a.core, .env = a.env)
-                and luna_pool.closed_identity(fc.pool, c.core, .env = c.env)
+            (luna_pool.closed_identity(fc.pool, a.core, .env = a.env)
+                and luna_pool.closed_identity(fc.pool, c.core, .env = c.env))
+                or (self.unit.*.normalized_instance.*
+                    and expr_inline.closed_instance_type(fc.pool, a)
+                    and expr_inline.closed_instance_type(fc.pool, c))
         {
             return a == c == comparison.equal;
         }
@@ -339,7 +342,11 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let args = self.recipe_inputs(recipe)!;
         for i in 0usize..args.len() {
             let actual = args.get(i).unwrap();
-            return null while not luna_pool.closed_identity(pool, actual.core, .env = actual.env);
+            let closed =
+                luna_pool.closed_identity(pool, actual.core, .env = actual.env)
+                    or (self.unit.*.normalized_instance.*
+                        and expr_inline.closed_instance_type(pool, actual));
+            return null while not closed;
         }
         var b = sigs.Binder.open(fc, source, decl)!;
 

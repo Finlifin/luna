@@ -7,9 +7,53 @@ use exprs.{Expressions, ty}
 use luna_body_ir.{ExprId, RawOp, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.{TermId, TypeRef}
+use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeRef, data_is_term}
 use std.prelude.*;
 use unit_elab.ElabErr;
+
+fn closed_instance_term(
+    pool: *SemanticPool,
+    term: TermId,
+    env: RuntimeEnvId,
+    frames: u32,
+    depth: u32,
+) -> bool {
+    return false while depth >= 64u32;
+    let tag = pool.tag_of(term);
+    if tag matches .bound or .bound_large {
+        let (level, _, _) = pool.bound_parts(term);
+        return level < frames;
+    }
+    if tag == RawTermTag.hole {
+        let data = pool.data_of(term);
+        return false while data / 65_536u32 != 2u32;
+        let atom? = pool.env_atom(env, data'bitvec[0..16].as(usize)) else { return false; }
+        return atom.kind matches .local_slot or .rigid_param or .global_singleton;
+    }
+    return false while tag
+        matches .rigid_runtime
+        or .rigid_type
+        or .rigid_value
+        or .comptime_call
+        or .associated_type
+        or .associated_value
+        or .associated_type_call;
+    if data_is_term(tag) {
+        let inner? = TermId.from_raw(pool.data_of(term)) else { return false; }
+        return closed_instance_term(pool, inner, env, frames, depth + 1u32);
+    }
+    let inner = frames + (tag == RawTermTag.function).select(1u32, 0u32);
+    for i in 0usize..pool.extra_slice(term).len_usize() {
+        continue while not pool.extra_is_term(term, i);
+        let child? = TermId.from_raw(pool.extra_word(term, i).unwrap()) else { return false; }
+        return false while not closed_instance_term(pool, child, env, inner, depth + 1u32);
+    }
+    true
+}
+
+fn closed_instance_type(pool: *SemanticPool, t: TypeRef) -> bool {
+    closed_instance_term(pool, t.core, t.env, 0u32, 0u32)
+}
 
 impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- A selector is evaluated at comptime, but asks for evidence in
@@ -82,18 +126,69 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.emit(n, RawOp.inline_control, body.raw_u32().as(u64), self.value_type(body))
     }
 
+    fn known_instance_bool(*self, id: ExprId, depth: u32) -> ?bool {
+        return null while depth >= 32u32;
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+        view match {
+            .constant(.boolean(flag)) => return flag,
+            .arithmetic(.unary { op: .not_op, value }) => {
+                return not self.known_instance_bool(value, depth + 1u32)?;
+            },
+            .arithmetic(.binary { op: .and_op, left, right }) => {
+                let lhs = self.known_instance_bool(left, depth + 1u32);
+                return false while lhs == false;
+                let rhs = self.known_instance_bool(right, depth + 1u32);
+                return false while rhs == false;
+                return true while lhs == true and rhs == true;
+                return null;
+            },
+            .arithmetic(.binary { op: .or_op, left, right }) => {
+                let lhs = self.known_instance_bool(left, depth + 1u32);
+                return true while lhs == true;
+                let rhs = self.known_instance_bool(right, depth + 1u32);
+                return true while rhs == true;
+                return false while lhs == false and rhs == false;
+                return null;
+            },
+            .type_op(.binary { op: .type_equal, left, right }) => {
+                let lhs = luna_body_ir.BodyExprView<.body = body> { id: left }
+                let rhs = luna_body_ir.BodyExprView<.body = body> { id: right }
+                let .constant(.type_value(tl)) = lhs else { return null; }
+                let .constant(.type_value(tr)) = rhs else { return null; }
+                return null while not closed_instance_type(fc.pool, tl)
+                    or not closed_instance_type(fc.pool, tr);
+                return tl == tr;
+            },
+            _ => {},
+        }
+        if self.predicate_comparison(id) is cmp? do {
+            return null while not closed_instance_type(fc.pool, cmp.lhs)
+                or not closed_instance_type(fc.pool, cmp.rhs);
+            return cmp.lhs == cmp.rhs == cmp.equal;
+        }
+        null
+    }
+
     -- A nominal head fixes its declaration kind before its arguments
     -- close. Only inspect a literal type operand. A producer, projection
     -- or type parameter must still wait for the evaluator.
     fn known_selector(*self, id: ExprId) -> ?TermId {
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: id }
-        let .reflection(.query { op: .type_kind, selector, operand }) = view else { return null; }
-        let arg = luna_body_ir.BodyExprView<.body = body> { id: operand }
-        let .constant(.type_value(t)) = arg else { return null; }
-        return null while t.has_runtime_env() or fc.pool.tag_of(t.core) != .nominal;
-        let value = luna_resolution.type_kind(fc, t.core, selector.as(u32))?;
-        value.select(TermId.val_true, TermId.val_false)
+        if view is .reflection(.query { op: .type_kind, selector, operand }) do {
+            let arg = luna_body_ir.BodyExprView<.body = body> { id: operand }
+            let .constant(.type_value(t)) = arg else { return null; }
+            return null while t.has_runtime_env() or fc.pool.tag_of(t.core) != .nominal;
+            let value = luna_resolution.type_kind(fc, t.core, selector.as(u32))?;
+            return value.select(TermId.val_true, TermId.val_false);
+        }
+        if self.unit.*.normalized_instance.* {
+            if self.known_instance_bool(id, 0u32) is flag? do {
+                return flag.select(TermId.val_true, TermId.val_false);
+            }
+        }
+        null
     }
 
     -- Only a known symbol can be replayed with an open type. A local

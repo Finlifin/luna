@@ -92,7 +92,8 @@ fn expand(
         let input = sources.input(id).ok_or(DriverErr.CompilationFailed)!;
         let actuals = queue.arguments(item.key).ok_or(DriverErr.CompilationFailed)!;
         var pt = luna_fcu.PerThread<fc>.new(0u8);
-        let expanded = luna_elab.elaborate_verified_instance(pt.ref, input, id, actuals)# {
+        let expanded = luna_elab
+            .elaborate_verified_instance(pt.ref, input, id, actuals, .runtime = item.runtime)# {
             luna_base.emit_diag(diag) => fc.report(diag),
         }
         let body = expanded! {

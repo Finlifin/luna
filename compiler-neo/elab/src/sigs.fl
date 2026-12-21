@@ -429,7 +429,15 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab) -> !ElabErr void where quo
         }
     }
 
-    let env = fc.pool.intern_env(atoms.as_slice());
+    let env = if
+        unit.normalized_instance.*
+            and not unit.instance_runtime.*.is_empty()
+            and fc.pool.env_len(unit.instance_runtime.*) == atoms.len()
+    {
+        unit.instance_runtime.*
+    } else {
+        fc.pool.intern_env(atoms.as_slice())
+    }
     var position = infra_rows.frame_base(input, decl)!.as(usize);
     if unit.body.body.impl_frame.* is frame? do {
         position += frame.prefix();
@@ -465,7 +473,9 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab) -> !ElabErr void where quo
             fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)!
         }
 
-        let original = if explicit and has(node.flags, 256u16) {
+        let original = if
+            explicit and needs_carrier_actual(fc.pool, node.flags, t) and pack < unit.subst.len()
+        {
             let carrier = unit.subst.get(pack).ok_or(ElabErr.InvalidCall)!;
             pack += 1usize;
             carrier
@@ -518,12 +528,18 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab) -> !ElabErr void where quo
             formal
         }
 
+        let carrier =
+            unit
+                .body
+                .body
+                .instance_type(fc.pool, TypeRef.with_env(ty, env), unit.subst.as_slice())
+                .ok_or(ElabErr.InvalidCall)!;
         let local = unit
             .body
             .push_local(
                 LocalMeta {
                     name: node.name.unwrap_or(SymId.empty),
-                    ty: TypeRef.pure_core(ty),
+                    ty: carrier,
                     is_mutable: false,
                     is_comptime: false,
                     is_param: false,
@@ -541,7 +557,7 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab) -> !ElabErr void where quo
                     local: local,
                     hole_index: slot,
                     by_pointer: has(node.flags, 512u16),
-                    ty: ty,
+                    ty: carrier.core,
                 },
             )! {
             _ => return error ElabErr.InvalidDeclaration,
@@ -566,4 +582,27 @@ fn unit_alias_args(unit: *UnitElab) -> ?Slice<TypeRef> {
         }
     }
     args
+}
+
+fn contains_carrier_pattern(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
+    return false while depth >= 64u32;
+    let tag = pool.tag_of(term);
+    return true while term == TermId.ty_any
+        or (tag == RawTermTag.refinement and pool.extra_slice(term).len == 2u32)
+        or tag == RawTermTag.comptime_call;
+    return false while (tag matches .primitive or .function) or pool.sort(term) != .ty;
+    if luna_pool.data_is_term(tag) {
+        let inner? = TermId.from_raw(pool.data_of(term)) else { return false; }
+        return contains_carrier_pattern(pool, inner, depth + 1u32);
+    }
+    for i in 0usize..pool.extra_slice(term).len_usize() {
+        continue while not pool.extra_is_term(term, i);
+        let child? = TermId.from_raw(pool.extra_word(term, i).unwrap()) else { continue; }
+        return true while contains_carrier_pattern(pool, child, depth + 1u32);
+    }
+    false
+}
+
+fn needs_carrier_actual(pool: *luna_pool.SemanticPool, flags: u16, formal_ty: TermId) -> bool {
+    has(flags, 256u16) or (not has(flags, 2u16) and contains_carrier_pattern(pool, formal_ty, 0u32))
 }

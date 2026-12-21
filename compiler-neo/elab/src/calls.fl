@@ -1074,8 +1074,23 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         return while actuals.is_empty();
+        let saved_sig = fc.signature(decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        let sig_core = if saved_sig is value? do { sigs.function_core(fc, value.term()) } else { null }
         for i in 0usize..params.len() {
-            continue while not has(source.hir.node(params[i].*).unwrap().flags, 256u16);
+            let flags = source.hir.node(params[i].*).unwrap().flags;
+            var need = has(flags, 256u16);
+            if not need and not has(flags, 2u16) {
+                if sig_core is core? do {
+                    if fc.pool.extra_word(core, i + 2usize) is raw? do {
+                        if TermId.from_raw(raw) is formal_ty? do {
+                            need = sigs.needs_carrier_actual(fc.pool, flags, formal_ty);
+                        }
+                    }
+                }
+            }
+            continue while not need;
             for j in 0usize..args.len() {
                 let a = args[j].*;
                 continue while a.index != i;

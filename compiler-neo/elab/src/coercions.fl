@@ -238,6 +238,57 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             )
     }
 
+    fn satisfies_refined_type(*self, actual: TypeRef, target: TypeRef, depth: u32) -> !ElabErr bool {
+        return error ElabErr.BudgetExhausted while depth >= 32u32;
+        return true while actual == target or actual.core == TermId.ty_noreturn;
+        return true while target.core == TermId.ty_any and not target.has_runtime_env();
+        if
+            actual.env == target.env
+                and self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool)
+                    matches .proved(_)
+        {
+            return true;
+        }
+        if
+            fc.pool.tag_of(target.core) == RawTermTag.refinement
+                and fc.pool.extra_slice(target.core).len == 2u32
+        {
+            return false while fc.pool.callback_predicate(target.core).is_some();
+            let base =
+                self
+                    .component(
+                        target,
+                        TermId
+                            .from_raw(fc.pool.extra_word(target.core, 0usize).unwrap())
+                            .ok_or(ElabErr.InvalidType)!,
+                    );
+            if base.core != TermId.ty_any {
+                return false while not self.satisfies_refined_type(actual, base, depth + 1u32)!;
+            }
+            self.prove_refinement(target, actual)! {
+                .TypeMismatch => return false,
+                err => return error err,
+            }
+            return true;
+        }
+        if
+            fc.pool.tag_of(target.core) == RawTermTag.normal_form_type
+                and fc.pool.tag_of(actual.core) == RawTermTag.normal_form_type
+                and fc.pool.extra_word(target.core, 0usize) == fc.pool.extra_word(actual.core, 0usize)
+        {
+            let expected_shape? = self.product_fields(target)! else { return false; }
+            let actual_shape? = self.product_fields(actual)! else { return false; }
+            return false while expected_shape.len != actual_shape.len;
+            for i in 0usize..expected_shape.len {
+                let a_field = actual_shape.fields.get(i).unwrap();
+                let t_field = expected_shape.fields.get(i).unwrap();
+                return false while not self.satisfies_refined_type(a_field, t_field, depth + 1u32)!;
+            }
+            return true;
+        }
+        false
+    }
+
     fn refine_value(*self, n: HirNode, e: ExprId, target: TypeRef) -> !ElabErr ExprId {
         let base =
             self
@@ -337,6 +388,17 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let head = fc.pool.tag_of(target.core);
         if head == RawTermTag.refinement and fc.pool.extra_slice(target.core).len == 2u32 {
             return self.refine_value(n, e, target);
+        }
+
+        if
+            head == RawTermTag.normal_form_type
+                and fc.pool.tag_of(actual.core) == RawTermTag.normal_form_type
+                and (self.satisfies_refined_type(actual, target, 0u32)!)
+        {
+            -- Every element satisfies its structural refinement constraint.
+            -- Keep the concrete product carrier so downstream specialization
+            -- retains each field's physical type.
+            return e;
         }
 
         let carrier = if
@@ -701,4 +763,164 @@ test proven_optional_constructor_allows_payload_injection_into_rigid_target {
 
     let unrelated = expr_tests.program("fn wrap(x: F) -> D where F, D, requires D == bool { x }", code.ref);
     std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
+}
+
+test structural_refined_product_coercion_and_deferred_carrier_specialization {
+    var code = 0u16;
+    let defs =
+        "pub typealias Any = .Any'builtin; "
+        "struct List where T {} "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "trait Show { fn tag(self) -> u32; } "
+        "impl Show for u32 { fn tag(self) -> u32 { self } } "
+        "impl Show for u64 { fn tag(self) -> u32 { 2u32 } } "
+        "pure comptime fn Parse(flag: bool) -> R: Type where ensures Type.predicates.is_tuple(R) { "
+        "    if flag { Tuple<refines { Itself :- Show } Any, refines { Itself :- Show } Any> } "
+        "    else { Tuple<refines { Itself :- Show } Any> } "
+        "} "
+        "fn write_tuple(comptime flag: bool, values: defer Parse(flag)) -> u32 { "
+        "    var acc = 0u32; "
+        "    inline for (_i, v) in values'tuple_indexed { "
+        "        const T = v'type; "
+        "        inline if T :- Show { acc = acc + v.tag(); } "
+        "    } "
+        "    acc "
+        "} "
+        "fn forward(comptime flag: bool, ...varargs: defer Parse(flag)) -> u32 { "
+        "    write_tuple(flag, varargs) "
+        "} ";
+
+    -- Elaborate, seal, and specialize `forward(true, 10u32, 20u64)` -> `write_tuple(true, Tuple<u32, u64>)`.
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src = std.fmt.format("{}fn run() -> u32 {{ forward(true, 10u32, 20u64) }}", defs);
+    let file = expr_tests.frontend(src.as_str(), fc.ref.strings);
+    let range = ingest.ingest_file(fc.ref, file.ref);
+    var input = UnitInput.new(file.ref, range).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+    }
+    for i in 0usize..range.len_usize() {
+        let decl = input.decl(i).unwrap();
+        let row = input.owner(decl).unwrap();
+        continue while row.item_tag != .const_def or ingest.compiler_symbol(input, decl).is_none();
+        let term = infra_eval.builtin_value(fc.ref, input, decl, row.body.unwrap()).unwrap();
+        let value = luna_pool.FrozenConstant.from_term(fc.ref.pool, term).unwrap();
+        std.panic.assert(fc.ref.decls.set_const_value(decl, value));
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        luna_base.emit_diag(d) => std.panic.panic("refined product impl diag {}", d.code.number),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let names = ["Parse", "write_tuple", "forward", "run"];
+    for i in 0usize..names.len() {
+        let id = infra_tests.find(fc.ref, input, names[i].*);
+        let published = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+            luna_base.emit_diag(
+                d,
+            ) =>
+                std
+                    .panic
+                    .panic("refined product body {} {} {}", names[i].*, d.code.number, d.message.as_str()),
+        }
+        published.unwrap();
+    }
+
+    let forward_id = infra_tests.find(fc.ref, input, "forward");
+    let write_id = infra_tests.find(fc.ref, input, "write_tuple");
+    let run_id = infra_tests.find(fc.ref, input, "run");
+    var forward_actuals = Vec<TypeRef>.new();
+    do {
+        let guard = fc.ref.decls.body(run_id).unwrap();
+        let run_body = guard.view();
+        for i in 0usize..run_body.expr_count() {
+            let view = luna_body_ir.BodyExprView<.body = run_body> { id: ExprId.new(i.as(u32)).unwrap() }
+            if view is .call(.function { decl, arguments }) do {
+                if decl == forward_id {
+                    forward_actuals = expr_methods.type_arguments(run_body, arguments.types).unwrap();
+                    break;
+                }
+            }
+        }
+    }
+    std.panic.assert_eq(forward_actuals.len(), 2usize);
+    let concrete_pair = forward_actuals.get(1usize).unwrap();
+    let summary =
+        luna_fcu.FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
+    std.panic.assert(fc.ref.decls.set_summary(forward_id, sealed));
+    std.panic.assert(fc.ref.decls.set_summary(write_id, sealed));
+
+    let fwd_spec = freeze
+        .elaborate_verified_instance(pt.ref, input, forward_id, forward_actuals.as_slice())# {
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("forward spec diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let fwd_body = fwd_spec.unwrap();
+    std.panic.assert(not fwd_body.flags.has_inline_control);
+
+    -- Verify `forward`'s specialized body forwards `Tuple<u32, u64>` in `write_tuple`'s
+    -- `function_instance` actuals, and that `write_tuple` specializes with that concrete carrier.
+    var write_actuals = Vec<TypeRef>.new();
+    for i in 0usize..fwd_body.expr_count() {
+        let view = luna_body_ir.BodyExprView<.body = fwd_body.ref> { id: ExprId.new(i.as(u32)).unwrap() }
+        if view is .call(.function { decl, arguments }) do {
+            if decl == write_id {
+                write_actuals = expr_methods.type_arguments(fwd_body.ref, arguments.types).unwrap();
+                break;
+            }
+        }
+    }
+    std.panic.assert_eq(write_actuals.len(), 2usize);
+    std.panic.assert_eq(write_actuals.get(1usize).unwrap(), concrete_pair);
+
+    let wt_spec = freeze.elaborate_verified_instance(pt.ref, input, write_id, write_actuals.as_slice())# {
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("write_tuple spec diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let wt_body = wt_spec.unwrap();
+    std.panic.assert(not wt_body.flags.has_inline_control);
+    std.panic.assert_eq(wt_body.locals_slice()[1usize].ty.*, concrete_pair);
+
+    -- Negative controls: non-Show element, wrong arity, and non-identity wrapper (?bool) must all reject.
+    let bad_trait = std.fmt.format("{}fn run(p: Tuple<u32, bool>) -> u32 {{ write_tuple(true, p) }}", defs);
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_trait.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    let bad_arity = std.fmt.format("{}fn run(p: Tuple<u32>) -> u32 {{ write_tuple(true, p) }}", defs);
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_arity.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    let bad_optional =
+        std
+            .fmt
+            .format(
+                "{}fn take_opt(p: Tuple<u32, ?bool>) {{ let _ = p; }} "
+                "fn run(p: Tuple<u32, bool>) {{ take_opt(p); }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_optional.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }
