@@ -857,6 +857,18 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         let key = self.signature_term(row.core, i)!;
                         return key while self.component(row, key) == applied;
                     }
+                } else if self.resolve_pattern_type(head_id)! is resolved_ty? do {
+                    if self.nominal(resolved_ty.core) is decl? do {
+                        var unique: ?TermId = null;
+                        for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+                            let key = self.signature_term(row.core, i)!;
+                            continue while self.nominal(key) != decl;
+                            return error ElabErr.Ambiguous while unique.is_some();
+                            unique = key;
+                        }
+                        return unique while unique.is_some();
+                        return error ElabErr.InvalidPattern;
+                    }
                 }
             }
             return self.error_head(head_id, row);
@@ -872,7 +884,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let owner = self.node(path);
         let .pattern(head) = owner.element else { return error ElabErr.InvalidPattern; }
-        if self.input.hir.*.pat_tag(head) == .binding {
+        let path_tag = self.input.hir.*.pat_tag(head).unwrap();
+        if path_tag == .binding {
             let name = owner.name.ok_or(ElabErr.InvalidPattern)!;
             let decl = sigs.reference(fc, self.input.*, path, name).ok_or(ElabErr.UnknownName)!;
             var unique: ?TermId = null;
@@ -883,6 +896,21 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 unique = key;
             }
             return unique while unique.is_some();
+        }
+        if path_tag == .projection {
+            if self.resolve_pattern_type(path)! is resolved_ty? do {
+                if self.nominal(resolved_ty.core) is decl? do {
+                    var unique: ?TermId = null;
+                    for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+                        let key = self.signature_term(row.core, i)!;
+                        continue while self.nominal(key) != decl;
+                        return error ElabErr.Ambiguous while unique.is_some();
+                        unique = key;
+                    }
+                    return unique while unique.is_some();
+                    return error ElabErr.InvalidPattern;
+                }
+            }
         }
 
         let applied = self.local_type(path, .pattern_owner = true)!;

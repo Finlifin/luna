@@ -1112,7 +1112,13 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.InvalidCall while fc.pool.extra_word(raw_sig, 1usize) != 2u32;
 
         let body_param = self.signature_term(raw_sig, 3usize)!;
-        let ret_term = self.signature_term(raw_sig, 0usize)!;
+        var ret_term = self.signature_term(raw_sig, 0usize)!;
+        for _ in 0usize..128usize {
+            break while fc.pool.tag_of(ret_term) != RawTermTag.refinement
+                or fc.pool.extra_slice(ret_term).len != 3u32
+                or fc.pool.extra_word(ret_term, 1usize) != TermId.ty_reachability.raw_u32();
+            ret_term = TermId.from_raw(fc.pool.extra_word(ret_term, 0usize).unwrap()).unwrap();
+        }
         return error ElabErr.InvalidType while not (fc.pool.tag_of(ret_term)
             matches .bound or .bound_large);
         let (r_depth, r_slot, _) = fc.pool.bound_parts(ret_term);
@@ -1930,4 +1936,47 @@ test async_handler_arms_check_against_operation_output_not_handler_result {
                 defs,
             );
     let _ = expr_tests.program(ok_catch.as_str(), code.ref, .builtin_protocols = true).unwrap();
+}
+
+test async_runtime_run_async_peels_return_reachability_refinement {
+    var code = 0u16;
+    let ok =
+        "effect yield_now(); "
+        "effect task_id() -> u64; "
+        "pub trait AsyncRuntime { "
+        "    fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> &self &body R "
+        "    where R, c: Type.vars.Closure; "
+        "} "
+        "struct LocalRt {} "
+        "impl AsyncRuntime for LocalRt { "
+        "    fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> &self &body R "
+        "    where R, c: Type.vars.Closure { "
+        "        body()# { yield_now() => (), task_id() => 1u64 } "
+        "    } "
+        "} "
+        "fn run(rt: *LocalRt) -> u32 { (do { yield_now()#; 7u32 }).use(rt) }";
+    let _ = expr_tests.program(ok, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("reachability run_async failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: non-type-parameter return type under reachability still rejects with InvalidType.
+    let bad =
+        "effect yield_now(); "
+        "pub trait AsyncRuntime { "
+        "    fn run_async(*self, body: %c fn() -> #[yield_now] u32) -> &self u32 "
+        "    where c: Type.vars.Closure; "
+        "} "
+        "struct LocalRt {} "
+        "impl AsyncRuntime for LocalRt { "
+        "    fn run_async(*self, body: %c fn() -> #[yield_now] u32) -> &self u32 "
+        "    where c: Type.vars.Closure { "
+        "        body()# { yield_now() => () } "
+        "    } "
+        "} "
+        "fn run(rt: *LocalRt) -> u32 { (do { yield_now()#; 7u32 }).use(rt) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.InvalidType,
+        );
 }

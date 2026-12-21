@@ -668,9 +668,32 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if kind matches .as_bind or .guard_pat or .then_pat {
             return self.error_member_accepted(self.child(n, 0usize)!, selected, depth + 1u32);
         }
+        var variant_head: ?HirNodeId = null;
         if kind == .projection {
+            variant_head = id;
+        } else if kind matches .app_tuple or .app_struct {
+            let head_id = self.child(n, 0usize)!;
+            let .pattern(hp) = self.node(head_id).element else { return error ElabErr.InvalidPattern; }
+            if self.input.hir.*.pat_tag(hp) == .projection {
+                if self.resolve_pattern_type(head_id)! is resolved_ty? do {
+                    if self.nominal(resolved_ty.core) is decl? do {
+                        var unique: ?TermId = null;
+                        for i in 2usize..fc.pool.extra_slice(selected.row.core).len_usize() {
+                            let key = self.signature_term(selected.row.core, i)!;
+                            continue while self.nominal(key) != decl;
+                            return error ElabErr.Ambiguous while unique.is_some();
+                            unique = key;
+                        }
+                        let matched_key? = unique else { return false; }
+                        return matched_key == selected.key;
+                    }
+                }
+                variant_head = head_id;
+            }
+        }
+        if variant_head is head_node? do {
             var segs = Vec<SymId>.new();
-            if self.pattern_variant_path(id, segs.ref)! is path? do {
+            if self.pattern_variant_path(head_node, segs.ref)! is path? do {
                 let owner = self.node(path);
                 let .pattern(head) = owner.element else { return error ElabErr.InvalidPattern; }
                 let head_tag = self.input.hir.*.pat_tag(head).unwrap();
@@ -3593,4 +3616,70 @@ test tuple_pattern_peels_reachability_and_one_armed_pattern_if_joins_void {
     }
     let all_null = "fn bad(x: ?u32) -> ?u32 { let y = x match { _? => null, null => null }; y }";
     std.panic.assert(expr_tests.program(all_null, code.ref).is_err());
+}
+
+test module_qualified_error_variant_patterns_on_concrete_and_deferred_rows {
+    var code = 0u16;
+    let defs =
+        "pub mod io { "
+        "    pub enum IoErr { Os(i32), Custom { code: i32 }, Eof } "
+        "} "
+        "pub mod other { "
+        "    pub enum OtherErr { Bad(i32) } "
+        "} "
+        "enum VfsErr { Missing } "
+        "struct List where T {} "
+        "pure comptime fn Decide(quote t: lift *u32) -> List<Type>; "
+        "fn read_concrete() -> ![io.IoErr, VfsErr] u32 { 0u32 } "
+        "fn read_deferred() -> !Decide(t) ![io.IoErr, VfsErr] u32 where quote t: lift *u32 { 0u32 } ";
+
+    -- Positive 1: module-qualified tuple/struct/unit variants in `matches error` on concrete and deferred rows.
+    let ok_matches =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> bool where quote t: lift *u32 {{ "
+                "    (read_concrete() matches error io.IoErr.Os(_)) "
+                "        and (read_concrete() matches error io.IoErr.Custom {{ code: _ }}) "
+                "        and (read_deferred<t>() matches error io.IoErr.Os(_)) "
+                "        and (read_deferred<t>() matches error io.IoErr.Custom {{ code: _ }}) "
+                "}}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_matches.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("module-qualified matches error failed {} {}", code, err'tag_name),
+    }
+
+    -- Positive 2: module-qualified tuple/struct variants in multi-error `catch` arms.
+    let ok_catch =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "    read_concrete()! {{ "
+                "        io.IoErr.Os(_) => 1u32, "
+                "        io.IoErr.Custom {{ code: _ }} => 2u32, "
+                "        io.IoErr.Eof => 3u32, "
+                "        VfsErr.Missing => 4u32, "
+                "    }} "
+                "}}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_catch.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("module-qualified catch failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: module-qualified variant from an error enum absent from the concrete row rejects.
+    code = 0u16;
+    let bad_member =
+        std
+            .fmt
+            .format("{}fn run() -> bool {{ read_concrete() matches error other.OtherErr.Bad(_) }}", defs);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_member.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.InvalidPattern,
+        );
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
 }

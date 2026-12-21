@@ -636,16 +636,18 @@ where
     let fc = caller.fc.*;
     var pt = PerThread<fc>.new(0u8);
     if caller.evidence.* is live? do {
-        return check(
-            pt.ref,
-            live,
-            callee,
-            owner,
-            args,
-            .frames = caller.frames.*,
-            .receiver = receiver,
-            .parent_inputs = parent_inputs,
-        );
+        if live.owner.* == caller.decl.* or caller.alias_args.*.is_some() {
+            return check(
+                pt.ref,
+                live,
+                callee,
+                owner,
+                args,
+                .frames = caller.frames.*,
+                .receiver = receiver,
+                .parent_inputs = parent_inputs,
+            );
+        }
     }
     var unit = UnitElab.new(caller.decl.*);
     infra_contracts.bind<fc>(unit.ref, caller.input.*, caller.decl.*, .frames = caller.frames.*)!;
@@ -1036,4 +1038,78 @@ test comptime_value_param_requirements_reduce_type_calls_before_trait_dispatch {
             expr_tests.program(bad_non_copy.as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test dependent_quote_struct_domain_uses_struct_own_requirements {
+    var code = 0u16;
+    let defs =
+        "pub trait Alloc {} "
+        "struct SysAlloc {} impl Alloc for SysAlloc {} "
+        "struct ArenaAlloc {} impl Alloc for ArenaAlloc {} "
+        "struct BadAlloc {} "
+        "static GLOBAL: SysAlloc = SysAlloc {} "
+        "struct Tree where .A: Type = SysAlloc, requires A :- Alloc, quote .alloc: lift *A = GLOBAL.ref { x: u32 } "
+        "struct View where .A: Type = SysAlloc, requires A :- Alloc, quote .alloc: lift *A = GLOBAL.ref, "
+        "quote tree: *Tree<.A = A, .alloc = alloc> { id: u32 } ";
+
+    -- Positive 1: default allocator local `.ref` and `*Tree` pointer local.
+    let ok_default =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let t = Tree {{ x: 1u32 }}; "
+                "let tp: *Tree = t.ref; "
+                "let v1 = View<.tree = t.ref> {{ id: 2u32 }}; "
+                "let v2 = View<.tree = tp> {{ id: 1u32 }}; "
+                "v1.id + v2.id }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_default.as_str(), code.ref)! {
+        err => std.panic.panic("dependent_quote_struct default failed {} {}", code, err'tag_name),
+    }
+
+    -- Positive 2: custom allocator with `.tree` supplied before `.A` and `.alloc`.
+    let ok_custom =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let a = ArenaAlloc {{}}; "
+                "let t = Tree<.A = ArenaAlloc, .alloc = a.ref> {{ x: 1u32 }}; "
+                "let v = View<.tree = t.ref, .A = ArenaAlloc, .alloc = a.ref> {{ id: 3u32 }}; "
+                "v.id }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_custom.as_str(), code.ref)! {
+        err => std.panic.panic("dependent_quote_struct custom failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative 1: mismatched allocator carrier still rejects with TypeMismatch.
+    let bad_carrier =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let a = ArenaAlloc {{}}; "
+                "let t = Tree<.A = ArenaAlloc, .alloc = a.ref> {{ x: 1u32 }}; "
+                "let v = View<.tree = t.ref> {{ id: 4u32 }}; "
+                "v.id }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad_carrier.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+
+    -- Negative 2: non-Alloc type argument still fails View's own `requires A :- Alloc`.
+    let bad_trait =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let b = BadAlloc {{}}; "
+                "let t = Tree {{ x: 1u32 }}; "
+                "let v = View<.A = BadAlloc, .alloc = b.ref, .tree = t.ref> {{ id: 5u32 }}; "
+                "v.id }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad_trait.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }

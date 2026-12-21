@@ -205,6 +205,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         result match {
             .selected(w) => w,
             .no_matching_impl => null,
+            .unresolved_requirement(
+                _,
+            ) => if commit { error ElabErr.UnresolvedMandatoryObligation } else { null },
             .budget_exceeded => error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count } => {
                 let msg =
@@ -1159,9 +1162,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     "method",
                     .iface = iface,
                 ) while self.method_id(iface, name).is_none();
-            return null while self.trial_method(t, iface, arguments, false)!.is_none();
-
-            return self.commit_method(n, t, name, receiver, iface, arguments)!;
+            if self.trial_method(t, iface, arguments, false)!.is_some() {
+                return self.commit_method(n, t, name, receiver, iface, arguments)!;
+            }
+            if self.proven_concrete_type(t) is concrete? do {
+                if self.trial_method(concrete, iface, arguments, false)!.is_some() {
+                    var inv = self.commit_method(n, concrete, name, receiver, iface, arguments)!;
+                    inv.narrowed_receiver = concrete;
+                    return inv;
+                }
+            }
+            return null;
         }
         let picked = self.inherent_member(t, name, false)!;
 
@@ -1236,8 +1247,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         var inferred = Vec<TypeRef>.new();
-        let iface? = self.trait_member(t, name, inferred.ref)! else { return null; }
-        self.commit_method(n, t, name, receiver, iface, inferred.as_slice())!
+        if self.trait_member(t, name, inferred.ref)! is iface? do {
+            return self.commit_method(n, t, name, receiver, iface, inferred.as_slice())!;
+        }
+        if self.proven_concrete_type(t) is concrete? do {
+            inferred.clear();
+            if self.trait_member(concrete, name, inferred.ref)! is iface? do {
+                var inv = self.commit_method(n, concrete, name, receiver, iface, inferred.as_slice())!;
+                inv.narrowed_receiver = concrete;
+                return inv;
+            }
+        }
+        null
     }
 
     -- Lookup has chosen an unambiguous subject. Never reload a pointee
@@ -1740,4 +1761,79 @@ test inline_type_equality_narrows_inherent_methods_fields_and_optional_patterns 
         "fn bad(value: *F) -> u32 where F :- Copy { value.*.to_linear() }";
     std.panic.assert(expr_tests.program(unguarded, code.ref, .builtin_protocols = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+}
+
+test inline_type_equality_narrows_trait_methods_and_open_trait_test_defers {
+    var code = 0u16;
+    let trait_narrow =
+        "pub trait OptOps { fn is_some(*self) -> bool; } "
+        "impl OptOps for ?T where T { fn is_some(*self) -> bool { self.* match { _? => true, null => false } } } "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "pure fn field_ptr(ptr: *S, comptime k: Symbol) -> &ptr *FieldType(S, k) where S; "
+        "struct Pair { a: u32, b: ?u32, } "
+        "fn check_opt(p: *Pair, comptime flag: bool, comptime k: Symbol) -> bool { "
+        "    inline if flag { "
+        "        const F = FieldType(Pair, k); "
+        "        let b = field_ptr(p, k); "
+        "        inline if F == ?u32 { "
+        "            b.*.is_some() and b.*.as(OptOps).is_some() "
+        "        } else { false } "
+        "    } else { false } "
+        "}";
+    let _ = expr_tests.program(trait_narrow, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("trait_narrow failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: calling a trait method on an unnarrowed FieldType stays rejected with E2201.
+    code = 0u16;
+    let unnarrowed_trait =
+        "pub trait OptOps { fn is_some(*self) -> bool; } "
+        "impl OptOps for ?T where T { fn is_some(*self) -> bool { self.* match { _? => true, null => false } } } "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "pure fn field_ptr(ptr: *S, comptime k: Symbol) -> &ptr *FieldType(S, k) where S; "
+        "struct Pair { a: u32, b: ?u32, } "
+        "fn bad(p: *Pair, comptime k: Symbol) -> bool { "
+        "    let b = field_ptr(p, k); "
+        "    b.*.is_some() "
+        "}";
+    std.panic.assert(expr_tests.program(unnarrowed_trait, code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+
+    -- Positive: `inline if F :- Copy` on open `FieldType(Ps, key)` with a conditional blanket `Copy`
+    -- impl defers cleanly instead of raising E2901 on `SelectOutcome.unresolved_requirement`.
+    code = 0u16;
+    let open_copy_test =
+        "pub trait Copy {} "
+        "impl Copy for u32 {} "
+        "impl Copy for ?T where T, requires T :- Copy {} "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "pure fn field_ptr(ptr: *S, comptime k: Symbol) -> &ptr *FieldType(S, k) where S; "
+        "fn need_copy(x: *T) -> bool where T, requires T :- Copy { true } "
+        "fn check_copy(p: *Ps, comptime flag: bool, comptime key: Symbol) -> bool where Ps { "
+        "    inline if flag { "
+        "        const F = FieldType(Ps, key); "
+        "        inline if F :- Copy { "
+        "            need_copy(field_ptr(p, key)) "
+        "        } else { false } "
+        "    } else { false } "
+        "}";
+    let _ = expr_tests.program(open_copy_test, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("open_copy_test failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: calling `need_copy` outside `inline if F :- Copy` still rejects.
+    code = 0u16;
+    let missing_copy_guard =
+        "pub trait Copy {} "
+        "impl Copy for u32 {} "
+        "impl Copy for ?T where T, requires T :- Copy {} "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "pure fn field_ptr(ptr: *S, comptime k: Symbol) -> &ptr *FieldType(S, k) where S; "
+        "fn need_copy(x: *T) -> bool where T, requires T :- Copy { true } "
+        "fn bad_copy(p: *Ps, comptime flag: bool, comptime key: Symbol) -> bool where Ps { "
+        "    inline if flag { "
+        "        need_copy(field_ptr(p, key)) "
+        "    } else { false } "
+        "}";
+    std.panic.assert(expr_tests.program(missing_copy_guard, code.ref, .builtin_protocols = true).is_err());
 }
