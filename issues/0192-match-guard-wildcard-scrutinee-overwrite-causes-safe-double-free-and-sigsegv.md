@@ -1,7 +1,7 @@
 # Issue 0192: Match Guard Overwriting Scrutinee (`e = ...` or `overwrite_ptr(e.ref)`) on Wildcard Arm Causes 100%-Safe Double-Drop, Heap UAF, Double-Free, and Live `SIGSEGV`
 
 - **Severity**: Sev-0 (Critical Memory-Safety Unsoundness: 6 lines of 100%-safe Flurry with zero `unsafe` cause double-drop, heap use-after-free, double-free, allocator free-list corruption, and live `SIGSEGV` at both `-O0` and `-O2`)
-- **Status**: Open (verified on `sound/fixes@caae69a5`, `luna-s1-wave17`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`affine_cleanup` borrows the matched scrutinee during guard evaluation (`E7403`), and `memory_effects` protects the matched scrutinee from `Write`/`Kill`/`Move` during `match`/`let`/pattern guards (`E7303`)).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:1342-1356, 1459-1565` (`ExprView::Match`: does not borrow/pin `direct_affine_local` during match guard evaluation!)
   - `compiler/fcu_verify/src/memory_effects.rs:3847-3918` (`ExprView::Match`: does not check that `scrutinee_local` was not mutated/overwritten/invalidated by a prior arm's guard before binding subsequent arms!)

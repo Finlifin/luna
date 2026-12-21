@@ -1,0 +1,420 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_local_impl_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_local_impl_e2e::inherent_implementations_follow_the_statement_and_lexical_block::inside",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "struct Token {}\ncomptime fn evaluate() -> i32 {\ncomptime impl Token { pub comptime fn answer() -> i32 = 17i32; }\nToken.answer()\n}\nconst result = evaluate();\nfn main() -> i32 { result }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::inherent_implementations_follow_the_statement_and_lexical_block::before",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Token {}\ncomptime fn evaluate() -> i32 {\nlet n = Token.answer();\ncomptime impl Token { pub comptime fn answer() -> i32 = 17i32; }\nn\n}\nconst result = evaluate();\nfn main() -> i32 { result }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::inherent_implementations_follow_the_statement_and_lexical_block::after_block",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Token {}\ncomptime fn evaluate() -> i32 {\nlet n = if true {\ncomptime impl Token { pub comptime fn answer() -> i32 = 17i32; }\nToken.answer()\n} else { 0i32 };\nn + Token.answer()\n}\nconst result = evaluate();\nfn main() -> i32 { result }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::inherent_implementations_follow_the_statement_and_lexical_block::other",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Token {}\ncomptime fn evaluate() -> i32 {\n    comptime impl Token { pub comptime fn answer() -> i32 = 17i32; }\n    Token.answer()\n}\nconst created = evaluate();\nconst result = Token.answer();\nfn main() -> i32 { result }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::local_trait_implementations_are_not_static_candidates::inside",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "struct Token {}\ntrait Mark { fn mark(self) -> i32; }\nfn main() -> i32 {\nlet token = Token {}\ncomptime { impl Mark for Token { fn mark(self) -> i32 = 17i32; } }\ntoken.mark()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::local_trait_implementations_are_not_static_candidates::before",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Token {}\ntrait Mark { fn mark(self) -> i32; }\nfn main() -> i32 {\nlet token = Token {}\nlet n = token.mark();\ncomptime { impl Mark for Token { fn mark(self) -> i32 = 17i32; } }\nn\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::local_trait_implementations_are_not_static_candidates::duplicate",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Token {}\ntrait Mark { fn mark(self) -> i32; }\nfn main() -> i32 {\nlet token = Token {}\ncomptime { impl Mark for Token { fn mark(self) -> i32 = 17i32; } }\ncomptime { impl Mark for Token { fn mark(self) -> i32 = 17i32; } }\n1i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::local_trait_implementations_are_not_static_candidates::other",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Token {}\ntrait Mark { fn mark(self) -> i32; }\nfn install() -> i32 {\n    comptime { impl Mark for Token { fn mark(self) -> i32 = 17i32; } }\n    0i32\n}\nfn main() -> i32 {\n    let token = Token {}\n    token.mark()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::local_trait_implementations_are_not_static_candidates::collision",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Token {}\ntrait Mark { fn mark(self) -> i32; }\nimpl Mark for Token { fn mark(self) -> i32 = 17i32; }\nfn main() -> i32 {\ncomptime { impl Mark for Token { fn mark(self) -> i32 = 17i32; } }\n1i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::duplicate_inherent_definitions_never_win_by_source_order::static_17",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Token {}\nimpl Token { pub fn answer() -> i32 = 17i32; }\nimpl Token { pub fn answer() -> i32 = 29i32; }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::duplicate_inherent_definitions_never_win_by_source_order::local_17",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Token {}\ncomptime fn evaluate() -> i32 {\n    comptime impl Token { pub comptime fn answer() -> i32 = 17i32; }\n    comptime impl Token { pub comptime fn answer() -> i32 = 29i32; }\n    Token.answer()\n}\nconst result = evaluate();\nfn main() -> i32 { result }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::duplicate_inherent_definitions_never_win_by_source_order::static_29",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Token {}\nimpl Token { pub fn answer() -> i32 = 29i32; }\nimpl Token { pub fn answer() -> i32 = 17i32; }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::duplicate_inherent_definitions_never_win_by_source_order::local_29",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Token {}\ncomptime fn evaluate() -> i32 {\n    comptime impl Token { pub comptime fn answer() -> i32 = 29i32; }\n    comptime impl Token { pub comptime fn answer() -> i32 = 17i32; }\n    Token.answer()\n}\nconst result = evaluate();\nfn main() -> i32 { result }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::duplicate_inherent_definitions_never_win_by_source_order::disjoint",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Token {}\nimpl Token { pub fn first() -> i32 = 17i32; }\nimpl Token { pub fn second() -> i32 = 29i32; }\nfn main() -> i32 { Token.first() + Token.second() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_local_impl_e2e::committed_and_source_members_share_the_same_normalized_slot::generated",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Fallback {}\ncomptime fn Make() -> Type {\n    let draft = meta.StructBuilder.new(.name = .Boxed);\n    draft.add_field(.value, i32);\n    let ty = draft.Build();\n    let block = meta.ImplBuilder.new_inherent(ty);\n    let m = meta.FunctionBuilder.new(.answer, i32);\n    m.set_body_source(\"17i32\");\n    block.add_method(m);\n    block.publish() match {\n        _! => {},\n        error _ => return Fallback,\n    }\n    ty\n}\ntypealias Made = Make();\nimpl Made { pub fn answer() -> i32 = 29i32; }\nfn main() -> i32 { Made.answer() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

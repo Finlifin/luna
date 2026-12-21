@@ -171,8 +171,8 @@ fn wave18_0181_osdcu_temp_drop_abort_matrix_and_mutex() {
 
     // 1. Repro 1 (w50_2e) + partial-wildcard guard + variant + LIFO multi-arg + moved local + resume control.
     let matrix = r#"
-static DROPS: i32 = 0;
-static LOG: i32 = 0;
+static var DROPS: i32 = 0;
+static var LOG: i32 = 0;
 
 struct Track {
     id: i32,
@@ -180,8 +180,10 @@ struct Track {
 
 impl Drop for Track {
     fn drop(*self) {
-        DROPS.ref.* = DROPS + 1;
-        LOG.ref.* = LOG * 10 + self.id.*;
+        unsafe {
+            DROPS.ref.* = DROPS + 1;
+            LOG.ref.* = LOG * 10 + self.id.*;
+        }
     }
 }
 
@@ -211,75 +213,75 @@ fn consume_three(t1: Track, t2: Track, x: i32) -> i32 { return t1.id + t2.id + x
 
 ^attrs.compilation.inline_never
 fn v1_temp_match_guard_whole() -> i32 {
-    DROPS.ref.* = 0;
+    unsafe { DROPS.ref.* = 0; }
     let _ = do {
         make_b() match {
             E.b(t1, t2) if do { let _ = bail()#; true } => t1.id + t2.id,
             _ => 0,
         }
     }# { bail(k) => { let _ = k; 0 } };
-    return DROPS;
+    return unsafe { DROPS };
 }
 
 ^attrs.compilation.inline_never
 fn v1b_temp_match_guard_partial_wild() -> i32 {
-    DROPS.ref.* = 0;
+    unsafe { DROPS.ref.* = 0; }
     let _ = do {
         make_b() match {
             E.b(t1, _) if do { let _ = bail()#; true } => t1.id,
             _ => 0,
         }
     }# { bail(k) => { let _ = k; 0 } };
-    return DROPS;
+    return unsafe { DROPS };
 }
 
 ^attrs.compilation.inline_never
 fn v3_call_arg_temp_abort() -> i32 {
-    DROPS.ref.* = 0;
+    unsafe { DROPS.ref.* = 0; }
     let _ = do {
         if false { let _ = bail()#; }
         consume_two(Track { id: 7 }, do_bail()#)
     }# { bail(k) => { let _ = k; 0 } };
-    return DROPS;
+    return unsafe { DROPS };
 }
 
 ^attrs.compilation.inline_never
 fn v4_tuple_elem_temp_abort() -> i32 {
-    DROPS.ref.* = 0;
+    unsafe { DROPS.ref.* = 0; }
     let _ = do {
         if false { let _ = bail()#; }
         let p = (Track { id: 7 }, do_bail()#);
         let (_, v) = p;
         v
     }# { bail(k) => { let _ = k; 0 } };
-    return DROPS;
+    return unsafe { DROPS };
 }
 
 ^attrs.compilation.inline_never
 fn v5_struct_field_temp_abort() -> i32 {
-    DROPS.ref.* = 0;
+    unsafe { DROPS.ref.* = 0; }
     let _ = do {
         if false { let _ = bail()#; }
         let p = Pair { a: Track { id: 7 }, b: do_bail()# };
         p.b
     }# { bail(k) => { let _ = k; 0 } };
-    return DROPS;
+    return unsafe { DROPS };
 }
 
 ^attrs.compilation.inline_never
 fn v6_array_elem_temp_abort() -> i32 {
-    DROPS.ref.* = 0;
+    unsafe { DROPS.ref.* = 0; }
     let _ = do {
         if false { let _ = bail()#; }
         let arr = [Track { id: 7 }, do { let _ = do_bail()#; Track { id: 8 } }];
         arr[0].id.*
     }# { bail(k) => { let _ = k; 0 } };
-    return DROPS;
+    return unsafe { DROPS };
 }
 
 ^attrs.compilation.inline_never
 fn v7_variant_field_temp_abort() -> i32 {
-    DROPS.ref.* = 0;
+    unsafe { DROPS.ref.* = 0; }
     let _ = do {
         if false { let _ = bail()#; }
         let e = E.b(Track { id: 7 }, do { let _ = do_bail()#; Track { id: 8 } });
@@ -288,41 +290,41 @@ fn v7_variant_field_temp_abort() -> i32 {
             _ => 0,
         }
     }# { bail(k) => { let _ = k; 0 } };
-    return DROPS;
+    return unsafe { DROPS };
 }
 
 ^attrs.compilation.inline_never
 fn v8_lifo_two_args_abort() -> i32 {
-    DROPS.ref.* = 0;
-    LOG.ref.* = 0;
+    unsafe { DROPS.ref.* = 0; }
+    unsafe { LOG.ref.* = 0; }
     let _ = do {
         if false { let _ = bail()#; }
         consume_three(Track { id: 1 }, Track { id: 2 }, do_bail()#)
     }# { bail(k) => { let _ = k; 0 } };
     -- Expect LIFO drop order: id=2 then id=1 => LOG == 21 and DROPS == 2
-    if DROPS == 2 and LOG == 21 { return 1; }
+    if unsafe { DROPS == 2 and LOG == 21 } { return 1; }
     return 0;
 }
 
 ^attrs.compilation.inline_never
 fn v9_moved_local_before_abort() -> i32 {
-    DROPS.ref.* = 0;
+    unsafe { DROPS.ref.* = 0; }
     let _ = do {
         if false { let _ = bail()#; }
         let t = Track { id: 7 };
         consume_two(t, do_bail()#)
     }# { bail(k) => { let _ = k; 0 } };
-    return DROPS;
+    return unsafe { DROPS };
 }
 
 ^attrs.compilation.inline_never
 fn v10_resumed_no_double_drop() -> i32 {
-    DROPS.ref.* = 0;
+    unsafe { DROPS.ref.* = 0; }
     let res = do {
         if false { let _ = bail()#; }
         consume_two(Track { id: 7 }, do_bail()#)
     }# { bail(k) => { resume 35; } };
-    if res == 42 and DROPS == 1 { return 1; }
+    if res == 42 and unsafe { DROPS } == 1 { return 1; }
     return 0;
 }
 
@@ -594,7 +596,7 @@ pub fn main() -> i32 {{\n\
         ),
         (
             "0184_trap_dyn",
-            "pub fn main() -> i32 { var l = Liar {}; let d: dyn Positive = l.ref.dyn(Positive); let _ = d.get(0); 0 }",
+            "pub fn main() -> i32 { var l = Liar {}; let d: *dyn Positive = l.ref.dyn(Positive); let _ = d.get(0); 0 }",
         ),
         (
             "0184_trap_impl_tail",
@@ -612,10 +614,10 @@ pub fn main() -> i32 {{\n\
     // pass cleanly with exact drop counts at -O0 and -O2!
     let ok_src = format!(
         "{defs}\n\
-static DROPS: i32 = 0;\n\
+static var DROPS: i32 = 0;\n\
 struct Boxed {{ v: i32 }}\n\
 impl Drop for Boxed {{\n\
-    fn drop(*self) {{ DROPS.ref.* = DROPS + 1; }}\n\
+    fn drop(*self) {{ unsafe {{ DROPS.ref.* = DROPS + 1; }} }}\n\
 }}\n\
 ^attrs.compilation.inline_never\n\
 fn make_positive_drop(x: i32) -> res: Boxed\n\
@@ -634,7 +636,7 @@ fn with_inner_closure(x: i32) -> res: i32\n\
 pub fn main() -> i32 {{\n\
     var l = Liar {{}};\n\
     var s = DefaultLiar {{}};\n\
-    let d: dyn Positive = l.ref.dyn(Positive);\n\
+    let d: *dyn Positive = l.ref.dyn(Positive);\n\
     let a = check_ensures_tail(10);\n\
     let b = check_ensures_early(true, 10);\n\
     let c = check_ensures_early(false, 0);\n\
@@ -646,7 +648,7 @@ pub fn main() -> i32 {{\n\
         let bx = make_positive_drop(3);\n\
         bx.v\n\
     }};\n\
-    if a == 10 and b == 10 and c == 1 and e == 5 and f == 4 and g == 5 and p == 7 and bv == 3 and DROPS == 1 {{\n\
+    if a == 10 and b == 10 and c == 1 and e == 5 and f == 4 and g == 5 and p == 7 and bv == 3 and unsafe {{ DROPS }} == 1 {{\n\
         return 42;\n\
     }}\n\
     return 1;\n\

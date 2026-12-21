@@ -1,0 +1,991 @@
+{-
+    `luna_driver.native_lower_exprs` — Main `lower_inst` dispatcher (`impl:exprs`),
+    constant/literal/symbol lowering, locals, arithmetic, scalar conversions, and
+    BitVec operations.
+
+    Invariants:
+    - `lower_inst` is a flat dispatcher with short (1–4 line) arms delegating to
+      focused per-category methods across `native_lower_{loops,intrinsics,calls,
+      aggregates,exprs}`.
+    - `lower_lit_term` decodes concrete scalar/BitVec/float/string constant values
+      from `SemanticPool` (never emitting raw `TermId` indices as integer payloads).
+-}
+use luna_base.{DeclId, ItemRelSpan, SymId}
+use luna_body_ir.LocalIdx;
+use luna_flow_ir.{
+    FLOW_AGG_PACK_MAGIC,
+    FlowCmpKind,
+    FlowIntBinOp,
+    FlowNodeFlags,
+    FlowRegionId,
+    FlowValId,
+    OverflowMode,
+    StateChainId,
+    pack_agg_field_desc,
+}
+use luna_iir.{
+    Binary,
+    BitSlice,
+    BitStore,
+    BitWindow,
+    BitWrite,
+    ConstAddress,
+    Convert,
+    IirInstId,
+    IirInstView,
+    RawIirOp,
+    Store,
+}
+use luna_pool.{CaptureFields, RawTermTag, TermId, TypeId}
+use native_lower.{
+    FlowLowerer,
+    bitvec_width_of_term,
+    discriminant_bytes,
+    error_row_tag_for,
+    flow_value_size_bytes,
+    is_unsigned_int_term,
+    layout_field_byte_offset,
+    layout_member_term,
+    layout_type_align_bytes,
+    map_int_binary_subop,
+    map_scalar_cmp_cc,
+    nominal_decl_for_term,
+    unsigned_narrow_mask,
+    width_hint_for_term,
+}
+use requests.DriverErr;
+use std.prelude.*;
+
+fn canonicalize_const_int(term: TermId, raw: u64) -> u64 {
+    when {
+        term == TermId.ty_i8 => raw'bitvec[0..8].as(i8).as(i64)'bitvec.as(u64),
+        term == TermId.ty_i16 => raw'bitvec[0..16].as(i16).as(i64)'bitvec.as(u64),
+        term == TermId.ty_i32 => raw'bitvec[0..32].as(i32).as(i64)'bitvec.as(u64),
+        term == TermId.ty_bool => builtin.math.bit_and(raw, 1u64),
+        term == TermId.ty_u8 => builtin.math.bit_and(raw, 0xFFu64),
+        term == TermId.ty_u16 => builtin.math.bit_and(raw, 0xFFFFu64),
+        term == TermId.ty_u32 => builtin.math.bit_and(raw, 0xFFFF_FFFFu64),
+        else => raw,
+    }
+}
+
+impl:exprs FlowLowerer {
+    fn emit_const_str(
+        *self,
+        rid: FlowRegionId,
+        sym: SymId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let ro_sym = self.rodata.*.lookup_str_sym(sym).unwrap_or(sym);
+        let imp_idx = self.intern_import(ro_sym);
+        let byte_len = self.fc.*.strings.get(sym).unwrap_or("").byte_length().as(u32);
+        let aux = [imp_idx, byte_len];
+        self.emit_pure_packet(rid, .const_str, ty, Slice<FlowValId>.empty(), aux.as_slice(), span, origin)
+    }
+
+    fn lower_lit_compound(
+        *self,
+        rid: FlowRegionId,
+        term: TermId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !DriverErr FlowValId {
+        let p = self.fc.*.pool;
+        let named = p.tag_of(term) == RawTermTag.val_record;
+        let variant_idx = if named { u32.MAX } else { p.extra_word(term, 1usize).unwrap_or(u32.MAX) }
+        let count = p.extra_word(term, if named { 0usize } else { 2usize }).unwrap_or(0u32).as(usize);
+        let extra_len = p.extra_slice(term).len_usize();
+        let typed_record = named and extra_len == 1usize + 3usize * count;
+        let target_core = ty.term();
+
+        if not named and variant_idx != u32.MAX {
+            if nominal_decl_for_term(self.fc.*, self.info.*, target_core) is decl? do {
+                if decl.encoding is repr? do {
+                    let leaf = repr.leaf(p, variant_idx.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+                    if count == 0usize {
+                        let word =
+                            (if leaf.is_range { leaf.range_lo } else { leaf.value })'bitvec[0..64].as(u64);
+                        return self.emit_const_int(rid, ty, word, span);
+                    }
+                    if count == 1usize and (leaf.is_range or leaf.captures == 0u128) {
+                        let c_raw = p.extra_word(term, 3usize).ok_or(DriverErr.CompilationFailed)!;
+                        let c_term = TermId.from_raw(c_raw).ok_or(DriverErr.CompilationFailed)!;
+                        let fv = self.lower_lit_term(rid, c_term, ty, span, origin)!;
+                        return self.emit_mask_bits(rid, fv, repr.width, ty, span, origin);
+                    }
+                    var result = self.emit_const_int(rid, ty, leaf.value'bitvec[0..64].as(u64), span);
+                    var remaining = CaptureFields.new(repr, leaf);
+                    let member =
+                        layout_member_term(self.fc.*, self.info.*, target_core, variant_idx.as(usize));
+                    let is_rec = p.tag_of(member) == RawTermTag.record;
+                    for i in 0usize..count {
+                        let c_raw = p.extra_word(term, 3usize + i).ok_or(DriverErr.CompilationFailed)!;
+                        let c_term = TermId.from_raw(c_raw).ok_or(DriverErr.CompilationFailed)!;
+                        let fcore = if is_rec {
+                            layout_member_term(self.fc.*, self.info.*, member, i)
+                        } else {
+                            member
+                        }
+                        let w = bitvec_width_of_term(p, fcore).ok_or(DriverErr.CompilationFailed)!;
+                        let offset = remaining.ref.consume(w).ok_or(DriverErr.CompilationFailed)!;
+                        let fty = TypeId.from_term(p, fcore).unwrap_or(self.ty_u64.*);
+                        let fv = self.lower_lit_term(rid, c_term, fty, span, origin)!;
+                        let vin = [result, fv];
+                        let aux = [offset, w];
+                        result =
+                            self
+                                .emit_pure_packet(
+                                    rid,
+                                    .bit_update,
+                                    ty,
+                                    vin.as_slice(),
+                                    aux.as_slice(),
+                                    span,
+                                    origin,
+                                );
+                    }
+                    return result;
+                }
+            }
+        }
+
+        let is_enum = not named and variant_idx != u32.MAX;
+        let payload_core = if is_enum {
+            layout_member_term(self.fc.*, self.info.*, target_core, variant_idx.as(usize))
+        } else {
+            target_core
+        }
+        let direct_payload = is_enum and p.tag_of(payload_core) != RawTermTag.record;
+        var fvals = Vec<FlowValId>.with_capacity(count);
+        var ftys = Vec<TypeId>.with_capacity(count);
+        for i in 0usize..count {
+            let word_idx = if named { i * 2usize + 2usize } else { i + 3usize }
+            let c_raw = p.extra_word(term, word_idx).ok_or(DriverErr.CompilationFailed)!;
+            let c_term = TermId.from_raw(c_raw).ok_or(DriverErr.CompilationFailed)!;
+            let fcore = if direct_payload {
+                payload_core
+            } else if typed_record {
+                p
+                    .extra_word(term, extra_len - count + i)
+                    .and_then(|r| TermId.from_raw(r))
+                    .unwrap_or(layout_member_term(self.fc.*, self.info.*, payload_core, i))
+            } else {
+                layout_member_term(self.fc.*, self.info.*, payload_core, i)
+            }
+            let fty = TypeId.from_term(p, fcore).unwrap_or(self.ty_u64.*);
+            fvals.push(self.lower_lit_term(rid, c_term, fty, span, origin)!);
+            ftys.push(fty);
+        }
+
+        let agg_sz = flow_value_size_bytes(p, self.layouts.*, target_core);
+        let tag_opt: ?u32 = if is_enum { variant_idx } else { null }
+        if agg_sz > 8u32 {
+            return self
+                .emit_multiword_aggregate(
+                    rid,
+                    agg_sz,
+                    target_core,
+                    fvals.as_slice(),
+                    ftys.as_slice(),
+                    tag_opt,
+                    false,
+                    span,
+                    origin,
+                );
+        }
+        if is_enum {
+            if fvals.is_empty() {
+                return self.emit_const_int(rid, ty, variant_idx.as(u64), span);
+            }
+            let domain = if nominal_decl_for_term(self.fc.*, self.info.*, target_core) is decl? do {
+                decl.fields.len.max(1u32)
+            } else {
+                256u32
+            }
+            let tag_bytes = discriminant_bytes(domain);
+            let base_pay_off = layout_type_align_bytes(self.layouts.*, target_core);
+            let tag_v = self.emit_const_int(rid, self.ty_u64.*, variant_idx.as(u64), span);
+            var pack_in = Vec<FlowValId>.with_capacity(1usize + fvals.len());
+            var pack_aux = Vec<u32>.with_capacity(3usize + fvals.len());
+            pack_in.push(tag_v);
+            pack_aux.push(FLOW_AGG_PACK_MAGIC);
+            pack_aux.push((1usize + fvals.len()).as(u32));
+            pack_aux.push(pack_agg_field_desc(0u8, (tag_bytes * 8u32).min(64u32).as(u8)));
+            for k in 0usize..fvals.len() {
+                let foff = if not direct_payload {
+                    let off = layout_field_byte_offset(self.layouts.*, self.fc.*, payload_core, k.as(u32));
+                    base_pay_off + if off > 0i32 { off.as(u32) } else { 0u32 }
+                } else {
+                    base_pay_off
+                }
+                let fsz = flow_value_size_bytes(p, self.layouts.*, ftys.get(k).unwrap().term());
+                pack_in.push(fvals.get(k).unwrap());
+                pack_aux
+                    .push(
+                        pack_agg_field_desc(
+                            (foff * 8u32).min(63u32).as(u8),
+                            (fsz * 8u32).min(64u32).as(u8),
+                        ),
+                    );
+            }
+            return self
+                .emit_pure_packet(
+                    rid,
+                    .variant_make,
+                    ty,
+                    pack_in.as_slice(),
+                    pack_aux.as_slice(),
+                    span,
+                    origin,
+                );
+        }
+        if fvals.len() > 1usize {
+            var pack_aux = Vec<u32>.with_capacity(2usize + fvals.len());
+            pack_aux.push(FLOW_AGG_PACK_MAGIC);
+            pack_aux.push(fvals.len().as(u32));
+            for k in 0usize..fvals.len() {
+                let off = layout_field_byte_offset(self.layouts.*, self.fc.*, target_core, k.as(u32));
+                let foff = if off > 0i32 { off.as(u32) } else { 0u32 }
+                let fsz = flow_value_size_bytes(p, self.layouts.*, ftys.get(k).unwrap().term());
+                pack_aux
+                    .push(
+                        pack_agg_field_desc(
+                            (foff * 8u32).min(63u32).as(u8),
+                            (fsz * 8u32).min(64u32).as(u8),
+                        ),
+                    );
+            }
+            return self
+                .emit_pure_packet(
+                    rid,
+                    .record_make,
+                    ty,
+                    fvals.as_slice(),
+                    pack_aux.as_slice(),
+                    span,
+                    origin,
+                );
+        }
+        self.emit_pure_packet(rid, .record_make, ty, fvals.as_slice(), Slice<u32>.empty(), span, origin)
+    }
+
+    fn lower_lit_term(
+        *self,
+        rid: FlowRegionId,
+        term: TermId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !DriverErr FlowValId {
+        let p = self.fc.*.pool;
+        if not p.contains(term) {
+            return self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin);
+        }
+        let tag = p.tag_of(term);
+        let data = p.data_of(term);
+        tag match {
+            .val_unit => self.emit_const_unit(rid, span),
+            .val_bool or .val_char => self.emit_inline(rid, .const_int, ty, data.as(u64), span, origin),
+            .val_int => {
+                let raw = data'bitvec.as(i32).as(i64)'bitvec.as(u64);
+                self.emit_inline(rid, .const_int, ty, canonicalize_const_int(ty.term(), raw), span, origin)
+            },
+            .val_int_big or .val_bitvec => {
+                let head = p.extra_word(term, 0usize).unwrap_or(0u32);
+                let extra_len = p.extra_slice(term).len_usize();
+                let n = if extra_len > 1usize { extra_len - 1usize } else { 0usize }
+                let lo = if n >= 1usize { p.extra_word(term, 1usize).unwrap_or(0u32) } else { 0u32 }
+                let hi = if n >= 2usize { p.extra_word(term, 2usize).unwrap_or(0u32) } else { 0u32 }
+                var raw = (hi'bitvec ++ lo'bitvec).as(u64);
+                if tag == RawTermTag.val_int_big and head >= 0x8000_0000u32 {
+                    raw = 0u64.wrapping_sub(raw);
+                }
+                self.emit_inline(rid, .const_int, ty, canonicalize_const_int(ty.term(), raw), span, origin)
+            },
+            .val_f16
+            or .val_bf16
+            or .val_f32 => self.emit_inline(rid, .const_float, ty, data.as(u64), span, origin),
+            .val_f64 => {
+                let lo = p.extra_word(term, 0usize).unwrap_or(0u32);
+                let hi = p.extra_word(term, 1usize).unwrap_or(0u32);
+                self.emit_inline(rid, .const_float, ty, (hi'bitvec ++ lo'bitvec).as(u64), span, origin)
+            },
+            .val_opt_none => self.lower_optional_absent(rid, ty, span, origin)!,
+            .val_opt_some => {
+                let inner_raw = p.extra_word(term, 1usize).ok_or(DriverErr.CompilationFailed)!;
+                let inner_term = TermId.from_raw(inner_raw).ok_or(DriverErr.CompilationFailed)!;
+                let opt_core = ty.term();
+                let child = TermId.from_raw(p.data_of(opt_core)).ok_or(DriverErr.CompilationFailed)!;
+                let child_ty = TypeId.from_term(p, child).unwrap_or(self.ty_u64.*);
+                let v = self.lower_lit_term(rid, inner_term, child_ty, span, origin)!;
+                let inner = self.layouts.*.layout_of(child)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                if inner.niche != .none {
+                    return v;
+                }
+                let opt_sz = flow_value_size_bytes(p, self.layouts.*, opt_core);
+                let child_sz = flow_value_size_bytes(p, self.layouts.*, child);
+                let pay_off = inner.align.max(1u32);
+                let tag_v = self.emit_const_int(rid, self.ty_u8.*, 1u64, span);
+                if opt_sz > 8u32 {
+                    let slot = self.alloc_root_stack_slot(opt_sz, span);
+                    self.emit_mem_store(rid, slot, tag_v, self.ty_u8.*, 0i32, false, span, origin);
+                    if child_sz > 0u32 {
+                        self.emit_mem_store(rid, slot, v, child_ty, pay_off.as(i32), false, span, origin);
+                    }
+                    return slot;
+                }
+                if child_sz == 0u32 {
+                    return tag_v;
+                }
+                let pack_in = [tag_v, v];
+                let d0 = pack_agg_field_desc(0u8, 8u8);
+                let d1 =
+                    pack_agg_field_desc(
+                        (pay_off * 8u32).min(63u32).as(u8),
+                        (child_sz * 8u32).min(64u32).as(u8),
+                    );
+                let pack_aux = [FLOW_AGG_PACK_MAGIC, 2u32, d0, d1];
+                self
+                    .emit_pure_packet(
+                        rid,
+                        .record_make,
+                        ty,
+                        pack_in.as_slice(),
+                        pack_aux.as_slice(),
+                        span,
+                        origin,
+                    )
+            },
+            .val_err_success or .val_err_label => {
+                let is_ok = tag == RawTermTag.val_err_success;
+                let child_ty_term = if is_ok {
+                    p
+                        .extra_word(ty.term(), 0usize)
+                        .and_then(|r| TermId.from_raw(r))
+                        .unwrap_or(TermId.ty_unit)
+                } else {
+                    p.extra_word(term, 1usize).and_then(|r| TermId.from_raw(r)).unwrap_or(TermId.ty_unit)
+                }
+                let err_tag = if is_ok {
+                    0u32
+                } else {
+                    error_row_tag_for(p, ty.term(), child_ty_term).unwrap_or(1u32)
+                }
+                let payload_idx = if is_ok { 1usize } else { 2usize }
+                let payload_w = width_hint_for_term(p, self.layouts.*, child_ty_term);
+                let p_opt: ?FlowValId = if payload_w == 0u32 {
+                    null
+                } else if p.extra_word(term, payload_idx) is p_raw? do {
+                    let p_term = TermId.from_raw(p_raw).ok_or(DriverErr.CompilationFailed)!;
+                    let cty = TypeId.from_term(p, child_ty_term).unwrap_or(self.ty_u64.*);
+                    self.lower_lit_term(rid, p_term, cty, span, origin)!
+                } else {
+                    null
+                }
+                self.emit_err_wrap_node(rid, p_opt, err_tag, payload_w, ty, span, origin)
+            },
+            .val_record or .val_nominal => self.lower_lit_compound(rid, term, ty, span, origin)!,
+            .val_symbol => self.emit_inline(rid, .const_sym, ty, data.as(u64), span, origin),
+            .val_str => {
+                if SymId.new(data) is sym? do {
+                    return self.emit_const_str(rid, sym, ty, span, origin);
+                }
+                self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin)
+            },
+            _ => self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin),
+        }
+    }
+
+    fn lower_fn_ref(
+        *self,
+        rid: FlowRegionId,
+        decl: DeclId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        let sym = self.lookup_inst_callee_symbol(inst, decl);
+        let imp_idx = self.intern_import(sym);
+        self.emit_inline(rid, .fn_addr, ty, imp_idx.as(u64), span, inst)
+    }
+
+    fn lower_static_addr(
+        *self,
+        rid: FlowRegionId,
+        decl: DeclId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        let sym = self.rodata.*.lookup_static_sym(decl).unwrap_or(self.lookup_decl_symbol(decl));
+        let imp_idx = self.intern_import(sym);
+        self.emit_inline(rid, .static_addr, ty, imp_idx.as(u64), span, inst)
+    }
+
+    fn lower_const_addr(
+        *self,
+        rid: FlowRegionId,
+        ca: ConstAddress,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let _ = self.lower_inst(rid, ca.value)!;
+        let sym = self.rodata.*.lookup_static_sym(ca.decl).unwrap_or(self.lookup_decl_symbol(ca.decl));
+        let imp_idx = self.intern_import(sym);
+        self.emit_inline(rid, .const_addr, ty, imp_idx.as(u64), span, inst)
+    }
+
+    fn lower_local_read(
+        *self,
+        rid: FlowRegionId,
+        lidx: LocalIdx,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        let i = lidx.index();
+        if i < self.needs_slot.len() and self.needs_slot.get(i).unwrap() {
+            let slot = self.ensure_local_slot(i, ty, span);
+            return self.emit_mem_load(rid, slot, 0i32, ty, false, span, inst);
+        }
+        if i < self.local_ssa.len() {
+            if self.local_ssa.get(i).unwrap() is bound? do {
+                return bound;
+            }
+        }
+        let slot = self.ensure_local_slot(i, ty, span);
+        self.emit_mem_load(rid, slot, 0i32, ty, false, span, inst)
+    }
+
+    fn lower_local_write(
+        *self,
+        rid: FlowRegionId,
+        st: Store,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let rhs = self.lower_inst(rid, st.value)!;
+        let i = st.target.index();
+        if i < self.needs_slot.len() and self.needs_slot.get(i).unwrap() {
+            let vty = self.unit.*.ty_of(st.value).unwrap_or(ty);
+            let slot = self.ensure_local_slot(i, vty, span);
+            self.emit_mem_store(rid, slot, rhs, vty, 0i32, false, span, inst);
+            return self.emit_const_unit(rid, span);
+        }
+        while self.local_ssa.len() <= i {
+            self.local_ssa.push(null);
+        }
+        self.local_ssa.set(i, rhs);
+        rhs
+    }
+
+    fn lower_int_binary(
+        *self,
+        rid: FlowRegionId,
+        b: Binary,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let lhs = self.lower_inst(rid, b.left)!;
+        let rhs = self.lower_inst(rid, b.right)!;
+        let sub_op? = map_int_binary_subop(b.code, is_unsigned_int_term(ty.term())) else {
+            return error DriverErr.CompilationFailed;
+        }
+        let ovf = if b.check_elided { OverflowMode.elided_proven } else { OverflowMode.checked_trap }
+        let res = self.emit_int_binop(rid, sub_op, ovf, ty, lhs, rhs, span, inst);
+        self.emit_canonicalize_int(rid, res, ty, span, inst)
+    }
+
+    fn lower_float_binary(
+        *self,
+        rid: FlowRegionId,
+        b: Binary,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let lhs = self.lower_inst(rid, b.left)!;
+        let rhs = self.lower_inst(rid, b.right)!;
+        let vin = [lhs, rhs];
+        let aux = [b.code];
+        self.emit_pure_packet(rid, .float_binary, ty, vin.as_slice(), aux.as_slice(), span, inst)
+    }
+
+    fn lower_scalar_cmp(
+        *self,
+        rid: FlowRegionId,
+        b: Binary,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let lhs = self.lower_inst(rid, b.left)!;
+        let rhs = self.lower_inst(rid, b.right)!;
+        let lhs_term = self.unit.*.ty_of(b.left).map(|t| t.term()).unwrap_or(TermId.ty_i64);
+        let cc? = map_scalar_cmp_cc(b.code, is_unsigned_int_term(lhs_term)) else {
+            return error DriverErr.CompilationFailed;
+        }
+        self.emit_scalar_cmp(rid, cc, ty, lhs, rhs, span, inst)
+    }
+
+    fn lower_bit_eq(
+        *self,
+        rid: FlowRegionId,
+        b: Binary,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let lhs = self.lower_inst(rid, b.left)!;
+        let rhs = self.lower_inst(rid, b.right)!;
+        let vin = [lhs, rhs];
+        let aux = [FlowCmpKind.eq.code()];
+        self.emit_pure_packet(rid, .bit_eq, ty, vin.as_slice(), aux.as_slice(), span, inst)
+    }
+
+    fn lower_bool_binop(
+        *self,
+        rid: FlowRegionId,
+        b: Binary,
+        op_code: u32,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let lhs = self.lower_inst(rid, b.left)!;
+        let rhs = self.lower_inst(rid, b.right)!;
+        let vin = [lhs, rhs];
+        let aux = [op_code];
+        self.emit_pure_packet(rid, .bool_logic, ty, vin.as_slice(), aux.as_slice(), span, inst)
+    }
+
+    fn emit_sign_extend_shift(
+        *self,
+        rid: FlowRegionId,
+        val: FlowValId,
+        shift_bits: u64,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        let sh = self.emit_const_int(rid, self.ty_u64.*, shift_bits, span);
+        let hi =
+            self.emit_int_binop(rid, FlowIntBinOp.bit_shl, .wrapping, self.ty_u64.*, val, sh, span, null);
+        self.emit_int_binop(rid, FlowIntBinOp.bit_sar, .wrapping, ty, hi, sh, span, inst)
+    }
+
+    fn emit_movsxd_conv(
+        *self,
+        rid: FlowRegionId,
+        val: FlowValId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        let vin = [val];
+        let aux = [1u32]; -- movsxd sign-extend / canonicalize low 32 bits as signed i32
+        self.emit_pure_packet(rid, .scalar_conv, ty, vin.as_slice(), aux.as_slice(), span, inst)
+    }
+
+    fn lower_unary_conv(
+        *self,
+        rid: FlowRegionId,
+        cv: Convert,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        var cur = self.lower_inst(rid, cv.source)!;
+        let src_term = self.unit.*.ty_of(cv.source).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+        let dst_term = ty.term();
+
+        -- Step 1: Sign-extend narrow signed source (`i8`/`i16`/`i32`) when widening.
+        if src_term == TermId.ty_i8 and dst_term != TermId.ty_i8 and dst_term != TermId.ty_u8 {
+            cur = self.emit_sign_extend_shift(rid, cur, 56u64, ty, span, inst);
+        } else if src_term == TermId.ty_i16 and dst_term != TermId.ty_i16 and dst_term != TermId.ty_u16 {
+            cur = self.emit_sign_extend_shift(rid, cur, 48u64, ty, span, inst);
+        } else if
+            src_term == TermId.ty_i32
+                and (dst_term == TermId.ty_i64
+                    or dst_term == TermId.ty_isize
+                    or dst_term == TermId.ty_u64
+                    or dst_term == TermId.ty_usize)
+        {
+            cur = self.emit_movsxd_conv(rid, cur, ty, span, inst);
+        }
+
+        -- Step 2: Apply exact destination narrowing/sign-canonicalization.
+        if dst_term == TermId.ty_i8 and src_term != TermId.ty_i8 {
+            return self.emit_sign_extend_shift(rid, cur, 56u64, ty, span, inst);
+        }
+        if dst_term == TermId.ty_i16 and src_term != TermId.ty_i16 and src_term != TermId.ty_i8 {
+            return self.emit_sign_extend_shift(rid, cur, 48u64, ty, span, inst);
+        }
+        if
+            dst_term == TermId.ty_i32
+                and src_term != TermId.ty_i32
+                and src_term != TermId.ty_i16
+                and src_term != TermId.ty_i8
+                and src_term != TermId.ty_u16
+                and src_term != TermId.ty_u8
+                and src_term != TermId.ty_bool
+        {
+            return self.emit_movsxd_conv(rid, cur, ty, span, inst);
+        }
+        if unsigned_narrow_mask(dst_term) is mask? do {
+            let m = self.emit_const_int(rid, ty, mask, span);
+            return self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, ty, cur, m, span, inst);
+        }
+        cur
+    }
+
+    fn lower_bit_slice(
+        *self,
+        rid: FlowRegionId,
+        bs: BitSlice,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let src = self.lower_inst(rid, bs.source)!;
+        let vin = [src];
+        let aux = [bs.start, bs.end];
+        self.emit_pure_packet(rid, .bit_slice, ty, vin.as_slice(), aux.as_slice(), span, inst)
+    }
+
+    fn lower_bit_concat(
+        *self,
+        rid: FlowRegionId,
+        b: Binary,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let lhs = self.lower_inst(rid, b.left)!;
+        let rhs = self.lower_inst(rid, b.right)!;
+        let rhs_term = self.unit.*.ty_of(b.right).map(|t| t.term()).unwrap_or(TermId.ty_bv8);
+        let lo_width = bitvec_width_of_term(self.fc.*.pool, rhs_term).unwrap_or(b.code);
+        let vin = [lhs, rhs];
+        let aux = [lo_width];
+        self.emit_pure_packet(rid, .bit_concat, ty, vin.as_slice(), aux.as_slice(), span, inst)
+    }
+
+    fn lower_bit_index(
+        *self,
+        rid: FlowRegionId,
+        b: Binary,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let lhs = self.lower_inst(rid, b.left)!;
+        if self.try_const_u32_of(b.right) is cidx? do {
+            let vin = [lhs];
+            let aux = [cidx];
+            return self.emit_pure_packet(rid, .bit_index, ty, vin.as_slice(), aux.as_slice(), span, inst);
+        }
+        let rhs = self.lower_inst(rid, b.right)!;
+        let vin = [lhs, rhs];
+        self.emit_pure_packet(rid, .bit_index, ty, vin.as_slice(), Slice<u32>.empty(), span, inst)
+    }
+
+    fn lower_bit_window(
+        *self,
+        rid: FlowRegionId,
+        bw: BitWindow,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let src = self.lower_inst(rid, bw.source)!;
+        if self.try_const_u32_of(bw.start) is clo? do {
+            if self.try_const_u32_of(bw.end) is chi? do {
+                let vin = [src];
+                let aux = [clo, chi];
+                return self
+                    .emit_pure_packet(rid, .bit_window, ty, vin.as_slice(), aux.as_slice(), span, inst);
+            }
+        }
+        let lo = self.lower_inst(rid, bw.start)!;
+        let hi = self.lower_inst(rid, bw.end)!;
+        let vin = [src, lo, hi];
+        self.emit_pure_packet(rid, .bit_window, ty, vin.as_slice(), Slice<u32>.empty(), span, inst)
+    }
+
+    fn lower_bit_assign(
+        *self,
+        rid: FlowRegionId,
+        bs: BitStore,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let u = self.unit.*;
+        let val = self.lower_inst(rid, bs.source)!;
+        let lidx = bs.local.index();
+        let local_core = u.locals.get(lidx).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
+        let local_ty = TypeId.from_term(self.fc.*.pool, local_core).unwrap_or(ty);
+        let slot = self.ensure_local_slot(lidx, local_ty, span);
+
+        let sel_start = bs.selections.start_usize();
+        let sel_end = bs.selections.end_usize();
+        var bit_start = 0u32;
+        var bit_width =
+            bitvec_width_of_term(
+                self.fc.*.pool,
+                u.ty_of(bs.source).map(|t| t.term()).unwrap_or(TermId.ty_bv8),
+            )
+                .unwrap_or(8u32);
+        if sel_start + 4usize <= sel_end {
+            let fcount = u.extra_slice().get(sel_start + 3usize).unwrap_or(0u32).as(usize);
+            var pos = sel_start + 4usize;
+            var cur_term = local_core;
+            for _ in 0usize..fcount {
+                break while pos + 2usize > sel_end;
+                let fidx = u.extra_slice().get(pos + 1usize).unwrap_or(0u32);
+                let foff_bytes = layout_field_byte_offset(self.layouts.*, self.fc.*, cur_term, fidx);
+                if foff_bytes > 0i32 {
+                    bit_start += foff_bytes.as(u32) * 8u32;
+                }
+                cur_term = layout_member_term(self.fc.*, self.info.*, cur_term, fidx.as(usize));
+                pos += 2usize;
+            }
+            let is_fixed = if u.op_of(inst) is rop? do { rop == RawIirOp.bit_assign } else { false }
+            if is_fixed and pos + 2usize <= sel_end {
+                let lo = u.extra_slice().get(pos).unwrap_or(0u32);
+                let hi = u.extra_slice().get(pos + 1usize).unwrap_or(lo);
+                bit_start += lo;
+                if hi > lo {
+                    bit_width = hi - lo;
+                }
+            } else if not is_fixed and pos + 4usize <= sel_end {
+                let n_sel = u.extra_slice().get(pos).unwrap_or(0u32);
+                let kind = u.extra_slice().get(pos + 1usize).unwrap_or(99u32);
+                if n_sel >= 1u32 and kind == 0u32 {
+                    let lo = u.extra_slice().get(pos + 2usize).unwrap_or(0u32);
+                    let hi = u.extra_slice().get(pos + 3usize).unwrap_or(lo);
+                    bit_start += lo;
+                    if hi > lo {
+                        bit_width = hi - lo;
+                    }
+                }
+            }
+        }
+
+        let byte_off = (bit_start / 64u32 * 8u32).as(i32);
+        let word_bit_start = bit_start % 64u32;
+        let word_ty = if
+            byte_off == 0i32 and flow_value_size_bytes(self.fc.*.pool, self.layouts.*, local_core) <= 8u32
+        {
+            local_ty
+        } else {
+            self.ty_u64.*
+        }
+        let old_word = self.emit_mem_load(rid, slot, byte_off, word_ty, false, span, inst);
+        let vin = [old_word, val];
+        let aux = [word_bit_start, bit_width];
+        let new_word =
+            self.emit_pure_packet(rid, .bit_update, word_ty, vin.as_slice(), aux.as_slice(), span, inst);
+        self.emit_mem_store(rid, slot, new_word, word_ty, byte_off, false, span, inst);
+        self.emit_const_unit(rid, span)
+    }
+
+    fn lower_bit_write_ptr(
+        *self,
+        rid: FlowRegionId,
+        bw: BitWrite,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let ptr_v = self.lower_inst(rid, bw.pointer)!;
+        let val = self.lower_inst(rid, bw.source)!;
+        let vin = [ptr_v, val];
+        let st = [self.state_plan.fallback_mem_chain()];
+        let _ =
+            self
+                .emit_packet(
+                    rid,
+                    .bit_mem_write,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_unit.*,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    Slice<TypeId>.empty(),
+                    st.as_slice(),
+                    Slice<u32>.empty(),
+                    span,
+                    inst,
+                );
+        self.emit_const_unit(rid, span)
+    }
+
+    fn lower_inst(*self, rid: FlowRegionId, inst: IirInstId) -> !DriverErr FlowValId {
+        let u = self.unit.*;
+        let ty = u.ty_of(inst).ok_or(DriverErr.CompilationFailed)!;
+        let span = u.span_of(inst).unwrap_or(ItemRelSpan.SYNTHETIC);
+        let view = IirInstView<.unit = u> { id: inst }
+
+        view match {
+            .unit_op => self.emit_inline(rid, .const_unit, ty, 0u64, span, inst),
+            .lit_bool(b) => self.emit_inline(rid, .const_int, ty, b.select(1u64, 0u64), span, inst),
+            .lit_char(c) => self.emit_inline(rid, .const_int, ty, c.as(u64), span, inst),
+            .lit_i64(
+                v,
+            ) =>
+                self
+                    .emit_inline(
+                        rid,
+                        .const_int,
+                        ty,
+                        canonicalize_const_int(ty.term(), v'bitvec.as(u64)),
+                        span,
+                        inst,
+                    ),
+            .lit_u64(
+                v,
+            ) => self.emit_inline(rid, .const_int, ty, canonicalize_const_int(ty.term(), v), span, inst),
+            .lit_f16(b)
+            or .lit_bf16(b)
+            or .lit_f32(b)
+            or .lit_f64(b) => self.emit_inline(rid, .const_float, ty, b, span, inst),
+            .lit_str(sym) => self.emit_const_str(rid, sym, ty, span, inst),
+            .lit_sym(sym) => self.emit_inline(rid, .const_sym, ty, sym.raw_u32().as(u64), span, inst),
+            .lit_term(term) => self.lower_lit_term(rid, term, ty, span, inst)!,
+            .fn_ref(decl) => self.lower_fn_ref(rid, decl, ty, span, inst),
+            .static_addr(decl) => self.lower_static_addr(rid, decl, ty, span, inst),
+            .const_addr(ca) => self.lower_const_addr(rid, ca, ty, span, inst)!,
+            .optional_absent => self.lower_optional_absent(rid, ty, span, inst)!,
+            .optional_present(inner) => self.lower_optional_present(rid, inner, ty, span, inst)!,
+            .local(lidx) => self.lower_local_read(rid, lidx, ty, span, inst),
+            .let_local(st) or .assign_local(st) => self.lower_local_write(rid, st, ty, span, inst)!,
+            .assign_place(st) => self.lower_assign_place(rid, st, span, inst)!,
+            .let_pattern(pb) => self.lower_let_pattern(rid, pb, ty, span, inst)!,
+            .block(
+                blk,
+            ) => self.lower_stmt_sequence(rid, blk.statements, 0usize, blk.has_result, ty, span, inst)!,
+            .discard(inner) => {
+                let _ = self.lower_inst(rid, inner)!;
+                self.emit_const_unit(rid, span)
+            },
+            .unsafe_scope(inner) => self.lower_inst(rid, inner)!,
+            .if_op(br) => self.lower_if_expr(rid, br, ty, span, inst)!,
+            .match_op(sw) => self.lower_match_expr(rid, sw, ty, span, inst)!,
+            .loop_op(cycle) => self.lower_loop_expr(rid, cycle, ty, span, inst)!,
+            .break_op(lv) => self.lower_break_expr(rid, lv, ty, span, inst)!,
+            .continue_op(label) => self.lower_continue_expr(rid, label, ty, span, inst),
+            .return_op(maybe_val) => self.lower_return_expr(rid, maybe_val, span, inst)!,
+            .call_direct(c) => self.lower_call_direct(rid, c, ty, span, inst)!,
+            .call_indirect(ind) => self.lower_call_indirect(rid, ind, ty, span, inst)!,
+            .intrinsic(call) => self.lower_intrinsic(rid, inst, call, ty, span)!,
+            .dyn_call(dc) => self.lower_dyn_call(rid, dc, ty, span, inst)!,
+            .dyn_cast(dc) => self.lower_dyn_cast(rid, dc, ty, span, inst)!,
+            .int_neg(src) => {
+                let vin = [self.lower_inst(rid, src)!];
+                let neg =
+                    self
+                        .emit_pure_packet(
+                            rid,
+                            .int_unary,
+                            ty,
+                            vin.as_slice(),
+                            Slice<u32>.empty(),
+                            span,
+                            inst,
+                        );
+                self.emit_canonicalize_int(rid, neg, ty, span, inst)
+            },
+            .int_binary(b) => self.lower_int_binary(rid, b, ty, span, inst)!,
+            .float_neg(src) => {
+                let vin = [self.lower_inst(rid, src)!];
+                self.emit_pure_packet(rid, .float_unary, ty, vin.as_slice(), Slice<u32>.empty(), span, inst)
+            },
+            .float_binary(b) => self.lower_float_binary(rid, b, ty, span, inst)!,
+            .scalar_cmp(b) => self.lower_scalar_cmp(rid, b, ty, span, inst)!,
+            .bit_eq(b) => self.lower_bit_eq(rid, b, ty, span, inst)!,
+            .logical_not(src) => {
+                let vin = [self.lower_inst(rid, src)!];
+                let aux = [0u32];
+                self.emit_pure_packet(rid, .bool_logic, ty, vin.as_slice(), aux.as_slice(), span, inst)
+            },
+            .and_op(b) => self.lower_bool_binop(rid, b, 1u32, ty, span, inst)!,
+            .or_op(b) => self.lower_bool_binop(rid, b, 2u32, ty, span, inst)!,
+            .unary_conv(cv) => self.lower_unary_conv(rid, cv, ty, span, inst)!,
+            .bit_slice(bs) => self.lower_bit_slice(rid, bs, ty, span, inst)!,
+            .bit_concat(b) => self.lower_bit_concat(rid, b, ty, span, inst)!,
+            .bit_index(b) => self.lower_bit_index(rid, b, ty, span, inst)!,
+            .bit_window(bw) => self.lower_bit_window(rid, bw, ty, span, inst)!,
+            .bit_assign(bs) or .bit_update(bs) => self.lower_bit_assign(rid, bs, ty, span, inst)!,
+            .bit_write_ptr(bw) => self.lower_bit_write_ptr(rid, bw, span, inst)!,
+            .address_of(target) => self.lower_address_of(rid, target, span, inst)!,
+            .read_ptr(ptr_inst) => {
+                let ptr_v = self.lower_inst(rid, ptr_inst)!;
+                self.emit_mem_load(rid, ptr_v, 0i32, ty, false, span, inst)
+            },
+            .write_ptr(b) => {
+                let ptr_v = self.lower_inst(rid, b.left)!;
+                let val = self.lower_inst(rid, b.right)!;
+                let vty = u.ty_of(b.right).unwrap_or(self.ty_u64.*);
+                self.emit_mem_store(rid, ptr_v, val, vty, 0i32, false, span, inst);
+                self.emit_const_unit(rid, span)
+            },
+            .ptr_field(proj) or .ptr_anon_field(proj) => self.lower_ptr_field(rid, proj, ty, span, inst)!,
+            .ptr_elem(b) => self.lower_ptr_elem(rid, b, ty, span, inst)!,
+            .field(proj) or .anon_field(proj) => self.lower_field_proj(rid, proj, ty, span, inst)!,
+            .tuple_value(
+                items,
+            ) =>
+                self
+                    .lower_flat_aggregate(
+                        rid,
+                        items,
+                        .tuple_make,
+                        Slice<u32>.empty(),
+                        false,
+                        ty,
+                        span,
+                        inst,
+                    )!,
+            .array_value(
+                items,
+            ) =>
+                self
+                    .lower_flat_aggregate(
+                        rid,
+                        items,
+                        .array_make,
+                        Slice<u32>.empty(),
+                        true,
+                        ty,
+                        span,
+                        inst,
+                    )!,
+            .record_value(c) => self.lower_record_value(rid, c, ty, span, inst)!,
+            .anon_record(ops) => self.lower_anon_record(rid, ops, ty, span, inst)!,
+            .variant_unit(c) or .variant_value(c) => self.lower_variant_value(rid, c, ty, span, inst)!,
+            .union_init(c) => self.lower_union_init(rid, c, ty, span, inst)!,
+            .enum_variant_index(src) => self.lower_enum_variant_index(rid, src, ty, span, inst)!,
+            .closure(cl) => self.lower_closure(rid, cl, ty, span, inst)!,
+            .error_wrap(ew) => self.lower_error_wrap(rid, ew, ty, span, inst)!,
+            .error_elim(ec) => self.lower_error_elim(rid, ec, ty, span, inst)!,
+            .effect_computation(h) => self.lower_inst(rid, h.computation)!,
+            .effect_run(h) => self.lower_effect_run(rid, h, ty, span, inst)!,
+            .effect_handle(h) => self.lower_effect_handle(rid, h, ty, span, inst)!,
+            .effect_request(er) => self.lower_effect_request(rid, er, ty, span, inst)!,
+            .effect_resume(arg) => self.lower_effect_resume(rid, arg, ty, span, inst)!,
+            .cleanup_scope(cl) => self.lower_cleanup_scope(rid, cl, span, inst)!,
+            .drop_call(ds) or .drop_trait_object(ds) => self.lower_drop_call(rid, ds, span, inst)!,
+            .drop_call_ptr(td) => self.lower_drop_call_ptr(rid, td, span, inst)!,
+            .runtime_check(chk) => self.lower_runtime_check(rid, chk, span, inst)!,
+            .abort_oom => self.lower_abort_oom(rid, ty, span, inst)!,
+            .invalid => return error DriverErr.CompilationFailed,
+        }
+    }
+}

@@ -55,8 +55,8 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    var a_ptr = a.ptr();
-    var b_ptr = b.ptr();
+    var a_ptr = unsafe { a.ptr() };
+    var b_ptr = unsafe { b.ptr() };
     let (prefix, n0, m0) = trim_common_bounds(a_ptr, a.len(), b_ptr, b.len());
     if n0 == 0 {
         return m0;
@@ -152,8 +152,8 @@ where
     if m == 0 {
         return n;
     }
-    let a_ptr = a.ptr();
-    let b_ptr = b.ptr();
+    let a_ptr = unsafe { a.ptr() };
+    let b_ptr = unsafe { b.ptr() };
 
     let max_dist = n + m;
     let rows = n + 2;
@@ -281,8 +281,8 @@ where
     if n == 0 or m == 0 {
         return 0.0;
     }
-    let a_ptr = a.ptr();
-    let b_ptr = b.ptr();
+    let a_ptr = unsafe { a.ptr() };
+    let b_ptr = unsafe { b.ptr() };
     let max_len = max2(n, m);
     let match_dist = if max_len >= 2 { max_len / 2 - 1 } else { 0usize }
 
@@ -367,8 +367,8 @@ where
     quote alloc: lift *A,
 {
     let jaro = jaro_similarity_raw<A, alloc>(a, b)!;
-    let a_ptr = a.ptr();
-    let b_ptr = b.ptr();
+    let a_ptr = unsafe { a.ptr() };
+    let b_ptr = unsafe { b.ptr() };
     let max_prefix = min3(4, a.len(), b.len());
     var prefix_len: usize = 0;
     while prefix_len < max_prefix {
@@ -418,8 +418,8 @@ where
     if a_len == 0 or b_len == 0 {
         return 0;
     }
-    var a_ptr = a.ptr();
-    var b_ptr = b.ptr();
+    var a_ptr = unsafe { a.ptr() };
+    var b_ptr = unsafe { b.ptr() };
     let (prefix, n0, m0) = trim_common_bounds(a_ptr, a_len, b_ptr, b_len);
     let common = a_len - n0;
     if n0 == 0 or m0 == 0 {

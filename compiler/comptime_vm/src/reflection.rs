@@ -302,6 +302,15 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
         (hdr.align_override > 0).then_some(u64::from(hdr.align_override))
     }
 
+    fn field_alignment(&mut self, decl: DeclId, index: u32) -> Option<u64> {
+        if is_staged_decl(decl) {
+            return None;
+        }
+        let _ = self.host.ensure_nominal_header(decl).ok()?;
+        let fcu = self.host.fcu()?;
+        fcu.decls.field_alignment(&fcu.pool, decl, index)
+    }
+
     fn nominal_kind(&mut self, decl: DeclId) -> Option<NominalKind> {
         if is_staged_decl(decl) {
             let nom = self.staged.lookup_nominal(decl)?;

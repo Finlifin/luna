@@ -1,7 +1,7 @@
 # Issue 0102: Container-Write Provenance Propagation Ignores `Param`/`GlobalStatic` Targets and Non-Zero `dst_slot` → 3-Line 100%-Safe `Vec`/`HashMap`/`VecDeque` Stack & Heap UAF
 
 - **Severity**: Sev-0 (Trivial 3-Line 100%-Safe Stack UAF & Heap UAF Across All Standard Library Containers)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Open — deferred to HO-DOSL container-write provenance (DR-0011); not fixed on `dev@f165f6d4`. Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:6041-6082` (container-write provenance propagation loop)
 - **Formal Z3 Proof**: `tmp/formals/deep-audit/round-84a05d05/verify_w14_soundness.py` (`0102A-buggy` SAT, `0102B-buggy` SAT, `0102-fixed` UNSAT)

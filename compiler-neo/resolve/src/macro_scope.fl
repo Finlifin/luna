@@ -47,7 +47,7 @@ struct MacroScope {
 
 impl MacroScope {
     fn new(
-        strings: *StringPool<>,
+        strings: *StringPool,
         providers: *MacroRegistry,
         package: *PackageSources,
         caller: FileId,

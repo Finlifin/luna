@@ -26,7 +26,7 @@ fn level(cfg: *CodegenConfig, major: u32) -> !LlvmErr str {
     }
 }
 
-fn triple(target: TargetSpec) -> !LlvmErr String<> {
+fn triple(target: TargetSpec) -> !LlvmErr String {
     let arch = target.arch match {
         .x86_64 => "x86_64",
         .x86 => "i686",
@@ -105,6 +105,8 @@ fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr
             let obj = machine.emit(module.ref)!;
             bytes.extend_from_slice(obj.bytes());
         },
+
+        _ => return error LlvmErr.Unsupported,
     }
     bytes
 }

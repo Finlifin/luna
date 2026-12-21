@@ -1,0 +1,736 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_reachability_soundness_e2e.rs",
+  "group": "soundness_fcu",
+  "cases": [
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0020_error_payload_reachability_and_escape_matrix::e20_ctrl_ok_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum DummyErr { Boom }\nfn escape() -> !DummyErr *i32 {\n    let x = 42i32;\n    x.ref\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0020_error_payload_reachability_and_escape_matrix::e20_a_single_err_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum PtrErr { Leaked(*i32) }\nfn escape() -> !PtrErr i32 {\n    let x = 42i32;\n    error PtrErr.Leaked(x.ref)\n}\nfn main() -> i32 {\n    escape()! { .Leaked(p) => p.* }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0020_error_payload_reachability_and_escape_matrix::e20_return_err_wrap_struct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Wrap { p: *i32 }\nenum WrapErr { Bad(Wrap) }\nfn escape() -> !WrapErr i32 {\n    let x = 42i32;\n    return error WrapErr.Bad(Wrap { p: x.ref });\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0020_error_payload_reachability_and_escape_matrix::e20_multi_err_row",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum OtherErr { Empty }\nenum PtrErr { Leaked(*i32) }\nfn escape(flag: bool) -> ![OtherErr, PtrErr] i32 {\n    let x = 42i32;\n    if flag {\n        error OtherErr.Empty\n    } else {\n        error PtrErr.Leaked(x.ref)\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0020_error_payload_reachability_and_escape_matrix::e20_bang_propagate",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum PtrErr { Leaked(*i32) }\nfn id_err(r: !PtrErr i32) -> !PtrErr i32 { r }\nfn escape() -> !PtrErr i32 {\n    let x = 42i32;\n    let r: !PtrErr i32 = error PtrErr.Leaked(x.ref);\n    id_err(r)!\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0020_error_payload_reachability_and_escape_matrix::e20_closure_err_payload",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum CbErr { Bad(%{p: *i32} fn() -> i32) }\nfn escape() -> !CbErr i32 {\n    let x = 42i32;\n    let p = x.ref;\n    error CbErr.Bad(|| p.*)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0020_error_payload_reachability_and_escape_matrix::e20_b_dropped_local_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\nimpl Drop for Boxed { fn drop(*self) { self.v.* = 99i32; } }\nenum PtrErr { Leaked(*Boxed) }\nfn escape() -> !PtrErr i32 {\n    let b = Boxed { v: 7i32 };\n    error PtrErr.Leaked(b.ref)\n}\nfn main() -> i32 {\n    escape()! { .Leaked(p) => p.*.v }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0020_error_payload_reachability_and_escape_matrix::e20_pub_str_err_e7304",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum StrErr { Bad(str) }\npub fn fail_view(a: str) -> !StrErr i32 {\n    error StrErr.Bad(a)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7304"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0020_error_payload_reachability_and_escape_matrix::e20_c_pub_ptr_err_e7304",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\nimpl Drop for Boxed { fn drop(*self) { self.v.* = 99i32; } }\nenum PtrErr { Bad(*Boxed) }\npub fn fail_with(p: *Boxed) -> !PtrErr i32 {\n    error PtrErr.Bad(p)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7304"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0020_error_payload_reachability_and_escape_matrix::e20_c_declared_reach_caller_uaf_e7302",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\nimpl Drop for Boxed { fn drop(*self) { self.v.* = 99i32; } }\nenum PtrErr { Bad(*Boxed) }\npub fn fail_with(p: *Boxed) -> &p !PtrErr i32 {\n    error PtrErr.Bad(p)\n}\nfn main() -> i32 {\n    var init = Boxed { v: 1i32 };\n    var leaked: *Boxed = init.ref;\n    do {\n        let b = Boxed { v: 7i32 };\n        let _ = fail_with(b.ref)! {\n            .Bad(q) => {\n                leaked = q;\n                0i32\n            },\n        };\n    };\n    leaked.*.v\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "E7304"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0020_error_payload_reachability_and_escape_matrix::e20_positive_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\nenum CodeErr { Bad(i32) }\nenum PtrErr { Bad(*Boxed) }\n\npub fn fail_code(p: *Boxed) -> !CodeErr i32 {\n    error CodeErr.Bad(p.*.v)\n}\n\npub fn fail_with(p: *Boxed) -> &p !PtrErr i32 {\n    error PtrErr.Bad(p)\n}\n\npub fn handle_to_i32(p: *Boxed) -> i32 {\n    fail_with(p)! { .Bad(_) => 10i32 }\n}\n\npub fn handle_to_scalar_result(p: *Boxed) -> !PtrErr i32 {\n    fail_with(p) match {\n        ok! => ok,\n        error .Bad(_) => 10i32,\n    }\n}\n\nfn main() -> i32 {\n    let b = Boxed { v: 7i32 };\n    let a = fail_code(b.ref)! { .Bad(code) => code };\n    let c = fail_with(b.ref)! { .Bad(q) => q.*.v };\n    let d = handle_to_i32(b.ref);\n    let e = handle_to_scalar_result(b.ref)! { .Bad(_) => 0i32 };\n    if a == 7i32 and c == 7i32 and d == 10i32 and e == 10i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_ctrl_raw_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 {\n    let p = do { let x = 42i32; x.ref };\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_ctrl_dyn_trait",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Reading { fn read(*self) -> i32; }\nstruct Gauge { v: i32 }\nimpl Reading for Gauge { fn read(*self) -> i32 { self.v.* } }\nfn main() -> i32 {\n    let r = do {\n        let l = Gauge { v: 42i32 };\n        l.ref.dyn(Reading)\n    };\n    r.read()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_ctrl_direct_closure_ret",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn make_cb() -> %{p: *i32} fn() -> i32 {\n    let local = 42i32;\n    let p = local.ref;\n    || p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_ctrl_arg_closure",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\nimpl Drop for Boxed { fn drop(*self) { self.v.* = 99i32; } }\nfn run_cb(cb: %c fn() -> i32) -> i32 where c: Type.vars.Closure { cb() }\nfn main() -> i32 {\n    let f = do {\n        let local = Boxed { v: 7i32 };\n        let p = local.ref;\n        || p.*.v\n    };\n    run_cb(f)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_ctrl_direct_enum_layout",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum Val { num(i32), pair(Tuple<i64, i64>) }\nfn main() -> i32 {\n    var v = Val.num(42i32);\n    let p: *i32 = v match {\n        .num(n) => n.ref,\n        .pair(_) => return 0i32,\n    };\n    v = Val.pair((1i64, 2i64));\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_a_do_block_closure_call",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\nimpl Drop for Boxed { fn drop(*self) { self.v.* = 99i32; } }\nfn main() -> i32 {\n    let f = do {\n        let local = Boxed { v: 7i32 };\n        let p = local.ref;\n        || p.*.v\n    };\n    f()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_do_block_i32_ptr_capture",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 {\n    let f = do {\n        let local = 7i32;\n        let p = local.ref;\n        || p.*\n    };\n    f()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_if_branch_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\nimpl Drop for Boxed { fn drop(*self) { self.v.* = 99i32; } }\nfn main() -> i32 {\n    let outer = Boxed { v: 1i32 };\n    let op = outer.ref;\n    let f = if true {\n        let local = Boxed { v: 7i32 };\n        let p = local.ref;\n        || p.*.v\n    } else {\n        || op.*.v\n    };\n    f()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_var_reassign_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\nimpl Drop for Boxed { fn drop(*self) { self.v.* = 99i32; } }\nfn main() -> i32 {\n    let outer = Boxed { v: 1i32 };\n    let op = outer.ref;\n    var f = || op.*.v;\n    do {\n        let dead = Boxed { v: 7i32 };\n        let dp = dead.ref;\n        f = || dp.*.v;\n    };\n    f()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_b_enum_overwrite_closure_call",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum Val { num(i32), pair(Tuple<i64, i64>) }\nfn main() -> i32 {\n    var v = Val.num(42i32);\n    let p: *i32 = v match {\n        .num(n) => n.ref,\n        .pair(_) => return 0i32,\n    };\n    let f = || p.*;\n    v = Val.pair((1i64, 2i64));\n    f()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_c_struct_wrap_closure_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Wrap { f: %{p: *i32} fn() -> i32 }\nfn make_wrap() -> Wrap {\n    let local = 42i32;\n    let p = local.ref;\n    Wrap { f: || p.* }\n}\nfn main() -> i32 {\n    let w = make_wrap();\n    (w.f)()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_enum_wrap_closure_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum Wrap { cb(%{p: *i32} fn() -> i32) }\nfn make_wrap() -> Wrap {\n    let local = 42i32;\n    let p = local.ref;\n    Wrap.cb(|| p.*)\n}\nfn main() -> i32 {\n    make_wrap() match {\n        .cb(f) => f(),\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_uncalled_closure_drop_deref",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Observer { p: *i32 }\nimpl Drop for Observer {\n    fn drop(*self) {\n        let _ = self.p.*.*;\n    }\n}\nfn main() -> i32 {\n    let _f = do {\n        let x = 42i32;\n        let obs = Observer { p: x.ref };\n        || obs.p.*\n    };\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_positive_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "fn run_cb(cb: %c fn() -> i32) -> i32\nwhere\n    c: Type.vars.Closure,\n{\n    cb()\n}\n\nfn main() -> i32 {\n    let f = do {\n        let local = 7i32;\n        || local\n    };\n    let f_ref_own = do {\n        let local = 7i32;\n        || local.ref.*\n    };\n    let live = 28i32;\n    let lp = live.ref;\n    let g = || lp.*;\n    let total = run_cb(f) + run_cb(f_ref_own) + g();\n    if total == 42i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_reachability_soundness_e2e::issue_0021_closure_callee_deps_and_compound_escape_matrix::c21_once_with_check_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "use std.prelude.*;\nfn main() -> i32 {\n    let x = 42i32;\n    var it = builtin.once_with(|| x);\n    it.next() match {\n        v? => v,\n        null => 0i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

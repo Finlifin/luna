@@ -1,0 +1,407 @@
+{-
+    `luna_flow_ir.display` — 纯 Lisp 风格 S-expression `Display` 上下文适配器（`AGENTS.md` §5）。
+
+    核心不变量：
+    - 全部括号严格平衡，原子不含 C 风格括号后缀（例如 `(s1 (mem_disjoint 0))`）；
+    - 字符串与符号经 `write_sexpr_str` 完整转义（`"`、`\`、`\n`、`\r`、`\t` 及控制字节）；
+    - 类型输出经 `pool.content_hash` 归一化，绝不泄漏进程局部 `TermId` lane 或内存地址。
+-}
+use builtin.fmt.{ByteWriter, Display}
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use luna_base.{StringPool, str_as_bytes}
+use luna_pool.SemanticPool;
+use ops.{FlowOpKind, StateChainKind, purity_name}
+use std.mem.Allocator;
+use std.prelude.*;
+
+fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+pub fn write_sexpr_str(output: *W, text: str) -> !W.Err void where W :- ByteWriter {
+    output.write_str("\"")!;
+    let bytes = str_as_bytes(text);
+    for i in 0usize..bytes.len() {
+        let b = bytes[i].*;
+        b match {
+            34u8 => output.write_str("\\\"")!,
+            92u8 => output.write_str("\\\\")!,
+            10u8 => output.write_str("\\n")!,
+            13u8 => output.write_str("\\r")!,
+            9u8 => output.write_str("\\t")!,
+            32u8..=126u8 => output.write_byte(b)!,
+            _ => {
+                output.write_str("\\x")!;
+                output.write_byte(hex_nibble(b / 16u8))!;
+                output.write_byte(hex_nibble(b % 16u8))!;
+            },
+        }
+    }
+    output.write_str("\"")
+}
+
+fn write_indent(output: *W, spaces: usize) -> !W.Err void where W :- ByteWriter {
+    for _ in 0usize..spaces {
+        output.write_str(" ")!;
+    }
+}
+
+fn write_val_atom(output: *W, val: FlowValId) -> !W.Err void where W :- ByteWriter {
+    let prefix = if val.is_region_arg() { "a" } else { "v" }
+    let text = std.fmt.format("{}{}", prefix, val.slot_index());
+    output.write_str(text.as_str())
+}
+
+fn write_state_chain_entry(
+    output: *W,
+    id: StateChainId,
+    kind: StateChainKind,
+) -> !W.Err void where W :- ByteWriter {
+    let prefix = std.fmt.format("(s{} ", id.index());
+    output.write_str(prefix.as_str())!;
+    kind match {
+        .system_io => output.write_str("system_io")!,
+        .volatile_mmio => output.write_str("volatile_mmio")!,
+        .mem_disjoint(slot) => {
+            let s = std.fmt.format("(mem_disjoint {})", slot);
+            output.write_str(s.as_str())!;
+        },
+        .effect_token(eff) => {
+            let s = std.fmt.format("(effect_token {})", eff);
+            output.write_str(s.as_str())!;
+        },
+        .unwind_drop_state => output.write_str("unwind_drop_state")!,
+    }
+    output.write_str(")")
+}
+
+pub struct FlowDisplay {
+    pub graph: *FlowGraph,
+    pub pool: *SemanticPool,
+    pub strings: *StringPool,
+}
+
+impl Display for FlowDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        write_flow_graph_sexpr(self.graph.*, self.pool.*, self.strings.*, output)
+    }
+}
+
+pub fn write_flow_graph_sexpr(
+    graph: *FlowGraph,
+    pool: *SemanticPool,
+    strings: *StringPool,
+    output: *W,
+) -> !W.Err void where W :- ByteWriter {
+    output.write_str("(flow-graph (symbol ")!;
+    let name = strings.get(graph.symbol.*).unwrap_or("");
+    write_sexpr_str(output, name)!;
+    let head =
+        std
+            .fmt
+            .format(
+                ") (decl {}) (chains {})",
+                graph.physical_key.decl.*.raw_u32(),
+                graph.state_chain_count(),
+            );
+    output.write_str(head.as_str())!;
+    if graph.root_region.* is root? do {
+        write_region_sexpr(graph, pool, root, 2usize, output, 0usize)!;
+    }
+    output.write_str(")")
+}
+
+fn write_region_sexpr(
+    graph: *FlowGraph,
+    pool: *SemanticPool,
+    rid: FlowRegionId,
+    indent: usize,
+    output: *W,
+    depth: usize,
+) -> !W.Err void where W :- ByteWriter {
+    return while depth > 64usize;
+    let row? = graph.region_row(rid) else { return; }
+    output.write_str("\n")!;
+    write_indent(output, indent)!;
+    let rhead =
+        std
+            .fmt
+            .format(
+                "(region r{} (kind {}) (purity {})",
+                rid.index(),
+                row.kind.name(),
+                purity_name(row.purity_bound),
+            );
+    output.write_str(rhead.as_str())!;
+
+    if not row.args.is_empty() {
+        output.write_str("\n")!;
+        write_indent(output, indent + 2usize)!;
+        output.write_str("(args")!;
+        for i in 0usize..row.args.len_usize() {
+            if graph.extra_word(row.args.start_usize() + i) is w? do {
+                if FlowValId.new(w) is vid? do {
+                    output.write_str(" ")!;
+                    write_val_atom(output, vid)!;
+                }
+            }
+        }
+        output.write_str(")")!;
+    }
+
+    if not row.state_in.is_empty() {
+        output.write_str("\n")!;
+        write_indent(output, indent + 2usize)!;
+        output.write_str("(state-in")!;
+        for i in 0usize..row.state_in.len_usize() {
+            if graph.extra_word(row.state_in.start_usize() + i) is w? do {
+                if StateChainId.new(w) is sid? do {
+                    let kind = graph.state_chain_kind(sid).unwrap_or(StateChainKind.system_io);
+                    output.write_str(" ")!;
+                    write_state_chain_entry(output, sid, kind)!;
+                }
+            }
+        }
+        output.write_str(")")!;
+    }
+
+    output.write_str("\n")!;
+    write_indent(output, indent + 2usize)!;
+    output.write_str("(nodes")!;
+    for i in 0usize..row.nodes.len_usize() {
+        if graph.extra_word(row.nodes.start_usize() + i) is w? do {
+            if FlowNodeId.new(w) is nid? do {
+                write_node_sexpr(graph, pool, nid, indent + 4usize, output, depth + 1usize)!;
+            }
+        }
+    }
+    output.write_str(")")!;
+
+    if not row.results.is_empty() {
+        output.write_str("\n")!;
+        write_indent(output, indent + 2usize)!;
+        output.write_str("(results")!;
+        for i in 0usize..row.results.len_usize() {
+            if graph.extra_word(row.results.start_usize() + i) is w? do {
+                if FlowValId.new(w) is vid? do {
+                    output.write_str(" ")!;
+                    write_val_atom(output, vid)!;
+                }
+            }
+        }
+        output.write_str(")")!;
+    }
+
+    if not row.state_out.is_empty() {
+        output.write_str("\n")!;
+        write_indent(output, indent + 2usize)!;
+        output.write_str("(state-out")!;
+        for i in 0usize..row.state_out.len_usize() {
+            if graph.extra_word(row.state_out.start_usize() + i) is w? do {
+                if StateChainId.new(w) is sid? do {
+                    let s = std.fmt.format(" s{}", sid.index());
+                    output.write_str(s.as_str())!;
+                }
+            }
+        }
+        output.write_str(")")!;
+    }
+
+    output.write_str(")")
+}
+
+fn write_node_sexpr(
+    graph: *FlowGraph,
+    pool: *SemanticPool,
+    nid: FlowNodeId,
+    indent: usize,
+    output: *W,
+    depth: usize,
+) -> !W.Err void where W :- ByteWriter {
+    let hot? = graph.hot_row(nid) else { return; }
+    return while hot.flags.is_dead;
+    output.write_str("\n")!;
+    write_indent(output, indent)!;
+    let ty_hash = pool.content_hash(hot.result_ty.term());
+    let head =
+        std
+            .fmt
+            .format(
+                "(n{} (op {}) (purity {}) (ty {})",
+                nid.index(),
+                hot.op.name(),
+                purity_name(hot.flags.purity()),
+                ty_hash,
+            );
+    output.write_str(head.as_str())!;
+    if hot.flags.is_cold {
+        output.write_str(" (cold true)")!;
+    }
+    if hot.flags.is_volatile {
+        output.write_str(" (volatile true)")!;
+    }
+    if hot.op.code() == FlowOpKind.dialect_ext.code() {
+        if graph.cold_row(nid) is cold? do {
+            if cold.dialect_op is dop? do {
+                let dstr = std.fmt.format(" (dialect {} {})", dop.dialect_u16(), dop.opcode_u16());
+                output.write_str(dstr.as_str())!;
+            }
+        }
+    }
+    if hot.flags.is_packet {
+        if graph.decode_packet(nid) is pkt? do {
+            if not pkt.val_in.is_empty() {
+                output.write_str(" (in")!;
+                for j in 0usize..pkt.val_in.len_usize() {
+                    if graph.packet_val_in(pkt, j) is vid? do {
+                        output.write_str(" ")!;
+                        write_val_atom(output, vid)!;
+                    }
+                }
+                output.write_str(")")!;
+            }
+            if not pkt.state_in.is_empty() {
+                output.write_str(" (sin")!;
+                for j in 0usize..pkt.state_in.len_usize() {
+                    if graph.packet_state_in(pkt, j) is sid? do {
+                        let s = std.fmt.format(" s{}", sid.index());
+                        output.write_str(s.as_str())!;
+                    }
+                }
+                output.write_str(")")!;
+            }
+            if not pkt.state_out.is_empty() {
+                output.write_str(" (sout")!;
+                for j in 0usize..pkt.state_out.len_usize() {
+                    if graph.packet_state_out(pkt, j) is sid? do {
+                        let s = std.fmt.format(" s{}", sid.index());
+                        output.write_str(s.as_str())!;
+                    }
+                }
+                output.write_str(")")!;
+            }
+            if hot.op.is_structural() {
+                if hot.op.code() == FlowOpKind.gamma_switch.code() {
+                    -- #212 §1 canonical gamma_switch header: [num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]
+                    if pkt.aux.len_usize() >= 2usize {
+                        let num_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                        let def_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                        for ci in 0usize..num_cases {
+                            let tag_idx = 2usize + 2usize * ci;
+                            let arm_idx = tag_idx + 1usize;
+                            break while arm_idx >= pkt.aux.len_usize();
+                            let tag_v = graph.packet_aux(pkt, tag_idx).unwrap_or(0u32);
+                            let arm_raw = graph.packet_aux(pkt, arm_idx).unwrap_or(0u32);
+                            if FlowRegionId.new(arm_raw) is child_r? do {
+                                if graph.region_row(child_r) is child_row? do {
+                                    if child_row.owner_node is owner? do {
+                                        if owner.raw_u32() == nid.raw_u32() {
+                                            output.write_str("\n")!;
+                                            write_indent(output, indent + 2usize)!;
+                                            let c_hdr = std.fmt.format("(case {}", tag_v);
+                                            output.write_str(c_hdr.as_str())!;
+                                            write_region_sexpr(
+                                                graph,
+                                                pool,
+                                                child_r,
+                                                indent + 4usize,
+                                                output,
+                                                depth + 1usize,
+                                            )!;
+                                            output.write_str(")")!;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if def_raw != 0u32 {
+                            if FlowRegionId.new(def_raw) is def_r? do {
+                                if graph.region_row(def_r) is def_row? do {
+                                    if def_row.owner_node is owner? do {
+                                        if owner.raw_u32() == nid.raw_u32() {
+                                            output.write_str("\n")!;
+                                            write_indent(output, indent + 2usize)!;
+                                            output.write_str("(default")!;
+                                            write_region_sexpr(
+                                                graph,
+                                                pool,
+                                                def_r,
+                                                indent + 4usize,
+                                                output,
+                                                depth + 1usize,
+                                            )!;
+                                            output.write_str(")")!;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    -- 仅对由当前结构节点拥有的子区域槽位递归（核验 rrow.owner_node == nid）
+                    let max_reg_aux = hot.op match {
+                        .gamma_branch => 2usize,
+                        .handle_scope => pkt.aux.len_usize(),
+                        _ => 1usize,
+                    }
+                    let limit = if max_reg_aux < pkt.aux.len_usize() {
+                        max_reg_aux
+                    } else {
+                        pkt.aux.len_usize()
+                    }
+                    for j in 0usize..limit {
+                        if graph.packet_aux(pkt, j) is raw_r? do {
+                            if FlowRegionId.new(raw_r) is child_r? do {
+                                if graph.region_row(child_r) is child_row? do {
+                                    if child_row.owner_node is owner? do {
+                                        if owner.raw_u32() == nid.raw_u32() {
+                                            write_region_sexpr(
+                                                graph,
+                                                pool,
+                                                child_r,
+                                                indent + 2usize,
+                                                output,
+                                                depth + 1usize,
+                                            )!;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let val_s = std.fmt.format(" (val {})", hot.data);
+        output.write_str(val_s.as_str())!;
+    }
+    output.write_str(")")
+}
+
+pub fn dump_flow_graph(graph: *FlowGraph, pool: *SemanticPool, strings: *StringPool) -> String {
+    var out = String.new();
+    let _ = write_flow_graph_sexpr(graph, pool, strings, out.ref);
+    out
+}
+
+impl:sexpr FlowGraph<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn dump_sexpr_summary(*self) -> String {
+        std
+            .fmt
+            .format(
+                "(flow-summary (decl {}) (nodes {}) (regions {}) (chains {}) (epoch {}))",
+                self.physical_key.decl.*.raw_u32(),
+                self.node_count(),
+                self.region_count(),
+                self.state_chain_count(),
+                self.epoch.*,
+            )
+    }
+}

@@ -229,15 +229,25 @@ where
         deliver_alloc<alloc>(self.try_insert(value))
     }
 
-    -- O(1) in-place access/mutation via closure (works for both Copy and non-Copy Drop values!).
+    -- Live generation only. Structural mutation invalidates the returned view.
+    pub fn get_ref(*self, key: SlotKey) -> &self.buffer() ?*V
+    where
+        outcomes read(self) and system(),
+    {
+        let dense_idx? = self.dense_index_of(key) else { return null; }
+        let entry? = self.entries.get_ref(dense_idx) else { return null; }
+        entry.value_ptr()
+    }
+
     pub fn with_ref(*self, key: SlotKey, f: %c fn(*V) -> R) -> ?R
     where
         R,
         c: Type.vars.Closure,
-        outcomes modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        outcomes
+            modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
-        let dense_idx? = self.dense_index_of(key) else { return null; }
-        f(self.entries[dense_idx].value_ptr())
+        let value? = self.get_ref(key) else { return null; }
+        f(value)
     }
 
     -- O(1) replace value for live key, returning the previous value (or null if stale/absent).
@@ -329,7 +339,9 @@ where
     pub fn for_each_ref(*self, f: %c fn(SlotKey, *V))
     where
         c: Type.vars.Closure,
-        outcomes modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        requires repeatable(f),
+        outcomes
+            modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         for i in 0usize..self.len() {
             let entry = self.entries[i];

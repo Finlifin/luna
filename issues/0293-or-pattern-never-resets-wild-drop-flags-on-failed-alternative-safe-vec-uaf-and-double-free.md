@@ -1,7 +1,7 @@
 # Issue 0293: `PatView::Or` Never Resets `active_wild_drops` Flags on Failed Alternative — 100%-Safe Live `Vec<u64>` Use-After-Free (`O0/O2=99`) and Double-Drop / Double-Free (`O0/O2=21`)
 
 - **Severity**: **Sev-0** (100%-safe deterministic heap Use-After-Free & double-free on `std.collections.Vec<u64>` and arbitrary `Drop` values at BOTH `-O0` and `-O2`)
-- **Status**: `Open` (reproduced on `luna-s1-astra2` / `dev@f5b1ca64`, `--sysroot library-s1-astra2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: `Open` (reproduced on `luna-s1-astra2` / `dev@f5b1ca64`, `--sysroot library-s1-astra2`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs:6180-6280` (`IirInstView::Match` allocates one shared `arm_wild_list` across all alternatives of a `PatView::Or` arm)
   - `compiler/fcu_iir/src/llvm_emit.rs:10507-10511` (`collect_wild_drop_targets` collects wildcards from every `Or` alternative into the same arm list)

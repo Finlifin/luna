@@ -10,9 +10,9 @@ pub struct Idx where Tag {
 derive Clone, Copy, Eq, Ord, Hash, Debug for Idx<Tag> where Tag;
 
 -- Sending an integer position does not transfer or borrow a table.
-impl Send for Idx<Tag> where Tag {}
+unsafe impl Send for Idx<Tag> where Tag {}
 
-impl Sync for Idx<Tag> where Tag {}
+unsafe impl Sync for Idx<Tag> where Tag {}
 
 unsafe impl OptionCase for Idx<Tag> where Tag {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
@@ -39,9 +39,9 @@ pub struct IndexRange where Tag {
 
 derive Clone, Copy, Eq, Debug for IndexRange<Tag> where Tag;
 
-impl Send for IndexRange<Tag> where Tag {}
+unsafe impl Send for IndexRange<Tag> where Tag {}
 
-impl Sync for IndexRange<Tag> where Tag {}
+unsafe impl Sync for IndexRange<Tag> where Tag {}
 
 impl IndexRange<Tag> where Tag {
     pub pure fn new(start: usize, end: usize) -> ?Self {

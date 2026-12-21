@@ -1,7 +1,7 @@
 # Issue 0143: `CowStr.ptr(*self)` Exposes Safe Writable `*u8`, Enabling 100%-Safe UTF-8 Corruption of `CowStr.as_str()`
 
 - **Severity**: **High / Sev-0 (Safe UTF-8 Invariant Corruption & Potential `.rodata` Write `SIGSEGV`)**
-- **Status**: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
 - **Affected Subsystem**:
   - `library/std/string/cow.fl:94–96` (`CowStr.ptr(*self) -> &self.buffer() *u8`)
 

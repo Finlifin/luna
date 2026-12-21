@@ -160,7 +160,7 @@ fn next_prefix(text: str, pos: usize, prefix: Slice<u8>) -> ?usize {
     return pos while prefix.len() == 0;
 
     -- The SIMD scanner borrows both nonempty buffers for their exact lengths.
-    find_literal_simd(text.ptr(), text.len(), pos, prefix.ptr(), prefix.len())
+    find_literal_simd(unsafe { text.ptr() }, text.len(), pos, unsafe { prefix.ptr() }, prefix.len())
 }
 
 pub fn pike_search_raw(

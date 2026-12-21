@@ -1,7 +1,7 @@
 # Issue 0267: `flow_behavior` `LetPattern` Omits `walk_pattern_exprs` and Leaks Post-Guard `ArithEnv` into Unexecuted-Guard `else` Paths (Eliding `assumes` & Checked Arithmetic)
 
 - **Severity**: Sev-0 (Stale / unsound `ArithEnv` in `flow_behavior` silently eliding `assumes` and `assumes false`, plus bonus LLVM IR verifier crash on diverging `LetPattern` guards)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `cf62e913`, `b0b934dc`. Originally: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/flow_behavior.rs:3417-3432` (`ExprView::LetPattern`: omits `walk_pattern_exprs(env, pattern)` and clones `oth_env` *after* running `guard` on `env` without joining pre-guard `env`)
   - Bonus codegen bug: `compiler/fcu_iir/src/llvm_emit.rs:5534-5559` (`IirInstView::LetPattern` emits `build_cond_br(gv, ...)` without checking `if !ctx.terminated` after `emit_inst(ctx, guard)`)

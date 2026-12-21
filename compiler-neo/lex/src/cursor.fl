@@ -16,11 +16,11 @@ struct Cursor {
     previous: ?TokenKind,
     operand: bool,
 
-    impl use @comments.trivia_scan;
-    impl use @scanner.scan;
-    impl use @numbers.numeric_scan;
-    impl use @literals.literal_scan;
-    impl use @operators.punctuation_scan;
+    impl use comments.trivia_scan;
+    impl use scanner.scan;
+    impl use numbers.numeric_scan;
+    impl use literals.literal_scan;
+    impl use operators.punctuation_scan;
 }
 
 impl AsCell for Cursor {

@@ -76,7 +76,7 @@ fn run(p: *Pair) -> u8 {
 
     let globals = r#"
 static first: i32 = 1;
-static second: i32 = 2;
+static var second: i32 = 2;
 fn fetch() -> i32
 where outcomes read(.global)
 {
@@ -85,7 +85,7 @@ where outcomes read(.global)
 fn update()
 where outcomes write(.global)
 {
-    second = 42;
+    unsafe { second = 42; }
 }
 "#;
     check("global_root", globals, 0, &[]);

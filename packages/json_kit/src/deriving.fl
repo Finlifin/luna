@@ -471,11 +471,6 @@ impl DecodeSlot<T> where T {
     pub fn empty() -> Self {
         DecodeSlot<T> { present: false, value: null }
     }
-
-    pub fn filled(value: T) -> Self {
-        let opt: ?T = value;
-        DecodeSlot<T> { present: true, value: opt }
-    }
 }
 
 pub struct DecodeSkipSlot where T {}
@@ -510,10 +505,6 @@ pub pure comptime fn SlotPath(idx: Integer) -> Type {
     }
 }
 
-pub fn ok_decode_nil() -> !DeserializeErr DecodeNil {
-    DecodeNil {}
-}
-
 pub fn ok_empty_tuple() -> !DeserializeErr Tuple<> {
     let empty: Tuple<> = ();
     empty
@@ -545,21 +536,23 @@ where
     T.decode_json_raw(reader, depth, max_depth)
 }
 
-pub fn decode_tuple_slot_step(
-    prev: !DeserializeErr Tail,
-    reader: *JsonRawReader,
-    depth: usize,
-    max_depth: usize,
-    need_comma: bool,
-) -> !DeserializeErr DecodePair<DecodeSlot<Head>, Tail>
+-- The slot chain is built in reverse field order. Decode in wire order,
+-- passing the live reader and depth explicitly across the staging boundary.
+pub fn fill_tuple_slots(reader: *JsonRawReader, depth: usize, max_depth: usize, slots: *S) -> !DeserializeErr void
 where
-    Head: Type,
-    requires Head :- JsonDecode,
-    Tail: Type,
+    E: Type,
+    variant: usize,
+    S: Type,
+    requires Type.predicates.is_enum(E),
 {
-    let tail_val = prev!;
-    let head_val = decode_tuple_elem<Head>(reader, depth, max_depth, need_comma)!;
-    make_decode_pair(DecodeSlot<Head>.filled(head_val), tail_val)
+    const types = meta.reflection.enum_variant_field_types(E);
+    const count = types[variant.as(Integer)].len();
+    inline for f in 0..count {
+        const FieldType: Type = meta.enums.VariantFieldType(E, variant, f.as(usize));
+        const Path: Type = SlotPath(count - 1 - f);
+        let value = decode_tuple_elem<FieldType>(reader, depth, max_depth, f > 0)!;
+        set_slot_at<Path, FieldType>(slots, value)!;
+    }
 }
 
 pub fn decode_named_slot_step(
@@ -709,7 +702,7 @@ where
             and verification.read(.heap)
             and verification.write(.heap)
             and connect(value'cell, slot)
-            and kill(slot.value.*)
+            and kill(slot.value.*'cell)
             and kill(.heap)
             and system(),
 {
@@ -722,7 +715,7 @@ pub fn take_decode_slot(slot: *DecodeSlot<T>) -> !DeserializeErr T
 where
     T: Type,
     requires T :- JsonDecode,
-    outcomes modify(slot) and verification.read(.heap) and verification.write(.heap) and kill(slot.value.*) and kill(.heap) and system(),
+    outcomes modify(slot) and verification.read(.heap) and verification.write(.heap) and kill(slot.value.*'cell) and kill(.heap) and system(),
 {
     return T.default_when_missing() while not slot.present.*;
     slot.present.* = false;
@@ -1658,10 +1651,9 @@ pub derive fn from_json for Deserialize<.json> {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         let (init_r, depth, max_depth) = deserialize_init_reader<A, allocator>(input, 64usize)!;
-        var reader = init_r;
-
         inline when {
             Type.predicates.is_struct(Self) => {
+                var reader = init_r;
                 return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
                 const field_names = meta.reflection.struct_field_names(Self);
                 const field_attrs = meta.reflection.struct_field_attributes(Self);
@@ -2041,6 +2033,7 @@ pub derive fn from_json for Deserialize<.json> {
                 }
             },
             Type.predicates.is_enum(Self) => {
+                var reader = init_r;
                 const variant_paths = meta.reflection.enum_variant_paths(Self);
                 const variant_shapes = meta.reflection.enum_variant_shapes(Self);
                 const variant_attrs = meta.reflection.enum_variant_attributes(Self);
@@ -2265,29 +2258,15 @@ pub derive fn from_json for Deserialize<.json> {
                                         field_count > 1 => next_depth.wrapping_add(1usize),
                                         else => next_depth,
                                     }
-                                    const fill_tuple_slots: Any = comptime {
-                                        const v_field_count = variant_field_types[v].len();
-                                        var acc: Any = '(ok_decode_nil());
-                                        if variant_shape == .tuple {
-                                            for f in 0..v_field_count {
-                                                const field_index: usize = f.as(usize);
-                                                const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
-                                                const need_comma: bool = f > 0;
-                                                let prev_code = acc;
-                                                acc = '(decode_tuple_slot_step<FieldType>(~<prev_code>, reader.ref, e_depth, max_depth, need_comma));
-                                            }
-                                        }
-                                        acc
-                                    }
+                                    var vslots = ~<init_slots>;
                                     inline if repr == .untagged {
                                         if depth < max_depth {
                                             let lb = reader.expect_lbracket();
                                             lb match {
                                                 _! => {
-                                                    let sr = ~<fill_tuple_slots>;
+                                                    let sr = fill_tuple_slots<Self, variant_index>(reader.ref, e_depth, max_depth, vslots.ref);
                                                     sr match {
-                                                        vslots_ok! => {
-                                                            var vslots = vslots_ok;
+                                                        _! => {
                                                             let rb = reader.expect_rbracket();
                                                             rb match {
                                                                 _! => {
@@ -2320,7 +2299,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             return error DeserializeErr.DepthLimitExceeded while next_depth >= max_depth;
                                             reader.expect_lbracket()!;
                                         }
-                                        var vslots = ~<fill_tuple_slots>!;
+                                        fill_tuple_slots<Self, variant_index>(reader.ref, e_depth, max_depth, vslots.ref)!;
                                         inline if field_count > 1 {
                                             reader.expect_rbracket()!;
                                         }

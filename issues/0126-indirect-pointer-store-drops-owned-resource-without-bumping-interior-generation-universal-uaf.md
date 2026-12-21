@@ -1,7 +1,7 @@
 # Issue 0126: Indirect Pointer Store (`pb.* = new_val` & Helper Functions) Drops Owned Backing Storage Without Bumping `interior_generation` — Universal 5-Line Safe Heap UAF Across `Box`, `Vec`, `String`, `HashMap`
 
 - **Severity**: Sev-0 (Universal 5-Line 100% Safe Heap Use-After-Free in `fcu_verify`, No `unsafe`, No Closures, No Stdlib Bug)
-- **Status**: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:3342-3369` (`ExprView::Store` checks ONLY `is_enum`, omitting `else if type_may_own_drop_resource(self.pt.fcu, val_ty, 0) { state.bump_interior_generation(dep.node, expr); }` that `ExprView::AssignPlace` has at lines 2875-2877!)
   - `compiler/fcu_verify/src/memory_effects.rs` (interprocedural summary for helper functions like `fn replace_box(pb: *Box<i32>) { pb.* = Box.new(22); }` does not propagate `kill` / `bump_interior_generation` on written `Drop`-owning pointer parameters to callers!)

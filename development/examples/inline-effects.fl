@@ -1,14 +1,8 @@
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
 struct Ticket {
     ready: bool,
 }
 
-impl Retire for Ticket {
+impl Drop for Ticket {
     fn drop(*self) {
         assumes self.ready.*;
     }

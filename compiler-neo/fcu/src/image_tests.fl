@@ -14,7 +14,7 @@ use std.prelude.*;
 fn image_data(abi: Digest128) -> !FlimgErr Vec<u8> {
     var archive = Archive.new();
     archive.add(Section.new(.import_table, 0usize))!;
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var exports = Swiss.new(40usize)!;
 
     for i in 0u32..40u32 {

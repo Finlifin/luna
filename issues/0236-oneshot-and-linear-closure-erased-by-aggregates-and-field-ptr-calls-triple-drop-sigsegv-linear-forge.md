@@ -1,7 +1,7 @@
 # Issue 0236 · One-shot & `Linear`-capturing closures erased by struct/Optional wrapping and field/pointer calls -> 100%-safe triple-drop, `Vec` triple-free, `Linear` forgery/leak & live `SIGSEGV`
 
 - **Severity**: Sev-0 (Soundness Breach — 100%-safe live `SIGSEGV`, triple-drop/triple-free of `Drop`/`Vec<u64>`, silent `Linear` leak, and `Linear` token duplication/forgery)
-- **Status**: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `6a91a7ac`, `170d78bb`. Originally: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:142-145, 2086-2106, 6453-6560`
   - `compiler/fcu_verify/src/provider.rs` (`default_is_linear_type` / `default_is_copy_type`)

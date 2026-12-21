@@ -18,7 +18,7 @@ struct Item {
 
 derive Clone, Copy for Item;
 
-fn items(files: *Vec<FileHir<>>, primary: PackageId) -> Vec<Item> {
+fn items(files: *Vec<FileHir>, primary: PackageId) -> Vec<Item> {
     var selected = Vec<Item>.new();
     for i in 0usize..files.len() {
         let hir = files[i];
@@ -37,12 +37,12 @@ fn items(files: *Vec<FileHir<>>, primary: PackageId) -> Vec<Item> {
 }
 
 fn constants(
-    fc: *Fcu<>,
-    map: *SourceMap<>,
+    fc: *Fcu,
+    map: *SourceMap,
     items: *Vec<Item>,
     file: FileId,
     selected: ?DeclId,
-    out: *String<>,
+    out: *String,
     json: bool,
 ) -> !DriverErr void {
     var first = true;
@@ -58,9 +58,9 @@ fn constants(
             continue;
         }
 
-        let mut_value = String<>.new();
+        let mut_value = String.new();
         presentation.render(fc, value.term(), mut_value.ref, 0usize)!;
-        let name = String<>.from_str(fc.strings.get(src.owner.name).unwrap_or(""));
+        let name = String.from_str(fc.strings.get(src.owner.name).unwrap_or(""));
 
         if json {
             if not first {
@@ -91,18 +91,18 @@ fn constants(
 }
 
 fn render(
-    scope: *ResolvedPackageSet<>,
-    map: *SourceMap<>,
-    fc: *Fcu<>,
+    scope: *ResolvedPackageSet,
+    map: *SourceMap,
+    fc: *Fcu,
     req: SemanticRequest,
     format: OutputFormat,
     items: *Vec<Item>,
     file: ?FileId,
     files: usize,
     primary: PackageId,
-) -> !DriverErr String<> {
+) -> !DriverErr String {
     let pool = fc.strings;
-    var out = String<>.new();
+    var out = String.new();
     let json = format matches .json or .jsonl;
 
     if format == .json {

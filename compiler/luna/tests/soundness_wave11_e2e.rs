@@ -109,7 +109,7 @@ fn wave11_0159_returned_multi_allocator_tuples_o0_and_o2() {
 use std.mem.{AllocErr, Allocator, Box, Layout, RawBlock, DefaultAllocator};
 
 struct TrackAlloc { dealloc_sum: i32, tag: i32 }
-impl Allocator for TrackAlloc {
+unsafe impl Allocator for TrackAlloc {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }

@@ -1,7 +1,7 @@
 # Issue 0090: `std` Soundness Sweep — `Atomic.get_mut` Safe Non-Atomic Race, `CString.as_ptr` Untracked Escape UAF, `BinaryHeap.peek_ref` Realloc UAF, and `ScratchAllocator.from_raw_block` Forgery
 
 - **Severity**: Critical (Sev-0 Heap UAF, Concurrency Data Race & Arbitrary Pointer Forgery)
-- **Status**: Open (verified on `sound/fixes@5992ce01` / `luna-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@5992ce01` / `luna-s1-w12`)
 - **Affected Subsystem**:
   - `library/std/sync/atomics.fl` (`Atomic.get_mut`, `L198–200`)
   - `library/std/ffi/c_str.fl` (`CStr.as_ptr` `L81`, `CString.as_ptr` `L166`)

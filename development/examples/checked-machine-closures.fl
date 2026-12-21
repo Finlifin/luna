@@ -1,4 +1,4 @@
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 fn captured(value: Byte) -> Byte {
     assumes value < 255;
@@ -48,7 +48,7 @@ comptime fn run() -> Byte {
     callback()
 }
 
-comptime fn Select() -> .Type'builtin {
+comptime fn Select() -> Type {
     if run() == 11 { bool } else { Byte }
 }
 
@@ -58,7 +58,7 @@ fn chosen() -> Chosen {
     true
 }
 
-comptime fn GetterType() -> .Type'builtin {
+comptime fn GetterType() -> Type {
     let value: Byte = 0;
     (|| value)'type
 }

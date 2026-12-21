@@ -1,0 +1,511 @@
+{-
+    `luna_pipeline.ids` — Compact `discrete_tag` handles for domains, atomic CGUs,
+    Pass DAG nodes, HydrationGraph nodes/groups, rule packages, and 3rd-party dialects.
+
+    Dense 32-bit/16-bit handles follow the uniform `{ invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF }`
+    (`0xFFFF` for 16-bit) layout so every ID fits in 4B/2B with full capacity and a typed
+    `.invalid` sentinel variant.
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use std.hash.{Hash, Hasher}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+^attrs.layout.discrete_tag
+pub enum DomainId {
+    host_native = 0,
+    wasm_plugin = 1,
+    llvm_oracle = 2,
+    reserved: (3..8) as slot,
+    user: (8..0x8000) as index,
+}
+
+impl Clone for DomainId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for DomainId {}
+
+impl Eq for DomainId {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self) and read(other),
+    {
+        self.*.raw_u16() == other.*.raw_u16()
+    }
+}
+
+impl Ord for DomainId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u16();
+        let b = other.*.raw_u16();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for DomainId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u16(self.*.raw_u16());
+    }
+}
+
+impl Debug for DomainId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("DomainId(")!;
+        let bits = self.*.raw_u16();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for DomainId {}
+
+unsafe impl Sync for DomainId {}
+
+impl DomainId {
+    pub const HOST_NATIVE: Self = Self.host_native;
+    pub const WASM_PLUGIN: Self = Self.wasm_plugin;
+    pub const LLVM_ORACLE: Self = Self.llvm_oracle;
+    pub const FIRST_USER_DOMAIN: u16 = 8u16;
+
+    pub pure fn new(raw: u16) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i > u16.MAX.as(usize);
+        Self.try_from(i.as(u16))
+    }
+
+    pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum CguAtomId {
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for CguAtomId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for CguAtomId {}
+
+impl Eq for CguAtomId {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self) and read(other),
+    {
+        self.*.raw_u32() == other.*.raw_u32()
+    }
+}
+
+impl Ord for CguAtomId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for CguAtomId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for CguAtomId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("CguAtomId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for CguAtomId {}
+
+unsafe impl Sync for CguAtomId {}
+
+impl CguAtomId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum PassId {
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for PassId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for PassId {}
+
+impl Eq for PassId {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self) and read(other),
+    {
+        self.*.raw_u32() == other.*.raw_u32()
+    }
+}
+
+impl Ord for PassId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for PassId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for PassId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("PassId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for PassId {}
+
+unsafe impl Sync for PassId {}
+
+impl PassId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum HydrateNodeId {
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for HydrateNodeId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for HydrateNodeId {}
+
+impl Eq for HydrateNodeId {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self) and read(other),
+    {
+        self.*.raw_u32() == other.*.raw_u32()
+    }
+}
+
+impl Ord for HydrateNodeId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for HydrateNodeId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for HydrateNodeId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("HydrateNodeId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for HydrateNodeId {}
+
+unsafe impl Sync for HydrateNodeId {}
+
+impl HydrateNodeId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+^attrs.layout.discrete_tag
+pub enum HydrateGroupId {
+    primary: 0,
+    at: 1..0xFFFF,
+    invalid: 0xFFFF,
+}
+
+impl Clone for HydrateGroupId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for HydrateGroupId {}
+
+impl Eq for HydrateGroupId {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self) and read(other),
+    {
+        self.*.raw_u16() == other.*.raw_u16()
+    }
+}
+
+impl Ord for HydrateGroupId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u16();
+        let b = other.*.raw_u16();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for HydrateGroupId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u16(self.*.raw_u16());
+    }
+}
+
+impl Debug for HydrateGroupId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("HydrateGroupId(")!;
+        let bits = self.*.raw_u16();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for HydrateGroupId {}
+
+unsafe impl Sync for HydrateGroupId {}
+
+impl HydrateGroupId {
+    pub pure fn new(raw: u16) -> ?Self {
+        return null while raw == 0xFFFFu16;
+        if raw == 0u16 { Self.primary } else { Self.at(raw) }
+    }
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFFusize;
+        Self.new(i.as(u16))
+    }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+
+    pub pure fn is_primary(self) -> bool = self matches .primary;
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum RulePkgId {
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for RulePkgId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for RulePkgId {}
+
+impl Eq for RulePkgId {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self) and read(other),
+    {
+        self.*.raw_u32() == other.*.raw_u32()
+    }
+}
+
+impl Ord for RulePkgId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for RulePkgId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for RulePkgId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("RulePkgId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for RulePkgId {}
+
+unsafe impl Sync for RulePkgId {}
+
+impl RulePkgId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+^attrs.layout.discrete_tag
+pub enum DialectId {
+    core: 0,
+    at: 1..0xFFFF,
+    invalid: 0xFFFF,
+}
+
+impl Clone for DialectId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for DialectId {}
+
+impl Eq for DialectId {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self) and read(other),
+    {
+        self.*.raw_u16() == other.*.raw_u16()
+    }
+}
+
+impl Ord for DialectId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u16();
+        let b = other.*.raw_u16();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for DialectId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u16(self.*.raw_u16());
+    }
+}
+
+impl Debug for DialectId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("DialectId(")!;
+        let bits = self.*.raw_u16();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for DialectId {}
+
+unsafe impl Sync for DialectId {}
+
+impl DialectId {
+    pub pure fn new(raw: u16) -> ?Self {
+        return null while raw == 0xFFFFu16;
+        if raw == 0u16 { Self.core } else { Self.at(raw) }
+    }
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFFusize;
+        Self.new(i.as(u16))
+    }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+
+    pub pure fn is_core(self) -> bool = self matches .core;
+}

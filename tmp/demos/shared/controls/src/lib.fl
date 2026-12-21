@@ -1,0 +1,79 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use silver_gui.colors.mix;
+use silver_gui.{Motion, Pose, UiNode}
+use std.prelude.*;
+pub use silver_gui.feedback.{press, scheme}
+
+pub fn theme(.mode: silver_gui.SchemeMode = .dark) -> silver_gui.Theme = silver_gui.feedback.reader_theme(.mode = mode);
+
+pub pure fn enter(index: usize) -> Motion {
+    var motion = press();
+    motion.initial = Pose.new(.y = 6.0f32, .opacity = 0.0f32);
+    motion.stagger(index, 0.028f32)
+}
+
+pub fn interactive(node: UiNode, enabled: bool, .rail: bool = false) -> &node UiNode {
+    if enabled { node.motion(press(.rail = rail)) } else { node }
+}
+
+test feedback {
+    let motion = press();
+    assert(motion.target(true, true).scale < 1.0f32);
+    assert(motion.target(true, false) == Pose.new());
+    assert(motion.target(false, false) == Pose.new());
+    assert(enter(1usize).delay > enter(0usize).delay);
+    assert(press(.rail = true).target(true, false).scale == 1.0f32);
+}
+
+-- Canvas clients keep stable hit boxes and animate only the surface tint.
+pub struct Feedback {
+    spring: silver_gui.SpringState,
+    last: ?u64 = null,
+    running: bool = false,
+}
+
+impl Feedback {
+    pub fn new() -> Self {
+        Self { spring: silver_gui.SpringState.at_rest(0.0f32) }
+    }
+
+    pub fn flash(*self) {
+        self.spring.* = silver_gui.SpringState.at_rest(1.0f32);
+        self.last.* = null;
+        self.running.* = true;
+    }
+
+    pub fn tick(*self, now: u64) -> bool {
+        return false while not self.running.*;
+        let previous = self.last.*.unwrap_or(now);
+        self.last.* = now;
+        self.running.* = self.spring.advance(0.0f32, demo_style.FLASH_K, demo_style.FLASH_D, now.saturating_sub(previous).as(f32) * 0.000000001f32);
+
+        -- Paint the final resting frame too.
+        true
+    }
+
+    pub fn tint(*self, base: u32, accent: u32) -> u32 {
+        mix(base, accent, self.spring.pos().max(0.0f32) * 0.22f32)
+    }
+}
+
+test feedback_settles {
+    var pulse = Feedback.new();
+    assert(not pulse.tick(0u64));
+    pulse.flash();
+    assert(pulse.tick(8000000000u64));
+    assert(pulse.tint(0u32, 0xffffffu32) != 0u32);
+    for i in 1u64..120u64 {
+        let _ = pulse.tick(8000000000u64 + i * 16666667u64);
+    }
+    assert(not pulse.tick(10000000000u64));
+    assert(pulse.tint(0u32, 0xffffffu32) == 0u32);
+}
+
+test custom_canvas_matches_controls {
+    let c = scheme();
+    assert(c.accent == demo_style.ACCENT);
+    assert(c.tint == demo_style.TINT);
+}

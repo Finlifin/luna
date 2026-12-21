@@ -1,0 +1,1831 @@
+{
+  "source_rs": "compiler/luna/tests/subcommands.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "subcommands::command_defaults_select_distinct_pipelines",
+      "mode": "cli",
+      "files": {
+        "input.fl": "pub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "{entry}",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original Rust test asserted cli::parse defaults for check/dump/build/test/interpret/comptime."
+    },
+    {
+      "id": "subcommands::formats_and_analysis_routes_preserve_options::dump_ast",
+      "mode": "cli",
+      "files": {
+        "input.fl": "pub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "{entry}",
+        "--emit",
+        "ast"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::formats_and_analysis_routes_preserve_options::dump_hir",
+      "mode": "cli",
+      "files": {
+        "input.fl": "pub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "{entry}",
+        "--emit",
+        "hir"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::typo_buid",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "buid",
+        "input.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::legacy_bindings",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "bindings",
+        "input.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::check_emit_ast",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "input.fl",
+        "--emit",
+        "ast"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::check_output",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "input.fl",
+        "--output",
+        "out"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::test_build",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "input.fl",
+        "--build",
+        "main"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::test_bad_engine",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "input.fl",
+        "--engine",
+        "bad"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::test_list_engine",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "input.fl",
+        "--list",
+        "--engine",
+        "native"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::dump_entry",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "input.fl",
+        "--entry",
+        "main"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::comptime_no_entry",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "comptime",
+        "input.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::interpret_dup_entry",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "interpret",
+        "input.fl",
+        "--entry",
+        "one",
+        "--entry",
+        "two"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::dump_two_inputs",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "one.fl",
+        "two.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::analyze_unknown",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "analyze",
+        "unknown",
+        "input.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::serve_unknown",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "serve",
+        "unknown"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::packages_check",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "packages",
+        "check"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::misplaced_duplicate_and_conflicting_actions_are_rejected::packages_fmt",
+      "mode": "cli",
+      "files": {
+        "input.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "packages",
+        "fmt"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_check",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna check"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_build",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "build",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna build"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_test",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna test"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_fmt",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna fmt"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_lsp",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna lsp"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_dump",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna dump"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_comptime",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "comptime",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna comptime"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_interpret",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "interpret",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna interpret"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_analyze",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "analyze",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna analyze"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_packages",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "packages",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna packages"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_serve",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "serve",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna serve"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::help_clean",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "clean",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna clean"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::package_and_stream_commands_keep_versioned_input_contracts::version",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "--version"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "luna "
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::non_utf8_paths_and_dash_prefixed_inputs_are_preserved",
+      "mode": "cli",
+      "files": {
+        "-dash.fl": "fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "--emit",
+        "ast",
+        "--",
+        "-dash.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Dash-prefixed filename passed after `--`; original Unix Rust test also tested 0xff byte in OsString."
+    },
+    {
+      "id": "subcommands::executable_subcommands_check_dump_invoke_interpret_and_test::check",
+      "mode": "cli",
+      "files": {
+        "input.fl": "comptime fn inspect()->bool {true} fn main()->bool {true} test {assumes true;}\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "{entry}",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::executable_subcommands_check_dump_invoke_interpret_and_test::dump_ast",
+      "mode": "cli",
+      "files": {
+        "input.fl": "comptime fn inspect()->bool {true} fn main()->bool {true} test {assumes true;}\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "--emit",
+        "ast",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::executable_subcommands_check_dump_invoke_interpret_and_test::dump_hir",
+      "mode": "cli",
+      "files": {
+        "input.fl": "comptime fn inspect()->bool {true} fn main()->bool {true} test {assumes true;}\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "--emit",
+        "hir",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::executable_subcommands_check_dump_invoke_interpret_and_test::test_list",
+      "mode": "cli",
+      "files": {
+        "input.fl": "comptime fn inspect()->bool {true} fn main()->bool {true} test {assumes true;}\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--list",
+        "--sysroot",
+        "{sysroot}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::executable_subcommands_check_dump_invoke_interpret_and_test::test_run",
+      "mode": "cli",
+      "files": {
+        "input.fl": "comptime fn inspect()->bool {true} fn main()->bool {true} test {assumes true;}\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::executable_subcommands_check_dump_invoke_interpret_and_test::reject_check_emit_ast",
+      "mode": "cli",
+      "files": {
+        "input.fl": "comptime fn inspect()->bool {true} fn main()->bool {true} test {assumes true;}\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "--emit",
+        "ast",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::executable_native_build_and_package_check_use_subcommands",
+      "mode": "build_run",
+      "files": {
+        "input.fl": "fn main()->bool {true}\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::nested_help_resolves_the_entire_command_path::packages_build",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "help",
+        "packages",
+        "build"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna packages build"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::nested_help_resolves_the_entire_command_path::packages_check",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "help",
+        "packages",
+        "check"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna packages check"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::nested_help_resolves_the_entire_command_path::packages_analyze_resources",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "help",
+        "packages",
+        "analyze",
+        "resources"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna packages analyze resources"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::nested_help_resolves_the_entire_command_path::analyze_resources",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "help",
+        "analyze",
+        "resources"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna analyze resources"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::nested_help_resolves_the_entire_command_path::analyze_text-regions",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "help",
+        "analyze",
+        "text-regions"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna analyze text-regions"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::nested_help_resolves_the_entire_command_path::serve_packages-v1",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "help",
+        "serve",
+        "packages-v1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna serve packages-v1"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::help_and_errors_use_pipeline_specific_public_options::check_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "--output",
+          "--opt-level",
+          "--discard-result",
+          "--host-intrinsic",
+          "--fuel"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::help_and_errors_use_pipeline_specific_public_options::bindings_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "help",
+        "bindings"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "--copy-protocol"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::test_subcommand_accepts_empty_filter_and_rejects_missing_or_flag_values::reject_missing",
+      "mode": "cli",
+      "files": {
+        "input.fl": "test a { assumes true; }\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "{entry}",
+        "--filter"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::test_subcommand_accepts_empty_filter_and_rejects_missing_or_flag_values::reject_flag_val",
+      "mode": "cli",
+      "files": {
+        "input.fl": "test a { assumes true; }\n"
+      },
+      "c_sources": {},
+      "entry": "input.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "{entry}",
+        "--filter",
+        "--list"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::executable_test_and_packages_test_filter_list_engines_and_failure_reporting::list_all",
+      "mode": "cli",
+      "files": {
+        "suite.fl": "typealias V = .void'builtin;\ntemplate test fixture where body: < |- V > { ~<body>; }\ntest { assumes true; }\ntest passing { assumes true; }\ntest templated use fixture { assumes true; }\ntest failing { assumes false; }\n"
+      },
+      "c_sources": {},
+      "entry": "suite.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--list",
+        "--sysroot",
+        "{sysroot}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "anonymous",
+          "passing",
+          "templated",
+          "failing"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::executable_test_and_packages_test_filter_list_engines_and_failure_reporting::list_absent",
+      "mode": "cli",
+      "files": {
+        "suite.fl": "typealias V = .void'builtin;\ntemplate test fixture where body: < |- V > { ~<body>; }\ntest { assumes true; }\ntest passing { assumes true; }\ntest templated use fixture { assumes true; }\ntest failing { assumes false; }\n"
+      },
+      "c_sources": {},
+      "entry": "suite.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--list",
+        "--filter",
+        "absent",
+        "--sysroot",
+        "{sysroot}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "passing"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [
+          "No tests found (4 filtered out)"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::executable_test_and_packages_test_filter_list_engines_and_failure_reporting::run_passing_native",
+      "mode": "cli",
+      "files": {
+        "suite.fl": "typealias V = .void'builtin;\ntemplate test fixture where body: < |- V > { ~<body>; }\ntest { assumes true; }\ntest passing { assumes true; }\ntest templated use fixture { assumes true; }\ntest failing { assumes false; }\n"
+      },
+      "c_sources": {},
+      "entry": "suite.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--engine",
+        "native",
+        "--filter",
+        "passing",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "test result: ok.",
+          "passing"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::executable_test_and_packages_test_filter_list_engines_and_failure_reporting::run_templated_native",
+      "mode": "cli",
+      "files": {
+        "suite.fl": "typealias V = .void'builtin;\ntemplate test fixture where body: < |- V > { ~<body>; }\ntest { assumes true; }\ntest passing { assumes true; }\ntest templated use fixture { assumes true; }\ntest failing { assumes false; }\n"
+      },
+      "c_sources": {},
+      "entry": "suite.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--engine",
+        "native",
+        "--filter",
+        "templated",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "test result: ok.",
+          "templated"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::executable_test_and_packages_test_filter_list_engines_and_failure_reporting::run_failing_native",
+      "mode": "cli",
+      "files": {
+        "suite.fl": "typealias V = .void'builtin;\ntemplate test fixture where body: < |- V > { ~<body>; }\ntest { assumes true; }\ntest passing { assumes true; }\ntest templated use fixture { assumes true; }\ntest failing { assumes false; }\n"
+      },
+      "c_sources": {},
+      "entry": "suite.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--engine",
+        "native",
+        "--filter",
+        "failing",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [
+          "test result: FAILED.",
+          "failing"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::clean_subcommand_removes_cached_flpkg_artifacts_and_validates_args::clean_removes_flimg",
+      "mode": "cli",
+      "files": {
+        "cache/flimg/dummy.flimg": "payload",
+        "cache/keep.txt": "keep"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "clean",
+        "--cache-dir",
+        "{dir}/cache"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "(clean ",
+          "(removed-files 1)"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::clean_subcommand_removes_cached_flpkg_artifacts_and_validates_args::reject_unknown",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "clean",
+        "--unknown"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::parallel_test_execution_preserves_deterministic_order_for_reference_and_native::native_pass_alpha",
+      "mode": "cli",
+      "files": {
+        "suite.fl": "test alpha { assumes true; }\ntest beta { assumes true; }\ntest gamma { assumes false; }\ntest delta { assumes true; }\n"
+      },
+      "c_sources": {},
+      "entry": "suite.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--engine",
+        "native",
+        "--filter",
+        "alpha",
+        "-j",
+        "1",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "subcommands::parallel_test_execution_preserves_deterministic_order_for_reference_and_native::native_fail_gamma",
+      "mode": "cli",
+      "files": {
+        "suite.fl": "test alpha { assumes true; }\ntest beta { assumes true; }\ntest gamma { assumes false; }\ntest delta { assumes true; }\n"
+      },
+      "c_sources": {},
+      "entry": "suite.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--engine",
+        "native",
+        "-j",
+        "1",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

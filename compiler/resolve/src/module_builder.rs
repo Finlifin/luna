@@ -328,7 +328,6 @@ impl<'a> ModuleBuilder<'a> {
                         let anchor_prefix = match imp.anchor {
                             PathAnchor::Local => String::new(),
                             PathAnchor::Super(n) => ".".repeat(n as usize),
-                            PathAnchor::Package => "@".to_string(),
                         };
                         let segs = imp
                             .path_segments
@@ -829,14 +828,6 @@ impl<'a> ModuleBuilder<'a> {
                     sid = scope.parent.ok_or(ImportAttemptError::Pending)?;
                 }
                 sid
-            }
-            PathAnchor::Package => {
-                self.scope_tree.enclosing_package(scope_id).ok_or_else(|| {
-                    ImportAttemptError::Fatal(ResolveError::ModuleNotFound {
-                        message: "current package root is unavailable".into(),
-                        span,
-                    })
-                })?
             }
         };
 

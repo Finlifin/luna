@@ -1,5 +1,6 @@
 # Issue 0010: `OptionCase`、Pattern 协议 Trait 与参数协议 Trait 在纯 FCU 中的接线缺口
 
+- **Status**: Resolved — closed per triage #490 (completed/superseded legacy tracker; no open scope remains)
 - **日期**：2026-12-11
 - **基线提交**：`ad6e7eb2`（`dev`）
 - **背景**：按作者设计新增了 `builtin.OptionCase` 零开销可选 niche 协议及其全零判空默认派生产生器（`builtin.deriving.option_case.all_zero_null`），并已接入 `NonNull<T>`、`std.ffi.c.Ptr<T>`、`std.ffi.c.ConstPtr<T>`，同时修复了 `library/language-items.conf` 中残留的旧 `*_impl` 路径。全仓盘点显示，库侧所有 Pattern 协议 trait 与参数协议 trait 均已定义，但纯 FCU 编译器（`compiler/fcu_*`）尚未接通以下协议分发。

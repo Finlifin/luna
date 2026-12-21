@@ -35,7 +35,11 @@ impl Viewport {
         }
     }
 
-    pub fn items(*self, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren where c: Type.vars.Closure {
+    pub fn items(*self, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren
+    where
+        c: Type.vars.Closure,
+        requires repeatable(build),
+    {
         let start = self.first.*;
         let end = self.end();
         var children = UiChildren.with_capacity(end - start);
@@ -95,4 +99,161 @@ test bounded_viewport {
     var empty = Viewport.new(0usize, 0usize);
     empty.reveal(123usize);
     assert(empty.end() == 0usize);
+}
+
+use silver_gui.{ColumnHeader, Interaction, ItemModel, Role, RowMap, SelectionModel, VirtualWindow}
+
+-- The same row binding works for a flat list, a multi-column table and a
+-- depth-first tree. Tags identify projected positions for the current map.
+pub enum ViewKind {
+    list,
+    table,
+    tree,
+}
+
+derive Clone, Copy, Eq for ViewKind;
+
+pub struct ItemView {
+    pub kind: ViewKind,
+    pub first_tag: u32,
+    pub row_height: f32 = 32.0f32,
+    pub indent: f32 = 16.0f32,
+}
+
+derive Clone, Copy for ItemView;
+
+impl ItemView {
+    pub fn position(self, tag: u32, map: *RowMap) -> ?usize {
+        return null while tag < self.first_tag;
+        let index = (tag - self.first_tag).as(usize);
+        if index < map.len() { index } else { null }
+    }
+
+    pub fn render(
+        self,
+        p: Palette,
+        source: *T,
+        map: *RowMap,
+        selection: *SelectionModel,
+        columns: Slice<ColumnHeader>,
+        range: VirtualWindow,
+    ) -> #[theme_ctx] ?UiNode
+    where
+        T,
+        requires T :- ItemModel,
+    {
+        return null while map.stale(source) or range.start > range.end or range.end > map.len() or columns.len() == 0usize;
+        return null while range.end.saturating_sub(1usize) > (u32.MAX - self.first_tag).as(usize);
+        let count = if self.kind == .list { 1usize } else { columns.len() }
+        var width = 0.0f32;
+        for j in 0usize..count {
+            let column = columns[j].*;
+            return null while column.index >= source.columns() or column.width <= 0.0f32 or not column.width.is_finite();
+            width += column.width;
+        }
+        var rows = UiChildren.new();
+        let role = self.kind match {
+            .tree => Role.tree,
+            .table => Role.table,
+            .list => Role.list,
+        }
+        for pos in range.start..range.end {
+            let record = map.row(pos).unwrap();
+            let marked = selection.contains(record.key);
+            var cells = UiChildren.new();
+            for j in 0usize..count {
+                let col = columns[j].*;
+                let content = source.cell(record.source, col.index).unwrap_or("");
+                let extra = if self.kind == .tree and j == 0usize { record.depth.as(f32) * self.indent } else { 0.0f32 }
+                let pad = (8.0f32 + extra).min(col.width);
+                cells
+                    .push(
+                        hbox {
+                            width: px(col.width),
+                            height: px(self.row_height),
+                            clip: true,
+                            padding: silver_gui.LogicalInsets.new(pad, 0.0f32, 0.0f32, 0.0f32),
+                            p.text(content, col.width - pad, self.row_height, .ink = if marked { p.on_tint } else { p.ink })#,
+                        },
+                    );
+            }
+            let row_role = if self.kind == .table { Role.row } else { Role.list_item }
+            rows
+                .push(
+                    hbox {
+                        width: px(width),
+                        height: px(self.row_height),
+                        tag: self.first_tag + pos.as(u32),
+                        interaction: Interaction { role: row_role, checked: marked },
+                        bg: linear_rgb(if marked { p.tint } else { p.surface }),
+                        cells,
+                    },
+                );
+        }
+        vbox {
+            width: px(width),
+            height: px(self.row_height * (range.end - range.start).as(f32)),
+            clip: true,
+            interaction: Interaction { role: role, scope: true },
+            rows,
+        }
+    }
+}
+
+struct Files {
+    version: u64 = 1u64,
+}
+
+impl ItemModel for Files {
+    fn rows(*self) -> usize = 5usize;
+    fn columns(*self) -> usize = 2usize;
+    fn key(*self, row: usize) -> u64 = 100u64 + row.as(u64);
+    fn depth(*self, row: usize) -> usize = [0usize, 1usize, 2usize, 1usize, 0usize][row].*;
+    fn revision(*self) -> u64 = self.version.*;
+
+    fn cell(*self, row: usize, column: usize) -> &self ?str {
+        return "File" while column == 1usize;
+        row match {
+            0usize => "src",
+            1usize => "ui",
+            2usize => "a.fl",
+            3usize => "b.fl",
+            4usize => "a.fl",
+            _ => null,
+        }
+    }
+}
+
+test projected_views_keep_identity_and_reject_stale_slots {
+    var files = Files {}
+    let theme = silver_gui.Theme.silver_light();
+    var state = silver_gui.Expansion.new();
+    assert(RowMap.tree(files.ref, state.ref).unwrap().len() == 2usize);
+    assert(state.toggle(100u64));
+    var tree = RowMap.tree(files.ref, state.ref).unwrap();
+    assert(tree.len() == 4usize and tree.row(2usize).unwrap().key == 103u64);
+    var sorted = RowMap.flat(files.ref, .filter = ".fl", .sort = silver_gui.SortColumn { index: 0usize }).unwrap();
+    assert(sorted.len() == 3usize and sorted.row(0usize).unwrap().key == 102u64 and sorted.row(1usize).unwrap().key == 104u64);
+    var selection = SelectionModel.new();
+    assert(selection.select(sorted.ref, 1usize, .replace));
+    assert(selection.select(sorted.ref, 2usize, .range));
+    assert(selection.len() == 2usize and selection.contains(103u64) and selection.contains(104u64));
+    assert(selection.select(tree.ref, 2usize, .toggle) and not selection.contains(103u64));
+    let columns = [ColumnHeader { index: 0usize, width: 120.0f32 }, ColumnHeader { index: 1usize, width: 80.0f32 }];
+    for kind in [ViewKind.list, ViewKind.tree, ViewKind.table] {
+        let view = ItemView { kind: kind, first_tag: 120u32 }
+        let range = tree.window(1usize, 2usize);
+        let node = view.render(Palette.light(), files.ref, tree.ref, selection.ref, columns.as_slice(), range)# {
+            theme_ctx() => theme,
+        }
+        assert(node.unwrap().child_count() == 2usize);
+    }
+    var grid = silver_gui.VirtualGrid.new(1usize, 1usize);
+    let first = grid.cell(0usize).unwrap();
+    assert(RowMap.cell(files.ref, grid.ref, first, .mapping = sorted.ref).unwrap() == "a.fl");
+    grid.scroll_to(1usize, 0usize, 3usize, 1usize);
+    assert(RowMap.cell(files.ref, grid.ref, first, .mapping = sorted.ref) matches null);
+    files.version = 2u64;
+    assert(sorted.stale(files.ref));
+    assert(RowMap.cell(files.ref, grid.ref, grid.cell(0usize).unwrap(), .mapping = sorted.ref) matches null);
 }

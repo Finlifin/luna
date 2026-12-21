@@ -1,7 +1,7 @@
 # Issue 0201: `std.sync.stm` Permits 100%-Safe Heap UAF, Arbitrary-Address Type Confusion (`SIGSEGV` at `-O0`/`-O2`), and `or_else` OOM Double-Free
 
 - **Severity**: Sev-0 (100%-safe heap use-after-free & double-free on dropped local `TVar`, 100%-safe arbitrary-address dereference / type confusion crashing with `SIGSEGV` (`139`) at `-O0` and `-O2`, and double-drop/double-free in `Tx.merge_writes_from` on partial OOM)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `fc32081f`, merged to `dev@59fa191b`) — backed `TVar` with atomic refcounted `TVarCellHeader` and type-erased cell teardown across `Tx.reads`/`Tx.writes` so dropped/retried/rolled-back transactions cannot UAF or double-free.
 - **Affected Subsystem**: `library/std/sync/stm.fl` (`Tx.read` lines 493–537, `Tx.write` lines 544–601, `Tx.merge_writes_from` lines 640–676, `Tx.commit` lines 802–864)
 
 ## Authoritative `docs/` Citations

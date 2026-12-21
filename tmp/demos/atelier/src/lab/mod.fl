@@ -1,0 +1,380 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use silver_gui.style.linear_rgb;
+use silver_gui.{AlignItems, LogicalInsets, UiNode, Vec2, hbox, svg_button, svg_image, theme_ctx, vbox}
+use silver_widgets.compact;
+use silver_widgets.widgets.px;
+use std.prelude.*;
+
+use silver_desktop.DesktopWindow;
+use silver_gui.{Animator, BindingSet, MountableView, SilverApp, SvgIcon, Visual, WidgetEvent}
+
+mod glass;
+mod weekly;
+
+mod project;
+mod rules;
+
+use silver_widgets.compact.{BG, DIM, INK, MINT, PANEL, PEACH}
+
+pub struct Icons {
+    court: ?silver_gui.Monochrome,
+    reset: SvgIcon,
+    next: SvgIcon,
+    logo: SvgIcon,
+    grip: SvgIcon,
+    trash: SvgIcon,
+    folder: SvgIcon,
+}
+
+derive Clone, Copy for Icons;
+
+impl Icons {
+    fn load(app: *SilverApp, exe: str, portrait: bool) -> !silver_gui.GuiErr Self {
+        var court: ?silver_gui.Monochrome = null;
+        if not portrait {
+            let dir = std.path.Path.new(exe).parent().unwrap_or(std.path.Path.new("."));
+            let path = dir.join("court.r8");
+            let bytes = std.fs.read(path.as_str())! {
+                _ => return error silver_gui.GuiErr.IconReadFailed,
+            }
+            court = app.monochrome(1536u32, 1024u32, bytes.as_slice())!;
+        }
+        let reset =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 24 24'><path d='M4 11a8 8 0 1 1 2 7M4 5v6h6' fill='none' stroke='#e1dfdb' stroke-linejoin='round' stroke-linecap='round' stroke-width='1.65'/></svg>",
+                )!;
+        let next =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 24 24'><path d='M4 12h16m-7-7 7 7-7 7' fill='none' stroke='#ffffff' stroke-linejoin='round' stroke-linecap='round' stroke-width='1.6'/></svg>",
+                )!;
+        let logo =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 30 30'><path d='M2 24 14 3h6L8 24Z' fill='#a6f5bf'/><path d='M12 24 22 7l4 6-7 11Z' fill='#7ac8ad'/><circle cx='25' cy='22' r='3' fill='#f8e3b2'/></svg>",
+                    .size = 30u16,
+                )!;
+        let grip =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 20 20'><path d='M7 5h.1M13 5h.1M7 10h.1M13 10h.1M7 15h.1M13 15h.1' stroke='#96979d' stroke-width='2.6' stroke-linecap='round'/></svg>",
+                    .size = 18u16,
+                )!;
+        let trash =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 20 20'><path d='M3 5h14M7 5V3h6v2M5 5l1 12h8l1-12M8 8v6m4-6v6' stroke='#a5a5ac' stroke-width='1.35' fill='none' stroke-linejoin='round'/></svg>",
+                    .size = 17u16,
+                )!;
+        let folder =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 20 20'><path d='M1 4h7l2 2h8v10H1Z' fill='#c0b8b6'/><path d='M1 8h17' stroke='#5a5554'/></svg>",
+                    .size = 19u16,
+                )!;
+        Icons { court: court, reset: reset, next: next, logo: logo, grip: grip, trash: trash, folder: folder }
+    }
+}
+
+fn tag(key: usize, part: u32) -> u32 = 1000u32 + key.as(u32) * 32u32 + part;
+
+typealias Scope = BindingSet<Lab, usize, u32>;
+
+pub struct Lab {
+    icons: Icons,
+    page: usize,
+    held: u32 = 0u32,
+    origin: Vec2,
+    sport: glass.Sport,
+    portrait: bool,
+    week: weekly.Week,
+    rules: rules.Rules,
+    project: project.Project,
+    suppress: bool = false,
+}
+
+impl Lab {
+    pub fn new(icons: Icons, page: usize, portrait: bool) -> Self {
+        Lab {
+            icons: icons,
+            page: page,
+            portrait: portrait,
+            week: weekly.Week.new(),
+            rules: rules.Rules.new(),
+            project: project.Project.new(),
+            origin: Vec2.new(0.0f32, 0.0f32),
+            sport: glass.Sport {},
+        }
+    }
+
+    fn blur(*self) -> f32 = self.sport.blur.*;
+    fn bend(*self) -> f32 = self.sport.bend.*;
+
+    fn panel(*self, index: usize) -> #[theme_ctx] UiNode {
+        self.sport.floating_panel(self.icons.*)#
+    }
+
+    fn bar(*self) -> #[theme_ctx] UiNode {
+        let names = ["Rules", "Project", "Strike analysis", "Weekly"];
+
+        let tabs = compact.tab_strip(names.as_slice(), self.page.*, 10u32, 124.0f32, 34.0f32, 6.0f32)#;
+        hbox {
+            width: 1040px,
+            height: 68px,
+            padding: LogicalInsets.symmetric(26.0f32, 0.0f32),
+            bg: linear_rgb(BG),
+            align_items: AlignItems.center,
+            svg_image(self.icons.logo.*),
+            hbox { width: 10px },
+            compact.caption("Atelier", 210.0f32, 38.0f32, .size = 19u16)#,
+            hbox { width: 696px, height: 34px, gap: 6.0f32, tabs },
+            svg_button { self.icons.reset.*, "Reset this view", tag: 1u32, width: 42px, height: 38px, radius: 14.0f32, bg: linear_rgb(PANEL) }#
+                .motion(silver_gui.feedback.press()),
+        }
+    }
+
+    fn activate(*self, id: u32) {
+        if id == 1u32 {
+            if self.page.* == 0usize {
+                self.rules.* = rules.Rules.new();
+            } else if self.page.* == 1usize {
+                let narrow = self.project.panes.responsive.narrow.*;
+                self.project.* = project.Project.new();
+                self.project.panes.responsive.narrow.* = narrow;
+            } else if self.page.* == 3usize {
+                self.week.* = weekly.Week.new();
+            } else {
+                self.sport.* = glass.Sport {}
+            }
+        } else if id >= 10u32 and id < 14u32 {
+            self.rules.rows.clear();
+            self.project.rows.clear();
+            self.page.* = (id - 10u32).as(usize);
+        } else {
+            if self.page.* == 0usize {
+                self.rules.action(id, self.origin.*);
+            } else if self.page.* == 1usize {
+                self.project.action(id);
+            } else if self.page.* == 3usize {
+                self.week.action(id);
+            } else {
+                self.sport.action(id);
+            }
+        }
+    }
+}
+
+impl Animator for Lab {
+    fn sample(*self, slot: u32) -> Visual = Visual.offset(0.0f32, 0.0f32);
+}
+
+impl MountableView<usize, u32> for Lab {
+    fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode {
+        if self.portrait.* {
+            return self.week.view(true)#;
+        }
+        if self.page.* == 2usize {
+            let bar = self.bar()#;
+            let icons = self.icons.*;
+            var sport = self.sport.*;
+            let panel = scope.bind(201usize, Lab.panel);
+            let blur =
+                scope
+                    .value(
+                        201usize,
+                        silver_gui.slider { sport.blur, tag: 205u32, width: 128px, height: 30px, bg: linear_rgb(MINT) }#.named("Blur"),
+                        Lab.blur,
+                    );
+            let bend =
+                scope
+                    .value(
+                        201usize,
+                        silver_gui.slider { sport.bend, tag: 206u32, width: 128px, height: 30px, bg: linear_rgb(MINT) }#.named("Refraction"),
+                        Lab.bend,
+                    );
+            let view = sport.view(icons, panel, blur, bend)#;
+            return vbox { width: 1040px, height: 760px, bg: linear_rgb(BG), bar, view }
+        }
+        let body = if self.page.* == 3usize {
+            self.week.view(false)#
+        } else if self.page.* == 0usize {
+            self.rules.view(self.icons.*)#
+        } else {
+            self.project.view(self.icons.*)#
+        }
+        let root = vbox { width: 1040px, height: 760px, bg: linear_rgb(BG), self.bar()#, body }
+        if self.page.* == 0usize {
+            self.rules.popup(root)#
+        } else if self.page.* == 1usize {
+            self.project.popup(root)#
+        } else {
+            root
+        }
+    }
+
+    fn tick(*self, dt: f32) -> bool {
+        if self.page.* == 1usize {
+            return self.project.rows.advance(self.project.tree, dt);
+        }
+        if self.page.* == 0usize {
+            return self.rules.rows.advance(self.rules.tree, dt);
+        }
+        false
+    }
+
+    fn inputs_ready(*self) -> bool {
+        self.page.* == 0usize and self.rules.rows.running()
+            or self.page.* == 1usize and self.project.rows.running()
+            or self.page.* == 3usize and self.week.running()
+    }
+
+    fn sample_inputs(*self, dt: f32, scope: *Scope) -> bool {
+        let reduced = scope.reduced_motion();
+        let changed = self.page.* match {
+            3usize => self.week.tick(dt, reduced),
+            0usize => self.rules.rows.advance(self.rules.tree, dt, .reduced = reduced),
+            1usize => self.project.rows.advance(self.project.tree, dt, .reduced = reduced),
+            _ => false,
+        }
+        if changed {
+            scope.refresh();
+        }
+        self.inputs_ready()
+    }
+
+    fn receive(*self, event: WidgetEvent, win: *DesktopWindow, s: *Scope) -> bool {
+        if
+            (self.page.* == 1usize or event matches .viewport_changed(_))
+                and self.project.panes.input(312u32, silver_gui.Size.new(1000.0f32, 660.0f32), event)
+        {
+            if self.page.* == 1usize {
+                s.refresh();
+            }
+            return true;
+        }
+        if self.page.* == 1usize and self.project.editing.* {
+            silver_widgets.InlineEdit.classify(event) match {
+                .accept => {
+                    s.refresh();
+                    self.project.action(305u32);
+                    return true;
+                },
+                .cancel => {
+                    self.project.editing.* = false;
+                    s.refresh();
+                    return true;
+                },
+                .input => {
+                    s.refresh();
+                    let _ = self.project.edit.input(event, win);
+                    return true;
+                },
+                .ignored => {},
+            }
+        }
+        event match {
+            .context_menu(id, p) if self.page.* == 1usize => {
+                if id.unwrap_or(0u32) >= 1000u32 {
+                    self.project.active.* = ((id.unwrap() - 1000u32) / 32u32).as(usize);
+                    self.project.editing.* = false;
+                    self.project.menu.* = p;
+                    s.refresh();
+                }
+            },
+            .wheel(n) if self.page.* == 1usize => {
+                self.project.rows.scroll(n, self.project.tree.visible().len());
+                self.project.rows.aim(self.project.tree);
+                s.refresh();
+            },
+            .press_tag(id) => {
+                self.held.* = id.unwrap_or(0u32);
+                self.suppress.* = false;
+                if self.project.rows.dragging.* {
+                    self.project.rows.clear();
+                    s.refresh();
+                }
+                if self.rules.rows.dragging.* {
+                    self.rules.rows.clear();
+                    s.refresh();
+                }
+            },
+            .wheel(n) if self.page.* == 0usize => {
+                self.rules.rows.scroll(n, self.rules.tree.visible().len());
+                self.rules.rows.aim(self.rules.tree);
+                s.refresh();
+            },
+            .pointer_move(p) or .pointer_up(p) if self.held.* >= 1000u32 => {
+                let id = self.held.* - 1000u32;
+                if id % 32u32 == 0u32 {
+                    let done = event matches .pointer_up(_);
+                    let key = (id / 32u32).as(usize);
+                    let gesture = silver_gui.DragGesture { origin: self.origin.* }
+                    if gesture.started(p) or self.project.rows.dragging.* or self.rules.rows.dragging.* {
+                        s.refresh();
+                    }
+                    let changed = if self.page.* == 1usize {
+                        self.project.rows.motion(self.project.tree, key, p, self.origin.*, done)
+                    } else {
+                        self.rules.rows.motion(self.rules.tree, key, p, self.origin.*, done)
+                    }
+                    if changed {
+                        if done {
+                            if self.page.* == 1usize {
+                                self.project.rows.reveal(self.project.tree, key);
+                            } else {
+                                self.rules.rows.reveal(self.rules.tree, key);
+                            }
+                        }
+                        self.suppress.* = true;
+                    }
+                }
+            },
+            .pointer_up(p) if self.held.* >= 406u32 and self.held.* <= 417u32 and self.held.* % 10u32 >= 6u32 => {
+                let gesture = silver_gui.DragGesture { origin: self.origin.* }
+                if gesture.started(p) {
+                    self.suppress.* = true;
+                    s.refresh();
+                    self.rules.move_effect(self.held.*, p);
+                }
+            },
+            .pointer_down(p) or .pointer_move(p) or .pointer_up(p) if self.held.* == 700u32 => {
+                let x = p.x - if self.portrait.* { 24.0f32 } else { 240.0f32 }
+                if self.week.focus(x) {
+                    s.refresh();
+                }
+            },
+            .wheel(n) if self.page.* == 3usize => {
+                self.week.shift(n < 0i32);
+                s.refresh();
+            },
+            .pointer_down(p) => self.origin.* = p,
+            .pointer_move(p) or .pointer_up(p) if self.held.* == 201u32 => {
+                let before = Vec2.new(self.sport.x.*, self.sport.y.*);
+                self.sport.pan(p.sub(self.origin.*));
+                self.origin.* = p;
+                if before.x != self.sport.x.* or before.y != self.sport.y.* {
+                    s.publish(201usize);
+                }
+            },
+            .value_changed(id, v) => {
+                self.sport.adjust(id, v);
+                if id >= 204u32 and id <= 206u32 {
+                    s.publish(201usize);
+                } else {
+                    s.refresh();
+                }
+            },
+            .action(id) => {
+                s.refresh();
+                if not self.suppress.* {
+                    self.activate(id);
+                }
+            },
+            .desktop_key(.escape, _) => return false,
+            _ => {},
+        }
+        true
+    }
+}

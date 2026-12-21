@@ -25,7 +25,7 @@ where
 {
     tree: AstTree<map, file, .A = A, .allocator = alloc>,
     pending: Vec<AstId, .A = A, .allocator = alloc>,
-    issues: Vec<CompilerDiag<>, .A = A, .allocator = alloc>,
+    issues: Vec<CompilerDiag, .A = A, .allocator = alloc>,
     templates: HashMap<SymId, Tuple<Capture, usize>, .A = A, .allocator = alloc>,
     config: ParseConfig,
     pos: usize,
@@ -45,7 +45,7 @@ where
         Self {
             tree: empty_tree<map, file, A, alloc>(),
             pending: Vec<AstId, .A = A, .allocator = alloc>.new(),
-            issues: Vec<CompilerDiag<>, .A = A, .allocator = alloc>.new(),
+            issues: Vec<CompilerDiag, .A = A, .allocator = alloc>.new(),
             templates: HashMap<SymId, Tuple<Capture, usize>, .A = A, .allocator = alloc>.new(),
             config: config,
             pos: 0usize,

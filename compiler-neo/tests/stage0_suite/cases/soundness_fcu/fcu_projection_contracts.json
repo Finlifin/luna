@@ -1,0 +1,1502 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_projection_contracts.rs",
+  "group": "soundness_fcu",
+  "cases": [
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::allocation_sibling",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "use std.prelude.*;\nstruct Plane { pixels: Vec<u8> }\nstruct Cache { plane: Plane, index: Vec<u8> }\nimpl Cache {\n    pub fn bytes(*self) -> &self.plane.pixels.buffer() Slice<u8> = self.plane.pixels.as_slice();\n}\nfn read_after_growth(p: *Cache) -> u8 {\n    let s = p.bytes();\n    p.index.push(1u8);\n    s[0usize].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::allocation_stale",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nstruct Plane { pixels: Vec<u8> }\nstruct Cache { plane: Plane, index: Vec<u8> }\nimpl Cache {\n    pub fn bytes(*self) -> &self.plane.pixels.buffer() Slice<u8> = self.plane.pixels.as_slice();\n}\nfn read_after_growth(p: *Cache) -> u8 {\n    let s = p.bytes();\n    p.plane.pixels.push(1u8);\n    s[0usize].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::allocation_wrong",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nstruct Plane { pixels: Vec<u8> }\nstruct Cache { plane: Plane, index: Vec<u8> }\nimpl Cache {\n    pub fn bytes(*self) -> &self.plane.pixels.buffer() Slice<u8> = self.index.as_slice();\n}\nfn read_after_growth(p: *Cache) -> u8 {\n    let s = p.bytes();\n    p.index.push(1u8);\n    s[0usize].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7304"
+        ],
+        "diag_substrings": [
+          "self.index"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::allocation_loaded_kill",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nstruct Pair { a: Vec<u8>, b: *Vec<u8> }\npub fn first(p: *Pair) -> &p.a.buffer() Slice<u8> = p.a.as_slice();\npub fn change(p: *Pair)\nwhere outcomes modify(p) and kill(.heap) and write(.heap) and read(.heap) and kill(p.b.buffer()) and system(),\n{ p.b.push(1u8); }\nfn run(p: *Pair) -> u8 {\n    let s = first(p);\n    change(p);\n    s[0usize].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::allocation_loaded_view",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nstruct Pair { a: *Vec<u8>, b: *Vec<u8> }\npub fn first(p: *Pair) -> &p.a.buffer() Slice<u8> = p.a.as_slice();\npub fn change(p: *Pair)\nwhere outcomes modify(p) and kill(.heap) and write(.heap) and read(.heap) and kill(p.b.buffer()) and system(),\n{ p.b.push(1u8); }\nfn run(p: *Pair) -> u8 {\n    let s = first(p);\n    change(p);\n    s[0usize].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::global_root",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstatic first: i32 = 1;\nstatic var second: i32 = 2;\nfn fetch() -> i32\nwhere outcomes read(.global)\n{\n    first\n}\nfn update()\nwhere outcomes write(.global)\n{\n    unsafe { second = 42; }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::global_root_wrong",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic first: i32 = 1;\nstatic var second: i32 = 2;\nfn fetch() -> i32\nwhere outcomes read(second'cell)\n{\n    first\n}\nfn update()\nwhere outcomes read(.global)\n{\n    unsafe { second = 42; }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "read(first'cell)",
+          "write(second'cell)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::variadic_storage",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "use std.prelude.*;\npub fn pack(...xs: Slice<i32>) -> &xs Slice<i32> { xs }\nfn main() -> i32 { let xs = pack(1, 2); xs.len().as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::variadic_storage_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\npub fn pack(...xs: Slice<i32>) -> &xs Slice<i32> { xs }\nfn main() -> i32 { let xs = pack(1, 2); xs.len().as(i32) }\nfn escape() -> Slice<i32> { pack(1, 2) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cannot return"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::qualified_return",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait State {\n    spec fn region(*self) -> MemoryView { self }\n    fn ptr(*self) -> &Self.as(State).region(self) *i32;\n}\nstruct Data { n: i32, m: i32 }\nimpl State for Data {\n    spec fn region(*self) -> MemoryView { self.n'refcell }\n    fn ptr(*self) -> &Self.as(State).region(self) *i32 { self.m }\n}\npub fn fetch(p: *A) -> &A.as(State).region(p) *i32 where A :- State { p.ptr() }\nfn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref).* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "self.m"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::qualified_return_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait State {\n    spec fn region(*self) -> MemoryView { self }\n    fn ptr(*self) -> &Self.as(State).region(self) *i32;\n}\nstruct Data { n: i32, m: i32 }\nimpl State for Data {\n    spec fn region(*self) -> MemoryView { self.n'refcell }\n    fn ptr(*self) -> &Self.as(State).region(self) *i32 { self.n }\n}\npub fn fetch(p: *A) -> &A.as(State).region(p) *i32 where A :- State { p.ptr() }\nfn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref).* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::write_in_read_case",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Buffer { len: usize, cap: usize }\nimpl Buffer {\n    spec fn length(*self) -> usize = self.len.*;\n    spec fn capacity(*self) -> usize = self.cap.*;\n    pub fn grow(*self, additional: usize) -> i32\n    where outcomes\n        case:fits self.length() + additional <= self.capacity() => read(self),\n        case:grow else => modify(self),\n    {\n        let size = self.len.*;\n        if size + additional <= self.cap.* { self.cap.* = 0usize; 41 } else { self.cap.* = size + additional; 42 }\n    }\n}\nfn main() -> i32 { var buf = Buffer { len: 1usize, cap: 2usize } buf.grow(2usize) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "case:fits"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::write_in_else",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Buffer { len: usize, cap: usize }\nimpl Buffer {\n    spec fn length(*self) -> usize = self.len.*;\n    spec fn capacity(*self) -> usize = self.cap.*;\n    pub fn grow(*self, additional: usize) -> i32\n    where outcomes\n        case:fits self.length() + additional <= self.capacity() => read(self),\n        case:grow else => modify(self),\n    {\n        let size = self.len.*;\n        if size + additional <= self.cap.* { 41 } else { self.cap.* = size + additional; 42 }\n    }\n}\nfn main() -> i32 { var buf = Buffer { len: 1usize, cap: 2usize } buf.grow(2usize) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::nested_read_case",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Size { len: usize } impl Size { spec fn get(*self) -> usize = self.len.*; } struct Buffer { size: Size, cap: usize }\nimpl Buffer {\n    spec fn length(*self) -> usize = self.size.get();\n    spec fn capacity(*self) -> usize = self.cap.*;\n    pub fn grow(*self, additional: usize) -> i32\n    where outcomes\n        case:fits self.length() + additional <= self.capacity() => read(self),\n        case:grow else => modify(self),\n    {\n        let size = self.size.len.*;\n        if size + additional <= self.cap.* { self.cap.* = 0usize; 41 } else { self.cap.* = size + additional; 42 }\n    }\n}\nfn main() -> i32 { var buf = Buffer { size: Size { len: 1usize }, cap: 2usize } buf.grow(2usize) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "case:fits"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::nested_write_case",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Size { len: usize } impl Size { spec fn get(*self) -> usize = self.len.*; } struct Buffer { size: Size, cap: usize }\nimpl Buffer {\n    spec fn length(*self) -> usize = self.size.get();\n    spec fn capacity(*self) -> usize = self.cap.*;\n    pub fn grow(*self, additional: usize) -> i32\n    where outcomes\n        case:fits self.length() + additional <= self.capacity() => read(self),\n        case:grow else => modify(self),\n    {\n        let size = self.size.len.*;\n        if size + additional <= self.cap.* { 41 } else { self.cap.* = size + additional; 42 }\n    }\n}\nfn main() -> i32 { var buf = Buffer { size: Size { len: 1usize }, cap: 2usize } buf.grow(2usize) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::write_after_join",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Buffer { len: usize, cap: usize }\nimpl Buffer {\n    spec fn length(*self) -> usize = self.len.*;\n    spec fn capacity(*self) -> usize = self.cap.*;\n    pub fn grow(*self, additional: usize) -> i32\n    where outcomes\n        case:fits self.length() + additional <= self.capacity() => read(self),\n        case:grow else => modify(self),\n    {\n        let size = self.len.*;\n        let result = if size + additional <= self.cap.* { 41 } else { 42 } self.cap.* = size; result\n    }\n}\nfn main() -> i32 { var buf = Buffer { len: 1usize, cap: 2usize } buf.grow(2usize) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "case:fits"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::indexed_read",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Buffer { data: *i32 }\nimpl Buffer {\n    spec fn at(*self, index: usize) -> MemoryView { self.data.*'refcell(index) }\n    spec fn sub(*self, start: usize, end: usize) -> MemoryView { self.data.*'refcell(start..end) }\n    pub fn get(*self, i: usize) -> i32 where outcomes read(self.at(i), self.sub(0usize, 2usize)) { 42 }\n}\npub fn relay(i: usize, b: *Buffer) -> i32 where outcomes read(b.at(i), b.sub(0usize, 2usize)) { b.get(i) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::indexed_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Buffer { data: *i32 }\nimpl Buffer {\n    spec fn at(*self, index: usize) -> MemoryView { self.data.*'refcell(index) }\n    spec fn sub(*self, start: usize, end: usize) -> MemoryView { self.data.*'refcell(start..end) }\n    pub fn get(*self, i: usize) -> i32 where outcomes write(self.at(i), self.sub(0usize, 2usize)) { 42 }\n}\npub fn relay(i: usize, b: *Buffer) -> i32 where outcomes read(b.at(i), b.sub(0usize, 2usize)) { b.get(i) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "write(b)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::scalar_spec",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Size { n: usize }\nimpl Size {\n    spec fn length(*self) -> usize { self.n.* }\n    pub fn get(*self) -> usize where outcomes read(self, self.length()) { self.n.* }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "AsCell"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::field_view",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Size { n: usize }\nimpl Size {\n    spec fn length(*self) -> usize { self.n.* }\n    pub fn get(*self) -> usize where outcomes read(self, self.n) { self.n.* }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::generic_view",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pub fn f(x: T) where T :- AsCell, outcomes read(x) and x'drop_outcomes {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::scalar_view_result",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "spec fn scalar(p: *i32) -> i32 { 2 } spec fn view(p: *i32) -> MemoryView { scalar(p) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "AsCell"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::bound_view_result",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "spec fn view(x: T) -> MemoryView where T :- AsCell { x }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::pointer_projection",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Data { n: i32, m: i32 }\nspec fn project(p: *Data) -> &p *i32 { p.n }\nimpl Data {\n    pub spec fn region(*self) -> MemoryView { project(self)'refcell }\n    pub fn get(*self) -> i32 where outcomes read(self.region()) { self.n.* }\n}\nfn main() -> i32 { let d = Data { n: 42, m: 0 } d.get() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::pointer_projection_sibling",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Data { n: i32, m: i32 }\nspec fn project(p: *Data) -> &p *i32 { p.n }\nimpl Data {\n    pub spec fn region(*self) -> MemoryView { project(self)'refcell }\n    pub fn get(*self) -> i32 where outcomes read(self.region()) { self.m.* }\n}\nfn main() -> i32 { let d = Data { n: 42, m: 0 } d.get() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "read(self.m)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::trait_view",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait State {\n    spec fn region(*self) -> MemoryView { self }\n    fn get(*self) -> i32 where outcomes read(Self.region(self));\n}\nstruct Data { n: i32, m: i32 }\nimpl State for Data {\n    spec fn region(*self) -> MemoryView { self.n'refcell }\n    fn get(*self) -> i32 { self.n.* }\n}\nfn fetch(p: *A) -> i32\nwhere A: Type, requires A :- State, outcomes read(A.as(State).region(p))\n{ p.get() }\nfn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::trait_view_sibling",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait State {\n    spec fn region(*self) -> MemoryView { self }\n    fn get(*self) -> i32 where outcomes read(Self.region(self));\n}\nstruct Data { n: i32, m: i32 }\nimpl State for Data {\n    spec fn region(*self) -> MemoryView { self.n'refcell }\n    fn get(*self) -> i32 { self.m.* }\n}\nfn fetch(p: *A) -> i32\nwhere A: Type, requires A :- State, outcomes read(A.as(State).region(p))\n{ p.get() }\nfn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308"
+        ],
+        "diag_substrings": [
+          "read(self.m)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::trait_union",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait State {\n    spec fn region(*self) -> MemoryView { self }\n    fn get(*self) -> i32 where outcomes read(Self.region(self));\n}\nstruct Data { n: i32, m: i32 }\nimpl State for Data {\n    spec fn region(*self) -> MemoryView { union_view(self.n'refcell, self.m'refcell) }\n    fn get(*self) -> i32 { self.m.* }\n}\nfn fetch(p: *A) -> i32\nwhere A: Type, requires A :- State, outcomes read(A.as(State).region(p))\n{ p.get() }\nfn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::trait_union_sibling",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait State {\n    spec fn region(*self) -> MemoryView { self }\n    fn get(*self) -> i32 where outcomes read(Self.region(self));\n}\nstruct Data { n: i32, m: i32, z: i32 }\nimpl State for Data {\n    spec fn region(*self) -> MemoryView { union_view(self.n'refcell, self.m'refcell) }\n    fn get(*self) -> i32 { self.z.* }\n}\nfn fetch(p: *A) -> i32\nwhere A: Type, requires A :- State, outcomes read(A.as(State).region(p))\n{ p.get() }\nfn main() -> i32 { let d = Data { n: 42, m: 0, z: 1 } fetch(d.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308"
+        ],
+        "diag_substrings": [
+          "read(self.z)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::trait_access",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Inspect {\n    fn inspect(*self, other: *i32) -> i32 where outcomes read(self) and write(other);\n}\nstruct Data { n: i32 }\nimpl Inspect for Data {\n    fn inspect(*self, dst: *i32) -> i32 { dst.* = 1; self.n.* }\n}\nfn main() -> i32 { let d = Data { n: 42 } let x = 0; d.inspect(x.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::trait_access_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Inspect {\n    fn inspect(*self, other: *i32) -> i32 where outcomes read(self) and write(other);\n}\nstruct Data { n: i32 }\nimpl Inspect for Data {\n    fn inspect(*self, dst: *i32) -> i32 { self.n.* = 1; self.n.* }\n}\nfn main() -> i32 { let d = Data { n: 42 } let x = 0; d.inspect(x.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308"
+        ],
+        "diag_substrings": [
+          "write(self.n)",
+          "revise the trait method"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::trait_access_read",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Inspect {\n    fn inspect(*self, other: *i32) -> i32 where outcomes read(self) and write(other);\n}\nstruct Data { n: i32 }\nimpl Inspect for Data {\n    fn inspect(*self, dst: *i32) -> i32 { dst.* = 1; dst.* }\n}\nfn main() -> i32 { let d = Data { n: 42 } let x = 0; d.inspect(x.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308"
+        ],
+        "diag_substrings": [
+          "read(dst)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::trait_empty",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Inspect {\n    fn inspect(*self, other: *i32) -> i32 where outcomes empty_effect();\n}\nstruct Data { n: i32 }\nimpl Inspect for Data {\n    fn inspect(*self, dst: *i32) -> i32 { self.n.* }\n}\nfn main() -> i32 { let d = Data { n: 42 } let x = 0; d.inspect(x.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308"
+        ],
+        "diag_substrings": [
+          "read(self.n)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::quoted",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait State {\n    spec fn region(*self) -> MemoryView;\n    fn get(*self) -> i32\n    where outcomes read(Self.region(self));\n}\nstruct Wrap where T, requires T :- State, quote p: lift *T, quote q: lift *T { x: i32 }\nimpl Wrap<T, p, q> where T, requires T :- State, quote p: lift *T, quote q: lift *T {\n    spec fn region(*self) -> MemoryView { union_view(self, T.region(q)) }\n    fn test_value(*self) -> i32\n    where outcomes read(self.region())\n    {\n        q.get()\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::quoted_other",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait State {\n    spec fn region(*self) -> MemoryView;\n    fn get(*self) -> i32\n    where outcomes read(Self.region(self));\n}\nstruct Wrap where T, requires T :- State, quote p: lift *T, quote q: lift *T { x: i32 }\nimpl Wrap<T, p, q> where T, requires T :- State, quote p: lift *T, quote q: lift *T {\n    spec fn region(*self) -> MemoryView { union_view(self, T.region(q)) }\n    fn test_value(*self) -> i32\n    where outcomes read(self.region())\n    {\n        p.get()\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "read(env #0)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::union",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Data { n: i32, m: i32, z: i32 }\nspec fn pair(a: *Data, b: *Data) -> MemoryView {\n    union_view(a.n'refcell, union_view(empty_view(), b.m'refcell))\n}\nimpl Data {\n    spec fn region(*self) -> MemoryView { pair(self, self) }\n    pub fn get(*self) -> i32\n    where outcomes read(self.region())\n    {\n        self.n.* + self.m.*\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::union_sibling",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Data { n: i32, m: i32, z: i32 }\nspec fn pair(a: *Data, b: *Data) -> MemoryView {\n    union_view(a.n'refcell, union_view(empty_view(), b.m'refcell))\n}\nimpl Data {\n    spec fn region(*self) -> MemoryView { pair(self, self) }\n    pub fn get(*self) -> i32\n    where outcomes read(self.region())\n    {\n        self.n.* + self.z.*\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "read(self.z)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::value_view",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Leaf { n: i32, m: i32 }\nimpl Leaf {\n    pub fn get(*self) -> i32\n    where outcomes read(self.value_view())\n    {\n        self.n.*\n    }\n    pub spec fn value_view(self) -> MemoryView { self.n'cell }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::value_view_sibling",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Leaf { n: i32, m: i32 }\nimpl Leaf {\n    pub fn get(*self) -> i32\n    where outcomes read(self.value_view())\n    {\n        self.m.*\n    }\n    pub spec fn value_view(self) -> MemoryView { self.n'cell }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "read(self.m)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::named_view",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Leaf { n: i32, m: i32 }\nimpl Leaf {\n    pub fn get(*self) -> i32\n    where outcomes read(self.value_view())\n    {\n        self.n.*\n    }\n    pub spec fn value_view(*self) -> MemoryView { self.n'refcell }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::named_view_sibling",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Leaf { n: i32, m: i32 }\nimpl Leaf {\n    pub fn get(*self) -> i32\n    where outcomes read(self.value_view())\n    {\n        self.m.*\n    }\n    pub spec fn value_view(*self) -> MemoryView { self.n'refcell }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "read(self.m)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::nested",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Leaf { tag: i32, number: i32 }\nstruct Pair { a: Leaf, b: Leaf }\npub fn allowed(p: *Pair) -> &p.b *i32\nwhere outcomes write(p.b)\n{\n    p.b.number.* = 9i32;\n    p.b.number\n}\npub fn sibling(p: *Pair) -> &p.a.number *i32\nwhere outcomes write(p.a.number)\n{\n    p.b.number.* = 9i32;\n    p.b.number\n}\npub fn peer(p: *Pair)\nwhere outcomes write(p.a)\n{\n    p.b.number.* = 9i32;\n}\npub fn same_parent(p: *Pair) -> &p.b.tag *i32 {\n    p.b.number\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301",
+          "E7304"
+        ],
+        "diag_substrings": [
+          "write(p.b.number)",
+          "&p.b.number"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::synthetic_nominal",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "comptime fn Make() -> Type {\n    let draft = meta.StructBuilder.new(.name = .Pair);\n    draft.add_field(.left, i32);\n    draft.add_field(.right, i32);\n    draft.Build()\n}\ntypealias Pair = Make();\npub fn project(p: *Pair) -> &p.left *i32 {\n    p.right\n}\nimpl Pair {\n    pub fn select(*self) -> &self.left *i32 {\n        self.right\n    }\n}\nfn main() -> i32 {\n    let pair = Pair { left: 11i32, right: 22i32 }\n    project(pair.ref).* + Pair.select(pair.ref).*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7304"
+        ],
+        "diag_substrings": [
+          "&self.right",
+          "&p.right"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::public",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "struct Leaf { tag: i32, number: i32 }\nstruct Pair { a: Leaf, b: Leaf }\npub fn point(p: *Leaf) -> &p.number *i32 {\n    p.number\n}\npub fn select(p: *Pair) -> &p.b.number *i32 {\n    point(p.b)\n}\npub fn set(p: *Leaf)\nwhere outcomes write(p.number)\n{\n    p.number.* = 9i32;\n}\npub fn update(p: *Pair)\nwhere outcomes write(p.b.number)\n{\n    set(p.b);\n}\npub fn get(p: *Leaf) -> i32\nwhere outcomes read(p.number)\n{\n    p.number.*\n}\npub fn read_back(p: *Pair) -> i32\nwhere outcomes read(p.b)\n{\n    get(p.b)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::public_wrong",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Leaf { tag: i32, number: i32 }\nstruct Pair { a: Leaf, b: Leaf }\npub fn point(p: *Leaf) -> &p.number *i32 {\n    p.number\n}\npub fn select(p: *Pair) -> &p.a.number *i32 {\n    point(p.b)\n}\npub fn set(p: *Leaf)\nwhere outcomes write(p.number)\n{\n    p.number.* = 9i32;\n}\npub fn update(p: *Pair)\nwhere outcomes write(p.a.number)\n{\n    set(p.b);\n}\npub fn get(p: *Leaf) -> i32\nwhere outcomes read(p.number)\n{\n    p.number.*\n}\npub fn read_back(p: *Pair) -> i32\nwhere outcomes read(p.a)\n{\n    get(p.b)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301",
+          "E7304"
+        ],
+        "diag_substrings": [
+          "write(p.b.number)",
+          "read(p.b.number)",
+          "&p.b.number"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::private",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "struct Leaf { tag: i32, number: i32 }\nstruct Pair { a: Leaf, b: Leaf }\nfn point(p: *Leaf) -> *i32 {\n    p.number\n}\npub fn select(p: *Pair) -> &p.b.number *i32 {\n    point(p.b)\n}\nfn set(p: *Leaf)\n{\n    p.number.* = 9i32;\n}\npub fn update(p: *Pair)\nwhere outcomes write(p.b.number)\n{\n    set(p.b);\n}\nfn get(p: *Leaf) -> i32\n{\n    p.number.*\n}\npub fn read_back(p: *Pair) -> i32\nwhere outcomes read(p.b)\n{\n    get(p.b)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::private_wrong",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Leaf { tag: i32, number: i32 }\nstruct Pair { a: Leaf, b: Leaf }\nfn point(p: *Leaf) -> *i32 {\n    p.number\n}\npub fn select(p: *Pair) -> &p.a.number *i32 {\n    point(p.b)\n}\nfn set(p: *Leaf)\n{\n    p.number.* = 9i32;\n}\npub fn update(p: *Pair)\nwhere outcomes write(p.a.number)\n{\n    set(p.b);\n}\nfn get(p: *Leaf) -> i32\n{\n    p.number.*\n}\npub fn read_back(p: *Pair) -> i32\nwhere outcomes read(p.a)\n{\n    get(p.b)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301",
+          "E7304"
+        ],
+        "diag_substrings": [
+          "write(p.b.number)",
+          "read(p.b.number)",
+          "&p.b.number"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::drop_env_relocation_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\npub struct Counter {\n    drops: i32,\n}\n\npub struct Guard\nwhere\n    quote alloc: lift *Counter,\n{\n    tag: i32,\n}\n\nimpl Drop for Guard<.alloc = alloc>\nwhere\n    quote alloc: lift *Counter,\n{\n    fn drop(*self) {\n        alloc.drops.* = alloc.drops.* + 1i32;\n    }\n}\n\npub fn drop_default_vec(x: i32) -> i32\nwhere\n    outcomes read(.heap) and write(.heap) and kill(.heap) and system(),\n{\n    let unrelated = x + 1i32;\n    var items = Vec<i32>.new();\n    items.push(unrelated);\n    items.len().as(i32)\n}\n\npub fn drop_local_env() -> i32\nwhere\n    outcomes empty_effect(),\n{\n    var local_counter = Counter { drops: 0i32 };\n    let guard = Guard<.alloc = local_counter.ref> { tag: 1i32 };\n    guard.tag\n}\n\npub fn drop_param_env_ok(alloc: *Counter) -> i32\nwhere\n    outcomes modify(alloc),\n{\n    let guard = Guard<.alloc = alloc> { tag: 2i32 };\n    guard.tag\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::drop_env_relocation_bad",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub struct Counter {\n    drops: i32,\n}\n\npub struct Guard\nwhere\n    quote alloc: lift *Counter,\n{\n    tag: i32,\n}\n\nimpl Drop for Guard<.alloc = alloc>\nwhere\n    quote alloc: lift *Counter,\n{\n    fn drop(*self) {\n        alloc.drops.* = alloc.drops.* + 1i32;\n    }\n}\n\npub fn drop_param_env_bad(alloc: *Counter) -> i32\nwhere\n    outcomes empty_effect(),\n{\n    let guard = Guard<.alloc = alloc> { tag: 3i32 };\n    guard.tag\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "read(alloc.drops)",
+          "write(alloc.drops)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::opaque_call_kills_follow_direct_inline_arguments::direct",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "use std.prelude.*;\nstruct Pane { lines: Vec<i32>, other: Vec<i32> }\nstruct Editor { pane: Pane, extra: Vec<i32> }\npub fn dispatch(state: *Editor, change: fn(*Vec<i32>))\nwhere\n    outcomes modify(state) and kill(state.pane.lines.buffer()) and modify(.heap) and kill(.heap) and system(),\n{\n    change(state.pane.lines);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::opaque_call_kills_follow_direct_inline_arguments::loaded",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nstruct Proxy { link: *Vec<i32>, data: Vec<i32> }\npub fn dispatch(s: *Proxy, change: fn(*Vec<i32>))\nwhere\n    outcomes modify(s) and kill(s.data.buffer()) and modify(.heap) and kill(.heap) and system(),\n{\n    change(s.link.*);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "kill(s.buffer())"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::opaque_call_kills_follow_direct_inline_arguments::sibling",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nstruct Pane { lines: Vec<i32>, other: Vec<i32> }\nstruct Editor { pane: Pane, extra: Vec<i32> }\npub fn dispatch(state: *Editor, change: fn(*Vec<i32>))\nwhere\n    outcomes modify(state) and kill(state.pane.other.buffer()) and modify(.heap) and kill(.heap) and system(),\n{\n    change(state.pane.lines);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_projection_contracts::opaque_call_kills_follow_direct_inline_arguments::stale",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nstruct Pane { lines: Vec<i32>, other: Vec<i32> }\nstruct Editor { pane: Pane, extra: Vec<i32> }\npub fn dispatch(state: *Editor, change: fn(*Vec<i32>))\nwhere\n    outcomes modify(state) and kill(state.pane.lines.buffer()) and modify(.heap) and kill(.heap) and system(),\n{\n    change(state.pane.lines);\n}\n\nfn stale(state: *Editor, change: fn(*Vec<i32>)) -> usize {\n    let before = state.pane.lines.as_slice();\n    dispatch(state, change);\n    before.len()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

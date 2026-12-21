@@ -3,6 +3,7 @@ use crc32.{Crc32, crc32_ieee, crc32_ieee_str, crc32c, crc32c_str}
 use fnv.{Fnv1a64, fnv1a_64, fnv1a_64_str}
 use murmur3.{Murmur3_32, murmur3_32, murmur3_32_str}
 use std.prelude.*;
+use xxh3.{Xxh128, Xxh3_128, xxh3_128, xxh3_128_scalar, xxh3_128_str}
 use xxhash.{XXH_PRIME64_1, XxHash64, xxh64, xxh64_str}
 
 const XXH_SANITY_SEED: u64 = 2654435761;
@@ -295,4 +296,145 @@ test utf8_text_is_hashed_as_bytes {
     std.panic.assert(fnv1a_64_str(text) == fnv1a_64(data));
     std.panic.assert(crc32_ieee_str(text) == crc32_ieee(data));
     std.panic.assert(crc32c_str(text) == crc32c(data));
+    std.panic.assert(xxh3_128_str(text) == xxh3_128(data));
+}
+
+fn assert_xxh3_sanity(len: usize, want_hi: u64, want_lo: u64) {
+    let buf = make_sanity_buffer(len);
+    let got = xxh3_128(buf.as_slice());
+    std.panic.assert_eq(got.hi, want_hi);
+    std.panic.assert_eq(got.lo, want_lo);
+}
+
+test xxh3_128_official_reference_vectors {
+    -- Verified bit-for-bit against official `xxh128sum` across every length regime:
+    -- 0, 1..3, 4..8, 9..16, 17..128, 129..240, and >240 (1, 2, 4 blocks + unaligned tails).
+    assert_xxh3_sanity(0usize, 0x99AA06D3014798D8u64, 0x6001C324468D497Fu64);
+    assert_xxh3_sanity(1usize, 0xA6CD5E9392000F6Au64, 0xC44BDFF4074EECDBu64);
+    assert_xxh3_sanity(2usize, 0x76750C3C7BF95668u64, 0x7A9978044CB8A8BBu64);
+    assert_xxh3_sanity(3usize, 0x96C9E69D71259702u64, 0x3F968B83E9A87DC3u64);
+    assert_xxh3_sanity(4usize, 0xB82A7C2448B34634u64, 0x9ED107EEB27C98A0u64);
+    assert_xxh3_sanity(5usize, 0x77713043159B38A2u64, 0x3DC66B470CC1DDF0u64);
+    assert_xxh3_sanity(8usize, 0xAC605166DCC08D79u64, 0x50CF99BAD5CF962Eu64);
+    assert_xxh3_sanity(9usize, 0x46FFF7EB3F33B11Du64, 0xB2039104D2F1051Cu64);
+    assert_xxh3_sanity(12usize, 0xF0D757519DAA69F3u64, 0xAC713755E669B3AAu64);
+    assert_xxh3_sanity(16usize, 0x06A5C500F7396F72u64, 0xD47638BF87AC5789u64);
+    assert_xxh3_sanity(17usize, 0xE5399DAFC2044A09u64, 0x38EFB512B295E427u64);
+    assert_xxh3_sanity(32usize, 0x6150186E2042FED0u64, 0x670FA996661BF5B4u64);
+    assert_xxh3_sanity(64usize, 0xE0668855BEEE497Bu64, 0xBAAC72D2BCCAD454u64);
+    assert_xxh3_sanity(127usize, 0xA7C02C0629F4DD53u64, 0xC383B2B5D773A448u64);
+    assert_xxh3_sanity(128usize, 0x787EF7A7D8DBD6C0u64, 0xE67909F8F46F8EE1u64);
+    assert_xxh3_sanity(129usize, 0x556BB86EDA8BF18Du64, 0xC9117C1E071386D3u64);
+    assert_xxh3_sanity(192usize, 0x3D8287102244E2C5u64, 0xC456A241F30CB1D0u64);
+    assert_xxh3_sanity(239usize, 0x2D351CEA9429741Fu64, 0xCCDEF7D56CE02667u64);
+    assert_xxh3_sanity(240usize, 0x9D788A87FF2DB6B9u64, 0xF13E75B202DDF57Du64);
+    assert_xxh3_sanity(241usize, 0x49460F718BB2B59Bu64, 0x281410FD53152172u64);
+    assert_xxh3_sanity(255usize, 0x1D091BC34725BB40u64, 0x917C8BFDC005F818u64);
+    assert_xxh3_sanity(256usize, 0xF5EC1864384CF377u64, 0x62945C6F9A69E20Au64);
+    assert_xxh3_sanity(512usize, 0x3ABF5EA6711E2968u64, 0x2670A49459B231DAu64);
+    assert_xxh3_sanity(1023usize, 0x6E8B1C6604214328u64, 0x6E2516D2B7082F69u64);
+    assert_xxh3_sanity(1024usize, 0x20CCBE01F48BC142u64, 0x95C63C696323768Eu64);
+    assert_xxh3_sanity(1025usize, 0x556D4FD89BFD35CBu64, 0x890C433F563CA294u64);
+    assert_xxh3_sanity(2048usize, 0x4D222AFEA62CA944u64, 0x8C9A8E3F25D392D6u64);
+    assert_xxh3_sanity(2243usize, 0x52A472D5A813AC26u64, 0x01D4C244CBE2B06Au64);
+    assert_xxh3_sanity(4096usize, 0x70FA908F6FEBA1B1u64, 0x862B1EAAB93D2798u64);
+    assert_xxh3_sanity(8192usize, 0x1EA03B26786A6E1Bu64, 0x2EF9B33A2937E9D5u64);
+    assert_xxh3_sanity(16384usize, 0xEC878F0C2DAE0B6Du64, 0x1F1C7CD5538B9464u64);
+    assert_xxh3_sanity(65536usize, 0x8795AF79D946D60Eu64, 0xA6AB77C013901B8Au64);
+
+    -- Verify explicit AVX2-dispatched path matches scalar path bit-for-bit across >240B regimes.
+    let simd_lens: Array<usize, 7> = [241, 512, 1024, 2048, 4096, 8192, 16384];
+    for i in 0usize..simd_lens.len() {
+        let buf = make_sanity_buffer(simd_lens[i].*);
+        let data = buf.as_slice();
+        std.panic.assert_eq(xxh3_128(data), xxh3_128_scalar(data));
+    }
+
+    let s0 = xxh3_128_str("");
+    std.panic.assert_eq(s0, Xxh128.new(0x6001C324468D497Fu64, 0x99AA06D3014798D8u64));
+    let s1 = xxh3_128_str("a");
+    std.panic.assert_eq(s1, Xxh128.new(0xE6C632B61E964E1Fu64, 0xA96FAF705AF16834u64));
+    let s3 = xxh3_128_str("abc");
+    std.panic.assert_eq(s3, Xxh128.new(0x78AF5F94892F3950u64, 0x06B05AB6733A6185u64));
+    let s9 = xxh3_128_str("123456789");
+    std.panic.assert_eq(s9, Xxh128.new(0xE9716427681D5860u64, 0x33119477EDE5DCD5u64));
+    let sn = xxh3_128_str("Nobody inspects the spammish repetition");
+    std.panic.assert_eq(sn, Xxh128.new(0x9F1A957522431B91u64, 0xA32C6F55B80B5F44u64));
+    let sf = xxh3_128_str("The quick brown fox jumps over the lazy dog");
+    std.panic.assert_eq(sf, Xxh128.new(0x24A1CC2E3A8A7651u64, 0xDDD650205CA3E7FAu64));
+
+    -- Digest conversion parity (`to_tuple`, `to_u128`, `to_be_bytes`, `to_le_bytes`)
+    let (lo, hi) = sf.to_tuple();
+    std.panic.assert_eq(lo, sf.lo);
+    std.panic.assert_eq(hi, sf.hi);
+    let be = sf.to_be_bytes();
+    let le = sf.to_le_bytes();
+    std.panic.assert_eq(u128.from_be_bytes(be), sf.to_u128());
+    std.panic.assert_eq(u128.from_le_bytes(le), sf.to_u128());
+}
+
+test xxh3_128_streaming_chunked_reset_and_typed_writers {
+    let lengths: Array<usize, 14> = [0, 1, 3, 8, 16, 64, 128, 240, 241, 256, 300, 1024, 1025, 2243];
+    let chunks: Array<usize, 9> = [1, 3, 7, 63, 64, 65, 240, 256, 511];
+
+    for li in 0usize..lengths.len() {
+        let len = lengths[li].*;
+        let buf = make_sanity_buffer(len);
+        let data = buf.as_slice();
+        let expected = xxh3_128(data);
+
+        for ci in 0usize..chunks.len() {
+            let cs = chunks[ci].*;
+            var h = Xxh3_128.new();
+            var pos = 0usize;
+            while pos < len {
+                let end = if pos + cs < len { pos + cs } else { len }
+                h.ref.update(data.slice(pos, end).unwrap());
+
+                -- Non-destructive mid-stream `finalize()` must match one-shot prefix.
+                std.panic.assert_eq(h.ref.finalize(), xxh3_128(data.slice(0usize, end).unwrap()));
+                pos = end;
+            }
+            std.panic.assert_eq(h.ref.total_len(), len.as(u64));
+            std.panic.assert_eq(h.ref.finalize(), expected);
+            std.panic.assert_eq(h.ref.finalize_tuple(), expected.to_tuple());
+            std.panic.assert_eq(h.ref.finalize_bytes(), expected.to_be_bytes());
+            std.panic.assert_eq(h.ref.finalize_le_bytes(), expected.to_le_bytes());
+        }
+    }
+
+    -- Verify `write_u8`, `write_u32_le`, `write_u64_le` (including across the 256B buffer rollover)
+    -- and `reset()` + `Eq` parity.
+    var raw = Vec<u8>.new();
+    var h_typed = Xxh3_128.new();
+    for i in 0u64..40u64 {
+        let b = (i % 251u64).as(u8);
+        let w32 = (i.wrapping_mul(0x9E37_79B1u64))'bitvec[0..32].as(u32);
+        let w64 = i.wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+        h_typed.ref.write_u8(b);
+        h_typed.ref.write_u32_le(w32);
+        h_typed.ref.write_u64_le(w64);
+
+        raw.push(b);
+        raw.extend_from_slice(w32.to_le_bytes().as_slice());
+        raw.extend_from_slice(w64.to_le_bytes().as_slice());
+    }
+    std.panic.assert_eq(h_typed.ref.total_len(), raw.len().as(u64));
+    std.panic.assert_eq(h_typed.ref.finalize(), xxh3_128(raw.as_slice()));
+
+    -- `reset()` must restore exact initial equality and empty digest.
+    var h_fresh = Xxh3_128.new();
+    h_typed.ref.reset();
+    std.panic.assert(h_typed == h_fresh);
+    std.panic.assert_eq(h_typed.ref.finalize(), xxh3_128_str(""));
+
+    -- Two hashers fed the same >256B stream via different chunking must produce identical digests,
+    -- and identically chunked hashers must satisfy `Eq` without touching uninitialized tail bytes.
+    let big = make_sanity_buffer(300usize);
+    var ha = Xxh3_128.new();
+    var hb = Xxh3_128.new();
+    ha.ref.update(big.as_slice());
+    hb.ref.update(big.as_slice());
+    std.panic.assert(ha == hb);
+    std.panic.assert_eq(ha.ref.finalize(), hb.ref.finalize());
 }

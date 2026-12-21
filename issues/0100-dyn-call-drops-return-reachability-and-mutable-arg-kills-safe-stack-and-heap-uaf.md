@@ -1,7 +1,7 @@
 # Issue 0100: `ExprView::DynCall` Drops Return Reachability (`DepSet::new()`) and Omits Mutable Pointer Argument Kills → 100%-Safe Stack UAF & Heap UAF
 
 - **Severity**: Sev-0 (100%-Safe Stack UAF, Heap UAF via Escaped View, and Heap UAF via Unkilled Mutable Argument)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:3692-3722` (`ExprView::DynCall`)
 - **Formal Z3 Proof**: `tmp/formals/deep-audit/round-84a05d05/verify_w13_soundness.py` (`0100A-buggy` SAT, `0100B-buggy` SAT)

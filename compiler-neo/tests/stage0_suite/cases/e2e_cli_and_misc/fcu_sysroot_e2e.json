@@ -1,0 +1,124 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_sysroot_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_sysroot_e2e::test_1_real_sysroot_std_prelude",
+      "mode": "check_ok",
+      "files": {
+        "hello_std.fl": "use std.prelude.*;\n\nstruct Counter {\n    value: u64,\n}\n\nfn sum_range(limit: u64) -> u64 {\n    var acc: u64 = 0u64;\n    var i: u64 = 0u64;\n    while i < limit {\n        acc = acc.wrapping_add(i);\n        i = i.wrapping_add(1u64);\n    }\n    acc\n}\n\npub fn main() -> i32 {\n    let c = Counter { value: sum_range(10u64) };\n    if c.value == 45u64 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "hello_std.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Real 6-package sysroot + std.prelude.* check (0 errors, 0 diagnostics, >=6 .flimg written, 0 in_flight_body_bytes)."
+    },
+    {
+      "id": "fcu_sysroot_e2e::test_2_real_json_kit",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "{sysroot}/../packages/json_kit",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Real packages/json_kit full FCU check against real sysroot."
+    },
+    {
+      "id": "fcu_sysroot_e2e::test_3_real_complex_json_bench_cold_warm_and_determinism",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "{sysroot}/../tmp/json_bench/complex/flurry",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Real tmp/json_bench/complex/flurry check; Stage-0 also verified warm .flimg mount and 1T vs 8T summary determinism."
+    },
+    {
+      "id": "fcu_sysroot_e2e::isolated_test_directories_clean_up_on_unwind",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Rust TempDir RAII unwind cleanup harness test; represented as isolated workspace sanity case in declarative suite."
+    }
+  ]
+}

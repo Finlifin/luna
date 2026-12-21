@@ -34,20 +34,20 @@ struct Entries {
 
     -- Pop before entering the VM. A suspended frame always owns its
     -- slabs exclusively, including during a recursive host invocation.
-    idle: Vec<ComptimeArena<>> = Vec<ComptimeArena<>>.new(),
+    idle: Vec<ComptimeArena> = Vec<ComptimeArena>.new(),
 }
 
-impl Send for Entries {}
+unsafe impl Send for Entries {}
 
-impl Sync for Entries {}
+unsafe impl Sync for Entries {}
 
 pub struct ComptimeMemo {
     entries: RwLock<Entries>,
 }
 
-impl Send for ComptimeMemo {}
+unsafe impl Send for ComptimeMemo {}
 
-impl Sync for ComptimeMemo {}
+unsafe impl Sync for ComptimeMemo {}
 
 impl ComptimeMemo {
     pub fn new() -> Self =
@@ -56,7 +56,7 @@ impl ComptimeMemo {
                 .new(Entries { heads: HashMap<u64, usize>.new(), calls: Vec<MemoizedCall>.new() }),
         }
 
-    fn acquire(*self, limit: usize) -> ComptimeArena<> {
+    fn acquire(*self, limit: usize) -> ComptimeArena {
         let guard = self.entries.write();
         let mut_pool = guard.as_ptr();
         if mut_pool.idle.pop() is saved? do {
@@ -64,10 +64,10 @@ impl ComptimeMemo {
             arena.limit = limit;
             return arena;
         }
-        ComptimeArena<>.new(.limit = limit)
+        ComptimeArena.new(.limit = limit)
     }
 
-    fn recycle(*self, arena: ComptimeArena<>) {
+    fn recycle(*self, arena: ComptimeArena) {
         var reset = arena;
         reset.reset();
         let guard = self.entries.write();
@@ -79,7 +79,7 @@ impl ComptimeMemo {
 
     pub fn len(*self) -> usize {
         let guard = self.entries.read();
-        count_entries(guard.as_ptr())
+        count_entries(unsafe { guard.as_ptr() })
     }
 }
 
@@ -157,7 +157,7 @@ impl Query {
 
     fn lookup(*self, cache: *ComptimeMemo, hash: u64) -> ?Hit {
         let guard = cache.entries.read();
-        let storage = guard.as_ptr();
+        let storage = unsafe { guard.as_ptr() }
         let i = self.find(storage, hash)?;
         let entry = storage.calls.get_ref(i).unwrap();
         var observed = Vec<Observation>.new();
@@ -216,7 +216,7 @@ impl Query {
     }
 }
 
-fn closed(pool: *SemanticPool<>, term: TermId, depth: usize) -> bool {
+fn closed(pool: *SemanticPool, term: TermId, depth: usize) -> bool {
     return false while depth > 128usize or not pool.contains(term);
     let tag = pool.tag_of(term);
     return false while (tag matches .val_store_handle or .comptime_call)
@@ -238,7 +238,7 @@ fn closed(pool: *SemanticPool<>, term: TermId, depth: usize) -> bool {
 pub fn eval_memoized(
     cache: *ComptimeMemo,
     pt: *PerThread<fcu>,
-    body: *BodyIr<>,
+    body: *BodyIr,
     args: Slice<TermId>,
     budget: *VmBudget,
     revision: Digest128,
@@ -267,8 +267,8 @@ where
 
 fn compute(
     cache: *ComptimeMemo,
-    pool: *SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *SemanticPool,
+    body: *BodyIr,
     args: Slice<TermId>,
     budget: *VmBudget,
     revision: Digest128,

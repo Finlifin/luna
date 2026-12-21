@@ -1,13 +1,4 @@
 -- Finite storage even though Node and Link refer to each other.
--- Build with --copy-protocol Duplicate --drop-protocol Retire.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 enum Link {
     none,
     some(*Node),
@@ -18,9 +9,9 @@ struct Node {
     flag: bool,
 }
 
-impl Duplicate for Link {}
+derive Clone, Copy for Link;
 
-impl Duplicate for Node {}
+derive Clone, Copy for Node;
 
 fn enable(node: *Node) {
     node.flag.* = true;

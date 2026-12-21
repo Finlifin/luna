@@ -1,7 +1,7 @@
 # Issue 0227: `inline_effects` Shadowing Check Ignores Generic `op_args`, Deleting Live Outer Handler and Causing 100%-Safe `SIGSEGV`
 
 - **Severity**: **Sev-0 (100%-Safe Live `SIGSEGV` at Both `-O0` and `-O2`)**
-- **Status**: `Open` on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved (checked `(op_decl, op_args)` with `op_args_equal` and exhaustive-handler check in `is_handler_closed` and `eliminate_handlers_requests`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/inline_effects.rs:361, 461, 520` (`is_handler_closed` — `shadowed` check ignores `op_args`)
   - `compiler/fcu_iir/src/inline_effects.rs:841` (`eliminate_handler_requests` — `shadowed` check ignores `op_args`)

@@ -50,7 +50,8 @@ pub struct ScrollState {
     target: f32,
 }
 
-derive Clone, Copy, Eq, Debug for ScrollState;
+derive Clone, Copy, Debug for ScrollState;
+derive Eq.use(silver_layout.visual_eq) for ScrollState;
 
 impl ScrollState {
     pub fn new(content: f32, viewport: f32, .offset: f32 = 0.0f32) -> Self {
@@ -138,7 +139,8 @@ pub struct ScrollStyle {
     pub auto_hide: bool = true,
 }
 
-derive Clone, Copy, Eq, Debug for ScrollStyle;
+derive Clone, Copy, Debug for ScrollStyle;
+derive Eq.use(silver_layout.visual_eq) for ScrollStyle;
 
 pub struct ScrollGeometry {
     pub track: Rect,

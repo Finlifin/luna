@@ -1,7 +1,7 @@
 # Issue 0249 · `Slice` and `Array` in-place element mutators (`swap`, `reverse`, `rotate_left`/`right`, `swap_with_slice`, `copy_from_slice`, `sort*`) omit `outcomes kill(...)` -> bypass `E7302`/`E7303` for 100%-safe enum type-confusion `SIGSEGV` (`O0=139 | O2=139`)
 
 - **Severity**: **Sev-0** (100%-safe enum variant type confusion & arbitrary pointer forgery `SIGSEGV` across `builtin.mem.Slice` and `builtin.mem.Array` — zero `unsafe`)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `db1666f9`, merged to `dev@59fa191b`) — added `outcomes ... kill(self.*)` / `kill(other.*)` to all 13 `Slice` in-place mutators and `kill(self.*'cell)` to `Array.{swap, reverse}` so live interior views are invalidated (`E7302`).
 - **Affected Subsystem**:
   - `library/builtin/mem/slice.fl:743-809, 858-875, 903-1075` (`Slice.swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort_unstable_by`, `sort_unstable`, `sort_unstable_by_key`, `sort_by`, `sort`, `sort_by_key`)
   - `library/builtin/mem/array.fl:239-261` (`Array.swap`, `Array.reverse`)

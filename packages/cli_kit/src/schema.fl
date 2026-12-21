@@ -469,9 +469,9 @@ pub fn parse_bool_strict(raw: str) -> !CliErr bool {
     }
 }
 
-pub newtype CliI64 = i64;
-pub newtype CliU64 = u64;
-pub newtype CliBool = bool;
+pub newtype CliI64 = pub i64;
+pub newtype CliU64 = pub u64;
+pub newtype CliBool = pub bool;
 
 impl ArgValue<.gnu> for CliI64 {
     fn parse_arg_value(raw: str) -> !DecideAllocErr(allocator) !CliErr Self

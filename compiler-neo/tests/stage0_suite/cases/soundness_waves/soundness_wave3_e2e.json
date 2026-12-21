@@ -1,0 +1,544 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave3_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave3_e2e::issue_0067_simd_div_rem_trap_and_shift_mask_o0_and_o2::div_zero",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "use std.simd.Simd;\n\n^attrs.compilation.inline_never\nfn run_div(x: i32, y: i32) -> i32 {\n    let a = Simd<i32, 4>.splat(x);\n    let b = Simd<i32, 4>.splat(y);\n    let q = a.div(b);\n    q.get(0usize).unwrap_or(0i32)\n}\n\npub fn main() -> i32 {\n    run_div(100i32, 0i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0067: SIMD div_zero must trap deterministically at -O0 and -O2."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0067_simd_div_rem_trap_and_shift_mask_o0_and_o2::rem_zero",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "use std.simd.Simd;\n\n^attrs.compilation.inline_never\nfn run_rem(x: i32, y: i32) -> i32 {\n    let a = Simd<i32, 4>.splat(x);\n    let b = Simd<i32, 4>.splat(y);\n    let r = a.rem(b);\n    r.get(0usize).unwrap_or(0i32)\n}\n\npub fn main() -> i32 {\n    run_rem(100i32, 0i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0067: SIMD rem_zero must trap deterministically at -O0 and -O2."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0067_simd_div_rem_trap_and_shift_mask_o0_and_o2::int_min_div",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "use std.simd.Simd;\n\n^attrs.compilation.inline_never\nfn run_min_div(x: i32, y: i32) -> i32 {\n    let a = Simd<i32, 4>.splat(x);\n    let b = Simd<i32, 4>.splat(y);\n    a.div(b).get(0usize).unwrap_or(0i32)\n}\n\npub fn main() -> i32 {\n    run_min_div(-2147483648i32, -1i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0067: SIMD int_min_div must trap deterministically at -O0 and -O2."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0067_simd_div_rem_trap_and_shift_mask_o0_and_o2::valid_ops",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.simd.Simd;\n\n^attrs.compilation.inline_never\nfn compute(flag: bool, denom: i32, shift: i32) -> i32 {\n    let a = Simd<i32, 4>.splat(20i32);\n    let b = Simd<i32, 4>.splat(denom);\n    -- `if` merges a branch whose `div` splits the LLVM basic block (tests ctx.current_bb PHI validity!)\n    let q = if flag {\n        a.div(b)\n    } else {\n        Simd<i32, 4>.splat(7i32)\n    };\n    let shifted = Simd<i32, 4>.splat(1i32).shl(Simd<i32, 4>.splat(shift));\n    let bits = Simd<u32, 4>.splat(0x3F800000u32);\n    let as_f32 = bits.bitcast(f32, 4);\n    let back_u32 = as_f32.bitcast(u32, 4);\n    let ok_bitcast: i32 = if back_u32.get(0usize).unwrap_or(0u32) == 0x3F800000u32 { 1i32 } else { 0i32 };\n    -- q[0] = 10, shifted[0] = 1 << (40 & 31) = 256 (wrapped mod 256 = 0; check == 256)\n    let ok_shift: i32 = if shifted.get(0usize).unwrap_or(0i32) == 256i32 { 10i32 } else { 0i32 };\n    q.get(0usize).unwrap_or(0i32) + ok_shift + ok_bitcast\n}\n\npub fn main() -> i32 {\n    let r1 = compute(true, 2i32, 40i32);   -- 10 + 10 + 1 = 21\n    let r2 = compute(false, 2i32, 40i32);  -- 7 + 10 + 1 = 18\n    r1 + r2 -- 39\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 39,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0067: SIMD overshift masking, PHI div, and bitcast at -O0 and -O2."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0067_simd_rejects_invalid_lanes_and_bitcast::0067_zero_lanes",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.simd.Simd;\npub fn main() -> i32 {\n    let _v = Simd<u8, 0>.splat(1u8);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0067: reject invalid SIMD lanes/bitcast (0067_zero_lanes)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0067_simd_rejects_invalid_lanes_and_bitcast::0067_bitcast_char",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.simd.Simd;\npub fn main() -> i32 {\n    let v = Simd<u32, 4>.splat(0x110000u32);\n    let _c = v.bitcast(char, 4);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0067: reject invalid SIMD lanes/bitcast (0067_bitcast_char)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0067_simd_rejects_invalid_lanes_and_bitcast::0067_bitcast_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.simd.Simd;\npub fn main() -> i32 {\n    let v = Simd<u64, 2>.splat(0x1234u64);\n    let _p = v.bitcast(*i32, 2);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0067: reject invalid SIMD lanes/bitcast (0067_bitcast_ptr)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0067_simd_rejects_invalid_lanes_and_bitcast::0067_bitcast_size_mismatch",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.simd.Simd;\npub fn main() -> i32 {\n    let v = Simd<u8, 4>.splat(1u8);\n    let _w = v.bitcast(u16, 4);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0067: reject invalid SIMD lanes/bitcast (0067_bitcast_size_mismatch)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0068_direct_passing_drop_cleanup_on_early_exit_and_diverging_arms",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "^attrs.effects.direct_passing\neffect get_res() -> Tracked;\n\n^attrs.effects.direct_passing\neffect get_bias() -> i32;\n\nstruct Counter {\n    drops: i32,\n}\n\nstruct Tracked {\n    ctr: *Counter,\n}\n\nimpl Drop for Tracked {\n    fn drop(*self) {\n        self.ctr.*.drops.* = self.ctr.*.drops.* + 1i32;\n    }\n}\n\n-- Case 1: Early return inside `do { ... }#` without consuming `get_res()` drops Tracked once.\nfn case_early_return(c: *Counter) -> i32 {\n    do {\n        if true {\n            return 10i32;\n        }\n        let t = get_res()#;\n        let _ = t;\n        0i32\n    }# {\n        get_res() => Tracked { ctr: c },\n    }\n}\n\n-- Case 2: Consumed `get_res()` followed by early return drops Tracked ONCE (no double-drop).\nfn case_consumed_then_return(c: *Counter) -> i32 {\n    do {\n        let t = get_res()#;\n        let _ = t;\n        return 20i32;\n    }# {\n        get_res() => Tracked { ctr: c },\n    }\n}\n\n-- Case 3: `break` and `continue` inside loop drop unconsumed DirectPassing Tracked once per iter.\nfn case_loop_break_continue(c: *Counter) -> i32 {\n    var i: i32 = 0i32;\n    while i < 3i32 {\n        i = i + 1i32;\n        let _ = do {\n            if i == 1i32 {\n                continue;\n            }\n            if i == 2i32 {\n                break;\n            }\n            let t = get_res()#;\n            let _ = t;\n            0i32\n        }# {\n            get_res() => Tracked { ctr: c },\n        };\n    }\n    i\n}\n\n-- Case 4: Multi-arm DirectPassing handler where the SECOND arm diverges (`return 42i32`).\n-- Must NOT ICE in LLVM verifier (`Basic Block does not have terminator`) and MUST drop arm 1's Tracked once!\nfn case_multi_arm_diverging(c: *Counter) -> i32 {\n    do {\n        let t = get_res()#;\n        let _ = t;\n        get_bias()#\n    }# {\n        get_res() => Tracked { ctr: c },\n        get_bias() => return 42i32,\n    }\n}\n\npub fn main() -> i32 {\n    var c1 = Counter { drops: 0i32 };\n    let r1 = case_early_return(c1.ref);\n    if r1 != 10i32 or c1.drops != 1i32 { return 100i32 + c1.drops; }\n\n    var c2 = Counter { drops: 0i32 };\n    let r2 = case_consumed_then_return(c2.ref);\n    if r2 != 20i32 or c2.drops != 1i32 { return 110i32 + c2.drops; }\n\n    var c3 = Counter { drops: 0i32 };\n    let r3 = case_loop_break_continue(c3.ref);\n    if r3 != 2i32 or c3.drops != 2i32 { return 120i32 + c3.drops; }\n\n    var c4 = Counter { drops: 0i32 };\n    let r4 = case_multi_arm_diverging(c4.ref);\n    if r4 != 42i32 or c4.drops != 1i32 { return 130i32 + c4.drops; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0068: direct_passing Drop cleanup on early return/break/continue and diverging arms."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0072_generic_struct_contextual_closure_and_lazylock_o0_and_o2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.sync.LazyLock;\n\nstruct Holder where c: Type.vars.Closure {\n    f: %c fn() -> i32,\n}\n\nfn make_holder(f: %c fn() -> i32) -> Holder<c>\nwhere c: Type.vars.Closure\n{\n    Holder<c> { f: f }\n}\n\nfn wrap_lazy(f: %c fn() -> T) -> LazyLock<T, c>\nwhere T: Type, c: Type.vars.Closure\n{\n    LazyLock<T, c>.new(f)\n}\n\npub fn main() -> i32 {\n    let x: i32 = 17i32;\n    let y: i32 = 25i32;\n    let h = make_holder(|| -> i32 { x + y });\n    let cb = h.f;\n    let r1 = cb();\n    if r1 != 42i32 {\n        return 1i32;\n    }\n\n    let lazy = wrap_lazy(|| -> i32 { x + y });\n    let r2 = lazy.force_copy();\n    if r2 != 42i32 {\n        return 2i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0072: generic structs holding %c fn and std.sync.LazyLock."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0073_0079_0081_0082_library_memory_view_rejections::0073_cstr_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\nuse std.ffi.CStr;\n\nfn make_dangling_cstr() -> ?CStr {\n    var v = Vec<u8>.new();\n    v.push(65u8);\n    v.push(0u8);\n    CStr.from_bytes_with_nul(v.as_slice()) match {\n        c! => c,\n        error _ => null,\n    }\n}\n\npub fn main() -> i32 {\n    let cs? = make_dangling_cstr() else { return 1i32; };\n    cs.to_bytes().len().as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0073/0079/0081/0082: library memory-view/unsafe rejection (0073_cstr_escape)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0073_0079_0081_0082_library_memory_view_rejections::0079_hashmap_entry_clear",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.HashMap;\n\npub fn main() -> i32 {\n    var m = HashMap<i32, i32>.new();\n    let _ = m.insert(1i32, 42i32);\n    let e = m.entry(1i32);\n    m.clear();\n    e match {\n        .occupied(occ) => occ.remove(),\n        .vacant(_) => 0i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0073/0079/0081/0082: library memory-view/unsafe rejection (0079_hashmap_entry_clear)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0073_0079_0081_0082_library_memory_view_rejections::0079_hashmap_entry_clear_get",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.HashMap;\n\npub fn main() -> i32 {\n    var m = HashMap<i32, i32>.new();\n    let _ = m.insert(1i32, 42i32);\n    let e = m.entry(1i32);\n    m.clear();\n    e match {\n        .occupied(occ) => occ.get().*,\n        .vacant(_) => 0i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0073/0079/0081/0082: library memory-view/unsafe rejection (0079_hashmap_entry_clear_get)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0073_0079_0081_0082_library_memory_view_rejections::0079_hashmap_entry_rehash",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.HashMap;\n\npub fn main() -> i32 {\n    var m = HashMap<i32, i32>.new();\n    let _ = m.insert(1i32, 42i32);\n    let e = m.entry(1i32);\n    let _ = m.insert(2i32, 99i32);\n    e match {\n        .occupied(occ) => occ.get().*,\n        .vacant(_) => 0i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0073/0079/0081/0082: library memory-view/unsafe rejection (0079_hashmap_entry_rehash)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0073_0079_0081_0082_library_memory_view_rejections::0079_hashmap_entry_rehash_remove",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.HashMap;\n\npub fn main() -> i32 {\n    var m = HashMap<i32, i32>.new();\n    let _ = m.insert(1i32, 42i32);\n    let e = m.entry(1i32);\n    let _ = m.insert(2i32, 99i32);\n    e match {\n        .occupied(occ) => occ.remove(),\n        .vacant(_) => 0i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0073/0079/0081/0082: library memory-view/unsafe rejection (0079_hashmap_entry_rehash_remove)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0073_0079_0081_0082_library_memory_view_rejections::0081_ioslice_mut_raw_parts_safe",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.io.IoSliceMut;\n\npub fn main() -> i32 {\n    let _iov = IoSliceMut.from_raw_parts(0x1234usize, 8usize);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0073/0079/0081/0082: library memory-view/unsafe rejection (0081_ioslice_mut_raw_parts_safe)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0073_0079_0081_0082_library_memory_view_rejections::0081_ioslice_mut_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.io.IoSliceMut;\nuse std.collections.Vec;\n\nfn make_dangling_iov() -> IoSliceMut {\n    var v = Vec<u8>.new();\n    v.push(65u8);\n    IoSliceMut.from_slice(v.as_slice())\n}\n\npub fn main() -> i32 {\n    let iov = make_dangling_iov();\n    iov.len().as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0073/0079/0081/0082: library memory-view/unsafe rejection (0081_ioslice_mut_escape)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0073_0079_0081_0082_library_memory_view_rejections::0082_vecdeque_as_slices_push_back",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.VecDeque;\n\npub fn main() -> i32 {\n    var d = VecDeque<i32>.new();\n    d.push_back(42i32);\n    let sl = d.as_slices();\n    d.push_back(100i32);\n    sl.first() match { v? => v, null => 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0073/0079/0081/0082: library memory-view/unsafe rejection (0082_vecdeque_as_slices_push_back)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0073_0079_0081_0082_library_memory_view_rejections::0082_string_as_str_push_char_len",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.string.String;\n\npub fn main() -> i32 {\n    var s = String.new();\n    s.push_char('A');\n    let view: str = s.as_str();\n    s.push_char('Z');\n    view.len().as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0073/0079/0081/0082: library memory-view/unsafe rejection (0082_string_as_str_push_char_len)."
+    },
+    {
+      "id": "soundness_wave3_e2e::issue_0073_0079_0081_0082_library_memory_view_rejections::0082_string_as_str_push_char_eq",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.string.String;\n\npub fn main() -> i32 {\n    var s = String.new();\n    s.push_char('A');\n    let view: str = s.as_str();\n    s.push_char('Z');\n    if view == \"A\" { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0073/0079/0081/0082: library memory-view/unsafe rejection (0082_string_as_str_push_char_eq)."
+    }
+  ]
+}

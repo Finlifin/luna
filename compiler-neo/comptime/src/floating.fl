@@ -36,17 +36,17 @@ fn target(ty: TermId) -> ?u8 {
 }
 
 impl:floating Vm {
-    fn decoded(*self, k: u8, v: ComptimeVal) -> !ComptimeErr APFloat<> {
+    fn decoded(*self, k: u8, v: ComptimeVal) -> !ComptimeErr APFloat {
         let raw = if k == 9u8 { self.float_bits(v)! } else { v.raw32().as(u64) }
-        let n = BigInt<>.from_u64(raw)! {
+        let n = BigInt.from_u64(raw)! {
             _ => return error ComptimeErr.AllocationFailed,
         }
-        APFloat<>.from_bits(encoding(k), n.ref)! {
+        APFloat.from_bits(encoding(k), n.ref)! {
             _ => return error ComptimeErr.InvalidValue,
         }
     }
 
-    fn store_float(*self, k: u8, num: *APFloat<>) -> !ComptimeErr ComptimeVal {
+    fn store_float(*self, k: u8, num: *APFloat) -> !ComptimeErr ComptimeVal {
         let bits = num.to_bits();
         return self.arena.float64(low(bits.ref)) while k == 9u8;
         ComptimeVal.from_narrow(k, bits.magnitude_word(0usize)).unwrap()
@@ -134,7 +134,7 @@ impl:floating Vm {
                 return self.store_float(k, converted.ref);
             }
             let n = self.big(v)!;
-            let num = APFloat<>.from_int(encoding(k), n.ref)! {
+            let num = APFloat.from_int(encoding(k), n.ref)! {
                 _ => return error ComptimeErr.InvalidValue,
             }
 

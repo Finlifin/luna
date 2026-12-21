@@ -1,7 +1,7 @@
 # Issue 0319: `Object` (`{ a: ..., b: ... }`) and `Range` (`a..b`) Literals Blindly Adopt Any `expected` Type — 100%-Safe `dyn Trait` Vtable Hijack (`RIP = 0x4141414141414141`), 1 GB OOB `str`, and `Linear` Struct Forgery
 
 - **Severity**: **Sev-0** (Complete collapse of Flurry type safety, memory safety, module privacy, and `Linear` resource invariants in 100% safe code with zero `unsafe` and zero casts: arbitrary vtable/instruction-pointer hijack `SIGSEGV (139)` at both `-O0` and `-O2`, 1 GB OOB `str` forgery, `Optional` tag forgery, and arbitrary `Linear` struct forgery)
-- **Status**: `Open` (live-verified on `luna-s1-upstream1` built from `dev@6db02240`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `a68d3be2`. Originally: `Open` (live-verified on `luna-s1-upstream1` built from `dev@6db02240`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:2976-3004` (`OwnedExprKind::Object` sets `let obj_ty = expected.unwrap_or_else(...)` and emits `emit_anon_record(&vals, obj_ty)` with ZERO validation of `expected`)
   - `compiler/fcu_elab/src/exprs.rs:4047-4054` (`OwnedExprKind::Range` sets `let tup_ty = expected.unwrap_or_else(...)` and emits `emit_tuple(&items, tup_ty)` with ZERO validation of `expected`)

@@ -1,7 +1,7 @@
 # Issue 0117: Universal Second-Order Bypass of `E7302` (`0073`/`0079`/`0082`) — `ExprView::AddressOf(rvalue_temp)` Discards `inner_deps`, Allowing 1-Line Safe Heap UAF via `(if true { sl } else { sl })[0].*`, `ms.as(Slice<i32>)[0].*`, and `OccupiedEntry`
 
 - **Severity**: Sev-0 (Universal 1-line 100%-safe heap use-after-free bypassing ALL `E7302` container view invalidation checks — `Vec`/`Slice`, `HashMap.OccupiedEntry`, `newtype` over `Slice`, `VecDeque` — on `luna-s1-w34` at both `-O0` and `-O2`)
-- **Status**: Open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:3410-3431` (`ExprView::AddressOf(target)` evaluates `let inner_deps = self.eval_expr(state, target);` and then **silently drops `inner_deps` without validating or propagating it** whenever `is_rvalue_temp_target(self.body, target)` is `true`!)
 

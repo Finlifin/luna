@@ -69,7 +69,7 @@ pub struct SourceNames {
 }
 
 impl SourceNames {
-    pub fn collect(files: Slice<luna_hir.FileHir<>>, ranges: Slice<luna_base.ExtraSlice>) -> Self {
+    pub fn collect(files: Slice<luna_hir.FileHir>, ranges: Slice<luna_base.ExtraSlice>) -> Self {
         var index = Self { heads: HashMap<SymId, usize>.new(), entries: Vec<NameEntry>.new() }
         for k in 0usize..files.len() {
             let i = files.len() - k - 1usize;
@@ -100,7 +100,7 @@ impl SourceNames {
 
     -- Index declaration membership only. Visibility, phase and applicable
     -- implementations are properties of the caller's lookup context.
-    fn record_methods(*self, file: *luna_hir.FileHir<>, row: HirOwnerRecord, id: DeclId) {
+    fn record_methods(*self, file: *luna_hir.FileHir, row: HirOwnerRecord, id: DeclId) {
         let root = file.node(row.node).unwrap();
         for i in 0usize..root.children.len_usize() {
             let node = file.edge(root.children, i).unwrap();
@@ -141,7 +141,7 @@ impl SourceNames {
     }
 }
 
-fn lookup(fc: *Fcu<>, input: UnitInput, name: SymId) -> ?DeclId {
+fn lookup(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
     return null while name == SymId.empty;
     for i in 0usize..input.range.len_usize() {
         let o = input.hir.owners_slice()[i].*;
@@ -178,7 +178,7 @@ fn lookup(fc: *Fcu<>, input: UnitInput, name: SymId) -> ?DeclId {
     found
 }
 
-fn function_core(fc: *Fcu<>, sig: TermId) -> ?TermId = fc.pool.function_core(sig);
+fn function_core(fc: *Fcu, sig: TermId) -> ?TermId = fc.pool.function_core(sig);
 
 struct TypeFailure {
     decl: DeclId,
@@ -199,7 +199,7 @@ struct CallableParam {
 derive Clone, Copy for CallableParam;
 
 struct Binder {
-    fc: *Fcu<>,
+    fc: *Fcu,
     input: UnitInput,
     decl: DeclId,
     owner: HirOwnerRecord,
@@ -212,24 +212,25 @@ struct Binder {
     reach_signature: ?TermId = null,
     pattern_owner: bool = false,
     frames: u32 = 0u32,
+    scope_start: usize = 0usize,
     params: Vec<CallableParam>,
     alias_args: ?Slice<TypeRef> = null,
-    evidence: ?*UnitElab<> = null,
+    evidence: ?*UnitElab = null,
     quote_captures: ?cmtt.QuoteCaptures = null,
     invocations: ?*infra_invocations.Invocations = null,
     runtime_scope: ?*expr_runtime.RuntimeScope = null,
     origins: ?requirements.OriginScope = null,
     obligations: ?*Vec<infra_methods.SignatureObligation> = null,
 
-    impl use @infra_types.types;
-    impl use @infra_rows.rows;
-    impl use @infra_binders.binders;
-    impl use @infra_scopes.scopes;
-    impl use @infra_projections.projections;
+    impl use infra_types.types;
+    impl use infra_rows.rows;
+    impl use infra_binders.binders;
+    impl use infra_scopes.scopes;
+    impl use infra_projections.projections;
 }
 
 impl Binder {
-    fn open(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr Self {
+    fn open(fc: *Fcu, input: UnitInput, decl: DeclId) -> !ElabErr Self {
         let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
         Self {
             fc: fc,
@@ -294,12 +295,12 @@ impl Binder {
     }
 }
 
-fn resolve_type(fc: *Fcu<>, input: UnitInput, owner: DeclId, node: HirNodeId) -> !ElabErr TermId {
+fn resolve_type(fc: *Fcu, input: UnitInput, owner: DeclId, node: HirNodeId) -> !ElabErr TermId {
     var binder = Binder.open(fc, input, owner)!;
     binder.resolve(node)
 }
 
-pub fn reference(fc: *Fcu<>, input: UnitInput, id: HirNodeId, name: SymId) -> ?DeclId {
+pub fn reference(fc: *Fcu, input: UnitInput, id: HirNodeId, name: SymId) -> ?DeclId {
     if input.resolved(id) is target? do {
         return target;
     }
@@ -309,7 +310,7 @@ pub fn reference(fc: *Fcu<>, input: UnitInput, id: HirNodeId, name: SymId) -> ?D
 -- The driver schedules declarations before it evaluates an initializer.
 -- A static projection is an edge to the member, not a reference to the
 -- top-level declaration that happens to share the member's spelling.
-pub fn initializer_reference(fc: *Fcu<>, input: UnitInput, id: HirNodeId) -> ?DeclId {
+pub fn initializer_reference(fc: *Fcu, input: UnitInput, id: HirNodeId) -> ?DeclId {
     let node = input.hir.node(id)?;
     let .expr(e) = node.element else { return null; }
     let tag = input.hir.expr_tag(e)?;
@@ -350,7 +351,7 @@ use unit_elab.UnitElab;
 -- The declaration keeps its generic signature. Local storage may use a
 -- closed representative proved by the declaration's own requirements.
 -- Branch-local equations cannot influence this decision.
-fn parameter_storage(fc: *Fcu<>, unit: *UnitElab<>, original: TypeRef) -> TypeRef {
+fn parameter_storage(fc: *Fcu, unit: *UnitElab, original: TypeRef) -> TypeRef {
     let tag = fc.pool.tag_of(original.core);
     return original while original.has_runtime_env()
         or not (tag matches .associated_type or .bound or .bound_large or .rigid_type);
@@ -359,7 +360,7 @@ fn parameter_storage(fc: *Fcu<>, unit: *UnitElab<>, original: TypeRef) -> TypeRe
     TypeRef.pure_core(concrete)
 }
 
-fn bind_parameters(input: UnitInput, unit: *UnitElab<>) -> !ElabErr void where quote fc: *Fcu {
+fn bind_parameters(input: UnitInput, unit: *UnitElab) -> !ElabErr void where quote fc: *Fcu {
     let decl = unit.owner.*;
     var binder = Binder.open(fc, input, decl)!;
     let item = binder.owner;
@@ -548,4 +549,21 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab<>) -> !ElabErr void where q
 
         slot += 1u16;
     }
+}
+
+-- A specialized method body carries enclosing impl arguments in its
+-- `unit.subst` prefix and method-local arguments after `impl_frame.prefix()`.
+-- `Binder.enclosing` reads the prefix; the method's own binder must only
+-- alias the suffix so method-local formals do not read enclosing impl args.
+fn unit_alias_args(unit: *UnitElab) -> ?Slice<TypeRef> {
+    return null while unit.subst.is_empty();
+    let args = unit.subst.as_slice();
+    if unit.body.body.impl_frame.* is frame? do {
+        let prefix = frame.prefix();
+        if prefix > 0usize {
+            return null while not frame.nested or args.len() <= prefix;
+            return args.slice(prefix, args.len());
+        }
+    }
+    args
 }

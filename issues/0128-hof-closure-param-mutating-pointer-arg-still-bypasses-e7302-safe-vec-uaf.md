@@ -1,7 +1,7 @@
 # Issue 0128: HOF Closure Parameter Mutating Pointer Argument (`0101` Defect B) Still Bypasses `E7302` on `luna-s1-w5` — Live Safe `Vec` Heap UAF (`O0/O2=88`)
 
 - **Severity**: Sev-0 (100% Safe Heap Use-After-Free Still Reproducible on `sound/fixes@99431fc7` / `luna-s1-w5`)
-- **Status**: Open (reproduced on `sound/fixes@99431fc7` / `luna-s1-w5` + `library-s1-w5`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@99431fc7` / `luna-s1-w5` + `library-s1-w5`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs` (summary generation / call-site application for higher-order functions `fn run(v: *Vec<i32>, f: %c fn(*Vec<i32>)) { f(v); }` passing a pointer parameter `v` into an impure closure parameter `f`)
 

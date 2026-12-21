@@ -58,6 +58,7 @@ pub trait ListPatternViewEndless {
         self'refcell
     }
 
+    -- Endless views have no length guard; every `index: usize` must be safe to observe.
     fn list_pattern_view_get_element(*self, comptime index: usize) -> Element;
 
     fn list_pattern_view_rest(*self, comptime start: usize) -> &Self.as(ListPatternViewEndless).rest_view(self) Rest;

@@ -7,7 +7,7 @@ use exprs.{Expressions, ty}
 use infra_binders.has;
 use input.UnitInput;
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, PatId, RawOp}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, PatId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -28,7 +28,7 @@ derive Copy, Clone for Operation;
 
 -- An operation group is a namespace. Resolve its member against the
 -- declaring owner, including when the group was imported under an alias.
-fn operation_ref(fc: *Fcu<>, input: UnitInput, head: HirNodeId) -> ?DeclId {
+fn operation_ref(fc: *Fcu, input: UnitInput, head: HirNodeId) -> ?DeclId {
     let h = input.hir;
     let node = h.node(head)?;
     let name = node.name?;
@@ -45,7 +45,7 @@ fn operation_ref(fc: *Fcu<>, input: UnitInput, head: HirNodeId) -> ?DeclId {
     sigs.reference(fc, input, head, name)
 }
 
-fn operation_shape(fc: *Fcu<>, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u32, usize, ?usize> {
+fn operation_shape(fc: *Fcu, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u32, usize, ?usize> {
     let item = input.owner(id).ok_or(ElabErr.InvalidDeclaration)!;
     let node = input.hir.node(item.node).ok_or(ElabErr.InvalidDeclaration)!;
     var abi = item.modifiers.is_async.select(3u32, 0u32);
@@ -85,6 +85,30 @@ fn operation_shape(fc: *Fcu<>, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u
     return error ElabErr.InvalidDeclaration while count != 0usize and abi == 1u32;
     (abi, count, continuation)
 }
+
+fn push_unique_term(list: *Vec<TermId>, term: TermId) {
+    for i in 0usize..list.len() {
+        return while list.get(i).unwrap() == term;
+    }
+    list.push(term);
+}
+
+fn push_unique_type(list: *Vec<TypeRef>, item: TypeRef) {
+    for i in 0usize..list.len() {
+        return while list.get(i).unwrap() == item;
+    }
+    list.push(item);
+}
+
+struct ErrorDispatch {
+    term: TermId,
+    error_type: TypeRef,
+    subject: TypeRef,
+    depth: usize,
+    result: ?TypeRef,
+}
+
+derive Clone, Copy for ErrorDispatch;
 
 impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn operation(*self, id: DeclId, args: Slice<TermId>) -> !ElabErr Operation {
@@ -201,7 +225,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let msg = std.fmt.format("unhandled algebraic effect `{}`", name);
         var d =
             luna_base
-                .CompilerDiag<>
+                .CompilerDiag
                 .new(luna_base.diag_codes.E2243, .error_sev, self.input.*.span(self.site.*), msg.as_str());
         if self.input.*.for_decl(op.id) is file? do {
             diagnostics.label(d.ref, file.span(file.owner(op.id).unwrap().node), "effect declared here");
@@ -303,6 +327,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             j += 1usize;
         }
         let out = ty(self.signature_term(signature, 0usize)!);
+        self.bump_aliased();
         self.packet(n, RawOp.effect_request, .word(slot * 256u32 + op.abi), words.as_slice(), out)
     }
 
@@ -413,7 +438,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 )
             }
 
-            var d = luna_base.CompilerDiag<>.new(code, .error_sev, source, msg);
+            var d = luna_base.CompilerDiag.new(code, .error_sev, source, msg);
             if self.input.*.for_decl(id) is file? do {
                 diagnostics
                     .label(d.ref, file.span(file.owner(id).unwrap().node), "operation declared here");
@@ -576,11 +601,153 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             )
     }
 
+    fn resolve_handle_error_result(
+        *self,
+        subject: TypeRef,
+        error_type: TypeRef,
+        result: TypeRef,
+    ) -> !ElabErr bool {
+        let unit = self.unit.*;
+        let inputs = [error_type, result];
+        let query =
+            luna_resolution
+                .resolve_capability(
+                    self.pt.*,
+                    subject,
+                    .handle_error,
+                    self.phase(),
+                    unit.overlay,
+                    unit.inf,
+                    unit.ptc,
+                    .args = inputs.as_slice(),
+                );
+        query match {
+            .selected(_) => true,
+            .missing_phase { impl_decl: decl, expected: phase } => error self.missing_phase(decl, phase),
+            .no_matching_impl => false,
+            .ambiguous { ... } => error ElabErr.Ambiguous,
+            .budget_exceeded => error ElabErr.BudgetExhausted,
+            _ => error ElabErr.UnresolvedMandatoryObligation,
+        }
+    }
+
+    fn resolve_bound_from_subject(*self, entry_subject: TermId, subject: TypeRef, term: TermId) -> ?TermId {
+        let pool = fc.pool;
+        return term while luna_pool.all_closed(pool, [term].as_slice());
+        return null while not (pool.tag_of(term) matches .bound or .bound_large);
+        return null while pool.tag_of(entry_subject) != RawTermTag.nominal
+            or pool.tag_of(subject.core) != RawTermTag.nominal;
+        return null while pool.extra_word(entry_subject, 0usize) != pool.extra_word(subject.core, 0usize);
+        let pat_args = pool.extra_slice(entry_subject).len_usize();
+        let sub_args = pool.extra_slice(subject.core).len_usize();
+        return null while pat_args != sub_args;
+        for i in 2usize..pat_args {
+            if pool.extra_word(entry_subject, i) == term.raw_u32() {
+                return TermId.from_raw(pool.extra_word(subject.core, i)?);
+            }
+        }
+        null
+    }
+
+    fn probe_handle_error(
+        *self,
+        subject: TypeRef,
+        error_type: TypeRef,
+        ok_ty: TypeRef,
+    ) -> !ElabErr ?TypeRef {
+        return ok_ty while self.resolve_handle_error_result(subject, error_type, ok_ty)!;
+        let never = ty(TermId.ty_noreturn);
+        return never while self.resolve_handle_error_result(subject, error_type, never)!;
+
+        let unit = self.unit.*;
+        let iface? = unit.overlay.lookup(.capability(.handle_error)) else { return null; }
+        let pool = fc.pool;
+        var candidates = Vec<TypeRef>.new();
+
+        for j in 0usize..=fc.mounted_image_count() {
+            let source = if j == 0usize { 0u8 } else { (127usize + j).as(u8) }
+            let exact = fc.impl_bucket_for(source, iface, subject.core)! {
+                _ => continue,
+            }
+            let blanket = fc.impl_bucket(source, iface, luna_fcu.BLANKET)! {
+                _ => continue,
+            }
+            for bucket in [exact, blanket] {
+                for k in bucket.start_usize()..bucket.end_usize() {
+                    let entry = fc.impl_entry(source, k)! {
+                        _ => continue,
+                    }
+                    continue while entry.trait_decl != iface
+                        or entry.inherent
+                        or entry.negative
+                        or entry.args.len != 2u32;
+                    let raw_r = fc.impl_term(entry.lane, entry.args.start_usize() + 1usize)! {
+                        _ => continue,
+                    }
+                    continue while pool.tag_of(raw_r) != RawTermTag.error_qualified;
+                    let inner_raw? = pool.extra_word(raw_r, 0usize) else { continue; }
+                    let inner_r? = TermId.from_raw(inner_raw) else { continue; }
+                    var errs = Vec<TermId>.new();
+                    var closed = true;
+                    for m in 2usize..pool.extra_slice(raw_r).len_usize() {
+                        let e_raw? = pool.extra_word(raw_r, m) else {
+                            closed = false;
+                            break;
+                        }
+                        let e_term? = TermId.from_raw(e_raw) else {
+                            closed = false;
+                            break;
+                        }
+                        let resolved? = self
+                            .resolve_bound_from_subject(entry.subject, subject, e_term) else {
+                            closed = false;
+                            break;
+                        }
+                        errs.push(resolved);
+                    }
+                    continue while not closed or errs.is_empty();
+                    let base = if inner_r == TermId.ty_noreturn { TermId.ty_noreturn } else { ok_ty.core }
+                    let cand = TypeRef.with_env(pool.error_result(base, errs.as_slice()), ok_ty.env);
+                    push_unique_type(candidates.ref, cand);
+                }
+            }
+        }
+
+        var found: ?TypeRef = null;
+        for i in 0usize..candidates.len() {
+            let cand = candidates.get(i).unwrap();
+            continue while not self.resolve_handle_error_result(subject, error_type, cand)!;
+            return error ElabErr.Ambiguous while found.is_some();
+            found = cand;
+        }
+        found
+    }
+
+    fn handler_pointer(
+        *self,
+        n: HirNode,
+        root: ExprId,
+        handler_type: TypeRef,
+        subject: TypeRef,
+        depth: usize,
+    ) -> !ElabErr ExprId {
+        if depth == 0usize {
+            return self.emit(n, RawOp.address_of, root.raw_u32().as(u64), self.pointer_to(subject));
+        }
+        var current = handler_type;
+        var pointer = root;
+        for _ in 1usize..depth {
+            current = self.pointee(current).ok_or(ElabErr.InvalidType)!;
+            pointer = self.emit(n, RawOp.read_ptr, pointer.raw_u32().as(u64), current);
+        }
+        pointer
+    }
+
     fn error_application(*self, n: HirNode, root: expr_sequences.Temporary) -> !ElabErr ExprId {
         let computation = self.child(n, 0usize)!;
         let provider = self.child(n, 1usize)!;
         let work = self.check(computation, null)!;
-        let row = self.value_type(work);
+        let row = self.value_operand(self.value_type(work)).ok_or(ElabErr.InvalidType)!;
 
         if fc.pool.tag_of(row.core) != RawTermTag.error_qualified {
             return error self
@@ -593,106 +760,55 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 );
         }
 
-        let out = self.operand_type(row).ok_or(ElabErr.InvalidType)!;
+        let ok_ty = self.component(row, self.signature_term(row.core, 0usize)!);
         let unit = self.unit.*;
         let handler_type = self.value_type(root.value);
         let count = fc.pool.extra_slice(row.core).len_usize();
-        var packet = Vec<BodyOperand>.new();
-
-        for _ in 0usize..4usize {
-            packet.push(.absent);
-        }
-
-        packet.push(.word((count - 2usize).as(u32)));
+        var dispatches = Vec<ErrorDispatch>.new();
+        var out_errors = Vec<TermId>.new();
         var handled = false;
-        var unhandled = false;
 
         for i in 2usize..count {
             let term = self.signature_term(row.core, i)!;
             let error_type = self.component(row, term);
-            let inputs = [error_type, out];
             var subject = handler_type;
-            var pointer = root.value;
             var depth = 0usize;
-            var selected = false;
+            var picked: ?TypeRef = null;
 
             while true {
-                let query =
-                    luna_resolution
-                        .resolve_capability(
-                            self.pt.*,
-                            subject,
-                            .handle_error,
-                            self.phase(),
-                            unit.overlay,
-                            unit.inf,
-                            unit.ptc,
-                            .args = inputs.as_slice(),
-                        );
-                query match {
-                    .selected(_) => {
-                        selected = true;
-                        break;
-                    },
-
-                    .missing_phase {
-                        impl_decl: decl,
-                        expected: phase,
-                    } => return error self.missing_phase(decl, phase),
-                    .no_matching_impl => {},
-                    .ambiguous { ... } => return error ElabErr.Ambiguous,
-                    .budget_exceeded => return error ElabErr.BudgetExhausted,
-                    _ => return error ElabErr.UnresolvedMandatoryObligation,
+                if self.probe_handle_error(subject, error_type, ok_ty)! is r? do {
+                    picked = r;
+                    break;
                 }
-
                 let inner? = self.pointee(subject) else { break; }
                 subject = inner;
                 depth += 1usize;
                 return error ElabErr.BudgetExhausted while depth > 128usize;
+            }
 
-                if depth > 1usize {
-                    pointer =
-                        self.emit(n, RawOp.read_ptr, pointer.raw_u32().as(u64), self.pointer_to(subject));
+            if picked is r? do {
+                handled = true;
+                if fc.pool.tag_of(r.core) == RawTermTag.error_qualified {
+                    for k in 2usize..fc.pool.extra_slice(r.core).len_usize() {
+                        push_unique_term(out_errors.ref, self.signature_term(r.core, k)!);
+                    }
                 }
+            } else {
+                push_unique_term(out_errors.ref, term);
             }
 
-            packet.push(.term(term));
-            if not selected {
-                unhandled = unhandled or not self.accepts_error(self.returns.*, term);
-                packet.push(.absent);
-                continue;
-            }
-
-            handled = true;
-            if depth == 0usize {
-                pointer =
-                    self.emit(n, RawOp.address_of, pointer.raw_u32().as(u64), self.pointer_to(subject));
-            }
-
-            let call = self.protocol_call(subject, .handle_error, self.phase(), inputs.as_slice())!;
-            let member = self.protocol_member(n, call, "handle_error", null)!;
-            let slot = self.declare(SymId.empty, error_type, false, false)!;
-            let _ = unit.slots.pop();
-            let wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
-            let bind = unit.body.bind_pattern(slot, wild, .span = n.span)! {
-                _ => return error ElabErr.InvalidPattern,
-            }
-
-            let local = unit.body.local_read(slot, .span = n.span)! {
-                _ => return error ElabErr.InvalidExpression,
-            }
-
-            let actuals = [pointer, local];
-            let branch = self.protocol_apply(n, call, member, actuals.as_slice())!;
-            return error ElabErr.TypeMismatch while self.value_type(branch) != out;
-
-            let branches = [luna_body_ir.MatchArm { pattern: bind, body: branch }];
-            let plan = unit.body.compile_match(error_type, branches.as_slice())! {
-                _ => return error ElabErr.InvalidPattern,
-            }
-
-            packet.push(.plan(plan));
+            dispatches
+                .push(
+                    ErrorDispatch {
+                        term: term,
+                        error_type: error_type,
+                        subject: subject,
+                        depth: depth,
+                        result: picked,
+                    },
+                );
         }
+
         if not handled {
             let msg =
                 std
@@ -713,17 +829,347 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 );
         }
 
-        return error self
-            .propagate_failure(.InvalidCall, "not all errors are handled by `.use(...)`") while unhandled;
-        let value = self.packet(n, RawOp.error_elim, .expr(work), packet.as_slice(), out)!;
         let setup = [root.binding];
-        self.finish_steps(n, setup.as_slice(), value)
+        if out_errors.is_empty() {
+            var packet = Vec<BodyOperand>.new();
+            for _ in 0usize..4usize {
+                packet.push(.absent);
+            }
+            packet.push(.word(dispatches.len().as(u32)));
+
+            for i in 0usize..dispatches.len() {
+                let d = dispatches.get(i).unwrap();
+                let handler_r = d.result.unwrap();
+                let pointer = self.handler_pointer(n, root.value, handler_type, d.subject, d.depth)!;
+                let inputs = [d.error_type, handler_r];
+                let call = self.protocol_call(d.subject, .handle_error, self.phase(), inputs.as_slice())!;
+                let member = self.protocol_member(n, call, "handle_error", null)!;
+                let slot = self.declare(SymId.empty, d.error_type, false, false)!;
+                let _ = unit.slots.pop();
+                let wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
+                let bind = unit.body.bind_pattern(slot, wild, .span = n.span)! {
+                    _ => return error ElabErr.InvalidPattern,
+                }
+                let local = unit.body.local_read(slot, .span = n.span)! {
+                    _ => return error ElabErr.InvalidExpression,
+                }
+                let actuals = [pointer, local];
+                let branch = self.protocol_apply(n, call, member, actuals.as_slice())!;
+                let branch_ty = self.value_type(branch);
+                return error ElabErr.TypeMismatch while branch_ty != ok_ty
+                    and branch_ty.core != TermId.ty_noreturn;
+
+                let branches = [luna_body_ir.MatchArm { pattern: bind, body: branch }];
+                let plan = unit.body.compile_match(d.error_type, branches.as_slice())! {
+                    _ => return error ElabErr.InvalidPattern,
+                }
+                packet.push(.term(d.term));
+                packet.push(.plan(plan));
+            }
+
+            let value = self.packet(n, RawOp.error_elim, .expr(work), packet.as_slice(), ok_ty)!;
+            return self.finish_steps(n, setup.as_slice(), value);
+        }
+
+        let out_ty = TypeRef.with_env(fc.pool.error_result(ok_ty.core, out_errors.as_slice()), ok_ty.env);
+        var domains = PatternDomains {}
+        var arms = Vec<luna_body_ir.MatchArm>.new();
+        var row_errors = Vec<TermId>.new();
+
+        let ok_slot = self.declare(SymId.empty, ok_ty, false, false)!;
+        let _ = unit.slots.pop();
+        let ok_wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
+        let ok_bind = unit.body.bind_pattern(ok_slot, ok_wild, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let ok_pat = self.result_pattern(n, row.core, ok_bind, u32.MAX, domains.ref);
+        let ok_local = unit.body.local_read(ok_slot, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+        let ok_body = self.coerce(n, ok_local, out_ty)!;
+        arms.push(luna_body_ir.MatchArm { pattern: ok_pat, body: ok_body });
+
+        for i in 0usize..dispatches.len() {
+            let d = dispatches.get(i).unwrap();
+            row_errors.push(d.term);
+
+            let slot = self.declare(SymId.empty, d.error_type, false, false)!;
+            let _ = unit.slots.pop();
+            let wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
+            let bind = unit.body.bind_pattern(slot, wild, .span = n.span)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+            let err_pat = self.result_pattern(n, row.core, bind, d.term.raw_u32(), domains.ref);
+            let local = unit.body.local_read(slot, .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+
+            let arm_body = if d.result is handler_r? do {
+                let pointer = self.handler_pointer(n, root.value, handler_type, d.subject, d.depth)!;
+                let inputs = [d.error_type, handler_r];
+                let call = self.protocol_call(d.subject, .handle_error, self.phase(), inputs.as_slice())!;
+                let member = self.protocol_member(n, call, "handle_error", null)!;
+                let actuals = [pointer, local];
+                let branch = self.protocol_apply(n, call, member, actuals.as_slice())!;
+                self.coerce(n, branch, out_ty)!
+            } else {
+                self.emit(n, RawOp.error_convert, luna_body_ir.pack_sub(1u8, local.raw_u32()), out_ty)
+            }
+            arms.push(luna_body_ir.MatchArm { pattern: err_pat, body: arm_body });
+        }
+
+        let plan = unit
+            .body
+            .compile_match(
+                row,
+                arms.as_slice(),
+                .errors = row_errors.as_slice(),
+                .error_domains = domains.errors.view(),
+            )! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let matched = unit.body.match_expr(work, plan, out_ty, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        self.finish_steps(n, setup.as_slice(), matched)
+    }
+
+    fn probe_async_runtime(*self, subject: TypeRef) -> !ElabErr bool {
+        let unit = self.unit.*;
+        let plans = self.delivery(subject)!;
+        let query =
+            luna_resolution
+                .resolve_capability(
+                    self.pt.*,
+                    subject,
+                    .async_runtime,
+                    self.phase(),
+                    unit.overlay,
+                    unit.inf,
+                    unit.ptc,
+                    .delivery = plans.as_slice(),
+                );
+        query match {
+            .selected(_) => true,
+            .missing_phase { impl_decl: decl, expected: phase } => error self.missing_phase(decl, phase),
+            .no_matching_impl => false,
+            .ambiguous { ... } => error ElabErr.Ambiguous,
+            .budget_exceeded => error ElabErr.BudgetExhausted,
+            _ => false,
+        }
+    }
+
+    fn async_runtime_application(
+        *self,
+        n: HirNode,
+        root: *expr_sequences.Temporary,
+        want: ?TypeRef,
+    ) -> !ElabErr ?ExprId {
+        let handler_type = self.value_type(root.value.*);
+        var subject = handler_type;
+        var depth = 0usize;
+        while not (self.probe_async_runtime(subject)!) {
+            let inner? = self.pointee(subject) else { return null; }
+            subject = inner;
+            depth += 1usize;
+            return error ElabErr.BudgetExhausted while depth > 128usize;
+        }
+
+        let async_trait =
+            self.unit.*.overlay.lookup(.capability(.async_runtime)).ok_or(ElabErr.InvalidCall)!;
+        let key = fc.strings.lookup("run_async").ok_or(ElabErr.InvalidCall)!;
+        let trait_run = self.method_id(async_trait, key).ok_or(ElabErr.InvalidCall)!;
+        let trait_sig = self.callable(self.signature(trait_run)!).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while fc.pool.extra_word(trait_sig, 1usize) != 2u32;
+
+        -- Extract `#AsyncRuntimeOps` directly from `AsyncRuntime.run_async`'s
+        -- `body: %c fn() -> #AsyncRuntimeOps R` parameter rather than hardcoding
+        -- operation names, and commit the witness only after `computation` succeeds.
+        let trait_body_param = self.signature_term(trait_sig, 3usize)!;
+        let trait_body_fn = self.callable(trait_body_param).ok_or(ElabErr.InvalidCall)!;
+        let trait_body_ret = self.signature_term(trait_body_fn, 0usize)!;
+        return error ElabErr.InvalidType while fc.pool.tag_of(trait_body_ret)
+            != RawTermTag.effect_qualified;
+        let async_ops = self.operations(ty(trait_body_ret))!;
+        let ambient_row = self.make_effect_row(ty(TermId.ty_void), async_ops.as_slice());
+
+        -- Elaborate `computation` inside a zero-argument thunk closure with
+        -- `#AsyncRuntimeOps` installed in `self.ambient`.
+        let computation = self.child(n, 0usize)!;
+        let mark = self.unit.*.slots.len();
+        let outer_result = self.returns.*;
+        let outer_loop = self.loop_floor.*;
+        let outer_effects = self.ambient.*;
+        let outer_exit = self.template_exit.*;
+        let outer_resume = self.resume_type.*;
+        self.template_exit.* = null;
+        self.resume_type.* = null;
+        self.ambient.* = ambient_row;
+        self.loop_floor.* = self.loops.len();
+
+        let inner_want: ?TypeRef = if want is w? do {
+            if fc.pool.tag_of(w.core) == RawTermTag.effect_qualified { self.operand_type(w) } else { w }
+        } else {
+            null
+        }
+        self.returns.* = inner_want;
+
+        let base = self.unit.*.body.body.locals_slice().len();
+        self.frames.push(closures.Frame { base: base, captures: Vec<LocalIdx>.new() });
+        let checked = self.check(computation, inner_want);
+
+        self.ambient.* = outer_effects;
+        self.resume_type.* = outer_resume;
+        self.template_exit.* = outer_exit;
+        self.returns.* = outer_result;
+        self.loop_floor.* = outer_loop;
+        self.unit.*.slots.truncate(mark);
+
+        let frame = self.frames.pop().unwrap();
+        let raw_body = checked!;
+        let val_ty = inner_want.unwrap_or(self.value_type(raw_body));
+
+        for i in 0usize..frame.pending.len() {
+            let obligation = frame.pending.get_ref(i).unwrap();
+            self.accepts_row(val_ty, obligation.row.*)! {
+                err => {
+                    self.site.* = obligation.site.*;
+                    return error self
+                        .propagate_failure(
+                            err,
+                            "inferred async computation result does not cover this error",
+                        );
+                },
+            }
+        }
+
+        let comp_row = self.make_effect_row(val_ty, async_ops.as_slice());
+        var comp_packet = Vec<BodyOperand>.new();
+        comp_packet.push(.word(async_ops.len().as(u32)));
+        for i in 0usize..async_ops.len() {
+            let op = async_ops.get(i).unwrap();
+            comp_packet.push(.decl(op.id));
+            comp_packet.push(.word(op.key));
+        }
+        let comp_body =
+            self
+                .packet(
+                    self.node(computation),
+                    RawOp.effect_computation,
+                    .expr(raw_body),
+                    comp_packet.as_slice(),
+                    comp_row,
+                )!;
+
+        var clos_packet = Vec<BodyOperand>.new();
+        clos_packet.push(.word(0u32));
+        clos_packet.push(.word(frame.captures.len().as(u32)));
+        var context = Vec<TypeRef>.new();
+        for j in 0usize..frame.captures.len() {
+            let local = frame.captures.get(j).unwrap();
+            let t = self.unit.*.body.body.locals_slice()[local.index()].ty.*;
+            clos_packet.push(.local(local));
+            clos_packet.push(.ty(t));
+            clos_packet.push(.absent);
+            context.push(t);
+        }
+
+        let fn_words = [fc.pool.try_bound(1u32, 0u32, 0u32).unwrap().raw_u32(), 0u32];
+        let fn_core = fc.pool.intern(RawTermTag.function, 0u32, fn_words.as_slice());
+        let fn_inputs = [comp_row];
+        let inferred = fc.pool.subst_term(fn_core, fn_inputs.as_slice());
+        let thunk_ty = closures.contextual(fc.pool, inferred, context.as_slice());
+        let thunk = self
+            .unit
+            .*
+            .body
+            .packet_expr(
+                RawOp.closure,
+                .expr(comp_body),
+                clos_packet.as_slice(),
+                thunk_ty,
+                .span = n.span,
+            )! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+
+        let closure_ctx = if fc.pool.tag_of(thunk_ty.core) == RawTermTag.contextual_closure {
+            let raw_ctx = TermId.from_raw(fc.pool.extra_word(thunk_ty.core, 0usize).unwrap()).unwrap();
+            self.component(thunk_ty, raw_ctx)
+        } else {
+            ty(TermId.val_empty_closure_ctx)
+        }
+
+        let call = self.protocol_call(subject, .async_runtime, self.phase(), Slice<TypeRef>.empty())!;
+        let record = call.record;
+        let owner = record.kind match {
+            .frozen_impl(d) or .mounted_named_impl(d) => d,
+            .local_impl(i) => DeclId.new(i).unwrap(),
+            _ => record.trait_decl,
+        }
+        let run_decl = self.method_id(owner, key).ok_or(ElabErr.InvalidCall)!;
+        let raw_sig = self.callable(self.signature(run_decl)!).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while fc.pool.extra_word(raw_sig, 1usize) != 2u32;
+
+        let body_param = self.signature_term(raw_sig, 3usize)!;
+        let ret_term = self.signature_term(raw_sig, 0usize)!;
+        return error ElabErr.InvalidType while not (fc.pool.tag_of(ret_term)
+            matches .bound or .bound_large);
+        let (r_depth, r_slot, _) = fc.pool.bound_parts(ret_term);
+        return error ElabErr.InvalidType while r_depth != 0u32;
+        let body_param_tag = fc.pool.tag_of(body_param);
+        var c_slot: ?u32 = null;
+        if body_param_tag == RawTermTag.contextual_closure {
+            let ctx_term = TermId.from_raw(fc.pool.extra_word(body_param, 0usize).unwrap()).unwrap();
+            if fc.pool.tag_of(ctx_term) matches .bound or .bound_large {
+                let (c_depth, slot, _) = fc.pool.bound_parts(ctx_term);
+                return error ElabErr.InvalidType while c_depth != 0u32;
+                c_slot = slot;
+            }
+        } else if body_param_tag == RawTermTag.closure_qualified {
+            let count = fc.pool.extra_word(body_param, 1usize).unwrap().as(usize);
+            if count == 1usize {
+                let ctx_term = TermId.from_raw(fc.pool.extra_word(body_param, 2usize).unwrap()).unwrap();
+                if fc.pool.tag_of(ctx_term) matches .bound or .bound_large {
+                    let (c_depth, slot, _) = fc.pool.bound_parts(ctx_term);
+                    return error ElabErr.InvalidType while c_depth != 0u32;
+                    c_slot = slot;
+                }
+            }
+        }
+
+        var method_args = Vec<TypeRef>.new();
+        if c_slot is cs? do {
+            if r_slot == 0u32 and cs == 1u32 {
+                method_args.push(val_ty);
+                method_args.push(closure_ctx);
+            } else if cs == 0u32 and r_slot == 1u32 {
+                method_args.push(closure_ctx);
+                method_args.push(val_ty);
+            } else {
+                return error ElabErr.InvalidType;
+            }
+        } else {
+            return error ElabErr.InvalidType while r_slot != 0u32;
+            method_args.push(val_ty);
+        }
+
+        let pointer = self.handler_pointer(n, root.value.*, handler_type, subject, depth)!;
+        let member = self.protocol_member_many(n, call, "run_async", method_args.as_slice())!;
+        let actuals = [pointer, thunk];
+        let dispatched = self.protocol_apply(n, call, member, actuals.as_slice())!;
+        let setup = [root.binding.*];
+        let done = self.finish_steps(n, setup.as_slice(), dispatched)!;
+        done
     }
 
     fn handler_application(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         return error ElabErr.InvalidCall while self.phase() != .runtime_phase;
         let provider = self.check(self.child(n, 1usize)!, null)!;
         let root = self.materialize(n, provider)!;
+        if self.async_runtime_application(n, root.ref, want)! is dispatched? do {
+            return dispatched;
+        }
         let protocol = self.runtime_export("StackPool")! {
             .InvalidCall => return self.error_application(n, root),
             err => return error err,
@@ -764,8 +1210,189 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.finish_steps(n, setup.as_slice(), installed)
     }
 
-    fn handler(*self, n: HirNode) -> !ElabErr ExprId {
-        let value = self.handled_computation(self.child(n, 0usize)!, .handler_node = n)!;
+    fn make_effect_row(*self, result: TypeRef, ops: Slice<Operation>) -> TypeRef {
+        var words = Vec<u32>.new();
+        words.push(result.core.raw_u32());
+        words.push(ops.len().as(u32));
+        for i in 0usize..ops.len() {
+            let op = ops[i].*;
+            words.push(op.id.raw_u32());
+            if op.key == 0u32 {
+                words.push(0u32);
+            } else {
+                let key = TermId.from_raw(op.key).unwrap();
+                let argc = fc.pool.extra_slice(key).len_usize() - 4usize;
+                words.push(argc.as(u32));
+                for j in 0usize..argc {
+                    words.push(fc.pool.extra_word(key, 4usize + j).unwrap());
+                }
+            }
+        }
+        TypeRef.with_env(fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice()), result.env)
+    }
+
+    fn handler_block_ops(*self, n: HirNode) -> !ElabErr Vec<Operation> {
+        var ops = Vec<Operation>.new();
+        for j in 1usize..n.children.len_usize() {
+            let arm = self.node(self.child(n, j)!);
+            let op_id = self.arm_operation(arm)!;
+            let op = self.operation(op_id, Slice<TermId>.empty())!;
+            var dup = false;
+            for k in 0usize..ops.len() {
+                if self.same_operation(ops.get(k).unwrap(), op) {
+                    dup = true;
+                    break;
+                }
+            }
+            if not dup {
+                ops.push(op);
+            }
+        }
+        if self.ambient.* is outer? do {
+            let outer_ops = self.operations(outer)!;
+            for k in 0usize..outer_ops.len() {
+                let op = outer_ops.get(k).unwrap();
+                var dup = false;
+                for m in 0usize..ops.len() {
+                    if self.same_operation(ops.get(m).unwrap(), op) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if not dup {
+                    ops.push(op);
+                }
+            }
+        }
+        ops
+    }
+
+    fn handled_block(*self, n: HirNode, source: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
+        let ops = self.handler_block_ops(n)!;
+        return error ElabErr.InvalidType while ops.is_empty();
+        let temp_row = self.make_effect_row(ty(TermId.ty_void), ops.as_slice());
+        let saved_ambient = self.ambient.*;
+        self.ambient.* = temp_row;
+        let checked = self.check(source, want);
+        self.ambient.* = saved_ambient;
+        let value = checked!;
+        let val_ty = self.value_type(value);
+        let row = self.make_effect_row(val_ty, ops.as_slice());
+        var packet = Vec<BodyOperand>.new();
+        packet.push(.word(ops.len().as(u32)));
+        for i in 0usize..ops.len() {
+            let op = ops.get(i).unwrap();
+            packet.push(.decl(op.id));
+            packet.push(.word(op.key));
+        }
+        self.packet(self.node(source), RawOp.effect_computation, .expr(value), packet.as_slice(), row)
+    }
+
+    fn probe_catch_arm_type(*self, n: HirNode) -> ?TypeRef {
+        for j in 1usize..n.children.len_usize() {
+            let arm_id = self.child(n, j)! {
+                _ => continue,
+            }
+            let arm = self.node(arm_id);
+            let op_id = self.arm_operation(arm)! {
+                _ => continue,
+            }
+            let op = self.operation(op_id, Slice<TermId>.empty())! {
+                _ => continue,
+            }
+            continue while op.abi < 2u32;
+
+            let body_mark = self.unit.*.body.checkpoint();
+            let slots_mark = self.unit.*.slots.len();
+            let issues_mark = self.issues.len();
+            let unreach_mark = self.unreachable.len();
+            let checks_mark = self.null_checks.len();
+            let outer_resume = self.resume_type.*;
+            let res_sig = self.signature_term(op.sig, 0usize)! {
+                _ => {
+                    self.resume_type.* = outer_resume;
+                    continue;
+                },
+            }
+            self.resume_type.* = ty(res_sig);
+
+            var ok = true;
+            let (app, _) = self.arm_pattern(arm)! {
+                _ => {
+                    ok = false;
+                    (arm, false)
+                },
+            }
+            if ok and app.children.len_usize() == op.count + 1usize {
+                var domains = PatternDomains {}
+                for i in 0usize..op.count {
+                    let pt = self.signature_term(op.sig, i + 2usize)! {
+                        _ => {
+                            ok = false;
+                            break;
+                        },
+                    }
+                    let pat_id = self.child(app, i + 1usize)! {
+                        _ => {
+                            ok = false;
+                            break;
+                        },
+                    }
+                    let _ = self.pattern(pat_id, ty(pt), domains.ref)! {
+                        _ => {
+                            ok = false;
+                            break;
+                        },
+                    }
+                }
+            } else {
+                ok = false;
+            }
+
+            var found: ?TypeRef = null;
+            if ok {
+                if self.child(arm, 1usize) is rhs! do {
+                    if self.check(rhs, null, .deliver_value = true) is probed! do {
+                        let t = self.value_type(probed);
+                        if t.core != TermId.ty_noreturn {
+                            found = t;
+                        }
+                    }
+                }
+            }
+
+            self.resume_type.* = outer_resume;
+            self.unit.*.slots.truncate(slots_mark);
+            self.unit.*.body.rollback(body_mark);
+            self.issues.truncate(issues_mark);
+            self.unreachable.truncate(unreach_mark);
+            self.null_checks.truncate(checks_mark);
+            if found is concrete? do {
+                if fc.pool.tag_of(concrete.core) == RawTermTag.optional {
+                    return concrete;
+                }
+                return TypeRef
+                    .with_env(
+                        fc.pool.alloc_term(RawTermTag.optional, concrete.core.raw_u32()),
+                        concrete.env,
+                    );
+            }
+        }
+        null
+    }
+
+    fn handler_with_expected(
+        *self,
+        n: HirNode,
+        want: ?TypeRef,
+        .observed_result: ?*?TypeRef = null,
+    ) -> !ElabErr ExprId {
+        let source = self.child(n, 0usize)!;
+        let value = if self.kind(source) == .block_expr {
+            self.handled_block(n, source, want)!
+        } else {
+            self.handled_computation(source, .handler_node = n)!
+        }
         let row = self.value_type(value);
         if fc.pool.tag_of(row.core) == RawTermTag.error_qualified {
             return error self
@@ -779,6 +1406,9 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let slots = self.operations(row)!;
         let result = self.operand_type(row).unwrap();
+        if observed_result is out? do {
+            out.* = result;
+        }
         var handled = Vec<BodyOperand>.new();
         var forwarded = Vec<BodyOperand>.new();
         var matches_count = 0usize;
@@ -824,6 +1454,47 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         packet.extend_from_slice(handled.as_slice());
         packet.extend_from_slice(forwarded.as_slice());
         self.packet(n, RawOp.effect_handle, .expr(value), packet.as_slice(), result)
+    }
+
+    fn handler(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        if want.is_some() {
+            return self.handler_with_expected(n, want);
+        }
+        let body_mark = self.unit.*.body.checkpoint();
+        let slots_mark = self.unit.*.slots.len();
+        let issues_mark = self.issues.len();
+        let unreach_mark = self.unreachable.len();
+        let checks_mark = self.null_checks.len();
+        var observed: ?TypeRef = null;
+        let first = self.handler_with_expected(n, null, .observed_result = observed.ref);
+        if first is ok! do {
+            return ok;
+        } else if first matches error ElabErr.TypeMismatch {
+            self.unit.*.slots.truncate(slots_mark);
+            self.unit.*.body.rollback(body_mark);
+            self.issues.truncate(issues_mark);
+            self.unreachable.truncate(unreach_mark);
+            self.null_checks.truncate(checks_mark);
+
+            var retry_ty: ?TypeRef = null;
+            if observed is base? do {
+                if fc.pool.tag_of(base.core) != RawTermTag.optional and base.core != TermId.ty_noreturn {
+                    retry_ty =
+                        TypeRef
+                            .with_env(
+                                fc.pool.alloc_term(RawTermTag.optional, base.core.raw_u32()),
+                                base.env,
+                            );
+                }
+            } else {
+                retry_ty = self.probe_catch_arm_type(n);
+            }
+            if retry_ty is inferred? do {
+                return self.handler_with_expected(n, inferred);
+            }
+            return self.handler_with_expected(n, null);
+        }
+        first
     }
 }
 
@@ -1046,4 +1717,134 @@ test async_requests_deliver_a_handle_before_awaiting_the_output {
     std.panic.assert(expr_tests.contains(complete.ref, RawOp.effect_run));
     let bad = std.fmt.format("{}fn run() -> #start u32 {{ start(1u32)# }}", defs);
     std.panic.assert(expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true) matches error _);
+}
+
+test handle_error_translates_error_rows_and_preserves_residual_errors {
+    var code = 0u16;
+    let defs =
+        "pub trait HandleError where E, R { fn handle_error(*self, value: E) -> R; } "
+        "enum FontErr { Missing } enum AllocErr { Oom } enum MarkdownErr { FontFailed(FontErr), Oom } "
+        "struct FontToMarkdown {} "
+        "impl HandleError<FontErr, !MarkdownErr T> for FontToMarkdown where T { "
+        "fn handle_error(*self, err: FontErr) -> !MarkdownErr T { error MarkdownErr.FontFailed(err) } } "
+        "struct AllocToZero {} "
+        "impl HandleError<AllocErr, u32> for AllocToZero { "
+        "fn handle_error(*self, _err: AllocErr) -> u32 { 0u32 } } "
+        "fn load_font() -> !FontErr u32 { 7u32 } "
+        "fn load_both() -> ![AllocErr, FontErr] u32 { 9u32 } ";
+
+    -- Translating handler produces `!MarkdownErr u32`, which `!` propagates cleanly.
+    let translated =
+        std.fmt.format("{}fn run(h: FontToMarkdown) -> !MarkdownErr u32 {{ load_font().use(h)! }}", defs);
+    let body = expr_tests.program(translated.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_propagate));
+
+    -- Partial handler keeps unhandled errors in the output row for chaining or explicit typing.
+    let partial =
+        std
+            .fmt
+            .format(
+                "{}fn run(h: FontToMarkdown) -> ![AllocErr, MarkdownErr] u32 {{ load_both().use(h) }}",
+                defs,
+            );
+    let partial_body = expr_tests.program(partial.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(partial_body.ref, RawOp.match_op));
+
+    let chained =
+        std
+            .fmt
+            .format(
+                "{}fn run(a: AllocToZero, f: FontToMarkdown) -> !MarkdownErr u32 {{ "
+                "load_both().use(a).use(f) }}",
+                defs,
+            );
+    let chained_body = expr_tests.program(chained.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(chained_body.ref, RawOp.match_op));
+
+    -- Diverging error-translating handler (`!MarkdownErr NoReturn`) widens into `!MarkdownErr u32`.
+    let diverging =
+        std
+            .fmt
+            .format(
+                "{}struct AlwaysFail {{}} "
+                "impl HandleError<FontErr, !MarkdownErr NoReturn> for AlwaysFail {{ "
+                "fn handle_error(*self, err: FontErr) -> !MarkdownErr NoReturn {{ "
+                "error MarkdownErr.FontFailed(err) }} }} "
+                "fn run(h: AlwaysFail) -> !MarkdownErr u32 {{ load_font().use(h)! }}",
+                defs,
+            );
+    let diverging_body =
+        expr_tests.program(diverging.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(diverging_body.ref, RawOp.match_op));
+    std.panic.assert(expr_tests.contains(diverging_body.ref, RawOp.error_convert));
+}
+
+test async_runtime_use_installs_ops_row_and_dispatches_run_async {
+    var code = 0u16;
+    let defs =
+        "effect yield_now(); "
+        "effect task_id() -> u32; "
+        "pub trait AsyncRuntime { "
+        "fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> R where R, c: Type.vars.Closure; } "
+        "struct LocalRt {} "
+        "impl AsyncRuntime for LocalRt { "
+        "fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> R where R, c: Type.vars.Closure { "
+        "body()# { yield_now() => (), task_id() => 7u32 } } } "
+        "struct GenRt where A { tag: A } "
+        "impl AsyncRuntime for GenRt<A> where A { "
+        "fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> R where R, c: Type.vars.Closure { "
+        "body()# { yield_now() => (), task_id() => 9u32 } } } "
+        "struct NotARuntime {} "
+        "effect other_eff() -> u32; ";
+
+    -- Non-capturing, capturing, and generic-impl async computations dispatch through `AsyncRuntime.run_async`.
+    let capturing =
+        std
+            .fmt
+            .format(
+                "{}fn run(rt: LocalRt, base: u32) -> u32 {{ "
+                "(do {{ yield_now()#; base + task_id()# }}).use(rt) }}",
+                defs,
+            );
+    let cap_body = expr_tests.program(capturing.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(cap_body.ref, RawOp.closure));
+    std.panic.assert(expr_tests.contains(cap_body.ref, RawOp.effect_computation));
+    std.panic.assert(expr_tests.contains(cap_body.ref, RawOp.call_trait_witness));
+
+    let generic_rt =
+        std
+            .fmt
+            .format(
+                "{}fn run(rt: GenRt<u8>, base: u32) -> u32 {{ "
+                "(do {{ yield_now()#; base + task_id()# }}).use(rt) }}",
+                defs,
+            );
+    let gen_body = expr_tests.program(generic_rt.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(gen_body.ref, RawOp.closure));
+    std.panic.assert(expr_tests.contains(gen_body.ref, RawOp.effect_computation));
+    std.panic.assert(expr_tests.contains(gen_body.ref, RawOp.call_trait_witness));
+
+    let non_capturing = std.fmt.format("{}fn run(rt: *LocalRt) -> u32 {{ (task_id()#).use(rt) }}", defs);
+    let plain_body =
+        expr_tests.program(non_capturing.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(plain_body.ref, RawOp.closure));
+    std.panic.assert(expr_tests.contains(plain_body.ref, RawOp.call_trait_witness));
+
+    -- Unhandled non-AsyncRuntimeOps effect inside `.use(rt)` still fails with E2243.
+    code = 0u16;
+    let unhandled = std.fmt.format("{}fn bad(rt: LocalRt) -> u32 {{ (other_eff()#).use(rt) }}", defs);
+    std.panic.assert(expr_tests.program(unhandled.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
+
+    -- Non-AsyncRuntime provider on a non-error expression still rejects with E2220.
+    code = 0u16;
+    let bad_provider = std.fmt.format("{}fn bad(h: NotARuntime) -> u32 {{ (42u32).use(h) }}", defs);
+    std
+        .panic
+        .assert(expr_tests.program(bad_provider.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2220.number);
 }

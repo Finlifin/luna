@@ -34,8 +34,8 @@ struct RasterPort {
 impl RasterPort {
     fn new() -> Self {
         RasterPort {
-            even: FrameArena.new(),
-            odd: FrameArena.new(),
+            even: FrameArena.new(.compact_atlas = true),
+            odd: FrameArena.new(.compact_atlas = true),
             published: AtomicU64.new(0u64),
             taken: AtomicU64.new(0u64),
             failed: AtomicU64.new(0u64),

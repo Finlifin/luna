@@ -1,0 +1,197 @@
+{-
+    `luna_hydrate.path_parallel` — Path 2 (`mold` + `Propeller` parallel in-memory linker)
+    façade over `link_plan_collect`, `link_plan_layout`, and `link_plan_reloc`.
+
+    Both Path 2 and Path 3 (`path_streaming.fl`) share `compute_global_link_plan` and
+    `link_plan_reloc` verbatim to mathematically guarantee bit-for-bit identity!
+-}
+use elf64_emit.{
+    Elf64ImageLayout,
+    alloc_zeroed_bytes,
+    stamp_build_id,
+    write_build_id_bytes,
+    write_elf64_skeleton,
+}
+use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
+use link_plan_collect.collect_link_graph;
+use link_plan_layout.layout_collected_link_graph;
+use luna_base.{Digest256, StringPool}
+use luna_pipeline.{CguAtomKey, CguProduct, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI}
+use product_format.decode_flprod_full;
+use std.mem.AllocErr;
+use std.prelude.*;
+
+pub use link_plan_collect.LinkConfig;
+pub use link_plan_layout.{GlobalLinkPlan, PlacedSection}
+pub use link_plan_reloc.{
+    emit_cgu_sections_and_relocs,
+    fill_x86_64_canonical_nops,
+    relocate_section_slice_in_place,
+    write_got_entries,
+}
+
+{-
+    Deterministic O(N log N) ordering of input CGUs by `CguAtomKey` (shared by Path 2
+    and Path 3 so 10,000-CGU linking scales cleanly without O(N^2) sorting).
+-}
+pub fn sort_indices_by_cgu_key(keys: Slice<CguAtomKey>) -> !AllocErr Vec<usize> {
+    let n = keys.len();
+    var order = Vec<usize>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        order.try_push(i)!;
+    }
+    order
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let ka = keys[a.*].*;
+                let kb = keys[b.*].*;
+                let c = ka.cmp(kb.ref);
+                if c matches .equal { a.*.cmp(b) } else { c }
+            },
+        );
+    order
+}
+
+{-
+    Shared deterministic Phase A planner consuming ONLY `CguProductHeader` slices
+    (ZERO payload bytes touched!). Both Path 2 and Path 3 invoke this exact function
+    to compute identical `GlobalLinkPlan`s.
+-}
+pub fn compute_global_link_plan(
+    headers: Slice<*CguProductHeader>,
+    strings: *StringPool,
+    config: LinkConfig,
+) -> ![AllocErr, HydrateErr] GlobalLinkPlan {
+    let collected = collect_link_graph(headers, strings, config)!;
+    layout_collected_link_graph(headers, strings, config, collected)!
+}
+
+pub struct LinkedElfOutput {
+    pub bytes: Vec<u8>,
+    pub layout: Elf64ImageLayout,
+    pub build_id: Digest256,
+    pub icf_folded_count: usize,
+    pub gc_dead_count: usize,
+    pub ipra_saved_bytes: u64,
+    pub live_cgu_count: usize,
+}
+
+{-
+    Path 2 direct in-memory linking over already-constructed `CguProduct` pointers
+    (ZERO `.flprod` encode/decode round-trip — eliminates 4 KiB page-padding overhead on
+    cold 10,000-CGU debug builds while remaining 100% bit-for-bit identical to
+    `link_path_parallel` and `link_path_streaming`!).
+-}
+pub fn link_path_parallel_products(
+    products: Slice<*CguProduct>,
+    strings: *StringPool,
+    config: LinkConfig,
+) -> ![AllocErr, HydrateErr] LinkedElfOutput
+where
+    outcomes
+        modify(strings)
+            and read(products, .heap)
+            and write(.heap)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
+{
+    let n = products.len();
+    var keys = Vec<CguAtomKey>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        keys.try_push(products[i].*.header.key.*)!;
+    }
+
+    let order = sort_indices_by_cgu_key(keys.as_slice())!;
+    var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let idx = order.get(i).unwrap();
+        hdr_ptrs.try_push(products[idx].*.header)!;
+    }
+
+    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, config)!;
+    let total_bytes = plan.elf_layout.total_file_bytes.as(usize);
+    var image = alloc_zeroed_bytes(total_bytes)!;
+
+    write_elf64_skeleton(
+        image.as_slice(),
+        plan.elf_layout,
+        plan.base_vaddr,
+        plan.elf_syms.as_slice(),
+        plan.strtab.as_slice(),
+        plan.shstrtab.as_slice(),
+    )
+        .use(elf_to_hydrate)!;
+    write_got_entries(image.as_slice(), plan.ref)!;
+
+    for sorted_i in 0usize..n {
+        let orig_i = order.get(sorted_i).unwrap();
+        let prod = products[orig_i].*;
+        let prod_wire = prod.header.wire.*;
+        let is_flurry = builtin.math.bit_and(prod_wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+        prod.payload match {
+            .native_sections { sections, relocs, debug_bytes: _ } => {
+                var sec_ptrs = Vec<*Vec<u8>>.try_with_capacity(sections.len())!;
+                for s in 0usize..sections.len() {
+                    sec_ptrs.try_push(sections.get_ref(s).unwrap().bytes)!;
+                }
+                emit_cgu_sections_and_relocs(
+                    image.as_slice(),
+                    plan.ref,
+                    sorted_i,
+                    is_flurry,
+                    sec_ptrs.as_slice(),
+                    relocs.as_slice(),
+                )!;
+            },
+            _ => {},
+        }
+    }
+
+    let build_id = if plan.fast_debug_build_id is fast_id? do {
+        write_build_id_bytes(image.as_slice(), plan.elf_layout, fast_id);
+        fast_id
+    } else {
+        stamp_build_id(image.as_slice(), plan.elf_layout)
+    }
+    LinkedElfOutput {
+        bytes: image,
+        layout: plan.elf_layout,
+        build_id: build_id,
+        icf_folded_count: plan.icf_folded_count,
+        gc_dead_count: plan.gc_dead_count,
+        ipra_saved_bytes: plan.ipra_saved_bytes,
+        live_cgu_count: plan.live_cgu_count,
+    }
+}
+
+{-
+    Path 2 (`mold` + `Propeller` full in-memory linking over encoded `.flprod` buffers).
+    Decodes all `.flprod` images in memory and delegates to `link_path_parallel_products`.
+-}
+pub fn link_path_parallel(
+    flprod_buffers: Slice<Slice<u8>>,
+    strings: *StringPool,
+    config: LinkConfig,
+) -> ![AllocErr, HydrateErr] LinkedElfOutput
+where
+    outcomes
+        modify(strings)
+            and read(flprod_buffers, .heap)
+            and write(.heap)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
+{
+    let n = flprod_buffers.len();
+    var products = Vec<CguProduct>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let p = decode_flprod_full(flprod_buffers[i].*, strings).use(product_to_hydrate)!;
+        products.try_push(p)!;
+    }
+
+    var prod_ptrs = Vec<*CguProduct>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        prod_ptrs.try_push(products.get_ref(i).unwrap())!;
+    }
+    link_path_parallel_products(prod_ptrs.as_slice(), strings, config)
+}

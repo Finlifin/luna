@@ -31,13 +31,13 @@ fn dag(pt: *PerThread<fc>, unit: AnalUnit) -> !QueryErr UnitResult where quote f
 }
 
 struct Job {
-    target: *Fcu<>,
+    target: *Fcu,
     start: u32,
     gate: *Barrier,
     cycle: u32,
 }
 
-impl Send for Job {}
+unsafe impl Send for Job {}
 
 impl Task for Job {
     fn run(self, worker: usize) -> Control {
@@ -66,7 +66,7 @@ impl Task for Job {
     }
 }
 
-fn run(fc: *Fcu<>, workers: usize, count: usize, cycle: u32, gate: *Barrier) {
+fn run(fc: *Fcu, workers: usize, count: usize, cycle: u32, gate: *Barrier) {
     var threads = ThreadPool<Job>.new(workers)! {
         _ => std.panic.panic("worker startup"),
     }
@@ -80,9 +80,9 @@ fn run(fc: *Fcu<>, workers: usize, count: usize, cycle: u32, gate: *Barrier) {
 
 fn check_dag(workers: usize) -> Digest128 {
     let gate = Barrier.new(workers);
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     run(fc.ref, workers, 64usize, 0u32, gate.ref);
-    var sources = SourceMap<>.new();
+    var sources = SourceMap.new();
     let diags = fc.take_diagnostics().sorted(sources.ref);
     std.panic.assert_eq(diags.len(), 21usize);
     var h = Blake3Hasher.new();
@@ -111,7 +111,7 @@ test parallel_single_flight {
 
 fn cycle_test(n: usize) {
     let gate = Barrier.new(n);
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     run(fc.ref, n, n, n.as(u32), gate.ref);
     let graph = fc.ref.wait_graph;
     std.panic.assert_eq(graph.cycle_count(), 1usize);
@@ -122,7 +122,7 @@ fn cycle_test(n: usize) {
         std.panic.assert_eq(path.get(i).unwrap(), unit);
         std.panic.assert_eq(fc.ref.units.status(unit), UnitState.failed);
     }
-    var sources = SourceMap<>.new();
+    var sources = SourceMap.new();
     let diags = fc.take_diagnostics().sorted(sources.ref);
     std.panic.assert_eq(diags.len(), 1usize);
     std.panic.assert_eq(diags[0usize].notes.len(), n);
@@ -146,7 +146,7 @@ use anal_unit.DependeeKind;
 use dep_graph.Dependee;
 
 test opaque_body_early_cutoff {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var pt = PerThread<fc.ref>.new(0u8);
     let caller = key(7u32);
     let signature = AnalUnit.of(.decl_sig, 2u32);
@@ -245,7 +245,7 @@ test opaque_body_early_cutoff {
 }
 
 test all_kinds_share_state_machine {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var pt = PerThread<fc.ref>.new(0u8);
     for i in 0u16..24u16 {
         let unit = AnalUnit.of(AnalUnitKind.from_code(i).unwrap(), 7u32);
@@ -268,7 +268,7 @@ test all_kinds_share_state_machine {
 use dep_graph.Dependee;
 
 test transitive_cutoff_and_edge_replacement {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var pt = PerThread<fc.ref>.new(0u8);
     let leaf = key(0u32);
     let middle = key(1u32);
@@ -372,12 +372,12 @@ fn leaf_job(table: *DenseDeclTable, unit: AnalUnit) -> !QueryErr UnitResult {
 }
 
 struct Rendezvous {
-    target: *Fcu<>,
+    target: *Fcu,
     gate: *Barrier,
     holder: bool,
 }
 
-impl Send for Rendezvous {}
+unsafe impl Send for Rendezvous {}
 
 impl Task for Rendezvous {
     fn run(self, worker: usize) -> Control {
@@ -433,7 +433,7 @@ impl Task for Rendezvous {
 
 test parked_worker_steals_without_leaking_observations {
     let gate = Barrier.new(2usize);
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let id = fc.ref.decls.add();
     std
         .panic
@@ -462,7 +462,7 @@ test parked_worker_steals_without_leaking_observations {
 }
 
 test serial_root_drain_rejects_non_roots_and_reuses_completed_slots {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.ref.decls.add();
     let mut_ty = luna_pool.TermId.ty_u8;
     std

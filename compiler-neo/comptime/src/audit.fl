@@ -13,7 +13,7 @@ use val.ComptimeVal;
 
 struct Boundary where A :- Allocator, quote alloc: lift *A {
     arena: *ComptimeArena<.A = A, .allocator = alloc>,
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     seen: HashSet<TermId>,
     valid: HashSet<ComptimeVal>,
     saved: HashMap<ComptimeVal, TermId>,
@@ -21,7 +21,7 @@ struct Boundary where A :- Allocator, quote alloc: lift *A {
 
 impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn new(
-        pool: *SemanticPool<>,
+        pool: *SemanticPool,
         arena: *ComptimeArena<.A = A, .allocator = alloc>,
     ) -> &union_view(pool, arena) Self {
         Self {
@@ -38,7 +38,8 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
         return error ComptimeErr.InvalidValue while not self.pool.*.contains(id);
         let tag = self.pool.*.tag_of(id);
         return error ComptimeErr.EscapingReference while depth > 512usize
-            or tag == RawTermTag.val_store_handle;
+            or tag == RawTermTag.val_store_handle
+            or (tag == RawTermTag.rigid_type and self.pool.*.data_of(id) >= 0x8000_0000u32);
         if data_is_term(tag) {
             let child? = TermId.from_raw(self.pool.*.data_of(id)) else {
                 return error ComptimeErr.InvalidValue;

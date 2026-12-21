@@ -1,13 +1,4 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 typealias Adder = %{ offset: Int } comptime fn(Int) -> Int;
 
 comptime fn make_adder(offset: Int) -> Adder {
@@ -20,7 +11,7 @@ comptime fn twice(callback: Adder, value: Int) -> Int {
 
 const ADD_THREE = make_adder(3);
 const WIDTH = twice(ADD_THREE, 2);
-typealias Byte = .BitVec'builtin<WIDTH>;
+typealias Byte = BitVec<WIDTH>;
 
 fn keep(value: T) -> %{ saved: T } fn() -> T where T {
     || value

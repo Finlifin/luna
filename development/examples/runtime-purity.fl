@@ -1,6 +1,5 @@
 -- P4 allows private mutation and recursion; it does not promise termination.
--- Run with: luna runtime-purity.fl --interpret run
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 pure fn smaller(left: Byte, right: Byte) -> Byte {
     var result = left;

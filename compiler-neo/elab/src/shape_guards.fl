@@ -5,6 +5,7 @@
     the selector only for the duration of that observation.
 -}
 use exprs.Expressions;
+use luna_base.emit_diag;
 use luna_fcu.Fcu;
 use luna_hir.HirNodeId;
 use luna_pool.TermId;
@@ -27,7 +28,14 @@ enum Evidence {
 
 derive Clone, Copy, Eq for Evidence;
 
-fn remaining(b: *Binder, id: HirNodeId, fact: Test, target: u32, depth: u32) -> Evidence {
+fn remaining(
+    b: *Binder,
+    id: HirNodeId,
+    subject: TermId,
+    facts: Slice<Test>,
+    target: u32,
+    depth: u32,
+) -> Evidence {
     return .unknown while depth >= 64u32;
     let file = b.input.*;
     let .expr(e)? = file.hir.element(id) else { return .unknown; }
@@ -38,8 +46,8 @@ fn remaining(b: *Binder, id: HirNodeId, fact: Test, target: u32, depth: u32) -> 
         return .unknown while op != "or" and op != "and";
         let lhs? = h.child(id, 0usize) else { return .unknown; }
         let rhs? = h.child(id, 1usize) else { return .unknown; }
-        let left = remaining(b, lhs, fact, target, depth + 1u32);
-        let right = remaining(b, rhs, fact, target, depth + 1u32);
+        let left = remaining(b, lhs, subject, facts, target, depth + 1u32);
+        let right = remaining(b, rhs, subject, facts, target, depth + 1u32);
         if op == "or" {
             return right while left == .excluded;
             return left while right == .excluded or left == right;
@@ -56,8 +64,20 @@ fn remaining(b: *Binder, id: HirNodeId, fact: Test, target: u32, depth: u32) -> 
     }
     let .test_type(axis)? = member else { return .unknown; }
     let child? = h.child(id, 1usize) else { return .unknown; }
-    return .unknown while b.resolve(child).ok() != fact.subject;
-    return .excluded while axis == fact.axis and not fact.positive;
+    return .unknown while b.resolve(child).ok() != subject;
+    for i in 0usize..facts.len() {
+        let fact = facts[i].*;
+        continue while fact.subject != subject or fact.axis != axis;
+        return .excluded while not fact.positive;
+    }
+    if axis != target {
+        let verdict = if axis < 16u32 {
+            luna_resolution.type_qualifier(b.fc.*.pool.tag_of(subject), axis)
+        } else {
+            luna_resolution.type_kind(b.fc.*, subject, axis - 16u32)
+        }
+        return .excluded while verdict == false;
+    }
     if axis == target { .implied } else { .unknown }
 }
 
@@ -67,6 +87,15 @@ fn admits(
     axis: u32,
 ) -> bool where quote fc: *Fcu, Phase: Type {
     return false while not state.observing_inline.*;
+    let facts = state.shape_tests.as_slice();
+    var has_subject = false;
+    for i in 0usize..facts.len() {
+        let fact = facts[i].*;
+        continue while fact.subject != subject;
+        return true while fact.positive and fact.axis == axis;
+        has_subject = true;
+    }
+    return false while not has_subject;
     let file = state.input.*;
     var method = Binder.open(fc, file, state.source_owner())! {
         _ => return false,
@@ -82,17 +111,180 @@ fn admits(
         _ => return false,
     }
     let root = binder.owner.node;
-    for i in 0usize..state.shape_tests.len() {
-        let fact = state.shape_tests.get(i).unwrap();
-        continue while fact.subject != subject;
-        for j in 0usize..file.hir.node(root).unwrap().children.len_usize() {
-            let guard = file.hir.child(root, j).unwrap();
-            continue while not (file.hir.element(guard) matches .clause(.derivation_guard)?);
-            for k in 0usize..file.hir.node(guard).unwrap().children.len_usize() {
-                let p = file.hir.child(guard, k).unwrap();
-                return true while remaining(binder.ref, p, fact, axis, 0u32) == .implied;
-            }
+    for j in 0usize..file.hir.node(root).unwrap().children.len_usize() {
+        let guard = file.hir.child(root, j).unwrap();
+        continue while not (file.hir.element(guard) matches .clause(.derivation_guard)?);
+        for k in 0usize..file.hir.node(guard).unwrap().children.len_usize() {
+            let p = file.hir.child(guard, k).unwrap();
+            return true while remaining(binder.ref, p, subject, facts, axis, 0u32) == .implied;
         }
     }
     false
+}
+
+test nested_inline_exclusions_jointly_discharge_three_way_derivation_guard {
+    let run_case = |body_src: str| -> !unit_elab.ElabErr void {
+        var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let src =
+            std
+                .fmt
+                .format(
+                    "pure fn variant_index(ptr: *T) -> usize where T {{ .enum_variant_index'builtin(ptr) }} "
+                    "trait Eq {{ fn eq(*self, other: *Self) -> bool; }} "
+                    "derive fn by_fields for Eq "
+                    "where requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self) "
+                    "or Type.predicates.is_newtype(Self), {{ "
+                    "    fn eq(*self, other: *Self) -> bool {{ {} }} "
+                    "}} "
+                    "struct FileType {{ raw: u32, }} "
+                    "newtype Handle = u32; "
+                    "derive Eq.use(by_fields) for FileType; "
+                    "derive Eq.use(by_fields) for Handle;",
+                    body_src,
+                );
+        let base_file = expr_tests.frontend(src.as_str(), fc.ref.strings);
+        var strategy: ?luna_hir.HirOwnerRecord = null;
+        var derives = Vec<luna_hir.HirOwnerRecord>.new();
+        var next_decl = 0u32;
+        for i in 0usize..base_file.owner_count() {
+            let row = base_file.owners_slice()[i].*;
+            if row.decl_id.raw_u32() >= next_decl {
+                next_decl = row.decl_id.raw_u32() + 1u32;
+            }
+            if row.item_tag == .deriver_def {
+                strategy = row;
+            }
+            if row.item_tag == .derive_def {
+                derives.push(row);
+            }
+        }
+        std.panic.assert_eq(derives.len(), 2usize);
+        var generated = Vec<luna_hir.FileHir>.new();
+        for i in 0usize..derives.len() {
+            let site = derives.get(i).unwrap();
+            let req = base_file.ref.child(site.node, 0usize).unwrap();
+            let deriv = luna_hir.Derivation {
+                application: site,
+                trait_head: base_file.ref.child(req, 0usize).unwrap(),
+                subject: base_file.ref.child(site.node, 1usize).unwrap(),
+                ordinal: i.as(u32),
+                strategy: strategy.unwrap(),
+            }
+            let out = deriv.instantiate(base_file.ref, base_file.ref, next_decl).unwrap();
+            next_decl += out.owner_count().as(u32);
+            generated.push(out);
+        }
+        let base_module = base_file.module;
+        var all_files = Vec<luna_hir.FileHir>.new();
+        all_files.push(base_file);
+        while generated.pop() is out? do {
+            all_files.push(out);
+        }
+        var all_ranges = Vec<luna_base.ExtraSlice>.new();
+        for fi in 0usize..all_files.len() {
+            all_ranges.push(ingest.ingest_file(fc.ref, all_files[fi]));
+        }
+        var max_decl_idx = 0usize;
+        for fi in 0usize..all_files.len() {
+            let owners = all_files[fi].owners_slice();
+            for i in 0usize..owners.len() {
+                let di = owners[i].decl_id.*.index();
+                if di + 1usize > max_decl_idx {
+                    max_decl_idx = di + 1usize;
+                }
+            }
+        }
+        var links = Vec<?luna_base.DeclId>.new();
+        for _ in 0usize..max_decl_idx {
+            links.push(null);
+        }
+        for fi in 0usize..all_files.len() {
+            let owners = all_files[fi].owners_slice();
+            let range = all_ranges[fi].*;
+            for i in 0usize..owners.len() {
+                let src_idx = owners[i].decl_id.*.index();
+                let dst = luna_base.DeclId.from_index(range.start_usize() + i).unwrap();
+                links[src_idx].* = dst;
+            }
+        }
+        var inputs = Vec<input.UnitInput>.new();
+        for fi in 0usize..all_files.len() {
+            var u = input.UnitInput.new(all_files[fi], all_ranges[fi].*).unwrap();
+            u.files = all_files.as_slice();
+            u.ranges = all_ranges.as_slice();
+            u.links = links.ref;
+            u.builtin_root = base_module;
+            inputs.push(u);
+        }
+        literals.prepare_literals(fc.ref, inputs[0usize].*);
+        do {
+            var decls = luna_fcu.PerThread<fc.ref>.new(0u8);
+            for fi in 0usize..inputs.len() {
+                let inp = inputs[fi].*;
+                let owners = inp.hir.owners_slice();
+                for i in 0usize..owners.len() {
+                    continue while owners[i].item_tag.* matches .deriver_def or .derive_def or .use_stmt;
+                    let id = inp.decl(i).unwrap();
+                    let sig = infra_headers.elaborate_decl_sig(decls.ref, inp, id)# {
+                        emit_diag(
+                            d,
+                        ) => std.panic.panic("sig diag {} {}", d.code.number, d.message.as_str()),
+                    }
+                    std
+                        .panic
+                        .assert(
+                            fc
+                                .ref
+                                .decls
+                                .set_signature(
+                                    id,
+                                    luna_pool.TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap(),
+                                ),
+                        );
+                }
+            }
+        }
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        for fi in 1usize..inputs.len() {
+            let inp = inputs[fi].*;
+            let owners = inp.hir.owners_slice();
+            for i in 0usize..owners.len() {
+                continue while owners[i].item_tag.* != .fn_def;
+                let id = inp.decl(i).unwrap();
+                let res = freeze.elaborate_and_publish_body(pt.ref, inp, id)# {
+                    emit_diag(_) => {},
+                }
+                res!;
+            }
+        }
+    }
+
+    -- Positive: excluding both `is_struct` and `is_newtype` implies `is_enum`.
+    let complete =
+        "inline if Type.predicates.is_struct(Self) { true } else { "
+        "inline if Type.predicates.is_newtype(Self) { true } else { "
+        "variant_index(self) == variant_index(other) } }";
+    run_case(complete)! {
+        err => std.panic.panic("complete failed {}", err'tag_name),
+    }
+
+    -- Negative: excluding only `is_struct` leaves `is_newtype` possible, so
+    -- `variant_index(self)` must still fail with `TypeMismatch`.
+    let incomplete =
+        "inline if Type.predicates.is_struct(Self) { true } else { "
+        "variant_index(self) == variant_index(other) }";
+    let bad = run_case(incomplete);
+    std.panic.assert(bad matches error unit_elab.ElabErr.TypeMismatch);
+
+    -- Positive: a direct positive `is_enum(T)` guard admits `variant_index`
+    -- during untaken-branch observation even without a derivation guard.
+    var code = 0u16;
+    let positive_guard =
+        "pure fn variant_index(ptr: *T) -> usize where T { .enum_variant_index'builtin(ptr) } "
+        "struct FileType { raw: u32, } "
+        "fn probe(p: *FileType) -> usize { "
+        "inline if Type.predicates.is_enum(FileType) { variant_index(p) } else { 0usize } }";
+    let _ = expr_tests.program(positive_guard, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("positive_guard failed {} {}", code, err'tag_name),
+    }
 }

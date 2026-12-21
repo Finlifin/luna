@@ -1,0 +1,522 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave1_lib_soundness_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_01_allocator_containers_require_sync_allocator_for_send::neg_vec_nonsync_send",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.{AllocErr, Allocator, Layout, RawBlock};\nuse std.sync.Send;\n\nstruct NonSyncAlloc {}\n\nunsafe impl Send for NonSyncAlloc {}\n\nunsafe impl Allocator for NonSyncAlloc {\n    fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    fn allocate_zeroed(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    unsafe fn deallocate(*self, _block: RawBlock) {}\n\n    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n}\n\nstatic NON_SYNC_ALLOC: NonSyncAlloc = NonSyncAlloc {};\n\nfn require_send(v: T) where T :- Send {\n    let _ = v;\n}\n\nuse std.collections.Vec;\n\npub fn main() -> i32 {\n    let v = Vec<i32, .A = NonSyncAlloc, .allocator = NON_SYNC_ALLOC.ref>.new();\n    require_send(v);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "Sync"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_01_allocator_containers_require_sync_allocator_for_send::neg_box_nonsync_send",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.{AllocErr, Allocator, Layout, RawBlock};\nuse std.sync.Send;\n\nstruct NonSyncAlloc {}\n\nunsafe impl Send for NonSyncAlloc {}\n\nunsafe impl Allocator for NonSyncAlloc {\n    fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    fn allocate_zeroed(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    unsafe fn deallocate(*self, _block: RawBlock) {}\n\n    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n}\n\nstatic NON_SYNC_ALLOC: NonSyncAlloc = NonSyncAlloc {};\n\nfn require_send(v: T) where T :- Send {\n    let _ = v;\n}\n\nuse std.mem.Box;\n\npub fn main() -> i32 {\n    let b = Box<i32, .A = NonSyncAlloc, .allocator = NON_SYNC_ALLOC.ref>.new(7)! {\n        _ => return 1,\n    };\n    require_send(b);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "Sync"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_01_allocator_containers_require_sync_allocator_for_send::neg_str_nonsync_send",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.{AllocErr, Allocator, Layout, RawBlock};\nuse std.sync.Send;\n\nstruct NonSyncAlloc {}\n\nunsafe impl Send for NonSyncAlloc {}\n\nunsafe impl Allocator for NonSyncAlloc {\n    fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    fn allocate_zeroed(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    unsafe fn deallocate(*self, _block: RawBlock) {}\n\n    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n}\n\nstatic NON_SYNC_ALLOC: NonSyncAlloc = NonSyncAlloc {};\n\nfn require_send(v: T) where T :- Send {\n    let _ = v;\n}\n\nuse std.string.String;\n\npub fn main() -> i32 {\n    let s = String<.A = NonSyncAlloc, .allocator = NON_SYNC_ALLOC.ref>.new();\n    require_send(s);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "Sync"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_01_allocator_containers_require_sync_allocator_for_send::neg_fba_sync",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.{FixedBufferAllocator, Layout, RawBlock};\nuse std.sync.Sync;\n\nfn require_sync(v: *T) where T :- Sync {\n    let _ = v;\n}\n\npub fn main() -> i32 {\n    var backing = Array<u64, 32>.from_repeat(0u64);\n    let layout = Layout.new(256, 8).unwrap();\n    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) };\n    var fba = unsafe { FixedBufferAllocator.from_raw_block(block) };\n    require_sync(fba.ref);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Sync"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_01_allocator_containers_require_sync_allocator_for_send::pos_default_alloc_send",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nuse std.mem.{Box, DefaultAllocator, SystemAllocator};\nuse std.string.String;\nuse std.sync.{Send, Sync};\n\nfn require_send(v: T) where T :- Send {\n    let _ = v;\n}\n\nfn require_sync(v: *T) where T :- Sync {\n    let _ = v;\n}\n\npub fn main() -> i32 {\n    let sys = SystemAllocator {};\n    require_sync(sys.ref);\n    require_sync(DefaultAllocator.default);\n    var v = Vec<i32>.new();\n    v.push(11);\n    require_send(v);\n    let b = Box<i32>.new(22);\n    require_send(b);\n    let s = String.from_str(\"ok\");\n    require_send(s);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_02_thread_spawn_send_enforcement_and_futex_park_unpark::neg_spawn_rc",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nuse std.sync.thread;\n\npub fn main() -> i32 {\n    let rc = Rc<i32>.new(5);\n    let h = thread.spawn(|| -> i32 {\n        rc.get()\n    })! {\n        _ => return 1,\n    };\n    let _ = h.join();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Send"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_02_thread_spawn_send_enforcement_and_futex_park_unpark::neg_spawn_with_rc",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nuse std.sync.thread;\n\nfn worker(r: Rc<i32>) -> i32 {\n    r.get()\n}\n\npub fn main() -> i32 {\n    let rc = Rc<i32>.new(5);\n    let h = thread.spawn_with(rc, worker)! {\n        _ => return 1,\n    };\n    let _ = h.join();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Send"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_02_thread_spawn_send_enforcement_and_futex_park_unpark::pos_spawn_and_park_unpark",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.mem.Arc;\nuse std.sync.atomics.{AtomicOrdering, AtomicUsize};\nuse std.sync.thread;\nuse std.time.Duration;\n\nfn abort() -> NoReturn {\n    builtin.control.runtime_abort()\n}\n\nstruct WakeTask {\n    peer: thread.Thread,\n    flag: Arc<AtomicUsize>,\n}\n\nunsafe impl std.sync.Send for WakeTask {}\n\nfn waker_entry(task: WakeTask) -> i32 {\n    thread.sleep(Duration.from_millis(10u64));\n    unsafe { task.flag.as_ptr() }.store(1usize, AtomicOrdering.release);\n    task.peer.unpark();\n    7\n}\n\nfn child_park_entry(flag: Arc<AtomicUsize>) -> i32 {\n    -- Child parks until parent calls `handle.thread().unpark()`.\n    while unsafe { flag.as_ptr() }.load(AtomicOrdering.acquire) == 0usize {\n        thread.park();\n    }\n    9\n}\n\npub fn main() -> i32 {\n    -- 1. Captureless thread.spawn satisfies `fn() -> i64 :- Send`.\n    let h0 = thread.spawn(|| -> i64 { 42i64 })! { _ => abort() };\n    let v0 = h0.join()! { _ => abort() };\n    if v0 != 42i64 {\n        return 1;\n    }\n\n    -- 2. Pre-unpark token on current thread is consumed immediately by park().\n    let me = thread.current();\n    me.unpark();\n    thread.park();\n\n    -- 3. Cross-thread park() woken by worker calling main_thread.unpark().\n    let flag1 = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));\n    let task = WakeTask { peer: thread.current(), flag: flag1.clone() };\n    let h1 = thread.spawn_with(task, waker_entry)! { _ => abort() };\n    while unsafe { flag1.as_ptr() }.load(AtomicOrdering.acquire) == 0usize {\n        thread.park();\n    }\n    let v1 = h1.join()! { _ => abort() };\n    if v1 != 7 {\n        return 2;\n    }\n\n    -- 4. Parent unparks spawned child via `handle.thread().unpark()`.\n    let flag2 = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));\n    let h2 = thread.spawn_with(flag2.clone(), child_park_entry)! { _ => abort() };\n    thread.sleep(Duration.from_millis(10u64));\n    unsafe { flag2.as_ptr() }.store(1usize, AtomicOrdering.release);\n    h2.thread().unpark();\n    let v2 = h2.join()! { _ => abort() };\n    if v2 != 9 {\n        return 3;\n    }\n\n    -- 5. park_timeout returns after timeout without deadlock.\n    thread.park_timeout(Duration.from_millis(5u64));\n\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_03_arc_blocks_safe_mutable_ptr_escape_and_provides_safe_views::neg_arc_as_ptr_safe",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Arc;\n\npub fn main() -> i32 {\n    let a = Arc<i32>.new(10);\n    let p = a.as_ptr();\n    p.* = 20;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [
+          "unsafe"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_03_arc_blocks_safe_mutable_ptr_escape_and_provides_safe_views::neg_arc_with_ref_safe",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Arc;\n\npub fn main() -> i32 {\n    let a = Arc<i32>.new(10);\n    let v = a.with_ref(|p: *i32| -> i32 {\n        p.* = 99;\n        p.*\n    });\n    v\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [
+          "unsafe"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_03_arc_blocks_safe_mutable_ptr_escape_and_provides_safe_views::pos_arc_safe_views",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.mem.{Arc, ArcRef};\nuse std.sync.atomics.{AtomicOrdering, AtomicUsize};\n\npub fn main() -> i32 {\n    var a = Arc<i32>.new(10);\n    if a.get() != 10 {\n        return 1;\n    }\n\n    -- Unique owner can safely obtain mutable pointer via get_mut().\n    a.get_mut() match {\n        p? => { p.* = 25; },\n        null => return 2,\n    };\n    if a.as_ref().get() != 25 {\n        return 3;\n    }\n\n    -- Shared Arc (strong_count == 2) denies get_mut(), permits safe read-only ArcRef.\n    let b = a.clone();\n    if a.strong_count() != 2usize {\n        return 4;\n    }\n    a.get_mut() match {\n        _? => return 5,\n        null => {},\n    };\n    let read_via_view = b.with_view(|view: ArcRef<i32>| -> i32 { view.get() });\n    if read_via_view != 25 or b.clone_inner() != 25 {\n        return 6;\n    }\n\n    -- Explicit unsafe escape works for interior-mutable AtomicUsize.\n    let counter = Arc<AtomicUsize>.new(AtomicUsize.new(1usize));\n    let _ = unsafe { counter.as_ptr() }.fetch_add(4usize, AtomicOrdering.acq_rel);\n    let val = unsafe { counter.with_ref(|p: *AtomicUsize| -> usize { p.load(AtomicOrdering.acquire) }) };\n    if val != 5usize {\n        return 7;\n    }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_08_01_slice_space_apply_bounds_abort_cleanly::pos_slice_space_apply",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse builtin.mem.{Slice, SliceBounds};\n\npub fn main() -> i32 {\n    var arr = [10i32, 20i32, 30i32, 40i32];\n    let sl = unsafe { Slice<i32>.from_raw_parts(builtin.mem.ptr_addr(arr.ref), 4usize) };\n    let sub = sl.space_apply(SliceBounds.new(1usize, 3usize));\n    if sub.len() != 2usize {\n        return 1;\n    }\n    if sub[0usize].* != 20i32 or sub[1usize].* != 30i32 {\n        return 2;\n    }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_08_01_slice_space_apply_bounds_abort_cleanly::oob_end_slice_space_apply",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nuse builtin.mem.{Slice, SliceBounds};\n\npub fn main() -> i32 {\n    var arr = [10i32, 20i32, 30i32, 40i32];\n    let sl = unsafe { Slice<i32>.from_raw_parts(builtin.mem.ptr_addr(arr.ref), 4usize) };\n    let sub = sl.space_apply(SliceBounds.new(1usize, 10usize));\n    sub.len().as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_08_01_slice_space_apply_bounds_abort_cleanly::oob_inverted_slice_space_apply",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nuse builtin.mem.{Slice, SliceBounds};\n\npub fn main() -> i32 {\n    var arr = [10i32, 20i32, 30i32, 40i32];\n    let sl = unsafe { Slice<i32>.from_raw_parts(builtin.mem.ptr_addr(arr.ref), 4usize) };\n    let sub = sl.space_apply(SliceBounds.new(3usize, 1usize));\n    sub.len().as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_08_02_byte_writer_write_raw_bytes_overflow_aborts::pos_byte_writer_raw_bytes",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse builtin.fmt.ByteWriter;\nuse builtin.mem.usize_max;\n\nenum SinkErr {\n    Full,\n}\n\nstruct SmallSink {\n    buf: Array<u8, 8>,\n    len: usize,\n}\n\nimpl ByteWriter for SmallSink {\n    assoc Err: Type = SinkErr;\n\n    fn write_byte(*self, byte: u8) -> !SinkErr void {\n        let idx = self.len.*;\n        if idx >= 8usize {\n            return error SinkErr.Full;\n        }\n        self.buf[idx].* = byte;\n        self.len.* = idx + 1usize;\n    }\n}\n\npub fn main() -> i32 {\n    var sink = SmallSink {\n        buf: Array<u8, 8>.from_repeat(0u8),\n        len: 0usize,\n    };\n    var src = [65u8, 66u8, 67u8];\n    let res = unsafe { sink.ref.as(ByteWriter).write_raw_bytes(builtin.mem.ptr_addr(src.ref), 3usize) };\n    res match {\n        _! => {},\n        error _ => return 1,\n    };\n    -- Zero-length write at usize_max() is a safe no-op.\n    let noop = unsafe { sink.ref.as(ByteWriter).write_raw_bytes(usize_max(), 0usize) };\n    noop match {\n        _! => {},\n        error _ => return 2,\n    };\n    if sink.len != 3usize or sink.buf[0usize].* != 65u8 or sink.buf[2usize].* != 67u8 {\n        return 3;\n    }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::snd_08_02_byte_writer_write_raw_bytes_overflow_aborts::overflow_byte_writer_raw_bytes",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nuse builtin.fmt.ByteWriter;\nuse builtin.mem.usize_max;\n\nenum SinkErr {\n    Full,\n}\n\nstruct SmallSink {\n    count: usize,\n}\n\nimpl ByteWriter for SmallSink {\n    assoc Err: Type = SinkErr;\n\n    fn write_byte(*self, _byte: u8) -> !SinkErr void {\n        self.count.* = self.count.* + 1usize;\n    }\n}\n\npub fn main() -> i32 {\n    var sink = SmallSink { count: 0usize };\n    let res = unsafe { sink.ref.as(ByteWriter).write_raw_bytes(usize_max() - 1usize, 4usize) };\n    res match {\n        _! => 0,\n        error _ => 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::gap_09_07_std_fmt_comptime_debug_and_zero_alloc_err_paradigm::neg_fmt_custom_alloc_bare",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.fmt;\nuse std.mem.{FixedBufferAllocator, Layout, RawBlock};\nuse std.string.String;\n\npub fn main() -> i32 {\n    var backing = Array<u64, 16>.from_repeat(0u64);\n    let layout = Layout.new(128, 8).unwrap();\n    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) };\n    var fba = unsafe { FixedBufferAllocator.from_raw_block(block) };\n    let s: String<.A = FixedBufferAllocator, .allocator = fba.ref> =\n        fmt.format<.A = FixedBufferAllocator, .allocator = fba.ref>(\"x={}\", 1u32);\n    let _ = s;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "AllocErr"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_lib_soundness_e2e::gap_09_07_std_fmt_comptime_debug_and_zero_alloc_err_paradigm::pos_fmt_comptime_debug_and_alloc_err",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.fmt;\nuse std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock};\nuse std.string.String;\n\nconst CT_DBG: str = fmt.comptime_format(\n    \"s={format: .debug}, n={format: .debug}, pad={format: .debug, len: 6, align_to: .right}\",\n    \"hi\",\n    42u32,\n    \"ab\",\n);\n\npub fn main() -> i32 {\n    if CT_DBG != \"s=\\\"hi\\\", n=42, pad=  \\\"ab\\\"\" {\n        return 1;\n    }\n\n    -- Default allocator: zero AllocErr (returns String / void directly without `!`).\n    var s: String = fmt.format(\"val={}\", 42u32);\n    fmt.format_into(s.ref, \" + {}\", 8u32);\n    if not s.equals_str(\"val=42 + 8\") {\n        return 2;\n    }\n\n    let n = 99u32;\n    let dbg: String = fmt.format_debug(n.ref);\n    if not dbg.equals_str(\"99\") {\n        return 3;\n    }\n\n    -- Custom allocator: retains `!AllocErr`, succeeds in budget and surfaces OutOfMemory when exhausted.\n    var backing = Array<u64, 32>.from_repeat(0u64);\n    let layout = Layout.new(256, 8).unwrap();\n    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) };\n    var fba = unsafe { FixedBufferAllocator.from_raw_block(block) };\n    var cs = fmt.format<.A = FixedBufferAllocator, .allocator = fba.ref>(\"ok={}\", 7u32)! {\n        _ => return 4,\n    };\n    fmt.format_into(cs.ref, \"!\")! {\n        _ => return 5,\n    };\n    if not cs.equals_str(\"ok=7!\") {\n        return 6;\n    }\n\n    -- Tiny custom buffer triggers recoverable AllocErr.OutOfMemory.\n    var tiny_buf = Array<u8, 4>.from_repeat(0u8);\n    let tiny_layout = Layout.new(4, 1).unwrap();\n    let tiny_block = unsafe { RawBlock.from_raw_parts(tiny_buf.as_ptr().addr(), tiny_layout) };\n    var tiny_fba = unsafe { FixedBufferAllocator.from_raw_block(tiny_block) };\n    let oom_res = fmt.format<.A = FixedBufferAllocator, .allocator = tiny_fba.ref>(\n        \"this string definitely exceeds four bytes {}\",\n        123456u32,\n    );\n    oom_res match {\n        _! => return 7,\n        error AllocErr.OutOfMemory => {},\n        error _ => return 8,\n    };\n\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

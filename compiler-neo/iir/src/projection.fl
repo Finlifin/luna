@@ -12,7 +12,7 @@ use pipeline.IirVerifyErr;
 use std.prelude.*;
 use unit.{IirInstId, RawIirOp}
 
-fn field_type(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
+fn field_type(fc: *Fcu, owner: TypeRef, index: u32) -> ?TypeRef {
     if fc.pool.tag_of(owner.core) == RawTermTag.record {
         return null while index >= fc.pool.extra_word(owner.core, 0usize)?;
         let child = TermId.from_raw(fc.pool.extra_word(owner.core, 2usize + index.as(usize) * 2usize)?)?;

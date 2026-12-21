@@ -1,5 +1,6 @@
 # Issue 0007: 常规 `comptime T: Type` 参数在泛型 NF、运行时依赖类型、Trait 约束与混用 `where` 时的编译器缺陷
 
+- **Status**: Resolved — closed per triage #490 (completed/superseded legacy tracker; no open scope remains)
 - **日期**：2026-12-11（同日已在 `505d92c4` 修复并完成库/包收尾落地）
 - **基线提交**：`e75181aa` → `505d92c4` → `391d119b`（`dev`）
 - **背景**：在将 sysroot（`builtin`、`meta`、`std`）及 `fast_num` / `json_kit` / `soa_kit` 中总是显式传入、无法从实参推导的 `where T: Type` 子句参数提升为常规 `comptime T: Type` 参数时，发现常规 `comptime T: Type` 参数与 `where T: Type` 在 elaboration、IIR 单态化及 LLVM codegen 之间仍存在 4 处能力不对等缺陷。

@@ -223,9 +223,9 @@ impl Grammar {
     }
 
     fn accepts(*self, input: str, budget: *MacroBudget) -> !MacroErr void {
-        var sources = SourceMap<>.new();
+        var sources = SourceMap.new();
         let file = sources.add("<macro input>", input);
-        var strings = StringPool<>.new();
+        var strings = StringPool.new();
         var errors = false;
         var tokens = scan<sources.ref, file>(strings.ref, errors.ref)! {
             _ => return error MacroErr.GrammarMismatch,

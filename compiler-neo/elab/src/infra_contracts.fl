@@ -24,7 +24,7 @@ pub fn body_assumptions(
     input: UnitInput,
     owner: DeclId,
 ) -> !ElabErr luna_resolution.BodyAssumptions where quote fc: *Fcu {
-    var unit = UnitElab<>.new(owner);
+    var unit = UnitElab.new(owner);
     ingest.register_protocols<fc>(input, unit.ref);
     bind<fc>(unit.ref, input, owner)!;
     luna_resolution.BodyAssumptions { owner: owner, overlay: unit.overlay, ptc: unit.ptc }
@@ -44,7 +44,13 @@ fn is_proposition(
     return false while depth >= 128u32;
     let hir = file.hir;
     let .expr(e) = hir.element(id).unwrap() else { return false; }
-    return false while hir.expr_tag(e) != .binary;
+    let tag = hir.expr_tag(e).unwrap();
+    if tag == .unary {
+        return false while op<fc>(file, id) != "not";
+        let child? = hir.child(id, 0usize) else { return false; }
+        return is_proposition<fc>(file, child, owner, .depth = depth + 1u32);
+    }
+    return false while tag != .binary;
 
     let text = op<fc>(file, id);
     if text == "or" or text == "and" {
@@ -133,7 +139,7 @@ fn is_proposition(
 
 fn assumption(
     b: *Binder,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     subject: TermId,
     request: HirNodeId,
     phase: StagePhase,
@@ -157,7 +163,7 @@ fn assumption(
 
 fn assume_trait(
     b: *Binder,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     subject: TermId,
     request: HirNodeId,
     phase: StagePhase,
@@ -172,7 +178,7 @@ fn assume_trait(
 -- same receiver. Instantiate each edge in the declaring trait's scope.
 fn provide_trait(
     source: UnitInput,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     subject: TermId,
     iface: DeclId,
     args: Slice<TermId>,
@@ -219,12 +225,23 @@ fn provide_trait(
     let node = outer.owner.node;
     for i in 0usize..file.hir.node(node).unwrap().children.len_usize() {
         let edge = outer.child(node, i)!;
-        continue while not (file.hir.element(edge).unwrap() matches .expr(_));
+        let elem = file.hir.element(edge).unwrap();
+        if elem is .clause(.requires_clause) do {
+            let clause = file.hir.node(edge).unwrap();
+            for j in 0usize..clause.children.len_usize() {
+                let parts = conjuncts<fc>(file, outer.child(edge, j)!)!;
+                for k in 0usize..parts.len() {
+                    bind_fact<fc>(outer.ref, unit, file, parts[k].*, phase)!;
+                }
+            }
+            continue;
+        }
+        continue while not (elem matches .expr(_));
         assumption(outer.ref, unit, subject, edge, phase)!;
     }
 }
 
-fn trait_phase(fc: *Fcu<>, iface: DeclId, requested: StagePhase) -> StagePhase {
+fn trait_phase(fc: *Fcu, iface: DeclId, requested: StagePhase) -> StagePhase {
     let item? = fc.decls.source(iface) else { return requested; }
     if item.owner.modifiers.is_comptime { .comptime_phase } else { requested }
 }
@@ -249,9 +266,77 @@ fn conjuncts(
     parts
 }
 
+fn assume_requirement_tree(
+    source: UnitInput,
+    unit: *UnitElab,
+    tree: Slice<luna_fcu.ImplRequirement>,
+    phase: StagePhase,
+    depth: u32,
+) -> !ElabErr void where quote fc: *Fcu {
+    var at = 0usize;
+    while at < tree.len() {
+        tree[at].* match {
+            .either(left, right) => {
+                let end = at + 1usize + left.as(usize) + right.as(usize);
+                break while end > tree.len();
+                let _ = unit.ptc.assume_guard(fc.pool, tree.slice(at, end).unwrap());
+                at = end;
+            },
+            .test_type(_, _) => {
+                let _ = unit.ptc.assume_guard(fc.pool, tree.slice(at, at + 1usize).unwrap());
+                at += 1usize;
+            },
+            .equal(x, y) => {
+                if fc.pool.sort(x) == .ty and fc.pool.sort(y) == .ty {
+                    unit.ptc.assume(.ty_eq(x, y));
+                } else if fc.pool.sort(x) == .comptime_val and fc.pool.sort(y) == .comptime_val {
+                    unit.ptc.assume(.val_eq(x, y));
+                }
+                at += 1usize;
+            },
+            .unequal(x, y) => {
+                if fc.pool.sort(x) == .ty and fc.pool.sort(y) == .ty {
+                    unit.ptc.assume(.ty_neq(x, y));
+                }
+                at += 1usize;
+            },
+            .satisfies(subject, iface) => {
+                provide_trait<fc>(source, unit, subject, iface, Slice<TermId>.empty(), phase, depth)!;
+                at += 1usize;
+            },
+            .applied(subject, head) => {
+                if fc.pool.tag_of(head) == luna_pool.RawTermTag.nominal {
+                    if DeclId.new(fc.pool.extra_word(head, 0usize).unwrap_or(0u32)) is iface? do {
+                        let count = fc.pool.extra_word(head, 1usize).unwrap_or(0u32).as(usize);
+                        var args = Vec<TermId>.new();
+                        var ok = true;
+                        for j in 0usize..count {
+                            if fc.pool.extra_word(head, 2usize + j) is raw? do {
+                                if TermId.from_raw(raw) is term? do {
+                                    args.push(term);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            provide_trait<fc>(source, unit, subject, iface, args.as_slice(), phase, depth)!;
+                        }
+                    }
+                }
+                at += 1usize;
+            },
+        }
+    }
+}
+
 fn bind_fact(
     b: *Binder,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     file: UnitInput,
     id: HirNodeId,
     phase: StagePhase,
@@ -262,13 +347,52 @@ fn bind_fact(
     -- An ordinary program predicate remains in the verification layer.
     let .expr(expr) = file.hir.element(id).unwrap() else { return; }
     let tag = file.hir.expr_tag(expr).unwrap();
+    if tag == .unary and text == "not" {
+        let inner = b.child(id, 0usize)!;
+        let inner_op = op<fc>(file, inner);
+        if inner_op == "not" {
+            return bind_fact<fc>(b, unit, file, b.child(inner, 0usize)!, phase);
+        }
+        if inner_op == ":-" {
+            let subject = b.resolve(b.child(inner, 0usize)!)!;
+            var formal = Vec<TermId>.new();
+            let iface = trait_head(b, b.child(inner, 1usize)!, formal.ref, .subject = subject)!;
+            let eff_phase = trait_phase(fc, iface, phase);
+            let t = TypeRef.pure_core(subject);
+            var actual = Vec<TypeRef>.new();
+            for i in 0usize..formal.len() {
+                actual.push(TypeRef.pure_core(formal.get(i).unwrap()));
+            }
+            let range = unit.ptc.arguments(actual.as_slice());
+            unit
+                .ptc
+                .assume(
+                    luna_resolution
+                        .PtcProp
+                        .trait_not_sat { subject: t, trait_decl: iface, args: range, phase: eff_phase },
+                );
+            return;
+        }
+        if inner_op == "==" or inner_op == "!=" {
+            let lhs = b.resolve(b.child(inner, 0usize)!)!;
+            let rhs = b.resolve(b.child(inner, 1usize)!)!;
+            if fc.pool.sort(lhs) == .ty and fc.pool.sort(rhs) == .ty {
+                if inner_op == "==" {
+                    unit.ptc.assume(.ty_neq(lhs, rhs));
+                } else {
+                    unit.ptc.assume(.ty_eq(lhs, rhs));
+                }
+                return;
+            }
+        }
+    }
     if text == "or" or tag == .call or (tag == .unary and text == "not") {
         var tree = Vec<luna_fcu.ImplRequirement>.new();
         infra_impls.requirements(b, id, tree.ref)! {
             .BudgetExhausted => return error ElabErr.BudgetExhausted,
             _ => return,
         }
-        let _ = unit.ptc.assume_guard(fc.pool, tree.as_slice());
+        assume_requirement_tree<fc>(b.input.*, unit, tree.as_slice(), phase, b.depth.*)!;
         return;
     }
     return while not is_proposition<fc>(file, id, b.decl.*);
@@ -306,7 +430,7 @@ struct AssocScope {
 impl AssocScope {
     -- Validate the entire local dependency chain before publishing any
     -- equation. A recursive definition cannot justify its own equality.
-    fn visit(*self, fc: *Fcu<>, unit: *UnitElab<>, term: TermId, frames: u32, depth: u32) -> !ElabErr void {
+    fn visit(*self, fc: *Fcu, unit: *UnitElab, term: TermId, frames: u32, depth: u32) -> !ElabErr void {
         return error ElabErr.BudgetExhausted while depth >= 128u32;
         unit.budgets.spend(1u64)!;
         let pool = fc.pool;
@@ -349,7 +473,7 @@ impl AssocScope {
 -- in this signature introduces a distinct scope for its argument slots.
 fn collect_family_calls(
     b: *Binder,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     out: *Vec<AssocEquation>,
     term: TermId,
     depth: u32,
@@ -375,7 +499,7 @@ fn collect_family_calls(
     }
 }
 
-fn bind_associated(b: *Binder, unit: *UnitElab<>) -> !ElabErr void {
+fn bind_associated(b: *Binder, unit: *UnitElab) -> !ElabErr void {
     let hir = b.input.hir.*;
     let fc = b.fc.*;
     let root = b.owner.node.*;
@@ -440,7 +564,7 @@ fn bind_associated(b: *Binder, unit: *UnitElab<>) -> !ElabErr void {
 -- A disjunction is not a choice of a preferred constructor. Only
 -- publish the marker if each alternative proves it with its own facts.
 -- Calls still resolve through the usual overlay and dispatch protocol.
-fn common_copy(file: UnitInput, b: *Binder, unit: *UnitElab<>) -> !ElabErr void
+fn common_copy(file: UnitInput, b: *Binder, unit: *UnitElab) -> !ElabErr void
 where
     quote fc: *Fcu,
     requires separated(b, unit),
@@ -483,7 +607,7 @@ where
 }
 
 fn bind(
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     file: UnitInput,
     decl: DeclId,
     .frames: u32 = 0u32,
@@ -606,6 +730,38 @@ fn declared_protocol(
     null
 }
 
+-- Recognize HO-DOSL memory, ghost capability, and callback resource contracts
+-- checked and projected by `luna_verify` rather than runtime value preconditions.
+fn is_verification_contract(file: UnitInput, id: HirNodeId) -> bool where quote fc: *Fcu {
+    let h = file.hir;
+    let .expr(expr) = h.element(id).unwrap() else { return false; }
+    let tag = h.expr_tag(expr).unwrap();
+    if tag == .binary {
+        let left = h.child(id, 0usize).unwrap();
+        let .expr(le) = h.element(left).unwrap() else { return false; }
+        return false while h.expr_tag(le).unwrap() != .projection;
+        let selector = h.child(left, 0usize).unwrap();
+        let .expr(se) = h.element(selector).unwrap() else { return false; }
+        return false while h.expr_tag(se).unwrap() != .projection;
+        let key? = h.node(selector).unwrap().token else { return false; }
+        return fc.strings.get(key) == "ghost";
+    }
+    return false while tag != .call;
+    let head = h.child(id, 0usize).unwrap();
+    let .expr(he) = h.element(head).unwrap() else { return false; }
+    let htag = h.expr_tag(he).unwrap();
+    return false while not (htag matches .path or .resolved_def);
+    let key? = h.node(head).unwrap().name else { return false; }
+    let name? = declared_protocol(fc, file, head, key, htag == .path) else { return false; }
+    name == "repeatable"
+        or name == "nonescaping_args"
+        or name == "returns_only"
+        or name == "separated"
+        or name == "sub_view"
+        or name == "reach_static"
+        or name == "reach_subset"
+}
+
 fn static_cell(
     state: *Expressions<fc, OwnerPhase>,
     target: HirNodeId,
@@ -614,8 +770,10 @@ fn static_cell(
     let name = state.node(target).name?;
     return null while state.local(name).is_some();
     let decl = sigs.reference(fc, state.input.*, target, name)?;
-    let source = fc.decls.source(decl)?;
-    return decl while source.owner.item_tag == .static_def;
+    let meta = fc.metadata(decl)! {
+        _ => return null,
+    }
+    return decl while meta.is_static;
     null
 }
 
@@ -859,6 +1017,16 @@ fn atomic_effect(
     x: u32,
     y: u32,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    atomic_effect_node(state, state.node(id), kind, x, y)
+}
+
+fn atomic_effect_node(
+    state: *Expressions<fc, OwnerPhase>,
+    n: luna_hir.HirNode,
+    kind: u32,
+    x: u32,
+    y: u32,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let operands = [BodyOperand.word(x), .word(y)];
     state
         .unit
@@ -869,10 +1037,54 @@ fn atomic_effect(
             .word(kind),
             operands.as_slice(),
             ty(TermId.ty_memory_effect),
-            .span = state.node(id).span,
+            .span = n.span,
         )! {
         _ => return error ElabErr.InvalidExpression,
     }
+}
+
+fn atomic_effect_call(
+    state: *Expressions<fc, OwnerPhase>,
+    n: luna_hir.HirNode,
+    name: str,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let kind = name match {
+        "read" or "modify" => 0u32,
+        "write" => 1u32,
+        "kill" => 2u32,
+        "move" => 3u32,
+        "connect" => 4u32,
+        "system" => 5u32,
+        "empty" or "empty_effect" => 6u32,
+        _ => return null,
+    }
+    let result = ty(TermId.ty_memory_effect);
+    let count = n.children.len_usize() - 1usize;
+    if kind >= 5u32 {
+        return error ElabErr.InvalidCall while count != 0usize;
+
+        return atomic_effect_node(state, n, kind, u32.MAX, u32.MAX)!;
+    }
+    return error ElabErr.InvalidCall while count == 0usize;
+
+    if kind == 4u32 {
+        return error ElabErr.InvalidCall while count != 2usize;
+        let x = view(state, state.child(n, 1usize)!)!;
+        let y = view(state, state.child(n, 2usize)!)!;
+
+        return atomic_effect_node(state, n, kind, x.raw_u32(), y.raw_u32())!;
+    }
+    var views = Vec<BodyOperand>.new();
+
+    for i in 0usize..count {
+        views.push(.expr(view(state, state.child(n, i + 1usize)!)!));
+    }
+
+    let merged = join_views(state, n, views.as_slice())!;
+    let start = atomic_effect_node(state, n, kind, merged.raw_u32(), u32.MAX)!;
+    return start while name != "modify";
+    let write = atomic_effect_node(state, n, 1u32, merged.raw_u32(), u32.MAX)!;
+    state.emit(n, RawOp.mem_effect_join, pack2(start.raw_u32(), write.raw_u32()), result)
 }
 
 fn effect_word(
@@ -904,46 +1116,12 @@ fn effect_word(
     return state.check(id, result) while state.kind(id) != .call;
 
     let head = state.child(n, 0usize)!;
-    let name? = contract_protocol(state, head) else {
-        return spec_views.effect_result(state, state.check(id, result)!);
+    if contract_protocol(state, head) is name? do {
+        if atomic_effect_call(state, n, name)! is lowered? do {
+            return lowered;
+        }
     }
-    let kind = name match {
-        "read" or "modify" => 0u32,
-        "write" => 1u32,
-        "kill" => 2u32,
-        "move" => 3u32,
-        "connect" => 4u32,
-        "system" => 5u32,
-        "empty" or "empty_effect" => 6u32,
-        _ => return spec_views.effect_result(state, state.check(id, result)!),
-    }
-
-    let count = n.children.len_usize() - 1usize;
-    if kind >= 5u32 {
-        return error ElabErr.InvalidCall while count != 0usize;
-
-        return atomic_effect(state, id, kind, u32.MAX, u32.MAX);
-    }
-    return error ElabErr.InvalidCall while count == 0usize;
-
-    if kind == 4u32 {
-        return error ElabErr.InvalidCall while count != 2usize;
-        let x = view(state, state.child(n, 1usize)!)!;
-        let y = view(state, state.child(n, 2usize)!)!;
-
-        return atomic_effect(state, id, kind, x.raw_u32(), y.raw_u32());
-    }
-    var views = Vec<BodyOperand>.new();
-
-    for i in 0usize..count {
-        views.push(.expr(view(state, state.child(n, i + 1usize)!)!));
-    }
-
-    let merged = join_views(state, n, views.as_slice())!;
-    let start = atomic_effect(state, id, kind, merged.raw_u32(), u32.MAX)!;
-    return start while name != "modify";
-    let write = atomic_effect(state, id, 1u32, merged.raw_u32(), u32.MAX)!;
-    state.emit(n, RawOp.mem_effect_join, pack2(start.raw_u32(), write.raw_u32()), result)
+    state.check(id, result)
 }
 
 fn lower(
@@ -1133,7 +1311,7 @@ test qualified_associated_names_remain_type_operands {
 }
 
 test bare_trait_item_evidence_discharges_an_applied_projection {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -1259,8 +1437,8 @@ fn probe_parameter(
     let input = state.input.*;
     var binder = Binder.open(fc, input, state.source_owner())!;
     binder.evidence = state.unit.*;
-    if not state.unit.*.subst.is_empty() {
-        binder.alias_args = state.unit.*.subst.as_slice();
+    if state.input.default_owner.*.is_none() {
+        binder.alias_args = sigs.unit_alias_args(state.unit.*);
     }
     let root = binder.owner.node;
     var index = 0usize;
@@ -1375,7 +1553,58 @@ fn branch_domains(
     }
 }
 
+fn push_occurrence_facts(
+    state: *Expressions<fc, OwnerPhase>,
+    condition: ExprId,
+    truth: bool,
+    depth: u32,
+) where quote fc: *Fcu, OwnerPhase: Type {
+    return while depth >= 64u32;
+    let body = state.unit.*.body.body;
+    let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
+    view match {
+        .arithmetic(.unary { op: .not_op, value }) => {
+            push_occurrence_facts(state, value, not truth, depth + 1u32);
+            return;
+        },
+        .arithmetic(.binary { op, left, right }) => {
+            if (truth and op == RawOp.and_op) or (not truth and op == RawOp.or_op) {
+                push_occurrence_facts(state, left, truth, depth + 1u32);
+                push_occurrence_facts(state, right, truth, depth + 1u32);
+            }
+            return;
+        },
+        _ => {},
+    }
+    var i = state.null_checks.len();
+    while i > 0usize {
+        i -= 1usize;
+        let nc = state.null_checks.get(i).unwrap();
+        continue while nc.expr != condition;
+        if nc.non_null_on_true == truth and nc.version == state.local_version(nc.slot) {
+            state
+                .occurrence_facts
+                .push(exprs.OccurrenceFact { slot: nc.slot, version: nc.version, refined: nc.inner });
+        }
+        return;
+    }
+}
+
 fn check_branch(
+    state: *Expressions<fc, OwnerPhase>,
+    condition: ExprId,
+    truth: bool,
+    item: HirNodeId,
+    want: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let occ_mark = state.occurrence_facts.len();
+    push_occurrence_facts(state, condition, truth, 0u32);
+    let checked = check_branch_inner(state, condition, truth, item, want);
+    state.occurrence_facts.truncate(occ_mark);
+    checked
+}
+
+fn check_branch_inner(
     state: *Expressions<fc, OwnerPhase>,
     condition: ExprId,
     truth: bool,

@@ -263,7 +263,8 @@ impl LocalScheduler {
     {
         self.spend()!;
         if self.pools.is_empty() {
-            let pool = BoundedStackPool<524288usize>.new(4usize)! {
+            -- The stack pool stays owned by `self.pools` for the lifetime of parked goals.
+            let pool = unsafe { BoundedStackPool<524288usize>.new(4usize) }! {
                 _ => return error ScheduleErr.NoStack,
             }
             self.pools.push(pool);

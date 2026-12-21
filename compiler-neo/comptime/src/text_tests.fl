@@ -16,18 +16,18 @@ use luna_pool.{RawTermTag, SemanticPool, TermId}
 use meta_tests.call;
 use std.prelude.*;
 
-fn text_host(strings: *StringPool<>, request: HostObserveReq) -> HostObserveReply {
+fn text_host(strings: *StringPool, request: HostObserveReq) -> HostObserveReply {
     request match {
-        .read_text(id) => .text(String<>.from_str(strings.get(id).unwrap())),
+        .read_text(id) => .text(String.from_str(strings.get(id).unwrap())),
         .intern_text(text) => .symbol(strings.intern_generated(text).unwrap()),
         _ => std.panic.panic("unexpected host observation"),
     }
 }
 
 fn evaluate(
-    strings: *StringPool<>,
-    pool: *SemanticPool<>,
-    body: *BodyIr<>,
+    strings: *StringPool,
+    pool: *SemanticPool,
+    body: *BodyIr,
     bytecode: bool,
 ) -> !ComptimeErr TermId {
     var budget = VmBudget.default_budget();
@@ -52,8 +52,8 @@ fn evaluate(
 }
 
 test generated_symbols_and_decimal_text_are_identical_in_both_tiers {
-    var pool = SemanticPool<>.new();
-    var strings = StringPool<>.new();
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
     let prefix = strings.intern("位置").unwrap();
     var b = builder();
     let left = b.push_expr(RawOp.lit_str, prefix.raw_u32().as(u64), ty(TermId.ty_str));
@@ -71,8 +71,8 @@ test generated_symbols_and_decimal_text_are_identical_in_both_tiers {
 }
 
 test byte_queries_and_slices_distinguish_utf8_boundaries {
-    var pool = SemanticPool<>.new();
-    var strings = StringPool<>.new();
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
     let word = strings.intern("λ!").unwrap();
     for step in 0usize..5usize {
         var b = builder();

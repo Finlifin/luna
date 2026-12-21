@@ -47,6 +47,11 @@ fn safe_wrapper(dst: *u8, src: *u8, len: usize) {
 
 接口也可以把不变量交给实现者。[unsafe trait](../traits/declarations.md#实现者承担的不变量) 要求实现者通过 `unsafe impl` 或 `unsafe derive` 明确承担义务。方法主体中的不安全操作仍须遵守函数与块的边界。
 
+除直接的裸指针解引用、FFI 与 `unsafe fn` 外，以下语言与标准库边界同样受 `unsafe` 门禁保护：
+
+- **目标指令集特性（`^attrs.compilation.target_feature`，DR-0017）**：启用目标基线之外 ISA 特性的函数可声明为安全 `fn`，但调用点若未静态满足 `callee.features ⊆ caller.features ∪ target.baseline_features`，必须放入 `unsafe { ... }` 块中（由调用方承担硬件特性探测责任）；禁止将该类函数安全转换为普通安全函数指针，禁止与 `^attrs.compilation.inline_always` 混用，且编译器按目标架构白名单在编译期校验特性名。
+- **显式栈池契约（`std.runtime.StackPool`，DR-0018）**：`StackPool` 为 `pub unsafe trait`，实现者须保证 `acquire_stack(*self, min_bytes) -> &self !StackPoolErr StackSlot` 交付独占、对齐、未释放且带溢出保护或已证明栈界的执行栈，并通过 `&self` 可达性防止栈槽或逃逸续体活过池本身；无保护页 `BoundedStackPool` 在后端机器级栈界证明尚未落地前须以 `unsafe fn` 构造，而 `GuardedStackPool` 在无法建立硬件 `PROT_NONE` 保护页时必须返回 `StackPoolErr.GuardPageSetupFailed`，绝不静默降级为无保护页堆内存。
+
 ## `verified`
 
 在函数上标注 `verified`，要求编译器对函数的行为进行更强的形式化验证：

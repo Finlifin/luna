@@ -1,0 +1,157 @@
+{-
+    Exact overflow-free WebAssembly MVP 64x64->hi64 and 32x32->hi32 widening
+    multiplication lowering (`FlowIntBinOp.int_mulhi_{u,s,u32,s32}`).
+
+    Inputs: `WasmLowerCtx` + two `i64` Wasm locals (`l_loc`, `r_loc`).
+    Output: pushes the exact high-half `i64` result onto the Wasm operand stack.
+-}
+use encode.WasmFuncBody;
+use errors.WasmErr;
+use lower_flow.WasmLowerCtx;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use types.{ValType, WasmLocalId, WasmOp}
+
+impl:mulhi WasmLowerCtx<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    {-
+        Emit 64x64 -> hi64 multiplication using 4 exact 32-bit partial products.
+        When `signed` is true, applies `- ((a >>s 63) & b) - ((b >>s 63) & a)`.
+    -}
+    fn try_emit_mulhi_64(
+        *self,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        l_loc: WasmLocalId,
+        r_loc: WasmLocalId,
+        signed: bool,
+    ) -> ![AllocErr, WasmErr] void {
+        let a_lo = body.try_alloc_local(ValType.i64)!;
+        let a_hi = body.try_alloc_local(ValType.i64)!;
+        let b_lo = body.try_alloc_local(ValType.i64)!;
+        let b_hi = body.try_alloc_local(ValType.i64)!;
+        let p0 = body.try_alloc_local(ValType.i64)!;
+        let p1 = body.try_alloc_local(ValType.i64)!;
+        let p2 = body.try_alloc_local(ValType.i64)!;
+        let mid = body.try_alloc_local(ValType.i64)!;
+
+        body.try_local_get(l_loc)!;
+        body.try_i64_const(0xFFFF_FFFFi64)!;
+        body.try_op(WasmOp.i64_and)!;
+        body.try_local_set(a_lo)!;
+        body.try_local_get(l_loc)!;
+        body.try_i64_const(32i64)!;
+        body.try_op(WasmOp.i64_shr_u)!;
+        body.try_local_set(a_hi)!;
+
+        body.try_local_get(r_loc)!;
+        body.try_i64_const(0xFFFF_FFFFi64)!;
+        body.try_op(WasmOp.i64_and)!;
+        body.try_local_set(b_lo)!;
+        body.try_local_get(r_loc)!;
+        body.try_i64_const(32i64)!;
+        body.try_op(WasmOp.i64_shr_u)!;
+        body.try_local_set(b_hi)!;
+
+        -- p0 = a_lo * b_lo; p1 = a_lo * b_hi; p2 = a_hi * b_lo
+        body.try_local_get(a_lo)!;
+        body.try_local_get(b_lo)!;
+        body.try_op(WasmOp.i64_mul)!;
+        body.try_local_set(p0)!;
+
+        body.try_local_get(a_lo)!;
+        body.try_local_get(b_hi)!;
+        body.try_op(WasmOp.i64_mul)!;
+        body.try_local_set(p1)!;
+
+        body.try_local_get(a_hi)!;
+        body.try_local_get(b_lo)!;
+        body.try_op(WasmOp.i64_mul)!;
+        body.try_local_set(p2)!;
+
+        -- mid = (p0 >>u 32) + (p1 & 0xFFFFFFFF) + (p2 & 0xFFFFFFFF)
+        body.try_local_get(p0)!;
+        body.try_i64_const(32i64)!;
+        body.try_op(WasmOp.i64_shr_u)!;
+        body.try_local_get(p1)!;
+        body.try_i64_const(0xFFFF_FFFFi64)!;
+        body.try_op(WasmOp.i64_and)!;
+        body.try_op(WasmOp.i64_add)!;
+        body.try_local_get(p2)!;
+        body.try_i64_const(0xFFFF_FFFFi64)!;
+        body.try_op(WasmOp.i64_and)!;
+        body.try_op(WasmOp.i64_add)!;
+        body.try_local_set(mid)!;
+
+        -- hi_u = (a_hi * b_hi) + (p1 >>u 32) + (p2 >>u 32) + (mid >>u 32)
+        body.try_local_get(a_hi)!;
+        body.try_local_get(b_hi)!;
+        body.try_op(WasmOp.i64_mul)!;
+        body.try_local_get(p1)!;
+        body.try_i64_const(32i64)!;
+        body.try_op(WasmOp.i64_shr_u)!;
+        body.try_op(WasmOp.i64_add)!;
+        body.try_local_get(p2)!;
+        body.try_i64_const(32i64)!;
+        body.try_op(WasmOp.i64_shr_u)!;
+        body.try_op(WasmOp.i64_add)!;
+        body.try_local_get(mid)!;
+        body.try_i64_const(32i64)!;
+        body.try_op(WasmOp.i64_shr_u)!;
+        body.try_op(WasmOp.i64_add)!;
+
+        if signed {
+            body.try_local_get(l_loc)!;
+            body.try_i64_const(63i64)!;
+            body.try_op(WasmOp.i64_shr_s)!;
+            body.try_local_get(r_loc)!;
+            body.try_op(WasmOp.i64_and)!;
+            body.try_op(WasmOp.i64_sub)!;
+            body.try_local_get(r_loc)!;
+            body.try_i64_const(63i64)!;
+            body.try_op(WasmOp.i64_shr_s)!;
+            body.try_local_get(l_loc)!;
+            body.try_op(WasmOp.i64_and)!;
+            body.try_op(WasmOp.i64_sub)!;
+        }
+    }
+
+    {- Emit `(zext64(u32(a)) * zext64(u32(b))) >>u 32`. -}
+    fn try_emit_mulhi_u32(
+        *self,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        l_loc: WasmLocalId,
+        r_loc: WasmLocalId,
+    ) -> !AllocErr void {
+        body.try_local_get(l_loc)!;
+        body.try_i64_const(0xFFFF_FFFFi64)!;
+        body.try_op(WasmOp.i64_and)!;
+        body.try_local_get(r_loc)!;
+        body.try_i64_const(0xFFFF_FFFFi64)!;
+        body.try_op(WasmOp.i64_and)!;
+        body.try_op(WasmOp.i64_mul)!;
+        body.try_i64_const(32i64)!;
+        body.try_op(WasmOp.i64_shr_u)
+    }
+
+    {- Emit `(sext64(i32(a)) * sext64(i32(b))) >>s 32`. -}
+    fn try_emit_mulhi_s32(
+        *self,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        l_loc: WasmLocalId,
+        r_loc: WasmLocalId,
+    ) -> !AllocErr void {
+        body.try_local_get(l_loc)!;
+        body.try_op(WasmOp.i32_wrap_i64)!;
+        body.try_op(WasmOp.i64_extend_i32_s)!;
+        body.try_local_get(r_loc)!;
+        body.try_op(WasmOp.i32_wrap_i64)!;
+        body.try_op(WasmOp.i64_extend_i32_s)!;
+        body.try_op(WasmOp.i64_mul)!;
+        body.try_i64_const(32i64)!;
+        body.try_op(WasmOp.i64_shr_s)
+    }
+}

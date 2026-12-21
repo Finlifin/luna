@@ -1,7 +1,7 @@
 # Issue 0294: `unmatched_pattern_discards_linear` Omits `Tuple`, `Record`, `Or`, `Then`, and Matched-`Variant` Inner Fields — 100%-Safe `let ... else` Silently Abandons `Linear` Values (`E7409` Bypass)
 
 - **Severity**: **Sev-0** (Universal `Linear` obligation bypass in 100%-safe `let ... else` statements across tuples, structs, enums with payload sub-patterns, and `or`-patterns)
-- **Status**: `Open` (reproduced on `luna-s1-astra2` / `dev@f5b1ca64`, `--sysroot library-s1-astra2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: `Open` (reproduced on `luna-s1-astra2` / `dev@f5b1ca64`, `--sysroot library-s1-astra2`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:5484-5584` (`unmatched_pattern_discards_linear`)
 

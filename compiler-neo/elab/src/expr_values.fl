@@ -69,7 +69,18 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.UnknownName;
         }
         let decl? = self.nominal(t.core) else { return error ElabErr.InvalidType; }
-        let input? = self.input.*.for_decl(decl) else { return error ElabErr.InvalidDeclaration; }
+        let input? = self.input.*.for_decl(decl) else {
+            let names? = fc.decls.generated_names(decl) else { return error ElabErr.InvalidDeclaration; }
+            let count = fc.field_count(decl);
+            for i in 0usize..count {
+                let raw? = fc.pool.extra_word(names, i + 3usize) else { return error ElabErr.InvalidType; }
+                let sym_term? = TermId.from_raw(raw) else { return error ElabErr.InvalidType; }
+                continue while fc.pool.data_of(sym_term) != name.raw_u32();
+                let fty? = fc.field_type(decl, i) else { return error ElabErr.InvalidType; }
+                return Field { index: i, decl: decl, t: TypeRef.with_env(fty, t.env) }
+            }
+            return error ElabErr.UnknownName;
+        }
         let owner = input.owner(decl).unwrap();
         let root = input.hir.node(owner.node).unwrap();
         var index = 0usize;
@@ -96,7 +107,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             );
                     var d =
                         luna_base
-                            .CompilerDiag<>
+                            .CompilerDiag
                             .new(
                                 luna_base.diag_codes.E2271,
                                 .error_sev,
@@ -144,7 +155,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- Name resolution normally resolves the full qualified path. If a
     -- separately supplied module still has a projection, restrict the
     -- search to that module and enforce package visibility.
-    fn module_reference(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
+    fn module_decl(*self, id: HirNodeId, n: HirNode) -> !ElabErr DeclId {
         let input = self.input.*;
         var found = input.resolved(id);
         if found.is_none() {
@@ -177,8 +188,12 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 found = d;
             }
         }
+        found.ok_or(ElabErr.UnknownName)
+    }
 
-        let d = found.ok_or(ElabErr.UnknownName)!;
+    fn module_reference(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
+        let input = self.input.*;
+        let d = self.module_decl(id, n)!;
         if input.for_decl(d) is file? do {
             let item = file.owner(d).unwrap();
             if
@@ -196,17 +211,130 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         let sig = self.signature(d)!;
-        if self.runtime_static(n, d, sig)! is value? do {
+        if self.runtime_static(id, n, d, sig, null)! is value? do {
             return value;
         }
         if sigs.function_core(fc, sig).is_some() {
-            self.check_callable_value(d)!;
+            self.check_callable_value(id, d)!;
             return self.emit(n, RawOp.function, d.raw_u32().as(u64), ty(sig));
         }
-        self.constant_value(n, d, sig)!.ok_or(ElabErr.InvalidDeclaration)
+        if self.constant_value(n, d, sig)! is value? do {
+            return value;
+        }
+        if fc.pool.sort(sig) == .ty {
+            var binder = Binder.open(fc, input, self.source_owner())!;
+            binder.evidence = self.unit.*;
+            let term = binder.ref.named(d)! {
+                _ => sig,
+            }
+            return self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type));
+        }
+        error ElabErr.InvalidDeclaration
     }
 
-    fn projection(*self, n: HirNode) -> !ElabErr ExprId {
+    -- Resolve a chained grouped enum variant constructor head (`Event.a.b.c`,
+    -- `Status<bool>.a.b.c`, `mod.Event.a.b.c`, or implicit `.a.b.c`).
+    -- Rejects constructing a group itself as a value (`Event.a` / `.a.b`).
+    fn qualified_enum_constructor(
+        *self,
+        head_id: HirNodeId,
+        want: ?TypeRef,
+        .unit: bool = false,
+    ) -> !ElabErr ?Tuple<TypeRef, SymId, HirNodeId> {
+        return null while self.kind(head_id) != .projection;
+        var rev = Vec<SymId>.new();
+        var cur = head_id;
+        while self.kind(cur) == .projection {
+            return error ElabErr.BudgetExhausted while rev.len() >= 128usize;
+            let row = self.node(cur);
+            let child = self.child(row, 0usize)!;
+            break while self.kind(child) == .resolved_module;
+            let seg? = row.name else { return null; }
+            rev.push(seg);
+            cur = child;
+        }
+        return null while rev.is_empty();
+
+        var target_ty: ?TypeRef = null;
+        if self.kind(cur) == .symbol {
+            let first? = self.node(cur).name else { return null; }
+            rev.push(first);
+            let context = self.literal_context(want);
+            target_ty = self.operand_type(context);
+            return null while target_ty.is_none();
+        } else {
+            let base = if self.kind(cur) == .nf_call { self.child(self.node(cur), 0usize)! } else { cur }
+            if self.kind(base) != .ty_self {
+                let candidate: ?DeclId = if self.kind(base) == .projection {
+                    let bnode = self.node(base);
+                    if self.kind(self.child(bnode, 0usize)!) == .resolved_module {
+                        self.module_decl(base, bnode)! {
+                            _ => return null,
+                        }
+                    } else {
+                        return null;
+                    }
+                } else {
+                    self.direct_target(base)
+                }
+                let d? = candidate else { return null; }
+                let row? = fc.decls.source(d) else { return null; }
+                return null while not (row.owner.item_tag matches .enum_def or .typealias_def);
+            }
+            target_ty = self.local_type(cur)!;
+        }
+
+        let t = target_ty.unwrap();
+        let shape = self.value_operand(t).ok_or(ElabErr.InvalidType)!;
+        let decl? = self.nominal(shape.core) else { return null; }
+        let file? = self.input.*.for_decl(decl) else { return null; }
+        let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return null while owner.item_tag != .enum_def;
+
+        if rev.len() == 1usize {
+            let single = rev.get(0usize).unwrap();
+            if self.inherent_member(t, single, unit)!.is_some() {
+                return null;
+            }
+        }
+
+        var path = Vec<SymId>.new();
+        var k = rev.len();
+        while k > 0usize {
+            k -= 1usize;
+            path.push(rev.get(k).unwrap());
+        }
+        let last = path.get(path.len() - 1usize).unwrap();
+
+        let matched = infra_headers.resolve_variant_path(file, owner.node, path.as_slice())!;
+        if matched is found? do {
+            return found match {
+                .leaf(leaf_node) => (t, last, leaf_node),
+                .group(
+                    _,
+                ) =>
+                    error self
+                        .reject(
+                            .InvalidExpression,
+                            luna_base.diag_codes.E2202,
+                            "cannot construct an enum variant group as a value",
+                            .hint = "select a leaf variant inside this group",
+                        ),
+            }
+        }
+        return null while path.len() == 1usize;
+        let path_slice = path.as_slice();
+        let parent_path = path_slice.slice(0usize, path.len() - 1usize).unwrap();
+        let parent_matched = infra_headers.resolve_variant_path(file, owner.node, parent_path)!;
+        if parent_matched is found_parent? do {
+            if found_parent is .group(_) do {
+                return error self.missing_member(head_id, t, last, "variant");
+            }
+        }
+        null
+    }
+
+    fn projection(*self, n: HirNode, want: ?TypeRef, .allow_packed: bool = false) -> !ElabErr ExprId {
         let site = self.site.*;
         let id = self.child(n, 0usize)!;
         let name? = n.name else { return error ElabErr.InvalidExpression; }
@@ -215,7 +343,21 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return self.module_reference(self.site.*, n);
         }
 
-        let base = self.check_place(id)!;
+        if self.qualified_enum_constructor(site, want, .unit = true)! is (enum_ty, leaf, target)? do {
+            return self.constructor(n, enum_ty, leaf, null, .target = target);
+        }
+
+        let base = if allow_packed and self.kind(id) == .projection {
+            let place = self.place_site.*;
+            self.site.* = id;
+            self.place_site.* = id;
+            let base_res = self.projection(self.node(id), null, .allow_packed = true);
+            self.place_site.* = place;
+            self.site.* = site;
+            base_res!
+        } else {
+            self.check_place(id)!
+        }
 
         -- Inspect the receiver's shape without rebuilding its expression.
         -- The original base carries the verified dependency into the field.
@@ -238,7 +380,10 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 err => return error err,
             }
 
-            return error self.packed_address() while self.packed_field(object);
+            -- Allow an immediate dereference (`p.field.*` / `p.field.* = v`)
+            -- to form a transient unaligned field address; reject escaping
+            -- packed-field pointers (`let q = p.field;`).
+            return error self.packed_address() while self.packed_field(object) and not allow_packed;
             let op = if field.decl.is_some() { RawOp.ptr_field } else { RawOp.ptr_anon_field }
             return self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), self.pointer_to(field.t));
         }
@@ -248,6 +393,14 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             err => return error err,
         }
 
+        if
+            self.place_site.* != site
+                and not self.unsafe_access()
+                and self.static_place_read(base)
+                and self.needs_move(field.t)
+        {
+            self.reject_static_move(field.t)!;
+        }
         let op = if field.decl.is_some() { RawOp.field } else { RawOp.anon_field }
         self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), field.t)
     }
@@ -263,7 +416,16 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return keys;
         }
         let decl = self.nominal(t.core).ok_or(ElabErr.InvalidType)!;
-        let input = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let input? = self.input.*.for_decl(decl) else {
+            let names? = fc.decls.generated_names(decl) else { return error ElabErr.InvalidDeclaration; }
+            let count = fc.field_count(decl);
+            for i in 0usize..count {
+                let raw? = fc.pool.extra_word(names, i + 3usize) else { return error ElabErr.InvalidType; }
+                let sym_term? = TermId.from_raw(raw) else { return error ElabErr.InvalidType; }
+                keys.push(SymId.new(fc.pool.data_of(sym_term)).ok_or(ElabErr.InvalidType)!);
+            }
+            return keys;
+        }
         let owner = input.owner(decl).unwrap();
         return error ElabErr.InvalidType while owner.item_tag != .struct_def;
         let root = input.hir.node(owner.node).unwrap();
@@ -278,9 +440,12 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- A qualified enum constructor and an associated function share
     -- projection syntax. Ask the nominal declaration for a variant
     -- before applying ordinary method lookup. A local shadows a type.
-    fn explicit_variant(*self, n: HirNode) -> !ElabErr ?ExprId {
+    fn explicit_variant(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ?ExprId {
         let head = self.child(n, 0usize)!;
         return null while self.kind(head) != .projection;
+        if self.qualified_enum_constructor(head, want, .unit = false)! is (enum_ty, leaf, target)? do {
+            return self.constructor(n, enum_ty, leaf, n, .target = target)!;
+        }
         let member = self.node(head);
         let origin = self.child(member, 0usize)!;
         let base = if self.kind(origin) == .nf_call {
@@ -346,25 +511,63 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn call_expression(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
-        if self.explicit_variant(n)! is result? do {
+        if self.explicit_variant(n, want)! is result? do {
             return result;
         }
         self.plain_call(n, want)
     }
 
+    fn callable_ext_head(*self, head: HirNodeId) -> bool {
+        let target = if self.kind(head) == .nf_call {
+            self.child(self.node(head), 0usize)! {
+                _ => return false,
+            }
+        } else {
+            head
+        }
+        if self.direct_target(target) is decl? do {
+            if self.input.*.for_decl(decl) is file? do {
+                let owner = file.owner(decl).unwrap();
+                return owner.item_tag matches .fn_def or .fn_decl;
+            }
+            if fc.signature(decl) is saved! do {
+                if saved is sig? do {
+                    return self.callable(sig.term()).is_some();
+                }
+            }
+            return false;
+        }
+        if self.kind(target) == .path {
+            if self.node(target).name is name? do {
+                if self.local(name) is slot? do {
+                    let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
+                    return self.callable(t.core).is_some();
+                }
+            }
+        }
+        false
+    }
+
     fn product(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let head = self.child(n, 0usize)!;
         if self.kind(head) == .symbol {
-            return self
-                .constructor(
-                    n,
-                    want.ok_or(ElabErr.InvalidType)!,
-                    self.node(head).name.ok_or(ElabErr.InvalidCall)!,
-                    n,
-                );
+            let target = self.operand_type(self.literal_context(want)).ok_or(ElabErr.InvalidType)!;
+            return self.constructor(n, target, self.node(head).name.ok_or(ElabErr.InvalidCall)!, n);
         }
-        if self.explicit_variant(n)! is result? do {
+        if self.explicit_variant(n, want)! is result? do {
             return result;
+        }
+        if self.kind(head) != .nf_call {
+            if self.operand_type(self.literal_context(want)) is target? do {
+                if self.nominal(target.core) is want_decl? do {
+                    if self.direct_target(head) == want_decl {
+                        return self.record(n, 1usize, target);
+                    }
+                }
+            }
+        }
+        if self.callable_ext_head(head) {
+            return self.call(n, want, null);
         }
         let annotation = self.local_type(self.child(n, 0usize)!)!;
         self.record(n, 1usize, annotation)
@@ -419,16 +622,19 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             let site = self.site.*;
             let previous = self.scope_start.*;
+            let bound = self.spec_call.*;
             let mark = self.unit.*.slots.len();
             file.default_owner = decl;
             self.input.* = file;
             self.scope_start.* = mark;
+            self.spec_call.* = null;
             self.site.* = edge;
             self.field_defaults.push((t, key));
 
             let result = self.check_field_default(t, key, source);
             let _ = self.field_defaults.pop();
             self.unit.*.slots.truncate(mark);
+            self.spec_call.* = bound;
             self.scope_start.* = previous;
             self.input.* = caller;
             self.site.* = site;
@@ -494,7 +700,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             packet.push(.word(names.len().as(u32)));
         }
 
-        var missing = String<>.new();
+        var missing = String.new();
         for i in 0usize..names.len() {
             let key = names.get(i).unwrap();
             self.site.* = site;
@@ -628,6 +834,20 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
 
+        var items = Vec<HirNodeId>.new();
+        for i in start..n.children.len_usize() {
+            items.push(self.child(n, i)!);
+        }
+        self.record_items(n, items.as_slice(), target, site)
+    }
+
+    fn record_items(
+        *self,
+        n: HirNode,
+        items: Slice<HirNodeId>,
+        target: ?TypeRef,
+        site: HirNodeId,
+    ) -> !ElabErr ExprId {
         -- An unannotated object constructed at comptime is an ordered
         -- sequence of typed entries. Only runtime anonymous records need
         -- a unique name for every field.
@@ -637,10 +857,16 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var keys = Vec<?SymId>.new();
         var values = Vec<ExprId>.new();
         var steps = Vec<ExprId>.new();
-        let spread = self.has_spread(n)!;
+        var spread = false;
+        for i in 0usize..items.len() {
+            if self.node(items[i].*).element matches .clause(.expand_argument) {
+                spread = true;
+                break;
+            }
+        }
 
-        for i in start..n.children.len_usize() {
-            let item = self.child(n, i)!;
+        for i in 0usize..items.len() {
+            let item = items[i].*;
             let child = self.node(item);
 
             if child.element matches .clause(.expand_argument) {
@@ -832,6 +1058,35 @@ test qualified_enum_variants_bind_payloads_without_hiding_associated_calls {
             expr_tests.program("enum Entry {some(u32),} fn run() -> Entry { Entry.some() }", code.ref)
                 matches error ElabErr.InvalidCall,
         );
+
+    -- Method calls on flat/grouped unit variants and associated constants still resolve
+    -- the receiver expression, while missing members inside a variant group fail cleanly.
+    let chained_methods =
+        expr_tests
+            .program(
+                "enum Event { network.{ connected, }, stopped, } "
+                "impl Event { "
+                "    const DEFAULT: Event = Event.stopped; "
+                "    fn tag_code(self) -> u32 { self match { .network.connected => 1u32, .stopped => 2u32, } } "
+                "} "
+                "fn run() -> u32 { "
+                "    Event.stopped.tag_code() + Event.network.connected.tag_code() + Event.DEFAULT.tag_code() "
+                "}",
+                code.ref,
+                .eval_consts = true,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(chained_methods.ref, RawOp.variant_unit));
+    std.panic.assert(expr_tests.contains(chained_methods.ref, RawOp.call_simple));
+
+    let bad_group_member =
+        expr_tests
+            .program(
+                "enum Event { network.{ connected, }, stopped, } "
+                "fn run() -> Event { Event.network.bogus }",
+                code.ref,
+            );
+    std.panic.assert(bad_group_member matches error ElabErr.UnknownName);
 }
 
 test record_initializers_follow_the_declaration_and_cover_only_missing_fields {
@@ -906,7 +1161,7 @@ test generic_field_defaults_use_the_constructed_instance {
 }
 
 test comptime_object_entries_keep_their_order_names_and_types {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests.frontend("pub const sample = { k:true, 8u32, k:{ nested:.tag } }", fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();

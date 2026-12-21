@@ -19,6 +19,7 @@
 -}
 use control_chain.SpringState;
 use dsl.{Animator, Component, DirtyMask, Identity, UiNode, UiNodeKind, UiProps, Visual}
+use interaction.{KeyResponse, Phase, Role, SemanticNode}
 use raster_port.RasterPort;
 use silver_draw.{
     BackendKind,
@@ -51,13 +52,35 @@ use silver_layout.{
 }
 use silver_raster.{FillStyle, OklchColor, RasterCanvas}
 use silver_text.{FontErr, GlyphAtlas, InkSpans, TextShaper, TextStyle}
+use silver_window.native.DesktopWindow;
+use silver_window.native.{DesktopKey, KeyMod}
 use silver_window.{WindowConfig, WindowErr, WindowId, WindowManager}
 use std.collections.{HashMap, Vec}
 use std.prelude.*;
 use theme.{Theme, theme_ctx}
 use wgpu_kit.LinearColor;
 
+pub struct SvgIcon {
+    owner: u64,
+    index: usize,
+    size: u16,
+}
+
+derive Clone, Copy, Debug for SvgIcon;
+derive Eq.use(silver_layout.visual_eq) for SvgIcon;
+
+struct IconAsset {
+    source: String,
+    size: u16,
+    generation: u32,
+    entry: silver_text.GlyphEntry,
+}
+
 pub enum GuiErr {
+    IconReadFailed,
+    SvgFailed(silver_svg.SvgErr),
+    InvalidIcon,
+    InvalidImage,
     WindowFailed(WindowErr),
     LayoutFailed(LayoutErr),
     FontFailed(FontErr),
@@ -148,6 +171,7 @@ pure fn insets_eq(a: LogicalInsets, b: LogicalInsets) -> bool {
 pure fn layout_style_eq(a: LayoutStyle, b: LayoutStyle) -> bool {
     a.mode == b.mode
         and a.direction == b.direction
+        and opt_f32_eq(a.baseline, b.baseline)
         and a.align_items == b.align_items
         and a.justify_content == b.justify_content
         and dim_eq(a.width, b.width)
@@ -181,6 +205,13 @@ pure fn vec2_eq(a: Vec2, b: Vec2) -> bool {
 
 pure fn fill_eq(a: FillStyle, b: FillStyle) -> bool {
     a match {
+        .mesh(
+            m,
+        ) =>
+            b match {
+                .mesh(n) => m == n,
+                _ => false,
+            },
         .solid(
             ac,
         ) =>
@@ -253,21 +284,67 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
         and a.elevated == b.elevated
         and same_visual(a.visual, b.visual)
         and opt_u32_eq(a.motion_slot, b.motion_slot)
+        and a.monochrome == b.monochrome
+        and a.backdrop == b.backdrop
+        and a.overlay == b.overlay
+        and a.interaction == b.interaction
         and a.editing == b.editing
         and opt_u32_eq(a.snapped_text_dx, b.snapped_text_dx)
+        and a.tabular == b.tabular
+        and a.ellipsis == b.ellipsis
         and a.single_line == b.single_line
         and a.text_align == b.text_align
         and a.font_px == b.font_px
         and opt_u32_eq(a.tag, b.tag)
+        and a.icon == b.icon
+        and a.track == b.track
         and a.progress_value == b.progress_value
         and opt_u32_eq(a.spring_slot, b.spring_slot)
         and a.clip_children == b.clip_children
 }
 
 -- ── Retained Node Metadata & SilverApp ───────────────────────────────────────
+struct VisualTween {
+    start: Visual,
+    end: Visual,
+    elapsed: f32 = 0.0f32,
+}
+
+struct Feedback {
+    index: usize,
+    tween: ?VisualTween = null,
+}
+
+derive Clone, Copy for VisualTween;
+derive Clone, Copy for Feedback;
+
+typealias Paths = Box<Vec<silver_draw.BezierPrimitive>>;
+
+fn same_paths(a: *?Paths, b: *?Paths) -> bool {
+    let left? = a else { return b matches null; }
+    let right? = b else { return false; }
+    let xs = left.as_ptr();
+    let ys = right.as_ptr();
+    return false while xs.len() != ys.len();
+    for i in 0usize..xs.len() {
+        let x = xs[i].*;
+        let y = ys[i].*;
+        return false while not vec2_eq(x.a, y.a)
+            or not vec2_eq(x.b, y.b)
+            or not vec2_eq(x.c, y.c)
+            or x.stroke_width != y.stroke_width
+            or not color_eq(x.color, y.color);
+    }
+    true
+}
+
 struct MountedNodeMeta {
+    strokes: ?Paths = null,
+    highlight: f32 = 0.0f32,
+    accessible_name: ?Box<String> = null,
     inks: InkSpans,
     scroll_x: f32,
+    scroll_y: f32 = 0.0f32,
     identity: Identity,
     projection: ?u64,
     group: ?u32,
@@ -322,10 +399,14 @@ impl WidthTrack {
 
 pub struct SilverApp {
     raster: RasterPort,
+    feedback: Vec<Feedback>,
     widths: Vec<WidthTrack>,
     frame_budget: u64,
     subscriptions_changed: bool,
     retired_watches: DirtyMask,
+    dismissed_by: ?u32 = null,
+    return_to: ?u32 = null,
+    keyboard_focus: bool = false,
     focused: ?NodeId,
     motion_dirty: bool,
     visibility_dirty: bool,
@@ -340,6 +421,7 @@ pub struct SilverApp {
     windows: WindowManager,
     window_id: WindowId,
     scene: LayoutScene,
+    icons: Vec<IconAsset>,
     atlas: GlyphAtlas,
     shaper: TextShaper,
     stream: PrimitiveStream,
@@ -353,6 +435,7 @@ pub struct SilverApp {
     last_viewport_h: f32,
     last_scale_factor: f32,
     last_direction: Direction,
+    ime_caret: ?Rect = null,
     caret_node: ?NodeId,
     caret_visible: bool,
     theme_dirty: bool,
@@ -367,7 +450,94 @@ pub struct SilverApp {
     repaint_skipped_frames: u64,
 }
 
+pure fn device_size(size: u16, scale: f32) -> f32 = (size.as(f32) * scale).round().max(1.0f32);
+
+fn raster_icon(atlas: *GlyphAtlas, source: str, size: u16, scale: f32) -> !GuiErr silver_text.GlyphEntry {
+    let px = device_size(size, scale);
+    return error GuiErr.FontFailed(FontErr.AtlasFull) while px > atlas.rgba_width().as(f32) - 2.0f32;
+    let canvas = silver_svg.render_svg(source, px.as(u32), px.as(u32))! {
+        err => return error GuiErr.SvgFailed(err),
+    }
+    atlas.insert_bitmap(px.as(u32), px.as(u32), canvas.framebuffer().rgba_bytes())! {
+        err => return error GuiErr.FontFailed(err),
+    }
+}
+
 impl SilverApp {
+    -- Register immutable image data at startup before creating icons or text.
+    pub fn monochrome(*self, width: u32, height: u32, pixels: Slice<u8>) -> !GuiErr silver_raster.Monochrome
+    where
+        outcomes modify(self) and read(pixels) and read(.heap) and write(.heap) and kill(self.atlas.mask_view()) and kill(.heap) and system(),
+    {
+        silver_raster.Monochrome.load(self.atlas, width, height, pixels)! {
+            e => return error GuiErr.FontFailed(e),
+        }
+    }
+
+    -- Load at the application boundary, never inside a per-frame view.
+    pub fn load_svg_icon(*self, path: str, .size: u16 = 20u16) -> !GuiErr SvgIcon
+    where
+        outcomes
+            modify(self)
+                and read(path)
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.icons.buffer())
+                and kill(self.atlas)
+                and system(),
+    {
+        let info = std.fs.metadata(path)! {
+            _ => return error GuiErr.IconReadFailed,
+        }
+        return error GuiErr.IconReadFailed while not info.is_file();
+        return error GuiErr.SvgFailed(silver_svg.SvgErr.LimitExceeded) while info.len() > 4194304u64;
+        let source = std.fs.read_to_string(path)! {
+            _ => return error GuiErr.IconReadFailed,
+        }
+        self.svg_icon(source.as_str(), .size = size)!
+    }
+
+    pub fn svg_icon(*self, source: str, .size: u16 = 20u16) -> !GuiErr SvgIcon
+    where
+        outcomes
+            modify(self)
+                and read(source)
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.icons.buffer())
+                and kill(self.atlas)
+                and system(),
+    {
+        return error GuiErr.SvgFailed(silver_svg.SvgErr.InvalidViewport) while size == 0u16;
+        let owner = self.atlas.identity();
+        for i in 0usize..self.icons.len() {
+            if self.icons[i].size.* == size and self.icons[i].source.equals_str(source) {
+                return SvgIcon { owner: owner, index: i, size: size }
+            }
+        }
+        let entry = raster_icon(self.atlas, source, size, self.surface_scale.*)!;
+        let id = SvgIcon { owner: owner, index: self.icons.len(), size: size }
+        self.icons.push(IconAsset { source: String.from_str(source), size: size, generation: self.atlas.generation(), entry: entry });
+        id
+    }
+
+    fn emit_icon(*self, icon: SvgIcon, rect: Rect) -> !GuiErr void {
+        return error GuiErr.InvalidIcon while icon.owner != self.atlas.identity() or icon.index >= self.icons.len();
+        let generation = self.atlas.generation();
+        if self.icons[icon.index].generation.* != generation {
+            let entry = raster_icon(self.atlas, self.icons[icon.index].source.as_str(), icon.size, self.surface_scale.*)!;
+            self.icons[icon.index].entry.* = entry;
+            self.icons[icon.index].generation.* = generation;
+        }
+        let entry = self.icons[icon.index].entry.*;
+        let origin = Vec2.new(rect.center().x - entry.width.as(f32) * 0.5f32, rect.center().y - entry.height.as(f32) * 0.5f32);
+        self.stream.emit_push_clip(rect);
+        self.stream.emit_bitmap(entry, origin);
+        self.stream.emit_pop_clip();
+    }
+
     {-
         Create a `SilverApp` with the preferred dual backend (Vulkan 1.3+ first,
         automatic WGPU fallback when Vulkan is unavailable).
@@ -393,7 +563,7 @@ impl SilverApp {
         }
         var scene = LayoutScene.new();
         scene.set_scale_factor(cfg.scale_factor);
-        let atlas = GlyphAtlas.new(1024u32, 1024u32, 64u32, 64u32)! {
+        let atlas = GlyphAtlas.new(1024u32, 1024u32, 256u32, 256u32)! {
             e => return error GuiErr.FontFailed(e),
         }
         let shaper = TextShaper.new(512usize)! {
@@ -412,6 +582,7 @@ impl SilverApp {
             feed_dirty: false,
             bindings: HashMap<u64, NodeId>.new(),
             pending_damage: null,
+            feedback: Vec<Feedback>.new(),
             widths: Vec<WidthTrack>.new(),
             pending_layout: false,
             surface_scale: 1.0f32,
@@ -419,6 +590,7 @@ impl SilverApp {
             windows: wm,
             window_id: win_id,
             scene: scene,
+            icons: Vec<IconAsset>.new(),
             atlas: atlas,
             shaper: shaper,
             stream: PrimitiveStream.new(),
@@ -445,6 +617,23 @@ impl SilverApp {
             layout_skipped_frames: 0u64,
             repaint_skipped_frames: 0u64,
         }
+    }
+
+    -- Fractional resize samples often share the same glyph and icon bitmaps.
+    -- Layout and clip geometry still use the exact, unrounded surface scale.
+    fn raster_size_changed(*self, scale: f32) -> bool {
+        let prev = self.surface_scale.*;
+        for i in 0usize..self.icons.len() {
+            let size = self.icons[i].size.*;
+            return true while device_size(size, prev) != device_size(size, scale);
+        }
+        for i in 0usize..self.mounted.len() {
+            let item = self.mounted[i];
+            continue while item.text.len() == 0usize and (item.props.editing.* matches null);
+            let size = item.props.font_px.*;
+            return true while device_size(size, prev) != device_size(size, scale);
+        }
+        false
     }
 
     -- Fit a logical scene onto an SDR surface without reflowing its layout.
@@ -483,8 +672,10 @@ impl SilverApp {
         let scale = (sx < sy).select(sx, sy);
         if scale != self.surface_scale.* {
             self.stream.clear_commands();
-            self.stream.invalidate_text();
-            self.atlas.reset();
+            if self.raster_size_changed(scale) {
+                self.stream.invalidate_text();
+                self.atlas.reset();
+            }
         }
         self.surface_scale.* = scale;
         self.surface_origin.* =
@@ -522,6 +713,7 @@ impl SilverApp {
                 and read(.heap)
                 and write(.heap)
                 and kill(self.mounted.buffer())
+                and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
                 and kill(self.free_nodes.buffer())
                 and kill(self.bindings.buffer())
@@ -649,6 +841,7 @@ impl SilverApp {
                 and write(.heap)
                 and kill(.heap)
                 and kill(self.mounted.buffer())
+                and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
                 and kill(self.free_nodes.buffer())
                 and kill(self.bindings.buffer())
@@ -714,6 +907,7 @@ impl SilverApp {
                 and read(.heap)
                 and write(.heap)
                 and kill(self.mounted.buffer())
+                and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
                 and kill(self.free_nodes.buffer())
                 and kill(self.bindings.buffer())
@@ -726,7 +920,7 @@ impl SilverApp {
                 and kill(.heap)
                 and system(),
     {
-        self.render_parts(root_ui, (), damage)
+        self.render_parts(root_ui, Tuple<>.default(), damage)
     }
 
     -- Only the dynamic path owns a vector of children. Tuple positions are
@@ -750,6 +944,18 @@ impl SilverApp {
             null => false,
         }
 
+        let restore = self.focused_tag();
+        let next_dialog: ?u32 = root_ui.props.overlay match {
+            .modal(tag)? => tag,
+            _ => null,
+        }
+        if next_dialog != self.dismissed_by.* {
+            if next_dialog matches _? {
+                if self.dismissed_by.* matches null {
+                    self.return_to.* = restore;
+                }
+            }
+        }
         let existing_root = self.root_node.*;
         if env_same and existing_root matches _? {
             let root_id = existing_root match {
@@ -782,6 +988,10 @@ impl SilverApp {
                 self.layout_skipped_frames.* = self.layout_skipped_frames.* + 1u64;
             }
 
+            if self.focused_tag() != restore or ((self.focused.* matches _?) and not self.enabled_in(self.focused.*.unwrap(), root_id)) {
+                self.restore_focus(restore);
+            }
+            self.sync_dialog(next_dialog);
             return self.submit_scene(root_id, damage);
         }
 
@@ -791,6 +1001,7 @@ impl SilverApp {
         self.scene.* = LayoutScene.new();
         self.scene.set_direction(self.direction.*);
         self.scene.set_scale_factor(metrics.scale_factor);
+        self.feedback.clear();
         self.widths.clear();
         self.focused.* = null;
         for i in 0usize..self.mounted.len() {
@@ -817,10 +1028,29 @@ impl SilverApp {
         }
         let _ = self.scene.cull_viewport(root_id, Rect.new(0.0f32, 0.0f32, metrics.logical_width, metrics.logical_height));
 
+        self.restore_focus(restore);
+        self.sync_dialog(next_dialog);
         self.submit_scene(root_id, damage)
     }
 
-    fn submit_scene(*self, root_id: NodeId, damage: ?Rect) -> !GuiErr FrameSubmission {
+    fn restore_focus(*self, tag: ?u32) {
+        let keyboard = self.keyboard_focus.*;
+        self.focus_tag(tag);
+        self.keyboard_focus.* = keyboard and (self.focused.* matches _?);
+    }
+
+    -- A partial repaint cannot reconstruct pixels behind an existing
+    -- translucent filter. Rebuild the source before sampling it again.
+    fn repaint_area(*self, region: ?Rect) -> ?Rect {
+        return null while self.raster.gpu.* or region matches null;
+        for i in 0usize..self.mounted.len() {
+            return null while self.mounted[i].props.backdrop.* matches _?;
+        }
+        region
+    }
+
+    fn submit_scene(*self, root_id: NodeId, requested: ?Rect) -> !GuiErr FrameSubmission {
+        let damage = self.repaint_area(requested);
         self.record_scene(root_id, damage)!;
         if self.raster.enabled.* {
             self.raster.publish(damage);
@@ -1097,6 +1327,7 @@ impl SilverApp {
                 and read(.heap)
                 and write(.heap)
                 and kill(self.mounted.buffer())
+                and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
                 and kill(self.free_nodes.buffer())
                 and kill(self.bindings.buffer())
@@ -1203,7 +1434,8 @@ impl SilverApp {
         requires T :- Animator,
     {
         let plan = self.sample_frame(animator, sample_motion)!;
-        if plan is .draw(root, region) do {
+        if plan is .draw(root, requested) do {
+            let region = self.repaint_area(requested);
             self.record_scene(root, region)!;
             if not self.raster.busy.* {
                 self.raster.publish(region);
@@ -1285,14 +1517,94 @@ impl SilverApp {
         let old_held = self.motion_held.*;
         self.motion_hover.* = hover;
         self.motion_held.* = held;
-        return while self.stream.spring_count() == 0usize;
         for i in 0usize..self.mounted.len() {
-            continue while self.mounted[i].group.* matches null;
-            let tag? = self.mounted[i].props.tag.* else { continue; }
-            if old_hover.contains(tag) or old_held.contains(tag) or hover.contains(tag) or held.contains(tag) {
+            let props = self.mounted[i].props.*;
+            let tag? = props.tag else { continue; }
+            continue while not (old_hover.contains(tag) or old_held.contains(tag) or hover.contains(tag) or held.contains(tag));
+            if self.mounted[i].group.* matches _? {
                 self.springs_dirty.* = true;
+            }
+
+            -- A custom Animator owns its own tint. Never change hit geometry
+            -- for the default feedback, including rows with tagged children.
+            continue while props.interaction.disabled or (props.motion_slot matches _?);
+            let role = self.role_of(self.mounted[i].layout_id.*);
+            continue while not role.activatable() and role != .slider and role != .text_field;
+            let _ = self.wake_feedback(i);
+        }
+    }
+
+    fn wake_feedback(*self, index: usize) -> usize {
+        for i in 0usize..self.feedback.len() {
+            return i while self.feedback[i].index.* == index;
+        }
+        self.feedback.push(Feedback { index: index });
+        self.feedback.len() - 1usize
+    }
+
+    fn cancel_feedback(*self, index: usize) {
+        for i in 0usize..self.feedback.len() {
+            if self.feedback[i].index.* == index {
+                let _ = self.feedback.swap_remove(i);
                 return;
             }
+        }
+    }
+
+    -- Only changing controls need a frame. A reversal
+    -- starts at the current shade, never at a fixed animation endpoint.
+    fn step_feedback(*self, dt: f32) {
+        var j = self.feedback.len();
+        while j > 0usize {
+            j -= 1usize;
+            let i = self.feedback[j].index.*;
+            let props = self.mounted[i].props.*;
+            var visual = props.visual;
+            if self.feedback[j].tween.* is anim? do {
+                var track = anim;
+                track.elapsed += dt.max(0.0f32);
+                visual = track.end;
+                if self.reduced_motion.* or track.elapsed >= 0.16f32 {
+                    self.feedback[j].tween.* = null;
+                } else {
+                    self.feedback[j].tween.* = track;
+                    let u = silver_draw.Ease.ease_out.sample(track.elapsed / 0.16f32);
+                    let a = track.start;
+                    let b = track.end;
+                    visual.x = a.x + (b.x - a.x) * u;
+                    visual.y = a.y + (b.y - a.y) * u;
+                    visual.inset = a.inset + (b.inset - a.inset) * u;
+                    if a.tint is src? do {
+                        if b.tint is dst? do {
+                            visual.tint = src.lerp_oklab(dst, u);
+                        }
+                    }
+                }
+            }
+            var target = 0.0f32;
+            if props.tag is tag? do {
+                if not props.interaction.disabled {
+                    if self.motion_held.*.contains(tag) {
+                        target = 1.0f32;
+                    } else if self.motion_hover.*.contains(tag) {
+                        target = 0.46f32;
+                    }
+                }
+            }
+            let current = self.mounted[i].highlight.*;
+            let speed = if target > current { 32.0f32 } else { 23.0f32 }
+            let delta = (target - current) * (dt.max(0.0f32) * speed).min(1.0f32);
+            var next = current + delta;
+            if self.reduced_motion.* or f32_abs(target - next) < 0.004f32 {
+                next = target;
+                if self.feedback[j].tween.* matches null {
+                    let _ = self.feedback.swap_remove(j);
+                }
+            }
+            continue while next == current and same_visual(props.visual, visual);
+            self.mounted[i].highlight.* = next;
+            self.mounted[i].props.visual.* = visual;
+            self.pending_damage.* = self.damage_for(self.mounted[i].layout_id.*, props, visual, self.pending_damage.*);
         }
     }
 
@@ -1313,14 +1625,312 @@ impl SilverApp {
         self.retired_watches.mark(bit);
     }
 
-    pub fn focus_tag(*self, tag: ?u32) {
-        self.focused.* = null;
-        let target? = tag else { return; }
-        for i in 0usize..self.mounted.len() {
-            if self.mounted[i].props.tag.*.contains(target) {
-                self.focused.* = self.mounted[i].layout_id.*;
-                return;
+    -- Follow sibling links, not arena indices. Recycled keyed rows retain
+    -- their allocation order across reorders.
+    fn following(*self, start: NodeId, root: NodeId) -> ?NodeId {
+        if self.scene.first_child(start) is child? do {
+            return child;
+        }
+        var id = start;
+        while id != root {
+            if self.scene.next_sibling(id) is next? do {
+                return next;
             }
+            let parent? = self.scene.parent_of(id) else { return null; }
+            id = parent;
+        }
+        null
+    }
+
+    fn enabled_in(*self, id: NodeId, root: NodeId) -> bool {
+        var current = id;
+        while true {
+            let f? = self.scene.flags(current) else { return false; }
+            return false while not f.visible or f.occluded or self.mounted[current.index()].props.interaction.disabled.*;
+            return true while current == root;
+            let up? = self.scene.parent_of(current) else { return false; }
+            current = up;
+        }
+        false
+    }
+
+    fn role_of(*self, id: NodeId) -> Role {
+        let node = self.mounted[id.index()];
+        let p = node.props.*;
+        return p.interaction.role while p.interaction.role != .automatic;
+        return Role.text_field while p.editing matches _?;
+        node.kind.* match {
+            .slider => Role.slider,
+            .progress => Role.progress,
+            .scroll_horizontal or .scroll_vertical => Role.scroll_area,
+            .button => Role.button,
+            .label => Role.label,
+            _ => if p.tag matches _? { Role.button } else { Role.group },
+        }
+    }
+
+    fn semantic_root(*self) -> ?NodeId {
+        if self.dismissed_by.* matches _? { self.focus_root() } else { self.root_node.* }
+    }
+
+    pub fn accepts_activation(*self, key: u32, tag: u32) -> bool {
+        return false while key == 0u32 or key.as(usize) > self.mounted.len();
+        let id = NodeId.from_index(key.as(usize) - 1usize);
+        let root? = self.semantic_root() else { return false; }
+        self.enabled_in(id, root) and self.mounted[id.index()].props.tag.*.contains(tag) and self.role_of(id).activatable()
+    }
+
+    fn publish_semantics(*self, win: *DesktopWindow) {
+        return while not win.access_begin();
+        let nodes = self.semantics();
+        for i in 0usize..nodes.len() {
+            let n = nodes[i];
+            let parent = n.parent.* match {
+                p? => p.index().as(u32) + 1u32,
+                null => 0u32,
+            }
+            let r = n.bounds.*;
+            let flags =
+                n.disabled.*.select(1u32, 0u32)
+                    + n.focused.*.select(2u32, 0u32)
+                    + n.checked.*.select(4u32, 0u32)
+                    + ((n.tag.* matches _?) and n.role.*.activatable()).select(8u32, 0u32)
+                    + n.focusable.*.select(16u32, 0u32);
+            win
+                .access_node(
+                    n.id.*.index().as(u32) + 1u32,
+                    parent,
+                    n.role.*.native_role(),
+                    n.tag.*.unwrap_or(0u32),
+                    flags,
+                    r.x.as(i32),
+                    r.y.as(i32),
+                    r.width.as(i32),
+                    r.height.as(i32),
+                    n.name.as_str(),
+                );
+        }
+        win.access_end();
+    }
+
+    fn semantic_name(*self, id: NodeId) -> String {
+        let node = self.mounted[id.index()];
+        if node.accessible_name is name? do {
+            return String.from_str(name.as_ptr().as_str());
+        }
+
+        -- An editor's value is not its accessible name.
+        return String.new() while node.props.editing.* matches _?;
+        if node.text.len() > 0usize or not self.role_of(id).activatable() {
+            return String.from_str(node.text.as_str());
+        }
+        var title = String.new();
+        var child = self.scene.first_child(id);
+        while child is c? do {
+            child = self.following(c, id);
+            let f? = self.scene.flags(c) else { continue; }
+            continue while not f.visible or f.occluded or self.role_of(c) != .label;
+            let label_node = self.mounted[c.index()];
+            continue while label_node.text.len() == 0usize;
+            if title.len() > 0usize {
+                title.push_str(" ");
+            }
+            title.push_str(label_node.text.as_str());
+        }
+        title
+    }
+
+    pub fn semantics(*self) -> Vec<SemanticNode> {
+        var result = Vec<SemanticNode>.new();
+        let root? = self.semantic_root() else { return result; }
+        var next: ?NodeId = root;
+        while next is id? do {
+            next = self.following(id, root);
+            let node = self.mounted[id.index()];
+            let flags? = self.scene.flags(id) else { continue; }
+            continue while not flags.visible or flags.occluded;
+            let r? = self.scene.computed_rect(id) else { continue; }
+            let p = node.props.*;
+            result
+                .push(
+                    SemanticNode {
+                        id: id,
+                        parent: self.scene.parent_of(id),
+                        bounds: r,
+                        role: self.role_of(id),
+                        name: self.semantic_name(id),
+                        tag: p.tag,
+                        checked: p.interaction.checked,
+                        focused: self.focused.*.contains(id),
+                        focusable: (p.tag matches _?) and p.interaction.focusable.unwrap_or(node.kind.* != .scroll_track),
+                        disabled: not self.enabled_in(id, root),
+                        value: p.progress_value,
+                    },
+                );
+        }
+        result
+    }
+
+    fn sync_dialog(*self, next: ?u32) {
+        return while next == self.dismissed_by.*;
+        self.dismissed_by.* = next;
+        if next matches _? {
+            self.change_focus(null, true);
+            let _ = self.focus_next();
+        } else {
+            let target = self.return_to.*;
+            self.return_to.* = null;
+            self.restore_focus(target);
+        }
+    }
+
+    fn focus_root(*self) -> ?NodeId {
+        if self.dismissed_by.* matches _? {
+            let root? = self.root_node.* else { return null; }
+            let base? = self.scene.first_child(root) else { return null; }
+            let barrier? = self.scene.next_sibling(base) else { return null; }
+            return self.scene.next_sibling(barrier);
+        }
+        var cur = self.focused.*;
+        while cur is id? do {
+            return id while self.mounted[id.index()].props.interaction.scope.*;
+            cur = self.scene.parent_of(id);
+        }
+        self.root_node.*
+    }
+
+    fn change_focus(*self, id: ?NodeId, keyboard: bool) {
+        return while self.focused.* == id and self.keyboard_focus.* == keyboard;
+        if self.keyboard_focus.* or keyboard {
+            self.springs_dirty.* = true;
+        }
+        self.keyboard_focus.* = keyboard;
+        self.focused.* = id;
+    }
+
+    pub fn focus_next(*self, .reverse: bool = false, .within: bool = true) -> ?u32 {
+        let origin = if within or (self.dismissed_by.* matches _?) { self.focus_root() } else { self.root_node.* }
+        let root? = origin else { return null; }
+        var next: ?NodeId = root;
+        var first: ?NodeId = null;
+        var last: ?NodeId = null;
+        var selected: ?NodeId = null;
+        var found = false;
+        while next is id? do {
+            next = self.following(id, root);
+            let node = self.mounted[id.index()];
+            let p = node.props.*;
+            continue while (p.tag matches null) or not p.interaction.focusable.unwrap_or(node.kind.* != .scroll_track);
+            continue while not self.enabled_in(id, root);
+            if first matches null {
+                first = id;
+            }
+            if self.focused.*.contains(id) {
+                found = true;
+                if reverse {
+                    selected = last;
+                }
+            } else if found and not reverse {
+                selected = id;
+                break;
+            }
+            last = id;
+        }
+        if selected matches null {
+            selected = if reverse { last } else { first }
+        }
+        self.change_focus(selected, true);
+        self.focused_tag()
+    }
+
+    -- A matching action consumes the key. Capture descends from the scope
+    -- root, then the focused node and its nearest bubbling ancestor win.
+    fn bound_key(*self, id: NodeId, key: DesktopKey, mods: KeyMod, phase: Phase) -> ?u32 {
+        let props = self.mounted[id.index()].props.*;
+        return null while props.interaction.phase != phase;
+        let shortcut? = props.interaction.shortcut else { return null; }
+        return null while not shortcut.matches_key(key, mods);
+        props.tag
+    }
+
+    pub fn route_key(*self, key: DesktopKey, mods: KeyMod) -> KeyResponse {
+        if self.dismissed_by.* is tag? do {
+            return KeyResponse.activate(tag) while key == .escape;
+        }
+        let root? = self.focus_root() else { return KeyResponse.unhandled; }
+        var capture: ?u32 = null;
+        var bubble: ?u32 = null;
+        var cur = self.focused.*;
+        while cur is id? do {
+            if self.enabled_in(id, root) {
+                if self.bound_key(id, key, mods, .capture) is tag? do {
+                    capture = tag;
+                }
+                if bubble matches null {
+                    bubble = self.bound_key(id, key, mods, .bubble);
+                }
+            }
+            break while id == root;
+            cur = self.scene.parent_of(id);
+        }
+        if capture is tag? do {
+            return KeyResponse.activate(tag);
+        }
+        if self.focused.* is id? do {
+            if self.enabled_in(id, root) {
+                if self.bound_key(id, key, mods, .target) is tag? do {
+                    return KeyResponse.activate(tag);
+                }
+                if not mods.ctrl and not mods.alt and (key == .enter or key == .char(32u8)) {
+                    let role = self.role_of(id);
+                    let tag? = self.focused_tag() else { return KeyResponse.unhandled; }
+                    if role.activatable() {
+                        return KeyResponse.activate(tag);
+                    }
+                }
+            }
+        }
+        if bubble is tag? do {
+            return KeyResponse.activate(tag);
+        }
+        if not mods.ctrl and not mods.alt and (key == .down or key == .up or key == .left or key == .right) {
+            if self.focused.* is id? do {
+                let role = self.role_of(id);
+                if role == .radio or role == .tab or role == .menu_item or role == .list_item or role == .row {
+                    return KeyResponse.focus(self.focus_next(.reverse = key == .up or key == .left));
+                }
+            }
+        }
+        if key == .tab and not mods.ctrl and not mods.alt {
+            return KeyResponse.focus(self.focus_next(.reverse = mods.shift, .within = false));
+        }
+
+        -- Window shortcuts are resolved in visual order, scoped by focus.
+        if mods.ctrl or mods.alt or key matches .fn_key(_) {
+            var next: ?NodeId = root;
+            while next is id? do {
+                next = self.following(id, root);
+                let tag? = self.bound_key(id, key, mods, .target) else { continue; }
+                return KeyResponse.activate(tag) while self.enabled_in(id, root);
+            }
+        }
+        if (self.dismissed_by.* matches _?) and not self.editing_focus() { KeyResponse.consumed } else { KeyResponse.unhandled }
+    }
+
+    pub fn focus_tag(*self, tag: ?u32) {
+        if tag is target? do {
+            if self.semantic_root() is root? do {
+                for i in 0usize..self.mounted.len() {
+                    let id = self.mounted[i].layout_id.*;
+                    if self.mounted[i].props.tag.*.contains(target) and self.enabled_in(id, root) {
+                        self.change_focus(id, false);
+                        return;
+                    }
+                }
+            }
+        }
+        if self.dismissed_by.* matches null {
+            self.change_focus(null, false);
         }
     }
 
@@ -1336,6 +1946,7 @@ impl SilverApp {
         if self.focused.*.contains(id) {
             self.focused.* = null;
         }
+        self.cancel_feedback(id.index());
         self.release_motion(id.index());
         while self.scene.first_child(id) is child? do {
             self.unmount(child);
@@ -1348,8 +1959,10 @@ impl SilverApp {
         self.motion_dirty.* = true;
         self.forget_binding(id);
         self.mounted[id.index()].animation.* = null;
+        self.mounted[id.index()].accessible_name.* = null;
         self.mounted[id.index()].text.* = String.new();
         self.mounted[id.index()].inks.* = InkSpans.new();
+        self.mounted[id.index()].strokes.* = null;
         self.mounted[id.index()].kind.* = UiNodeKind.spacer;
         self.mounted[id.index()].props.* = UiProps.default();
         self.free_nodes.push(id);
@@ -1422,16 +2035,23 @@ impl SilverApp {
         let kind_changed = self.mounted[idx].kind.* != node.kind;
         self.mounted[idx].kind.* = node.kind;
         let identity = node.identity();
+        if kind_changed or not opt_u32_eq(self.mounted[idx].props.tag.*, node.props.tag) or node.props.interaction.disabled {
+            self.mounted[idx].highlight.* = 0.0f32;
+        }
         self.mounted[idx].identity.* = identity;
         var needs_layout = kind_changed;
         var needs_paint = kind_changed;
         let old_props = self.mounted[idx].props.*;
-        let (animation, inks): Tuple<?silver_draw.Motion, InkSpans> = node.decoration match {
+        let (animation, inks, accessible, paths): Tuple<?silver_draw.Motion, InkSpans, ?Box<String>, ?Paths> = node.decoration match {
             config? => {
                 let fields = config.into_inner();
-                (fields.animation, fields.inks)
+                (fields.animation, fields.inks, fields.accessible_name, fields.strokes)
             },
-            null => (null, InkSpans.new()),
+            null => (null, InkSpans.new(), null, null),
+        }
+        if not same_paths(self.mounted[idx].strokes, paths.ref) {
+            self.mounted[idx].strokes.* = paths;
+            needs_paint = true;
         }
         if not self.mounted[idx].inks.same(inks.ref) {
             self.mounted[idx].inks.* = inks;
@@ -1440,6 +2060,7 @@ impl SilverApp {
         if self.mounted[idx].animation.* != animation {
             needs_paint = true;
         }
+        self.mounted[idx].accessible_name.* = accessible;
         self.mounted[idx].animation.* = animation;
         if
             kind_changed
@@ -1524,6 +2145,31 @@ impl SilverApp {
             needs_paint = true;
         }
         self.mounted[idx].props.* = node.props;
+        let continuous =
+            not kind_changed
+                and old_props.transition_visual
+                and node.props.transition_visual
+                and opt_u32_eq(old_props.tag, node.props.tag)
+                and not node.props.interaction.disabled
+                and (node.props.motion_slot matches null)
+                and not self.reduced_motion.*;
+        if continuous and not same_visual(old_props.visual, node.props.visual) {
+            let j = self.wake_feedback(idx);
+            let same = self.feedback[j].tween.* match {
+                t? => same_visual(t.end, node.props.visual),
+                null => false,
+            }
+            if not same {
+                self.feedback[j].tween.* = VisualTween { start: old_props.visual, end: node.props.visual }
+            }
+            self.mounted[idx].props.visual.* = old_props.visual;
+        } else if old_props.transition_visual or kind_changed or not opt_u32_eq(old_props.tag, node.props.tag) {
+            for j in 0usize..self.feedback.len() {
+                if self.feedback[j].index.* == idx {
+                    self.feedback[j].tween.* = null;
+                }
+            }
+        }
 
         (needs_layout, needs_paint, node.children)
     }
@@ -1660,17 +2306,19 @@ impl SilverApp {
             let _ = self.bindings.insert(name.as(u64), nid);
         }
         let identity = node.identity();
-        let (animation, inks): Tuple<?silver_draw.Motion, InkSpans> = node.decoration match {
+        let (animation, inks, accessible, paths): Tuple<?silver_draw.Motion, InkSpans, ?Box<String>, ?Paths> = node.decoration match {
             config? => {
                 let fields = config.into_inner();
-                (fields.animation, fields.inks)
+                (fields.animation, fields.inks, fields.accessible_name, fields.strokes)
             },
-            null => (null, InkSpans.new()),
+            null => (null, InkSpans.new(), null, null),
         }
         if node.projection is token? do {
             let _ = self.bindings.insert(token, nid);
         }
         let meta_node = MountedNodeMeta {
+            strokes: paths,
+            accessible_name: accessible,
             inks: inks,
             scroll_x: 0.0f32,
             identity: identity,
@@ -1714,6 +2362,11 @@ impl SilverApp {
         nid
     }
 
+    fn editing_focus(*self) -> bool {
+        let id? = self.focused.* else { return false; }
+        self.mounted[id.index()].props.editing.* matches _?
+    }
+
     fn show_caret(*self, visible: bool) {
         return while self.caret_visible.* == visible;
         self.caret_visible.* = visible;
@@ -1738,31 +2391,50 @@ impl SilverApp {
             );
     }
 
+    fn editor_offset(*self, point: Vec2) -> ?usize {
+        let id? = self.focused.* else { return null; }
+        let p = self.mounted[id.index()].props.*;
+        let editing? = p.editing else { return null; }
+        return 0usize while editing.placeholder;
+        let rect? = self.scene.computed_rect(id) else { return null; }
+        let scale = self.surface_scale.*;
+        let px = device_size(p.font_px, scale).as(u16);
+        let style = TextStyle.new(px).with_direction(self.direction.*);
+        let width = if editing.multiline { ((rect.width - 24.0f32) * scale).max(1.0f32) } else { 0.0f32 }
+        var layout = self.shaper.layout_text(self.atlas, self.mounted[id.index()].text.as_str(), style, width)! {
+            _ => return null,
+        }
+        let x = (point.x - rect.x - 12.0f32) * scale + self.mounted[id.index()].scroll_x.*;
+        let y = if editing.multiline { (point.y - rect.y - 8.0f32) * scale + self.mounted[id.index()].scroll_y.* } else { 0.0f32 }
+        editing.source_offset + layout.hit_test_caret(x, y)
+    }
+
     fn emit_editor(*self, id: NodeId, rect: Rect, props: UiProps, editing: dsl.Editing, slot: ?u32) -> !GuiErr void {
         if not editing.focused and self.caret_node.*.contains(id) {
             self.caret_node.* = null;
         }
         let idx = id.index();
         let scale = self.surface_scale.*;
-        let px = (props.font_px.as(f32) * scale).round().as(u16).max(1u16);
+        let px = device_size(props.font_px, scale).as(u16);
         let padding = 12.0f32 * scale;
         let clip = Rect.new(rect.x + padding, rect.y, (rect.width - padding * 2.0f32).max(0.0f32), rect.height);
         let stroke = scale.round().max(1.0f32);
         let height = (px.as(f32) * 1.32f32).round();
-        let top = (rect.center().y - height * 0.5f32).round();
+        var top = if editing.multiline { rect.y + 8.0f32 * scale } else { (rect.center().y - height * 0.5f32).round() }
         let accent = props.border_color.unwrap_or(self.theme.*.text_primary);
         let ink = props.text_color.unwrap_or(self.theme.*.text_primary);
         var x = clip.x;
         self.stream.emit_push_clip(clip);
         if self.mounted[idx].text.len() > 0usize {
             let style = TextStyle.new(px).with_direction(self.direction.*);
-            var line = self.shaper.layout_text(self.atlas, self.mounted[idx].text.as_str(), style, 0.0f32)! {
+            let wrap = if editing.multiline { clip.width.max(1.0f32) } else { 0.0f32 }
+            var line = self.shaper.layout_text(self.atlas, self.mounted[idx].text.as_str(), style, wrap)! {
                 err => return error GuiErr.FontFailed(err),
             }
             let cursor = if editing.placeholder { 0.0f32 } else { line.caret_rect(editing.cursor).x }
             let room = (clip.width - stroke).max(0.0f32);
             let previous = self.mounted[idx].scroll_x.*;
-            let scroll = if editing.focused and not editing.placeholder {
+            let scroll = if editing.focused and not editing.placeholder and not editing.multiline {
                 previous.min(cursor).min(line.bounds().width - room).max(cursor - room).max(0.0f32)
             } else {
                 0.0f32
@@ -1770,24 +2442,120 @@ impl SilverApp {
             self.mounted[idx].scroll_x.* = scroll;
             let left = clip.x - scroll;
             x = left + cursor;
-            if editing.focused and not editing.placeholder and editing.anchor != editing.cursor {
+            var origin_y = rect.y + 8.0f32 * scale;
+            if editing.multiline {
+                let caret = line.caret_rect(editing.cursor);
+                let viewport = (clip.height - 16.0f32 * scale).max(height);
+                let prev = self.mounted[idx].scroll_y.*;
+                let dy = prev.min(caret.y).min(line.bounds().height - viewport).max(caret.bottom() - viewport).max(0.0f32);
+                self.mounted[idx].scroll_y.* = dy;
+                origin_y -= dy;
+                top = origin_y + caret.y;
+                if editing.focused and not editing.placeholder and editing.anchor != editing.cursor {
+                    let other = line.caret_rect(editing.anchor);
+                    let first = if editing.cursor < editing.anchor { caret } else { other }
+                    let last = if editing.cursor < editing.anchor { other } else { caret }
+                    var y = first.y;
+                    while y <= last.y and caret.height > 0.0f32 {
+                        let start = if y == first.y { first.x } else { 0.0f32 }
+                        let end = if y + caret.height > last.y { last.x } else { clip.width }
+                        self
+                            .text_mark(
+                                Rect.new(left + start.min(end), origin_y + y, f32_abs(end - start), caret.height),
+                                self.theme.*.selection,
+                                slot,
+                            );
+                        y += caret.height;
+                    }
+                }
+            } else if editing.focused and not editing.placeholder and editing.anchor != editing.cursor {
                 let anchor = left + line.caret_rect(editing.anchor).x;
                 self.text_mark(Rect.new(x.min(anchor), top, f32_abs(x - anchor), height), self.theme.*.selection, slot);
             }
             if line.line_count() > 0usize {
                 let baseline = (rect.center().y + px.as(f32) * 0.36f32).round();
-                let origin = Vec2.new(left, baseline - line.line_at(0usize).baseline_y);
+                let origin = Vec2.new(left, if editing.multiline { origin_y } else { baseline - line.line_at(0usize).baseline_y });
                 line.set_inks(self.mounted[idx].inks);
                 self.stream.emit_text(line, origin, ink);
             }
         }
         if editing.focused {
             self.caret_node.* = id;
+            self.ime_caret.* = Rect.new(x, top, stroke, height);
             if self.caret_visible.* {
                 self.text_mark(Rect.new(x.round(), top, stroke, height), accent, slot);
             }
         }
         self.stream.emit_pop_clip();
+    }
+
+    fn track_quad(*self, rect: Rect, radius: f32, fill: FillStyle, local: ?u32) {
+        return while rect.width <= 0.0f32 or rect.height <= 0.0f32;
+        self
+            .stream
+            .emit_quad(
+                QuadPrimitive {
+                    bounds: rect,
+                    radii: CornerRadii.uniform(radius.min(rect.width * 0.5f32).min(rect.height * 0.5f32)),
+                    fill: fill,
+                    border_width: 0.0f32,
+                    border_color: LinearColor.transparent(),
+                    flags: LayerFlags.standard(),
+                    spring_slot: local,
+                },
+            );
+    }
+
+    fn emit_wide(*self, rect: Rect, props: UiProps, style: dsl.WideTrack, adjustable: bool, local: ?u32) {
+        let track = controls.SliderTrack.wide(rect, self.direction.*);
+        let scale = self.surface_scale.*;
+        let theme = self.theme.*;
+        let backdrop = style.background match {
+            rgb? => LinearColor.from_hex(rgb, style.opacity),
+            null => theme.card.with_alpha(style.opacity),
+        }
+        let radius = props.radius.unwrap_or(14.0f32) * scale;
+        self.track_quad(rect, radius, FillStyle.solid(backdrop), local);
+        let ratio = props.progress_value;
+        let grip = track.center(ratio);
+        let width = if adjustable and style.grip {
+            -- Keep the marker under the pointer even at the endpoints.
+            let edge = track.rail.width * ratio + track.diameter;
+            edge.min(ratio * rect.width * 3.0f32)
+        } else {
+            rect.width * ratio
+        }
+        let start = if track.rtl { rect.right() - width } else { rect.x }
+        self.track_quad(Rect.new(start, rect.y, width, rect.height), radius, props.fill.unwrap_or(FillStyle.solid(theme.border)), local);
+
+        let ticks = style.ticks.min(64u8).as(usize);
+        let ink = theme.text_primary;
+        let dot = (scale * 3.0f32).min(rect.height * 0.12f32);
+        let gutter = (rect.height * 1.7f32).min(rect.width * 0.29f32);
+        for i in 1usize..ticks.max(1usize) {
+            let x = track.center(i.as(f32) / ticks.as(f32));
+            continue while x < rect.x + gutter or x > rect.right() - gutter;
+            continue while (adjustable and style.grip and f32_abs(x - grip) < dot * 2.0f32);
+            let mid = rect.y + rect.height * 0.5f32;
+            self.track_quad(Rect.new(x - dot * 0.5f32, mid - dot * 0.5f32, dot, dot), dot * 0.5f32, FillStyle.solid(ink.with_alpha(0.13f32)), local);
+        }
+        if adjustable and style.grip {
+            let line = (scale * 2.0f32).min(track.diameter);
+            let edge = (grip - rect.x).min(rect.right() - grip);
+            let over_text = edge > track.diameter * 0.82f32 and edge < gutter;
+            let height = rect.height * if over_text { 0.12f32 } else { 0.5f32 }
+            let top = rect.y + rect.height * if over_text { 0.10f32 } else { 0.25f32 }
+            self.track_quad(Rect.new(grip - line * 0.5f32, top, line, height), line * 0.5f32, FillStyle.solid(ink.with_alpha(0.74f32)), local);
+            if over_text {
+                self
+                    .track_quad(
+                        Rect.new(grip - line * 0.5f32, rect.bottom() - rect.height * 0.22f32, line, height),
+                        line * 0.5f32,
+                        FillStyle.solid(ink.with_alpha(0.74f32)),
+                        local,
+                    );
+            }
+        }
     }
 
     fn emit_subtree_commands(*self, nid: NodeId, damage: ?Rect) -> !GuiErr void {
@@ -1876,7 +2644,9 @@ impl SilverApp {
                 );
         }
 
-        if kind == UiNodeKind.progress or kind == UiNodeKind.slider {
+        if props.track is style? do {
+            self.emit_wide(rect, props, style, kind == UiNodeKind.slider, local);
+        } else if kind == UiNodeKind.progress or kind == UiNodeKind.slider {
             let slider = kind == UiNodeKind.slider;
             let track = controls.SliderTrack.new(rect, self.direction.*);
             let rail = if slider { track.rail } else { rect }
@@ -1957,6 +2727,10 @@ impl SilverApp {
                             QuadPrimitive {
                                 bounds: rect,
                                 radii: radii,
+                                backdrop: props.backdrop match {
+                                    filter? => filter.scaled(scale),
+                                    null => null,
+                                },
                                 fill: props.visual.tint match {
                                     c? => FillStyle.solid(c),
                                     null => fill,
@@ -1972,11 +2746,61 @@ impl SilverApp {
             };
         }
 
+        if self.mounted[idx].strokes is paths? do {
+            let segments = paths.as_ptr();
+            let start = Vec2.new(rect.x, rect.y);
+            self.stream.emit_push_clip(rect);
+            for i in 0usize..segments.len() {
+                let path = segments[i].*;
+                self
+                    .stream
+                    .emit_bezier(
+                        silver_draw.BezierPrimitive {
+                            a: start.add(path.a.scale(scale)),
+                            b: start.add(path.b.scale(scale)),
+                            c: start.add(path.c.scale(scale)),
+                            stroke_width: path.stroke_width * scale,
+                            color: path.color,
+                        },
+                    );
+            }
+            self.stream.emit_pop_clip();
+        }
+        let intensity = self.mounted[idx].highlight.*;
+        if intensity > 0.0f32 {
+            var flags = LayerFlags.standard();
+            flags.use_squircle = squircle;
+            let tone = t.accent.to_linear().lerp_oklab(t.text_primary, 0.36f32);
+            let edge = if radius > 0.0f32 { radius } else { t.button_radius.min(bounds.height * 0.5f32) }
+            self
+                .stream
+                .emit_quad(
+                    QuadPrimitive {
+                        bounds: rect,
+                        radii: CornerRadii.uniform(edge * scale),
+                        fill: FillStyle.solid(tone.with_alpha(0.115f32 * intensity)),
+                        border_width: 0.0f32,
+                        border_color: LinearColor.transparent(),
+                        flags: flags,
+                        spring_slot: local,
+                    },
+                );
+        }
+        if props.monochrome is source? do {
+            return error GuiErr.InvalidImage while not source
+                .valid(self.atlas.identity(), self.atlas.pinned_mask_rows().as(u64) * self.atlas.r8_width().as(u64));
+            var paint = source;
+            paint.bend *= scale;
+            self.stream.emit_luma(rect, radius * scale, paint);
+        }
+        if props.icon is icon? do {
+            self.emit_icon(icon, rect)!;
+        }
         let txt = self.mounted[idx].text.as_str();
         if props.editing is editing? do {
             self.emit_editor(nid, rect, props, editing, local)!;
         } else if txt.len() > 0usize {
-            var px = (props.font_px.as(f32) * scale).round().as(u16).max(1u16);
+            var px = device_size(props.font_px, scale).as(u16);
             let tc = props.text_color match {
                 c? => c,
                 null => t.text_primary,
@@ -1984,48 +2808,72 @@ impl SilverApp {
             let dy = props.visual.y * scale;
             let snap = props.snapped_text_dx matches _?;
             let fixed = not props.single_line and snap;
-            if snap or not props.single_line or not self.stream.reuse_line(txt, px, rect, props.text_align, dy, tc) {
-                let raster_scale = fixed.select(scale, 1.0f32);
-                let tstyle = TextStyle.new(fixed.select(props.font_px, px)).with_direction(self.direction.*);
-                let wrap = if props.single_line { 0.0f32 } else { rect.width / raster_scale }
-                var tl = self.shaper.layout_text(self.atlas, self.mounted[idx].text.as_str(), tstyle, wrap, .raster_scale = raster_scale)! {
-                    e => return error GuiErr.FontFailed(e),
-                }
-                if props.single_line and tl.bounds().width > rect.width {
-                    px = (px.as(f32) * rect.width / tl.bounds().width).as(u16).max(1u16);
-                    tl = self
-                        .shaper
-                        .layout_text(self.atlas, self.mounted[idx].text.as_str(), TextStyle.new(px).with_direction(self.direction.*), 0.0f32)! {
-                        e => return error GuiErr.FontFailed(e),
-                    }
-                }
-                let text_origin = if props.single_line {
-                    let x = rect.x + (rect.width - tl.bounds().width) * f32_clamp(props.text_align, 0.0f32, 1.0f32);
-                    let baseline = (rect.center().y - dy + px.as(f32) * 0.36f32).round();
-                    Vec2.new(x, baseline - tl.line_at(0usize).baseline_y)
-                } else if kind == UiNodeKind.button {
-                    let ox = rect.x + f32_max(0.0f32, (rect.width - tl.bounds().width) * 0.5f32);
-                    let oy = rect.y + f32_max(0.0f32, (rect.height - tl.bounds().height) * 0.5f32);
-                    Vec2.new(ox, oy)
-                } else {
-                    Vec2.new(rect.x, rect.y)
+            let raster_scale = fixed.select(scale, 1.0f32);
+            var style = TextStyle.new(fixed.select(props.font_px, px)).with_direction(self.direction.*).with_tabular_digits(props.tabular);
+            if props.single_line and props.ellipsis {
+                style = style.ellipsize(rect.width);
+            }
+            let wrap = if props.single_line { 0.0f32 } else { rect.width / raster_scale }
+            if not props.single_line and kind != UiNodeKind.button {
+                let origin = props.snapped_text_dx match {
+                    dx? => Vec2.new(rect.x.round() + dx.as(f32), rect.y),
+                    null => Vec2.new(rect.x, rect.y),
                 }
                 self
                     .stream
-                    .emit_text(
-                        tl,
-                        props.snapped_text_dx match {
-                            dx? => Vec2.new(text_origin.x.round() + dx.as(f32), text_origin.y),
-                            null => text_origin,
-                        },
-                        tc,
-                        .offset_y = props.single_line.select(dy, 0.0f32),
-                        .line = if props.single_line { self.mounted[idx].text.as_str() } else { "" },
-                        .px = props.single_line.select(px, 0u16),
-                    );
+                    .emit_shaped(self.shaper, self.atlas, txt, style, wrap, self.mounted[idx].inks, origin, tc, .raster_scale = raster_scale)! {
+                    e => return error GuiErr.FontFailed(e),
+                }
+            } else {
+                if
+                    snap
+                        or props.tabular
+                        or props.ellipsis
+                        or not props.single_line
+                        or not self.stream.reuse_line(txt, px, rect, props.text_align, dy, tc)
+                {
+                    var tl = self.shaper.layout_text(self.atlas, txt, style, wrap, .raster_scale = raster_scale)! {
+                        e => return error GuiErr.FontFailed(e),
+                    }
+                    if props.single_line and tl.bounds().width > rect.width {
+                        px = (px.as(f32) * rect.width / tl.bounds().width).as(u16).max(1u16);
+                        tl = self
+                            .shaper
+                            .layout_text(
+                                self.atlas,
+                                self.mounted[idx].text.as_str(),
+                                TextStyle.new(px).with_direction(self.direction.*).with_tabular_digits(props.tabular),
+                                0.0f32,
+                            )! {
+                            e => return error GuiErr.FontFailed(e),
+                        }
+                    }
+                    let text_origin = if props.single_line {
+                        let x = rect.x + (rect.width - tl.bounds().width) * f32_clamp(props.text_align, 0.0f32, 1.0f32);
+                        let baseline = (rect.center().y - dy + px.as(f32) * 0.36f32).round();
+                        Vec2.new(x, baseline - tl.line_at(0usize).baseline_y)
+                    } else {
+                        let ox = rect.x + f32_max(0.0f32, (rect.width - tl.bounds().width) * 0.5f32);
+                        let oy = rect.y + f32_max(0.0f32, (rect.height - tl.bounds().height) * 0.5f32);
+                        Vec2.new(ox, oy)
+                    }
+                    self
+                        .stream
+                        .emit_text(
+                            tl,
+                            props.snapped_text_dx match {
+                                dx? => Vec2.new(text_origin.x.round() + dx.as(f32), text_origin.y),
+                                null => text_origin,
+                            },
+                            tc,
+                            .offset_y = props.single_line.select(dy, 0.0f32),
+                            .line = if props.single_line and not props.tabular and not props.ellipsis { self.mounted[idx].text.as_str() } else { "" },
+                            .px = props.single_line.select(px, 0u16),
+                        );
+                }
+                let run = self.stream.text_count() - 1usize;
+                self.stream.text_run_at(run).set_inks(self.mounted[idx].inks);
             }
-            let run = self.stream.text_count() - 1usize;
-            self.stream.text_run_at(run).set_inks(self.mounted[idx].inks);
         }
 
         if props.clip_children {
@@ -2043,6 +2891,24 @@ impl SilverApp {
         }
         if props.clip_children {
             self.stream.emit_pop_clip();
+        }
+        if self.keyboard_focus.* and self.focused.*.contains(nid) {
+            var ring = LayerFlags.standard();
+            ring.has_border = true;
+            let ink = style.linear_rgb(t.colors().accent);
+            self
+                .stream
+                .emit_quad(
+                    QuadPrimitive {
+                        bounds: rect,
+                        radii: radii,
+                        fill: FillStyle.solid(ink.with_alpha(0.0f32)),
+                        border_width: 2.0f32 * scale,
+                        border_color: ink,
+                        flags: ring,
+                        spring_slot: null,
+                    },
+                );
         }
         if self.raster.gpu.* {
             if not (props.spring_slot matches null) {
@@ -2096,7 +2962,12 @@ impl SilverApp {
 
     fn slider_key(*self, tag: u32, key: silver_window.native.DesktopKey) -> ?f32 {
         let id? = self.focused_slider(tag) else { return null; }
-        controls.adjust(self.mounted[id.index()].props.progress_value.*, key, self.direction.*)
+        let props = self.mounted[id.index()].props.*;
+        let step = props.track match {
+            t? => t.key_step,
+            null => 0.01f32,
+        }
+        controls.adjust(props.progress_value, key, self.direction.*, .key_step = step)
     }
 
     -- During capture the pointer can leave the control. Unproject the whole
@@ -2113,6 +2984,9 @@ impl SilverApp {
     fn slider_at(*self, tag: u32, point: Vec2) -> ?f32 {
         let id? = self.focused_slider(tag) else { return null; }
         let (rect, pos)? = self.local_point(id, point) else { return null; }
+        if self.mounted[id.index()].props.track.* matches _? {
+            return controls.SliderTrack.wide(rect, self.direction.*).at(pos.x);
+        }
         controls.SliderTrack.new(rect, self.direction.*).at(pos.x)
     }
 
@@ -2165,6 +3039,10 @@ impl SilverApp {
             r? => r,
             null => return null,
         }
+        if self.mounted[root.index()].props.overlay.* matches .passive? {
+            let base? = self.scene.first_child(root) else { return null; }
+            return self.scene.hit_test(base, point);
+        }
         if self.raster.gpu.* and self.stream.spring_count() > 0usize { self.hit_presented(root, point) } else { self.scene.hit_test(root, point) }
     }
 
@@ -2209,6 +3087,8 @@ impl SilverApp {
 
     pub fn hit_test_tag(*self, point: Vec2) -> ?u32 {
         let hit? = self.hit_node(point) else { return null; }
+        let root? = self.root_node.* else { return null; }
+        return null while not self.enabled_in(hit, root);
         var node = hit;
         while node.index() < self.mounted.len() {
             if self.mounted[node.index()].props.*.tag is tag? do {

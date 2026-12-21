@@ -563,7 +563,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<allocator>(SerializeErr, to_yaml_string_alloc<.A = A, .allocator = allocator>(value, indent, max_depth))
+    deliver_domain_alloc<allocator>(SerializeErr, to_yaml_string_alloc<.A = A, .alloc = allocator>(value, indent, max_depth))
 }
 
 fn from_yaml_str_alloc(comptime T: Type, input: str, options: YamlOptions) -> ![AllocErr, DeserializeErr] T

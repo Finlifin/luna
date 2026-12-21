@@ -44,9 +44,48 @@ pub enum DesktopKey {
     unknown,
 }
 
-derive Clone, Copy, Eq, Debug for DesktopKey;
+derive Clone, Copy, Debug for DesktopKey;
+
+impl Eq for DesktopKey {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .char(a) => {
+                let .char(b) = other.* else { return false; }
+                a == b
+            },
+            .fn_key(a) => {
+                let .fn_key(b) = other.* else { return false; }
+                a == b
+            },
+            _ => meta.enums.enum_variant_index(self) == meta.enums.enum_variant_index(other),
+        }
+    }
+}
 
 impl DesktopKey {
+    pub pure fn to_xkb(self) -> i32 {
+        self match {
+            .enter => 0xff0di32,
+            .backspace => 0xff08i32,
+            .tab => 0xff09i32,
+            .escape => 0xff1bi32,
+            .delete => 0xffffi32,
+            .up => 0xff52i32,
+            .down => 0xff54i32,
+            .left => 0xff51i32,
+            .right => 0xff53i32,
+            .home => 0xff50i32,
+            .end => 0xff57i32,
+            .page_up => 0xff55i32,
+            .page_down => 0xff56i32,
+            .fn_key(n) => if n >= 1u8 and n <= 12u8 { 0xffbdi32 + n.as(i32) } else { 0i32 },
+            .char(n) => if n >= 32u8 and n <= 126u8 { n.as(i32) } else { 0i32 },
+            .unknown => 0i32,
+        }
+    }
+
     pub pure fn from_xkb(sym: i32) -> Self =
         when {
             sym == 0xFF0Di32 => DesktopKey.enter,
@@ -78,6 +117,15 @@ pub enum DesktopErr {
 
 derive Clone, Copy, Eq, Debug for DesktopErr;
 
+pub enum FileDialog {
+    open,
+    save,
+    multiple,
+    folder,
+}
+
+derive Clone, Copy, Eq for FileDialog;
+
 pub enum DesktopEvent {
     quit,
     backend_failed,
@@ -90,6 +138,14 @@ pub enum DesktopEvent {
     mouse_up(i32, i32, u8),
     mouse_wheel(i32),
     focus_lost,
+    clipboard_ready(u32, bool),
+    open_file(String),
+    save_file(String),
+    accessible_action(u32, u32),
+    drop_text(i32, i32, String),
+    drag_done(bool),
+    file_cancelled,
+    file_failed,
     preedit(String, i32, i32),
     delete_surrounding(u32, u32),
 }
@@ -113,8 +169,16 @@ const Native: Type = DynamicLink {
     sw_caption_present: fn(usize, usize, u32, u32) -> i32,
     sw_close: fn(usize) -> void,
     sw_title: fn(usize, usize) -> void,
+    sw_menu_item: fn(usize, usize, i32, i32) -> i32,
     sw_copy: fn(usize, usize) -> i32,
     sw_paste: fn(usize) -> usize,
+    sw_drag: fn(usize, usize, i32) -> i32,
+    sw_accept_text: fn(usize, i32) -> void,
+    sw_accept_files: fn(usize, i32) -> void,
+    sw_request_paste: fn(usize) -> i32,
+    sw_caret: fn(usize, i32, i32, i32) -> void,
+    sw_surrounding: fn(usize, usize, u32, u32, i32) -> void,
+    sw_event_text: fn(usize) -> usize,
     sw_width: fn(usize) -> u32,
     sw_height: fn(usize) -> u32,
     sw_scale: fn(usize) -> u32,
@@ -127,6 +191,13 @@ const Native: Type = DynamicLink {
     sw_refresh: fn(usize) -> u64,
     sw_motion_ns: fn(usize) -> u64,
     sw_now: fn() -> u64,
+    sw_accessibility: fn(usize, i32) -> i32,
+    sw_access_begin: fn(usize) -> i32,
+    sw_access_node: fn(usize, u32, u32, u32, u32, u32, i32, i32, i32, i32, usize) -> void,
+    sw_access_end: fn(usize) -> void,
+    sw_parent: fn(usize, usize, i32) -> i32,
+    sw_wait_many: fn(usize, usize, i32) -> void,
+    sw_choose: fn(usize, usize, i32, usize) -> i32,
     sw_wait: fn(usize, i32) -> void,
     sw_poll: fn(usize, usize) -> i32,
 } match {
@@ -256,8 +327,35 @@ fn open_handle(api: *Native, title: str, width: u32, height: u32, decoration: Wi
     }
 }
 
+-- Bound both the UTF-8 copy and the offset conversion before entering C.
+fn ime_window(value: str, cursor: usize) -> Tuple<usize, usize> {
+    let n = value.byte_length().as(usize);
+    let caret = cursor.min(n);
+    var start = caret.saturating_sub(2000usize);
+    while start < caret and not value.is_char_boundary(start.as(u64)) {
+        start += 1usize;
+    }
+    var end = start + (n - start).min(4000usize);
+    while end > start and not value.is_char_boundary(end.as(u64)) {
+        end -= 1usize;
+    }
+    (start, end)
+}
+
+test ime_window_is_bounded_at_character_boundaries {
+    var text = String.new();
+    for _ in 0usize..2000usize {
+        text.push_str("字");
+    }
+    let (start, end) = ime_window(text.as_str(), 3000usize);
+    assert(start == 1002usize and end == 5001usize);
+    assert(text.as_str().slice(start.as(u64), end.as(u64)) matches _?);
+    let (a, b) = ime_window(text.as_str(), 6000usize);
+    assert(a == 4002usize and b == 6000usize);
+}
+
 impl DesktopWindow {
-    pub fn open(title: str, width: u32, height: u32, .decoration: WindowDecoration = .system) -> !DesktopErr Self {
+    pub fn open(title: str, width: u32, height: u32, .decoration: WindowDecoration = .client) -> !DesktopErr Self {
         -- On Linux the dynamic loader resolves $ORIGIN against the executable.
         -- A packaged window library takes precedence over a system installation.
         var lib = Native.instantiate("\$ORIGIN/libsilver_window.so")! {
@@ -373,11 +471,97 @@ impl DesktopWindow {
 
     pub fn dpi_scale(*self) -> f32 = unsafe { self.lib.sw_scale(self.handle.*) }.as(f32) / 120.0f32;
 
+    pub fn wait_many(windows: Slice<DesktopWindow>, .timeout_ms: i32 = -1i32) {
+        if windows.len() == 0usize {
+            return;
+        }
+        var raw_windows = Vec<usize>.new();
+        for i in 0usize..windows.len() {
+            raw_windows.push(windows[i].handle.*);
+        }
+        unsafe {
+            windows[0usize].lib.sw_wait_many(raw_windows.as_addr(), raw_windows.len(), timeout_ms);
+        }
+    }
+
+    pub fn accessibility(*self, enable: bool) -> bool {
+        unsafe { self.lib.sw_accessibility(self.handle.*, enable.select(1i32, 0i32)) } != 0i32
+    }
+
+    pub fn access_begin(*self) -> bool = unsafe { self.lib.sw_access_begin(self.handle.*) } != 0i32;
+
+    pub fn access_end(*self) {
+        unsafe {
+            self.lib.sw_access_end(self.handle.*);
+        }
+    }
+
+    pub fn access_node(*self, id: u32, parent: u32, role: u32, tag: u32, flags: u32, x: i32, y: i32, width: i32, height: i32, name: str) {
+        let api = self.lib;
+        let h = self.handle.*;
+        let _ =
+            with_cstr(
+                name,
+                |p|
+                    unsafe {
+                        api.sw_access_node(h, id, parent, role, tag, flags, x, y, width, height, p.addr());
+                    },
+            );
+    }
+
+    pub fn set_parent(*self, parent: ?*DesktopWindow, .modal: bool = false) -> bool {
+        let h = parent match {
+            p? => p.handle.*,
+            null => 0usize,
+        }
+        unsafe { self.lib.sw_parent(self.handle.*, h, modal.select(1i32, 0i32)) } != 0i32
+    }
+
+    pub fn choose_file(*self, mode: FileDialog, title: str, .pattern: str = "") -> bool {
+        let api = self.lib;
+        let h = self.handle.*;
+        let kind = mode match {
+            .open => 0i32,
+            .save => 1i32,
+            .multiple => 2i32,
+            .folder => 3i32,
+        }
+        let ok = with_cstr(
+            title,
+            |p| {
+                let name = unsafe { p.addr() }
+                with_cstr(pattern, |q| unsafe { api.sw_choose(h, name, kind, q.addr()) })! {
+                    _ => 0i32,
+                }
+            },
+        )! {
+            _ => return false,
+        }
+        ok != 0i32
+    }
+
     pub fn set_title(*self, title: str) {
         let api = self.lib;
         let h = self.handle.*;
         let _ = with_cstr(title, |p| unsafe { api.sw_title(h, p.addr()) });
     }
+
+    -- Unregistered windows continue to receive ordinary right clicks.
+    fn menu_item(*self, label: str, sym: i32, mods: i32) -> bool {
+        let api = self.lib;
+        let h = self.handle.*;
+        let ok = with_cstr(label, |p| unsafe { api.sw_menu_item(h, p.addr(), sym, mods) })! {
+            _ => return false,
+        }
+        ok != 0i32
+    }
+
+    pub fn menu_key(*self, label: str, key: DesktopKey, .ctrl: bool = false, .shift: bool = false, .alt: bool = false) -> bool {
+        let mods = shift.select(1i32, 0i32) + ctrl.select(2i32, 0i32) + alt.select(4i32, 0i32);
+        self.menu_item(label, key.to_xkb(), mods)
+    }
+
+    pub fn menu_text(*self, label: str, ch: char) -> bool = self.menu_item(label, ch.as(i32), -1i32);
 
     pub fn set_clipboard(*self, text: str) -> bool {
         let api = self.lib;
@@ -387,6 +571,60 @@ impl DesktopWindow {
         }
         ok != 0i32
     }
+
+    pub fn caret(*self, x: i32, y: i32, height: i32) {
+        unsafe {
+            self.lib.sw_caret(self.handle.*, x, y, height);
+        }
+    }
+
+    pub fn surrounding(*self, value: str, cursor: usize, anchor: usize, .password: bool = false) {
+        let api = self.lib;
+        let h = self.handle.*;
+        let (lo, hi) = if password { (0usize, 0usize) } else { ime_window(value, cursor) }
+        let slice? = value.slice(lo.as(u64), hi.as(u64)) else { return; }
+        let pos = cursor.min(hi).saturating_sub(lo);
+        let other = if anchor >= lo and anchor <= hi { anchor - lo } else { pos }
+        let _ =
+            with_cstr(
+                slice,
+                |p|
+                    unsafe {
+                        api.sw_surrounding(h, p.addr(), pos.as(u32), other.as(u32), password.select(1i32, 0i32));
+                    },
+            );
+    }
+
+    pub fn accept_text(*self, enabled: bool) {
+        unsafe {
+            self.lib.sw_accept_text(self.handle.*, enabled.select(1i32, 0i32));
+        }
+    }
+
+    -- Only valid during an active primary-button grab in the client area.
+    pub fn start_drag(*self, content: str, .file: bool = false) -> bool {
+        let api = self.lib;
+        let h = self.handle.*;
+        let ok = with_cstr(content, |p| unsafe { api.sw_drag(h, p.addr(), file.select(1i32, 0i32)) })! {
+            _ => return false,
+        }
+        ok != 0i32
+    }
+
+    pub fn accept_files(*self, enabled: bool) {
+        unsafe {
+            self.lib.sw_accept_files(self.handle.*, enabled.select(1i32, 0i32));
+        }
+    }
+
+    -- A successful request yields a clipboard_ready event. Take the text
+    -- before polling again. A read error is distinct from empty content.
+    pub fn request_paste(*self) -> ?u32 {
+        let id = unsafe { self.lib.sw_request_paste(self.handle.*) }
+        if id > 0i32 { id.as(u32) } else { null }
+    }
+
+    pub fn event_text(*self) -> String = read_string(unsafe { self.lib.sw_event_text(self.handle.*) });
 
     pub fn get_clipboard(*self) -> String = read_string(unsafe { self.lib.sw_paste(self.handle.*) });
 
@@ -466,6 +704,14 @@ impl DesktopWindow {
         kind match {
             1 => return DesktopEvent.quit,
             12 => return DesktopEvent.backend_failed,
+            13 => return DesktopEvent.clipboard_ready(y.as(u32), x != 0i32),
+            14 => return DesktopEvent.open_file(read_string(addr)),
+            15 => return DesktopEvent.file_cancelled,
+            16 => return DesktopEvent.file_failed,
+            17 => return DesktopEvent.save_file(read_string(addr)),
+            18 => return DesktopEvent.accessible_action(x.as(u32), y.as(u32)),
+            19 => return DesktopEvent.drop_text(x, y, read_string(addr)),
+            20 => return DesktopEvent.drag_done(x != 0i32),
             2 => return DesktopEvent.resized(x.as(u32), y.as(u32)),
             3 => return DesktopEvent.key_down(DesktopKey.from_xkb(x), KeyMod.from_xkb(y.as(u16))),
             4 => return DesktopEvent.text_input(read_string(addr)),

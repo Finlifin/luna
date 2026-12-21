@@ -1,7 +1,7 @@
 # Issue 0073: `type_may_carry_view` Hardcodes Only `"Slice"` and Ignores `AsCell`/Reachability-Annotated Views — `ArcRef<T>` and `CStr` Escape Dropped Owners for 100% Safe Heap UAF
 
 - **Severity**: Critical (Sev-0 Memory Safety)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs` (`type_may_carry_view_inner` `L8315–8358`, `type_can_hold_pointer_or_view_inner` `L9261–9310`, `verify_return_deps` `L2490`)
   - `library/std/ffi/c_str.fl` (`CStr` `L28–59`: missing `impl AsCell` and missing `&bytes` reachability annotation on `from_bytes_with_nul`)

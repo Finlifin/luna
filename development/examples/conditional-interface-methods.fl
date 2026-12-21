@@ -1,5 +1,5 @@
 trait Source {
-    assoc Item: .Type'builtin;
+    assoc Item: Type;
 }
 
 trait Service {
@@ -25,7 +25,7 @@ impl Service for bool {
 }
 
 impl Source for 'x''type {
-    assoc Item: .Type'builtin = 'x''type;
+    assoc Item: Type = 'x''type;
 }
 
 impl Service for 'x''type {

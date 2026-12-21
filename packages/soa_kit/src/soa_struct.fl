@@ -26,6 +26,7 @@ where
     raw_cap: usize,
 }
 
+^attrs.compilation.inline_always
 fn non_null_to_opt_ptr(data: ?NonNull<u8>) -> ?*u8 {
     data match {
         nn? => unsafe { nn.as_ptr() },
@@ -86,10 +87,12 @@ where
         self.data.*
     }
 
+    ^attrs.compilation.inline_always
     pub fn new() -> Self {
         SoaVec<T, .A = A, .allocator = alloc> { data: null, raw_len: 0usize, raw_cap: 0usize }
     }
 
+    ^attrs.compilation.inline_always
     pub fn field_count() -> usize {
         T.soa_field_count()
     }
@@ -108,10 +111,13 @@ where
         deliver_alloc<alloc>(Self.try_with_capacity(capacity))
     }
 
+    ^attrs.compilation.inline_always
     pub fn len(*self) -> usize = self.raw_len.*;
 
+    ^attrs.compilation.inline_always
     pub fn is_empty(*self) -> bool = self.raw_len.* == 0usize;
 
+    ^attrs.compilation.inline_always
     pub fn capacity(*self) -> usize {
         if T.soa_is_all_zst() {
             return builtin.mem.usize_max();
@@ -119,6 +125,7 @@ where
         self.raw_cap.*
     }
 
+    ^attrs.compilation.inline_always
     fn data_ptr(*self) -> ?*u8 {
         non_null_to_opt_ptr(self.data.*)
     }
@@ -177,7 +184,11 @@ where
 
     pub fn push_raw(*self, value: T) -> !AllocErr void {
         let len = self.raw_len.*;
-        self.try_reserve(1usize)!;
+        if T.soa_is_all_zst() {
+            return error AllocErr.InvalidLayout while len == usize.MAX;
+        } else if len >= self.raw_cap.* {
+            self.try_reserve(1usize)!;
+        }
         T.soa_scatter_row(self.data_ptr(), self.raw_cap.*, len, value);
         self.raw_len.* = len + 1usize;
     }
@@ -243,10 +254,12 @@ where
 
     pub fn clear(*self) = self.truncate(0usize);
 
+    ^attrs.compilation.inline_always
     fn col_offset_for(*self, name: str) -> usize {
         T.soa_col_offset_by_name(self.raw_cap.*, name)
     }
 
+    ^attrs.compilation.inline_always
     pub fn col_base_ptr(*self, comptime field: Symbol) -> &self.buffer() *meta.structs.FieldType(T, field)
     where
         requires Type.predicates.has_field(T, field),
@@ -255,6 +268,7 @@ where
         layout_col_base_ptr<meta.structs.FieldType(T, field)>(self.data_ptr(), off)
     }
 
+    ^attrs.compilation.inline_always
     pub fn col(*self, comptime field: Symbol) -> &self.buffer() Slice<meta.structs.FieldType(T, field)>
     where
         requires Type.predicates.has_field(T, field),
@@ -263,6 +277,7 @@ where
         col_slice_at<meta.structs.FieldType(T, field)>(self.data_ptr(), off, self.raw_len.*)
     }
 
+    ^attrs.compilation.inline_always
     pub fn col_ptr(*self, comptime field: Symbol, index: usize) -> &self.buffer() ?*meta.structs.FieldType(T, field)
     where
         requires Type.predicates.has_field(T, field),
@@ -272,6 +287,7 @@ where
         col_ptr_at<meta.structs.FieldType(T, field)>(self.data_ptr(), off, index)
     }
 
+    ^attrs.compilation.inline_always
     pub fn col_set(*self, comptime field: Symbol, index: usize, value: meta.structs.FieldType(T, field)) -> bool
     where
         requires Type.predicates.has_field(T, field),
@@ -285,6 +301,7 @@ where
         true
     }
 
+    ^attrs.compilation.inline_always
     pub fn col_get(*self, comptime field: Symbol, index: usize) -> ?meta.structs.FieldType(T, field)
     where
         requires Type.predicates.has_field(T, field),
@@ -303,13 +320,16 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    ^attrs.compilation.inline_always
     pub fn get(*self, index: usize) -> ?T {
         return null while index >= self.raw_len.*;
         T.soa_gather_row(non_null_to_opt_ptr(self.data.*), self.raw_cap.*, index)
     }
 
+    ^attrs.compilation.inline_always
     pub fn first(*self) -> ?T = self.get(0usize);
 
+    ^attrs.compilation.inline_always
     pub fn last(*self) -> ?T {
         let len = self.raw_len.*;
         return null while len == 0usize;

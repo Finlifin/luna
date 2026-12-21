@@ -1,14 +1,5 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Int = .Integer'builtin;
-typealias Byte = .u8'builtin;
+typealias Int = Integer;
+typealias Byte = u8;
 typealias Char = 'a''type;
 
 comptime fn classify(value: Int) -> Int {
@@ -83,7 +74,7 @@ comptime fn to_inclusive(value: Int) -> bool {
     }
 }
 
-comptime fn signed(value: .i8'builtin, low: .i8'builtin, high: .i8'builtin) -> bool {
+comptime fn signed(value: i8, low: i8, high: i8) -> bool {
     value match {
         'low..='high => true,
         _ => false,

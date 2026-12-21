@@ -2106,11 +2106,13 @@ fn extract_expanded_top_item(
         NodeKind::ImplDef
         | NodeKind::NamedImplDef
         | NodeKind::ImplTraitDef
+        | NodeKind::NegImplTraitDef
         | NodeKind::NamedImplTraitDef => "impl",
         NodeKind::TypealiasDef => "typealias",
         NodeKind::NewtypeDef => "newtype",
         NodeKind::ConstDef => "const",
         NodeKind::StaticDef => "static",
+        NodeKind::StaticVarDef => "static var",
         NodeKind::ModuleDef | NodeKind::ModStatement => "module",
         NodeKind::AlgebraicEffect | NodeKind::EffectEnumDef => "effect",
         NodeKind::DeriveDef | NodeKind::NamedDeriveDef => "derive",

@@ -70,7 +70,7 @@ where
 {
     fn flags(*self, frame: Frame) -> !AllocErr u16 {
         let ast = self.ast.*;
-        if frame.tag == AstTag.expr_ty_fn or frame.decl.is_some() {
+        if frame.tag == AstTag.expr_ty_fn or frame.tag == AstTag.expr_ty_ctx_expr or frame.decl.is_some() {
             return ast.fn_modifiers(frame.node).to_u16();
         }
 

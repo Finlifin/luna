@@ -16,8 +16,8 @@ use std.prelude.*;
 use val.ComptimeVal;
 
 fn evaluate(
-    pool: *SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *SemanticPool,
+    body: *BodyIr,
     session: *MetaSession,
     compiled: bool,
     .allow: bool = false,
@@ -37,7 +37,7 @@ fn evaluate(
     }
 }
 
-fn call(b: *BodyIrBuilder<>, op: IntrinsicOperation, args: Slice<ExprId>, result: TermId) -> ExprId {
+fn call(b: *BodyIrBuilder, op: IntrinsicOperation, args: Slice<ExprId>, result: TermId) -> ExprId {
     var fields = Vec<BodyOperand>.new();
     fields.push(.decl(DeclId.new(3u32).unwrap()));
     fields.push(.word(0u32));
@@ -48,7 +48,7 @@ fn call(b: *BodyIrBuilder<>, op: IntrinsicOperation, args: Slice<ExprId>, result
     b.packet_expr(RawOp.intrinsic_op, .word(op.code()), fields.as_slice(), ty(result)).unwrap()
 }
 
-fn snapshot(pool: *SemanticPool<>) -> MetaSession {
+fn snapshot(pool: *SemanticPool) -> MetaSession {
     var params = Vec<IirParameter>.new();
     params.push(IirParameter { name: SymId.new(5u32).unwrap(), type_name: SymId.new(6u32).unwrap() });
     let function = FrozenFunction {
@@ -75,7 +75,7 @@ test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
             .iir_func_param_types,
         ];
     let expected = [0u32, 1u32, 2u32, 4u32, 17u32, 3u32, 5u32, 6u32];
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var active = snapshot(pool.ref);
     var other = snapshot(pool.ref);
     for j in 0usize..ops.len() {
@@ -114,7 +114,7 @@ test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
     }
 }
 
-fn artifact(serial: u64, fail: bool) -> BodyIr<> {
+fn artifact(serial: u64, fail: bool) -> BodyIr {
     var b = builder();
     let handle = b.push_expr(RawOp.lit_u64, serial, ty(TermId.ty_usize));
     let k = b.push_expr(RawOp.lit_str, 7u64, ty(TermId.ty_str));
@@ -131,7 +131,7 @@ fn artifact(serial: u64, fail: bool) -> BodyIr<> {
 }
 
 test staged_artifact_needs_permission_and_successful_evaluation {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     for i in 0usize..2usize {
         var active = snapshot(pool.ref);
         let good = artifact(active.id(), false);
@@ -158,7 +158,7 @@ test staged_artifact_needs_permission_and_successful_evaluation {
 }
 
 test checked_fragments_preserve_unbound_ports_and_isolate_substitutions {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let name = SymId.new(4u32).unwrap();
     let t = TermId.ty_bool;
     let layout = [t.raw_u32(), 1u32, name.raw_u32(), t.raw_u32()];
@@ -205,7 +205,7 @@ test checked_fragments_preserve_unbound_ports_and_isolate_substitutions {
 }
 
 test pattern_constant_checks_session_shape_and_integer_range {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let optional = pool.alloc_term(RawTermTag.optional, TermId.ty_u8.raw_u32());
     var session = MetaSession.pattern(pool.ref);
     var wrong = MetaSession.pattern(pool.ref);
@@ -237,7 +237,7 @@ test pattern_constant_checks_session_shape_and_integer_range {
     }
 }
 
-fn command_body(serial: u64, allowed: bool, args: TermId) -> BodyIr<> {
+fn command_body(serial: u64, allowed: bool, args: TermId) -> BodyIr {
     var b = builder();
     let handle = b.push_expr(RawOp.lit_u64, serial, ty(TermId.ty_usize));
     let name = b.push_expr(RawOp.lit_str, 7u64, ty(TermId.ty_str));
@@ -266,9 +266,9 @@ fn grant(op: engine.ComptimeSideEffect, reply: TermId) -> !ComptimeErr ComptimeV
 }
 
 fn run_host(
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     session: *MetaSession,
-    body: *BodyIr<>,
+    body: *BodyIr,
     tier: usize,
     reply: TermId,
 ) -> !ComptimeErr TermId {
@@ -288,7 +288,7 @@ fn run_host(
 }
 
 test tool_access_requires_both_current_snapshot_and_permission {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var active = snapshot(pool.ref);
     var other = snapshot(pool.ref);
     let header = TermId.ty_object.raw_u32();

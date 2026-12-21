@@ -30,7 +30,7 @@ fn event_span(origin: DiagSpan, fallback: DiagSpan, rel: ItemRelSpan) -> DiagSpa
     DiagSpan.new(origin.file, start, len)
 }
 
-fn event_diag(fc: *Fcu<>, row: Event, site: DiagSpan) -> CompilerDiag<> {
+fn event_diag(fc: *Fcu, row: Event, site: DiagSpan) -> CompilerDiag {
     let message = fc.strings.get(row.msg).unwrap_or("comptime diagnostic");
     let pos = if fc.decls.source(row.owner) is src? do {
         event_span(DiagSpan.new(src.file, src.byte_origin, 0u32), site, row.span)
@@ -38,7 +38,7 @@ fn event_diag(fc: *Fcu<>, row: Event, site: DiagSpan) -> CompilerDiag<> {
         site
     }
     let code = if row.warn { DiagCode.USER_MESSAGE } else { luna_base.diag_codes.E2501 }
-    var diag = CompilerDiag<>.new(code, if row.warn { .warning } else { .error_sev }, pos, message);
+    var diag = CompilerDiag.new(code, if row.warn { .warning } else { .error_sev }, pos, message);
     if site.file != pos.file or site.start != pos.start {
         diagnostics.label(diag.ref, site, "evaluated at compile time here");
     }
@@ -71,7 +71,7 @@ fn send(
     let value = outcome! {
         e => {
             let reason = failure_code(e, code);
-            var diag = CompilerDiag<>.new(reason, .error_sev, span, failure(e));
+            var diag = CompilerDiag.new(reason, .error_sev, span, failure(e));
             diagnostics.label(diag.ref, origin, "evaluation started in this declaration");
             emit_diag(diag)#;
             return error ElabErr.ComptimeFailed;
@@ -83,8 +83,8 @@ fn send(
 }
 
 fn publish(
-    fc: *Fcu<>,
-    unit: *UnitElab<>,
+    fc: *Fcu,
+    unit: *UnitElab,
     keys: *Vec<SynthDefinition>,
     origin: DiagSpan,
 ) -> #emit_diag !ElabErr void {
@@ -92,14 +92,15 @@ fn publish(
 }
 
 fn publish_result(
-    fc: *Fcu<>,
-    unit: *UnitElab<>,
+    fc: *Fcu,
+    unit: *UnitElab,
     keys: *Vec<SynthDefinition>,
     origin: DiagSpan,
     result: TermId,
     generated: ?SynthDefinition,
     caller: ?DeclId,
     next_site: ?*u32,
+    .site_map: ?*Vec<Tuple<u32, TermId>> = null,
 ) -> #emit_diag !ElabErr TermId {
     let first = keys.len();
     var site = if next_site is counter? do { counter.* } else { first.as(u32) }
@@ -116,11 +117,29 @@ fn publish_result(
     }
     synth_methods.validate(fc, keys.as_slice(), origin)#!;
 
-    let value = if generated is def? do {
+    var snapshot = Vec<SynthDefinition>.new();
+    for j in 0usize..keys.len() {
+        snapshot.push(keys[j].*);
+    }
+
+    var value = result;
+    var returned_idx: ?usize = null;
+    if generated is def? do {
         let i = def.key.site_seq.as(usize);
         return error ElabErr.FreezeFailed while def.packet != result or unit.staged.definition(i) != def;
+        returned_idx = i;
+    }
 
-        let descriptor = def.structure(fc.pool).ok_or(ElabErr.FreezeFailed)!;
+    var published_any = false;
+    var materialized_generated = returned_idx.is_none();
+    for i in 0usize..unit.staged.len() {
+        let def = snapshot[first + i].*;
+        continue while def.key.kind != .structure;
+        let is_target = returned_idx == i;
+        let descriptor? = def.structure(fc.pool) else {
+            return error ElabErr.FreezeFailed while is_target;
+            continue;
+        }
         var offsets = Vec<u64>.new();
         let layout = if descriptor.alignment == 0u32 {
             null
@@ -130,20 +149,30 @@ fn publish_result(
                 .ok_or(ElabErr.FreezeFailed)!
         }
 
-        fc
-            .decls
-            .publish_structure(
-                fc.pool,
-                keys.as_slice(),
-                first + i,
-                .layout = layout,
-                .offsets = offsets.as_slice(),
-            )
-            .ok_or(ElabErr.FreezeFailed)!
-    } else {
-        return error ElabErr.FreezeFailed while not keys.is_empty()
-            and not fc.decls.publish_definitions(keys.as_slice());
-        result
+        let materialized =
+            fc
+                .decls
+                .publish_structure(
+                    fc.pool,
+                    snapshot.as_slice(),
+                    first + i,
+                    .layout = layout,
+                    .offsets = offsets.as_slice(),
+                )
+                .ok_or(ElabErr.FreezeFailed)!;
+        if site_map is map? do {
+            map.push((i.as(u32), materialized));
+        }
+        published_any = true;
+        if is_target {
+            value = materialized;
+            materialized_generated = true;
+        }
+    }
+    return error ElabErr.FreezeFailed while not materialized_generated;
+    if not published_any {
+        return error ElabErr.FreezeFailed while not snapshot.is_empty()
+            and not fc.decls.publish_definitions(snapshot.as_slice());
     }
 
     if next_site is counter? do {
@@ -155,7 +184,7 @@ fn publish_result(
 -- Nested source calls cannot deliver diagnostics while the VM host is
 -- suspended. Forward them at the outer handler, preserving their source
 -- positions and replacing the VM's generic HostFailed on a source error.
-fn flush_source_diags(unit: *UnitElab<>) -> #emit_diag !ElabErr void {
+fn flush_source_diags(unit: *UnitElab) -> #emit_diag !ElabErr void {
     var failed = false;
     unit.deferred_diags.reverse();
     while unit.deferred_diags.pop() is d? do {
@@ -167,7 +196,7 @@ fn flush_source_diags(unit: *UnitElab<>) -> #emit_diag !ElabErr void {
 
 pub fn eval_frozen(
     pt: *PerThread<fc>,
-    body: *BodyIr<>,
+    body: *BodyIr,
     args: Slice<TermId>,
     budget: *VmBudget,
     .memo: ?*ComptimeMemo = null,
@@ -184,16 +213,38 @@ where
             and kill(pt.scratch(), memo'cell, .heap, .external)
             and system(),
 {
-    var unit = UnitElab<>.new(body.owner.*);
+    var unit = UnitElab.new(body.owner.*);
+    var scoped_input = input;
+    if scoped_input is s? do {
+        var copy = s;
+        copy.synth_decls = fc.decls;
+        scoped_input = copy;
+    }
     let origin = initial_span(fc, body.owner.*);
-    let span = body_span(input, body.owner.*, origin);
+    let span = body_span(scoped_input, body.owner.*, origin);
     var events = Vec<Event>.new();
     var generated: ?SynthDefinition = null;
-    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, input, generated.ref);
+    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, scoped_input, generated.ref);
     flush_source_diags(unit.ref)#!;
     let result = send<fc>(events.ref, origin, span, outcome)#!;
     var keys = Vec<SynthDefinition>.new();
-    publish_result(fc, unit.ref, keys.ref, origin, result, generated, caller, next_site)#
+    var site_map = Vec<Tuple<u32, TermId>>.new();
+    let value =
+        publish_result(
+            fc,
+            unit.ref,
+            keys.ref,
+            origin,
+            result,
+            generated,
+            caller,
+            next_site,
+            .site_map = site_map.ref,
+        )#!;
+    if scoped_input is scope? do {
+        synth_methods.materialize_impls<fc>(pt, scope, keys.as_slice(), site_map.as_slice(), origin)#!;
+    }
+    value
 }
 
 fn builtin_kind(symbol: str) -> ?NominalKind {
@@ -201,6 +252,7 @@ fn builtin_kind(symbol: str) -> ?NominalKind {
         "Array" => .array,
         "Tuple" => .product,
         "SimdStorage" => .vector,
+        "MaybeUninitStorage" or "ManuallyDropStorage" => .shared_storage,
         _ => null,
     }
 }
@@ -208,7 +260,7 @@ fn builtin_kind(symbol: str) -> ?NominalKind {
 -- A binding to a compiler-supplied function has a declaration and a
 -- signature, but no executable initializer. Resolve the compiler symbol
 -- at its defining take-view, never through the public declaration name.
-fn builtin_value(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirNodeId) -> !ElabErr TermId {
+fn builtin_value(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNodeId) -> !ElabErr TermId {
     let key = input.hir.child(node, 0usize).ok_or(ElabErr.InvalidDeclaration)!;
     let name = input.hir.node(key).unwrap().name.ok_or(ElabErr.InvalidDeclaration)!;
     let symbol = fc.strings.get(name).ok_or(ElabErr.InvalidDeclaration)!;
@@ -228,16 +280,23 @@ fn builtin_value(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirN
     return error ElabErr.InvalidType while sigs.function_core(fc, sig).is_none();
     if builtin_kind(symbol) is k? do {
         return error ElabErr.InvalidDeclaration while ingest.builtin_binding(fc, input, symbol) != decl;
+        var members = Vec<TermId>.new();
+        if k == .shared_storage {
+            let elem = fc.pool.try_bound(0u32, 0u32, 0u32)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            members.push(elem);
+        }
         return error ElabErr.InvalidDeclaration while not fc
             .decls
-            .set_fields(decl, Slice<TermId>.empty(), .kind = k);
+            .set_fields(decl, members.as_slice(), .kind = k);
     }
     fc.pool.alloc_term(RawTermTag.val_fn_nullary, decl.raw_u32())
 }
 
 -- Address constants refer to a single validated storage declaration.
 -- Do not feed pointer operations into the comptime interpreter.
-fn relocation(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirNodeId) -> !ElabErr TermId {
+fn relocation(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNodeId) -> !ElabErr TermId {
     var binder = sigs.Binder.open(fc, input, decl)!;
     let address = binder.address(binder.child(node, 0usize)!)!;
     let target = DeclId.new(fc.pool.data_of(address)).ok_or(ElabErr.InvalidDeclaration)!;
@@ -283,7 +342,7 @@ where
     var budget = VmBudget.default_budget();
     budget.max_steps = fuel;
 
-    var unit = UnitElab<>.new(decl);
+    var unit = UnitElab.new(decl);
     ingest.register_protocols<fc>(input, unit.ref);
     var events = Vec<Event>.new();
     var generated: ?SynthDefinition = null;
@@ -306,11 +365,28 @@ where
             outcome,
             .code = luna_base.diag_codes.E2503,
         )#!;
-    publish_result(fc, unit.ref, keys.ref, origin, result, generated, null, null)#
+    let first = keys.len();
+    var site_map = Vec<Tuple<u32, TermId>>.new();
+    let value =
+        publish_result(
+            fc,
+            unit.ref,
+            keys.ref,
+            origin,
+            result,
+            generated,
+            null,
+            null,
+            .site_map = site_map.ref,
+        )#!;
+    let all = keys.as_slice();
+    let batch = all.slice(first, keys.len()).unwrap();
+    synth_methods.materialize_impls<fc>(pt, input, batch, site_map.as_slice(), origin)#!;
+    value
 }
 
 test generated_structure_replays_by_owner_and_keeps_declared_fields {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -324,6 +400,7 @@ test generated_structure_replays_by_owner_and_keeps_declared_fields {
             );
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    input.synth_decls = fc.ref.decls;
     literals.prepare_literals(fc.ref, input);
     let first = infra_tests.registered_signature(fc.ref, input, "First");
     std.panic.assert_eq(fc.ref.pool.tag_of(first), RawTermTag.nominal_nullary);
@@ -343,7 +420,7 @@ test generated_structure_replays_by_owner_and_keeps_declared_fields {
 }
 
 test invalid_structure_fields_do_not_allocate_declarations {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -356,6 +433,7 @@ test invalid_structure_fields_do_not_allocate_declarations {
             );
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    input.synth_decls = fc.ref.decls;
     literals.prepare_literals(fc.ref, input);
     let d = infra_tests.find(fc.ref, input, "Bad");
     let before = fc.ref.decls.len();
@@ -372,7 +450,7 @@ test invalid_structure_fields_do_not_allocate_declarations {
 }
 
 test vector_layout_follows_only_a_unique_trusted_constructor_binding {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let hir =
         expr_tests
             .frontend(
@@ -399,4 +477,420 @@ test vector_layout_follows_only_a_unique_trusted_constructor_binding {
                 .decls
                 .set_fields(source.decl(1usize).unwrap(), Slice<TermId>.empty(), .kind = .vector),
         );
+}
+
+test storage_builtins_register_shared_storage_with_element_field_and_layout {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let hir =
+        expr_tests
+            .frontend(
+                "pub const MaybeUninitStorage: pure comptime fn<T: Type> -> Type = .MaybeUninitStorage'builtin; "
+                "pub const ManuallyDropStorage: pure comptime fn<T: Type> -> Type = .ManuallyDropStorage'builtin;",
+                fc.ref.strings,
+            );
+    var source = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+    let mu_decl = source.decl(0usize).unwrap();
+    let md_decl = source.decl(1usize).unwrap();
+    let mu_body = source.owner(mu_decl).unwrap().body.unwrap();
+    let md_body = source.owner(md_decl).unwrap().body.unwrap();
+
+    -- Untrusted modules cannot bind builtin storage constructors.
+    std.panic.assert(builtin_value(fc.ref, source, mu_decl, mu_body).is_err());
+    std.panic.assert(builtin_value(fc.ref, source, md_decl, md_body).is_err());
+
+    source.builtin_root = hir.module;
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(source, pt.ref);
+    let _ = builtin_value(fc.ref, source, mu_decl, mu_body).unwrap();
+    let _ = builtin_value(fc.ref, source, md_decl, md_body).unwrap();
+
+    let bound_t = fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    for decl in [mu_decl, md_decl] {
+        let meta = fc.ref.metadata(decl).unwrap();
+        std.panic.assert_eq(meta.kind, NominalKind.shared_storage);
+        std.panic.assert_eq(meta.fields.len, 1u32);
+        std.panic.assert_eq(fc.ref.field_type(decl, 0usize), bound_t);
+    }
+
+    -- Layout of `ManuallyDropStorage<u64>` and `MaybeUninitStorage<u64>` matches `u64` (8 bytes, align 8, no niche).
+    var world = luna_pool.PoolLayoutWorld.new(fc.ref.pool, .pointer_bytes = 8u32);
+    world.register(mu_decl, .shared_storage, [bound_t].as_slice());
+    world.register(md_decl, .shared_storage, [bound_t].as_slice());
+    let mu_u64 = fc.ref.pool.application(RawTermTag.normal_form_type, mu_decl, [TermId.ty_u64].as_slice());
+    let md_u64 = fc.ref.pool.application(RawTermTag.normal_form_type, md_decl, [TermId.ty_u64].as_slice());
+    let mu_layout = world.ref.layout_of(mu_u64).unwrap();
+    let md_layout = world.ref.layout_of(md_u64).unwrap();
+    std.panic.assert_eq(mu_layout.size, 8u64);
+    std.panic.assert_eq(mu_layout.align, 8u32);
+    std.panic.assert_eq(mu_layout.niche, luna_pool.NicheKind.none);
+    std.panic.assert_eq(md_layout.size, 8u64);
+    std.panic.assert_eq(md_layout.align, 8u32);
+    std.panic.assert_eq(md_layout.niche, luna_pool.NicheKind.none);
+}
+
+test reflect_callable_abi_fn_type_and_build_impl_synthesize_callable_methods {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub typealias Any = .Any'builtin; "
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "const obj_get: comptime fn(comptime T: Type, Object, Symbol) -> ?T = .object_get'builtin; "
+        "const obj_val: comptime fn(comptime T: Type, Object, Integer) -> ?T = .object_value'builtin; "
+        "const reflect_cb: comptime fn(Type) -> Object = .reflect_callable'builtin; "
+        "const make_abi: comptime fn(Type, List<Type>, Symbol, bool, bool) -> Type = .abi_fn_type'builtin; "
+        "const make_struct: comptime fn(Symbol, List<Symbol>, List<Type>, usize, bool) -> Type = .build_struct'builtin; "
+        "const make_impl: comptime fn(Type, Any) -> ?bool = .build_impl'builtin; "
+        "const val_ty: comptime fn(Any) -> Type = .value_type'builtin; "
+        "const to_sym: comptime fn(str) -> Symbol = .str_to_symbol'builtin; "
+        "enum Visibility { public, package, module_private, } "
+        "enum FunctionStage { runtime_fn, comptime_fn, pure_comptime_fn, quote_fn, } "
+        "struct ParamSpec { name: Symbol, param_type: Type, is_named_optional: bool, default_source: ?str, } "
+        "struct FunctionBuilder { "
+        "    name: Symbol, visibility: Visibility, stage: FunctionStage, is_inline: bool, is_unsafe: bool, "
+        "    abi: ?Symbol, clauses: List<u8>, params: List<ParamSpec>, return_type: Type, "
+        "    return_reach_params: List<Symbol>, error_row: ?Type, effect_row: ?Type, body_source: ?str, "
+        "    attributes: List<u8>, is_variadic: bool, is_weak: bool, link_name: ?str, "
+        "    type_binding_names: List<Symbol>, type_binding_values: List<Type>, "
+        "} "
+        "pub trait Drop { fn drop(*self); } "
+        "enum LinkErr { Missing, } "
+        "struct Loader { handle: usize, } "
+        "impl Drop for Loader { fn drop(*self) {} } "
+        "impl Loader { "
+        "    pub fn open(n: usize) -> !LinkErr Loader { Loader { handle: n } } "
+        "    pub unsafe fn load(*self, comptime F: Type) -> !LinkErr F { error LinkErr.Missing } "
+        "} "
+        "comptime fn BuildApi() -> !LinkErr Type { "
+        "    let sample: Object = { f: fn(usize) -> usize }; "
+        "    let erased = obj_val(Any, sample, 0) match { v? => v, null => return error LinkErr.Missing }; "
+        "    if val_ty(erased) != Type { return error LinkErr.Missing; } "
+        "    let info = reflect_cb(fn(usize) -> usize); "
+        "    let is_c = obj_get(bool, info, .is_callable) match { b? => b, null => false }; "
+        "    let ret = obj_get(Type, info, .return_type) match { t? => t, null => void }; "
+        "    let ps = obj_get(List<Type>, info, .param_types) match { l? => l, null => [] }; "
+        "    let abi_s = obj_get(Symbol, info, .abi) match { s? => s, null => .bad }; "
+        "    if not is_c or ret != usize or abi_s != .flurry { return error LinkErr.Missing; } "
+        "    let c_fn = make_abi(ret, ps, .c, true, false); "
+        "    let c_info = reflect_cb(c_fn); "
+        "    let c_abi = obj_get(Symbol, c_info, .abi) match { s? => s, null => .bad }; "
+        "    let c_unsafe = obj_get(bool, c_info, .is_unsafe) match { b? => b, null => false }; "
+        "    if c_abi != .c or not c_unsafe { return error LinkErr.Missing; } "
+        "    let lib_ty = make_struct(.DynApi, [.__handle, .__sym_call_it], [Loader, c_fn], 0usize, false); "
+        "    let inst = FunctionBuilder { "
+        "        name: .instantiate, visibility: Visibility.package, stage: FunctionStage.runtime_fn, "
+        "        is_inline: false, is_unsafe: false, abi: null, clauses: [], "
+        "        params: [ParamSpec { name: .n, param_type: usize, is_named_optional: false, default_source: null }], "
+        "        return_type: lib_ty, return_reach_params: [], error_row: LinkErr, effect_row: null, "
+        "        body_source: \"var __h = __Loader.open(n)!;\\nlet __f = unsafe { __h.load(__Fn0)! };\\nSelf { __handle: __h, __sym_call_it: __f }\", "
+        "        attributes: [], is_variadic: false, is_weak: false, link_name: null, "
+        "        type_binding_names: [.__Loader, .__Fn0], type_binding_values: [Loader, c_fn], "
+        "    }; "
+        "    let wrap = FunctionBuilder { "
+        "        name: .call_it, visibility: Visibility.package, stage: FunctionStage.runtime_fn, "
+        "        is_inline: true, is_unsafe: true, abi: null, clauses: [], "
+        "        params: [ "
+        "            ParamSpec { name: to_sym(\"self\"), param_type: *lib_ty, is_named_optional: false, default_source: null }, "
+        "            ParamSpec { name: .__a0, param_type: usize, is_named_optional: false, default_source: null }, "
+        "        ], "
+        "        return_type: usize, return_reach_params: [], error_row: null, effect_row: null, "
+        "        body_source: \"(self.__sym_call_it.*)(__a0)\", "
+        "        attributes: [], is_variadic: false, is_weak: false, link_name: null, "
+        "        type_binding_names: [], type_binding_values: [], "
+        "    }; "
+        "    let methods: List<FunctionBuilder> = [inst, wrap]; "
+        "    let ok = make_impl(lib_ty, methods) match { b? => b, null => false }; "
+        "    if not ok { return error LinkErr.Missing; } "
+        "    lib_ty "
+        "} "
+        "const Api: Type = BuildApi() match { t! => t, error _ => u8 }; "
+        "fn use_api() -> !LinkErr usize { var api = Api.instantiate(1usize)!; unsafe { api.call_it(7usize) } }";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.synth_decls = fc.ref.decls;
+    literals.prepare_literals(fc.ref, input);
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let collected = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => std.panic.panic("impl diag {} {}", d.code.number, d.message.as_str()),
+    }
+    collected.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = PerThread<fc.ref>.new(0u8);
+    for i in 0usize..input.range.len_usize() {
+        let id = input.decl(i).unwrap();
+        let sig = infra_headers.elaborate_decl_sig(pt.ref, input, id)# {
+            emit_diag(d) => std.panic.panic("reg diag {} {}", d.code.number, d.message.as_str()),
+        }
+        std
+            .panic
+            .assert(
+                fc
+                    .ref
+                    .decls
+                    .set_signature(id, luna_pool.TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap()),
+            );
+    }
+    let api_decl = infra_tests.find(fc.ref, input, "Api");
+    let api_ty = elaborate_const_val(pt.ref, input, api_decl)# {
+        emit_diag(
+            d,
+        ) =>
+            std
+                .panic
+                .panic(
+                    "Api const diag {} [{} len={}] {}",
+                    d.code.number,
+                    d.primary.start,
+                    d.primary.len,
+                    d.message.as_str(),
+                ),
+    }
+    let resolved_ty = api_ty.unwrap();
+    std.panic.assert(resolved_ty != TermId.ty_u8);
+    std
+        .panic
+        .assert(
+            fc
+                .ref
+                .decls
+                .set_const_value(
+                    api_decl,
+                    luna_pool.FrozenConstant.from_term(fc.ref.pool, resolved_ty).unwrap(),
+                ),
+        );
+    let struct_decl = infra_reflect.head(fc.ref, resolved_ty).unwrap();
+    std.panic.assert_eq(fc.ref.metadata(struct_decl).unwrap().associated.len_usize(), 2usize);
+    let use_decl = infra_tests.find(fc.ref, input, "use_api");
+    let checked = freeze.elaborate_fn_body(pt.ref, input, use_decl)# {
+        emit_diag(d) => std.panic.panic("use_api diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let _ = checked.unwrap();
+}
+
+test generic_comptime_map_and_dynamic_link_descriptor_pipeline {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub typealias Any = .Any'builtin; "
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "const list_len: comptime fn(comptime T: Type, List<T>) -> Integer = .list_length'builtin; "
+        "const list_cat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> = .list_concat'builtin; "
+        "const obj_len: comptime fn(Object) -> Integer = .object_length'builtin; "
+        "const obj_key: comptime fn(Object, Integer) -> ?Symbol = .object_key'builtin; "
+        "const obj_get: comptime fn(comptime T: Type, Object, Symbol) -> ?T = .object_get'builtin; "
+        "const obj_val: comptime fn(comptime T: Type, Object, Integer) -> ?T = .object_value'builtin; "
+        "const reflect_cb: comptime fn(Type) -> Object = .reflect_callable'builtin; "
+        "const make_abi: comptime fn(Type, List<Type>, Symbol, bool, bool) -> Type = .abi_fn_type'builtin; "
+        "const make_struct: comptime fn(Symbol, List<Symbol>, List<Type>, usize, bool) -> Type = .build_struct'builtin; "
+        "const make_impl: comptime fn(Type, Any) -> ?bool = .build_impl'builtin; "
+        "const val_ty: comptime fn(Any) -> Type = .value_type'builtin; "
+        "pure comptime fn val_as(v: Any, comptime T: Type) -> T { .value_as'builtin(v, T) } "
+        "const to_sym: comptime fn(str) -> Symbol = .str_to_symbol'builtin; "
+        "const sym_str: comptime fn(Symbol) -> str = .symbol_to_str'builtin; "
+        "const cat_str: comptime fn(str, str) -> str = .str_concat'builtin; "
+        "pure comptime trait ComptimeEq where .Rhs: Type = Self { comptime fn eq(self, other: Rhs) -> bool; } "
+        "comptime impl ComptimeEq for Symbol { comptime fn eq(self, other: Symbol) -> bool { self == other } } "
+        "struct MapEntry where K, V { key: K, value: V, } "
+        "struct Map where K, V { raw_keys: List<K>, raw_values: List<V>, } "
+        "impl Map<K, V> where K, V { "
+        "    pub comptime fn new() -> Map<K, V> { Map<K, V> { raw_keys: [], raw_values: [] } } "
+        "    pub comptime fn entries(self) -> List<MapEntry<K, V>> { "
+        "        let n = list_len(K, self.raw_keys); "
+        "        var out: List<MapEntry<K, V>> = []; "
+        "        var i: Integer = 0; "
+        "        while i < n { "
+        "            out = list_cat(MapEntry<K, V>, out, [MapEntry<K, V> { key: self.raw_keys[i], value: self.raw_values[i] }]); "
+        "            i = i + 1; "
+        "        } "
+        "        out "
+        "    } "
+        "} "
+        "impl Map<K, V> where K :- ComptimeEq, V { "
+        "    comptime fn find_index(self, key: K) -> ?Integer { "
+        "        let n = list_len(K, self.raw_keys); "
+        "        var i: Integer = 0; "
+        "        while i < n { "
+        "            if self.raw_keys[i].as(ComptimeEq).eq(key) { return i; } "
+        "            i = i + 1; "
+        "        } "
+        "        null "
+        "    } "
+        "    pub comptime fn insert(self, key: K, value: V) -> ?V { "
+        "        self.find_index(key) match { "
+        "            idx? => self.raw_values[idx], "
+        "            null => { "
+        "                self.raw_keys = list_cat(K, self.raw_keys, [key]); "
+        "                self.raw_values = list_cat(V, self.raw_values, [value]); "
+        "                null "
+        "            }, "
+        "        } "
+        "    } "
+        "} "
+        "enum Visibility { public, package, module_private, } "
+        "enum FunctionStage { runtime_fn, comptime_fn, pure_comptime_fn, quote_fn, } "
+        "struct ParamSpec { name: Symbol, param_type: Type, is_named_optional: bool, default_source: ?str, } "
+        "struct FunctionBuilder { "
+        "    name: Symbol, visibility: Visibility, stage: FunctionStage, is_inline: bool, is_unsafe: bool, "
+        "    abi: ?Symbol, clauses: List<u8>, params: List<ParamSpec>, return_type: Type, "
+        "    return_reach_params: List<Symbol>, error_row: ?Type, effect_row: ?Type, body_source: ?str, "
+        "    attributes: List<u8>, is_variadic: bool, is_weak: bool, link_name: ?str, "
+        "    type_binding_names: List<Symbol>, type_binding_values: List<Type>, "
+        "} "
+        "enum LinkErr { Missing, } "
+        "struct Loader { handle: usize, } "
+        "impl Loader { "
+        "    pub fn open(path: str) -> !LinkErr Loader { Loader { handle: 1usize } } "
+        "    pub unsafe fn require_symbol(*self, name: str, comptime F: Type) -> !LinkErr F { error LinkErr.Missing } "
+        "} "
+        "comptime fn DynamicLink(raw: Object) -> !LinkErr Type { "
+        "    var syms = Map<Symbol, Any>.new(); "
+        "    let raw_n = obj_len(raw); "
+        "    var ri: Integer = 0; "
+        "    while ri < raw_n { "
+        "        let k = obj_key(raw, ri) match { s? => s, null => return error LinkErr.Missing }; "
+        "        let v = obj_val(Any, raw, ri) match { a? => a, null => return error LinkErr.Missing }; "
+        "        let _ = syms.insert(k, v); "
+        "        ri = ri + 1; "
+        "    } "
+        "    let entries = syms.entries(); "
+        "    let n = list_len(MapEntry<Symbol, Any>, entries); "
+        "    if n != 3 { return error LinkErr.Missing; } "
+        "    var fnames: List<Symbol> = [.__handle]; "
+        "    var ftypes: List<Type> = [Loader]; "
+        "    var fn_tys: List<Type> = []; "
+        "    var rets: List<Type> = []; "
+        "    var arg_lists: List<List<Type>> = []; "
+        "    var i: Integer = 0; "
+        "    while i < n { "
+        "        let e = entries[i]; "
+        "        if val_ty(e.value) != Type { return error LinkErr.Missing; } "
+        "        let fty = val_as(e.value, Type); "
+        "        let info = reflect_cb(fty); "
+        "        let is_c = obj_get(bool, info, .is_callable) match { b? => b, null => false }; "
+        "        if not is_c { return error LinkErr.Missing; } "
+        "        let ret = obj_get(Type, info, .return_type) match { t? => t, null => void }; "
+        "        let ps = obj_get(List<Type>, info, .param_types) match { l? => l, null => [] }; "
+        "        let c_fn = make_abi(ret, ps, .c, true, false); "
+        "        let bsym = to_sym(cat_str(\"__sym_\", sym_str(e.key))); "
+        "        fnames = list_cat(Symbol, fnames, [bsym]); "
+        "        ftypes = list_cat(Type, ftypes, [c_fn]); "
+        "        fn_tys = list_cat(Type, fn_tys, [c_fn]); "
+        "        rets = list_cat(Type, rets, [ret]); "
+        "        arg_lists = list_cat(List<Type>, arg_lists, [ps]); "
+        "        i = i + 1; "
+        "    } "
+        "    let lib_ty = make_struct(.DynamicCLibrary, fnames, ftypes, 0usize, false); "
+        "    let inst = FunctionBuilder { "
+        "        name: .instantiate, visibility: Visibility.package, stage: FunctionStage.runtime_fn, "
+        "        is_inline: false, is_unsafe: false, abi: null, clauses: [], "
+        "        params: [ParamSpec { name: .path, param_type: str, is_named_optional: false, default_source: null }], "
+        "        return_type: lib_ty, return_reach_params: [], error_row: LinkErr, effect_row: null, "
+        "        body_source: \"var __h = __DynLib.open(path)!;\\nlet __f0 = unsafe { __h.require_symbol(\\\"FcNameParse\\\", __Fn0)! };\\nlet __f1 = unsafe { __h.require_symbol(\\\"FcDefaultSubstitute\\\", __Fn1)! };\\nlet __f2 = unsafe { __h.require_symbol(\\\"sw_now_ns\\\", __Fn2)! };\\nSelf { __handle: __h, __sym_FcNameParse: __f0, __sym_FcDefaultSubstitute: __f1, __sym_sw_now_ns: __f2 }\", "
+        "        attributes: [], is_variadic: false, is_weak: false, link_name: null, "
+        "        type_binding_names: [.__DynLib, .__Fn0, .__Fn1, .__Fn2], "
+        "        type_binding_values: [Loader, fn_tys[0], fn_tys[1], fn_tys[2]], "
+        "    }; "
+        "    let m0 = FunctionBuilder { "
+        "        name: .FcNameParse, visibility: Visibility.package, stage: FunctionStage.runtime_fn, "
+        "        is_inline: true, is_unsafe: true, abi: null, clauses: [], "
+        "        params: [ "
+        "            ParamSpec { name: to_sym(\"self\"), param_type: *lib_ty, is_named_optional: false, default_source: null }, "
+        "            ParamSpec { name: .__a0, param_type: usize, is_named_optional: false, default_source: null }, "
+        "        ], "
+        "        return_type: usize, return_reach_params: [], error_row: null, effect_row: null, "
+        "        body_source: \"(self.__sym_FcNameParse.*)(__a0)\", "
+        "        attributes: [], is_variadic: false, is_weak: false, link_name: null, "
+        "        type_binding_names: [], type_binding_values: [], "
+        "    }; "
+        "    let m1 = FunctionBuilder { "
+        "        name: .FcDefaultSubstitute, visibility: Visibility.package, stage: FunctionStage.runtime_fn, "
+        "        is_inline: true, is_unsafe: true, abi: null, clauses: [], "
+        "        params: [ "
+        "            ParamSpec { name: to_sym(\"self\"), param_type: *lib_ty, is_named_optional: false, default_source: null }, "
+        "            ParamSpec { name: .__a0, param_type: usize, is_named_optional: false, default_source: null }, "
+        "        ], "
+        "        return_type: void, return_reach_params: [], error_row: null, effect_row: null, "
+        "        body_source: \"(self.__sym_FcDefaultSubstitute.*)(__a0);\", "
+        "        attributes: [], is_variadic: false, is_weak: false, link_name: null, "
+        "        type_binding_names: [], type_binding_values: [], "
+        "    }; "
+        "    let m2 = FunctionBuilder { "
+        "        name: .sw_now_ns, visibility: Visibility.package, stage: FunctionStage.runtime_fn, "
+        "        is_inline: true, is_unsafe: true, abi: null, clauses: [], "
+        "        params: [ "
+        "            ParamSpec { name: to_sym(\"self\"), param_type: *lib_ty, is_named_optional: false, default_source: null }, "
+        "        ], "
+        "        return_type: u64, return_reach_params: [], error_row: null, effect_row: null, "
+        "        body_source: \"(self.__sym_sw_now_ns.*)()\", "
+        "        attributes: [], is_variadic: false, is_weak: false, link_name: null, "
+        "        type_binding_names: [], type_binding_values: [], "
+        "    }; "
+        "    let methods: List<FunctionBuilder> = [inst, m0, m1, m2]; "
+        "    let ok = make_impl(lib_ty, methods) match { b? => b, null => false }; "
+        "    if not ok { return error LinkErr.Missing; } "
+        "    lib_ty "
+        "} "
+        "const Fc: Type = DynamicLink({ FcNameParse: fn(usize) -> usize, FcDefaultSubstitute: fn(usize) -> void, sw_now_ns: fn() -> u64 }) match { t! => t, error _ => u8 }; "
+        "fn use_fc() -> !LinkErr u64 { let api = Fc.instantiate(\"libfontconfig.so.1\")!; let p = unsafe { api.FcNameParse(1usize) }; unsafe { api.FcDefaultSubstitute(p); api.sw_now_ns() } }";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.synth_decls = fc.ref.decls;
+    literals.prepare_literals(fc.ref, input);
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let collected = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => std.panic.panic("impl diag {} {}", d.code.number, d.message.as_str()),
+    }
+    collected.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = PerThread<fc.ref>.new(0u8);
+    for i in 0usize..input.range.len_usize() {
+        let id = input.decl(i).unwrap();
+        let sig = infra_headers.elaborate_decl_sig(pt.ref, input, id)# {
+            emit_diag(d) => std.panic.panic("reg diag {} {}", d.code.number, d.message.as_str()),
+        }
+        std
+            .panic
+            .assert(
+                fc
+                    .ref
+                    .decls
+                    .set_signature(id, luna_pool.TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap()),
+            );
+    }
+    let fc_decl = infra_tests.find(fc.ref, input, "Fc");
+    let fc_ty = elaborate_const_val(pt.ref, input, fc_decl)# {
+        emit_diag(
+            d,
+        ) =>
+            std
+                .panic
+                .panic(
+                    "Fc const diag {} [{} len={}] {}",
+                    d.code.number,
+                    d.primary.start,
+                    d.primary.len,
+                    d.message.as_str(),
+                ),
+    }
+    let resolved_ty = fc_ty.unwrap();
+    std.panic.assert(resolved_ty != TermId.ty_u8);
+    std
+        .panic
+        .assert(
+            fc
+                .ref
+                .decls
+                .set_const_value(
+                    fc_decl,
+                    luna_pool.FrozenConstant.from_term(fc.ref.pool, resolved_ty).unwrap(),
+                ),
+        );
+    let struct_decl = infra_reflect.head(fc.ref, resolved_ty).unwrap();
+    std.panic.assert_eq(fc.ref.metadata(struct_decl).unwrap().associated.len_usize(), 4usize);
+    let use_decl = infra_tests.find(fc.ref, input, "use_fc");
+    let checked = freeze.elaborate_fn_body(pt.ref, input, use_decl)# {
+        emit_diag(d) => std.panic.panic("use_fc diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let _ = checked.unwrap();
 }

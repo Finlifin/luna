@@ -5,6 +5,7 @@
     become visible together through one release store.
 -}
 use encoding.Info;
+use luna_base.ExtraSlice;
 use pages.Pages;
 use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator}
@@ -14,25 +15,39 @@ use term_ids.{RawTermTag, TermId}
 
 const ROWS: usize = 128usize;
 
+const ROW_SHIFT: u32 = 7u32;
+
+const ROW_MASK: usize = 127usize;
+
 const WORDS: usize = 256usize;
 
+const WORD_SHIFT: u32 = 8u32;
+
+const WORD_MASK: usize = 255usize;
+
+-- Keep all 5 fields of a term row in a single 24-byte cache-line-aligned
+-- entry so every lookup touches 1 cache line instead of 4 separate arrays.
+struct RowEntry {
+    hash: u64,
+    data: u32,
+    len: u32,
+    chain: ?TermId,
+    tag: RawTermTag,
+}
+
+derive Clone, Copy for RowEntry;
+
+impl RowEntry {
+    const EMPTY: Self = Self { hash: 0u64, data: 0u32, len: 0u32, chain: null, tag: RawTermTag.primitive }
+}
+
 struct RowPage {
-    tags: Array<RawTermTag, ROWS>,
-    data: Array<u32, ROWS>,
-    lengths: Array<u32, ROWS>,
-    hashes: Array<u64, ROWS>,
-    chain: Array<?TermId, ROWS>,
+    entries: Array<RowEntry, ROWS>,
 }
 
 impl RowPage {
     fn new() -> Self {
-        Self {
-            tags: Array<RawTermTag, ROWS>.from_repeat(RawTermTag.primitive),
-            data: Array<u32, ROWS>.from_repeat(0u32),
-            lengths: Array<u32, ROWS>.from_repeat(0u32),
-            hashes: Array<u64, ROWS>.from_repeat(0u64),
-            chain: Array<?TermId, ROWS>.from_repeat(null),
-        }
+        Self { entries: Array<RowEntry, ROWS>.from_repeat(RowEntry.EMPTY) }
     }
 }
 
@@ -72,6 +87,7 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn index(id: TermId) -> usize {
         let raw = id.local_idx().as(usize);
         if id.lane() == 0u8 { raw - 64usize } else { raw }
@@ -81,38 +97,86 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.published.load(.acquire) + (lane == 0u8).select(64usize, 0usize)
     }
 
+    ^attrs.compilation.inline_always
+    fn contains(*self, id: TermId) -> bool = Self.index(id) < self.published.load(.acquire);
+
+    ^attrs.compilation.inline_always
+    fn entry_at(*self, id: TermId) -> ?RowEntry {
+        let index = Self.index(id);
+        return null while index >= self.published.load(.acquire);
+        let page = self.rows.read(index.wrapping_shr(ROW_SHIFT)).get_ref(0usize).unwrap();
+        page.entries[builtin.math.bit_and(index, ROW_MASK)].*
+    }
+
+    ^attrs.compilation.inline_always
     fn lookup(*self, id: TermId) -> ?Info {
-        let index = Self.index(id);
-        return null while index >= self.published.load(.acquire);
-        let page = self.rows.read(index / ROWS).get_ref(0usize).unwrap();
-        let i = index % ROWS;
-        Info { tag: page.tags[i].*, data: page.data[i].*, len: page.lengths[i].*, hash: page.hashes[i].* }
+        let e? = self.entry_at(id) else { return null; }
+        Info { tag: e.tag, data: e.data, len: e.len, hash: e.hash }
     }
 
+    ^attrs.compilation.inline_always
+    fn tag_of(*self, id: TermId) -> RawTermTag = self.entry_at(id).unwrap().tag;
+
+    ^attrs.compilation.inline_always
+    fn data_of(*self, id: TermId) -> u32 = self.entry_at(id).unwrap().data;
+
+    ^attrs.compilation.inline_always
+    fn content_hash(*self, id: TermId) -> u64 = self.entry_at(id).unwrap().hash;
+
+    ^attrs.compilation.inline_always
+    fn extra_slice(*self, id: TermId) -> ExtraSlice {
+        let e = self.entry_at(id).unwrap();
+        if e.len == 0u32 { ExtraSlice.EMPTY } else { ExtraSlice { start: e.data, len: e.len } }
+    }
+
+    ^attrs.compilation.inline_always
+    fn extra_word(*self, id: TermId, i: usize) -> ?u32 {
+        let e? = self.entry_at(id) else { return null; }
+        return null while i >= e.len.as(usize);
+        let start = e.data.as(usize);
+        self.extra.read(start.wrapping_shr(WORD_SHIFT)).get(builtin.math.bit_and(start, WORD_MASK) + i)
+    }
+
+    ^attrs.compilation.inline_always
     fn next(*self, id: TermId) -> ?TermId {
-        let index = Self.index(id);
-        return null while index >= self.published.load(.acquire);
-        self.rows.read(index / ROWS).get_ref(0usize).unwrap().chain[index % ROWS].*
+        let e? = self.entry_at(id) else { return null; }
+        e.chain
     }
 
+    ^attrs.compilation.inline_always
     fn word(*self, r: Info, i: usize) -> ?u32 {
         return null while i >= r.len.as(usize);
         let start = r.data.as(usize);
-        self.extra.read(start / WORDS).get(start % WORDS + i)
+        self.extra.read(start.wrapping_shr(WORD_SHIFT)).get(builtin.math.bit_and(start, WORD_MASK) + i)
+    }
+
+    ^attrs.compilation.inline_always
+    fn matches_local(*self, id: TermId, tag: RawTermTag, data: u32, words: Slice<u32>) -> bool {
+        let e = self.entry_at(id).unwrap();
+        return false while tag != e.tag or words.len() != e.len.as(usize);
+        return data == e.data while words.is_empty();
+        let start = e.data.as(usize);
+        let page = self.extra.read(start.wrapping_shr(WORD_SHIFT));
+        let base = builtin.math.bit_and(start, WORD_MASK);
+        for i in 0usize..words.len() {
+            return false while page[base + i].* != words[i].*;
+        }
+        true
     }
 
     -- Reserve contiguous space. Oversize payloads own a whole page of
     -- their exact length and the next append starts a fresh page.
     fn append_words(*self, tail: *usize, words: Slice<u32>) -> !AllocErr u32 {
         var start = tail.*;
-        let room = WORDS - start % WORDS;
+        let rem = builtin.math.bit_and(start, WORD_MASK);
+        let room = WORDS - rem;
         if room < words.len() and room != WORDS {
             start = start.checked_add(room).ok_or(AllocErr.OutOfMemory)!;
         }
         return error AllocErr.OutOfMemory while start > u32.MAX.as(usize)
             or words.len() > u32.MAX.as(usize) - start;
         let width = WORDS.max(words.len());
-        let data = self.extra.slot(start / WORDS)!;
+        let data = self.extra.slot(start.wrapping_shr(WORD_SHIFT))!;
         if data.is_empty() {
             data.try_reserve(width)!;
             data.try_extend_from_slice(words)!;
@@ -120,12 +184,14 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 data.try_push(0u32)!;
             }
         } else {
+            let base = builtin.math.bit_and(start, WORD_MASK);
             for i in 0usize..words.len() {
-                data[start % WORDS + i].* = words[i].*;
+                data[base + i].* = words[i].*;
             }
         }
         let end = start + words.len();
-        let padding = if width > WORDS { (WORDS - end % WORDS) % WORDS } else { 0usize }
+        let end_rem = builtin.math.bit_and(end, WORD_MASK);
+        let padding = if width > WORDS and end_rem != 0usize { WORDS - end_rem } else { 0usize }
         tail.* = end.checked_add(padding).unwrap_or(u32.MAX.as(usize));
         start.as(u32)
     }
@@ -143,20 +209,18 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let index = self.published.load(.relaxed);
         let idx = index + (lane == 0u8).select(64usize, 0usize);
         let id? = TermId.pack(lane, idx.as(u32)) else { return error AllocErr.OutOfMemory; }
-        let slot = self.rows.slot(index / ROWS)!;
+        let slot = self.rows.slot(index.wrapping_shr(ROW_SHIFT))!;
         if slot.is_empty() {
             var block = Vec<RowPage, .A = A, .allocator = alloc>.try_with_capacity(1usize)!;
             block.try_push(RowPage.new())!;
             slot.* = block;
         }
-        let page = self.rows.read(index / ROWS).get_ref(0usize).unwrap();
-        let i = index % ROWS;
+        let page = slot.get_ref(0usize).unwrap();
+        let i = builtin.math.bit_and(index, ROW_MASK);
         let d = if words.is_empty() { data } else { self.append_words(guard.as_ptr(), words)! }
-        page.tags[i].* = tag;
-        page.data[i].* = d;
-        page.lengths[i].* = words.len().as(u32);
-        page.hashes[i].* = hash;
-        page.chain[i].* = prev;
+        page
+            .entries[i]
+            .* = RowEntry { hash: hash, data: d, len: words.len().as(u32), chain: prev, tag: tag }
         self.published.store(index + 1usize, .release);
         id
     }

@@ -1,7 +1,7 @@
 # Issue 0197: `StorePlace` Emits Naturally Aligned LLVM Stores into `^attrs.layout.byte` Packed Structs, Causing Live Hardware `SIGSEGV` (`O0=139`) in 100%-Safe Code
 
 - **Severity**: Sev-0 (Live hardware `SIGSEGV` crash & LLVM alignment UB in 100%-safe Flurry code)
-- **Status**: `Open` (reproduced on `luna-s1-wave17` / `sound/fixes@caae69a5`, still present in `dev@5d7e15bf`)
+- **Status**: `Resolved` (fixed on `swarm/fix-backend`: `StorePlace` tracks `byte_packed: bool` across `project_store_place` and `BitWritePtr`, emitting `align 1` loads/stores in `store_place_value` and `store_bit_range`; regression-tested in `fcu_backend_codegen_soundness_e2e`)
 - **Affected Subsystem**: `compiler/fcu_iir/src/llvm_emit.rs` (`IirInstView::StorePlace` at lines 4730–4805)
 
 ## Authoritative `docs/` Citations

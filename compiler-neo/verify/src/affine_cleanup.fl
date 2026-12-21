@@ -155,8 +155,8 @@ impl CleanupPlan {
 
     fn temporary(
         *self,
-        body: *BodyIr<>,
-        overlay: *ImplOverlay<>,
+        body: *BodyIr,
+        overlay: *ImplOverlay,
         item: Temporary,
         at: ExprId,
         unwind: bool,
@@ -258,7 +258,7 @@ impl Captures {
     -- BodyIr stores children and initializers before consumers. A reverse
     -- traversal of the region queue also reverses siblings, losing the
     -- identity of a previously bound closure captured by a later one.
-    fn order(body: *BodyIr<>, graph: *Cfg) -> !VerifyErr Vec<usize> {
+    fn order(body: *BodyIr, graph: *Cfg) -> !VerifyErr Vec<usize> {
         var sequence = Vec<usize>.new();
         if graph.regions.len() > 1usize {
             var by_literal = HashMap<ExprId, usize>.new();
@@ -279,7 +279,7 @@ impl Captures {
         sequence
     }
 
-    fn remember(*self, body: *BodyIr<>, graph: *Cfg, literal: ExprId) {
+    fn remember(*self, body: *BodyIr, graph: *Cfg, literal: ExprId) {
         let parent? = graph.parent(literal) else { return; }
         let node = BodyExprView<.body = body> { id: parent }
         let .local_write(.bind { local, value }) = node else { return; }
@@ -313,7 +313,7 @@ struct Machine {
     detached: Vec<?ExprId>,
     moved_at: Vec<?ExprId>,
     backedge: Vec<bool>,
-    work: Worklist<>,
+    work: Worklist,
     plan: CleanupPlan = CleanupPlan {},
 }
 
@@ -461,8 +461,8 @@ impl Machine {
 
     fn check_destructor(
         *self,
-        fc: *Fcu<>,
-        body: *BodyIr<>,
+        fc: *Fcu,
+        body: *BodyIr,
         local: LocalIdx,
         index: WitnessIdx,
         field: u16,
@@ -485,7 +485,9 @@ impl Machine {
                 return error VerifyErr
                     .UseAfterMove(
                         issue,
-                    ) while needed.overlaps(access.place) or needed.overlaps(access.target);
+                    ) while access.action == .trait_effect
+                    or needed.overlaps(access.place)
+                    or needed.overlaps(access.target);
             }
             return;
         }
@@ -506,10 +508,10 @@ derive Clone, Copy for Temporary;
 impl Machine {
     fn awaiting(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         graph: *Cfg,
         program: *Program,
-        overlay: *ImplOverlay<>,
+        overlay: *ImplOverlay,
         item: Temporary,
         consume: ExprId,
         shape: *Shape,
@@ -553,7 +555,7 @@ impl Machine {
     }
 }
 
-fn holds_operands(body: *BodyIr<>, parent: ExprId) -> bool {
+fn holds_operands(body: *BodyIr, parent: ExprId) -> bool {
     let view = BodyExprView<.body = body> { id: parent }
     view match {
         .call(.simple { ... })
@@ -581,15 +583,15 @@ derive Clone, Copy for Classification;
 
 struct Evidence {
     known: HashMap<TypeRef, Classification> = HashMap<TypeRef, Classification>.new(),
-    inf: InferenceArena<> = InferenceArena<>.new(),
-    ptc: *PtcSolver<>,
+    inf: InferenceArena = InferenceArena.new(),
+    ptc: *PtcSolver,
 }
 
 impl Evidence {
     fn get(
         *self,
         pt: *PerThread<fc>,
-        overlay: *ImplOverlay<>,
+        overlay: *ImplOverlay,
         ty: TypeRef,
     ) -> !VerifyErr Classification where quote fc: *Fcu {
         if self.known.get(ty) is prior? do {
@@ -609,7 +611,7 @@ impl Evidence {
     }
 }
 
-fn witness(body: *BodyIr<>, overlay: *ImplOverlay<>, ty: TypeRef, custom: bool) -> !VerifyErr ?WitnessIdx {
+fn witness(body: *BodyIr, overlay: *ImplOverlay, ty: TypeRef, custom: bool) -> !VerifyErr ?WitnessIdx {
     return null while not custom;
     let trait_id = overlay.lookup(.resource(.drop)).ok_or(VerifyErr.MissingWitness)!;
     let records = body.witnesses_slice();
@@ -664,7 +666,7 @@ derive Clone, Copy for Pending;
 impl Shape {
     fn expand(
         pt: *PerThread<fc>,
-        overlay: *ImplOverlay<>,
+        overlay: *ImplOverlay,
         t: TypeRef,
         offset: usize,
         evidence: *Evidence,
@@ -739,7 +741,7 @@ impl Shape {
 
     -- Every ignored subtree owns all descendants. Binding nodes consume
     -- the entire value, including a wildcard under the binding itself.
-    fn ignores(*self, body: *BodyIr<>, pattern: PatId, index: usize) -> !VerifyErr bool {
+    fn ignores(*self, body: *BodyIr, pattern: PatId, index: usize) -> !VerifyErr bool {
         var trail = Vec<usize>.new();
         var cursor = index;
         while self.nodes[cursor].parent.* is parent? do {
@@ -790,10 +792,10 @@ pub struct ConcreteCleanup {
 
 pub fn concrete_cleanup(
     pt: *PerThread<fc>,
-    overlay: *ImplOverlay<>,
+    overlay: *ImplOverlay,
     ty: TypeRef,
 ) -> !VerifyErr ConcreteCleanup where quote fc: *Fcu {
-    var fresh = PtcSolver<>.new();
+    var fresh = PtcSolver.new();
     var evidence = Evidence { ptc: fresh.ref }
     let tree = Shape.expand(pt, overlay, ty, 0usize, evidence.ref)!;
     var steps = Vec<ConcreteDrop>.new();
@@ -810,7 +812,7 @@ pub fn concrete_cleanup(
     ConcreteCleanup { paths: tree.stack, steps: steps }
 }
 
-fn discarded(body: *BodyIr<>, graph: *Cfg, id: ExprId) -> bool {
+fn discarded(body: *BodyIr, graph: *Cfg, id: ExprId) -> bool {
     let parent? = graph.parent(id) else { return false; }
     let view = BodyExprView<.body = body> { id: parent }
     view match {
@@ -823,24 +825,24 @@ fn discarded(body: *BodyIr<>, graph: *Cfg, id: ExprId) -> bool {
 
 pub fn verify_affine_cleanup(
     pt: *PerThread<fc>,
-    body: *BodyIr<>,
+    body: *BodyIr,
     graph: *Cfg,
-    overlay: *ImplOverlay<>,
+    overlay: *ImplOverlay,
 ) -> !VerifyErr CleanupPlan where quote fc: *Fcu {
     check_locals(pt, body, graph, overlay, false)
 }
 
 fn check_locals(
     pt: *PerThread<fc>,
-    body: *BodyIr<>,
+    body: *BodyIr,
     graph: *Cfg,
-    overlay: *ImplOverlay<>,
+    overlay: *ImplOverlay,
     private_group: bool,
     .assumptions: ?*luna_resolution.BodyAssumptions = null,
 ) -> !VerifyErr CleanupPlan where quote fc: *Fcu {
     let n = body.expr_count();
     let locals = body.locals_slice();
-    var fresh = PtcSolver<>.new();
+    var fresh = PtcSolver.new();
     var active = overlay;
     var evidence = Evidence { ptc: fresh.ref }
     if assumptions is scope? do {
@@ -853,7 +855,7 @@ fn check_locals(
         detached: Vec<?ExprId>.new(),
         moved_at: Vec<?ExprId>.new(),
         backedge: Vec<bool>.new(),
-        work: Worklist<>.new(n),
+        work: Worklist.new(n),
     }
 
     m.plan.callback_evidence = callbacks.declared(body)!;
@@ -915,6 +917,10 @@ fn check_locals(
             let id = ExprId.new(cursor.as(u32)).unwrap();
             continue while not graph.active(id, region);
             let consumer? = graph.parent(id) else { continue; }
+
+            -- A borrowed local read does not transfer ownership into a temporary;
+            -- the owning local retains its full linear and drop obligations.
+            continue while program.events[id.index()].action.* == .borrow;
             let unused = discarded(body, graph, id);
             continue while not unused and not holds_operands(body, consumer);
 
@@ -1183,13 +1189,7 @@ fn check_locals(
 -- instead expire at the call. Projected borrows only constrain overlapping
 -- storage. Captures use the same transfer as explicit move expressions.
 impl Machine {
-    fn check_borrows(
-        *self,
-        slot: Slot,
-        body: *BodyIr<>,
-        graph: *Cfg,
-        program: *Program,
-    ) -> !VerifyErr void {
+    fn check_borrows(*self, slot: Slot, body: *BodyIr, graph: *Cfg, program: *Program) -> !VerifyErr void {
         for i in 0usize..program.events.len() {
             let event = self.event(program, i, slot);
             continue while event.action != .borrow
@@ -1294,8 +1294,8 @@ impl CleanupPredecessors {
 impl Machine {
     fn prove_conditional(
         *self,
-        fc: *Fcu<>,
-        body: *BodyIr<>,
+        fc: *Fcu,
+        body: *BodyIr,
         graph: *Cfg,
         program: *Program,
         slot: Slot,
@@ -1351,9 +1351,9 @@ impl Machine {
 -- same overlay, witnesses and type substitutions as ordinary cleanup.
 fn projected_calls(
     pt: *PerThread<fc>,
-    body: *BodyIr<>,
+    body: *BodyIr,
     graph: *Cfg,
-    overlay: *ImplOverlay<>,
+    overlay: *ImplOverlay,
     evidence: *Evidence,
     out: *drop_effects.DropCalls,
 ) -> !VerifyErr void where quote fc: *Fcu {

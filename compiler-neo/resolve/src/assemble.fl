@@ -3,6 +3,7 @@
     import paths. Fresh and extended sessions allocate IDs in the same order.
     The frozen prefix stays read-only across downstream edits.
 -}
+use ast_cache.ParsedAstCache;
 use construction.MacroRegistry;
 use diagnostics.{duplicate, report}
 use expansion.{Changes, expand_file}
@@ -47,21 +48,23 @@ struct AstInput where quote map: *SourceMap, quote file: FileId {
 
 struct Context {
     macro_limits: MacroBudget,
-    strings: *StringPool<>,
-    sources: *SourceMap<>,
+    strings: *StringPool,
+    sources: *SourceMap,
 }
 
 struct Builder {
     registry: MacroRegistry = MacroRegistry.new(),
     recover: bool = false,
-    tree: ModuleTree<>,
+    retain_asts: bool = false,
+    asts: ParsedAstCache = ParsedAstCache.new(),
+    tree: ModuleTree,
     imports: Vec<Import>,
     modules: OrderedSet<ModuleId>,
     overrides: OrderedSet<ModuleId>,
 }
 
 impl Builder {
-    fn new(tree: ModuleTree<>) -> Self {
+    fn new(tree: ModuleTree) -> Self {
         Self {
             tree: tree,
             imports: Vec<Import>.new(),
@@ -267,8 +270,17 @@ impl Builder {
         null
     }
 
-    fn report_error(*self, diag: CompilerDiag<>) -> #emit_diag void {
+    fn report_error(*self, diag: CompilerDiag) -> #emit_diag void {
         macro_diagnostics.forward(diag, self.tree.expansions.as_slice())#
+    }
+
+    fn register_file_ast(
+        *self,
+        tree: *AstTree<map, file>,
+        module: ModuleId,
+        .standalone: bool = false,
+    ) -> #emit_diag !ResolveErr void where quote map: *SourceMap, quote file: FileId {
+        self.register_ast(AstInput<map, file> { tree: tree }, module, .standalone = standalone)
     }
 
     fn register_ast(
@@ -416,7 +428,7 @@ impl Builder {
 
     fn process(
         *self,
-        strings: *StringPool<>,
+        strings: *StringPool,
         module: ModuleId,
         depth: usize,
         budget: *MacroBudget,
@@ -473,7 +485,10 @@ impl Builder {
 
             -- Publish recovered bindings for navigation only. Never execute
             -- expansions from a damaged syntax tree.
-            self.register_ast(AstInput<map, file> { tree: ast.ref }, module)#!;
+            self.register_file_ast(ast.ref, module)#!;
+            if self.retain_asts.* {
+                self.asts.insert<map, file>(module, ast);
+            }
 
             return null;
         }
@@ -496,7 +511,10 @@ impl Builder {
             return batch;
         }
 
-        self.register_ast(AstInput<map, file> { tree: ast.ref }, module)#!;
+        self.register_file_ast(ast.ref, module)#!;
+        if self.retain_asts.* {
+            self.asts.insert<map, file>(module, ast);
+        }
         null
     }
 
@@ -577,9 +595,9 @@ impl Builder {
     }
 }
 
-fn copy_base(base: *PackageSetBase<>) -> ModuleTree<> {
+fn copy_base(base: *PackageSetBase) -> ModuleTree {
     let src = base.tree;
-    var out = ModuleTree<>.new();
+    var out = ModuleTree.new();
     out.items = deliver_alloc<DefaultAllocator.default>(src.items.try_clone());
     out.item_ranges = deliver_alloc<DefaultAllocator.default>(src.item_ranges.try_clone());
     out.modules = deliver_alloc<DefaultAllocator.default>(src.modules.try_clone());
@@ -609,24 +627,23 @@ fn copy_base(base: *PackageSetBase<>) -> ModuleTree<> {
     out
 }
 
-pub fn build_package_set_base(
+pub struct PackageSetBaseWithAsts {
+    pub base: PackageSetBase,
+    pub asts: ParsedAstCache,
+}
+
+fn build_package_set_internal(
     packages: Slice<PackageSources>,
-    sources: *SourceMap<>,
-    strings: *StringPool<>,
-    .recover: bool = false,
-    .macro_limits: MacroBudget = MacroBudget {},
-    .macro_registry: MacroRegistry = MacroRegistry.new(),
-) -> #emit_diag !ResolveErr PackageSetBase<>
-where
-    outcomes
-        modify(sources, strings, packages)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap)
-            and system(),
-{
-    var b = Builder.new(ModuleTree<>.new());
+    sources: *SourceMap,
+    strings: *StringPool,
+    recover: bool,
+    macro_limits: MacroBudget,
+    macro_registry: MacroRegistry,
+    retain_asts: bool,
+) -> #emit_diag !ResolveErr PackageSetBaseWithAsts {
+    var b = Builder.new(ModuleTree.new());
     b.recover = recover;
+    b.retain_asts = retain_asts;
     b.registry = macro_registry;
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
@@ -635,28 +652,80 @@ where
     let next_scope = b.ref.tree.module_count().as(u32);
     let next_decl = b.ref.tree.items.len().as(u32);
     var tree = b.tree;
+    let asts = b.asts;
     link_imports(tree.ref, strings, b.imports, .standalone = recover)#! {
         .MissingImport if recover => {},
         err => return error err,
     }
 
-    PackageSetBase<> { tree: tree, next_decl_raw: next_decl, next_scope_raw: next_scope }
+    PackageSetBaseWithAsts {
+        base: PackageSetBase { tree: tree, next_decl_raw: next_decl, next_scope_raw: next_scope },
+        asts: asts,
+    }
+}
+
+pub fn build_package_set_base(
+    packages: Slice<PackageSources>,
+    sources: *SourceMap,
+    strings: *StringPool,
+    .recover: bool = false,
+    .macro_limits: MacroBudget = MacroBudget {},
+    .macro_registry: MacroRegistry = MacroRegistry.new(),
+) -> #emit_diag !ResolveErr PackageSetBase
+where
+    outcomes
+        modify(sources, strings, packages)
+            and read(.heap, .external)
+            and write(.heap, .external)
+            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
+            and system(),
+{
+    let built =
+        build_package_set_internal(
+            packages,
+            sources,
+            strings,
+            recover,
+            macro_limits,
+            macro_registry,
+            false,
+        )#!;
+    built.base
+}
+
+pub fn build_package_set_base_with_asts(
+    packages: Slice<PackageSources>,
+    sources: *SourceMap,
+    strings: *StringPool,
+    .recover: bool = false,
+    .macro_limits: MacroBudget = MacroBudget {},
+    .macro_registry: MacroRegistry = MacroRegistry.new(),
+) -> #emit_diag !ResolveErr PackageSetBaseWithAsts
+where
+    outcomes
+        modify(sources, strings, packages)
+            and read(.heap, .external)
+            and write(.heap, .external)
+            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
+            and system(),
+{
+    build_package_set_internal(packages, sources, strings, recover, macro_limits, macro_registry, true)
 }
 
 pub fn extend_package_set(
-    base: *PackageSetBase<>,
+    base: *PackageSetBase,
     packages: Slice<PackageSources>,
-    sources: *SourceMap<>,
-    strings: *StringPool<>,
+    sources: *SourceMap,
+    strings: *StringPool,
     .macro_limits: MacroBudget = MacroBudget {},
     .macro_registry: MacroRegistry = MacroRegistry.new(),
-) -> #emit_diag !ResolveErr ResolvedPackageSet<>
+) -> #emit_diag !ResolveErr ResolvedPackageSet
 where
     outcomes
         modify(base, sources, strings, packages)
             and read(.heap, .external)
             and write(.heap, .external)
-            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap)
+            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
             and system(),
 {
     var b = Builder.new(copy_base(base));
@@ -667,7 +736,7 @@ where
     b.add_packages(packages, Context { strings: strings, sources: sources, macro_limits: macro_limits })#!;
     var tree = b.tree;
     link_imports(tree.ref, strings, b.imports)#!;
-    ResolvedPackageSet<> { tree: tree, upstream_decl_end: base.next_decl_raw.* }
+    ResolvedPackageSet { tree: tree, upstream_decl_end: base.next_decl_raw.* }
 }
 
 -- A single-file dump has no dependency snapshots. Keep declarations from
@@ -675,10 +744,10 @@ where
 -- distinguishes these incomplete results from a linked package set.
 pub fn resolve_file(
     ast: *AstTree<map, file>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     pkg: PackageId,
     name: SymId,
-) -> #emit_diag !ResolveErr ResolvedPackageSet<>
+) -> #emit_diag !ResolveErr ResolvedPackageSet
 where
     quote map: *SourceMap,
     quote file: FileId,
@@ -686,17 +755,17 @@ where
         modify(ast, strings, map)
             and read(.heap, .external)
             and write(.heap, .external)
-            and kill(.heap)
+            and kill(.heap, .external)
             and system(),
 {
     return error ResolveErr.InvalidPath while strings.get(name).is_none();
-    var builder = Builder.new(ModuleTree<>.new());
+    var builder = Builder.new(ModuleTree.new());
     let root = builder.module(pkg, null, name, .public)!;
     builder.attach(root, file)!;
-    builder.register_ast(AstInput<map, file> { tree: ast }, root, .standalone = true)#!;
+    builder.register_file_ast(ast, root, .standalone = true)#!;
     var tree = builder.tree;
     link_imports(tree.ref, strings, builder.imports, .standalone = true)#! {
         .MissingImport => {},
     }
-    ResolvedPackageSet<> { tree: tree, upstream_decl_end: 0u32 }
+    ResolvedPackageSet { tree: tree, upstream_decl_end: 0u32 }
 }

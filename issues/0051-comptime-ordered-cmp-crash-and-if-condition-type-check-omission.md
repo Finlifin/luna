@@ -1,7 +1,7 @@
 # Issue 0051: `comptime_vm` 在所有非整数有序比较（`<`/`<=`/`>`/`>=`）上崩溃（`E2503`），且 `elaborate_if_expr` 遗漏 `bool` 条件类型检查
 
 - **严重度**: High（编译期求值对 `f32`/`f64`/`char`/`BitVec` 有序比较全部崩溃；非法非布尔 `if` 条件漏过 `luna check` 并在 LLVM 代码生成或 `comptime_vm` 崩溃）
-- **状态**: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现）
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现）
 - **影响子系统**:
   - `compiler/fcu_elab/src/exprs.rs`（`emit_binary_op` 第 20741–20760 行；`elaborate_if_expr` 第 4447 行）
   - `compiler/comptime_vm/src/val_ops.rs`（`eval_int_binary_val` 第 228–268 行；`eval_scalar_cmp_val` 第 676–730 行）

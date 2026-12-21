@@ -1,0 +1,200 @@
+{-
+    Phase 1 Benchmark Workload: `osdc_coro`
+
+    Exercises Zero-TLS One-Shot Delimited Continuations (OSDC) across both
+    Proposal 0004 execution modes:
+    - Phase A: High-density 1 KiB `BoundedStackPool<1024usize>` with compile-time
+      `require_bounded_stack_bytes(tiny_coro, 1024usize)` certification — 8 waves
+      x 8,192 = 65,536 concurrent coroutines (75% resumed, 25% OSDCU `abort_raw`
+      cancelled, asserting `active_slots() == 0` with zero stack leaks).
+    - Phase B: Multi-round 4-yield stateful OSDC ping-pong on a 64 KiB pooled
+      stack (`BoundedStackPool<65536usize>`) with enclosing re-handling across
+      all 4 suspension points (1,024 coroutines x 4 yields = 4,096 switches).
+
+    Prints a deterministic checksum for `TPDE == max-opt == backend_llvm`.
+-}
+use attrs.compilation.inline_always;
+use std.prelude.*;
+use std.runtime.{BoundedStackPool, require_bounded_stack_bytes}
+
+const FNV_OFFSET: u64 = 0xCBF29CE484222325u64;
+const FNV_PRIME: u64 = 0x100000001B3u64;
+const TINY_WAVES: usize = 8usize;
+const TINY_BATCH: usize = 8192usize;
+const MULTI_COROS: usize = 1024usize;
+const TOTAL_ITERS: usize = TINY_WAVES * TINY_BATCH + MULTI_COROS;
+
+effect yield_step(val: u32, catch k: builtin.Continuation) -> u32;
+
+enum CoroState {
+    done(u32),
+    suspended(u32, builtin.Continuation),
+}
+
+^inline_always
+pure fn fnv_mix(h: u64, v: u64) -> u64 {
+    builtin.math.bit_xor(h, v) *% FNV_PRIME
+}
+
+^inline_always
+fn addr_of(p: *T) -> usize where T {
+    unsafe { builtin.mem.ptr_addr(p) }
+}
+
+{- Single-yield 1 KiB pooled coroutine certified by `require_bounded_stack_bytes`. -}
+fn tiny_coro(id: u32) -> #[yield_step] CoroState {
+    let seed: u32 = id *% 2654435761u32 +% 17u32;
+    let delta = yield_step(seed)#;
+    CoroState.done((seed +% delta) *% 31u32 +% id)
+}
+
+const CERTIFIED_STACK: usize = require_bounded_stack_bytes(tiny_coro, 1024usize);
+
+fn spawn_tiny(pool: *BoundedStackPool<1024usize>, id: u32) -> CoroState {
+    (tiny_coro(id)# {
+        yield_step(v, k) => CoroState.suspended(v, k),
+    })
+        .use(pool)
+}
+
+{- Multi-round 4-yield stateful coroutine preserving accumulators across 4 switches. -}
+fn multi_round_coro(id: u32) -> #[yield_step] CoroState {
+    var acc: u32 = id *% 2654435761u32 +% 17u32;
+    let d0 = yield_step(acc)#;
+    acc = (acc +% d0) *% 17u32 +% id;
+    let d1 = yield_step(acc)#;
+    acc = acc *% 31u32 +% d1;
+    let d2 = yield_step(acc)#;
+    acc = acc +% d2 *% 131u32 +% 7u32;
+    let d3 = yield_step(acc)#;
+    CoroState.done(acc +% d3)
+}
+
+fn spawn_multi(pool: *BoundedStackPool<65536usize>, id: u32) -> CoroState {
+    (multi_round_coro(id)# {
+        yield_step(v, k) => CoroState.suspended(v, k),
+    })
+        .use(pool)
+}
+
+fn resume_multi_raw(k: builtin.Continuation, arg_val: u32) -> #[yield_step] CoroState {
+    var arg = arg_val;
+    var out = CoroState.done(0u32);
+    let ctrl = unsafe { k.resume_raw(addr_of(arg.ref), addr_of(out.ref)) }
+    if ctrl != 0 {
+        abort();
+    }
+    out
+}
+
+fn resume_multi(pool: *BoundedStackPool<65536usize>, k: builtin.Continuation, arg_val: u32) -> CoroState {
+    (resume_multi_raw(k, arg_val)# {
+        yield_step(v, next_k) => CoroState.suspended(v, next_k),
+    })
+        .use(pool)
+}
+
+pub fn main() -> i32 {
+    if CERTIFIED_STACK == 0usize or CERTIFIED_STACK > 1024usize {
+        return 1i32;
+    }
+
+    var checksum: u64 = FNV_OFFSET;
+
+    -- Phase A: 8 waves x 8,192 = 65,536 coroutines on 1 KiB contiguous-slab BoundedStackPool
+    var tiny_pool = unsafe { BoundedStackPool<1024usize>.new(TINY_BATCH) }! {
+        _ => abort(),
+    }
+    var active = Vec<builtin.Continuation>.with_capacity(TINY_BATCH);
+
+    var wave: usize = 0usize;
+    while wave < TINY_WAVES {
+        let base_id = (wave * TINY_BATCH).as(u32);
+        var i: usize = 0usize;
+        while i < TINY_BATCH {
+            spawn_tiny(tiny_pool.ref, base_id +% i.as(u32)) match {
+                .suspended(yielded, k) => {
+                    checksum = fnv_mix(checksum, yielded.as(u64));
+                    active.ref.push(k);
+                },
+                .done(_) => return 2i32,
+            }
+            i += 1usize;
+        }
+        if tiny_pool.ref.active_slots() != TINY_BATCH {
+            return 3i32;
+        }
+
+        var idx: usize = 0usize;
+        while active.len() > 0usize {
+            let k = active.ref.pop().unwrap();
+            if (idx % 4usize) == 3usize {
+                -- Cancel 25% of coroutines via OSDCU cold-path unwinding
+                unsafe {
+                    k.abort_raw();
+                }
+                checksum = fnv_mix(checksum, (base_id +% idx.as(u32)).as(u64));
+            } else {
+                var arg: u32 = (idx % 97usize).as(u32) +% 3u32;
+                var out = CoroState.done(0u32);
+                let ctrl = unsafe { k.resume_raw(addr_of(arg.ref), addr_of(out.ref)) }
+                if ctrl != 0 {
+                    return 4i32;
+                }
+                out match {
+                    .done(res) => checksum = fnv_mix(checksum, res.as(u64)),
+                    .suspended(_, rem) => {
+                        unsafe {
+                            rem.abort_raw();
+                        }
+                        return 5i32;
+                    },
+                }
+            }
+            idx += 1usize;
+        }
+        if tiny_pool.ref.active_slots() != 0usize {
+            return 6i32;
+        }
+        wave += 1usize;
+    }
+
+    -- Phase B: 1,024 coroutines x 4 nested yield/resume ping-pong rounds on 64 KiB pool
+    var deep_pool = unsafe { BoundedStackPool<65536usize>.new(16usize) }! {
+        _ => abort(),
+    }
+    var ci: usize = 0usize;
+    while ci < MULTI_COROS {
+        var st = spawn_multi(deep_pool.ref, ci.as(u32));
+        var round: u32 = 0u32;
+        while round < 4u32 {
+            let step_arg = (round +% 1u32) *% 11u32 +% (ci % 17usize).as(u32);
+            st = st match {
+                .suspended(yv, k) => {
+                    checksum = fnv_mix(checksum, yv.as(u64));
+                    resume_multi(deep_pool.ref, k, step_arg)
+                },
+                .done(_) => return 7i32,
+            }
+            round += 1u32;
+        }
+        st match {
+            .done(final_v) => checksum = fnv_mix(checksum, final_v.as(u64)),
+            .suspended(_, rem) => {
+                unsafe {
+                    rem.abort_raw();
+                }
+                return 8i32;
+            },
+        }
+        ci += 1usize;
+    }
+    if deep_pool.ref.active_slots() != 0usize {
+        return 9i32;
+    }
+
+    println("bench=osdc_coro iters={} checksum={}", TOTAL_ITERS, checksum)! {
+        _ => return 1i32,
+    }
+    0i32
+}

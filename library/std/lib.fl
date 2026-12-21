@@ -705,7 +705,7 @@ pub mod task {
 pub mod ffi;
 
 pub mod rc {
-    pub use rc_mod.Rc;
+    pub use rc_mod.{Rc, RcRef}
 }
 
 pub mod net;

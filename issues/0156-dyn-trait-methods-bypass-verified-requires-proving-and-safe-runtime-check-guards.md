@@ -1,7 +1,7 @@
 # Issue 0156: Second-Order Bypass of `0140` — `dyn Trait` Methods Silently Bypass BOTH `verified fn` Static `requires` Proving (`E7504`) AND Safe-Caller `IirOp::RuntimeCheck` Guards
 
 - **Severity**: **High** (Soundness bypass of `verified fn` contract verification — `verified fn` statically compiles with zero diagnostics yet executes `100 / 0` trapping `SIGILL`, and safe callers execute `op(-5)` violating `requires x > 0` with zero runtime check!)
-- **Status**: `Open` (reproduced on `sound/fixes@32e18f04` / `luna-s1-w8`, `--sysroot library-s1-w8`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@32e18f04` / `luna-s1-w8`, `--sysroot library-s1-w8`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/flow_behavior.rs:2828-2843` (`ExprView::DynCall` never calls `check_callee_preconditions` on the trait method `member`!)
   - `compiler/fcu_iir/src/lower.rs:5552-5635` (`ExprView::DynCall` never emits `IirOp::RuntimeCheck` for `member`'s `requires` preconditions!)

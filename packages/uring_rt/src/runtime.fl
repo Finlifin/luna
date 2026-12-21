@@ -503,12 +503,12 @@ impl AsyncTcpListener {
         let sa = encode_sockaddr_in(ip, port);
         let brc = unsafe { linux.bind(fd, ptr_addr(sa.ref), 16u32) }
         if linux.is_syscall_err(brc) {
-            let _ = linux.close(fd);
+            let _ = unsafe { linux.close(fd) };
             return error UringErr.Os(0 - brc);
         }
         let lrc = linux.listen(fd, backlog);
         if linux.is_syscall_err(lrc) {
-            let _ = linux.close(fd);
+            let _ = unsafe { linux.close(fd) };
             return error UringErr.Os(0 - lrc);
         }
 
@@ -546,7 +546,7 @@ impl AsyncTcpListener {
 impl Drop for AsyncTcpListener {
     fn drop(*self) {
         if self.fd.* >= 0 {
-            let _ = linux.close(self.fd.*);
+            let _ = unsafe { linux.close(self.fd.*) };
             self.fd.* = -1;
         }
     }
@@ -570,7 +570,7 @@ impl AsyncTcpStream {
         let fd = fd_raw.as(i32);
         async_connect_ipv4_on(reactor_addr, fd, ip, port)#! {
             e => {
-                let _ = linux.close(fd);
+                let _ = unsafe { linux.close(fd) };
                 return error e;
             },
         }
@@ -656,7 +656,7 @@ impl AsyncTcpStream {
 impl Drop for AsyncTcpStream {
     fn drop(*self) {
         if self.fd.* >= 0 {
-            let _ = linux.close(self.fd.*);
+            let _ = unsafe { linux.close(self.fd.*) };
             self.fd.* = -1;
         }
     }

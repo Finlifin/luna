@@ -79,6 +79,7 @@ struct Canvas {
     view_height: i32,
     resolved: bool,
     gui: SilverApp,
+    search: ?SilverApp = null,
 
     rgb: Vec<u32>,
     font: GlyphAtlas,
@@ -124,6 +125,10 @@ impl Canvas {
             self.gui.fit_surface(px(435, dpi).as(u32), px(l.dock_height(), dpi).as(u32))! {
                 _ => builtin.control.runtime_abort(),
             }
+        }
+        let field_width = (l.w - l.search_x() - 9).max(1);
+        if self.dpi.* != dpi or (self.layout.w.* - self.layout.search_x() - 9).max(1) != field_width {
+            self.search.* = null;
         }
         self.layout.* = l;
         self.resolved.* = false;
@@ -219,9 +224,9 @@ impl Canvas {
     }
 }
 
-const MINT: u32 = 0x56ffbe;
-const TXT: u32 = 0xeeeeee;
-const DIM: u32 = 0xbababa;
+const MINT: u32 = demo_style.ACCENT;
+const TXT: u32 = demo_style.INK;
+const DIM: u32 = demo_style.MUTED;
 const BLUE: u32 = 0x535353;
 const DARK: u32 = 0x131313;
 const GOLD: u32 = 0xf4af53;
@@ -613,14 +618,17 @@ impl Canvas {
 
 impl Canvas {
     fn bracket(*self, x: i32, y: i32, w: i32, h: i32) {
-        self.rect(x, y, w, h, 0x303030);
-        for i in 0..4 {
-            let u = if i % 2 == 0 { x } else { x + w - 1 }
-            let t = if i < 2 { y } else { y + h - 1 }
-            let dx = if i % 2 == 0 { 8i32 } else { -8i32 }
-            let dy = if i < 2 { 8i32 } else { -8i32 }
-            self.line(u, t, u + dx, t, 0x979797);
-            self.line(u, t, u, t + dy, 0x979797);
+        self.chip(x, y, w, h, demo_style.TINT);
+        self.rect(x + 6, y + h - 2, w - 12, 2, MINT);
+    }
+
+    fn chip(*self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        return while w < 10 or h < 10;
+        self.rect(x, y + 5, w, h - 10, color);
+        for i in 0..5 {
+            let inset = [4, 2, 1, 1, 0][i.as(usize)].*;
+            self.rect(x + inset, y + i, w - inset * 2, 1, color);
+            self.rect(x + inset, y + h - 1 - i, w - inset * 2, 1, color);
         }
     }
 }

@@ -9,12 +9,12 @@ enum Ops {
 pub pure fn magnitude(value: T) -> result: T
 where
     T,
-    requires T == .i8'builtin or T == .i16'builtin,
+    requires T == i8 or T == i16,
     ensures result == value'old or result == -value'old,
 {
     unsafe { Ops.absolute'intrinsic(value).as(T) }
 }
 
 fn run() -> bool {
-    magnitude<.i8'builtin>(-5) == 5
+    magnitude<i8>(-5) == 5
 }

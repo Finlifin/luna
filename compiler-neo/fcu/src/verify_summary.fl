@@ -43,9 +43,9 @@ impl Eq for VerifyFlags {
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
 }
 
-impl Send for VerifyFlags {}
+unsafe impl Send for VerifyFlags {}
 
-impl Sync for VerifyFlags {}
+unsafe impl Sync for VerifyFlags {}
 
 impl VerifyFlags {
     pub const EMPTY: Self = Self {
@@ -96,11 +96,11 @@ impl Clone for FnVerificationSummary {
 
 impl Copy for FnVerificationSummary {}
 
-impl Send for FnVerificationSummary {}
+unsafe impl Send for FnVerificationSummary {}
 
-impl Sync for FnVerificationSummary {}
+unsafe impl Sync for FnVerificationSummary {}
 
-use luna_base.Blake3Hasher;
+use luna_base.FastHasher128;
 use luna_pool.SemanticPool;
 use std.mem.Allocator;
 
@@ -196,7 +196,7 @@ impl FnVerificationSummary {
             or not pool.contains(self.effect_row.term());
         return error SummaryErr.InvalidRow while pool.tag_of(self.error_row.term()) != RawTermTag.error_row
             or pool.tag_of(self.effect_row.term()) != RawTermTag.effect_row;
-        var hash = Blake3Hasher.new();
+        var hash = FastHasher128.new();
         hash.write_str("FLIM4.fn-summary");
         hash.write_u32(self.flags.bits());
         hash.write_u32(self.attributes());

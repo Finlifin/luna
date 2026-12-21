@@ -1,24 +1,12 @@
 -- Both control transfers cross the subject's machine frame.
 -- Expected output: (bool true), with three cleanups per iteration.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-typealias U = .u32'builtin;
-
-impl Duplicate for bool {}
-
-impl Duplicate for U {}
-
-impl Duplicate for *T where T {}
+typealias U = u32;
 
 struct Watch {
     count: *U,
 }
 
-impl Retire for Watch {
+impl Drop for Watch {
     fn drop(*self) {
         let previous = self.count.*.*;
         assumes previous < 100;

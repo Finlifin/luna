@@ -964,7 +964,7 @@ fn resume_under_new_handler(k: builtin.Continuation, arg_val: u32) -> #[scale_dp
 
 pub fn main() -> i32 {
     var drops: u32 = 0u32;
-    var pool = BoundedStackPool<65536usize>.new(4usize)! { _ => abort() };
+    var pool = unsafe { BoundedStackPool<65536usize>.new(4usize) }! { _ => abort() };
 
     -- 1. Escape on first yield under outer handlers (scale=2, bias=+1),
     --    then resume under NEW outer handlers (scale=3, bias=+5)!
@@ -1763,7 +1763,7 @@ pub fn main() -> i32 {
         return 2i32;
     }
     var drops: u32 = 0u32;
-    var pool = BoundedStackPool<1024usize>.new(4usize)! { _ => abort() };
+    var pool = unsafe { BoundedStackPool<1024usize>.new(4usize) }! { _ => abort() };
     let res = (small_coro(drops.ref)# {
         yield_val(v, _k) => { resume (v + 5u32); },
     }).use(pool.ref);
@@ -2003,7 +2003,7 @@ pub fn main() -> i32 {
 
     let total: usize = 1000000usize;
     -- 65536 slots * 1024B = 64 MiB per contiguous slab -> 16 slabs for 1,000,000 coroutines!
-    var pool = BoundedStackPool<1024usize>.new(65536usize)! { _ => abort() };
+    var pool = unsafe { BoundedStackPool<1024usize>.new(65536usize) }! { _ => abort() };
     var coros = Vec<builtin.Continuation>.with_capacity(total);
 
     -- 1. Spawn and suspend ALL 1,000,000 coroutines simultaneously!
@@ -2128,7 +2128,7 @@ fn pool_guard_restores_before_drop_on_local_and_nonlocal_exit() {
 use std.runtime.BoundedStackPool;
 
 fn main() -> i32 {
-    var pool = BoundedStackPool<65536>.new(1)! { _ => return 1i32 };
+    var pool = unsafe { BoundedStackPool<65536>.new(1) }! { _ => return 1i32 };
     let n = (if true {
         return 7i32;
     } else { 0i32 }).use(pool);
@@ -2202,8 +2202,8 @@ struct TaggedPool {
     releases: usize,
 }
 
-impl StackPool for TaggedPool {
-    fn acquire_stack(*self, min_bytes: usize) -> !StackPoolErr StackSlot {
+unsafe impl StackPool for TaggedPool {
+    fn acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot {
         let raw = self.inner.*.as(StackPool).acquire_stack(min_bytes)!;
         unsafe {
             StackSlot.from_raw_parts(
@@ -2238,7 +2238,7 @@ fn work() -> #pause u32 {
 }
 
 fn main() -> i32 {
-    var backing = BoundedStackPool<65536>.new(1)! { _ => return 1i32 };
+    var backing = unsafe { BoundedStackPool<65536>.new(1) }! { _ => return 1i32 };
     var pool = TaggedPool { inner: backing.ref, releases: 0usize };
     let value = (work()# {
         pause(k) => { resume; },
@@ -2265,5 +2265,142 @@ fn main() -> i32 {
             },
         );
         assert_exit_code(&proj.run(name), 0, name);
+    }
+}
+
+#[test]
+fn issue_0330_stack_pool_safety_and_guarded_pool_custom_alloc() {
+    // 1. Safe BoundedStackPool<128usize>.new(1usize) MUST fail at compile time (requires unsafe).
+    let reject_bounded_new = r#"
+use std.runtime.BoundedStackPool;
+
+pub fn main() -> i32 {
+    let _pool = BoundedStackPool<128usize>.new(1usize)! {
+        _ => return 1i32,
+    };
+    0i32
+}
+"#;
+    let proj_bnew = TempFcuProject::new("issue_0330_bounded_new", reject_bounded_new);
+    let err_bnew = build_path_fcu(
+        &proj_bnew.entry_file(),
+        &TempFcuProject::sysroot(),
+        &proj_bnew.cache_dir,
+        &proj_bnew.root.join("bnew"),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 1,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    )
+    .expect_err("safe BoundedStackPool.new must be rejected");
+    assert!(
+        err_bnew.contains("unsafe"),
+        "expected unsafe requirement diagnostic for BoundedStackPool.new, got:\n{err_bnew}"
+    );
+
+    // 2. Safe BoundedStackPool<1024usize>.new_default_slab() MUST fail at compile time.
+    let reject_bounded_default = r#"
+use std.runtime.BoundedStackPool;
+
+pub fn main() -> i32 {
+    let _pool = BoundedStackPool<1024usize>.new_default_slab()! {
+        _ => return 1i32,
+    };
+    0i32
+}
+"#;
+    let proj_bdef = TempFcuProject::new("issue_0330_bounded_def", reject_bounded_default);
+    let err_bdef = build_path_fcu(
+        &proj_bdef.entry_file(),
+        &TempFcuProject::sysroot(),
+        &proj_bdef.cache_dir,
+        &proj_bdef.root.join("bdef"),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 1,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    )
+    .expect_err("safe BoundedStackPool.new_default_slab must be rejected");
+    assert!(
+        err_bdef.contains("unsafe"),
+        "expected unsafe requirement diagnostic for BoundedStackPool.new_default_slab, got:\n{err_bdef}"
+    );
+
+    // 3. Safe `impl StackPool` MUST fail at compile time (`StackPool` is an `unsafe trait`).
+    let reject_safe_impl = r#"
+use std.runtime.{StackPool, StackPoolErr, StackSlot};
+
+struct BogusPool {}
+
+impl StackPool for BogusPool {
+    fn acquire_stack(*self, _min_bytes: usize) -> &self !StackPoolErr StackSlot {
+        error StackPoolErr.PoolExhausted
+    }
+    unsafe fn release_stack(*self, _slot: StackSlot) {}
+    fn pool_id(*self) -> u64 { 1u64 }
+    fn slot_capacity_bytes(*self) -> ?usize { null }
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let proj_impl = TempFcuProject::new("issue_0330_safe_impl", reject_safe_impl);
+    let err_impl = build_path_fcu(
+        &proj_impl.entry_file(),
+        &TempFcuProject::sysroot(),
+        &proj_impl.cache_dir,
+        &proj_impl.root.join("safe_impl"),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 1,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    )
+    .expect_err("safe impl StackPool must be rejected");
+    assert!(
+        err_impl.contains("unsafe"),
+        "expected unsafe impl diagnostic for StackPool, got:\n{err_impl}"
+    );
+
+    // 4. GuardedStackPool with a custom allocator MUST fail with GuardPageSetupFailed
+    //    instead of silently dropping hardware guard pages.
+    let guarded_custom = r#"
+use std.mem.ArenaAllocator;
+use std.runtime.{GuardedStackPool, StackPoolErr};
+
+pub fn main() -> i32 {
+    var arena = ArenaAllocator.with_chunk_size(65536usize)! {
+        _ => return 10i32,
+    };
+    GuardedStackPool<.A = ArenaAllocator, .allocator = arena.ref>.new(16384usize) match {
+        _! => 20i32,
+        error StackPoolErr.GuardPageSetupFailed(_) => 0i32,
+        error _ => 30i32,
+    }
+}
+"#;
+    let proj_guard = TempFcuProject::new("issue_0330_guarded_custom", guarded_custom);
+    for (name, level) in [
+        ("guarded_custom_o0", OptimizationLevel::O0),
+        ("guarded_custom_o2", OptimizationLevel::O2),
+    ] {
+        proj_guard.build(
+            name,
+            FcuBuildOptions {
+                opt_level: level,
+                lto_mode: LtoMode::None,
+                jobs: 2,
+                verify_modules: true,
+                ..FcuBuildOptions::default()
+            },
+        );
+        assert_exit_code(&proj_guard.run(name), 0, name);
     }
 }

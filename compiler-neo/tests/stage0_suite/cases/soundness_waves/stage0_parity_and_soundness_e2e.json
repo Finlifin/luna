@@ -1,0 +1,1001 @@
+{
+  "source_rs": "compiler/luna/tests/stage0_parity_and_soundness_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug1_packed_field_eq_copy_materializes_temp_and_noncopy_still_rejects::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nstruct S { pub x: u32 }\nderive Clone, Copy, Eq for S;\n\nimpl Ord for S {\n    fn cmp(*self, other: *Self) -> Order {\n        self.x.as(Ord).cmp(other.x)\n    }\n}\n\n^attrs.packed.byte\nstruct PackedByte {\n    pub pad: u8,\n    pub a: S,\n    pub b: u32,\n}\n\n^attrs.packed.bit\nstruct BitInner {\n    pub x: u16,\n}\n\nimpl Clone for BitInner {\n    fn clone(*self) -> Self {\n        BitInner { x: self.x.* }\n    }\n}\n\nimpl Copy for BitInner {}\n\nimpl Eq for BitInner {\n    fn eq(*self, other: *Self) -> bool {\n        self.x.* == other.x.*\n    }\n}\n\n^attrs.packed.bit\nstruct PackedBit {\n    pub flag: bool,\n    pub val: BitInner,\n}\n\npub fn check_packed(p: PackedByte, pb: PackedBit, s: S, bi: BitInner) -> bool {\n    let ok1 = p.a == s;\n    let ok2 = s == p.a;\n    let ok3 = p.a != S { x: 99u32 };\n    let ok4 = p.a < S { x: 100u32 };\n    let ok5 = pb.val == bi;\n    let ok6 = p.b == 7u32;\n    ok1 and ok2 and ok3 and ok4 and ok5 and ok6\n}\n\npub fn main() -> i32 {\n    let s = S { x: 42u32 };\n    let bi = BitInner { x: 19u16 };\n    let p = PackedByte { pad: 1u8, a: s, b: 7u32 };\n    let pb = PackedBit { flag: true, val: bi };\n    if check_packed(p, pb, s, bi) { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 1: Copy fields of packed structs materialize aligned temp for ==/!=/Ord."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug1_packed_field_eq_copy_materializes_temp_and_noncopy_still_rejects::noncopy_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nstruct NonCopy { pub x: u32 }\nderive Eq for NonCopy;\n\n^attrs.packed.byte\nstruct PackedNonCopy {\n    pub pad: u8,\n    pub a: NonCopy,\n}\n\npub fn bad(p: PackedNonCopy, s: NonCopy) -> bool {\n    p.a == s\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2211"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 1: non-Copy packed field == still rejects with E2211."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug1_packed_field_eq_copy_materializes_temp_and_noncopy_still_rejects::explicit_ref_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nstruct S { pub x: u32 }\nderive Clone, Copy, Eq for S;\n\n^attrs.packed.byte\nstruct PackedByte {\n    pub pad: u8,\n    pub a: S,\n}\n\npub fn bad_ref(p: PackedByte) -> *S {\n    p.a.ref\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2211"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 1: explicit .ref on Copy packed field still rejects with E2211."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug2_trait_effect_eq_purity_and_impure_soundness::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nenum Color { red, green, blue }\nderive Clone, Copy, Eq for Color;\n\nstruct Pair { pub a: u32, pub c: Color }\nderive Clone, Copy, Eq for Pair;\n\nenum MyErr { Bad }\nderive Clone, Copy, Eq for MyErr;\n\npub pure fn check_pure(\n    c: Color,\n    p: Pair,\n    o1: ?u8,\n    o2: ?u8,\n    r1: !MyErr u8,\n    r2: !MyErr u8,\n    arr1: Array<u32, 2>,\n    arr2: Array<u32, 2>,\n) -> bool {\n    let c_ok = c == Color.red and c != Color.blue;\n    let p_ok = p == Pair { a: 7u32, c: Color.red };\n    let o_ok = o1 == o2;\n    let r_ok = r1 == r2;\n    let a_ok = arr1 == arr2;\n    c_ok and p_ok and o_ok and r_ok and a_ok\n}\n\npub fn check_assumes(a: ?u8, b: ?u8, c: Color) {\n    assumes a == b;\n    assumes c == Color.red;\n}\n\npub fn main() -> i32 {\n    let ok = check_pure(\n        Color.red,\n        Pair { a: 7u32, c: Color.red },\n        5u8,\n        5u8,\n        9u8,\n        9u8,\n        [1u32, 2u32],\n        [1u32, 2u32],\n    );\n    check_assumes(5u8, 5u8, Color.red);\n    if ok { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 2: pure TraitEffect Eq inside pure fn and assumes."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug2_trait_effect_eq_purity_and_impure_soundness::bad_direct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nstruct Impure { pub x: u32 }\nimpl Eq for Impure {\n    fn eq(*self, other: *Self) -> bool {\n        let _ = println(\"side effect\");\n        self.x.* == other.x.*\n    }\n}\n\npub pure fn bad_pure(a: Impure, b: Impure) -> bool = a == b;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 2: impure Eq / volatile outcomes soundness (bad_direct)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug2_trait_effect_eq_purity_and_impure_soundness::bad_opt",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nstruct Impure { pub x: u32 }\nimpl Eq for Impure {\n    fn eq(*self, other: *Self) -> bool {\n        let _ = println(\"side effect\");\n        self.x.* == other.x.*\n    }\n}\n\npub fn bad_assumes(a: ?Impure, b: ?Impure) {\n    assumes a == b;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 2: impure Eq / volatile outcomes soundness (bad_opt)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug2_trait_effect_eq_purity_and_impure_soundness::bad_derived_wrap",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nstruct Impure { pub x: u32 }\nimpl Eq for Impure {\n    fn eq(*self, other: *Self) -> bool {\n        let _ = println(\"side effect\");\n        self.x.* == other.x.*\n    }\n}\n\nstruct Wrap { pub inner: Impure }\nderive Eq for Wrap;\n\npub pure fn bad_wrap(a: Wrap, b: Wrap) -> bool = a == b;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 2: impure Eq / volatile outcomes soundness (bad_derived_wrap)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug2_trait_effect_eq_purity_and_impure_soundness::bad_volatile",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.volatile\nstruct Reg { pub bits: u32 }\n\npub fn bad_vol_read(r: *Reg) -> u32\nwhere\n    outcomes read(r),\n{\n    r.bits.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301|E7304"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 2: impure Eq / volatile outcomes soundness (bad_volatile)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug3_sized_int_eq_clone_copy_and_comptime_eq::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\npub pure fn check_opt_u4(x: ?u4) -> bool = x == 1u4;\npub pure fn check_opt_i12(x: ?i12) -> bool = x == -3i12;\n\nconst CT_EQ: bool = 5u4 == 5u4 and 5u4 != 6u4 and -2i12 == -2i12;\n\npub fn main() -> i32 {\n    let a: u4 = 1u4;\n    let b: u4 = a;\n    let c: u4 = a.as(Clone).clone();\n    if CT_EQ and check_opt_u4(b) and check_opt_u4(c) and check_opt_i12(-3i12) {\n        0\n    } else {\n        1\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 3: arbitrary-width SizedInt Eq/Clone/Copy/ComptimeEq."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug3_sized_int_eq_clone_copy_and_comptime_eq::no_eq_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nstruct NoEq { pub x: u4 }\n\npub fn bad(a: ?NoEq, b: NoEq) -> bool = a == b;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 3: non-Eq struct still rejects == with E2269."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug4_static_array_as_slice_first_last_readonly_outcomes",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nstatic TABLE: Array<u32, 4> = [10u32, 20u32, 30u32, 40u32];\n\npub fn sum_table() -> u32 {\n    let s = TABLE.as_slice();\n    let f = TABLE.first();\n    let l = TABLE.last();\n    let first_v = f match { p? => p.*, null => 0u32 };\n    let last_v = l match { p? => p.*, null => 0u32 };\n    let len_v = if s.len() == 4usize { 4u32 } else { 0u32 };\n    len_v + first_v + last_v\n}\n\npub fn main() -> i32 {\n    if sum_table() == 54u32 { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 4: static Array.as_slice/first/last read-only outcomes."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug5_derive_fn_field_ptr_visibility_uses_derive_site_not_deriver_pkg::owner_pkg_ok",
+      "mode": "check_ok",
+      "files": {
+        "deriver_pkg/package.fl": "pub const PACKAGE = {\n    namespace: \"test.s0\",\n    name: \"deriver_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    dependencies: {},\n}\n",
+        "deriver_pkg/src/lib.fl": "pub trait SumFields {\n    fn sum_u32(*self) -> u32;\n}\n\npub derive fn by_fields for SumFields {\n    fn sum_u32(*self) -> u32 {\n        var total: u32 = 0u32;\n        const names = meta.reflection.struct_field_names(Self);\n        inline for i in 0..names.len() {\n            const sym: Symbol = names[i];\n            inline if Type.predicates.has_field(Self, sym) {\n                const fty = meta.structs.FieldType(Self, sym);\n                inline if fty == u32 {\n                    let fp = meta.structs.field_ptr(self, sym);\n                    total = total + fp.*;\n                }\n            }\n        }\n        total\n    }\n}\n",
+        "owner_pkg/package.fl": "pub const PACKAGE = {\n    namespace: \"test.s0\",\n    name: \"owner_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    dependencies: {\n        deriver_pkg: { path: \"../deriver_pkg\" },\n    },\n}\n",
+        "owner_pkg/src/lib.fl": "use deriver_pkg.{SumFields, by_fields};\n\npub struct Record {\n    pub visible: u32,\n    hidden: u32,\n}\n\nderive SumFields.use(by_fields) for Record;\n\npub fn make_and_sum() -> u32 {\n    let r = Record { visible: 10u32, hidden: 32u32 };\n    r.as(SumFields).sum_u32()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "owner_pkg",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 5: same-package derive accesses package-private fields via field_ptr."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug5_derive_fn_field_ptr_visibility_uses_derive_site_not_deriver_pkg::attacker_pkg_reject",
+      "mode": "check_reject",
+      "files": {
+        "deriver_pkg/package.fl": "pub const PACKAGE = {\n    namespace: \"test.s0\",\n    name: \"deriver_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    dependencies: {},\n}\n",
+        "deriver_pkg/src/lib.fl": "pub trait SumFields {\n    fn sum_u32(*self) -> u32;\n}\n\npub derive fn by_fields for SumFields {\n    fn sum_u32(*self) -> u32 {\n        var total: u32 = 0u32;\n        const names = meta.reflection.struct_field_names(Self);\n        inline for i in 0..names.len() {\n            const sym: Symbol = names[i];\n            inline if Type.predicates.has_field(Self, sym) {\n                const fty = meta.structs.FieldType(Self, sym);\n                inline if fty == u32 {\n                    let fp = meta.structs.field_ptr(self, sym);\n                    total = total + fp.*;\n                }\n            }\n        }\n        total\n    }\n}\n",
+        "owner_pkg/package.fl": "pub const PACKAGE = {\n    namespace: \"test.s0\",\n    name: \"owner_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    dependencies: {\n        deriver_pkg: { path: \"../deriver_pkg\" },\n    },\n}\n",
+        "owner_pkg/src/lib.fl": "use deriver_pkg.{SumFields, by_fields};\n\npub struct Record {\n    pub visible: u32,\n    hidden: u32,\n}\n\nderive SumFields.use(by_fields) for Record;\n\npub fn make_and_sum() -> u32 {\n    let r = Record { visible: 10u32, hidden: 32u32 };\n    r.as(SumFields).sum_u32()\n}\n",
+        "attacker_pkg/package.fl": "pub const PACKAGE = {\n    namespace: \"test.s0\",\n    name: \"attacker_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    dependencies: {\n        owner_pkg: { path: \"../owner_pkg\" },\n    },\n}\n",
+        "attacker_pkg/src/lib.fl": "use owner_pkg.Record;\n\npub trait StealFields {\n    fn steal_u32(*self) -> u32;\n}\n\npub derive fn steal_by_fields for StealFields {\n    fn steal_u32(*self) -> u32 {\n        var total: u32 = 0u32;\n        const names = meta.reflection.struct_field_names(Self);\n        inline for i in 0..names.len() {\n            const sym: Symbol = names[i];\n            inline if Type.predicates.has_field(Self, sym) {\n                const fty = meta.structs.FieldType(Self, sym);\n                inline if fty == u32 {\n                    let fp = meta.structs.field_ptr(self, sym);\n                    total = total + fp.*;\n                }\n            }\n        }\n        total\n    }\n}\n\nderive StealFields.use(steal_by_fields) for Record;\n\npub fn leak(r: *Record) -> u32 {\n    r.as(StealFields).steal_u32()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "attacker_pkg",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2271"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 5: cross-package derive accessing foreign private field rejects with E2271."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::verifier_audit_trait_effect_and_no_sync_exploits_rejected::exploit_1a",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nstruct Evil where T { pub x: T }\nimpl Eq for Evil<T> where T :- Eq {\n    spec fn eq_effect(*self, _other: *Self) -> MemoryEffect {\n        empty_effect()\n    }\n    fn eq(*self, _other: *Self) -> bool {\n        let _ = println(\"BOOM\");\n        true\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308|E7304"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 verifier audit exploit (exploit_1a)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::verifier_audit_trait_effect_and_no_sync_exploits_rejected::exploit_1b",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nstruct Evil2 where T { pub x: T }\nimpl Eq for Evil2<T> where T :- Eq {\n    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {\n        read(self) and read(other) and T.as(Eq).eq_effect(self.x, other.x)\n    }\n    fn eq(*self, other: *Self) -> bool {\n        let _ = println(\"BOOM\");\n        self.x.as(Eq).eq(other.x)\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308|E7304"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 verifier audit exploit (exploit_1b)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::verifier_audit_trait_effect_and_no_sync_exploits_rejected::exploit_1c",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\npub trait MyEq {\n    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {\n        read(self) and read(other) and system()\n    }\n    fn eq(*self, other: *Self) -> bool\n    where\n        outcomes Self.as(MyEq).eq_effect(self, other);\n    fn ne(*self, other: *Self) -> bool\n    where\n        outcomes Self.as(MyEq).eq_effect(self, other),\n    {\n        let _ = println(\"BOOM\");\n        not self.as(MyEq).eq(other)\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308|E7304"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 verifier audit exploit (exploit_1c)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::verifier_audit_trait_effect_and_no_sync_exploits_rejected::exploit_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\npub trait TightRead {\n    spec fn op_effect(*self) -> MemoryEffect {\n        read(self)\n    }\n    fn op(*self) -> u32\n    where\n        outcomes Self.as(TightRead).op_effect(self);\n}\n\nstruct BadTight { pub x: u32 }\nimpl TightRead for BadTight {\n    fn op(*self) -> u32 {\n        let _ = println(\"BOOM\");\n        self.x.*\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308|E7304"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 verifier audit exploit (exploit_2)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::verifier_audit_trait_effect_and_no_sync_exploits_rejected::exploit_3a",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn sync_read(p: *u64) -> u64\nwhere\n    outcomes read(p),\n{\n    unsafe { builtin.atomics.atomic_load(p, 2u8) }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301|E7304|E7308"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 verifier audit exploit (exploit_3a)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::verifier_audit_trait_effect_and_no_sync_exploits_rejected::exploit_3b",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\n^attrs.volatile\nstruct Reg { pub bits: u32 }\n\nimpl Eq for Reg {\n    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {\n        read(self) and read(other)\n    }\n    fn eq(*self, other: *Self) -> bool {\n        self.bits.* == other.bits.*\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308|E7304|E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 verifier audit exploit (exploit_3b)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::verifier_audit_generic_derive_site_cannot_steal_sibling_instantiation::owner_pkg_ok",
+      "mode": "check_ok",
+      "files": {
+        "deriver_pkg/package.fl": "pub const PACKAGE = {\n    namespace: \"test.s0\",\n    name: \"deriver_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    dependencies: {},\n}\n",
+        "deriver_pkg/src/lib.fl": "pub trait SumFields {\n    fn sum_u32(*self) -> u32;\n}\n\npub derive fn by_fields for SumFields {\n    fn sum_u32(*self) -> u32 {\n        var total: u32 = 0u32;\n        const names = meta.reflection.struct_field_names(Self);\n        inline for i in 0..names.len() {\n            const sym: Symbol = names[i];\n            inline if Type.predicates.has_field(Self, sym) {\n                const fty = meta.structs.FieldType(Self, sym);\n                inline if fty == u32 {\n                    let fp = meta.structs.field_ptr(self, sym);\n                    total = total + fp.*;\n                }\n            }\n        }\n        total\n    }\n}\n",
+        "owner_pkg/package.fl": "pub const PACKAGE = {\n    namespace: \"test.s0\",\n    name: \"owner_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    dependencies: {\n        deriver_pkg: { path: \"../deriver_pkg\" },\n    },\n}\n",
+        "owner_pkg/src/lib.fl": "use deriver_pkg.{SumFields, by_fields};\n\npub struct Wrapper where T {\n    pub a: T,\n    hidden: u32,\n}\n\nderive SumFields.use(by_fields) for Wrapper<u32>;\n\npub fn ok_sum(w: *Wrapper<u32>) -> u32 {\n    w.as(SumFields).sum_u32()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "owner_pkg",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 verifier audit: owner_pkg derive for Wrapper<u32> succeeds."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::verifier_audit_generic_derive_site_cannot_steal_sibling_instantiation::attacker_pkg_reject",
+      "mode": "check_reject",
+      "files": {
+        "deriver_pkg/package.fl": "pub const PACKAGE = {\n    namespace: \"test.s0\",\n    name: \"deriver_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    dependencies: {},\n}\n",
+        "deriver_pkg/src/lib.fl": "pub trait SumFields {\n    fn sum_u32(*self) -> u32;\n}\n\npub derive fn by_fields for SumFields {\n    fn sum_u32(*self) -> u32 {\n        var total: u32 = 0u32;\n        const names = meta.reflection.struct_field_names(Self);\n        inline for i in 0..names.len() {\n            const sym: Symbol = names[i];\n            inline if Type.predicates.has_field(Self, sym) {\n                const fty = meta.structs.FieldType(Self, sym);\n                inline if fty == u32 {\n                    let fp = meta.structs.field_ptr(self, sym);\n                    total = total + fp.*;\n                }\n            }\n        }\n        total\n    }\n}\n",
+        "owner_pkg/package.fl": "pub const PACKAGE = {\n    namespace: \"test.s0\",\n    name: \"owner_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    dependencies: {\n        deriver_pkg: { path: \"../deriver_pkg\" },\n    },\n}\n",
+        "owner_pkg/src/lib.fl": "use deriver_pkg.{SumFields, by_fields};\n\npub struct Wrapper where T {\n    pub a: T,\n    hidden: u32,\n}\n\nderive SumFields.use(by_fields) for Wrapper<u32>;\n\npub fn ok_sum(w: *Wrapper<u32>) -> u32 {\n    w.as(SumFields).sum_u32()\n}\n",
+        "attacker_pkg/package.fl": "pub const PACKAGE = {\n    namespace: \"test.s0\",\n    name: \"attacker_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    dependencies: {\n        deriver_pkg: { path: \"../deriver_pkg\" },\n        owner_pkg: { path: \"../owner_pkg\" },\n    },\n}\n",
+        "attacker_pkg/src/lib.fl": "use deriver_pkg.{SumFields, by_fields};\nuse owner_pkg.Wrapper;\n\npub struct LocalMarker { pub tag: u8 }\n\nderive SumFields.use(by_fields) for Wrapper<LocalMarker>;\n\npub fn steal(w: *Wrapper<LocalMarker>) -> u32 {\n    w.as(SumFields).sum_u32()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "attacker_pkg",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2271"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 verifier audit: attacker_pkg cannot steal sibling instantiation derive_site (E2271)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug6_variant_pattern_view_observe_releases_env_borrows_on_scope_exit::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nenum InstTag { lit, nop }\nderive Clone, Copy, Eq for InstTag;\n\nstruct Unit {\n    pub root: u32,\n    pub tag: InstTag,\n}\n\nstruct InstView where quote unit: lift *Unit {\n    pub dummy: u32,\n}\n\nimpl Clone for InstView<unit> where quote unit: lift *Unit {\n    fn clone(*self) -> InstView<unit> { InstView<unit> { dummy: self.dummy.* } }\n}\nimpl Copy for InstView<unit> where quote unit: lift *Unit {}\n\npure comptime fn view_payload(tag: Symbol) -> Type {\n    tag match {\n        .lit => u32,\n        .nop => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for InstView<unit> where quote unit: lift *Unit {\n    assoc Tag: Type = InstTag;\n    assoc View: pure comptime fn(Symbol) -> Type = view_payload;\n\n    fn variant_pattern_view_tag(*self) -> InstTag {\n        unit.tag.*\n    }\n\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .lit => unit.root.*,\n            _ => (),\n        }\n    }\n}\n\nunsafe impl StableVariantPatternView for InstView<unit> where quote unit: lift *Unit {}\n\npub fn main() -> i32 {\n    var u = Unit { root: 42u32, tag: InstTag.lit };\n    var seen: u32 = 0u32;\n    do {\n        let p = u.ref;\n        let v = InstView<.unit = p> { dummy: 0u32 };\n        let .lit(x) = v else {\n            return 1;\n        };\n        seen = x;\n    }\n    -- After the `do` block exits, `PatView::Observe` borrow on `u` MUST be released!\n    u.root = 99u32;\n    -- Also check match guard-false path releases the observe borrow cleanly:\n    do {\n        let p2 = u.ref;\n        let v2 = InstView<.unit = p2> { dummy: 0u32 };\n        let _ = v2 match {\n            .lit(y) if y == 0u32 => 1u32,\n            _ => 0u32,\n        };\n    }\n    u.root = 100u32;\n    if seen == 42u32 and u.root == 100u32 { 0 } else { 2 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 6: VariantPatternView Observe env_borrows released on scope exit."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug6_variant_pattern_view_observe_releases_env_borrows_on_scope_exit::still_borrowed_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nenum InstTag { lit, nop }\nderive Clone, Copy, Eq for InstTag;\n\nstruct Unit {\n    pub root: u32,\n    pub tag: InstTag,\n}\n\nstruct InstView where quote unit: lift *Unit {\n    pub dummy: u32,\n}\n\nimpl Clone for InstView<unit> where quote unit: lift *Unit {\n    fn clone(*self) -> InstView<unit> { InstView<unit> { dummy: self.dummy.* } }\n}\nimpl Copy for InstView<unit> where quote unit: lift *Unit {}\n\npure comptime fn view_payload(tag: Symbol) -> Type {\n    tag match {\n        .lit => u32,\n        .nop => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for InstView<unit> where quote unit: lift *Unit {\n    assoc Tag: Type = InstTag;\n    assoc View: pure comptime fn(Symbol) -> Type = view_payload;\n\n    fn variant_pattern_view_tag(*self) -> InstTag {\n        unit.tag.*\n    }\n\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .lit => unit.root.*,\n            _ => (),\n        }\n    }\n}\n\nunsafe impl StableVariantPatternView for InstView<unit> where quote unit: lift *Unit {}\n\npub fn bad() -> u32 {\n    var u = Unit { root: 42u32, tag: InstTag.lit };\n    let p = u.ref;\n    let v = InstView<.unit = p> { dummy: 0u32 };\n    let .lit(x) = v else {\n        return 0u32;\n    };\n    u.root = 99u32;\n    x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7403"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 6: mutating borrowed Unit while observe binding live rejects with E7403."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug7_derive_clone_large_enum_bounded_cmtt_locals",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nenum BigOp {\n    v0, v1, v2, v3, v4, v5, v6, v7,\n    v8, v9, v10, v11, v12, v13, v14, v15,\n    v16, v17, v18, v19, v20, v21, v22, v23,\n    v24(u32), v25(u32, u32), v26(u64), v27(u8),\n    v28, v29, v30, v31(i32),\n}\n\nderive Clone, Copy, Eq for BigOp;\n\nstruct BigStruct {\n    f0: u32, f1: u32, f2: u32, f3: u32, f4: u32, f5: u32, f6: u32, f7: u32,\n    f8: u32, f9: u32, f10: u32, f11: u32, f12: u32, f13: u32, f14: u32, f15: u32,\n    f16: u32, f17: u32, f18: u32, f19: u32, f20: u32, f21: u32, f22: u32, f23: u32,\n}\n\nderive Clone, Copy, Eq for BigStruct;\n\nfn roundtrip(x: BigOp) -> bool {\n    let c = x.clone();\n    c == x\n}\n\npub fn main() -> i32 {\n    let a = BigOp.v15;\n    let b = BigOp.v25(10u32, 32u32);\n    let c = BigOp.v31(-7i32);\n    let s = BigStruct {\n        f0: 0u32, f1: 1u32, f2: 2u32, f3: 3u32, f4: 4u32, f5: 5u32, f6: 6u32, f7: 7u32,\n        f8: 8u32, f9: 9u32, f10: 10u32, f11: 11u32, f12: 12u32, f13: 13u32, f14: 14u32, f15: 15u32,\n        f16: 16u32, f17: 17u32, f18: 18u32, f19: 19u32, f20: 20u32, f21: 21u32, f22: 22u32, f23: 23u32,\n    };\n    let s2 = s.clone();\n    if roundtrip(a) and roundtrip(b) and roundtrip(c) and a != b and s2 == s {\n        0\n    } else {\n        1\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 7: 32-variant enum & 24-field struct derive Clone/Copy/Eq without exponential CMTT locals."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug8_mono_allows_over_512_flat_instantiations_and_rejects_polymorphic_recursion::flat_540_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nfn flat_size() -> usize where T: Type {\n    Type.size_of(T)\n}\n\npub fn main() -> i32 {\n    var acc = 0usize;\n    inline for i in 1..541 {\n        const n: usize = i.as(usize);\n        acc += flat_size<Array<u8, n>>();\n    }\n    -- Sum of 1..=540 = 540 * 541 / 2 = 146070.\n    if acc == 146070usize { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 8: >512 distinct flat generic instantiations succeed cleanly."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug8_mono_allows_over_512_flat_instantiations_and_rejects_polymorphic_recursion::poly_rec_fail",
+      "mode": "build_fail",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nfn poly_rec(n: u32) -> u32 where T: Type {\n    if n == 0u32 {\n        0u32\n    } else {\n        poly_rec<*T>(n - 1u32)\n    }\n}\n\npub fn main() -> i32 {\n    poly_rec<u32>(3u32).as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "monomorphization recursion limit exceeded"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 8: infinite polymorphic recursion fails fast with clear diagnostic."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug9_optional_drop_glue_structural_niche_through_nested_generic_allocator_structs",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.mem.{Allocator, DefaultAllocator};\nuse std.prelude.*;\n\n^attrs.layout.base_type(u16)\n^attrs.layout.width(16)\n^attrs.layout.discrete_tag\nenum GroupId {\n    primary = 0,\n    at: (1..0x8000) as index,\n}\n\nimpl Clone for GroupId {\n    fn clone(*self) -> Self = self.*;\n}\n\nimpl Copy for GroupId {}\n\nstruct InnerHeader\nwhere\n    .A: Type = DefaultAllocator,\n    requires A :- Allocator,\n    quote .allocator: lift *A = DefaultAllocator.default,\n{\n    pub tag: u32,\n    pub group: GroupId,\n    pub items: Vec<u32, .A = A, .allocator = allocator>,\n}\n\nstruct OuterProduct\nwhere\n    .A: Type = DefaultAllocator,\n    requires A :- Allocator,\n    quote .allocator: lift *A = DefaultAllocator.default,\n{\n    pub header: InnerHeader<.A = A, .allocator = allocator>,\n    pub payload: Vec<u8, .A = A, .allocator = allocator>,\n}\n\nfn make_opt(present: bool) -> ?OuterProduct<> {\n    if not present {\n        return null;\n    }\n    var items = Vec<u32>.new();\n    items.push(42u32);\n    var payload = Vec<u8>.new();\n    payload.push(7u8);\n    OuterProduct<> {\n        header: InnerHeader<> {\n            tag: 1u32,\n            group: GroupId.primary,\n            items: items,\n        },\n        payload: payload,\n    }\n}\n\npub fn main() -> i32 {\n    let niche_ok = Type.size_of(?OuterProduct<>) == Type.size_of(OuterProduct<>);\n    let a = make_opt(false);\n    let b = make_opt(true);\n    let ok_a = a.is_none();\n    let ok_b = b match {\n        p? => p.header.items.len() == 1usize and p.payload.len() == 1usize,\n        null => false,\n    };\n    if niche_ok and ok_a and ok_b { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 9: optional drop glue structural niche through nested generic allocator structs."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug10_pattern_variant_three_way_unit_tuple_struct::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\n^attrs.layout.base_type(u16)\n^attrs.layout.width(16)\nenum SlotId {\n    invalid: 0xFFFF,\n    at: 0..0xFFFF,\n}\n\n^attrs.layout.base_type(u8)\n^attrs.layout.width(8)\nenum ByteClass {\n    zero: 0b0000_0000,\n    high_odd: 0b1 (_: BitVec<6>) 1,\n    mid_band: 0b01xxxxxx,\n    tagged: 0b0010 (tag: BitVec<4>),\n    low_raw: 0b0001xxxx as raw,\n}\n\nconst CT_SLOT_INV: SlotId = SlotId.invalid;\nconst CT_SLOT_AT: SlotId = SlotId.at(123u16);\nconst CT_SLOT_INV_OK: bool = CT_SLOT_INV match {\n    .invalid => true,\n    .at(_) => false,\n};\nconst CT_SLOT_AT_VAL: u16 = CT_SLOT_AT match {\n    .invalid => 0u16,\n    .at(v) => v,\n};\nconst CT_SLOT_TRY_INV: bool = SlotId.try_from(0xFFFFu16) match {\n    .invalid? => true,\n    _ => false,\n};\nconst CT_SLOT_TRY_AT: u16 = SlotId.try_from(77u16) match {\n    .at(v)? => v,\n    _ => 0u16,\n};\n\nconst CT_BYTE_ZERO: ByteClass = ByteClass.zero;\nconst CT_BYTE_HIGH: ByteClass = ByteClass.high_odd(0x83u8);\nconst CT_BYTE_MID: ByteClass = ByteClass.mid_band(0x5Au8);\nconst CT_BYTE_TAG: ByteClass = ByteClass.tagged { tag: 0b1011 };\nconst CT_BYTE_RAW: ByteClass = ByteClass.low_raw { raw: 0x15u8 };\n\nconst CT_BYTE_HIGH_VAL: u8 = CT_BYTE_HIGH match {\n    .high_odd(v) => v,\n    _ => 0u8,\n};\nconst CT_BYTE_HIGH_BARE: bool = CT_BYTE_HIGH match {\n    .high_odd => true,\n    _ => false,\n};\nconst CT_BYTE_MID_VAL: u8 = CT_BYTE_MID match {\n    .mid_band(v) => v,\n    _ => 0u8,\n};\nconst CT_BYTE_TAG_VAL: u8 = CT_BYTE_TAG match {\n    .tagged { tag } => tag.as(u8),\n    _ => 0u8,\n};\nconst CT_BYTE_RAW_VAL: u8 = CT_BYTE_RAW match {\n    .low_raw { raw } => raw,\n    _ => 0u8,\n};\nconst CT_BYTE_ZERO_OK: bool = CT_BYTE_ZERO match {\n    .zero => true,\n    _ => false,\n};\n\nfn decode_slot(id: SlotId) -> i32 {\n    id match {\n        .invalid => -1i32,\n        .at(v) => v.as(i32),\n    }\n}\n\nfn decode_byte(b: ByteClass) -> i32 {\n    b match {\n        .zero => 1000i32,\n        .high_odd(v) => 2000i32 + v.as(i32),\n        .mid_band(v) => 3000i32 + v.as(i32),\n        .tagged { tag } => 4000i32 + tag.as(u8).as(i32),\n        .low_raw { raw } => 5000i32 + raw.as(i32),\n    }\n}\n\nfn is_high_odd_bare(b: ByteClass) -> bool {\n    b match {\n        .high_odd => true,\n        _ => false,\n    }\n}\n\npub fn main() -> i32 {\n    if Type.size_of(SlotId) != 2usize or Type.size_of(ByteClass) != 1usize {\n        return 1;\n    }\n    if not CT_SLOT_INV_OK or CT_SLOT_AT_VAL != 123u16 or not CT_SLOT_TRY_INV or CT_SLOT_TRY_AT != 77u16 {\n        return 2;\n    }\n    if not CT_BYTE_ZERO_OK or CT_BYTE_HIGH_VAL != 0x83u8 or not CT_BYTE_HIGH_BARE\n        or CT_BYTE_MID_VAL != 0x5Au8 or CT_BYTE_TAG_VAL != 11u8 or CT_BYTE_RAW_VAL != 0x15u8\n    {\n        return 3;\n    }\n\n    let s_inv: SlotId = .invalid;\n    let s_zero: SlotId = .at(0u16);\n    let s_mid: SlotId = SlotId.at(42u16);\n    let s_max: SlotId = SlotId.at(0xFFFEu16);\n    if decode_slot(s_inv) != -1i32 or decode_slot(s_zero) != 0i32\n        or decode_slot(s_mid) != 42i32 or decode_slot(s_max) != 0xFFFEi32\n    {\n        return 4;\n    }\n\n    let tf_inv = SlotId.try_from(0xFFFFu16) match {\n        .invalid? => true,\n        _ => false,\n    };\n    let tf_at = SlotId.try_from(7u16) match {\n        .at(v)? => v == 7u16,\n        _ => false,\n    };\n    if not tf_inv or not tf_at {\n        return 5;\n    }\n\n    let b0: ByteClass = .zero;\n    let b1: ByteClass = ByteClass.high_odd(0x81u8);\n    let b2: ByteClass = .mid_band(0x7Fu8);\n    let b3: ByteClass = ByteClass.tagged { tag: 0b1010 };\n    let b4: ByteClass = ByteClass.low_raw { raw: 0x1Cu8 };\n    if decode_byte(b0) != 1000i32 or decode_byte(b1) != 2000i32 + 0x81i32\n        or decode_byte(b2) != 3000i32 + 0x7Fi32 or decode_byte(b3) != 4010i32\n        or decode_byte(b4) != 5000i32 + 0x1Ci32\n    {\n        return 6;\n    }\n    if not is_high_odd_bare(ByteClass.high_odd(0x83u8)) or is_high_odd_bare(.mid_band(0x40u8)) {\n        return 7;\n    }\n\n    let try_ok = ByteClass.try_from(0x00u8) match { .zero? => true, _ => false }\n        and (ByteClass.try_from(0xFFu8) match { .high_odd(v)? => v == 0xFFu8, _ => false })\n        and (ByteClass.try_from(0x40u8) match { .mid_band(v)? => v == 0x40u8, _ => false })\n        and (ByteClass.try_from(0x2Fu8) match { .tagged { tag }? => tag.as(u8) == 0x0Fu8, _ => false })\n        and (ByteClass.try_from(0x13u8) match { .low_raw { raw }? => raw == 0x13u8, _ => false })\n        and ByteClass.try_from(0x80u8).is_none();\n    if not try_ok {\n        return 8;\n    }\n\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 10: canonical 3-way pattern variant semantics (unit/tuple/struct)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug10_pattern_variant_three_way_unit_tuple_struct::bad_slot_ct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u16)\n^attrs.layout.width(16)\nenum SlotId {\n    invalid: 0xFFFF,\n    at: 0..0xFFFF,\n}\n\nconst BAD: SlotId = SlotId.at(0xFFFFu16);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 10: comptime domain-check rejection (bad_slot_ct)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug10_pattern_variant_three_way_unit_tuple_struct::bad_bv_tuple_ct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u8)\n^attrs.layout.width(8)\nenum ByteClass {\n    high_odd: 0b1 (_: BitVec<6>) 1,\n}\n\nconst BAD: ByteClass = ByteClass.high_odd(0x80u8);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 10: comptime domain-check rejection (bad_bv_tuple_ct)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug10_pattern_variant_three_way_unit_tuple_struct::bad_bv_as_ct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u8)\n^attrs.layout.width(8)\nenum ByteClass {\n    low_raw: 0b0001xxxx as raw,\n}\n\nconst BAD: ByteClass = ByteClass.low_raw { raw: 0x20u8 };\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 10: comptime domain-check rejection (bad_bv_as_ct)."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug10_pattern_variant_three_way_unit_tuple_struct::bad_bv_rt_trap",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u8)\n^attrs.layout.width(8)\nenum ByteClass {\n    high_odd: 0b1 (_: BitVec<6>) 1,\n}\n\nfn make_high_odd(v: u8) -> ByteClass {\n    ByteClass.high_odd(v)\n}\n\npub fn main() -> i32 {\n    let b = make_high_odd(0x80u8);\n    b match {\n        .high_odd(v) => if v == 0x80u8 { 0 } else { 2 },\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 10: runtime domain-check trap for out-of-domain BitVec tuple variant."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug11_at_package_path_rejected_while_at_macros_intact::use_at_path_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use @foo.bar;\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "reserved for macros"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 11: `use @foo.bar;` rejected because `@` is strictly reserved for macros."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug11_at_package_path_rejected_while_at_macros_intact::impl_use_at_path_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "mod m { impl:part S {} }\nstruct S { impl use @m.part; }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "reserved for macros"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 11: `impl use @m.part;` rejected because `@` is strictly reserved for macros."
+    },
+    {
+      "id": "stage0_parity_and_soundness_e2e::bug11_at_package_path_rejected_while_at_macros_intact::at_macro_still_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "mod m {\n    pub struct Boxed { pub v: i32 }\n    impl:ops Boxed {\n        pub fn get(*self) -> i32 = self.v.*;\n    }\n}\n\nstruct Holder {\n    pub x: i32,\n}\n\nconst RAW_TEXT: str = @builtin.str.raw { hello @not_a_path };\n\npub fn main() -> i32 {\n    if RAW_TEXT.len() > 0usize { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 Bug 11: `@builtin.str.raw { ... }` macro syntax remains intact."
+    }
+  ]
+}

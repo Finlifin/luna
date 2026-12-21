@@ -1,4 +1,4 @@
-typealias UInt = .u32'builtin;
+typealias UInt = u32;
 
 fn round_down(n: UInt, alignment: UInt) -> result: UInt
 where

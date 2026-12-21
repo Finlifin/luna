@@ -1,5 +1,6 @@
 # Issue 0009: `std.ffi.c`（`StaticLink` / `DynamicLink` / `c.Ptr` / `c.ConstPtr`）编译器能力缺口汇总
 
+- **Status**: Resolved — closed per triage #490 (completed/superseded legacy tracker; no open scope remains)
 - **日期**：2026-12-11
 - **基线提交**：`34bf5b0a`（`dev`）
 - **背景**：按作者确认的 FFI 方案实现了 `library/std/ffi/c.fl`（`c.void`、`c.Ptr<T>`、`c.ConstPtr<T>`、`EffectiveReturnType` 默认将 `Ptr`/`ConstPtr` 返回值套 `?`、`CallConv`、`FunctionDescriptor`/`c.func`、`GlobalDescriptor`/`c.global`、`DynamicLib` 真 POSIX `dlopen`/`dlsym`/`dlclose` + 弱符号 `weak_symbol`、`StaticLink`、`DynamicLink`）以及 `meta.Map<Symbol, V>` 的 `ExtendedVariadicCollector`。其中 `c.Ptr`/`c.ConstPtr`、`EffectiveReturnType` 和 `DynamicLib.open("libm.so.6")` 调用真实 C `sin(0.5)` 与缺失弱符号返回 `null` 均已端到端跑通；完整 `c.StaticLink { ... }` / `c.DynamicLink { ... }` 编译期生成仍依赖以下 4 项编译器能力。

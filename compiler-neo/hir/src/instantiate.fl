@@ -6,7 +6,7 @@
 -}
 use graph.{HirClauseTag, HirElement, HirNode, HirNodeId, HirTakeView}
 use ir.{FileHir, HirExprId, HirItemId, HirOwnerRecord, HirPatId, HirPatRow}
-use luna_base.{Blake3Hasher, DeclId, Digest128, ExtraSlice, ItemRelSpan}
+use luna_base.{DeclId, Digest128, ExtraSlice, FastHasher128, ItemRelSpan}
 use std.prelude.*;
 
 pub enum DeriveErr {
@@ -17,14 +17,14 @@ pub enum DeriveErr {
 derive Clone, Copy, Eq, Debug for DeriveErr;
 
 struct Expansion {
-    out: FileHir<>,
+    out: FileHir,
     next: u32,
     span: ItemRelSpan,
     seed: Digest128,
 }
 
 fn combine(a: Digest128, b: Digest128, position: u32) -> Digest128 {
-    var hash = Blake3Hasher.new();
+    var hash = FastHasher128.new();
     hash.write_str("luna.derive.impl.v1");
     let left = a.bytes;
     hash.write_bytes(left.as_slice());
@@ -107,13 +107,7 @@ impl Expansion {
         e
     }
 
-    fn copy_node(
-        *self,
-        src: *FileHir<>,
-        id: HirNodeId,
-        parent: DeclId,
-        depth: u32,
-    ) -> !DeriveErr HirNodeId {
+    fn copy_node(*self, src: *FileHir, id: HirNodeId, parent: DeclId, depth: u32) -> !DeriveErr HirNodeId {
         return error DeriveErr.LimitExceeded while depth >= 256u32;
         var node = src.node(id).ok_or(DeriveErr.InvalidTemplate)!;
         var children = Vec<HirNodeId>.new();
@@ -209,12 +203,7 @@ pub struct Derivation {
 derive Clone, Copy for Derivation;
 
 impl Derivation {
-    pub fn instantiate(
-        self,
-        site: *FileHir<>,
-        strategy_source: *FileHir<>,
-        start: u32,
-    ) -> !DeriveErr FileHir<> {
+    pub fn instantiate(self, site: *FileHir, strategy_source: *FileHir, start: u32) -> !DeriveErr FileHir {
         let origin = site.diag_span(self.trait_head).ok_or(DeriveErr.InvalidTemplate)!;
         let span = ItemRelSpan.direct(origin.start, origin.len).ok_or(DeriveErr.InvalidTemplate)!;
         var owner = self.application;
@@ -222,15 +211,17 @@ impl Derivation {
             or self.strategy.item_tag != .deriver_def;
         let strategy_hash = combine(self.strategy.header_hash, self.strategy.body_hash, self.ordinal);
         var instance = Expansion {
-            out: FileHir<>.new(site.pkg.*, site.file.*, owner.module),
+            out: FileHir.new(site.pkg.*, site.file.*, owner.module),
             next: start,
             span: span,
             seed: combine(owner.header_hash, strategy_hash, self.ordinal),
         }
 
         -- Synthetic spans are anchored at the derive application.
-        -- Keep one position instead of copying the file's line table.
+        -- Keep one position instead of copying the file's line table, and
+        -- preserve the defining package of the strategy template.
         instance.out.generated_at = site.source_position(origin.start);
+        instance.out.strategy_pkg = strategy_source.pkg.*;
         let key = instance.ref.fresh()!;
         var children = Vec<HirNodeId>.new();
         children.push(instance.ref.copy_node(site, self.trait_head, key, 0u32)!);
@@ -315,15 +306,12 @@ impl Derivation {
 }
 
 test derive_instantiation_relocates_owners_and_typed_edges {
-    var strings = luna_base.StringPool<>.new();
-    let file =
-        regression
-            .build(
-                "trait Bits { fn read(value:u8) -> u8; } derive fn produce for Bits { fn "
-                "read(value:u8) -> u8 { let x = value; x'bitvec.as(u8) } } struct Key {}\nderive "
-                "Bits.use(produce) for Key;",
-                strings.ref,
-            );
+    var strings = luna_base.StringPool.new();
+    let src =
+        "trait Bits { fn read(value:u8) -> u8; } derive fn produce for Bits { fn "
+        "read(value:u8) -> u8 { let x = value; x'bitvec.as(u8) } } struct Key {}\nderive "
+        "Bits.use(produce) for Key;";
+    let file = regression.build(src, strings.ref);
     var original: ?HirOwnerRecord = null;
     var application: ?HirOwnerRecord = null;
     for i in 0usize..file.owner_count() {
@@ -372,4 +360,27 @@ test derive_instantiation_relocates_owners_and_typed_edges {
     std.panic.assert_eq(views, 1usize);
     let other = selected.instantiate(file.ref, file.ref, 400u32).unwrap();
     std.panic.assert_eq(instance.header_hash, other.ref.owners_slice()[1usize].header_hash.*);
+    std.panic.assert_eq(out.strategy_pkg, file.pkg);
+
+    var consumer = regression.build(src, strings.ref);
+    consumer.pkg = luna_base.PackageId.new(7u16).unwrap();
+    var consumer_app: ?HirOwnerRecord = null;
+    for i in 0usize..consumer.owner_count() {
+        let owner = consumer.owners_slice()[i].*;
+        if owner.item_tag == .derive_def {
+            consumer_app = owner;
+        }
+    }
+    let consumer_site = consumer_app.unwrap();
+    let consumer_req = consumer.ref.child(consumer_site.node, 0usize).unwrap();
+    let cross_selected = Derivation {
+        application: consumer_site,
+        trait_head: consumer.ref.child(consumer_req, 0usize).unwrap(),
+        subject: consumer.ref.child(consumer_site.node, 1usize).unwrap(),
+        ordinal: 0u32,
+        strategy: original.unwrap(),
+    }
+    let cross = cross_selected.instantiate(consumer.ref, file.ref, 500u32).unwrap();
+    std.panic.assert_eq(cross.pkg, consumer.pkg);
+    std.panic.assert_eq(cross.strategy_pkg, file.pkg);
 }

@@ -1,0 +1,765 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave3_union_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_predicates_agree_for_literals_parameters_and_builder_results",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse meta.UnionBuilder;\n\npub union Bits { bits: u32, val: f32, }\npub typealias Alias = Bits;\npub union Slot where T :- Copy { item: T, raw: u64, }\npub struct Point { x: u32, }\n\ncomptime fn classify(subject: Type) -> bool {\n    Type.predicates.is_union(subject) and not Type.predicates.is_struct(subject)\n}\n\ncomptime fn check_kinds() -> i32 {\n    if not Type.predicates.is_union(Bits) or Type.predicates.is_union(Point) {\n        return 1i32;\n    }\n    if not classify(Alias) or not classify(Slot<u32>) {\n        return 2i32;\n    }\n    if classify(Point) or classify(u32) {\n        return 3i32;\n    }\n    var builder = UnionBuilder.new(.name = .Synth, .is_c_abi = true);\n    builder.add_field(.bits, u32);\n    let Draft = builder.Build()! { _ => return 4i32, };\n    if not Type.predicates.is_union(Draft) or not classify(Draft) {\n        return 5i32;\n    }\n    0i32\n}\n\nconst RESULT_CODE: i32 = check_kinds();\n\nfn after_specialization() -> bool\nwhere T\n{\n    Type.predicates.is_union(T)\n}\n\npub fn main() -> i32 {\n    if not after_specialization<Alias>() or after_specialization<Point>() {\n        return 6i32;\n    }\n    RESULT_CODE\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::native_union_bit_reinterpret_layout_and_c_abi_e2e::union_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub union FloatBits {\n    bits: u32,\n    val: f32,\n}\n\nimpl Clone for FloatBits {\n    fn clone(*self) -> Self {\n        FloatBits { bits: unsafe { self.*.bits } }\n    }\n}\n\nimpl Copy for FloatBits {}\n\n^attrs.abi(.c)\npub union Mixed {\n    byte: u8,\n    wide: u64,\n}\n\n^attrs.layout.align(16)\npub union Aligned16 {\n    a: u32,\n    b: f32,\n}\n\npub union GenericSlot where T :- Copy {\n    item: T,\n    raw: u64,\n}\n\n^attrs.abi(.c)\npub fn pass_union_c(u: FloatBits) -> u32 {\n    unsafe { u.bits }\n}\n\npub fn main() -> i32 {\n    -- 1. Single-field union literal initialization & IEEE-754 f32 -> u32 reinterpretation\n    var u = FloatBits { val: 1.0f32 };\n    let b1 = unsafe { u.bits };\n    if b1 != 0x3f800000u32 {\n        return 1i32;\n    }\n\n    -- 2. Replacing a union member and reading the shared storage require unsafe.\n    unsafe { u.bits = 0x40000000u32; }\n    let f1 = unsafe { u.val };\n    if f1 != 2.0f32 {\n        return 2i32;\n    }\n\n    -- 3. Dot-constructor syntax from docs (`FloatBits.bits(...)`)\n    let u2 = FloatBits.bits(0xc0400000u32);\n    let f2 = unsafe { u2.val };\n    if f2 != -3.0f32 {\n        return 3i32;\n    }\n\n    -- 4. C ABI function passing union by value\n    if pass_union_c(FloatBits { val: 1.0f32 }) != 0x3f800000u32 {\n        return 4i32;\n    }\n\n    -- 5. Layout queries (`Type.size_of` / `Type.align_of`)\n    if Type.size_of(FloatBits) != 4usize or Type.align_of(FloatBits) != 4usize {\n        return 5i32;\n    }\n    if Type.size_of(Mixed) != 8usize or Type.align_of(Mixed) != 8usize {\n        return 6i32;\n    }\n    if Type.size_of(Aligned16) != 16usize or Type.align_of(Aligned16) != 16usize {\n        return 7i32;\n    }\n\n    -- 6. Generic union with `where T :- Copy`\n    var g = GenericSlot<u32> { item: 42u32 };\n    let gv = unsafe { g.item };\n    if gv != 42u32 {\n        return 8i32;\n    }\n    unsafe { g.raw = 99u64; }\n    if unsafe { g.raw } != 99u64 {\n        return 9i32;\n    }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::native_union_bit_reinterpret_layout_and_c_abi_e2e::union_ok_o0",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub union FloatBits {\n    bits: u32,\n    val: f32,\n}\n\nimpl Clone for FloatBits {\n    fn clone(*self) -> Self {\n        FloatBits { bits: unsafe { self.*.bits } }\n    }\n}\n\nimpl Copy for FloatBits {}\n\n^attrs.abi(.c)\npub union Mixed {\n    byte: u8,\n    wide: u64,\n}\n\n^attrs.layout.align(16)\npub union Aligned16 {\n    a: u32,\n    b: f32,\n}\n\npub union GenericSlot where T :- Copy {\n    item: T,\n    raw: u64,\n}\n\n^attrs.abi(.c)\npub fn pass_union_c(u: FloatBits) -> u32 {\n    unsafe { u.bits }\n}\n\npub fn main() -> i32 {\n    -- 1. Single-field union literal initialization & IEEE-754 f32 -> u32 reinterpretation\n    var u = FloatBits { val: 1.0f32 };\n    let b1 = unsafe { u.bits };\n    if b1 != 0x3f800000u32 {\n        return 1i32;\n    }\n\n    -- 2. Replacing a union member and reading the shared storage require unsafe.\n    unsafe { u.bits = 0x40000000u32; }\n    let f1 = unsafe { u.val };\n    if f1 != 2.0f32 {\n        return 2i32;\n    }\n\n    -- 3. Dot-constructor syntax from docs (`FloatBits.bits(...)`)\n    let u2 = FloatBits.bits(0xc0400000u32);\n    let f2 = unsafe { u2.val };\n    if f2 != -3.0f32 {\n        return 3i32;\n    }\n\n    -- 4. C ABI function passing union by value\n    if pass_union_c(FloatBits { val: 1.0f32 }) != 0x3f800000u32 {\n        return 4i32;\n    }\n\n    -- 5. Layout queries (`Type.size_of` / `Type.align_of`)\n    if Type.size_of(FloatBits) != 4usize or Type.align_of(FloatBits) != 4usize {\n        return 5i32;\n    }\n    if Type.size_of(Mixed) != 8usize or Type.align_of(Mixed) != 8usize {\n        return 6i32;\n    }\n    if Type.size_of(Aligned16) != 16usize or Type.align_of(Aligned16) != 16usize {\n        return 7i32;\n    }\n\n    -- 6. Generic union with `where T :- Copy`\n    var g = GenericSlot<u32> { item: 42u32 };\n    let gv = unsafe { g.item };\n    if gv != 42u32 {\n        return 8i32;\n    }\n    unsafe { g.raw = 99u64; }\n    if unsafe { g.raw } != 99u64 {\n        return 9i32;\n    }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::native_union_rejects_safe_field_read_compile_fail",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub union Bits {\n    i: u32,\n    f: f32,\n}\n\npub fn main() -> i32 {\n    let u = Bits { i: 7u32 };\n    let x = u.i;\n    if x == 7u32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "unsafe",
+          "union"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::native_union_rejects_non_copy_field_compile_fail",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub struct Owned {\n    id: i32,\n}\n\nimpl Drop for Owned {\n    fn drop(*self) {}\n}\n\npub union BadUnion {\n    owned: Owned,\n    num: i32,\n}\n\npub fn main() -> i32 {\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "union",
+          "ManuallyDrop"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::native_union_rejects_multi_field_literal_compile_fail",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub union Bits {\n    i: u32,\n    f: f32,\n}\n\npub fn main() -> i32 {\n    let _u = Bits { i: 1u32, f: 1.0f32 };\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::proven_terminating_loop_emits_willreturn_directly_in_llvm_ir::loop_willreturn_check",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn sum_down(n: u64) -> u64 {\n    var i = n;\n    var acc = 0u64;\n    while i > 0u64 {\n        decreases i;\n        acc = acc +% i;\n        i = i -% 1u64;\n    }\n    acc\n}\n\npub fn main() -> i32 {\n    if sum_down(10u64) == 55u64 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::proven_terminating_loop_emits_willreturn_directly_in_llvm_ir::loop_willreturn_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn sum_down(n: u64) -> u64 {\n    var i = n;\n    var acc = 0u64;\n    while i > 0u64 {\n        decreases i;\n        acc = acc +% i;\n        i = i -% 1u64;\n    }\n    acc\n}\n\npub fn main() -> i32 {\n    if sum_down(10u64) == 55u64 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "sum_down",
+            "attr_contains": [
+              "willreturn"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::proven_terminating_loop_emits_willreturn_directly_in_llvm_ir::loop_willreturn_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn sum_down(n: u64) -> u64 {\n    var i = n;\n    var acc = 0u64;\n    while i > 0u64 {\n        decreases i;\n        acc = acc +% i;\n        i = i -% 1u64;\n    }\n    acc\n}\n\npub fn main() -> i32 {\n    if sum_down(10u64) == 55u64 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::cross_allocator_method_call_arity_e2e::cross_alloc_check",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.mem.{Allocator, DefaultAllocator, FixedBufferAllocator, Layout, RawBlock};\n\npub struct Pool\nwhere\n    .A: Type = DefaultAllocator,\n    requires A :- Allocator,\n    quote .allocator: lift *A = DefaultAllocator.default,\n{\n    items: Vec<i32, .A = A, .allocator = allocator>,\n}\n\nimpl Pool<.A = A, .allocator = alloc>\nwhere\n    A :- Allocator,\n    quote alloc: lift *A,\n{\n    pub fn new() -> Self {\n        Pool<.A = A, .allocator = alloc> {\n            items: Vec<i32, .A = A, .allocator = alloc>.new(),\n        }\n    }\n\n    pub fn absorb(*self, other: Vec<i32, .A = G, .allocator = ga>) -> usize\n    where\n        G :- Allocator,\n        quote ga: lift *G,\n    {\n        other.len()\n    }\n}\n\npub fn main() -> i32 {\n    let layout = Layout.new(256, 8).unwrap();\n    var backing = Array<u64, 32>.from_repeat(0u64);\n    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) };\n    var arena = unsafe { FixedBufferAllocator.from_raw_block(block) };\n\n    var custom_vec = Vec<i32, .A = FixedBufferAllocator, .allocator = arena.ref>.new();\n    custom_vec.push(10i32)! {\n        _ => return 1i32,\n    }\n    custom_vec.push(20i32)! {\n        _ => return 2i32,\n    }\n\n    let pool = Pool.new();\n    let n = pool.absorb(custom_vec);\n    if n != 2usize {\n        return 3i32;\n    }\n    if arena.live_allocations() != 0usize {\n        return 4i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::cross_allocator_method_call_arity_e2e::cross_alloc_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.mem.{Allocator, DefaultAllocator, FixedBufferAllocator, Layout, RawBlock};\n\npub struct Pool\nwhere\n    .A: Type = DefaultAllocator,\n    requires A :- Allocator,\n    quote .allocator: lift *A = DefaultAllocator.default,\n{\n    items: Vec<i32, .A = A, .allocator = allocator>,\n}\n\nimpl Pool<.A = A, .allocator = alloc>\nwhere\n    A :- Allocator,\n    quote alloc: lift *A,\n{\n    pub fn new() -> Self {\n        Pool<.A = A, .allocator = alloc> {\n            items: Vec<i32, .A = A, .allocator = alloc>.new(),\n        }\n    }\n\n    pub fn absorb(*self, other: Vec<i32, .A = G, .allocator = ga>) -> usize\n    where\n        G :- Allocator,\n        quote ga: lift *G,\n    {\n        other.len()\n    }\n}\n\npub fn main() -> i32 {\n    let layout = Layout.new(256, 8).unwrap();\n    var backing = Array<u64, 32>.from_repeat(0u64);\n    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) };\n    var arena = unsafe { FixedBufferAllocator.from_raw_block(block) };\n\n    var custom_vec = Vec<i32, .A = FixedBufferAllocator, .allocator = arena.ref>.new();\n    custom_vec.push(10i32)! {\n        _ => return 1i32,\n    }\n    custom_vec.push(20i32)! {\n        _ => return 2i32,\n    }\n\n    let pool = Pool.new();\n    let n = pool.absorb(custom_vec);\n    if n != 2usize {\n        return 3i32;\n    }\n    if arena.live_allocations() != 0usize {\n        return 4i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::implicit_deref",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    let n = cell.ref.number.*;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2272"
+        ],
+        "diag_substrings": [
+          "union"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::implicit_deref_unsafe",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    unsafe { let n = cell.ref.number.*; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::pointer",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    let p = cell.ref; let n = p.number.*;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2272"
+        ],
+        "diag_substrings": [
+          "union"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::pointer_unsafe",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    unsafe { let p = cell.ref; let n = p.number.*; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::explicit_deref",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    let p = cell.ref; let n = p.*.number;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2272"
+        ],
+        "diag_substrings": [
+          "union"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::explicit_deref_unsafe",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    unsafe { let p = cell.ref; let n = p.*.number; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::address",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    let addr = cell.number.ref;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2272"
+        ],
+        "diag_substrings": [
+          "union"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::address_unsafe",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    unsafe { let addr = cell.number.ref; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    cell.number = 8i32;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2272"
+        ],
+        "diag_substrings": [
+          "union"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::write_unsafe",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    unsafe { cell.number = 8i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::pointer_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    let p = cell.ref; p.number.* = 8i32;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2272"
+        ],
+        "diag_substrings": [
+          "union"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::pointer_write_unsafe",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    unsafe { let p = cell.ref; p.number.* = 8i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::replace",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    cell = Cell.number(8i32);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2272"
+        ],
+        "diag_substrings": [
+          "union"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::replace_unsafe",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    unsafe { cell = Cell.number(8i32); }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::replace_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    let p = cell.ref; p.* = Cell.number(8i32);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2272"
+        ],
+        "diag_substrings": [
+          "union"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_union_e2e::union_access_requires_unsafe_through_places_and_pointers::replace_ptr_unsafe",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nunion Cell { number: i32, other: i32, }\nfn main() -> i32 {\n    var cell = Cell.number(7i32);\n    unsafe { let p = cell.ref; p.* = Cell.number(8i32); }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

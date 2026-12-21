@@ -1,7 +1,7 @@
 # Issue 0279: `elaborate_closure_expr` Ignores Explicit Return Type Annotation When Body Ends in `return`, Typing Closure as `-> never` and Emitting `void` + `unreachable` UB (`SIGSEGV`)
 
 - **Severity**: Sev-0 (Every closure whose body ends in `return expr;` — even with an explicit `-> T` return annotation — is typed as `fn(...) -> never`, lowered as `void`, drops its return value, unifies with arbitrary caller types, and emits LLVM `unreachable` at the call site -> `SIGSEGV` at `-O0`, UB at `-O2`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:19830-19854` (`elaborate_closure_expr`: `sig_result` uses `body_ty.core` instead of `ret_exp` whenever `ret_exp` is not `TermData::Computation`, turning any `return`-terminated closure body into `TermId::NEVER`)
 

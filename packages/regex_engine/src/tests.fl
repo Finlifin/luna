@@ -433,3 +433,19 @@ test regex_simd_prefix_and_fast_literal_paths {
     check(not anc_re.ref.is_match("  header: ok"));
     check(not anc_re.ref.is_match("other: ok"));
 }
+
+test staged_capture_shapes {
+    let pair? = staged.match_regex("a", "(a)(b)?") else { std.process.abort() }
+    let (first, second) = pair;
+    check(first == "a");
+    check(second.is_none());
+    check(staged.match_regex("abc", "abc").is_some());
+    check(staged.match_regex("ab", "abc").is_none());
+    check(not staged.regex_uses_tdfa("(a*)a"));
+    let fallback? = staged.match_regex("aaa", "(a*)a") else { std.process.abort() }
+    let (prefix,) = fallback;
+    check(prefix == "aa");
+    let anchored? = staged.match_regex("aba", "^([ab]*)a$") else { std.process.abort() }
+    let (letters,) = anchored;
+    check(letters == "ab");
+}

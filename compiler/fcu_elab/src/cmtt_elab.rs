@@ -157,7 +157,29 @@ pub fn elaborate_code_quote(
     } else {
         elab.comptime_block_runtime_local_limit.unwrap_or(0)
     };
+    // Only mirror outer locals reachable via active lexical scopes (`name_scopes`) or live HIR
+    // bindings (`hir_to_local`). Skipping dead locals from popped scopes and prior splices keeps
+    // fragment local tables O(active_locals) instead of amplifying across repeated quote/splice
+    // iterations (e.g. `derive Clone` over large enums).
+    let mut reachable_outer = vec![false; elab.locals.slots.len()];
+    let mut active_scope_outer = vec![false; elab.locals.slots.len()];
+    for &(_, loc, _) in &elab.locals.name_scopes {
+        if let Some(flag) = active_scope_outer.get_mut(loc.index()) {
+            *flag = true;
+            reachable_outer[loc.index()] = true;
+        }
+    }
+    for &loc in elab.locals.hir_to_local.values() {
+        if let Some(flag) = reachable_outer.get_mut(loc.index()) {
+            *flag = true;
+        }
+    }
+    let in_loop = elab.control.iter().any(|c| c.is_loop);
+    let mut outer_to_frag = vec![LocalIdx::NONE; elab.locals.slots.len()];
     for (outer_idx, slot) in elab.locals.slots.iter().enumerate() {
+        if !reachable_outer[outer_idx] {
+            continue;
+        }
         let shadowed = slot
             .name
             .get()
@@ -178,7 +200,7 @@ pub fn elaborate_code_quote(
             slot.name,
         ));
         debug_assert_eq!(body_idx, tbl_idx);
-        let in_loop = elab.control.iter().any(|c| c.is_loop);
+        outer_to_frag[outer_idx] = tbl_idx;
         let outer_extra = elab.locals.extra(LocalIdx(outer_idx as u32)).cloned();
         let has_ct_or_code = !in_loop
             && outer_extra
@@ -192,9 +214,7 @@ pub fn elaborate_code_quote(
             *frag_locals.extra_mut(tbl_idx) = ex;
         }
         if outer_idx < bridge_runtime_local_limit
-            && elab
-                .locals
-                .is_local_in_active_scope(LocalIdx(outer_idx as u32))
+            && active_scope_outer[outer_idx]
             && !has_ct_or_code
             && slot.ty.core != TermId::ANY_TYPE
             && slot.ty.core != TermId::TYPE
@@ -208,19 +228,39 @@ pub fn elaborate_code_quote(
         }
     }
     if subs.is_empty() && code_ctx_pairs.is_empty() {
-        frag_locals.name_scopes = elab.locals.name_scopes.clone();
+        frag_locals.name_scopes.clear();
+        for &(sym, loc, depth) in &elab.locals.name_scopes {
+            if let Some(&mapped) = outer_to_frag.get(loc.index())
+                && mapped.is_some()
+            {
+                frag_locals.name_scopes.push((sym, mapped, depth));
+            }
+        }
         frag_locals.scope_depth = elab.locals.scope_depth;
-        frag_locals.hir_to_local = elab.locals.hir_to_local.clone();
+        frag_locals.hir_to_local.clear();
+        for (&hir_id, &loc) in &elab.locals.hir_to_local {
+            if let Some(&mapped) = outer_to_frag.get(loc.index())
+                && mapped.is_some()
+            {
+                frag_locals.hir_to_local.insert(hir_id, mapped);
+            }
+        }
     }
 
     // Swap `elab.body`, `elab.locals`, `elab.expr_code_handles`, `elab.control`,
+    // `elab.captures`, `elab.effects`, `elab.handled_effect_ops`, `elab.expected_return_ty`,
     // `elab.uninit_locals`, and `elab.active_quote_hole` temporarily with isolated fragment state!
     let prev_modal = elab.modal;
     let prev_in_comptime_block = elab.in_comptime_block;
     let prev_in_const_local_init = elab.in_const_local_init;
     let prev_quote_hole = elab.active_quote_hole.replace(None);
+    let prev_expected_return = elab.expected_return_ty.take();
+    let prev_had_body_error = elab.had_body_error;
     let mut frag_expr_handles = rustc_hash::FxHashMap::default();
     let mut frag_control = Vec::new();
+    let mut frag_captures = Vec::new();
+    let mut frag_effects = Vec::new();
+    let mut frag_handled_ops = Vec::new();
     let mut frag_uninit = rustc_hash::FxHashSet::default();
     // Start captures without an input. A read before definite assignment
     // records a requirement to discharge when the fragment is actually used.
@@ -234,6 +274,7 @@ pub fn elaborate_code_quote(
         frag_uninit.insert(port.fragment_local);
     }
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
+    elab.modal.remove(crate::undo::UnitModalFlags::IN_UNSAFE);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
     elab.in_comptime_block = false;
     elab.in_const_local_init = false;
@@ -241,25 +282,38 @@ pub fn elaborate_code_quote(
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.control, &mut frag_control);
+    std::mem::swap(&mut elab.captures, &mut frag_captures);
+    std::mem::swap(&mut elab.effects, &mut frag_effects);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut frag_handled_ops);
     std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
     let quoted_res = elaborate_expr(exec, elab, file, quoted_expr, code_result_exp);
     std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut frag_handled_ops);
+    std::mem::swap(&mut elab.effects, &mut frag_effects);
+    std::mem::swap(&mut elab.captures, &mut frag_captures);
     std::mem::swap(&mut elab.control, &mut frag_control);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.body, &mut frag_builder);
+    elab.expected_return_ty = prev_expected_return;
     elab.active_quote_hole = prev_quote_hole;
     elab.in_const_local_init = prev_in_const_local_init;
     elab.in_comptime_block = prev_in_comptime_block;
     elab.modal = prev_modal;
 
     let (frag_root, raw_result_ty) = quoted_res?;
+    if prev_had_body_error.is_none()
+        && let Some(diag) = elab.had_body_error
+    {
+        return Err(ElabError::Failed(diag));
+    }
     let result_ty = if raw_result_ty.core == TermId::NEVER {
         code_result_exp.unwrap_or(raw_result_ty)
     } else {
         raw_result_ty
     };
     let mut frag_ir = frag_builder.finish(frag_root);
+    let frag_is_unsafe = fragment_contains_unsafe(elab.pool(), &frag_ir);
     for port in &port_entries {
         if port.default_caller_local.is_none() {
             continue;
@@ -311,13 +365,9 @@ pub fn elaborate_code_quote(
     let code_handle = elab.code_store.insert_expr(Arc::new(fragment.clone()));
     let frag_idx = elab.body.push_quote_fragment(fragment);
 
-    let code_ty_core = elab.pool().intern_term(
-        elab.tid(),
-        &TermKey::CodeExpr {
-            context: &code_ctx_pairs,
-            result: result_ty.core,
-        },
-    );
+    let code_ty_core =
+        elab.pool()
+            .intern_code_expr(elab.tid(), &code_ctx_pairs, result_ty.core, frag_is_unsafe);
     let code_ty = TypeRef::from_closed(code_ty_core);
     let expr_id = elab
         .body
@@ -471,6 +521,18 @@ pub fn elaborate_code_splice(
     elab.record_quote_hole(span, "explicit splice `~<...>`")?;
 
     let (code_ir, code_ty) = elaborate_expr(exec, elab, file, code_expr, None)?;
+    let code_ty_is_unsafe = elab.pool().is_code_expr_unsafe(code_ty.core);
+    if code_ty_is_unsafe
+        && !crate::exprs::is_in_unsafe_or_exempt(elab)
+        && !elab.undo.in_speculative_probe()
+    {
+        let diag = elab.emit_error(
+            span,
+            Some(2262),
+            "splicing `unsafe` code fragment requires an `unsafe` block or function",
+        );
+        return Err(ElabError::Failed(diag));
+    }
 
     // Validate splice context bindings against `CodeExpr { context, .. }`:
     // Check explicit names first. Remaining ports use their original bindings
@@ -558,6 +620,18 @@ pub fn elaborate_code_splice(
     if !elab.in_symbolic_inline_fallback {
         if let Some(handle) = resolve_expr_code_handle(elab, code_ir) {
             if let Ok(frag) = elab.code_store.get_expr(handle).cloned() {
+                if !code_ty_is_unsafe
+                    && fragment_contains_unsafe(elab.pool(), &frag.ir)
+                    && !crate::exprs::is_in_unsafe_or_exempt(elab)
+                    && !elab.undo.in_speculative_probe()
+                {
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2262),
+                        "splicing `unsafe` code fragment requires an `unsafe` block or function",
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
                 let mut effective_bindings: SmallVec<[PortBinding; 8]> =
                     port_bindings.iter().copied().collect();
                 let mut writes = SmallVec::<[(LocalIdx, body_ir::LocalFlags); 4]>::new();
@@ -751,10 +825,16 @@ pub fn elaborate_code_pattern_quote(
     let prev_in_comptime_block = elab.in_comptime_block;
     let prev_in_const_local_init = elab.in_const_local_init;
     let prev_quote_hole = elab.active_quote_hole.replace(None);
+    let prev_expected_return = elab.expected_return_ty.take();
+    let prev_had_body_error = elab.had_body_error;
     let mut frag_expr_handles = rustc_hash::FxHashMap::default();
     let mut frag_control = Vec::new();
+    let mut frag_captures = Vec::new();
+    let mut frag_effects = Vec::new();
+    let mut frag_handled_ops = Vec::new();
     let mut frag_uninit = rustc_hash::FxHashSet::default();
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
+    elab.modal.remove(crate::undo::UnitModalFlags::IN_UNSAFE);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
     elab.in_comptime_block = false;
     elab.in_const_local_init = false;
@@ -762,20 +842,32 @@ pub fn elaborate_code_pattern_quote(
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.control, &mut frag_control);
+    std::mem::swap(&mut elab.captures, &mut frag_captures);
+    std::mem::swap(&mut elab.effects, &mut frag_effects);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut frag_handled_ops);
     std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
     let pat_res =
         crate::patterns::elaborate_pattern(exec, elab, file, quoted_pat, subject_ty, false);
     std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut frag_handled_ops);
+    std::mem::swap(&mut elab.effects, &mut frag_effects);
+    std::mem::swap(&mut elab.captures, &mut frag_captures);
     std::mem::swap(&mut elab.control, &mut frag_control);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.body, &mut frag_builder);
+    elab.expected_return_ty = prev_expected_return;
     elab.active_quote_hole = prev_quote_hole;
     elab.in_const_local_init = prev_in_const_local_init;
     elab.in_comptime_block = prev_in_comptime_block;
     elab.modal = prev_modal;
 
     let elab_pat = pat_res?;
+    if prev_had_body_error.is_none()
+        && let Some(diag) = elab.had_body_error
+    {
+        return Err(ElabError::Failed(diag));
+    }
 
     let mut outputs: Vec<PatternOutputEntry> = Vec::new();
     let mut code_ctx_pairs: SmallVec<[(fcu::SymId, TermId); 4]> = SmallVec::new();
@@ -963,18 +1055,30 @@ pub fn eval_code_producing_comptime_call(
     let prev_modal = elab.modal;
     let prev_exp_ret = elab.expected_return_ty;
     let prev_ct_block = elab.in_comptime_block;
+    let prev_had_body_error = elab.had_body_error;
     let prev_loc = (elab.file, elab.pkg, elab.module);
     let prev_clause_scope = std::mem::replace(&mut elab.clause_scope, new_clause_scope);
     let mut callee_expr_handles = rustc_hash::FxHashMap::default();
+    let mut callee_control = Vec::new();
+    let mut callee_captures = Vec::new();
+    let mut callee_effects = Vec::new();
+    let mut callee_handled_ops = Vec::new();
+    let mut callee_uninit = rustc_hash::FxHashSet::default();
     elab.file = callee_file.file_id;
     elab.pkg = callee_file.pkg;
     elab.module = callee_file.module;
     elab.modal |= crate::undo::UnitModalFlags::IN_COMPTIME;
+    elab.modal.remove(crate::undo::UnitModalFlags::IN_QUOTE);
     elab.in_comptime_block = true;
     elab.expected_return_ty = Some(final_ret);
     std::mem::swap(&mut elab.body, &mut callee_builder);
     std::mem::swap(&mut elab.locals, &mut callee_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut callee_expr_handles);
+    std::mem::swap(&mut elab.control, &mut callee_control);
+    std::mem::swap(&mut elab.captures, &mut callee_captures);
+    std::mem::swap(&mut elab.effects, &mut callee_effects);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut callee_handled_ops);
+    std::mem::swap(&mut elab.uninit_locals, &mut callee_uninit);
     let body_res = elaborate_expr(
         exec,
         elab,
@@ -982,6 +1086,11 @@ pub fn eval_code_producing_comptime_call(
         callee_body_hir.value,
         Some(final_ret),
     );
+    std::mem::swap(&mut elab.uninit_locals, &mut callee_uninit);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut callee_handled_ops);
+    std::mem::swap(&mut elab.effects, &mut callee_effects);
+    std::mem::swap(&mut elab.captures, &mut callee_captures);
+    std::mem::swap(&mut elab.control, &mut callee_control);
     std::mem::swap(&mut elab.expr_code_handles, &mut callee_expr_handles);
     std::mem::swap(&mut elab.locals, &mut callee_locals);
     std::mem::swap(&mut elab.body, &mut callee_builder);
@@ -994,6 +1103,11 @@ pub fn eval_code_producing_comptime_call(
     elab.modal = prev_modal;
 
     let (ret_expr, ret_ty) = body_res?;
+    if prev_had_body_error.is_none()
+        && let Some(diag) = elab.had_body_error
+    {
+        return Err(ElabError::Failed(diag));
+    }
     let static_handle = resolve_expr_code_handle_in(
         &callee_builder,
         &callee_locals,
@@ -1158,4 +1272,25 @@ fn collect_fragment_referenced_locals(ir: &body_ir::BodyIr) -> rustc_hash::FxHas
         }
     }
     used
+}
+
+/// Returns `true` if a quoted runtime fragment executes any `unsafe { ... }` scope,
+/// raw intrinsic, or splices an `unsafe` code fragment (DR-0019 item 3).
+pub(crate) fn fragment_contains_unsafe(
+    pool: &semantic_pool::SemanticPool,
+    ir: &body_ir::BodyIr,
+) -> bool {
+    let r = ir.as_ref();
+    for idx in 0..r.node_count() {
+        match r.expr_view(ExprId(idx as u32)) {
+            body_ir::ExprView::UnsafeScope(_) | body_ir::ExprView::Intrinsic { .. } => return true,
+            body_ir::ExprView::SpliceExpr { code, .. }
+                if pool.is_code_expr_unsafe(r.ty(code).core) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }

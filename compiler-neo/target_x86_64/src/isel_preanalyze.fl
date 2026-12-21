@@ -1,0 +1,1272 @@
+{-
+    `luna_target_x86_64.isel_preanalyze` — O(N) Track-2 ISel pre-analysis pass
+    over `luna_flow_ir.FlowGraph`.
+
+    Computes:
+    1. Per-node total uses vs branch/cmov-predicate uses so `scalar_cmp`/`bit_eq`
+       consumed solely by `gamma_branch`, `cmov_select`, or `theta_loop` elides
+       dead `setcc`.
+    2. Single-use `bit_shl(x, 32)` nodes consumed solely by `bit_sar`/`bit_shr(_, 32..63)`
+       so ISel fuses them directly into `movsxd_rr`/`mov_rr32`/`shr_ri8_w32`.
+    3. Single-use pure `int_binary` nodes consumed solely by `bit_and(_, 0xFFFF_FFFF)`
+       so ISel emits narrow 32-bit `add_rr32`/`sub_rr32`/`imul_rr32`/`lea_sib32`/etc.
+       directly without a trailing `mov_rr32`.
+    4. Sound greatest-fixed-point `sext32`/`zext32` dataflow facts across nodes,
+       `gamma_branch`/`gamma_switch`, `region_out`, and `theta_loop` induction
+       variables so redundant `movsxd_rr` and `mov_rr32` are eliminated inside hot loops.
+    5. `node_max_region_out[owner_slot]` so multi-output `gamma`/`theta` nodes emit
+       exact `join_bb`/`exit_bb` block parameters for every `region_out` projection.
+-}
+use isel_state.IselState;
+use luna_flow_ir.{FlowGraph, FlowIntBinOp, FlowNodeId, FlowOpKind, FlowPacket, FlowRegionId, FlowValId}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+fn flow_const_u64(graph: *FlowGraph<.A = FA, .allocator = fa>, fv: FlowValId) -> ?u64
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return null while fv.is_region_arg();
+    let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
+    let hot? = graph.hot_row(nid) else { return null; }
+    return null while hot.flags.is_dead or hot.op != .const_int;
+    hot.data
+}
+
+pure fn is_safe_small_disp(d: i32) -> bool = d >= -16_777_216i32 and d <= 16_777_216i32;
+
+fn flow_const_i32_small(graph: *FlowGraph<.A = FA, .allocator = fa>, fv: FlowValId) -> ?i32
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let raw? = flow_const_u64(graph, fv) else { return null; }
+    return null while not (raw <= 0x7FFF_FFFFu64 or raw >= 0xFFFF_FFFF_8000_0000u64);
+    let d = raw'bitvec[0..32].as(i32);
+    if is_safe_small_disp(d) { d } else { null }
+}
+
+pure fn is_mask32_fusable_binop(op: FlowIntBinOp) -> bool {
+    op match {
+        .int_add or .int_sub or .int_mul or .bit_and or .bit_or or .bit_xor or .bit_shl => true,
+        _ => false,
+    }
+}
+
+impl:preanalyze IselState<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn record_shl32_fusible_use(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        pkt: FlowPacket,
+        n_nodes: usize,
+    )
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let sh_lhs? = graph.packet_val_in(pkt, 0usize) else { return; }
+        let sh_rhs? = graph.packet_val_in(pkt, 1usize) else { return; }
+        let sh_amt? = flow_const_u64(graph, sh_rhs) else { return; }
+        return while sh_amt < 32u64 or sh_amt >= 64u64 or sh_lhs.is_region_arg();
+        let ls = sh_lhs.slot_index();
+        return while ls >= n_nodes;
+        let lnid? = FlowNodeId.from_index(ls) else { return; }
+        let lhot? = graph.hot_row(lnid) else { return; }
+        return while lhot.flags.is_dead or not lhot.flags.no_trap or lhot.op != .int_binary;
+        let lpkt? = graph.decode_packet(lnid) else { return; }
+        let lbin_op? = graph.packet_aux(lpkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c)) else {
+            return;
+        }
+        return while lbin_op != .bit_shl;
+        let lrhs? = graph.packet_val_in(lpkt, 1usize) else { return; }
+        return while flow_const_u64(graph, lrhs) != 32u64;
+        self
+            .node_shl32_fusible_use_count
+            .set(ls, self.node_shl32_fusible_use_count.get(ls).unwrap() + 1u32);
+    }
+
+    fn record_mask32_fusible_use(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        pkt: FlowPacket,
+        n_nodes: usize,
+    )
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let lhs? = graph.packet_val_in(pkt, 0usize) else { return; }
+        let rhs? = graph.packet_val_in(pkt, 1usize) else { return; }
+        let lc = flow_const_u64(graph, lhs);
+        let rc = flow_const_u64(graph, rhs);
+        let src_v = when {
+            rc == 0xFFFF_FFFFu64 => lhs,
+            lc == 0xFFFF_FFFFu64 => rhs,
+            else => return,
+        }
+        return while src_v.is_region_arg();
+        let ss = src_v.slot_index();
+        return while ss >= n_nodes;
+        let snid? = FlowNodeId.from_index(ss) else { return; }
+        let shot? = graph.hot_row(snid) else { return; }
+        return while shot.flags.is_dead or not shot.flags.no_trap or shot.op != .int_binary;
+        let spkt? = graph.decode_packet(snid) else { return; }
+        let sbin_op? = graph.packet_aux(spkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c)) else {
+            return;
+        }
+        return while not is_mask32_fusable_binop(sbin_op);
+
+        -- For left shift, narrow 32-bit `shl` is only sound for constant shift count `1..31`
+        -- (x86 32-bit `shl` masks counts mod 32 and count `0` is a no-op; `bit_shr` shifts high bits down).
+        if sbin_op == .bit_shl {
+            let srhs? = graph.packet_val_in(spkt, 1usize) else { return; }
+            let sh? = flow_const_u64(graph, srhs) else { return; }
+            return while sh == 0u64 or sh >= 32u64;
+        }
+        self
+            .node_mask32_fusible_use_count
+            .set(ss, self.node_mask32_fusible_use_count.get(ss).unwrap() + 1u32);
+    }
+
+    fn eval_node_ext32(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+    ) -> Tuple<bool, bool>
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let hot? = graph.hot_row(nid) else { return (false, false); }
+        return (false, false) while hot.flags.is_dead;
+        hot.op match {
+            .const_int => {
+                let v = hot.data;
+                let s = v <= 0x7FFF_FFFFu64 or v >= 0xFFFF_FFFF_8000_0000u64;
+                let z = v <= 0xFFFF_FFFFu64;
+                (s, z)
+            },
+            .const_unit or .opt_none => (true, true),
+            .scalar_cmp or .bit_eq or .bit_index => (true, true),
+            .bool_logic => {
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                let lv? = graph.packet_val_in(pkt, 0usize) else { return (false, false); }
+                if sub == 0u32 {
+                    return (self.is_sext32_val(lv), self.is_zext32_val(lv));
+                }
+                let rv? = graph.packet_val_in(pkt, 1usize) else { return (false, false); }
+                (
+                    self.is_sext32_val(lv) and self.is_sext32_val(rv),
+                    self.is_zext32_val(lv) and self.is_zext32_val(rv),
+                )
+            },
+            .scalar_conv => {
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                let ck = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                if ck == 1u32 {
+                    return (true, false);
+                }
+                let sv? = graph.packet_val_in(pkt, 0usize) else { return (false, false); }
+                (self.is_sext32_val(sv), self.is_zext32_val(sv))
+            },
+            .mem_load => {
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                let w = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+                when {
+                    w == 0u32 or w == 1u32 or w == 2u32 => (true, true),
+                    w == 4u32 => (false, true),
+                    else => (false, false),
+                }
+            },
+            .field_get or .enum_tag_get => {
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                let w = if hot.op == .field_get {
+                    graph.packet_aux(pkt, 2usize).unwrap_or(8u32)
+                } else {
+                    graph.packet_aux(pkt, 1usize).unwrap_or(8u32)
+                }
+                when {
+                    w == 0u32 or w == 1u32 or w == 2u32 => (true, true),
+                    w == 4u32 => (false, true),
+                    else => (false, false),
+                }
+            },
+            .int_unary => {
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                if sub == 2u32 or sub == 3u32 or sub == 4u32 { (true, true) } else { (false, false) }
+            },
+            .simd_op => {
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                when {
+                    sub == 13u32 or (sub >= 18u32 and sub <= 27u32) => (false, true),
+                    sub == 16u32 => (true, true),
+                    else => (false, false),
+                }
+            },
+            .byte_scan_vec => {
+                return (false, false) while not self.features.*.avx2;
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                let mode = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                if mode == 2u32 { (true, true) } else { (false, true) }
+            },
+            .int_binary => {
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                let bin_op? = graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c)) else {
+                    return (false, false);
+                }
+                bin_op match {
+                    .int_mulhi_s32 => (true, false),
+                    .int_mulhi_u32 => (false, true),
+                    .bit_popcnt or .bit_lzcnt or .bit_tzcnt => (true, true),
+                    .cmov_select => {
+                        let tv? = graph.packet_val_in(pkt, 1usize) else { return (false, false); }
+                        let ev? = graph.packet_val_in(pkt, 2usize) else { return (false, false); }
+                        (
+                            self.is_sext32_val(tv) and self.is_sext32_val(ev),
+                            self.is_zext32_val(tv) and self.is_zext32_val(ev),
+                        )
+                    },
+                    .bit_and => {
+                        let lv? = graph.packet_val_in(pkt, 0usize) else { return (false, false); }
+                        let rv? = graph.packet_val_in(pkt, 1usize) else { return (false, false); }
+                        let lc = flow_const_u64(graph, lv);
+                        let rc = flow_const_u64(graph, rv);
+                        var s = false;
+                        var z = false;
+                        if lc is c? do {
+                            if c <= 0xFFFF_FFFFu64 {
+                                z = true;
+                            }
+                            if c <= 0x7FFF_FFFFu64 {
+                                s = true;
+                            }
+                        }
+                        if rc is c? do {
+                            if c <= 0xFFFF_FFFFu64 {
+                                z = true;
+                            }
+                            if c <= 0x7FFF_FFFFu64 {
+                                s = true;
+                            }
+                        }
+                        if self.is_zext32_val(lv) or self.is_zext32_val(rv) {
+                            z = true;
+                        }
+                        (s, z)
+                    },
+                    .bit_shr => {
+                        let rv? = graph.packet_val_in(pkt, 1usize) else { return (false, false); }
+                        let sh? = flow_const_u64(graph, rv) else { return (false, false); }
+                        if sh >= 33u64 and sh < 64u64 {
+                            (true, true)
+                        } else if sh == 32u64 {
+                            (false, true)
+                        } else {
+                            (false, false)
+                        }
+                    },
+                    .bit_sar => {
+                        let rv? = graph.packet_val_in(pkt, 1usize) else { return (false, false); }
+                        let sh? = flow_const_u64(graph, rv) else { return (false, false); }
+                        if sh >= 32u64 and sh < 64u64 { (true, false) } else { (false, false) }
+                    },
+                    _ => (false, false),
+                }
+            },
+            .gamma_branch => {
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                let trid? = graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r)) else {
+                    return (false, false);
+                }
+                let erid? = graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r)) else {
+                    return (false, false);
+                }
+                let trow? = graph.region_row(trid) else { return (false, false); }
+                let erow? = graph.region_row(erid) else { return (false, false); }
+                return (
+                    false,
+                    false,
+                ) while trow.results.len_usize() == 0usize or erow.results.len_usize() == 0usize;
+                let tw? = graph.extra_word(trow.results.start_usize()) else { return (false, false); }
+                let ew? = graph.extra_word(erow.results.start_usize()) else { return (false, false); }
+                let tfv? = FlowValId.new(tw) else { return (false, false); }
+                let efv? = FlowValId.new(ew) else { return (false, false); }
+                (
+                    self.is_sext32_val(tfv) and self.is_sext32_val(efv),
+                    self.is_zext32_val(tfv) and self.is_zext32_val(efv),
+                )
+            },
+            .theta_loop => {
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                let brid? = graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r)) else {
+                    return (false, false);
+                }
+                let brow? = graph.region_row(brid) else { return (false, false); }
+                return (false, false) while brow.results.len_usize() <= 1usize;
+                let ow? = graph.extra_word(brow.results.start_usize() + 1usize) else {
+                    return (false, false);
+                }
+                let ofv? = FlowValId.new(ow) else { return (false, false); }
+                (self.is_sext32_val(ofv), self.is_zext32_val(ofv))
+            },
+            .region_out => {
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                let owner_v? = graph.packet_val_in(pkt, 0usize) else { return (false, false); }
+                return (false, false) while owner_v.is_region_arg();
+                let onid? = FlowNodeId.from_index(owner_v.slot_index()) else { return (false, false); }
+                let ohot? = graph.hot_row(onid) else { return (false, false); }
+                let opkt? = graph.decode_packet(onid) else { return (false, false); }
+                let out_idx = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                if ohot.op == .theta_loop {
+                    let brid? = graph.packet_aux(opkt, 0usize).and_then(|r| FlowRegionId.new(r)) else {
+                        return (false, false);
+                    }
+                    let brow? = graph.region_row(brid) else { return (false, false); }
+                    return (false, false) while 1usize + out_idx >= brow.results.len_usize();
+                    let ow? = graph.extra_word(brow.results.start_usize() + 1usize + out_idx) else {
+                        return (false, false);
+                    }
+                    let ofv? = FlowValId.new(ow) else { return (false, false); }
+                    return (self.is_sext32_val(ofv), self.is_zext32_val(ofv));
+                }
+                if ohot.op == .gamma_branch {
+                    let trid? = graph.packet_aux(opkt, 0usize).and_then(|r| FlowRegionId.new(r)) else {
+                        return (false, false);
+                    }
+                    let erid? = graph.packet_aux(opkt, 1usize).and_then(|r| FlowRegionId.new(r)) else {
+                        return (false, false);
+                    }
+                    let trow? = graph.region_row(trid) else { return (false, false); }
+                    let erow? = graph.region_row(erid) else { return (false, false); }
+                    return (
+                        false,
+                        false,
+                    ) while out_idx >= trow.results.len_usize() or out_idx >= erow.results.len_usize();
+                    let tw? = graph.extra_word(trow.results.start_usize() + out_idx) else {
+                        return (false, false);
+                    }
+                    let ew? = graph.extra_word(erow.results.start_usize() + out_idx) else {
+                        return (false, false);
+                    }
+                    let tfv? = FlowValId.new(tw) else { return (false, false); }
+                    let efv? = FlowValId.new(ew) else { return (false, false); }
+                    return (
+                        self.is_sext32_val(tfv) and self.is_sext32_val(efv),
+                        self.is_zext32_val(tfv) and self.is_zext32_val(efv),
+                    );
+                }
+                (false, false)
+            },
+            _ => (false, false),
+        }
+    }
+
+    fn try_preanalyze_ext32_fixpoint(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        n_nodes: usize,
+    ) -> !AllocErr void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- Size `arg_is_sext32`/`arg_is_zext32` to cover all region args in `graph`.
+        var max_arg_len = 0usize;
+        for ri in 0usize..graph.region_count() {
+            let rid? = FlowRegionId.from_index(ri) else { continue; }
+            let rrow? = graph.region_row(rid) else { continue; }
+            for ai in 0usize..rrow.args.len_usize() {
+                if graph.extra_word(rrow.args.start_usize() + ai) is raw_v? do {
+                    if FlowValId.new(raw_v) is fv? do {
+                        if fv.is_region_arg() and fv.slot_index() + 1usize > max_arg_len {
+                            max_arg_len = fv.slot_index() + 1usize;
+                        }
+                    }
+                }
+            }
+        }
+        self.arg_is_sext32.try_reserve(max_arg_len)!;
+        self.arg_is_zext32.try_reserve(max_arg_len)!;
+        self.arg_bit_width.try_reserve(max_arg_len)!;
+        for _ in 0usize..max_arg_len {
+            self.arg_is_sext32.try_push(false)!;
+            self.arg_is_zext32.try_push(false)!;
+            self.arg_bit_width.try_push(0u8)!;
+        }
+        self.node_is_sext32.try_reserve(n_nodes)!;
+        self.node_is_zext32.try_reserve(n_nodes)!;
+        for _ in 0usize..n_nodes {
+            self.node_is_sext32.try_push(true)!;
+            self.node_is_zext32.try_push(true)!;
+        }
+
+        -- Greatest-fixed-point seed: mark ONLY non-root `theta_loop` body args optimistic `true`;
+        -- root ABI params remain strictly `false` (SysV64 does not guarantee upper 32 bits).
+        for ni in 0usize..n_nodes {
+            let nid? = FlowNodeId.from_index(ni) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead or hot.op != .theta_loop;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            let brid? = graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r)) else { continue; }
+            let brow? = graph.region_row(brid) else { continue; }
+            for ai in 0usize..brow.args.len_usize() {
+                if graph.extra_word(brow.args.start_usize() + ai) is raw_a? do {
+                    if FlowValId.new(raw_a) is afv? do {
+                        if afv.is_region_arg() and afv.slot_index() < max_arg_len {
+                            self.arg_is_sext32.set(afv.slot_index(), true);
+                            self.arg_is_zext32.set(afv.slot_index(), true);
+                            if graph.packet_val_in(pkt, ai) is init_fv? do {
+                                if self.infer_flow_val_bit_width(graph, init_fv) is bw? do {
+                                    self.arg_bit_width.set(afv.slot_index(), bw.as(u8));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        -- Monotone greatest-fixed-point iteration (bounded to 8 passes; sound fallback if not converged).
+        var converged = false;
+        for _iter in 0usize..8usize {
+            var changed = false;
+            for ni in 0usize..n_nodes {
+                let nid? = FlowNodeId.from_index(ni) else { continue; }
+                let (ns, nz) = self.eval_node_ext32(graph, nid);
+                let old_s = self.node_is_sext32.get(ni).unwrap();
+                let old_z = self.node_is_zext32.get(ni).unwrap();
+                let next_s = old_s and ns;
+                let next_z = old_z and nz;
+                if next_s != old_s {
+                    self.node_is_sext32.set(ni, next_s);
+                    changed = true;
+                }
+                if next_z != old_z {
+                    self.node_is_zext32.set(ni, next_z);
+                    changed = true;
+                }
+            }
+            for ni in 0usize..n_nodes {
+                let nid? = FlowNodeId.from_index(ni) else { continue; }
+                let hot? = graph.hot_row(nid) else { continue; }
+                continue while hot.flags.is_dead or hot.op != .theta_loop;
+                let pkt? = graph.decode_packet(nid) else { continue; }
+                let brid? = graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r)) else {
+                    continue;
+                }
+                let brow? = graph.region_row(brid) else { continue; }
+                let res_base = brow.results.start_usize();
+                let res_len = brow.results.len_usize();
+                for ai in 0usize..brow.args.len_usize() {
+                    let raw_a? = graph.extra_word(brow.args.start_usize() + ai) else { continue; }
+                    let afv? = FlowValId.new(raw_a) else { continue; }
+                    continue while not afv.is_region_arg() or afv.slot_index() >= max_arg_len;
+                    let aslot = afv.slot_index();
+                    var next_s = false;
+                    var next_z = false;
+                    if graph.packet_val_in(pkt, ai) is init_fv? do {
+                        if 1usize + ai < res_len {
+                            if graph.extra_word(res_base + 1usize + ai) is back_raw? do {
+                                if FlowValId.new(back_raw) is back_fv? do {
+                                    next_s = self.is_sext32_val(init_fv) and self.is_sext32_val(back_fv);
+                                    next_z = self.is_zext32_val(init_fv) and self.is_zext32_val(back_fv);
+                                    if self.arg_bit_width.get(aslot).unwrap() == 0u8 {
+                                        let bw_opt =
+                                            self
+                                                .infer_flow_val_bit_width(graph, init_fv)
+                                                .or_else(|| self.infer_flow_val_bit_width(graph, back_fv));
+                                        if bw_opt is bw? do {
+                                            self.arg_bit_width.set(aslot, bw.as(u8));
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let old_s = self.arg_is_sext32.get(aslot).unwrap();
+                    let old_z = self.arg_is_zext32.get(aslot).unwrap();
+                    let cand_s = old_s and next_s;
+                    let cand_z = old_z and next_z;
+                    if cand_s != old_s {
+                        self.arg_is_sext32.set(aslot, cand_s);
+                        changed = true;
+                    }
+                    if cand_z != old_z {
+                        self.arg_is_zext32.set(aslot, cand_z);
+                        changed = true;
+                    }
+                }
+            }
+            if not changed {
+                converged = true;
+                break;
+            }
+        }
+        if not converged {
+            for ai in 0usize..max_arg_len {
+                self.arg_is_sext32.set(ai, false);
+                self.arg_is_zext32.set(ai, false);
+            }
+            for ni in 0usize..n_nodes {
+                self.node_is_sext32.set(ni, false);
+                self.node_is_zext32.set(ni, false);
+            }
+        }
+    }
+
+    fn try_preanalyze_isel_flow(*self, graph: *FlowGraph<.A = FA, .allocator = fa>) -> !AllocErr void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let n_nodes = graph.node_count();
+        self.node_use_count.try_reserve(n_nodes)!;
+        self.node_branch_use_count.try_reserve(n_nodes)!;
+        self.node_shl32_fusible_use_count.try_reserve(n_nodes)!;
+        self.node_mask32_fusible_use_count.try_reserve(n_nodes)!;
+        self.node_scaled_fold_use_count.try_reserve(n_nodes)!;
+        self.node_addr_fold_use_count.try_reserve(n_nodes)!;
+        self.node_max_region_out.try_reserve(n_nodes)!;
+        for _ in 0usize..n_nodes {
+            self.node_use_count.try_push(0u32)!;
+            self.node_branch_use_count.try_push(0u32)!;
+            self.node_shl32_fusible_use_count.try_push(0u32)!;
+            self.node_mask32_fusible_use_count.try_push(0u32)!;
+            self.node_scaled_fold_use_count.try_push(0u32)!;
+            self.node_addr_fold_use_count.try_push(0u32)!;
+            self.node_max_region_out.try_push(0u32)!;
+        }
+
+        for ni in 0usize..n_nodes {
+            let nid? = FlowNodeId.from_index(ni) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+
+            let is_gamma_br = hot.op == .gamma_branch;
+            let bin_op = if hot.op == .int_binary {
+                graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c))
+            } else {
+                null
+            }
+            let is_cmov_sel = bin_op == FlowIntBinOp.cmov_select;
+            if bin_op == FlowIntBinOp.bit_shr or bin_op == FlowIntBinOp.bit_sar {
+                self.record_shl32_fusible_use(graph, pkt, n_nodes);
+            }
+            if bin_op == FlowIntBinOp.bit_and {
+                self.record_mask32_fusible_use(graph, pkt, n_nodes);
+            }
+            if hot.op == .region_out {
+                if graph.packet_val_in(pkt, 0usize) is owner_v? do {
+                    if not owner_v.is_region_arg() {
+                        let os = owner_v.slot_index();
+                        let oi = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                        if os < n_nodes and oi > self.node_max_region_out.get(os).unwrap() {
+                            self.node_max_region_out.set(os, oi);
+                        }
+                    }
+                }
+            }
+            for vi in 0usize..pkt.val_in.len_usize() {
+                if graph.packet_val_in(pkt, vi) is fv? do {
+                    if not fv.is_region_arg() {
+                        let s = fv.slot_index();
+                        if s < n_nodes {
+                            self.node_use_count.set(s, self.node_use_count.get(s).unwrap() + 1u32);
+                            if (is_gamma_br or is_cmov_sel) and vi == 0usize {
+                                self
+                                    .node_branch_use_count
+                                    .set(s, self.node_branch_use_count.get(s).unwrap() + 1u32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for ri in 0usize..graph.region_count() {
+            let rid? = FlowRegionId.from_index(ri) else { continue; }
+            let rrow? = graph.region_row(rid) else { continue; }
+            let rbase = rrow.results.start_usize();
+            let rlen = rrow.results.len_usize();
+            for k in 0usize..rlen {
+                if graph.extra_word(rbase + k) is raw_v? do {
+                    if FlowValId.new(raw_v) is fv? do {
+                        if not fv.is_region_arg() {
+                            let s = fv.slot_index();
+                            if s < n_nodes {
+                                self.node_use_count.set(s, self.node_use_count.get(s).unwrap() + 1u32);
+                                if rrow.kind == .theta and k == 0usize {
+                                    self
+                                        .node_branch_use_count
+                                        .set(s, self.node_branch_use_count.get(s).unwrap() + 1u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.try_preanalyze_ext32_fixpoint(graph, n_nodes)!;
+        self.preanalyze_sib_and_scale_elision(graph, n_nodes);
+        self.try_preanalyze_local_stack_escape(graph, n_nodes)!;
+    }
+
+    fn is_elidable_scaled_val(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        fv: FlowValId,
+        n_nodes: usize,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return false while fv.is_region_arg();
+        let s = fv.slot_index();
+        return false while s >= n_nodes or self.is_mask32_only_fused(s);
+        let nid? = FlowNodeId.from_index(s) else { return false; }
+        let hot? = graph.hot_row(nid) else { return false; }
+        return false while hot.flags.is_dead or not hot.flags.no_trap or hot.op != .int_binary;
+        let pkt? = graph.decode_packet(nid) else { return false; }
+        let bop? = graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c)) else {
+            return false;
+        }
+        let lv? = graph.packet_val_in(pkt, 0usize) else { return false; }
+        let rv? = graph.packet_val_in(pkt, 1usize) else { return false; }
+        if bop == .bit_shl {
+            return false while flow_const_u64(graph, lv).is_some();
+            if flow_const_u64(graph, rv) is sh? do {
+                return sh == 1u64 or sh == 2u64 or sh == 3u64;
+            }
+            return false;
+        }
+        if bop == .int_mul {
+            let lc = flow_const_u64(graph, lv);
+            let rc = flow_const_u64(graph, rv);
+            if rc is f? do {
+                return lc.is_none() and (f == 2u64 or f == 4u64 or f == 8u64);
+            }
+            if lc is f? do {
+                return rc.is_none() and (f == 2u64 or f == 4u64 or f == 8u64);
+            }
+        }
+        false
+    }
+
+    fn is_elidable_addr_val(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        fv: FlowValId,
+        n_nodes: usize,
+        allow_chained_ptr_field: bool,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return false while fv.is_region_arg();
+        let s = fv.slot_index();
+        return false while s >= n_nodes or self.is_mask32_only_fused(s);
+        let nid? = FlowNodeId.from_index(s) else { return false; }
+        let hot? = graph.hot_row(nid) else { return false; }
+        return false while hot.flags.is_dead or not hot.flags.no_trap;
+        let pkt? = graph.decode_packet(nid) else { return false; }
+        hot.op match {
+            .ptr_elem => {
+                let elem_sz = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
+                let disp = graph.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32);
+                return false while not ((elem_sz == 1u32
+                    or elem_sz == 2u32
+                    or elem_sz == 4u32
+                    or elem_sz == 8u32)
+                    and is_safe_small_disp(disp));
+                let bv? = graph.packet_val_in(pkt, 0usize) else { return false; }
+                if not bv.is_region_arg() and bv.slot_index() < n_nodes {
+                    if FlowNodeId.from_index(bv.slot_index()) is bnid? do {
+                        if graph.hot_row(bnid) is bhot? do {
+                            return false while bhot.op == .ptr_field or bhot.op == .int_binary;
+                        }
+                    }
+                }
+                true
+            },
+            .ptr_field => {
+                return false while not allow_chained_ptr_field;
+                let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+                return false while not is_safe_small_disp(disp);
+                let bv? = graph.packet_val_in(pkt, 0usize) else { return false; }
+
+                -- At most 1 level of `ptr_field` chaining so cumulative displacement stays strictly <= 48 MiB.
+                bv.is_region_arg() or self.is_elidable_addr_val(graph, bv, n_nodes, false)
+            },
+            .int_binary => {
+                let bop? = graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c)) else {
+                    return false;
+                }
+                return false while bop != .int_add and bop != .int_sub;
+                let lv? = graph.packet_val_in(pkt, 0usize) else { return false; }
+                let rv? = graph.packet_val_in(pkt, 1usize) else { return false; }
+                let lc = flow_const_u64(graph, lv);
+                let rc = flow_const_u64(graph, rv);
+                if bop == .int_add and lc.is_none() and rc.is_none() {
+                    -- Direct `base + scaled` or `base + idx` with guaranteed `disp == 0i32`.
+                    for side in [lv, rv] {
+                        if not side.is_region_arg() and side.slot_index() < n_nodes {
+                            if FlowNodeId.from_index(side.slot_index()) is snid? do {
+                                if graph.hot_row(snid) is shot? do {
+                                    return false while shot.op == .ptr_field
+                                        or (shot.op == .int_binary
+                                            and not self.is_elidable_scaled_val(graph, side, n_nodes));
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+                return false while not allow_chained_ptr_field;
+                if flow_const_i32_small(graph, rv).is_some() and lc.is_none() {
+                    return lv.is_region_arg() or self.is_elidable_addr_val(graph, lv, n_nodes, false);
+                }
+                if bop == .int_add and flow_const_i32_small(graph, lv).is_some() and rc.is_none() {
+                    return rv.is_region_arg() or self.is_elidable_addr_val(graph, rv, n_nodes, false);
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
+    fn preanalyze_sib_and_scale_elision(*self, graph: *FlowGraph<.A = FA, .allocator = fa>, n_nodes: usize)
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        for ni in 0usize..n_nodes {
+            let nid? = FlowNodeId.from_index(ni) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            if hot.op == .bool_logic and self.is_branch_only_cmp(ni) {
+                let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                if pkt.val_in.len_usize() == 1usize or sub == 0u32 {
+                    if graph.packet_val_in(pkt, 0usize) is cv? do {
+                        if not cv.is_region_arg() and cv.slot_index() < n_nodes {
+                            let cs = cv.slot_index();
+                            self
+                                .node_branch_use_count
+                                .set(cs, self.node_branch_use_count.get(cs).unwrap() + 1u32);
+                        }
+                    }
+                }
+            }
+            hot.op match {
+                .int_binary => {
+                    continue while not hot.flags.no_trap or self.is_mask32_only_fused(ni);
+                    let bop? = graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c)) else {
+                        continue;
+                    }
+                    if bop == .int_add {
+                        let lv? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                        let rv? = graph.packet_val_in(pkt, 1usize) else { continue; }
+                        let lc = flow_const_u64(graph, lv);
+                        let rc = flow_const_u64(graph, rv);
+                        if lc.is_none() and rc.is_none() {
+                            if self.is_elidable_scaled_val(graph, rv, n_nodes) {
+                                let rs = rv.slot_index();
+                                self
+                                    .node_scaled_fold_use_count
+                                    .set(rs, self.node_scaled_fold_use_count.get(rs).unwrap() + 1u32);
+                            } else if self.is_elidable_scaled_val(graph, lv, n_nodes) {
+                                let ls = lv.slot_index();
+                                self
+                                    .node_scaled_fold_use_count
+                                    .set(ls, self.node_scaled_fold_use_count.get(ls).unwrap() + 1u32);
+                            }
+                        } else if flow_const_i32_small(graph, rv).is_some() and lc.is_none() {
+                            if self.is_elidable_addr_val(graph, lv, n_nodes, false) {
+                                let ls = lv.slot_index();
+                                self
+                                    .node_addr_fold_use_count
+                                    .set(ls, self.node_addr_fold_use_count.get(ls).unwrap() + 1u32);
+                            }
+                        } else if flow_const_i32_small(graph, lv).is_some() and rc.is_none() {
+                            if self.is_elidable_addr_val(graph, rv, n_nodes, false) {
+                                let rs = rv.slot_index();
+                                self
+                                    .node_addr_fold_use_count
+                                    .set(rs, self.node_addr_fold_use_count.get(rs).unwrap() + 1u32);
+                            }
+                        }
+                    } else if bop == .int_sub {
+                        let lv? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                        let rv? = graph.packet_val_in(pkt, 1usize) else { continue; }
+                        if
+                            flow_const_i32_small(graph, rv).is_some()
+                                and flow_const_u64(graph, lv).is_none()
+                                and self.is_elidable_addr_val(graph, lv, n_nodes, false)
+                        {
+                            let ls = lv.slot_index();
+                            self
+                                .node_addr_fold_use_count
+                                .set(ls, self.node_addr_fold_use_count.get(ls).unwrap() + 1u32);
+                        }
+                    }
+                },
+                .ptr_field => {
+                    let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+                    continue while not is_safe_small_disp(disp);
+                    let bv? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                    if self.is_elidable_addr_val(graph, bv, n_nodes, false) {
+                        let bs = bv.slot_index();
+                        self
+                            .node_addr_fold_use_count
+                            .set(bs, self.node_addr_fold_use_count.get(bs).unwrap() + 1u32);
+                    }
+                },
+                .mem_load => {
+                    let extra_disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+                    let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+                    continue while width_hint == 0u32
+                        or width_hint > 8u32
+                        or not is_safe_small_disp(extra_disp);
+                    let ptr_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                    if self.is_elidable_addr_val(graph, ptr_v, n_nodes, true) {
+                        let ps = ptr_v.slot_index();
+                        self
+                            .node_addr_fold_use_count
+                            .set(ps, self.node_addr_fold_use_count.get(ps).unwrap() + 1u32);
+                    }
+                },
+                .mem_store => {
+                    let extra_disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+                    let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+                    continue while width_hint == 0u32
+                        or width_hint > 8u32
+                        or not is_safe_small_disp(extra_disp);
+                    let ptr_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                    let val_v? = graph.packet_val_in(pkt, 1usize) else { continue; }
+                    continue while ptr_v == val_v;
+                    if self.is_elidable_addr_val(graph, ptr_v, n_nodes, true) {
+                        let ps = ptr_v.slot_index();
+                        self
+                            .node_addr_fold_use_count
+                            .set(ps, self.node_addr_fold_use_count.get(ps).unwrap() + 1u32);
+                    }
+                },
+                .simd_mem => {
+                    continue while not self.features.*.avx2;
+                    let mode = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                    let disp = graph.packet_aux(pkt, 2usize).unwrap_or(0u32)'bitvec.as(i32);
+                    continue while mode > 3u32 or not is_safe_small_disp(disp);
+                    let ptr_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                    if mode == 2u32 or mode == 3u32 {
+                        if graph.packet_val_in(pkt, 1usize) is vec_v? do {
+                            continue while vec_v == ptr_v;
+                        }
+                    }
+                    if self.is_elidable_addr_val(graph, ptr_v, n_nodes, true) {
+                        let ps = ptr_v.slot_index();
+                        self
+                            .node_addr_fold_use_count
+                            .set(ps, self.node_addr_fold_use_count.get(ps).unwrap() + 1u32);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn is_val_local_stack_tainted(*self, fv: FlowValId) -> bool {
+        let s = fv.slot_index();
+        if fv.is_region_arg() {
+            s < self.arg_is_local_stack_addr.len() and self.arg_is_local_stack_addr.get(s).unwrap()
+        } else {
+            s < self.node_is_local_stack_addr.len() and self.node_is_local_stack_addr.get(s).unwrap()
+        }
+    }
+
+    fn region_has_tainted_result(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        rid: FlowRegionId,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let rrow? = graph.region_row(rid) else { return false; }
+        for ri in 0usize..rrow.results.len_usize() {
+            if graph.extra_word(rrow.results.start_usize() + ri) is raw_v? do {
+                if FlowValId.new(raw_v) is fv? do {
+                    return true while self.is_val_local_stack_tainted(fv);
+                }
+            }
+        }
+        false
+    }
+
+    {-
+        Whole-function O(N) monotone least-fixed-point local-stack-address taint and escape
+        analysis. Computes `node_is_local_stack_addr`, `arg_is_local_stack_addr`, and
+        `has_escaped_local_stack` so sibling tail-call lowering never frees a stack frame
+        whose address escaped via memory stores, atomics, prior calls, casts, or regions.
+    -}
+    fn try_preanalyze_local_stack_escape(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        n_nodes: usize,
+    ) -> !AllocErr void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let n_args = self.arg_is_sext32.len();
+        self.arg_is_local_stack_addr.try_reserve(n_args)!;
+        for _ in 0usize..n_args {
+            self.arg_is_local_stack_addr.try_push(false)!;
+        }
+        self.node_is_local_stack_addr.try_reserve(n_nodes)!;
+        for _ in 0usize..n_nodes {
+            self.node_is_local_stack_addr.try_push(false)!;
+        }
+        self.has_escaped_local_stack.* = false;
+
+        -- 1. Seed all local stack-home producers.
+        for ni in 0usize..n_nodes {
+            let nid? = FlowNodeId.from_index(ni) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let is_local_producer =
+                hot.op
+                    matches .stack_slot
+                    or .tuple_make
+                    or .array_make
+                    or .record_make
+                    or .variant_make
+                    or .union_make
+                    or .err_wrap
+                    or .osdc_drop_node;
+            if is_local_producer {
+                self.node_is_local_stack_addr.set(ni, true);
+            }
+        }
+
+        -- 2. Monotone propagation through pointer arithmetic, casts, bit ops, and regions.
+        var converged = false;
+        for _pass in 0usize..16usize {
+            var changed = false;
+            for ni in 0usize..n_nodes {
+                let nid? = FlowNodeId.from_index(ni) else { continue; }
+                let hot? = graph.hot_row(nid) else { continue; }
+                continue while hot.flags.is_dead;
+                let pkt? = graph.decode_packet(nid) else { continue; }
+
+                hot.op match {
+                    .ptr_field
+                    or .ptr_elem
+                    or .int_binary
+                    or .int_unary
+                    or .scalar_conv
+                    or .opt_some
+                    or .dyn_cast
+                    or .field_get
+                    or .enum_tag_get
+                    or .bit_index
+                    or .bit_slice
+                    or .bit_window
+                    or .bit_concat
+                    or .bit_update
+                    or .region_out => {
+                        if not self.node_is_local_stack_addr.get(ni).unwrap() {
+                            for k in 0usize..pkt.val_in.len_usize() {
+                                if graph.packet_val_in(pkt, k) is iv? do {
+                                    if self.is_val_local_stack_tainted(iv) {
+                                        self.node_is_local_stack_addr.set(ni, true);
+                                        changed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .gamma_branch => {
+                        for arm_idx in 0usize..2usize {
+                            if
+                                graph.packet_aux(pkt, arm_idx).and_then(|r| FlowRegionId.new(r)) is arid? do
+                            {
+                                if graph.region_row(arid) is arow? do {
+                                    for ai in 0usize..arow.args.len_usize() {
+                                        if graph.packet_val_in(pkt, 1usize + ai) is iv? do {
+                                            if self.is_val_local_stack_tainted(iv) {
+                                                if
+                                                    graph
+                                                        .extra_word(
+                                                            arow.args.start_usize() + ai,
+                                                        ) is raw_a? do
+                                                {
+                                                    if FlowValId.new(raw_a) is afv? do {
+                                                        if
+                                                            afv.is_region_arg()
+                                                                and afv.slot_index() < n_args
+                                                        {
+                                                            if
+                                                                not self
+                                                                    .arg_is_local_stack_addr
+                                                                    .get(afv.slot_index())
+                                                                    .unwrap()
+                                                            {
+                                                                self
+                                                                    .arg_is_local_stack_addr
+                                                                    .set(afv.slot_index(), true);
+                                                                changed = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if
+                                    not self.node_is_local_stack_addr.get(ni).unwrap()
+                                        and self.region_has_tainted_result(graph, arid)
+                                {
+                                    self.node_is_local_stack_addr.set(ni, true);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    },
+                    .gamma_switch => {
+                        if not self.node_is_local_stack_addr.get(ni).unwrap() {
+                            let n_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                            if graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r)) is drid? do {
+                                if self.region_has_tainted_result(graph, drid) {
+                                    self.node_is_local_stack_addr.set(ni, true);
+                                    changed = true;
+                                }
+                            }
+                            if not self.node_is_local_stack_addr.get(ni).unwrap() {
+                                for ci in 0usize..n_cases {
+                                    if
+                                        graph
+                                            .packet_aux(pkt, 3usize + 2usize * ci)
+                                            .and_then(|r| FlowRegionId.new(r)) is arid? do
+                                    {
+                                        if self.region_has_tainted_result(graph, arid) {
+                                            self.node_is_local_stack_addr.set(ni, true);
+                                            changed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .theta_loop => {
+                        if graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r)) is brid? do {
+                            if graph.region_row(brid) is brow? do {
+                                for ai in 0usize..brow.args.len_usize() {
+                                    var arg_tainted = false;
+                                    if graph.packet_val_in(pkt, ai) is init_v? do {
+                                        if self.is_val_local_stack_tainted(init_v) {
+                                            arg_tainted = true;
+                                        }
+                                    }
+                                    if not arg_tainted and 1usize + ai < brow.results.len_usize() {
+                                        if
+                                            graph
+                                                .extra_word(
+                                                    brow.results.start_usize() + 1usize + ai,
+                                                ) is raw_b? do
+                                        {
+                                            if FlowValId.new(raw_b) is bfv? do {
+                                                if self.is_val_local_stack_tainted(bfv) {
+                                                    arg_tainted = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if arg_tainted {
+                                        if graph.extra_word(brow.args.start_usize() + ai) is raw_a? do {
+                                            if FlowValId.new(raw_a) is afv? do {
+                                                if afv.is_region_arg() and afv.slot_index() < n_args {
+                                                    if
+                                                        not self
+                                                            .arg_is_local_stack_addr
+                                                            .get(afv.slot_index())
+                                                            .unwrap()
+                                                    {
+                                                        self
+                                                            .arg_is_local_stack_addr
+                                                            .set(afv.slot_index(), true);
+                                                        changed = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if not self.node_is_local_stack_addr.get(ni).unwrap() {
+                                    for ri in 1usize..brow.results.len_usize() {
+                                        if graph.extra_word(brow.results.start_usize() + ri) is raw_r? do {
+                                            if FlowValId.new(raw_r) is rfv? do {
+                                                if self.is_val_local_stack_tainted(rfv) {
+                                                    self.node_is_local_stack_addr.set(ni, true);
+                                                    changed = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .err_elim => {
+                        if graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r)) is crid? do {
+                            if graph.packet_val_in(pkt, 0usize) is ev? do {
+                                if self.is_val_local_stack_tainted(ev) {
+                                    if graph.region_row(crid) is crow? do {
+                                        if crow.args.len_usize() >= 1usize {
+                                            if graph.extra_word(crow.args.start_usize()) is raw_a? do {
+                                                if FlowValId.new(raw_a) is afv? do {
+                                                    if afv.is_region_arg() and afv.slot_index() < n_args {
+                                                        if
+                                                            not self
+                                                                .arg_is_local_stack_addr
+                                                                .get(afv.slot_index())
+                                                                .unwrap()
+                                                        {
+                                                            self
+                                                                .arg_is_local_stack_addr
+                                                                .set(afv.slot_index(), true);
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if
+                                not self.node_is_local_stack_addr.get(ni).unwrap()
+                                    and self.region_has_tainted_result(graph, crid)
+                            {
+                                self.node_is_local_stack_addr.set(ni, true);
+                                changed = true;
+                            }
+                        }
+                    },
+                    .seq_node or .handle_scope => {
+                        if not self.node_is_local_stack_addr.get(ni).unwrap() {
+                            if graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r)) is crid? do {
+                                if self.region_has_tainted_result(graph, crid) {
+                                    self.node_is_local_stack_addr.set(ni, true);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if not changed {
+                converged = true;
+                break;
+            }
+        }
+        if not converged {
+            self.has_escaped_local_stack.* = true;
+            return;
+        }
+
+        -- 3. Detect any escape of a local stack address into memory, atomics, or calls.
+        for ni in 0usize..n_nodes {
+            break while self.has_escaped_local_stack.*;
+            let nid? = FlowNodeId.from_index(ni) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            hot.op match {
+                .mem_store or .bit_mem_write => {
+                    -- Storing a tainted local stack address to ANY memory location escapes it!
+                    if graph.packet_val_in(pkt, 1usize) is val_v? do {
+                        if self.is_val_local_stack_tainted(val_v) {
+                            self.has_escaped_local_stack.* = true;
+                        }
+                    }
+                },
+                .simd_mem => {
+                    let mode = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                    if mode == 2u32 or mode == 3u32 or mode == 5u32 {
+                        for k in 1usize..pkt.val_in.len_usize() {
+                            if graph.packet_val_in(pkt, k) is iv? do {
+                                if self.is_val_local_stack_tainted(iv) {
+                                    self.has_escaped_local_stack.* = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                },
+                .atomic_op => {
+                    for k in 0usize..pkt.val_in.len_usize() {
+                        if graph.packet_val_in(pkt, k) is iv? do {
+                            if self.is_val_local_stack_tainted(iv) {
+                                self.has_escaped_local_stack.* = true;
+                                break;
+                            }
+                        }
+                    }
+                },
+                .apply_direct or .osdc_drop_call or .eff_request or .eff_resume or .intrinsic_call => {
+                    for k in 0usize..pkt.val_in.len_usize() {
+                        if graph.packet_val_in(pkt, k) is iv? do {
+                            if self.is_val_local_stack_tainted(iv) {
+                                self.has_escaped_local_stack.* = true;
+                                break;
+                            }
+                        }
+                    }
+                },
+                .apply_indirect or .apply_dyn => {
+                    for k in 1usize..pkt.val_in.len_usize() {
+                        if graph.packet_val_in(pkt, k) is iv? do {
+                            if self.is_val_local_stack_tainted(iv) {
+                                self.has_escaped_local_stack.* = true;
+                                break;
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}

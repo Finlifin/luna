@@ -1,0 +1,289 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use silver_widgets.compact;
+
+use silver_charts.{Scale, Sparkline}
+use silver_gui.style.linear_rgb;
+use silver_gui.{AlignItems, FillStyle, LogicalInsets, UiNode, hbox, theme_ctx, vbox}
+use silver_gui.{PathStroke, Rect, Size, Tween}
+use silver_widgets.widgets.px;
+use silver_widgets.{MetricCard, Month, WeekPicker, WeekRange}
+use std.prelude.*;
+
+const WHITE: u32 = 0xFAFCFFu32;
+const PAPER: u32 = 0xD9DBDCu32;
+const UNIT: f32 = 78.0f32;
+const FIRST: f32 = 46.0f32;
+
+struct Week {
+    day: usize = 3usize,
+    dates: WeekRange,
+    blend: Tween = Tween.at(1.0f32),
+    prior: Array<f32, 7> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    amount: Tween = Tween.at(0.0f32),
+    metric: usize = 0usize,
+    detail: bool = false,
+}
+
+fn metric_name(i: usize) -> str =
+    if i == 0usize {
+        "Water per day"
+    } else if i == 1usize {
+        "Steps per day"
+    } else {
+        "Sleep per night"
+    }
+fn unit(i: usize) -> str =
+    if i == 0usize {
+        "L"
+    } else if i == 1usize {
+        "k"
+    } else {
+        "h"
+    }
+fn value(v: u32, i: usize) -> String = std.fmt.format("{}.{} {}", v / 10u32, v % 10u32, unit(i));
+
+fn swatch(i: usize) -> FillStyle {
+    let materials = [silver_gui.Material.ocean, silver_gui.Material.sunset, silver_gui.Material.twilight];
+    materials[i].*.fill()
+}
+
+impl Week {
+    fn new() -> Self {
+        var week = Week { dates: WeekRange.new(Month.new(2027u32, 6u32).unwrap(), 6u32).unwrap() }
+        week.amount = Tween.at(week.reading(week.metric, week.day).as(f32));
+        week
+    }
+
+    fn shift(*self, next: bool) {
+        self.capture();
+        self.dates.shift(next);
+        self.update_amount();
+    }
+
+    fn range(*self) -> String = self.dates.title(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]);
+
+    fn capture(*self) {
+        for i in 0usize..7usize {
+            let v = self.sample(i);
+            self.prior[i].* = v;
+        }
+        self.blend.* = Tween.at(0.0f32);
+        self.blend.retarget(1.0f32);
+    }
+
+    fn update_amount(*self) {
+        let n = self.reading(self.metric.*, self.day.*);
+        self.amount.retarget(n.as(f32));
+    }
+
+    fn running(*self) -> bool = self.blend.*.active() or self.amount.*.active();
+
+    fn tick(*self, dt: f32, reduced: bool) -> bool {
+        let moving = self.blend.advance(dt, .reduced = reduced);
+        self.amount.advance(dt, .reduced = reduced) or moving
+    }
+
+    fn sample(*self, day: usize) -> f32 {
+        let target = self.height(day);
+        self.prior[day].* + (target - self.prior[day].*) * self.blend.value.*
+    }
+
+    -- Stable example readings in tenths, derived from the calendar week.
+    fn reading(*self, metric: usize, day: usize) -> u32 {
+        let values =
+            [
+                11u32,
+                12u32,
+                29u32,
+                32u32,
+                25u32,
+                16u32,
+                11u32,
+                74u32,
+                91u32,
+                86u32,
+                162u32,
+                124u32,
+                68u32,
+                81u32,
+                65u32,
+                76u32,
+                83u32,
+                72u32,
+                74u32,
+                93u32,
+                81u32,
+            ];
+        let seed = (self.dates.month.year() * 53u32 + self.dates.month.number() * 5u32 + self.dates.start.* / 7u32).as(usize);
+        let offset = if self.dates.month.year() == 2027u32 and self.dates.month.number() == 6u32 and self.dates.start.* == 6u32 {
+            0usize
+        } else {
+            1usize + seed % 6usize
+        }
+        let sample = values[metric * 7usize + (day + offset) % 7usize].*;
+        if offset == 0usize { sample } else { sample + (seed + day * 11usize).as(u32) % 5u32 - 2u32 }
+    }
+
+    fn height(*self, day: usize) -> f32 {
+        let level = self.reading(self.metric.*, day).as(f32);
+        let t = if self.metric.* == 0usize {
+            (level - 10.0f32) / 22.0f32
+        } else if self.metric.* == 1usize {
+            (level - 60.0f32) / 102.0f32
+        } else {
+            (level - 62.0f32) / 31.0f32
+        }
+        172.0f32 - 132.0f32 * t.max(0.0f32).min(1.0f32)
+    }
+
+    fn graph() -> Sparkline {
+        Sparkline {
+            size: Size.new(560.0f32, 202.0f32),
+            plot: Rect.new(FIRST, 40.0f32, UNIT * 6.0f32, 132.0f32),
+            scale: Scale { min: 172.0f32, max: 40.0f32 },
+            baseline: 118.0f32,
+            pen: PathStroke {
+                pattern: .dots(4.35f32),
+                width: 2.1f32,
+                color: linear_rgb(WHITE),
+                fade: Rect.new(FIRST, 0.0f32, UNIT * 6.0f32, UNIT * 1.35f32),
+            },
+        }
+    }
+
+    fn focus(*self, x: f32) -> bool {
+        let day = Self.graph().cursor(7usize).nearest(x).unwrap();
+        return false while day == self.day.*;
+        self.day.* = day;
+        self.update_amount();
+        true
+    }
+
+    fn action(*self, id: u32) {
+        if id >= 710u32 and id <= 716u32 {
+            self.day.* = (id - 710u32).as(usize);
+        }
+        if id >= 720u32 and id <= 722u32 {
+            self.capture();
+            self.metric.* = (id - 720u32).as(usize);
+        }
+        if id == 701u32 {
+            self.detail.* = not self.detail.*;
+        }
+        if id == 702u32 or id == 703u32 {
+            self.shift(id == 703u32);
+        }
+        self.update_amount();
+    }
+
+    fn plot(*self) -> UiNode {
+        let data =
+            [
+                self.sample(0usize),
+                self.sample(1usize),
+                self.sample(2usize),
+                self.sample(3usize),
+                self.sample(4usize),
+                self.sample(5usize),
+                self.sample(6usize),
+            ];
+        Self
+            .graph()
+            .view(data.as_slice(), self.day.*, .details = self.detail.*, .tag = 700u32)
+            .interactive(silver_gui.Interaction { role: .image, focusable: false })
+            .named("Select a day on the curve")
+    }
+
+    fn tile(*self, i: usize) -> #[theme_ctx] UiNode {
+        let sample = value(self.reading(i, self.day.*), i);
+        var previous = Week { dates: self.dates.* }
+        if self.day.* == 0usize {
+            previous.dates.shift(false);
+        }
+        let before = previous.reading(i, (self.day.* + 6usize) % 7usize);
+        let direction = if self.reading(i, self.day.*) >= before { "↗" } else { "↘" }
+        let card = MetricCard { width: 272.0f32, height: 144.0f32, fill: swatch(i) }
+        card.view(720u32 + i.as(u32), metric_name(i), sample.as_str(), direction)#
+    }
+
+    fn view(*self, portrait: bool) -> #[theme_ctx] UiNode {
+        let i = self.metric.*;
+        let sample = value(self.amount.value.*.round().as(u32), i);
+        let range = self.range();
+        let labels = ["S", "M", "T", "W", "T", "F", "S"];
+        let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+        let picker = WeekPicker { width: 516.0f32 }
+        var sum = 0u32;
+        for j in 0usize..7usize {
+            sum += self.reading(i, j);
+        }
+        let avg = value((sum + 3u32) / 7u32, i);
+        let summary = std.fmt.format("Weekly average    {}", avg.as_str());
+        let detail = if self.detail.* { summary.as_str() } else { days[self.day.*].* }
+        let main = vbox {
+            width: 560px,
+            height: 458px,
+            radius: 54.0f32,
+            bg: swatch(i),
+            hbox { height: 28px },
+            hbox {
+                width: 560px,
+                height: 80px,
+                align_items: AlignItems.center,
+                padding: LogicalInsets.symmetric(38.0f32, 0.0f32),
+                vbox {
+                    width: 436px,
+                    height: 80px,
+                    compact.caption(metric_name(i), 420.0f32, 30.0f32, .size = 18u16, .color = WHITE)#,
+                    hbox {
+                        width: 436px,
+                        height: 50px,
+                        align_items: AlignItems.center,
+                        compact.caption(sample.as_str(), 144.0f32, 50.0f32, .size = 32u16, .color = WHITE, .tabular = true)#,
+                        compact.caption(detail, 270.0f32, 44.0f32, .size = 15u16, .color = 0xDFE8F5u32)#,
+                    },
+                },
+                silver_widgets.week.round_button(701u32, if self.detail.* { "↙" } else { "↗" })#.named("Toggle weekly average"),
+            },
+            self.plot(),
+            hbox {
+                width: 560px,
+                height: 64px,
+                padding: LogicalInsets.symmetric(22.0f32, 0.0f32),
+                gap: 30.0f32,
+                align_items: AlignItems.center,
+                picker.view(self.day.*, 710u32, labels, days)#,
+            },
+            hbox {
+                width: 560px,
+                height: 62px,
+                padding: LogicalInsets.symmetric(145.0f32, 0.0f32),
+                align_items: AlignItems.center,
+                silver_widgets.date_range_navigator(range.as_str(), 702u32, 703u32, "Previous week", "Next week")#,
+            },
+        }
+        vbox {
+            width: px(if portrait { 608.0f32 } else { 1040.0f32 }),
+            height: 692px,
+            padding: LogicalInsets.symmetric(if portrait { 24.0f32 } else { 240.0f32 }, 37.0f32),
+            gap: 16.0f32,
+            bg: linear_rgb(PAPER),
+            main,
+            hbox { width: 560px, height: 144px, gap: 16.0f32, self.tile((i + 1usize) % 3usize)#, self.tile((i + 2usize) % 3usize)# },
+        }
+    }
+}
+
+test selected_week_and_sample {
+    var week = Week.new();
+    assert(week.range().as_str() == "Jun 6 – Jun 12");
+    assert(week.focus(514.0f32) and week.day == 6usize);
+    assert(week.focus(-5.0f32) and week.day == 0usize);
+    week.action(702u32);
+    assert(week.range().as_str() == "May 30 – Jun 5");
+    week.action(703u32);
+    week.action(721u32);
+    week.action(713u32);
+    assert(week.reading(week.metric, week.day) == 162u32);
+}

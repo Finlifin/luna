@@ -1,0 +1,1015 @@
+{-
+    `luna_flow_ir.mem2reg_promote` — 结构化 RVSDG `mem2reg` 区域提升、Packet 重写与多出口 `region_out` 投影。
+
+    核心职责：
+    - 阶段 C（`try_promote_region` / `try_promote_body`）：按自顶向下数据流消除非逃逸 `stack_slot` 与冗余 `mem_load`/`mem_store`；
+    - 任意多出口 `gamma_branch`/`gamma_switch`/`theta_loop` 通过规范 `FlowOpKind.region_out` (`43u8`) 承载；
+    - 仅当子区域无剩余有状态/可能陷阱/访存操作时摘除结构节点状态边。
+-}
+use errors.FlowErr;
+use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use luna_base.{ExtraSlice, ItemRelSpan}
+use luna_body_ir.pack2;
+use luna_pool.{RuntimeEnvId, TypeId}
+use mem2reg_scan.{
+    Mem2RegReport,
+    SlotInfo,
+    clone_bool_vec,
+    clone_ty_env,
+    clone_val_env,
+    collect_gamma_switch_arms,
+    collect_read_slots_in_region_from,
+    collect_written_slots_in_region,
+    find_slot_index,
+    owned_child_region_of,
+    resolve_val,
+    scan_promotable_slots,
+    value_ty_of,
+    verify_dominating_defs_in_region,
+}
+use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use verify.verify_flow_graph;
+
+struct PromoteCtx
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    slots: Vec<SlotInfo, .A = A, .allocator = allocator>,
+    node_remap: Vec<?FlowValId, .A = A, .allocator = allocator>,
+    report: Mem2RegReport,
+}
+
+-- 按与 FlowGraph.try_encode_packet 完全一致的 4 字头格式编码 Packet（直接复用既有 val_out_tys 原始 u32）
+fn try_encode_packet_raw_tys(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    val_in: Slice<FlowValId>,
+    state_in: Slice<StateChainId>,
+    val_out_raw_tys: Slice<u32>,
+    state_out: Slice<StateChainId>,
+    aux: Slice<u32>,
+) -> !AllocErr u64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let total =
+        4usize + val_in.len() + state_in.len() + val_out_raw_tys.len() + state_out.len() + aux.len();
+    var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(total)!;
+    words.try_push(val_in.len().as(u32))!;
+    words.try_push(state_in.len().as(u32))!;
+    words.try_push(val_out_raw_tys.len().as(u32))!;
+    words.try_push(state_out.len().as(u32))!;
+    for i in 0usize..val_in.len() {
+        words.try_push(val_in[i].*.raw_u32())!;
+    }
+    for i in 0usize..state_in.len() {
+        words.try_push(state_in[i].*.raw_u32())!;
+    }
+    for i in 0usize..val_out_raw_tys.len() {
+        words.try_push(val_out_raw_tys[i].*)!;
+    }
+    for i in 0usize..state_out.len() {
+        words.try_push(state_out[i].*.raw_u32())!;
+    }
+    for i in 0usize..aux.len() {
+        words.try_push(aux[i].*)!;
+    }
+    let es = graph.try_push_extra_words(words.as_slice())!;
+    pack2(es.start, es.len)
+}
+
+-- 发射规范 #300 `FlowOpKind.region_out` (43u8) 多输出投影节点（`out_idx == 0` 直用 owner 输出口）
+fn try_bind_region_output(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    cur_region: FlowRegionId,
+    owner_nid: FlowNodeId,
+    out_idx: usize,
+    ty: TypeId,
+    next_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let owner_val = FlowValId.out_at(owner_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+    if out_idx == 0usize {
+        return owner_val;
+    }
+    let proj_data =
+        graph
+            .try_encode_packet(
+                [owner_val].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [out_idx.as(u32)].as_slice(),
+            )!;
+    let span = if graph.cold_row(owner_nid) is c? do { c.span } else { ItemRelSpan.SYNTHETIC }
+    let proj_nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: .region_out,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: cur_region,
+                    result_ty: ty,
+                    data: proj_data,
+                },
+                FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                RuntimeEnvId.empty,
+            )!;
+    next_nodes.try_push(proj_nid.raw_u32())!;
+    FlowValId.out_at(proj_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!
+}
+
+fn try_remap_packet_inputs(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    node_remap: Slice<?FlowValId>,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let hot? = graph.hot_row(nid) else { return; }
+    return while hot.flags.is_dead or not hot.flags.is_packet;
+    let pkt? = graph.decode_packet(nid) else { return; }
+    var changed = false;
+    var vin = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_in.len_usize())!;
+    for i in 0usize..pkt.val_in.len_usize() {
+        let old_v = graph.packet_val_in(pkt, i).ok_or(FlowErr.MalformedPacket)!;
+        let new_v = resolve_val(node_remap, old_v);
+        if new_v.raw_u32() != old_v.raw_u32() {
+            changed = true;
+        }
+        vin.try_push(new_v)!;
+    }
+    return while not changed;
+
+    var sin = Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(pkt.state_in.len_usize())!;
+    for i in 0usize..pkt.state_in.len_usize() {
+        sin.try_push(graph.packet_state_in(pkt, i).ok_or(FlowErr.InvalidStateChain)!)!;
+    }
+    var vout_raw = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_out_tys.len_usize())!;
+    for i in 0usize..pkt.val_out_tys.len_usize() {
+        let raw_t = graph.extra_word(pkt.val_out_tys.start_usize() + i).ok_or(FlowErr.MalformedPacket)!;
+        vout_raw.try_push(raw_t)!;
+    }
+    var sout = Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(pkt.state_out.len_usize())!;
+    for i in 0usize..pkt.state_out.len_usize() {
+        sout.try_push(graph.packet_state_out(pkt, i).ok_or(FlowErr.InvalidStateChain)!)!;
+    }
+    var aux = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.aux.len_usize())!;
+    for i in 0usize..pkt.aux.len_usize() {
+        aux.try_push(graph.packet_aux(pkt, i).ok_or(FlowErr.MalformedPacket)!)!;
+    }
+
+    let next_data =
+        try_encode_packet_raw_tys(
+            graph,
+            vin.as_slice(),
+            sin.as_slice(),
+            vout_raw.as_slice(),
+            sout.as_slice(),
+            aux.as_slice(),
+        )!;
+    var updated = hot;
+    updated.data = next_data;
+    graph.try_update_hot_row(nid, updated)!;
+}
+
+-- 检查区域内是否仍存在有状态、硬件陷阱（#DE 除余）、内存读（simd_byte_lut/is_addr）或多字聚合节点
+fn region_has_live_stateful_or_trap(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    depth: usize,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return true while depth > graph.region_count();
+    let rrow? = graph.region_row(rid) else { return true; }
+    for k in 0usize..rrow.nodes.len_usize() {
+        let nw? = graph.extra_word(rrow.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        if
+            hot.flags.has_state_edge
+                or not hot.flags.no_trap
+                or hot.flags.is_volatile
+                or hot.op.is_structural()
+                or hot.op.code() == FlowOpKind.early_exit.code()
+                or hot.op.code() == FlowOpKind.runtime_trap.code()
+                or hot.op.code() == FlowOpKind.mem_load.code()
+                or hot.op.code() == FlowOpKind.mem_store.code()
+                or hot.op.code() == FlowOpKind.simd_mem.code()
+                or hot.op.code() == FlowOpKind.bit_mem_write.code()
+        {
+            return true;
+        }
+        hot.op match {
+            .int_binary => {
+                let pkt? = graph.decode_packet(nid) else { return true; }
+                let sub? = graph.packet_aux(pkt, 0usize) else { return true; }
+                if FlowIntBinOp.from_code(sub) is bin_op? do {
+                    return true while bin_op.may_trap();
+                }
+                if pkt.aux.len_usize() >= 2usize {
+                    if graph.packet_aux(pkt, 1usize) == OverflowMode.checked_trap.code() {
+                        return true;
+                    }
+                }
+            },
+            .field_get => {
+                let pkt? = graph.decode_packet(nid) else { return true; }
+                return true while pkt.aux.len_usize() < 4usize;
+                return true while graph.packet_aux(pkt, 3usize).unwrap_or(1u32) != 0u32;
+            },
+            .enum_tag_get => {
+                let pkt? = graph.decode_packet(nid) else { return true; }
+                return true while pkt.aux.len_usize() < 3usize;
+                return true while graph.packet_aux(pkt, 2usize).unwrap_or(1u32) != 0u32;
+            },
+            .tuple_make or .array_make or .record_make or .variant_make => {
+                let pkt? = graph.decode_packet(nid) else { return true; }
+                return true while pkt.val_in.len_usize() > 1usize;
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+-- 阶段 B：递归将已认证非逃逸 `stack_slot` 提升为纯 RVSDG SSA（多出口经规范 `region_out` 投影）
+fn try_promote_region(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    ctx: *PromoteCtx<.A = A, .allocator = alloc>,
+    slot_env: *Vec<?FlowValId, .A = A, .allocator = alloc>,
+    slot_tys: *Vec<TypeId, .A = A, .allocator = alloc>,
+    outer_read_after: Slice<bool>,
+    depth: usize,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return while depth > graph.region_count();
+    let rrow? = graph.region_row(rid) else { return error FlowErr.InvalidRegionId; }
+
+    var orig_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(rrow.nodes.len_usize())!;
+    for k in 0usize..rrow.nodes.len_usize() {
+        if graph.extra_word(rrow.nodes.start_usize() + k) is w? do {
+            if FlowNodeId.new(w) is nid? do {
+                orig_nodes.try_push(nid)!;
+            }
+        }
+    }
+
+    var next_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(orig_nodes.len())!;
+    var region_changed = false;
+
+    for ni in 0usize..orig_nodes.len() {
+        let nid = orig_nodes[ni].*;
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+
+        -- 1. 消除已认证非逃逸的 stack_slot（含只写死槽）
+        if hot.op.code() == FlowOpKind.stack_slot.code() {
+            let sval = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+            if find_slot_index(ctx.slots.as_slice(), sval) is sidx? do {
+                if ctx.slots[sidx].*.promotable {
+                    var dead_hot = hot;
+                    dead_hot.flags.is_dead = true;
+                    graph.try_update_hot_row(nid, dead_hot)!;
+                    ctx.report.slots_promoted.* += 1u32;
+                    region_changed = true;
+                    continue;
+                }
+            }
+        }
+
+        -- 2. 消除针对提升槽位的 mem_load，并在 node_remap 中建立 O(1) SSA 转发
+        if hot.op.code() == FlowOpKind.mem_load.code() {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                    if find_slot_index(ctx.slots.as_slice(), ptr_v) is sidx? do {
+                        if ctx.slots[sidx].*.promotable {
+                            if slot_env[sidx].* is cur_v? do {
+                                let resolved = resolve_val(ctx.node_remap.as_slice(), cur_v);
+                                if nid.index() < ctx.node_remap.len() {
+                                    ctx.node_remap.set(nid.index(), resolved);
+                                }
+                                var dead_hot = hot;
+                                dead_hot.flags.is_dead = true;
+                                graph.try_update_hot_row(nid, dead_hot)!;
+                                ctx.report.loads_eliminated.* += 1u32;
+                                region_changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        -- 3. 消除针对提升槽位的 mem_store（含只写死槽），并更新当前区域的 SSA 环境
+        if hot.op.code() == FlowOpKind.mem_store.code() {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                    if find_slot_index(ctx.slots.as_slice(), ptr_v) is sidx? do {
+                        let sinfo = ctx.slots[sidx].*;
+                        if sinfo.promotable {
+                            if sinfo.has_any_load {
+                                if graph.packet_val_in(pkt, 1usize) is val_v? do {
+                                    let resolved = resolve_val(ctx.node_remap.as_slice(), val_v);
+                                    slot_env.set(sidx, resolved);
+                                    slot_tys.set(sidx, value_ty_of(graph, resolved, slot_tys[sidx].*));
+                                }
+                            }
+                            var dead_hot = hot;
+                            dead_hot.flags.is_dead = true;
+                            graph.try_update_hot_row(nid, dead_hot)!;
+                            ctx.report.stores_eliminated.* += 1u32;
+                            region_changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        try_remap_packet_inputs(graph, nid, ctx.node_remap.as_slice())!;
+        next_nodes.try_push(nid.raw_u32())!;
+
+        -- 4. 结构化节点递归提升与规范 `region_out` 多出口 SSA 汇合
+        hot.op match {
+            .gamma_branch => {
+                let pkt? = graph.decode_packet(nid) else { continue; }
+                let tr? = graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) else {
+                    continue;
+                }
+                let er? = graph.packet_aux(pkt, 1usize).and_then(|r: u32| FlowRegionId.new(r)) else {
+                    continue;
+                }
+
+                var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                collect_read_slots_in_region_from(
+                    graph,
+                    rid,
+                    ni + 1usize,
+                    ctx.slots.as_slice(),
+                    read_after.ref,
+                    0usize,
+                )!;
+
+                var t_env = clone_val_env<.A = A, .alloc = alloc>(slot_env.as_slice())!;
+                var t_tys = clone_ty_env<.A = A, .alloc = alloc>(slot_tys.as_slice())!;
+                var e_env = clone_val_env<.A = A, .alloc = alloc>(slot_env.as_slice())!;
+                var e_tys = clone_ty_env<.A = A, .alloc = alloc>(slot_tys.as_slice())!;
+
+                try_promote_region(
+                    graph,
+                    tr,
+                    ctx,
+                    t_env.ref,
+                    t_tys.ref,
+                    read_after.as_slice(),
+                    depth + 1usize,
+                )!;
+                try_promote_region(
+                    graph,
+                    er,
+                    ctx,
+                    e_env.ref,
+                    e_tys.ref,
+                    read_after.as_slice(),
+                    depth + 1usize,
+                )!;
+
+                var merged_slots = Vec<usize, .A = A, .allocator = alloc>.new();
+                for s in 0usize..ctx.slots.len() {
+                    let sinfo = ctx.slots[s].*;
+                    continue while not sinfo.promotable or not sinfo.has_any_load;
+                    let tv_opt = t_env[s].*;
+                    let ev_opt = e_env[s].*;
+                    if tv_opt is tv? do {
+                        if ev_opt is ev? do {
+                            let rtv = resolve_val(ctx.node_remap.as_slice(), tv);
+                            let rev = resolve_val(ctx.node_remap.as_slice(), ev);
+                            if rtv.raw_u32() == rev.raw_u32() {
+                                slot_env.set(s, rtv);
+                                slot_tys.set(s, t_tys[s].*);
+                            } else if read_after[s].* {
+                                merged_slots.try_push(s)!;
+                                slot_tys.set(s, t_tys[s].*);
+                            } else {
+                                slot_env.set(s, null);
+                            }
+                        } else {
+                            slot_env.set(s, null);
+                        }
+                    } else {
+                        slot_env.set(s, null);
+                    }
+                }
+
+                if not merged_slots.is_empty() {
+                    let trow = graph.region_row(tr).unwrap();
+                    let erow = graph.region_row(er).unwrap();
+                    let base_res_len = trow.results.len_usize();
+                    var t_res =
+                        Vec<u32, .A = A, .allocator = alloc>
+                            .try_with_capacity(base_res_len + merged_slots.len())!;
+                    var e_res =
+                        Vec<u32, .A = A, .allocator = alloc>
+                            .try_with_capacity(erow.results.len_usize() + merged_slots.len())!;
+                    for i in 0usize..trow.results.len_usize() {
+                        t_res.try_push(graph.extra_word(trow.results.start_usize() + i).unwrap())!;
+                    }
+                    for i in 0usize..erow.results.len_usize() {
+                        e_res.try_push(graph.extra_word(erow.results.start_usize() + i).unwrap())!;
+                    }
+
+                    let cur_pkt = graph.decode_packet(nid).unwrap();
+                    var g_vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+                    for i in 0usize..cur_pkt.val_in.len_usize() {
+                        g_vin.try_push(graph.packet_val_in(cur_pkt, i).unwrap())!;
+                    }
+                    var g_sin = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+                    for i in 0usize..cur_pkt.state_in.len_usize() {
+                        g_sin.try_push(graph.packet_state_in(cur_pkt, i).unwrap())!;
+                    }
+                    var g_vout = Vec<u32, .A = A, .allocator = alloc>.new();
+                    if base_res_len > 0usize {
+                        for i in 0usize..cur_pkt.val_out_tys.len_usize() {
+                            g_vout
+                                .try_push(
+                                    graph.extra_word(cur_pkt.val_out_tys.start_usize() + i).unwrap(),
+                                )!;
+                        }
+                    }
+                    var g_sout = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+                    for i in 0usize..cur_pkt.state_out.len_usize() {
+                        g_sout.try_push(graph.packet_state_out(cur_pkt, i).unwrap())!;
+                    }
+                    var g_aux = Vec<u32, .A = A, .allocator = alloc>.new();
+                    for i in 0usize..cur_pkt.aux.len_usize() {
+                        g_aux.try_push(graph.packet_aux(cur_pkt, i).unwrap())!;
+                    }
+
+                    for mi in 0usize..merged_slots.len() {
+                        let s = merged_slots[mi].*;
+                        let rtv = resolve_val(ctx.node_remap.as_slice(), t_env[s].*.unwrap());
+                        let rev = resolve_val(ctx.node_remap.as_slice(), e_env[s].*.unwrap());
+                        let mty = slot_tys[s].*;
+                        let out_idx = base_res_len + mi;
+                        t_res.try_push(rtv.raw_u32())!;
+                        e_res.try_push(rev.raw_u32())!;
+                        g_vout.try_push(mty.term().raw_u32())!;
+
+                        let merged_v =
+                            try_bind_region_output(graph, rid, nid, out_idx, mty, next_nodes.ref)!;
+                        slot_env.set(s, merged_v);
+                        ctx.report.phi_merges_created.* += 1u32;
+                        if out_idx >= 1usize {
+                            region_changed = true;
+                        }
+                    }
+
+                    let arms_now_pure =
+                        not region_has_live_stateful_or_trap(graph, tr, 0usize)
+                            and not region_has_live_stateful_or_trap(graph, er, 0usize);
+                    var next_trow = trow;
+                    next_trow.results = graph.try_push_extra_words(t_res.as_slice())!;
+                    if arms_now_pure {
+                        next_trow.state_in = ExtraSlice.EMPTY;
+                        next_trow.state_out = ExtraSlice.EMPTY;
+                    }
+                    graph.try_update_region_row(tr, next_trow)!;
+
+                    var next_erow = erow;
+                    next_erow.results = graph.try_push_extra_words(e_res.as_slice())!;
+                    if arms_now_pure {
+                        next_erow.state_in = ExtraSlice.EMPTY;
+                        next_erow.state_out = ExtraSlice.EMPTY;
+                    }
+                    graph.try_update_region_row(er, next_erow)!;
+
+                    if arms_now_pure {
+                        g_sin.clear();
+                        g_sout.clear();
+                    }
+                    let next_data =
+                        try_encode_packet_raw_tys(
+                            graph,
+                            g_vin.as_slice(),
+                            g_sin.as_slice(),
+                            g_vout.as_slice(),
+                            g_sout.as_slice(),
+                            g_aux.as_slice(),
+                        )!;
+                    var next_hot = graph.hot_row(nid).unwrap();
+                    next_hot.data = next_data;
+                    if base_res_len == 0usize {
+                        next_hot.result_ty = slot_tys[merged_slots[0usize].*].*;
+                    }
+                    if arms_now_pure {
+                        next_hot.flags.has_state_edge = false;
+                        next_hot.flags.no_trap = true;
+                    }
+                    graph.try_update_hot_row(nid, next_hot)!;
+                }
+            },
+
+            .gamma_switch => {
+                var arms = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+                let arms_ok = collect_gamma_switch_arms(graph, nid, arms.ref)!;
+                if arms_ok and not arms.is_empty() {
+                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                    collect_read_slots_in_region_from(
+                        graph,
+                        rid,
+                        ni + 1usize,
+                        ctx.slots.as_slice(),
+                        read_after.ref,
+                        0usize,
+                    )!;
+
+                    let n_arms = arms.len();
+                    let n_slots = ctx.slots.len();
+                    var arm_envs =
+                        Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n_arms * n_slots)!;
+                    for ai in 0usize..n_arms {
+                        var a_env = clone_val_env<.A = A, .alloc = alloc>(slot_env.as_slice())!;
+                        var a_tys = clone_ty_env<.A = A, .alloc = alloc>(slot_tys.as_slice())!;
+                        try_promote_region(
+                            graph,
+                            arms[ai].*,
+                            ctx,
+                            a_env.ref,
+                            a_tys.ref,
+                            read_after.as_slice(),
+                            depth + 1usize,
+                        )!;
+                        for s in 0usize..n_slots {
+                            arm_envs.try_push(a_env[s].*)!;
+                            if ai == 0usize {
+                                slot_tys.set(s, a_tys[s].*);
+                            }
+                        }
+                    }
+
+                    var merged_slots = Vec<usize, .A = A, .allocator = alloc>.new();
+                    for s in 0usize..n_slots {
+                        let sinfo = ctx.slots[s].*;
+                        continue while not sinfo.promotable or not sinfo.has_any_load;
+                        var all_some = true;
+                        var all_same = true;
+                        var first_v: ?FlowValId = null;
+                        for ai in 0usize..n_arms {
+                            let av_opt = arm_envs[ai * n_slots + s].*;
+                            if av_opt is av? do {
+                                let rav = resolve_val(ctx.node_remap.as_slice(), av);
+                                if first_v is fv? do {
+                                    if rav.raw_u32() != fv.raw_u32() {
+                                        all_same = false;
+                                    }
+                                } else {
+                                    first_v = rav;
+                                }
+                            } else {
+                                all_some = false;
+                                break;
+                            }
+                        }
+                        if not all_some {
+                            slot_env.set(s, null);
+                        } else if all_same {
+                            slot_env.set(s, first_v);
+                        } else if read_after[s].* {
+                            merged_slots.try_push(s)!;
+                        } else {
+                            slot_env.set(s, null);
+                        }
+                    }
+
+                    if not merged_slots.is_empty() {
+                        let base_res_len = graph.region_row(arms[0usize].*).unwrap().results.len_usize();
+                        for ai in 0usize..n_arms {
+                            let arow = graph.region_row(arms[ai].*).unwrap();
+                            var a_res =
+                                Vec<u32, .A = A, .allocator = alloc>
+                                    .try_with_capacity(arow.results.len_usize() + merged_slots.len())!;
+                            for i in 0usize..arow.results.len_usize() {
+                                a_res.try_push(graph.extra_word(arow.results.start_usize() + i).unwrap())!;
+                            }
+                            for mi in 0usize..merged_slots.len() {
+                                let s = merged_slots[mi].*;
+                                let rav =
+                                    resolve_val(
+                                        ctx.node_remap.as_slice(),
+                                        arm_envs[ai * n_slots + s].*.unwrap(),
+                                    );
+                                a_res.try_push(rav.raw_u32())!;
+                            }
+                            var next_arow = arow;
+                            next_arow.results = graph.try_push_extra_words(a_res.as_slice())!;
+                            graph.try_update_region_row(arms[ai].*, next_arow)!;
+                        }
+
+                        let cur_pkt = graph.decode_packet(nid).unwrap();
+                        var g_vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+                        for i in 0usize..cur_pkt.val_in.len_usize() {
+                            g_vin.try_push(graph.packet_val_in(cur_pkt, i).unwrap())!;
+                        }
+                        var g_sin = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+                        for i in 0usize..cur_pkt.state_in.len_usize() {
+                            g_sin.try_push(graph.packet_state_in(cur_pkt, i).unwrap())!;
+                        }
+                        var g_vout = Vec<u32, .A = A, .allocator = alloc>.new();
+                        if base_res_len > 0usize {
+                            for i in 0usize..cur_pkt.val_out_tys.len_usize() {
+                                g_vout
+                                    .try_push(
+                                        graph.extra_word(cur_pkt.val_out_tys.start_usize() + i).unwrap(),
+                                    )!;
+                            }
+                        }
+                        var g_sout = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+                        for i in 0usize..cur_pkt.state_out.len_usize() {
+                            g_sout.try_push(graph.packet_state_out(cur_pkt, i).unwrap())!;
+                        }
+                        var g_aux = Vec<u32, .A = A, .allocator = alloc>.new();
+                        for i in 0usize..cur_pkt.aux.len_usize() {
+                            g_aux.try_push(graph.packet_aux(cur_pkt, i).unwrap())!;
+                        }
+
+                        for mi in 0usize..merged_slots.len() {
+                            let s = merged_slots[mi].*;
+                            let mty = slot_tys[s].*;
+                            let out_idx = base_res_len + mi;
+                            g_vout.try_push(mty.term().raw_u32())!;
+                            let merged_v =
+                                try_bind_region_output(graph, rid, nid, out_idx, mty, next_nodes.ref)!;
+                            slot_env.set(s, merged_v);
+                            ctx.report.phi_merges_created.* += 1u32;
+                            if out_idx >= 1usize {
+                                region_changed = true;
+                            }
+                        }
+
+                        let next_data =
+                            try_encode_packet_raw_tys(
+                                graph,
+                                g_vin.as_slice(),
+                                g_sin.as_slice(),
+                                g_vout.as_slice(),
+                                g_sout.as_slice(),
+                                g_aux.as_slice(),
+                            )!;
+                        var next_hot = graph.hot_row(nid).unwrap();
+                        next_hot.data = next_data;
+                        if base_res_len == 0usize {
+                            next_hot.result_ty = slot_tys[merged_slots[0usize].*].*;
+                        }
+                        graph.try_update_hot_row(nid, next_hot)!;
+                    }
+                }
+            },
+
+            .theta_loop => {
+                let pkt? = graph.decode_packet(nid) else { continue; }
+                let br? = graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) else {
+                    continue;
+                }
+                let brow = graph.region_row(br).unwrap();
+                let k0 = brow.args.len_usize();
+
+                var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                collect_read_slots_in_region_from(
+                    graph,
+                    rid,
+                    ni + 1usize,
+                    ctx.slots.as_slice(),
+                    read_after.ref,
+                    0usize,
+                )!;
+                var body_outer_read = clone_bool_vec<.A = A, .alloc = alloc>(read_after.as_slice())!;
+                collect_read_slots_in_region_from(
+                    graph,
+                    br,
+                    0usize,
+                    ctx.slots.as_slice(),
+                    body_outer_read.ref,
+                    0usize,
+                )!;
+
+                var written = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(ctx.slots.len())!;
+                for _ in 0usize..ctx.slots.len() {
+                    written.try_push(false)!;
+                }
+                collect_written_slots_in_region(graph, br, ctx.slots.as_slice(), written.ref, 0usize)!;
+
+                -- 优先排列循环后被读取的携带槽（0 -> out_at(theta_nid), >=1 -> region_out(theta_nid, out_idx)），
+                -- 再排列仅循环内活跃的携带槽（cont_slot / 索引变量），全部提升为纯循环携带 SSA！
+                var carried = Vec<usize, .A = A, .allocator = alloc>.new();
+                var carried_post_live = Vec<bool, .A = A, .allocator = alloc>.new();
+                for s in 0usize..ctx.slots.len() {
+                    let sinfo = ctx.slots[s].*;
+                    if
+                        sinfo.promotable
+                            and sinfo.has_any_load
+                            and written[s].*
+                            and slot_env[s].*.is_some()
+                            and read_after[s].*
+                    {
+                        carried.try_push(s)!;
+                        carried_post_live.try_push(true)!;
+                    }
+                }
+                for s in 0usize..ctx.slots.len() {
+                    let sinfo = ctx.slots[s].*;
+                    if
+                        sinfo.promotable
+                            and sinfo.has_any_load
+                            and written[s].*
+                            and slot_env[s].*.is_some()
+                            and not read_after[s].*
+                    {
+                        carried.try_push(s)!;
+                        carried_post_live.try_push(false)!;
+                    }
+                }
+
+                var b_env = clone_val_env<.A = A, .alloc = alloc>(slot_env.as_slice())!;
+                var b_tys = clone_ty_env<.A = A, .alloc = alloc>(slot_tys.as_slice())!;
+                var next_args = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(k0 + carried.len())!;
+                for i in 0usize..k0 {
+                    next_args.try_push(graph.extra_word(brow.args.start_usize() + i).unwrap())!;
+                }
+                for ci in 0usize..carried.len() {
+                    let s = carried[ci].*;
+                    let larg = graph.alloc_region_arg_val().ok_or(AllocErr.InvalidLayout)!;
+                    next_args.try_push(larg.raw_u32())!;
+                    b_env.set(s, larg);
+                }
+                if not carried.is_empty() {
+                    var pre_brow = brow;
+                    pre_brow.args = graph.try_push_extra_words(next_args.as_slice())!;
+                    graph.try_update_region_row(br, pre_brow)!;
+                }
+
+                try_promote_region(
+                    graph,
+                    br,
+                    ctx,
+                    b_env.ref,
+                    b_tys.ref,
+                    body_outer_read.as_slice(),
+                    depth + 1usize,
+                )!;
+
+                if not carried.is_empty() {
+                    let post_brow = graph.region_row(br).unwrap();
+                    let old_res_len = post_brow.results.len_usize();
+                    var next_res =
+                        Vec<u32, .A = A, .allocator = alloc>
+                            .try_with_capacity(old_res_len + carried.len())!;
+                    for i in 0usize..old_res_len {
+                        let rw = graph.extra_word(post_brow.results.start_usize() + i).unwrap();
+                        if FlowValId.new(rw) is rfv? do {
+                            next_res.try_push(resolve_val(ctx.node_remap.as_slice(), rfv).raw_u32())!;
+                        } else {
+                            next_res.try_push(rw)!;
+                        }
+                    }
+
+                    let cur_pkt = graph.decode_packet(nid).unwrap();
+                    let old_out_tys_len = cur_pkt.val_out_tys.len_usize();
+                    var t_vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+                    for i in 0usize..cur_pkt.val_in.len_usize() {
+                        t_vin.try_push(graph.packet_val_in(cur_pkt, i).unwrap())!;
+                    }
+                    var t_sin = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+                    for i in 0usize..cur_pkt.state_in.len_usize() {
+                        t_sin.try_push(graph.packet_state_in(cur_pkt, i).unwrap())!;
+                    }
+                    var t_vout = Vec<u32, .A = A, .allocator = alloc>.new();
+                    if k0 > 0usize {
+                        for i in 0usize..old_out_tys_len {
+                            let raw_t = graph.extra_word(cur_pkt.val_out_tys.start_usize() + i).unwrap();
+                            t_vout.try_push(raw_t)!;
+                        }
+                    }
+                    var t_sout = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+                    for i in 0usize..cur_pkt.state_out.len_usize() {
+                        t_sout.try_push(graph.packet_state_out(cur_pkt, i).unwrap())!;
+                    }
+                    var t_aux = Vec<u32, .A = A, .allocator = alloc>.new();
+                    for i in 0usize..cur_pkt.aux.len_usize() {
+                        t_aux.try_push(graph.packet_aux(cur_pkt, i).unwrap())!;
+                    }
+
+                    var first_post_live_ty: ?TypeId = null;
+                    for ci in 0usize..carried.len() {
+                        let s = carried[ci].*;
+                        let init_v = resolve_val(ctx.node_remap.as_slice(), slot_env[s].*.unwrap());
+                        let next_v = resolve_val(ctx.node_remap.as_slice(), b_env[s].*.unwrap());
+                        let mty = b_tys[s].*;
+                        let out_idx = k0 + ci;
+                        t_vin.try_push(init_v)!;
+                        next_res.try_push(next_v.raw_u32())!;
+                        if carried_post_live[ci].* {
+                            t_vout.try_push(mty.term().raw_u32())!;
+                            let exit_v =
+                                try_bind_region_output(graph, rid, nid, out_idx, mty, next_nodes.ref)!;
+                            slot_env.set(s, exit_v);
+                            slot_tys.set(s, mty);
+                            if out_idx == 0usize {
+                                first_post_live_ty = mty;
+                            } else {
+                                region_changed = true;
+                            }
+                        } else {
+                            slot_env.set(s, null);
+                        }
+                        ctx.report.loop_carried_promoted.* += 1u32;
+                    }
+
+                    let body_now_pure = not region_has_live_stateful_or_trap(graph, br, 0usize);
+                    var final_brow = post_brow;
+                    final_brow.results = graph.try_push_extra_words(next_res.as_slice())!;
+                    if body_now_pure {
+                        final_brow.state_in = ExtraSlice.EMPTY;
+                        final_brow.state_out = ExtraSlice.EMPTY;
+                    }
+                    graph.try_update_region_row(br, final_brow)!;
+
+                    if body_now_pure {
+                        t_sin.clear();
+                        t_sout.clear();
+                    }
+                    let next_data =
+                        try_encode_packet_raw_tys(
+                            graph,
+                            t_vin.as_slice(),
+                            t_sin.as_slice(),
+                            t_vout.as_slice(),
+                            t_sout.as_slice(),
+                            t_aux.as_slice(),
+                        )!;
+                    var next_hot = graph.hot_row(nid).unwrap();
+                    next_hot.data = next_data;
+                    if first_post_live_ty is fty? do {
+                        next_hot.result_ty = fty;
+                    }
+                    if body_now_pure {
+                        next_hot.flags.has_state_edge = false;
+                    }
+                    graph.try_update_hot_row(nid, next_hot)!;
+                }
+            },
+
+            .seq_node or .handle_scope => {
+                if owned_child_region_of(graph, nid) is cr? do {
+                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                    collect_read_slots_in_region_from(
+                        graph,
+                        rid,
+                        ni + 1usize,
+                        ctx.slots.as_slice(),
+                        read_after.ref,
+                        0usize,
+                    )!;
+                    try_promote_region(
+                        graph,
+                        cr,
+                        ctx,
+                        slot_env,
+                        slot_tys,
+                        read_after.as_slice(),
+                        depth + 1usize,
+                    )!;
+                }
+            },
+
+            _ => {},
+        }
+    }
+
+    let latest_row = graph.region_row(rid).unwrap();
+    var res_changed = false;
+    var next_res = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(latest_row.results.len_usize())!;
+    for i in 0usize..latest_row.results.len_usize() {
+        let rw = graph.extra_word(latest_row.results.start_usize() + i).unwrap();
+        if FlowValId.new(rw) is rfv? do {
+            let resolved = resolve_val(ctx.node_remap.as_slice(), rfv);
+            if resolved.raw_u32() != rw {
+                res_changed = true;
+            }
+            next_res.try_push(resolved.raw_u32())!;
+        } else {
+            next_res.try_push(rw)!;
+        }
+    }
+
+    if region_changed or res_changed {
+        var updated_row = latest_row;
+        if region_changed {
+            updated_row.nodes = graph.try_push_extra_words(next_nodes.as_slice())!;
+        }
+        if res_changed {
+            updated_row.results = graph.try_push_extra_words(next_res.as_slice())!;
+        }
+        graph.try_update_region_row(rid, updated_row)!;
+    }
+}
+
+fn try_promote_body(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] Mem2RegReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let root_rid? = graph.root_region.* else { return Mem2RegReport.EMPTY; }
+    var slots = scan_promotable_slots(graph)!;
+    return Mem2RegReport.EMPTY while slots.is_empty();
+
+    let n_slots = slots.len();
+    var empty_outer = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_slots)!;
+    for _ in 0usize..n_slots {
+        empty_outer.try_push(false)!;
+    }
+
+    -- 收敛迭代执行支配定义与端口对齐检验
+    var pass: usize = 0usize;
+    while pass <= n_slots {
+        var defined = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_slots)!;
+        for _ in 0usize..n_slots {
+            defined.try_push(false)!;
+        }
+        let changed =
+            verify_dominating_defs_in_region(
+                graph,
+                root_rid,
+                slots.ref,
+                defined.ref,
+                empty_outer.as_slice(),
+                0usize,
+            )!;
+        pass += 1usize;
+        break while not changed;
+    }
+
+    var report = Mem2RegReport.EMPTY;
+    report.slots_scanned = n_slots.as(u32);
+    var any_promotable = false;
+    for s in 0usize..n_slots {
+        if slots[s].*.promotable {
+            any_promotable = true;
+        } else {
+            report.slots_escaped += 1u32;
+        }
+    }
+    return report while not any_promotable;
+
+    var node_remap = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(graph.node_count())!;
+    for _ in 0usize..graph.node_count() {
+        node_remap.try_push(null)!;
+    }
+    var slot_env = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n_slots)!;
+    var slot_tys = Vec<TypeId, .A = A, .allocator = alloc>.try_with_capacity(n_slots)!;
+    for s in 0usize..n_slots {
+        slot_env.try_push(null)!;
+        slot_tys.try_push(slots[s].*.default_ty)!;
+    }
+
+    var ctx = PromoteCtx<
+        .A = A,
+        .allocator = alloc> { slots: slots, node_remap: node_remap, report: report }
+    try_promote_region(
+        graph,
+        root_rid,
+        ctx.ref,
+        slot_env.ref,
+        slot_tys.ref,
+        empty_outer.as_slice(),
+        0usize,
+    )!;
+    ctx.report
+}
+
+-- 在 Linear FlowTx 事务内提升所有非逃逸 stack_slot 为纯 RVSDG SSA，并经 verify_flow_graph 验真

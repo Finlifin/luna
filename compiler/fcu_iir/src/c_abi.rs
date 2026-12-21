@@ -22,7 +22,11 @@ use fcu::{DeclFlags, DeclKind, Fcu};
 use semantic_pool::{DeclId, PackedMode, Primitive, TermData, TermId};
 use smallvec::{SmallVec, smallvec};
 
-use crate::llvm_emit::{PhysicalLlvmType, lower_term_to_physical_type, physical_type_size_align};
+use crate::llvm_emit::{
+    PhysicalLlvmType, SubstTerm, collect_list_or_tuple_elems, fcu_target_data,
+    lower_term_to_physical_type, lower_term_with_subst, physical_type_size_align,
+    physical_type_size_align_for_target, resolve_in_env,
+};
 use crate::unit::CallConv;
 
 /// Resolved C ABI classification rule set derived from `(target_triple, CallConv)`.
@@ -116,9 +120,11 @@ pub fn resolve_c_abi_target(target_triple: &str, call_conv: CallConv, fcu: &Fcu)
 pub enum CAbiClass {
     /// Pass/return the lowered LLVM type directly with no coercion or indirection.
     Direct,
-    /// Pack/unpack an aggregate into 1 or 2 coerced register types (or an AAPCS64 HFA `[N x F]`).
+    /// Pack/unpack an aggregate into 1 or 2 coerced register types (or an AAPCS64 HFA `[N x F]`),
+    /// each paired with its byte offset in the original aggregate (`part_offsets`).
     Coerced {
         parts: SmallVec<[PhysicalLlvmType; 2]>,
+        part_offsets: SmallVec<[u64; 2]>,
         size: u64,
         align: u64,
     },
@@ -232,7 +238,18 @@ fn flatten_physical_type(
     ptr_bits: u32,
     out: &mut Vec<LeafAtom>,
 ) -> FlattenInfo {
-    let ptr_bytes = (ptr_bits as u64).div_ceil(8).max(1);
+    let target = semantic_pool::TargetData::new(ptr_bits)
+        .unwrap_or_else(|_| semantic_pool::TargetData::x86_64());
+    flatten_physical_type_for_target(ty, base_offset, target, out)
+}
+
+fn flatten_physical_type_for_target(
+    ty: &PhysicalLlvmType,
+    base_offset: u64,
+    target: semantic_pool::TargetData,
+    out: &mut Vec<LeafAtom>,
+) -> FlattenInfo {
+    let ptr_bytes = target.pointer_bytes().max(1);
     match ty {
         PhysicalLlvmType::Void | PhysicalLlvmType::Alignment(_) => FlattenInfo {
             size: 0,
@@ -241,7 +258,7 @@ fn flatten_physical_type(
             truncated: false,
         },
         PhysicalLlvmType::Int(bits) => {
-            let (bytes, align) = physical_type_size_align(ty, ptr_bits);
+            let (bytes, align) = physical_type_size_align_for_target(ty, target);
             if *bits > 64 && bytes == 16 {
                 // `i128` / `u128` occupies two `INTEGER` eightbytes on 64-bit targets.
                 out.push(LeafAtom {
@@ -332,15 +349,16 @@ fn flatten_physical_type(
                 size: 8,
                 kind: LeafKind::Float64,
             });
+            let align = target.f64_align();
             FlattenInfo {
                 size: 8,
-                align: 8,
-                unaligned: base_offset % 8 != 0,
+                align,
+                unaligned: base_offset % align != 0,
                 truncated: false,
             }
         }
         PhysicalLlvmType::Array { elem, len } => {
-            let (elem_sz, elem_al) = physical_type_size_align(elem, ptr_bits);
+            let (elem_sz, elem_al) = physical_type_size_align_for_target(elem, target);
             let elem_stride = align_up(elem_sz, elem_al);
             let align = elem_al.max(1);
             let total_size = elem_stride.saturating_mul(*len);
@@ -350,8 +368,12 @@ fn flatten_physical_type(
                 // Zero-sized arrays contribute no scalar leaves and are not truncated.
             } else if *len <= 32 {
                 for i in 0..*len {
-                    let info =
-                        flatten_physical_type(elem, base_offset + i * elem_stride, ptr_bits, out);
+                    let info = flatten_physical_type_for_target(
+                        elem,
+                        base_offset + i * elem_stride,
+                        target,
+                        out,
+                    );
                     unaligned |= info.unaligned;
                     truncated |= info.truncated;
                 }
@@ -367,7 +389,7 @@ fn flatten_physical_type(
             }
         }
         PhysicalLlvmType::Vector { elem, len } => {
-            let (elem_sz, elem_al) = physical_type_size_align(elem, ptr_bits);
+            let (elem_sz, elem_al) = physical_type_size_align_for_target(elem, target);
             let total = elem_sz.saturating_mul(*len as u64);
             let align = if total == 0 {
                 elem_al.max(1)
@@ -407,15 +429,19 @@ fn flatten_physical_type(
             let mut truncated = false;
             for f in fields {
                 if let PhysicalLlvmType::Alignment(a) = f {
-                    max_align = max_align.max(*a as u64);
+                    if !*packed {
+                        offset = align_up(offset, *a as u64);
+                        max_align = max_align.max(*a as u64);
+                    }
                     continue;
                 }
-                let (fsz, fal) = physical_type_size_align(f, ptr_bits);
+                let (fsz, fal) = physical_type_size_align_for_target(f, target);
                 if !*packed {
                     offset = align_up(offset, fal);
                     max_align = max_align.max(fal);
                 }
-                let info = flatten_physical_type(f, base_offset + offset, ptr_bits, out);
+                let info =
+                    flatten_physical_type_for_target(f, base_offset + offset, target, out);
                 unaligned |= info.unaligned;
                 truncated |= info.truncated;
                 offset += fsz;
@@ -557,8 +583,14 @@ fn classify_leaves_aggregate(
 
     match target {
         CAbiTarget::SysVAmd64 => {
-            // Single-scalar transparent wrapper (`struct Handle { raw: *u8 }`) keeps direct ABI.
-            if leaves.len() == 1 && total_size <= 8 && !unaligned && single_field_nominal {
+            // Single-scalar transparent wrapper (`struct Handle { raw: *u8 }`) with no added
+            // padding keeps direct ABI.
+            if leaves.len() == 1
+                && total_size <= 8
+                && total_size == leaves[0].size
+                && !unaligned
+                && single_field_nominal
+            {
                 return CAbiClass::Direct;
             }
 
@@ -590,9 +622,12 @@ fn classify_leaves_aggregate(
             }
 
             let mut parts: SmallVec<[PhysicalLlvmType; 2]> = SmallVec::new();
+            let mut part_offsets: SmallVec<[u64; 2]> = SmallVec::new();
             for eb in 0..num_eb {
                 let rem = (total_size - (eb as u64) * 8).min(8);
                 let part_ty = match eb_classes[eb] {
+                    // System V AMD64 §3.2.3: `NO_CLASS` eightbytes consume 0 registers/return slots.
+                    EightbyteClass::NoClass => continue,
                     EightbyteClass::Sse => {
                         let live_bytes = if eb_end[eb] > 0 { eb_end[eb] } else { rem };
                         if live_bytes <= 4 {
@@ -601,15 +636,21 @@ fn classify_leaves_aggregate(
                             PhysicalLlvmType::Float64
                         }
                     }
-                    EightbyteClass::Integer | EightbyteClass::NoClass => {
-                        PhysicalLlvmType::Int((rem * 8) as u32)
+                    EightbyteClass::Integer => {
+                        let live_bytes = if eb_end[eb] > 0 { eb_end[eb] } else { rem };
+                        PhysicalLlvmType::Int((live_bytes * 8) as u32)
                     }
                 };
                 parts.push(part_ty);
+                part_offsets.push((eb as u64) * 8);
+            }
+            if parts.is_empty() {
+                return CAbiClass::Direct;
             }
 
             CAbiClass::Coerced {
                 parts,
+                part_offsets,
                 size: total_size,
                 align: total_align.max(1),
             }
@@ -625,13 +666,19 @@ fn classify_leaves_aggregate(
                         elem: Box::new(elem_phys),
                         len: count,
                     }],
+                    part_offsets: smallvec![0],
                     size: total_size,
                     align: total_align.max(1),
                 };
             }
 
             // Single-scalar transparent wrapper passes directly.
-            if leaves.len() == 1 && total_size <= 8 && !unaligned && single_field_nominal {
+            if leaves.len() == 1
+                && total_size <= 8
+                && total_size == leaves[0].size
+                && !unaligned
+                && single_field_nominal
+            {
                 return CAbiClass::Direct;
             }
 
@@ -660,6 +707,7 @@ fn classify_leaves_aggregate(
             };
             CAbiClass::Coerced {
                 parts: smallvec![carrier],
+                part_offsets: smallvec![0],
                 size: total_size,
                 align: total_align.max(1),
             }
@@ -669,6 +717,7 @@ fn classify_leaves_aggregate(
             // float-containing structs MUST coerce to integer GP registers (never XMM!).
             if leaves.len() == 1
                 && matches!(total_size, 1 | 2 | 4 | 8)
+                && total_size == leaves[0].size
                 && !unaligned
                 && single_field_nominal
                 && leaves[0].kind == LeafKind::Integer
@@ -680,6 +729,7 @@ fn classify_leaves_aggregate(
             if matches!(total_size, 1 | 2 | 4 | 8) {
                 return CAbiClass::Coerced {
                     parts: smallvec![PhysicalLlvmType::Int((total_size * 8) as u32)],
+                    part_offsets: smallvec![0],
                     size: total_size,
                     align: total_align.max(1),
                 };
@@ -694,9 +744,8 @@ fn classify_leaves_aggregate(
             }
         }
         CAbiTarget::Generic32 => {
-            if leaves.len() == 1 && total_size <= 4 && !unaligned && single_field_nominal {
-                return CAbiClass::Direct;
-            }
+            // System V i386 / 32-bit C ABI: all non-empty aggregate structs pass via `byval`
+            // and return via hidden `sret` pointer (including single-field `<= 4B` structs).
             CAbiClass::Indirect {
                 size: total_size,
                 align: total_align.max(1),
@@ -724,6 +773,403 @@ pub fn is_c_abi_nominal_struct(fcu: &Fcu, decl: DeclId) -> bool {
         )
 }
 
+/// Recursively flatten a semantic [`TermId`] into C ABI scalar leaves, preserving field types
+/// across arbitrarily nested `struct`, `union`, `newtype`, tuple, record, and fixed-array types
+/// (rather than letting `union` storage erasure turn float unions into `INTEGER`).
+#[allow(clippy::too_many_arguments)]
+fn flatten_term_for_c_abi(
+    fcu: &Fcu,
+    raw_term: TermId,
+    subst: &[SubstTerm],
+    base_offset: u64,
+    ptr_bits: u32,
+    out: &mut Vec<LeafAtom>,
+    contains_union: &mut bool,
+    depth: u32,
+) -> FlattenInfo {
+    let target = fcu_target_data(fcu);
+    if depth > 24 {
+        let phys = lower_term_with_subst(fcu, raw_term, subst, depth);
+        return flatten_physical_type_for_target(&phys, base_offset, target, out);
+    }
+    let resolved = resolve_in_env(fcu, raw_term, subst);
+    let term = resolved.term;
+    let cur_env = &resolved.env;
+    match fcu.pool.view(term) {
+        TermData::Lift(inner)
+        | TermData::DeferredErrorResult { result: inner, .. }
+        | TermData::Computation { result: inner, .. } => flatten_term_for_c_abi(
+            fcu,
+            inner,
+            cur_env,
+            base_offset,
+            ptr_bits,
+            out,
+            contains_union,
+            depth + 1,
+        ),
+        TermData::ErrorResult { errors, result } if errors.is_empty() => flatten_term_for_c_abi(
+            fcu,
+            result,
+            cur_env,
+            base_offset,
+            ptr_bits,
+            out,
+            contains_union,
+            depth + 1,
+        ),
+        TermData::Nominal { decl, args } => {
+            let resolved_args: Vec<SubstTerm> = args
+                .into_iter()
+                .map(|a| resolve_in_env(fcu, a, cur_env))
+                .collect();
+            let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+                let phys = lower_term_with_subst(fcu, term, cur_env, depth);
+                return flatten_physical_type_for_target(&phys, base_offset, target, out);
+            };
+            match hdr.kind {
+                DeclKind::Struct | DeclKind::SyntheticStruct
+                    if hdr.packed_mode != PackedMode::Bit as u8 =>
+                {
+                    let packed = hdr.packed_mode != 0;
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    let mut offset = 0u64;
+                    let mut max_align = if !packed && hdr.align_override > 1 {
+                        u64::from(hdr.align_override)
+                    } else {
+                        1
+                    };
+                    let mut unaligned = false;
+                    let mut truncated = false;
+                    for (fi, w) in words.chunks_exact(2).enumerate() {
+                        let fty = TermId(w[1]);
+                        let fphys = lower_term_with_subst(fcu, fty, &resolved_args, depth + 1);
+                        let (fsz, natural_fal) = physical_type_size_align_for_target(&fphys, target);
+                        let fal = if packed {
+                            natural_fal
+                        } else {
+                            natural_fal.max(
+                                fcu.decls
+                                    .field_alignment(&fcu.pool, decl, fi as u32)
+                                    .unwrap_or(1),
+                            )
+                        };
+                        if !packed {
+                            offset = align_up(offset, fal);
+                            max_align = max_align.max(fal);
+                        }
+                        let info = flatten_term_for_c_abi(
+                            fcu,
+                            fty,
+                            &resolved_args,
+                            base_offset + offset,
+                            ptr_bits,
+                            out,
+                            contains_union,
+                            depth + 1,
+                        );
+                        unaligned |= info.unaligned;
+                        truncated |= info.truncated;
+                        offset += fsz;
+                    }
+                    let total_size = if packed {
+                        offset
+                    } else {
+                        align_up(offset, max_align)
+                    };
+                    let total_align = if packed { 1 } else { max_align };
+                    unaligned |= base_offset % total_align != 0;
+                    FlattenInfo {
+                        size: total_size,
+                        align: total_align,
+                        unaligned,
+                        truncated,
+                    }
+                }
+                DeclKind::Union => {
+                    *contains_union = true;
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    let mut max_bytes = 0u64;
+                    let mut max_align = u64::from(hdr.align_override).max(1);
+                    let mut unaligned = false;
+                    let mut truncated = false;
+                    for (fi, w) in words.chunks_exact(2).enumerate() {
+                        let fty = TermId(w[1]);
+                        let info = flatten_term_for_c_abi(
+                            fcu,
+                            fty,
+                            &resolved_args,
+                            base_offset,
+                            ptr_bits,
+                            out,
+                            contains_union,
+                            depth + 1,
+                        );
+                        max_bytes = max_bytes.max(info.size);
+                        let fal = info.align.max(
+                            fcu.decls
+                                .field_alignment(&fcu.pool, decl, fi as u32)
+                                .unwrap_or(1),
+                        );
+                        max_align = max_align.max(fal);
+                        unaligned |= info.unaligned;
+                        truncated |= info.truncated;
+                    }
+                    let total_size = align_up(max_bytes, max_align);
+                    unaligned |= base_offset % max_align != 0;
+                    FlattenInfo {
+                        size: total_size,
+                        align: max_align,
+                        unaligned,
+                        truncated,
+                    }
+                }
+                DeclKind::Newtype => {
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    let mut info = if let Some(w) = words.chunks_exact(2).next() {
+                        flatten_term_for_c_abi(
+                            fcu,
+                            TermId(w[1]),
+                            &resolved_args,
+                            base_offset,
+                            ptr_bits,
+                            out,
+                            contains_union,
+                            depth + 1,
+                        )
+                    } else {
+                        FlattenInfo {
+                            size: 0,
+                            align: 1,
+                            unaligned: false,
+                            truncated: false,
+                        }
+                    };
+                    if hdr.align_override > 1 && u64::from(hdr.align_override) > info.align {
+                        info.align = u64::from(hdr.align_override);
+                        info.size = align_up(info.size, info.align);
+                    }
+                    info
+                }
+                _ => {
+                    let phys = lower_term_with_subst(fcu, term, cur_env, depth);
+                    flatten_physical_type_for_target(&phys, base_offset, target, out)
+                }
+            }
+        }
+        TermData::Tuple(elems) => {
+            let mut offset = 0u64;
+            let mut max_align = 1u64;
+            let mut unaligned = false;
+            let mut truncated = false;
+            for elem in elems {
+                let fphys = lower_term_with_subst(fcu, elem, cur_env, depth + 1);
+                let (fsz, fal) = physical_type_size_align_for_target(&fphys, target);
+                offset = align_up(offset, fal);
+                max_align = max_align.max(fal);
+                let info = flatten_term_for_c_abi(
+                    fcu,
+                    elem,
+                    cur_env,
+                    base_offset + offset,
+                    ptr_bits,
+                    out,
+                    contains_union,
+                    depth + 1,
+                );
+                unaligned |= info.unaligned;
+                truncated |= info.truncated;
+                offset += fsz;
+            }
+            FlattenInfo {
+                size: align_up(offset, max_align),
+                align: max_align,
+                unaligned: unaligned || base_offset % max_align != 0,
+                truncated,
+            }
+        }
+        TermData::Record(fields) => {
+            let mut offset = 0u64;
+            let mut max_align = 1u64;
+            let mut unaligned = false;
+            let mut truncated = false;
+            for (_, fty) in fields {
+                let fphys = lower_term_with_subst(fcu, fty, cur_env, depth + 1);
+                let (fsz, fal) = physical_type_size_align_for_target(&fphys, target);
+                offset = align_up(offset, fal);
+                max_align = max_align.max(fal);
+                let info = flatten_term_for_c_abi(
+                    fcu,
+                    fty,
+                    cur_env,
+                    base_offset + offset,
+                    ptr_bits,
+                    out,
+                    contains_union,
+                    depth + 1,
+                );
+                unaligned |= info.unaligned;
+                truncated |= info.truncated;
+                offset += fsz;
+            }
+            FlattenInfo {
+                size: align_up(offset, max_align),
+                align: max_align,
+                unaligned: unaligned || base_offset % max_align != 0,
+                truncated,
+            }
+        }
+        TermData::NormalForm { head, args, .. } => {
+            let resolved_args: Vec<SubstTerm> = args
+                .into_iter()
+                .map(|a| resolve_in_env(fcu, a, cur_env))
+                .collect();
+            match crate::lower::classify_builtin_nf_head(fcu, head) {
+                Some(crate::lower::BuiltinNfLayoutKind::Array) => {
+                    let len = resolved_args
+                        .get(1)
+                        .and_then(|st| match fcu.pool.view(st.term) {
+                            TermData::ValInt(bi) => bi.to_u64(),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let Some(elem_st) = resolved_args.first() else {
+                        let phys = lower_term_with_subst(fcu, term, cur_env, depth);
+                        return flatten_physical_type_for_target(&phys, base_offset, target, out);
+                    };
+                    let elem_phys =
+                        lower_term_with_subst(fcu, elem_st.term, &elem_st.env, depth + 1);
+                    let (elem_sz, elem_al) =
+                        physical_type_size_align_for_target(&elem_phys, target);
+                    let elem_stride = align_up(elem_sz, elem_al);
+                    let align = elem_al.max(1);
+                    let total_size = elem_stride.saturating_mul(len);
+                    let mut unaligned = false;
+                    let mut truncated = false;
+                    if len == 0 || elem_sz == 0 {
+                        // Zero-sized arrays contribute no scalar leaves and are not truncated.
+                    } else if len <= 32 {
+                        for i in 0..len {
+                            let info = flatten_term_for_c_abi(
+                                fcu,
+                                elem_st.term,
+                                &elem_st.env,
+                                base_offset + i * elem_stride,
+                                ptr_bits,
+                                out,
+                                contains_union,
+                                depth + 1,
+                            );
+                            unaligned |= info.unaligned;
+                            truncated |= info.truncated;
+                        }
+                    } else {
+                        unaligned = base_offset % align != 0;
+                        truncated = true;
+                    }
+                    FlattenInfo {
+                        size: total_size,
+                        align,
+                        unaligned,
+                        truncated,
+                    }
+                }
+                Some(
+                    crate::lower::BuiltinNfLayoutKind::MaybeUninitStorage
+                    | crate::lower::BuiltinNfLayoutKind::ManuallyDropStorage,
+                ) => {
+                    if let Some(inner_st) = resolved_args.first() {
+                        flatten_term_for_c_abi(
+                            fcu,
+                            inner_st.term,
+                            &inner_st.env,
+                            base_offset,
+                            ptr_bits,
+                            out,
+                            contains_union,
+                            depth + 1,
+                        )
+                    } else {
+                        FlattenInfo {
+                            size: 0,
+                            align: 1,
+                            unaligned: false,
+                            truncated: false,
+                        }
+                    }
+                }
+                Some(crate::lower::BuiltinNfLayoutKind::Tuple) => {
+                    let mut elems: Vec<SubstTerm> = Vec::new();
+                    if resolved_args.len() == 1 {
+                        let arg0 = &resolved_args[0];
+                        match fcu.pool.view(arg0.term) {
+                            TermData::ValListConcat { .. }
+                            | TermData::ValTuple(_)
+                            | TermData::Tuple(_)
+                            | TermData::ValNominal { .. } => {
+                                collect_list_or_tuple_elems(
+                                    fcu, arg0.term, &arg0.env, &mut elems, 0,
+                                );
+                            }
+                            _ if arg0.term != TermId::ANY_TYPE => elems.push(arg0.clone()),
+                            _ => {}
+                        }
+                    } else {
+                        for arg in &resolved_args {
+                            match fcu.pool.view(arg.term) {
+                                TermData::ValListConcat { .. } | TermData::ValNominal { .. } => {
+                                    collect_list_or_tuple_elems(
+                                        fcu, arg.term, &arg.env, &mut elems, 0,
+                                    );
+                                }
+                                _ if arg.term != TermId::ANY_TYPE => elems.push(arg.clone()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    let mut offset = 0u64;
+                    let mut max_align = 1u64;
+                    let mut unaligned = false;
+                    let mut truncated = false;
+                    for st in elems {
+                        let fphys = lower_term_with_subst(fcu, st.term, &st.env, depth + 1);
+                        let (fsz, fal) = physical_type_size_align_for_target(&fphys, target);
+                        offset = align_up(offset, fal);
+                        max_align = max_align.max(fal);
+                        let info = flatten_term_for_c_abi(
+                            fcu,
+                            st.term,
+                            &st.env,
+                            base_offset + offset,
+                            ptr_bits,
+                            out,
+                            contains_union,
+                            depth + 1,
+                        );
+                        unaligned |= info.unaligned;
+                        truncated |= info.truncated;
+                        offset += fsz;
+                    }
+                    FlattenInfo {
+                        size: align_up(offset, max_align),
+                        align: max_align,
+                        unaligned: unaligned || base_offset % max_align != 0,
+                        truncated,
+                    }
+                }
+                _ => {
+                    let phys = lower_term_with_subst(fcu, term, cur_env, depth);
+                    flatten_physical_type_for_target(&phys, base_offset, target, out)
+                }
+            }
+        }
+        _ => {
+            let phys = lower_term_with_subst(fcu, term, cur_env, depth);
+            flatten_physical_type_for_target(&phys, base_offset, target, out)
+        }
+    }
+}
+
 /// Classify a Flurry type for C ABI parameter/return passing under a resolved [`CAbiTarget`].
 pub fn classify_c_abi_type(fcu: &Fcu, raw_ty: TermId, target: CAbiTarget) -> CAbiClass {
     let ty = match fcu.pool.view(raw_ty) {
@@ -734,18 +1180,19 @@ pub fn classify_c_abi_type(fcu: &Fcu, raw_ty: TermId, target: CAbiTarget) -> CAb
 
     // Only nominal struct/union/newtype aggregates require C ABI aggregate classification;
     // primitives, pointers, C fn pointers, and nullable-pointer optionals pass directly.
-    let TermData::Nominal { decl, args } = fcu.pool.view(ty) else {
+    let TermData::Nominal { decl, .. } = fcu.pool.view(ty) else {
         return CAbiClass::Direct;
     };
     let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
         return CAbiClass::Direct;
     };
-    if target == CAbiTarget::Aapcs64
-        && matches!(
-            hdr.kind,
-            DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype | DeclKind::Union
-        )
-    {
+    if !matches!(
+        hdr.kind,
+        DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype | DeclKind::Union
+    ) {
+        return CAbiClass::Direct;
+    }
+    if target == CAbiTarget::Aapcs64 {
         let view = crate::llvm_emit::aapcs64_classification_layout(fcu, ty);
         // Direct exposes the actual storage type. A wrapper around a float
         // union must still coerce the integer payload into FP registers.
@@ -754,49 +1201,34 @@ pub fn classify_c_abi_type(fcu: &Fcu, raw_ty: TermId, target: CAbiTarget) -> CAb
             && view == lower_term_to_physical_type(fcu, ty);
         return classify_physical_aggregate(&view, target, transparent);
     }
-    if hdr.kind == DeclKind::Union {
-        let ptr_bits = target.pointer_bits();
-        let phys = lower_term_to_physical_type(fcu, ty);
-        let (total_size, total_align) = physical_type_size_align(&phys, ptr_bits);
-        let words = fcu.pool.extra_slice(hdr.fields);
-        let arg_vec: Vec<TermId> = args.into_iter().collect();
-        let mut leaves = Vec::new();
-        let mut unaligned = false;
-        let mut truncated = false;
-        for w in words.chunks_exact(2) {
-            let mut fty = TermId(w[1]);
-            if !arg_vec.is_empty() {
-                if let TermData::Bound { index, .. } = fcu.pool.view(fty)
-                    && let Some(&concrete) = arg_vec.get(index as usize)
-                {
-                    fty = concrete;
-                }
-            }
-            let fphys = lower_term_to_physical_type(fcu, fty);
-            let info = flatten_physical_type(&fphys, 0, ptr_bits, &mut leaves);
-            unaligned |= info.unaligned;
-            truncated |= info.truncated;
-        }
-        return classify_leaves_aggregate(
-            &leaves,
-            total_size,
-            total_align,
-            unaligned,
-            truncated,
-            target,
-            false,
-        );
-    }
-    if !matches!(
-        hdr.kind,
-        DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype
-    ) {
-        return CAbiClass::Direct;
-    }
 
-    let phys = lower_term_to_physical_type(fcu, ty);
-    let single_field = fcu.pool.extra_slice(hdr.fields).len() == 2;
-    classify_physical_aggregate(&phys, target, single_field)
+    let ptr_bits = target.pointer_bits();
+    let mut leaves = Vec::new();
+    let mut contains_union = false;
+    let info = flatten_term_for_c_abi(
+        fcu,
+        ty,
+        &[],
+        0,
+        ptr_bits,
+        &mut leaves,
+        &mut contains_union,
+        0,
+    );
+    // Direct exposes the raw storage type (which lowers `union` fields to `[N x i64]`).
+    // Any wrapper containing a union must coerce so float unions pass/return in SSE registers.
+    let transparent = hdr.kind != DeclKind::Union
+        && !contains_union
+        && fcu.pool.extra_slice(hdr.fields).len() == 2;
+    classify_leaves_aggregate(
+        &leaves,
+        info.size,
+        info.align,
+        info.unaligned,
+        info.truncated,
+        target,
+        transparent,
+    )
 }
 
 /// Classify a Flurry type by dispatching on `(target_triple, call_conv)` (`SND-06-02`).
@@ -896,7 +1328,12 @@ pub fn classify_physical_signature(
                         }
                         out.push(CAbiClass::Direct);
                     }
-                    CAbiClass::Coerced { parts, size, align } => {
+                    CAbiClass::Coerced {
+                        parts,
+                        size,
+                        align,
+                        ..
+                    } => {
                         let (need_gp, need_sse) = coerced_parts_reg_cost(parts, target);
                         if need_gp <= gp_rem && need_sse <= sse_rem {
                             gp_rem -= need_gp;
@@ -1108,6 +1545,7 @@ mod tests {
                     elem: Box::new(PhysicalLlvmType::Float64),
                     len: 4,
                 }],
+                part_offsets: smallvec![0],
                 size: 32,
                 align: 8,
             }
@@ -1133,6 +1571,7 @@ mod tests {
             classify_physical_aggregate(&pair_f32, CAbiTarget::SysVAmd64, false),
             CAbiClass::Coerced {
                 parts: smallvec![PhysicalLlvmType::Float64],
+                part_offsets: smallvec![0],
                 size: 8,
                 align: 4,
             }
@@ -1144,6 +1583,7 @@ mod tests {
                     elem: Box::new(PhysicalLlvmType::Float32),
                     len: 2,
                 }],
+                part_offsets: smallvec![0],
                 size: 8,
                 align: 4,
             }
@@ -1152,6 +1592,7 @@ mod tests {
             classify_physical_aggregate(&pair_f32, CAbiTarget::Win64, false),
             CAbiClass::Coerced {
                 parts: smallvec![PhysicalLlvmType::Int(64)],
+                part_offsets: smallvec![0],
                 size: 8,
                 align: 4,
             }
@@ -1173,6 +1614,7 @@ mod tests {
             classify_physical_aggregate(&rgb3, CAbiTarget::SysVAmd64, false),
             CAbiClass::Coerced {
                 parts: smallvec![PhysicalLlvmType::Int(24)],
+                part_offsets: smallvec![0],
                 size: 3,
                 align: 1,
             }
@@ -1181,6 +1623,7 @@ mod tests {
             classify_physical_aggregate(&rgb3, CAbiTarget::Aapcs64, false),
             CAbiClass::Coerced {
                 parts: smallvec![PhysicalLlvmType::Int(32)],
+                part_offsets: smallvec![0],
                 size: 3,
                 align: 1,
             }
@@ -1206,6 +1649,7 @@ mod tests {
             classify_physical_aggregate(&pair_i64, CAbiTarget::SysVAmd64, false),
             CAbiClass::Coerced {
                 parts: smallvec![PhysicalLlvmType::Int(64), PhysicalLlvmType::Int(64)],
+                part_offsets: smallvec![0, 8],
                 size: 16,
                 align: 8,
             }
@@ -1217,6 +1661,7 @@ mod tests {
                     elem: Box::new(PhysicalLlvmType::Int(64)),
                     len: 2
                 }],
+                part_offsets: smallvec![0],
                 size: 16,
                 align: 8,
             }
@@ -1253,6 +1698,7 @@ mod tests {
                     elem: Box::new(PhysicalLlvmType::Int(64)),
                     len: 2
                 }],
+                part_offsets: smallvec![0],
                 size: 9,
                 align: 1,
             }
@@ -1284,6 +1730,7 @@ mod tests {
             classify_physical_aggregate(&ptr_pair, CAbiTarget::SysVAmd64, false),
             CAbiClass::Coerced {
                 parts: smallvec![PhysicalLlvmType::Int(64), PhysicalLlvmType::Int(64)],
+                part_offsets: smallvec![0, 8],
                 size: 16,
                 align: 8,
             }
@@ -1299,6 +1746,7 @@ mod tests {
             classify_physical_aggregate(&wrap_f64, CAbiTarget::Win64, true),
             CAbiClass::Coerced {
                 parts: smallvec![PhysicalLlvmType::Int(64)],
+                part_offsets: smallvec![0],
                 size: 8,
                 align: 8,
             }
@@ -1460,6 +1908,7 @@ mod tests {
             classify_physical_aggregate(&arr4_f32, CAbiTarget::SysVAmd64, true),
             CAbiClass::Coerced {
                 parts: smallvec![PhysicalLlvmType::Float64, PhysicalLlvmType::Float64],
+                part_offsets: smallvec![0, 8],
                 size: 16,
                 align: 4,
             }
@@ -1471,6 +1920,7 @@ mod tests {
                     elem: Box::new(PhysicalLlvmType::Float32),
                     len: 4,
                 }],
+                part_offsets: smallvec![0],
                 size: 16,
                 align: 4,
             }
@@ -1515,6 +1965,7 @@ mod tests {
             classify_physical_aggregate(&f32_f64, CAbiTarget::SysVAmd64, false),
             CAbiClass::Coerced {
                 parts: smallvec![PhysicalLlvmType::Float32, PhysicalLlvmType::Float64],
+                part_offsets: smallvec![0, 8],
                 size: 16,
                 align: 8,
             }
@@ -1663,5 +2114,216 @@ mod tests {
                 assert_eq!(classified[preceding + 1], CAbiClass::Direct);
             }
         }
+    }
+
+    #[test]
+    fn issue_0224_sysv_noclass_generic32_indirect_and_aapcs64_i128() {
+        // 1. SysV AMD64: `^align(16)` single-field structs (`AlignedI32`, `AlignedF32`, `AlignedF64`)
+        //    have `NO_CLASS` in eightbyte 1; that eightbyte MUST be omitted (1 coerced part only).
+        let aligned_i32 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Int(32), PhysicalLlvmType::Alignment(16)],
+            packed: false,
+        };
+        assert_eq!(
+            classify_physical_aggregate(&aligned_i32, CAbiTarget::SysVAmd64, true),
+            CAbiClass::Coerced {
+                parts: smallvec![PhysicalLlvmType::Int(32)],
+                part_offsets: smallvec![0],
+                size: 16,
+                align: 16,
+            }
+        );
+
+        let aligned_f32 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Float32, PhysicalLlvmType::Alignment(16)],
+            packed: false,
+        };
+        assert_eq!(
+            classify_physical_aggregate(&aligned_f32, CAbiTarget::SysVAmd64, true),
+            CAbiClass::Coerced {
+                parts: smallvec![PhysicalLlvmType::Float32],
+                part_offsets: smallvec![0],
+                size: 16,
+                align: 16,
+            }
+        );
+
+        let aligned_f64 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Float64, PhysicalLlvmType::Alignment(16)],
+            packed: false,
+        };
+        assert_eq!(
+            classify_physical_aggregate(&aligned_f64, CAbiTarget::SysVAmd64, true),
+            CAbiClass::Coerced {
+                parts: smallvec![PhysicalLlvmType::Float64],
+                part_offsets: smallvec![0],
+                size: 16,
+                align: 16,
+            }
+        );
+
+        // Two-eightbyte struct with 4-byte live prefix in both eightbytes:
+        // `part_offsets` preserves `[0, 8]` even though part 0 is 4 bytes (`Float32`).
+        let aligned8_f32 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Float32, PhysicalLlvmType::Alignment(8)],
+            packed: false,
+        };
+        let two_padded_f32 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Float32, aligned8_f32],
+            packed: false,
+        };
+        assert_eq!(
+            classify_physical_aggregate(&two_padded_f32, CAbiTarget::SysVAmd64, false),
+            CAbiClass::Coerced {
+                parts: smallvec![PhysicalLlvmType::Float32, PhysicalLlvmType::Float32],
+                part_offsets: smallvec![0, 8],
+                size: 16,
+                align: 8,
+            }
+        );
+
+        // 2. Generic32 (`i686` Linux): single-field `<= 4B` structs MUST pass/return indirectly
+        //    (`byval`/`sret`), never `Direct`.
+        let wrap_i32 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Int(32)],
+            packed: false,
+        };
+        let wrap_f32 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Float32],
+            packed: false,
+        };
+        assert_eq!(
+            classify_physical_aggregate(&wrap_i32, CAbiTarget::Generic32, true),
+            CAbiClass::Indirect {
+                size: 4,
+                align: 4,
+                byval: true,
+            }
+        );
+        assert_eq!(
+            classify_physical_aggregate(&wrap_f32, CAbiTarget::Generic32, true),
+            CAbiClass::Indirect {
+                size: 4,
+                align: 4,
+                byval: true,
+            }
+        );
+
+        // 3. AAPCS64: `WrapI128 { x: i128 }` coerces to `Int(128)` for even-register alignment.
+        let wrap_i128 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Int(128)],
+            packed: false,
+        };
+        assert_eq!(
+            classify_physical_aggregate(&wrap_i128, CAbiTarget::Aapcs64, true),
+            CAbiClass::Coerced {
+                parts: smallvec![PhysicalLlvmType::Int(128)],
+                part_offsets: smallvec![0],
+                size: 16,
+                align: 16,
+            }
+        );
+    }
+
+    #[test]
+    fn issue_0286_sysv_nested_float_unions_classify_as_sse() {
+        use fcu::{ContractBoundary, DeclMeta, NominalHeaderData, OptTermId, StableDefHash128};
+        use semantic_pool::{ExtraSlice, FileId, ModuleId, OptDeclId, PackageId, Sort, TermKey, ThreadId};
+
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+        let mut seq = 1u64;
+        let mut reg_nominal =
+            |name: &str, kind: DeclKind, fields: &[TermId], args: &[TermId]| -> TermId {
+                let sym = fcu.pool.intern_sym(tid, name);
+                let mut stable = [0u8; 16];
+                stable[..8].copy_from_slice(&seq.to_le_bytes());
+                seq += 1;
+                let decl = fcu.decls.alloc_static_decl(DeclMeta {
+                    pkg: PackageId(0),
+                    kind,
+                    boundary: ContractBoundary::Public,
+                    file: FileId(0),
+                    module: ModuleId(0),
+                    flags: DeclFlags::IS_PUBLIC | DeclFlags::C_ABI,
+                    hir_item: 0,
+                    name: sym,
+                    parent: OptDeclId::NONE,
+                    stable_hash: StableDefHash128(stable),
+                });
+                let mut words = Vec::with_capacity(fields.len() * 2);
+                for (i, &ft) in fields.iter().enumerate() {
+                    let fsym = fcu.pool.intern_sym(tid, &format!("f{i}"));
+                    words.push(fsym.0);
+                    words.push(ft.0);
+                }
+                fcu.decls.nominals.publish(
+                    decl.0,
+                    NominalHeaderData {
+                        kind,
+                        packed_mode: 0,
+                        is_sized: true,
+                        is_comptime_only: false,
+                        align_override: 0,
+                        type_params: ExtraSlice::EMPTY,
+                        fields: fcu.pool.alloc_extra(tid, &words),
+                        variants: ExtraSlice::EMPTY,
+                        nf_result_ty: OptTermId::NONE,
+                    },
+                );
+                fcu.pool.intern_term(tid, &TermKey::Nominal { decl, args })
+            };
+
+        let float_union = reg_nominal("FloatUnion", DeclKind::Union, &[TermId::F64, TermId::F32], &[]);
+        let wrap_union = reg_nominal("WrapUnion", DeclKind::Struct, &[float_union], &[]);
+        let outer_union = reg_nominal("OuterUnion", DeclKind::Union, &[float_union, TermId::F32], &[]);
+        let single_f64_union = reg_nominal("SingleF64Union", DeclKind::Union, &[TermId::F64], &[]);
+        let wrap_single = reg_nominal("WrapSingleF64Union", DeclKind::Struct, &[single_f64_union], &[]);
+        let pair_union = reg_nominal("PairUnion", DeclKind::Struct, &[float_union, TermId::I64], &[]);
+
+        // Generic nested union: `WrapGeneric<T> { u: T }` instantiated with `FloatUnion`.
+        let bound0 = fcu.pool.intern_term(
+            tid,
+            &TermKey::Bound {
+                depth: 0,
+                index: 0,
+                sort: Sort::Type,
+            },
+        );
+        let generic_wrap_float_union = reg_nominal(
+            "WrapGeneric",
+            DeclKind::Struct,
+            &[bound0],
+            &[float_union],
+        );
+
+        let expected_f64 = CAbiClass::Coerced {
+            parts: smallvec![PhysicalLlvmType::Float64],
+            part_offsets: smallvec![0],
+            size: 8,
+            align: 8,
+        };
+        for ty in [
+            float_union,
+            wrap_union,
+            outer_union,
+            single_f64_union,
+            wrap_single,
+            generic_wrap_float_union,
+        ] {
+            assert_eq!(
+                classify_c_abi_type(&fcu, ty, CAbiTarget::SysVAmd64),
+                expected_f64
+            );
+        }
+        assert_eq!(
+            classify_c_abi_type(&fcu, pair_union, CAbiTarget::SysVAmd64),
+            CAbiClass::Coerced {
+                parts: smallvec![PhysicalLlvmType::Float64, PhysicalLlvmType::Int(64)],
+                part_offsets: smallvec![0, 8],
+                size: 16,
+                align: 8,
+            }
+        );
     }
 }

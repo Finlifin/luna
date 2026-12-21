@@ -75,7 +75,7 @@ where
     var out = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(len.saturating_add(16usize))!;
     return out while len == 0usize;
 
-    let in_ptr = input.ref.as_ptr();
+    let in_ptr = unsafe { input.ref.as_ptr() };
 
     var anchor: usize = 0usize;
     if len >= LZ4_MF_LIMIT {
@@ -177,7 +177,7 @@ where
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
     return out while in_len == 0usize;
 
-    let in_ptr = input.ref.as_ptr();
+    let in_ptr = unsafe { input.ref.as_ptr() };
     var ip: usize = 0usize;
 
     while ip < in_len {
@@ -234,8 +234,8 @@ pub fn lz4_decompress_into_slice(input: Slice<u8>, output: Slice<u8>) -> !Compre
     let out_cap = output.len();
     return (0usize, 0usize) while in_len == 0usize;
 
-    let in_ptr = input.ref.as_ptr();
-    let out_ptr = output.ref.as_ptr();
+    let in_ptr = unsafe { input.ref.as_ptr() };
+    let out_ptr = unsafe { output.ref.as_ptr() };
     var ip: usize = 0usize;
     var op: usize = 0usize;
 

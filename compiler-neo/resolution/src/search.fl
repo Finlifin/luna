@@ -36,7 +36,7 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    unit: *Fcu<>,
+    unit: *Fcu,
     world: *ImplOverlay<.A = OA, .allocator = oa>,
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
@@ -45,9 +45,13 @@ where
     -- Counterexample candidate for resource case analysis, never evidence.
     open_qualifier: ?ImplRequirement = null,
 
-    impl use @matching.matching;
-    impl use @pending.pending;
-    impl use @requirements.requirements;
+    -- Bitwise clone classification for copyable scalars (`fn(...)`, `*T`, etc.)
+    -- inside recursive `Clone` requirements, never for method dispatch.
+    bitwise_clone_ok: bool = false,
+
+    impl use matching.matching;
+    impl use pending.pending;
+    impl use requirements.requirements;
 }
 
 enum TrialErr {
@@ -72,7 +76,7 @@ impl Choice {
 
     fn install(
         *self,
-        body: *BodyIrBuilder<>,
+        body: *BodyIrBuilder,
         sources: ?Slice<RuntimeDelivery>,
         required: usize,
     ) -> SelectOutcome {
@@ -106,7 +110,7 @@ struct Ranking {
 impl Ranking {
     fn ready(
         *self,
-        unit: *Fcu<>,
+        unit: *Fcu,
         world: *ImplOverlay<.A = A, .allocator = alloc>,
         choice: Candidate,
         depth: u32,
@@ -115,6 +119,20 @@ impl Ranking {
     ) -> !TrialErr void where A :- Allocator, quote alloc: lift *A {
         let current = self.best.*;
         if current is old? do {
+            -- A separate `pure comptime trait` (`Comptime*`) never overrides
+            -- a runtime trait implementation during runtime selection; it only
+            -- surfaces `.missing_phase` when no runtime candidate applies.
+            let old_foreign = old.track.is_some() and phase == .runtime_phase;
+            let new_foreign = choice.track.is_some() and phase == .runtime_phase;
+            if old_foreign != new_foreign {
+                return while new_foreign;
+                self.count.* = 1u16;
+                self.paired.* = false;
+                self.best.* = choice;
+                self.depth.* = depth;
+                self.inputs.* = args;
+                return;
+            }
             return while depth < self.depth.*;
 
             if depth == self.depth.* {
@@ -154,15 +172,21 @@ impl Ranking {
     }
 
     fn finish(self, q: Query) -> Choice {
+        let best_is_foreign = if self.best is b? do {
+            b.track.is_some() and q.phase == .runtime_phase
+        } else {
+            false
+        }
         if self.issue is failure? do {
             return Choice
                 .failure(
                     failure,
-                ) while self.issue_depth >= self.depth and self.issue_depth >= self.pending_depth;
+                ) while (best_is_foreign or self.issue_depth >= self.depth)
+                and self.issue_depth >= self.pending_depth;
         }
 
         if self.pending is wait? do {
-            if self.best.is_none() or self.pending_depth >= self.depth {
+            if self.best.is_none() or best_is_foreign or self.pending_depth >= self.depth {
                 let blocked = SelectOutcome.blocked {
                     wait_key: wait,
                     observed_gen: self.generation,
@@ -226,6 +250,9 @@ where
 
         let shape = if cand.assumed.is_some() { Shape {} } else { self.precision(entry)! }
         return error TrialErr.Budget while shape.slots > self.fuel.*;
+        let foreign_track = cand.track.is_some() and query.phase == .runtime_phase;
+        let saved_qualifier = self.open_qualifier.*;
+        self.open_qualifier.* = null;
         let mark = self.inf.*.checkpoint();
         let scope = self.ptc.*.checkpoint();
         let result = self.try_match(query, cand, shape, depth);
@@ -233,24 +260,45 @@ where
         self.inf.*.rollback(mark);
 
         let args = result! {
-            .Rejected => return,
+            .Rejected => {
+                self.open_qualifier.* = saved_qualifier;
+                return;
+            },
             .Failed(outcome) => {
+                if foreign_track {
+                    self.open_qualifier.* = saved_qualifier;
+                    return;
+                }
                 if rank.issue.*.is_none() or shape.depth() > rank.issue_depth.* {
                     rank.issue.* = outcome;
                     rank.issue_depth.* = shape.depth();
+                } else {
+                    self.open_qualifier.* = saved_qualifier;
                 }
 
                 return;
             },
             .Pending(wait, generation) => {
+                self.open_qualifier.* = saved_qualifier;
+                return while foreign_track;
                 rank.suspend(wait, generation, shape.depth());
                 return;
             },
 
-            .Budget => return error TrialErr.Budget,
-            .InvalidImage(e) => return error TrialErr.InvalidImage(e),
-            .Allocation => return error TrialErr.Allocation,
+            .Budget => {
+                self.open_qualifier.* = saved_qualifier;
+                return error TrialErr.Budget;
+            },
+            .InvalidImage(e) => {
+                self.open_qualifier.* = saved_qualifier;
+                return error TrialErr.InvalidImage(e);
+            },
+            .Allocation => {
+                self.open_qualifier.* = saved_qualifier;
+                return error TrialErr.Allocation;
+            },
         }
+        self.open_qualifier.* = saved_qualifier;
         rank.ready(self.unit.*, self.world.*, cand, shape.depth(), args, query.phase)
     }
 
@@ -291,8 +339,13 @@ where
         var layer = 0u8;
         for i in 0usize..choices.len() {
             let c = choices.get(i).unwrap();
+            let has_real_best = if rank.best is b? do {
+                not (b.track.is_some() and query.phase == .runtime_phase)
+            } else {
+                false
+            }
             break while layer != c.layer
-                and (rank.best.is_some() or rank.pending.is_some() or rank.issue.is_some());
+                and (has_real_best or rank.pending.is_some() or rank.issue.is_some());
             layer = c.layer;
             continue while rigid
                 and self.unit.*.pool.contains(c.entry.subject)
@@ -306,13 +359,17 @@ where
         let chosen = rank.finish(query);
 
         -- Scalar resource classification and marker constraints must agree.
-        -- Only the rooted Copy marker is methodless. Explicit candidates,
-        -- pending facts and missing phases keep the ordinary ranking result.
+        -- Only the rooted Copy marker is methodless (and bitwise Clone during
+        -- resource classification). Explicit candidates, pending facts and
+        -- missing phases keep the ordinary ranking result.
+        let canonical_marker =
+            self.world.*.lookup(.resource(.copy)) == query.trait_decl
+                or (self.bitwise_clone_ok.* and self.world.*.lookup(.resource(.clone)) == query.trait_decl);
         return chosen while not (chosen.outcome matches .no_matching_impl)
             or not (query.phase matches .runtime_phase)
             or query.args.len() != 0usize
             or self.world.*.standalone.*
-            or self.world.*.lookup(.resource(.copy)) != query.trait_decl
+            or not canonical_marker
             or not resources.copyable_scalar(self.unit.*.pool, head);
 
         let record = BodyWitnessRecord {
@@ -329,7 +386,7 @@ where
     fn select(
         *self,
         query: Query,
-        body: ?*BodyIrBuilder<>,
+        body: ?*BodyIrBuilder,
         sources: ?Slice<RuntimeDelivery>,
     ) -> SelectOutcome {
         var choice = self.choose(query, 0u32);

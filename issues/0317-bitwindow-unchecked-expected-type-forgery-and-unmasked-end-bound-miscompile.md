@@ -1,7 +1,7 @@
 # Issue 0317: `BitWindow` (`bv[s..e]`) Blindly Adopts Any `expected` Type (Safe `Linear`/Invalid-Enum/Invalid-`char` Forgery) and Drops `(e - s)` Masking Bits
 
 - **Severity**: **Sev-0** (100%-safe universal unchecked transmute bypassing `Linear`, `enum` discriminant validity, and Unicode `char` scalar validity; silent runtime data corruption on legitimate dynamic `BitVec` slices at both `-O0` and `-O2`)
-- **Status**: `Open` (live-verified on `luna-s1-upstream1` built from `dev@6db02240`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `3c1d49b9`. Originally: `Open` (live-verified on `luna-s1-upstream1` built from `dev@6db02240`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:10509-10516` (dynamic `BitVec` slice sets `res_ty = expected.unwrap_or_else(|| BitVec<w>)` without verifying `expected` is a `BitVec`)
   - `compiler/fcu_iir/src/llvm_emit.rs:8228-8230` (`IirInstView::BitWindow` calls `build_bit_extract_dyn(v, s, inst_ty)` without masking off bits at indices `>= (e - s)`)

@@ -1,21 +1,10 @@
--- Build with --build run --copy-protocol Duplicate --drop-protocol Retire.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-typealias Count = .u32'builtin;
-
-impl Duplicate for Count {}
+typealias Count = u32;
 
 struct Token {
     target: *Count,
 }
 
-impl Retire for Token {
+impl Drop for Token {
     fn drop(*self) {
         let n = self.target.*.*;
         if n < 10 {

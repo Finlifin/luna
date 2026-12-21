@@ -1,7 +1,7 @@
 # Issue 0108: Second-Order Bypass of Issue 0066 — Occurrence Typing Fails to Invalidate Narrowed `var` Locals Mutated by Pre-Existing Closures (Direct Call & Match Guard), Allowing 100%-Safe Null Dereference `SIGSEGV (-11)`
 
 - **Severity**: Sev-0 (100%-safe null pointer dereference `SIGSEGV (-11)` at both `-O0` and `-O2`; direct second-order bypass of the Wave 3+4 fix for Issue `0066`)
-- **Status**: Open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:20286-20312` (`commit_assign_place` on `AssignPlace::LocalPlace` fails to call `elab.mark_local_address_taken(root)` when mutating an outer local from inside a closure body)
   - `compiler/fcu_elab/src/exprs.rs:6270-6292` (closure capture construction only marks `outer_local` address-taken when `outer_local != cap_local && cap_ty == Pointer(_)`)

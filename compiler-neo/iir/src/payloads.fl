@@ -45,10 +45,13 @@ pub struct InstList {
 derive Clone, Copy, Eq, Debug for InstList;
 
 impl InstList {
+    ^attrs.compilation.inline_always
     pub fn len(self) -> usize = self.range.len_usize();
 
+    ^attrs.compilation.inline_always
     pub fn is_empty(self) -> bool = self.range.is_empty();
 
+    ^attrs.compilation.inline_always
     fn tail(self) -> Self {
         Self { range: ExtraSlice.new(self.range.start + 1u32, self.range.len - 1u32).unwrap() }
     }

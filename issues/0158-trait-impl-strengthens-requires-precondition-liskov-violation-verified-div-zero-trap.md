@@ -1,7 +1,7 @@
 # Issue 0158: Trait `impl` Can Strengthen `requires` Preconditions Beyond the Trait Declaration — Liskov Substitution Violation Lets `verified fn` Generic Callers Divide by Zero (`SIGILL`)
 
 - **Severity**: **High** (Behavioral subtyping / Liskov substitution violation breaking `verified fn` soundness for generic `T :- Trait` callers)
-- **Status**: `Open` (reproduced on `sound/fixes@32e18f04` / `luna-s1-w8`, `--sysroot library-s1-w8`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@32e18f04` / `luna-s1-w8`, `--sysroot library-s1-w8`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/sigs.rs` / `compiler/fcu_verify/src/flow_behavior.rs` (trait `impl` conformance checking validates parameter/return types, but never checks that an `impl` method does not introduce stricter `requires` preconditions than the trait method declaration!)
 

@@ -1,5 +1,3 @@
-typealias Type = .Type'builtin;
-
 struct Box where T {
     value: T,
     flag: bool,

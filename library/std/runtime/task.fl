@@ -57,9 +57,9 @@ impl Debug for TaskId {
     }
 }
 
-impl Send for TaskId {}
+unsafe impl Send for TaskId {}
 
-impl Sync for TaskId {}
+unsafe impl Sync for TaskId {}
 
 pub enum CancelErr {
     Cancelled,
@@ -69,9 +69,9 @@ pub enum CancelErr {
 
 derive Clone, Copy, Eq, Debug for CancelErr;
 
-impl Send for CancelErr {}
+unsafe impl Send for CancelErr {}
 
-impl Sync for CancelErr {}
+unsafe impl Sync for CancelErr {}
 
 pub enum TaskErr {
     Cancelled,
@@ -83,9 +83,9 @@ pub enum TaskErr {
 
 derive Clone, Copy, Eq, Debug for TaskErr;
 
-impl Send for TaskErr {}
+unsafe impl Send for TaskErr {}
 
-impl Sync for TaskErr {}
+unsafe impl Sync for TaskErr {}
 
 pub enum RuntimeErr {
     ExecutorShutdown,
@@ -97,9 +97,9 @@ pub enum RuntimeErr {
 
 derive Clone, Copy, Eq, Debug for RuntimeErr;
 
-impl Send for RuntimeErr {}
+unsafe impl Send for RuntimeErr {}
 
-impl Sync for RuntimeErr {}
+unsafe impl Sync for RuntimeErr {}
 
 pub enum FutureState {
     pending,
@@ -109,9 +109,9 @@ pub enum FutureState {
 
 derive Clone, Copy, Eq, Debug for FutureState;
 
-impl Send for FutureState {}
+unsafe impl Send for FutureState {}
 
-impl Sync for FutureState {}
+unsafe impl Sync for FutureState {}
 
 -- Matches `compiler/luna/src/host/llvm/task_context.ll` (`%flurry.task = type { i8, ptr }`).
 pub struct TaskContext {
@@ -137,9 +137,9 @@ impl TaskContext {
     }
 }
 
-impl Send for TaskContext {}
+unsafe impl Send for TaskContext {}
 
-impl Sync for TaskContext {}
+unsafe impl Sync for TaskContext {}
 
 struct CancelState {
     cancelled: AtomicBool,
@@ -238,14 +238,14 @@ where
     }
 }
 
-impl Send for CancelToken<.A = A, .allocator = alloc>
+unsafe impl Send for CancelToken<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator + Sync + Send,
     quote alloc: lift *A,
 {}
 
-impl Sync for CancelToken<.A = A, .allocator = alloc>
+unsafe impl Sync for CancelToken<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator + Sync,
@@ -459,7 +459,7 @@ where
     }
 }
 
-impl Send for Future<T, .A = A, .allocator = alloc>
+unsafe impl Send for Future<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -508,7 +508,7 @@ where
     }
 }
 
-impl Send for JoinHandle<T, .A = A, .allocator = alloc>
+unsafe impl Send for JoinHandle<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,

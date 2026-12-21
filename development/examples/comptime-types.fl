@@ -1,15 +1,5 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
-typealias Byte = .u8'builtin;
+typealias Int = Integer;
+typealias Byte = u8;
 
 struct Packet {
     tag: Byte,
@@ -40,7 +30,7 @@ comptime fn Generic() -> Type {
 }
 
 comptime fn Bits(width: Int) -> Type {
-    .BitVec'builtin<width>
+    BitVec<width>
 }
 
 comptime fn ComputedBits() -> Type {

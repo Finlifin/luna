@@ -1,7 +1,7 @@
 # Issue 0213: `scan_loop_emit.rs` Auto-Vectorization Silently Miscompiles 100%-Safe Byte-Scan Loops (Concrete `i=0`, Ignored `depended_on_rem`, Missing Sign-Extension)
 
 - **Severity**: Sev-0 (Silent miscompilation of 100%-safe code at **both `-O0` and `-O2`**)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `9eeecb0f`. Originally: Open on `dev@ba924ba9` (`luna-s1-wave18`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/scan_loop_emit.rs`:
     - **Bug A**: lines 2686–2696 (`build_probe_env` concretizes index cursor `i` to `EvalVal::Int { bits: 0 }`)

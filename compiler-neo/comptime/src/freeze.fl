@@ -8,14 +8,14 @@ use val.ComptimeVal;
 impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     fn freeze_result(
         *self,
-        pool: *SemanticPool<>,
+        pool: *SemanticPool,
         value: !ComptimeErr ComptimeVal,
         ty: TermId,
     ) -> !ComptimeErr TermId {
         self.freeze_to_term(pool, value!, ty)
     }
 
-    fn checked(*self, pool: *SemanticPool<>, term: TermId) -> !ComptimeErr TermId {
+    fn checked(*self, pool: *SemanticPool, term: TermId) -> !ComptimeErr TermId {
         return error ComptimeErr.InvalidValue while not pool.contains(term);
         return error ComptimeErr.EscapingReference while pool.tag_of(term) == RawTermTag.val_store_handle;
         term
@@ -26,7 +26,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
     -- the final slab before allocation, bounding wide shared DAGs too.
     fn list_parts(
         *self,
-        pool: *SemanticPool<>,
+        pool: *SemanticPool,
         term: TermId,
         domain: TermId,
         out: ?ComptimeVal,
@@ -78,7 +78,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         count.* += 1usize;
     }
 
-    fn concat(*self, pool: *SemanticPool<>, term: TermId) -> !ComptimeErr ComptimeVal {
+    fn concat(*self, pool: *SemanticPool, term: TermId) -> !ComptimeErr ComptimeVal {
         let ty =
             TermId
                 .from_raw(pool.extra_word(term, 0usize).ok_or(ComptimeErr.InvalidValue)!)
@@ -95,7 +95,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         out
     }
 
-    fn materialize(*self, pool: *SemanticPool<>, term: TermId) -> !ComptimeErr ComptimeVal {
+    fn materialize(*self, pool: *SemanticPool, term: TermId) -> !ComptimeErr ComptimeVal {
         let _ = self.checked(pool, term)!;
         let tag = pool.tag_of(term);
         return self.concat(pool, term) while tag == RawTermTag.val_list_concat;
@@ -188,7 +188,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         v
     }
 
-    fn thaw(*self, pool: *SemanticPool<>, term: TermId, ty: TermId) -> !ComptimeErr ComptimeVal {
+    fn thaw(*self, pool: *SemanticPool, term: TermId, ty: TermId) -> !ComptimeErr ComptimeVal {
         let _ = self.checked(pool, term)!;
         let d = pool.data_of(term);
         pool.tag_of(term) match {
@@ -280,12 +280,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         }
     }
 
-    pub fn thaw_from_term(
-        *self,
-        pool: *SemanticPool<>,
-        term: TermId,
-        ty: TermId,
-    ) -> !ComptimeErr ComptimeVal
+    pub fn thaw_from_term(*self, pool: *SemanticPool, term: TermId, ty: TermId) -> !ComptimeErr ComptimeVal
     where
         outcomes
             modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
@@ -299,7 +294,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         self.thaw(pool, term, ty)
     }
 
-    fn freeze_int(*self, pool: *SemanticPool<>, n: i128) -> TermId {
+    fn freeze_int(*self, pool: *SemanticPool, n: i128) -> TermId {
         if n >= i32.MIN.as(i128) and n <= i32.MAX.as(i128) {
             return pool.alloc_term(RawTermTag.val_int, n'bitvec[0..32].as(u32));
         }
@@ -315,17 +310,12 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
     }
 
-    fn freeze_double(*self, pool: *SemanticPool<>, bits: u64) -> TermId {
+    fn freeze_double(*self, pool: *SemanticPool, bits: u64) -> TermId {
         let words = [bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
         pool.intern(RawTermTag.val_f64, 0u32, words.as_slice())
     }
 
-    pub fn freeze_to_term(
-        *self,
-        pool: *SemanticPool<>,
-        value: ComptimeVal,
-        ty: TermId,
-    ) -> !ComptimeErr TermId
+    pub fn freeze_to_term(*self, pool: *SemanticPool, value: ComptimeVal, ty: TermId) -> !ComptimeErr TermId
     where
         outcomes
             modify(self, pool)

@@ -14,14 +14,14 @@ use std.prelude.*;
 use val.ComptimeVal;
 
 impl:target_ops Vm {
-    fn fixed_integer(*self, value: ComptimeVal, width: usize) -> !ComptimeErr APInt<> {
+    fn fixed_integer(*self, value: ComptimeVal, width: usize) -> !ComptimeErr APInt {
         let n = self.big(value)!;
-        APInt<>.from_int(width, n.ref)! {
+        APInt.from_int(width, n.ref)! {
             _ => error ComptimeErr.InvalidValue,
         }
     }
 
-    fn fixed_result(*self, value: *APInt<>, ty: TermId, signed: bool) -> !ComptimeErr ComptimeVal {
+    fn fixed_result(*self, value: *APInt, ty: TermId, signed: bool) -> !ComptimeErr ComptimeVal {
         return self.store_number(value.unsigned(), ty) while not signed;
         let n = value.signed();
         self.store_number(n.ref, ty)
@@ -69,7 +69,7 @@ impl:target_ops Vm {
         self.arena.aggregate(ArenaObjKind.OPTIONAL, out, u32.MAX, [value].as_slice())
     }
 
-    fn read_text(*self, input: ComptimeVal, symbol: bool) -> #comptime_host_observe !ComptimeErr String<> {
+    fn read_text(*self, input: ComptimeVal, symbol: bool) -> #comptime_host_observe !ComptimeErr String {
         let id = self.name_id(input, symbol)!;
         let .text(text) = comptime_host_observe(.read_text(id))# else {
             return error ComptimeErr.HostFailed;
@@ -135,7 +135,7 @@ impl:target_ops Vm {
                     char
                         .from_u32(first.as_char().ok_or(ComptimeErr.InvalidValue)!)
                         .ok_or(ComptimeErr.InvalidValue)!;
-                var text = String<>.new();
+                var text = String.new();
                 text.push_char(c);
 
                 return self.publish_text(text.as_str())#;
@@ -305,11 +305,11 @@ impl:target_ops Vm {
                 }
             }
 
-            let n = num_big.BigInt<>.from_words(words.as_slice())! {
+            let n = num_big.BigInt.from_words(words.as_slice())! {
                 _ => return error ComptimeErr.AllocationFailed,
             }
 
-            let result = APInt<>.from_int(width, n.ref)! {
+            let result = APInt.from_int(width, n.ref)! {
                 _ => return error ComptimeErr.InvalidValue,
             }
 
@@ -340,7 +340,7 @@ impl:target_ops Vm {
                 }
             }
 
-            let result = APInt<>.from_int(width, magnitude.ref)! {
+            let result = APInt.from_int(width, magnitude.ref)! {
                 _ => return error ComptimeErr.InvalidValue,
             }
 
@@ -362,7 +362,7 @@ impl:target_ops Vm {
                 _ => return error ComptimeErr.AllocationFailed,
             }
 
-            let result = APInt<>.from_int(width, n.ref)! {
+            let result = APInt.from_int(width, n.ref)! {
                 _ => return error ComptimeErr.InvalidValue,
             }
 

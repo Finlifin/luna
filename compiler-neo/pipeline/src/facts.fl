@@ -1,0 +1,583 @@
+{-
+    `luna_pipeline.facts` — Bidirectional single-flight backend reflection
+    (`ensure_cgu_facts`), `Linear` flight lease guard (`FactFlightGuard`),
+    Proposal 0004 static call-closure `bounded_stack_bytes` computation
+    (incl. `flurry_rt` atomic CGUs, OSDC `Capturing`/`Async` truncation,
+    and OSDCU `Drop`-on-`S0` exclusion), monotonic `CertifiedBound` gate,
+    and Early Cutoff predicate.
+-}
+use atom.CguAtomKey;
+use errors.ReflectErr;
+use ids.CguAtomId;
+use luna_base.{Blake3Hasher, Digest128, Digest256, deliver_domain_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub const OSDC_CTX_SWITCH_SAVE_BYTES: u32 = 64u32;
+pub const OSDC_RETURN_ALIGN_OVERHEAD: u32 = 32u32;
+
+pub enum StackBoundKind {
+    exact_machine,
+    conservative_est,
+    unbounded_recursion,
+    unbounded_dynamic,
+    unbounded_extern_c,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for StackBoundKind;
+
+unsafe impl Send for StackBoundKind {}
+
+unsafe impl Sync for StackBoundKind {}
+
+pub struct CguMetricCert {
+    pub target_key: CguAtomKey,
+    pub frame_bytes: u32,
+    pub bounded_stack_bytes: ?u32,
+    pub code_size_bytes: u32,
+    pub bound_kind: StackBoundKind,
+    pub includes_flurry_rt: bool,
+    pub closure_digest: Digest256,
+    pub cert_digest: Digest128,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for CguMetricCert;
+
+unsafe impl Send for CguMetricCert {}
+
+unsafe impl Sync for CguMetricCert {}
+
+impl CguMetricCert {
+    pub fn seal(
+        target_key: CguAtomKey,
+        frame_bytes: u32,
+        bounded_stack_bytes: ?u32,
+        code_size_bytes: u32,
+        bound_kind: StackBoundKind,
+        includes_flurry_rt: bool,
+        closure_digest: Digest256,
+    ) -> Self {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.pipeline.cgu-metric-cert.v1");
+        let kd = target_key.digest_256().bytes;
+        h.write_bytes(kd.as_slice());
+        h.write_u32(frame_bytes);
+        if bounded_stack_bytes is b? do {
+            h.write_u32(1u32);
+            h.write_u32(b);
+        } else {
+            h.write_u32(0u32);
+        }
+        h.write_u32(code_size_bytes);
+        h.write_str(bound_kind'tag_name);
+        h.write_u32(if includes_flurry_rt { 1u32 } else { 0u32 });
+        let cd = closure_digest.bytes;
+        h.write_bytes(cd.as_slice());
+        Self {
+            target_key: target_key,
+            frame_bytes: frame_bytes,
+            bounded_stack_bytes: bounded_stack_bytes,
+            code_size_bytes: code_size_bytes,
+            bound_kind: bound_kind,
+            includes_flurry_rt: includes_flurry_rt,
+            closure_digest: closure_digest,
+            cert_digest: h.finish_128(),
+        }
+    }
+}
+
+pub enum FactFlightState {
+    unstarted,
+    in_flight,
+    published,
+    failed(ReflectErr),
+}
+
+derive Clone, Copy, Eq, Debug for FactFlightState;
+
+struct FactSlot {
+    atom_id: CguAtomId,
+    epoch: u32,
+    state: FactFlightState,
+    cert: ?CguMetricCert,
+    certified_max_frame: ?u32,
+}
+
+derive Clone, Copy, Debug for FactSlot;
+
+-- Linear single-flight lease: every control path MUST explicitly call `publish`
+-- or `abort_flight` (destructuring `self`) so waiting queries never hang (`E7409`).
+pub struct FactFlightGuard {
+    pub atom_id: CguAtomId,
+    pub epoch: u32,
+}
+
+impl Linear for FactFlightGuard {}
+
+impl FactFlightGuard {
+    pub fn publish(
+        self,
+        table: *CguFactsTable<.A = A, .allocator = alloc>,
+        cert: CguMetricCert,
+    ) -> !ReflectErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        outcomes
+            modify(table)
+                and read(.heap)
+                and write(.heap)
+                and kill(table.active_view(), .heap)
+                and system(),
+    {
+        let FactFlightGuard { atom_id, epoch } = self;
+        table.commit_cert(atom_id, epoch, cert)
+    }
+
+    pub fn abort_flight(self, table: *CguFactsTable<.A = A, .allocator = alloc>, err: ReflectErr)
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        outcomes
+            modify(table)
+                and read(.heap)
+                and write(.heap)
+                and kill(table.active_view(), .heap)
+                and system(),
+    {
+        let FactFlightGuard { atom_id, epoch } = self;
+        table.mark_failed(atom_id, epoch, err);
+    }
+}
+
+pub struct CguFactsTable
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    slots: Vec<FactSlot, .A = A, .allocator = allocator>,
+    active_stack: Vec<CguAtomId, .A = A, .allocator = allocator>,
+}
+
+impl CguFactsTable<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn slots_view(*self) -> MemoryView = self.slots.buffer();
+
+    pub spec fn active_view(*self) -> MemoryView = self.active_stack.buffer();
+
+    pub fn new() -> Self {
+        Self {
+            slots: Vec<FactSlot, .A = A, .allocator = alloc>.new(),
+            active_stack: Vec<CguAtomId, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn find_slot_idx(*self, atom_id: CguAtomId) -> ?usize {
+        for i in 0usize..self.slots.len() {
+            return i while self.slots.get(i).unwrap().atom_id == atom_id;
+        }
+        null
+    }
+
+    pub fn lookup_cert(*self, atom_id: CguAtomId) -> ?CguMetricCert {
+        let idx = self.find_slot_idx(atom_id)?;
+        self.slots.get(idx).unwrap().cert
+    }
+
+    pub fn certified_bound_for(*self, atom_id: CguAtomId) -> ?u32 {
+        let idx = self.find_slot_idx(atom_id)?;
+        self.slots.get(idx).unwrap().certified_max_frame
+    }
+
+    -- Acquire a Linear single-flight guard; detects intra-stack causal reflection cycles immediately.
+    pub fn try_begin_flight(*self, atom_id: CguAtomId) -> ![AllocErr, ReflectErr] FactFlightGuard
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.slots_view(), self.active_stack.buffer(), .heap)
+                and system(),
+    {
+        for i in 0usize..self.active_stack.len() {
+            return error ReflectErr.CyclicReflection while self.active_stack.get(i).unwrap() == atom_id;
+        }
+        if self.find_slot_idx(atom_id) is idx? do {
+            let slot = self.slots.get(idx).unwrap();
+            return error ReflectErr.CyclicReflection while slot.state == .in_flight;
+            let next_epoch = slot.epoch + 1u32;
+            self.active_stack.try_push(atom_id)!;
+            self.slots[idx].epoch.* = next_epoch;
+            self.slots[idx].state.* = .in_flight;
+            return FactFlightGuard { atom_id: atom_id, epoch: next_epoch }
+        }
+        self.slots.try_reserve(1usize)!;
+        self.active_stack.try_reserve(1usize)!;
+        self
+            .slots
+            .try_push(
+                FactSlot {
+                    atom_id: atom_id,
+                    epoch: 1u32,
+                    state: .in_flight,
+                    cert: null,
+                    certified_max_frame: null,
+                },
+            )!;
+        self.active_stack.try_push(atom_id)!;
+        FactFlightGuard { atom_id: atom_id, epoch: 1u32 }
+    }
+
+    pub fn begin_flight(*self, atom_id: CguAtomId) -> !DecideAllocErr(alloc) !ReflectErr FactFlightGuard
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.slots_view(), self.active_view(), .heap)
+                and system(),
+    {
+        inline if std.mem.is_default_allocator(alloc) {
+            self.try_begin_flight(atom_id)! {
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.try_begin_flight(atom_id)
+        }
+    }
+
+    fn pop_active(*self, atom_id: CguAtomId) {
+        var i = self.active_stack.len();
+        while i > 0usize {
+            i -= 1usize;
+            if self.active_stack.get(i).unwrap() == atom_id {
+                let _ = self.active_stack.swap_remove(i);
+                return;
+            }
+        }
+    }
+
+    -- Publish a verified `CguMetricCert` and lock its monotonic `certified_max_frame` upper bound.
+    fn commit_cert(*self, atom_id: CguAtomId, epoch: u32, cert: CguMetricCert) -> !ReflectErr void {
+        self.pop_active(atom_id);
+        let idx? = self.find_slot_idx(atom_id) else { return error ReflectErr.MissingTargetAtom; }
+        let slot = self.slots.get(idx).unwrap();
+        return error ReflectErr.BackendFactsUnavailable while slot.epoch != epoch;
+        if slot.certified_max_frame is prev_bound? do {
+            if cert.frame_bytes > prev_bound {
+                self.slots[idx].state.* = .failed(.CertifiedBoundViolated);
+                return error ReflectErr.CertifiedBoundViolated;
+            }
+            self.slots[idx].certified_max_frame.* = cert.frame_bytes.min(prev_bound);
+        } else {
+            self.slots[idx].certified_max_frame.* = cert.frame_bytes;
+        }
+        self.slots[idx].cert.* = cert;
+        self.slots[idx].state.* = .published;
+    }
+
+    fn mark_failed(*self, atom_id: CguAtomId, epoch: u32, err: ReflectErr) {
+        self.pop_active(atom_id);
+        let idx? = self.find_slot_idx(atom_id) else { return; }
+        let slot = self.slots.get(idx).unwrap();
+        return while slot.epoch != epoch;
+        self.slots[idx].state.* = .failed(err);
+    }
+}
+
+-- Call edge classification for Proposal 0004 bounded_stack_bytes closure aggregation.
+pub enum CallEdgeKind {
+    direct_call,          -- Ordinary direct call (or flurry_rt atomic CGU primitive)
+    osdc_suspend_trunc,   -- Unhandled Capturing/Async perform: truncated on S, handler runs on S0
+    osdc_drop_on_s0,      -- Unwind DropNode thunk executed on S0: 0 extra coroutine stack depth
+}
+
+derive Clone, Copy, Eq, Debug for CallEdgeKind;
+
+pub struct ClosureCallEdge {
+    pub callee_idx: u32,
+    pub kind: CallEdgeKind,
+    pub suspend_args_ret_bytes: u32,
+}
+
+derive Clone, Copy, Eq, Debug for ClosureCallEdge;
+
+pub struct ClosureFnFacts {
+    pub frame_bytes: u32,
+    pub has_dynamic_call: bool,
+    pub has_unbounded_extern_c: bool,
+    pub is_exact_machine: bool,
+    pub edge_start: usize,
+    pub edge_len: usize,
+}
+
+derive Clone, Copy, Eq, Debug for ClosureFnFacts;
+
+pub struct ClosureStackResult {
+    pub bounded_stack_bytes: ?u32,
+    pub bound_kind: StackBoundKind,
+}
+
+derive Clone, Copy, Eq, Debug for ClosureStackResult;
+
+pub pure fn align_up_16(bytes: u32) -> u32 {
+    let rem = bytes % 16u32;
+    if rem == 0u32 { bytes } else { bytes + (16u32 - rem) }
+}
+
+pub pure fn osdc_suspend_cost(args_ret_bytes: u32) -> u32 =
+    align_up_16(OSDC_CTX_SWITCH_SAVE_BYTES + args_ret_bytes + OSDC_RETURN_ALIGN_OVERHEAD);
+
+-- Exact Proposal 0004 static call-closure stack-bound solver:
+-- - Includes direct callees and on-demand `flurry_rt` atomic CGUs.
+-- - Truncates at unhandled `Capturing`/`Async` performs (`osdc_suspend_cost`).
+-- - Excludes OSDCU `Drop`-on-`S0` cleanup edges from coroutine stack `S`.
+-- - Detects recursion cycles via 3-color DFS (`0 = unvisited, 1 = visiting, 2 = done`).
+pub fn compute_closure_stack_bound(
+    root_idx: usize,
+    nodes: Slice<ClosureFnFacts>,
+    edges: Slice<ClosureCallEdge>,
+) -> ClosureStackResult {
+    return ClosureStackResult {
+        bounded_stack_bytes: null,
+        bound_kind: .unbounded_dynamic,
+    } while root_idx >= nodes.len();
+
+    let n = nodes.len();
+    var colors = Vec<u8>.with_capacity(n);
+    var memo_bytes = Vec<?u32>.with_capacity(n);
+    var memo_kind = Vec<StackBoundKind>.with_capacity(n);
+    for _ in 0usize..n {
+        colors.push(0u8);
+        memo_bytes.push(null);
+        memo_kind.push(.exact_machine);
+    }
+
+    solve_dfs(root_idx, nodes, edges, colors.ref, memo_bytes.ref, memo_kind.ref)
+}
+
+-- Batch Proposal 0004 static call-closure stack-bound solver sharing a single
+-- `(colors, memo_bytes, memo_kind)` table across all roots in O(N + E) time.
+pub fn compute_all_closure_stack_bounds(
+    nodes: Slice<ClosureFnFacts>,
+    edges: Slice<ClosureCallEdge>,
+) -> Vec<ClosureStackResult> {
+    let n = nodes.len();
+    var out = Vec<ClosureStackResult>.with_capacity(n);
+    return out while n == 0usize;
+
+    var colors = Vec<u8>.with_capacity(n);
+    var memo_bytes = Vec<?u32>.with_capacity(n);
+    var memo_kind = Vec<StackBoundKind>.with_capacity(n);
+    for _ in 0usize..n {
+        colors.push(0u8);
+        memo_bytes.push(null);
+        memo_kind.push(.exact_machine);
+    }
+
+    for i in 0usize..n {
+        out.push(solve_dfs(i, nodes, edges, colors.ref, memo_bytes.ref, memo_kind.ref));
+    }
+    out
+}
+
+fn solve_dfs(
+    u: usize,
+    nodes: Slice<ClosureFnFacts>,
+    edges: Slice<ClosureCallEdge>,
+    colors: *Vec<u8>,
+    memo_bytes: *Vec<?u32>,
+    memo_kind: *Vec<StackBoundKind>,
+) -> ClosureStackResult {
+    let color = colors.get(u).unwrap();
+    if color == 1u8 {
+        return ClosureStackResult { bounded_stack_bytes: null, bound_kind: .unbounded_recursion }
+    }
+    if color == 2u8 {
+        return ClosureStackResult {
+            bounded_stack_bytes: memo_bytes.get(u).unwrap(),
+            bound_kind: memo_kind.get(u).unwrap(),
+        }
+    }
+
+    let info = nodes[u].*;
+    if info.has_dynamic_call {
+        colors[u].* = 2u8;
+        memo_kind[u].* = .unbounded_dynamic;
+        return ClosureStackResult { bounded_stack_bytes: null, bound_kind: .unbounded_dynamic }
+    }
+    if info.has_unbounded_extern_c {
+        colors[u].* = 2u8;
+        memo_kind[u].* = .unbounded_extern_c;
+        return ClosureStackResult { bounded_stack_bytes: null, bound_kind: .unbounded_extern_c }
+    }
+
+    colors[u].* = 1u8;
+    var max_child = 0u32;
+    var kind = if info.is_exact_machine {
+        StackBoundKind.exact_machine
+    } else {
+        StackBoundKind.conservative_est
+    }
+
+    for j in 0usize..info.edge_len {
+        let edge = edges[info.edge_start + j].*;
+        edge.kind match {
+            .osdc_drop_on_s0 => {
+                -- OSDCU runs DropNode thunks on outer driver stack S0: 0 bytes on coroutine stack S.
+            },
+            .osdc_suspend_trunc => {
+                let cost = osdc_suspend_cost(edge.suspend_args_ret_bytes);
+                if cost > max_child {
+                    max_child = cost;
+                }
+            },
+            .direct_call => {
+                let target = edge.callee_idx.as(usize);
+                if target >= nodes.len() {
+                    colors[u].* = 2u8;
+                    memo_kind[u].* = .unbounded_extern_c;
+                    return ClosureStackResult { bounded_stack_bytes: null, bound_kind: .unbounded_extern_c }
+                }
+                let sub = solve_dfs(target, nodes, edges, colors, memo_bytes, memo_kind);
+                let sub_bytes? = sub.bounded_stack_bytes else {
+                    colors[u].* = 2u8;
+                    memo_kind[u].* = sub.bound_kind;
+                    return sub;
+                }
+                if sub.bound_kind == .conservative_est {
+                    kind = .conservative_est;
+                }
+                if sub_bytes > max_child {
+                    max_child = sub_bytes;
+                }
+            },
+        }
+    }
+
+    let total? = info.frame_bytes.checked_add(max_child) else {
+        colors[u].* = 2u8;
+        memo_kind[u].* = .unbounded_dynamic;
+        return ClosureStackResult { bounded_stack_bytes: null, bound_kind: .unbounded_dynamic }
+    }
+    colors[u].* = 2u8;
+    memo_bytes[u].* = total;
+    memo_kind[u].* = kind;
+    ClosureStackResult { bounded_stack_bytes: total, bound_kind: kind }
+}
+
+-- Monotonic upper-bound enforcement: downstream passes and hydration may keep or
+-- shrink the frame, but may NEVER exceed an issued CertifiedBound or push cap.
+pub pure fn enforce_monotonic_bound(
+    actual_frame_bytes: u32,
+    certified: ?u32,
+    push_cap: ?u32,
+) -> !ReflectErr u32 {
+    if certified is bound? do {
+        return error ReflectErr.CertifiedBoundViolated while actual_frame_bytes > bound;
+    }
+    if push_cap is cap? do {
+        return error ReflectErr.BoundExceeded while actual_frame_bytes > cap;
+    }
+    actual_frame_bytes
+}
+
+-- Early Cutoff: when a caller depends only on a push-mode upper bound (e.g.
+-- `require_bounded_stack_bytes(worker, cap)`), shrinking or staying within `cap`
+-- does not invalidate callers.
+pub pure fn early_cutoff_holds(new_actual_bytes: u32, push_cap: u32) -> bool = new_actual_bytes <= push_cap;
+
+test compute_all_closure_stack_bounds_matches_per_root {
+    -- Graph:
+    -- 0 (frame 32) -> 1 (frame 48), 2 (frame 16)
+    -- 1 (frame 48) -> 2 (frame 16), osdc_suspend(32), osdc_drop_on_s0
+    -- 2 (frame 16) -> leaf
+    -- 3 (frame 16) -> 4 (frame 16) -> 3 (recursion cycle)
+    -- 5 (frame 16) -> 3 (calls into cycle)
+    -- 6 (frame 16, dynamic call)
+    let edges =
+        [
+            ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 2u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 2u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 0u32, kind: .osdc_suspend_trunc, suspend_args_ret_bytes: 32u32 },
+            ClosureCallEdge { callee_idx: 0u32, kind: .osdc_drop_on_s0, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 4u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 3u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 3u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+        ];
+    let nodes =
+        [
+            ClosureFnFacts {
+                frame_bytes: 32u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 0usize,
+                edge_len: 2usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 48u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 2usize,
+                edge_len: 3usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 16u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 5usize,
+                edge_len: 0usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 16u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 5usize,
+                edge_len: 1usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 16u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 6usize,
+                edge_len: 1usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 16u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 7usize,
+                edge_len: 1usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 16u32,
+                has_dynamic_call: true,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 8usize,
+                edge_len: 0usize,
+            },
+        ];
+
+    let all = compute_all_closure_stack_bounds(nodes.as_slice(), edges.as_slice());
+    std.panic.assert_eq(all.len(), nodes.len());
+    for i in 0usize..nodes.len() {
+        let single = compute_closure_stack_bound(i, nodes.as_slice(), edges.as_slice());
+        std.panic.assert_eq(all.get(i).unwrap(), single);
+    }
+}

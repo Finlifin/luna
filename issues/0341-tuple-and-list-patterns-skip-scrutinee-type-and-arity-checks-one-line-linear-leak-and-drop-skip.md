@@ -1,7 +1,7 @@
 # Issue 0341 · `Tuple` and `List` patterns skip scrutinee type & arity checks, enabling 1-line universal `Linear` leak and silent `Drop` skip
 
 - **Severity**: Sev-0 (1-line universal `Linear` resource leak and silent `Drop.drop` skip for any type in 100%-safe code)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/patterns.rs:1215-1266` (`OwnedPatternKind::Tuple`) and `patterns.rs:2023-2066` (`OwnedPatternKind::List`)
 - **Authoritative Spec**:
   - `docs/control-flow/pattern-matching/index.md` §基本模式 (L74) & §列表模式视图 (L809-949): tuple patterns destructure tuples element-by-element with matching arity (or `TuplePatternView`); list patterns `[p0, ...]` require `ListPatternView`.

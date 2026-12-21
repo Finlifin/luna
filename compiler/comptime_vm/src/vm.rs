@@ -2212,36 +2212,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     vals.push(v);
                 }
                 let decl = nominal_decl_of(self.pool(), ty);
-                if let Some(d) = decl.get()
-                    && let Some(pe) = self
-                        .host
-                        .fcu()
-                        .and_then(|f| f.pattern_enums.read().get(&d).cloned())
-                    && let Some(vspec) = pe.variants.get(index as usize)
-                    && !vspec.ranges.is_empty()
-                {
-                    let mut acc = vspec.fixed_value;
-                    for (fi, &fv) in vals.iter().enumerate() {
-                        if let Some(fspec) = vspec.fields.get(fi)
-                            && let Some((fw, fbits)) = self.pack_val_bits_lsb(fv, fspec.ty)?
-                        {
-                            let w = fspec.bit_width.min(fw);
-                            let mask = if w >= 128 {
-                                u128::MAX
-                            } else {
-                                (1u128 << w) - 1
-                            };
-                            if fspec.bit_start < 128 {
-                                acc |= (fbits & mask) << fspec.bit_start;
-                            }
-                        }
-                    }
-                    if !vspec.matches_bits(acc) {
-                        return Err(VmError::InvalidOperation(format!(
-                            "pattern enum variant payload `{acc}` is outside the variant's allowed encoding range"
-                        )));
-                    }
-                }
+                self.validate_pattern_enum_variant_fields(decl, index, &vals)?;
                 Ok(EvalFlow::Value(
                     self.arena.alloc_enum(ty, decl, index, vals)?,
                 ))
@@ -5506,6 +5477,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             "str_byte" if args.len() >= 2 => {
                 if let Some(s) = self.arena.read_str(self.pool(), args[0]) {
+                    let returns_opt = matches!(self.pool().view(result_ty), TermData::Optional(_));
+                    if returns_opt {
+                        let opt_b = read_usize_val(&self.arena, self.pool(), args[1])
+                            .ok()
+                            .and_then(|idx| s.as_bytes().get(idx).copied())
+                            .map(ComptimeVal::from_u8);
+                        return self.arena.alloc_optional(result_ty, opt_b);
+                    }
                     let idx = read_usize_val(&self.arena, self.pool(), args[1])?;
                     let b = *s.as_bytes().get(idx).ok_or(VmError::IndexOutOfBounds {
                         index: idx as i128,
@@ -5523,6 +5502,24 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             "str_slice" if args.len() >= 3 => {
                 if let Some(s) = self.arena.read_str(self.pool(), args[0]).map(str::to_owned) {
+                    let returns_opt = matches!(self.pool().view(result_ty), TermData::Optional(_));
+                    if returns_opt {
+                        let opt_slice = match (
+                            read_usize_val(&self.arena, self.pool(), args[1]),
+                            read_usize_val(&self.arena, self.pool(), args[2]),
+                        ) {
+                            (Ok(start), Ok(end))
+                                if start <= end
+                                    && end <= s.len()
+                                    && s.is_char_boundary(start)
+                                    && s.is_char_boundary(end) =>
+                            {
+                                Some(self.arena.alloc_str(&s[start..end])?)
+                            }
+                            _ => None,
+                        };
+                        return self.arena.alloc_optional(result_ty, opt_slice);
+                    }
                     let start = read_usize_val(&self.arena, self.pool(), args[1])?;
                     let end = read_usize_val(&self.arena, self.pool(), args[2])?;
                     if start <= end
@@ -6869,6 +6866,22 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     },
                 ))
             }
+            "newtype_representation" => {
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "newtype_representation requires a type argument".into(),
+                    ));
+                };
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::NewtypeRepresentation,
+                    t,
+                    _result_ty,
+                )
+            }
             "struct_field_spans" => {
                 let Some(&t) = args.first() else {
                     return Err(VmError::InvalidOperation(
@@ -7998,6 +8011,100 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         type_bindings,
                     });
                 }
+                if let Some(tr_ty) = trait_ty
+                    && let Some(trait_decl) =
+                        crate::synth::extract_trait_decl(self.pool(), self.host.fcu(), tr_ty)
+                {
+                    if !crate::synth::is_staged_decl(trait_decl) {
+                        let _ = self.host.ensure_trait_header(trait_decl);
+                    }
+                    // Prewarm nominal headers & protocol impl buckets (`Copy`/`Drop`/`Linear`/
+                    // `trait_decl`) for the target type and its fields so `stage_impl` sees
+                    // source-declared impls even during early `ConstEval` (#0216).
+                    let mut prewarm_traits: smallvec::SmallVec<[DeclId; 5]> =
+                        smallvec::smallvec![trait_decl];
+                    if let Some(fcu) = self.host.fcu() {
+                        for pt in [
+                            fcu.protocols.copy_trait,
+                            fcu.protocols.drop_trait,
+                            fcu.protocols.linear_trait,
+                            fcu.protocols.clone_trait,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if !prewarm_traits.contains(&pt) {
+                                prewarm_traits.push(pt);
+                            }
+                        }
+                    }
+                    let mut worklist: smallvec::SmallVec<[TermId; 8]> =
+                        smallvec::smallvec![target_ty];
+                    let mut seen: smallvec::SmallVec<[TermId; 8]> = smallvec::SmallVec::new();
+                    while let Some(cur_ty) = worklist.pop() {
+                        if seen.len() >= 16 || seen.contains(&cur_ty) {
+                            continue;
+                        }
+                        seen.push(cur_ty);
+                        if let Some(head) =
+                            crate::synth::type_head_of_committed_term(self.pool(), cur_ty)
+                        {
+                            for &tr in &prewarm_traits {
+                                if !crate::synth::is_staged_decl(tr) {
+                                    let _ = self.host.ensure_impl_bucket(tr, head);
+                                }
+                            }
+                        }
+                        if let TermData::Nominal { decl, args } = self.pool().view(cur_ty)
+                            && !crate::synth::is_staged_decl(decl)
+                        {
+                            let arg_vec: smallvec::SmallVec<[TermId; 4]> =
+                                args.into_iter().collect();
+                            if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
+                                let (field_words, variant_words): (Vec<u32>, Vec<u32>) = self
+                                    .host
+                                    .fcu()
+                                    .map(|f| {
+                                        (
+                                            f.pool.extra_slice(hdr.fields).to_vec(),
+                                            f.pool.extra_slice(hdr.variants).to_vec(),
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                let mut push_field_ty = |raw_ft: TermId| {
+                                    let ft = match self.pool().view(raw_ft) {
+                                        TermData::Bound { index, .. } => {
+                                            arg_vec.get(index as usize).copied().unwrap_or(raw_ft)
+                                        }
+                                        _ => raw_ft,
+                                    };
+                                    worklist.push(ft);
+                                };
+                                for w in field_words.chunks_exact(2) {
+                                    push_field_ty(TermId(w[1]));
+                                }
+                                if !variant_words.is_empty() {
+                                    let count = variant_words[0] as usize;
+                                    let mut cursor = 1usize;
+                                    for _ in 0..count {
+                                        if cursor + 3 > variant_words.len() {
+                                            break;
+                                        }
+                                        let fcount = variant_words[cursor + 2] as usize;
+                                        cursor += 3;
+                                        for _ in 0..fcount {
+                                            if cursor + 2 > variant_words.len() {
+                                                break;
+                                            }
+                                            push_field_ty(TermId(variant_words[cursor + 1]));
+                                            cursor += 2;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let max_synth = self.budget.max_synth_defs;
                 let result = self.staged_synth.stage_impl(
                     self.host.pool(),
@@ -8796,6 +8903,55 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         Err(VmError::NonExhaustiveMatch)
     }
 
+    pub(crate) fn validate_pattern_enum_variant_fields(
+        &mut self,
+        decl: semantic_pool::OptDeclId,
+        index: u32,
+        vals: &[ComptimeVal],
+    ) -> VmResult<()> {
+        let Some(d) = decl.get() else {
+            return Ok(());
+        };
+        let Some(pe) = self
+            .host
+            .fcu()
+            .and_then(|f| f.pattern_enums.read().get(&d).cloned())
+        else {
+            return Ok(());
+        };
+        let Some(vspec) = pe.variants.get(index as usize) else {
+            return Ok(());
+        };
+        let is_whole_value = vspec.fields.len() == 1
+            && vspec.fields[0].bit_start == 0
+            && vspec.fields[0].bit_width == pe.bit_width;
+        if vspec.ranges.is_empty() && !(is_whole_value && vspec.fixed_mask != 0) {
+            return Ok(());
+        }
+        let mut acc = if is_whole_value { 0 } else { vspec.fixed_value };
+        for (fi, &fv) in vals.iter().enumerate() {
+            if let Some(fspec) = vspec.fields.get(fi)
+                && let Some((fw, fbits)) = self.pack_val_bits_lsb(fv, fspec.ty)?
+            {
+                let w = fspec.bit_width.min(fw);
+                let mask = if w >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << w) - 1
+                };
+                if fspec.bit_start < 128 {
+                    acc |= (fbits & mask) << fspec.bit_start;
+                }
+            }
+        }
+        if !vspec.matches_bits(acc) {
+            return Err(VmError::InvalidOperation(format!(
+                "pattern enum variant payload `{acc}` is outside the variant's allowed encoding"
+            )));
+        }
+        Ok(())
+    }
+
     fn pack_val_bits_lsb(&mut self, val: ComptimeVal, ty: TermId) -> VmResult<Option<(u32, u128)>> {
         let term = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
         let pool = self.host.pool();
@@ -8859,7 +9015,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let Some(vspec) = pe.variants.get(vidx as usize) else {
                     return Ok(None);
                 };
-                let mut acc = vspec.fixed_value;
+                let is_whole_value = vspec.fields.len() == 1
+                    && vspec.fields[0].bit_start == 0
+                    && vspec.fields[0].bit_width == pe.bit_width;
+                let mut acc = if is_whole_value { 0 } else { vspec.fixed_value };
                 for (fi, &fv) in field_vals.iter().enumerate() {
                     if let Some(fspec) = vspec.fields.get(fi) {
                         let Some((fw, fbits)) =

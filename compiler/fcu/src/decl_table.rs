@@ -476,6 +476,14 @@ bitflags! {
         const IS_LOCAL_IMPL              = 1 << 26;
         /// Function signature implemented by case arms in its lexical scope.
         const HAS_CASE_BODY              = 1 << 27;
+        /// Declaration explicitly marked `private` (restricted to declaring module subtree).
+        const IS_PRIVATE                 = 1 << 28;
+        /// `newtype` whose underlying representation is explicitly public (`= pub T`, DR-0021).
+        const NEWTYPE_PUB_REPR           = 1 << 29;
+        /// Explicit negative trait implementation (`impl not C for T where ...`, DR-0013 A1).
+        const IS_NEGATIVE_IMPL           = 1 << 30;
+        /// Explicitly mutable global static (`static var id: T (= init)?`, DR-0016).
+        const IS_MUTABLE_STATIC          = 1 << 31;
     }
 }
 
@@ -634,6 +642,8 @@ pub enum SignatureGuarantee<'a> {
     KillRegion(u32),
     ReadEnv(u32),
     WriteEnv(u32),
+    /// Return reachability targeting a `quote` runtime environment parameter slot (`-> &alloc *T`).
+    ReachEnv(u32),
     /// Parameter slot and view member ordinal within the declaring trait.
     ReadView(u32, u32),
     WriteView(u32, u32),
@@ -655,6 +665,11 @@ pub enum SignatureGuarantee<'a> {
     CallOutcomesParam(u32, &'a [u32]),
     /// Higher-order return reachability projection `f(args...)'call_view`: `(fn_slot, arg_slots)`.
     CallViewParam(u32, &'a [u32]),
+    /// Cleanup `outcomes` projection `value'drop_outcomes`: parameter slot `slot`.
+    DropOutcomesParam(u32),
+    /// Associated `spec fn` effect member ordinal within the declaring trait
+    /// (e.g. `outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other)`).
+    TraitEffect(u32),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -666,6 +681,7 @@ impl<'a> SignatureGuarantee<'a> {
             Self::KillRegion(root) => out.extend([20, root]),
             Self::ReadEnv(slot) => out.extend([21, slot]),
             Self::WriteEnv(slot) => out.extend([22, slot]),
+            Self::ReachEnv(slot) => out.extend([39, slot]),
             Self::ReadView(slot, view) => out.extend([25, slot, view]),
             Self::WriteView(slot, view) => out.extend([26, slot, view]),
             Self::Repeatable(slot) => out.extend([30, slot]),
@@ -684,6 +700,8 @@ impl<'a> SignatureGuarantee<'a> {
                 out.extend([tag, slot, args.len() as u32]);
                 out.extend_from_slice(args);
             }
+            Self::DropOutcomesParam(slot) => out.extend([40, slot]),
+            Self::TraitEffect(member_ordinal) => out.extend([41, member_ordinal]),
             Self::System => out.push(2),
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
@@ -744,6 +762,7 @@ impl<'a> SignatureGuarantee<'a> {
                         20 => Self::KillRegion(slot),
                         21 => Self::ReadEnv(slot),
                         22 => Self::WriteEnv(slot),
+                        39 => Self::ReachEnv(slot),
                         3 => Self::Kill(slot),
                         4 => Self::Reach(slot, &[]),
                         6 => Self::KillInterior(slot),
@@ -771,6 +790,8 @@ impl<'a> SignatureGuarantee<'a> {
                                 Self::CallViewParam(slot, args)
                             }
                         }
+                        40 => Self::DropOutcomesParam(slot),
+                        41 => Self::TraitEffect(slot),
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
                         15 => Self::GhostWritable(slot),
@@ -972,6 +993,9 @@ pub struct DenseDeclTable {
     pub nominal_volatile: ChunkedOnceSlab<bool>,
     /// Field indices (`ExtraSlice` of `u32`) on a `struct` carrying field-level `^attrs.mem.volatile`.
     pub nominal_volatile_fields: ChunkedOnceSlab<ExtraSlice>,
+    /// Per-field alignment overrides (`ExtraSlice` of `(field_idx: u32, align_bytes: u32)` pairs)
+    /// on a `struct`/`union` carrying field-level `^attrs.layout.align(N)` (`#0198`).
+    pub nominal_field_aligns: ChunkedOnceSlab<ExtraSlice>,
     /// Per-field compact flags for `struct` and `union` nominals:
     /// bits `0..=1` store field visibility (`0 = package`, `1 = pub`, `2 = private`, `3 = protected`),
     /// bit `2` (`0x04`) records whether the field declares a default value.
@@ -1011,6 +1035,7 @@ impl DenseDeclTable {
             nominals: ChunkedOnceSlab::new(),
             nominal_volatile: ChunkedOnceSlab::new(),
             nominal_volatile_fields: ChunkedOnceSlab::new(),
+            nominal_field_aligns: ChunkedOnceSlab::new(),
             nominal_field_flags: ChunkedOnceSlab::new(),
             layouts: ChunkedOnceSlab::new(),
             traits: ChunkedOnceSlab::new(),
@@ -1057,6 +1082,21 @@ impl DenseDeclTable {
         self.next_decl.load(Ordering::Acquire)
     }
 
+    /// Returns `true` if `decl` is an explicitly mutable `static var` or mutable static.
+    #[inline]
+    pub fn is_mutable_static(&self, decl: DeclId) -> bool {
+        self.meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::IS_MUTABLE_STATIC))
+            || self.statics.get(decl.0).is_some_and(|s| s.is_mut)
+    }
+
+    /// Returns `true` if `decl` is an explicit negative trait implementation (`impl not C for T`).
+    #[inline]
+    pub fn is_negative_impl(&self, decl: DeclId) -> bool {
+        self.meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::IS_NEGATIVE_IMPL))
+    }
+
     /// Returns `true` if `decl` is a `struct`/`newtype` marked `^attrs.mem.volatile`.
     #[inline]
     pub fn is_nominal_volatile(&self, decl: DeclId) -> bool {
@@ -1091,6 +1131,24 @@ impl DenseDeclTable {
         self.nominal_volatile_fields
             .get(decl.0)
             .is_some_and(|sl| !pool.extra_slice(*sl).is_empty())
+    }
+
+    /// Returns the explicit minimum alignment override in bytes for field `field_idx` of
+    /// nominal `decl` (`^attrs.layout.align(N)`), if specified (`#0198`).
+    #[inline]
+    pub fn field_alignment(
+        &self,
+        pool: &semantic_pool::SemanticPool,
+        decl: DeclId,
+        field_idx: u32,
+    ) -> Option<u64> {
+        let sl = self.nominal_field_aligns.get(decl.0)?;
+        for pair in pool.extra_slice(*sl).chunks_exact(2) {
+            if pair[0] == field_idx && pair[1] > 0 {
+                return Some(pair[1] as u64);
+            }
+        }
+        None
     }
 
     /// Returns the packed per-field flag slice for `struct`/`union` nominal `decl`, if recorded.

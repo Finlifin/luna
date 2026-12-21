@@ -1,5 +1,5 @@
-typealias Bits = .BitVec'builtin<1024>;
-typealias Position = .u16'builtin;
+typealias Bits = BitVec<1024>;
+typealias Position = u16;
 
 pure fn mark(position: Position) -> Bits
 where

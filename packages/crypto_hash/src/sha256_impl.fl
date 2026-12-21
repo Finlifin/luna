@@ -213,7 +213,7 @@ impl Sha256 {
         return while len == 0usize;
 
         self.total_bytes.* = self.total_bytes.*.wrapping_add(usize_to_u64(len));
-        var cur = data.ref.as_ptr();
+        var cur = unsafe { data.ref.as_ptr() };
         var rem = len;
 
         let bl = self.buf_len.*;

@@ -4,11 +4,12 @@
     mounted prefix. Only dense IDs can escape into semantic products.
 -}
 use luna_base.{DeclId, DiagSpan, ExtraSlice, ModuleId, SymId}
+use luna_fcu.DenseDeclTable;
 use luna_hir.{FileHir, HirItemId, HirNodeId, HirOwnerRecord}
 use std.prelude.*;
 
 pub struct UnitInput {
-    pub hir: *FileHir<>,
+    pub hir: *FileHir,
     pub range: ExtraSlice,
 
     -- Scope of default argument expressions while elaborating a call.
@@ -25,17 +26,22 @@ pub struct UnitInput {
     pub module_name: ?SymId = null,
     pub package_names: ?Slice<SymId> = null,
     pub module_names: ?Slice<SymId> = null,
-    pub files: ?Slice<FileHir<>> = null,
+    pub files: ?Slice<FileHir> = null,
     pub ranges: ?Slice<ExtraSlice> = null,
     pub links: ?*Vec<?DeclId> = null,
     pub memo: ?*luna_comptime.ComptimeMemo = null,
     pub meta_session: ?*luna_comptime.MetaSession = null,
+    pub synth_self: ?luna_pool.TermId = null,
+    pub synth_bindings: ?Slice<Tuple<SymId, luna_pool.TermId>> = null,
+    pub synth_parent_hir: ?*FileHir = null,
+    pub synth_parent_range: ?ExtraSlice = null,
+    pub synth_decls: ?*DenseDeclTable = null,
 }
 
 derive Clone, Copy for UnitInput;
 
 impl UnitInput {
-    pub fn new(hir: *FileHir<>, range: ExtraSlice) -> &hir ?Self {
+    pub fn new(hir: *FileHir, range: ExtraSlice) -> &hir ?Self {
         return null while range.len_usize() != hir.owner_count();
         Self { hir: hir, range: range }
     }
@@ -47,24 +53,59 @@ impl UnitInput {
         if idx >= self.range.start_usize() and idx < self.range.end_usize() {
             return self.with_names(id);
         }
-        let files = self.files?;
-        let ranges = self.ranges?;
-        return null while ranges.len() != files.len();
-        var low = 0usize;
-        var high = ranges.len();
-        while low < high {
-            let mid = low + (high - low) / 2usize;
-            if ranges[mid].*.end_usize() <= idx {
-                low = mid + 1usize;
-            } else {
-                high = mid;
+        if self.synth_parent_hir is phir? do {
+            if self.synth_parent_range is prange? do {
+                if idx >= prange.start_usize() and idx < prange.end_usize() {
+                    var result = self;
+                    result.hir = phir;
+                    result.range = prange;
+                    result.synth_self = null;
+                    result.synth_bindings = null;
+                    result.synth_parent_hir = null;
+                    result.synth_parent_range = null;
+                    return result.with_names(id);
+                }
             }
         }
-        return null while low == ranges.len() or ranges[low].*.start_usize() > idx;
-        var result = self;
-        result.hir = files[low];
-        result.range = ranges[low].*;
-        result.with_names(id)
+        if self.files is files? do {
+            if self.ranges is ranges? do {
+                if ranges.len() == files.len() {
+                    var low = 0usize;
+                    var high = ranges.len();
+                    while low < high {
+                        let mid = low + (high - low) / 2usize;
+                        if ranges[mid].*.end_usize() <= idx {
+                            low = mid + 1usize;
+                        } else {
+                            high = mid;
+                        }
+                    }
+                    if low < ranges.len() and ranges[low].*.start_usize() <= idx {
+                        var result = self;
+                        result.hir = files[low];
+                        result.range = ranges[low].*;
+                        result.synth_self = null;
+                        result.synth_bindings = null;
+                        result.synth_parent_hir = null;
+                        result.synth_parent_range = null;
+                        return result.with_names(id);
+                    }
+                }
+            }
+        }
+        if self.synth_decls is decls? do {
+            if decls.synth_hir_ptr(id) is shir? do {
+                var result = self;
+                result.hir = shir;
+                result.range = ExtraSlice.new(id.raw_u32(), 1u32)?;
+                result.synth_self = null;
+                result.synth_bindings = null;
+                result.synth_parent_hir = null;
+                result.synth_parent_range = null;
+                return result.with_names(id);
+            }
+        }
+        null
     }
 
     fn with_names(self, id: DeclId) -> Self {

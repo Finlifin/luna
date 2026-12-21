@@ -1,0 +1,184 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_async_effects_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_async_effects_e2e::rejects_sync_arm_for_async_effect",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nasync effect double(v: u32) -> u32;\n\npub fn run() -> #AsyncRuntimeOps u32 {\n    do {\n        double(21u32)#.await\n    }# {\n        double(v) => v * 2u32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2246"
+        ],
+        "diag_substrings": [
+          "async"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_async_effects_e2e::rejects_async_arm_for_sync_effect",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\neffect ask() -> u32;\n\npub fn run() -> #AsyncRuntimeOps u32 {\n    do {\n        ask()#\n    }# {\n        async ask() => 42u32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2247"
+        ],
+        "diag_substrings": [
+          "async"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_async_effects_e2e::rejects_await_on_non_awaitable_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn run() -> #AsyncRuntimeOps u32 {\n    42u32.await\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2245"
+        ],
+        "diag_substrings": [
+          "Await"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_async_effects_e2e::rejects_double_await_on_affine_async_handle",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nasync effect fetch(id: u32) -> u32;\n\npub fn bad() -> #[fetch] u32 {\n    let h = fetch(1u32)#;\n    let a = h.await;\n    let b = h.await;\n    a + b\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7402"
+        ],
+        "diag_substrings": [
+          "moved affine local `h`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_async_effects_e2e::rejects_async_handler_without_runtime",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nasync effect double(v: u32) -> u32;\n\npub fn main() -> i32 {\n    let x = do {\n        double(21u32)#.await\n    }# {\n        async double(v) => v * 2u32,\n    };\n    x.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "AsyncRuntimeOps|E2241|unhandled"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of(AsyncRuntimeOps, E2241, unhandled)]"
+    },
+    {
+      "id": "fcu_async_effects_e2e::ordinary_closure_inside_an_async_arm_needs_its_own_effect_row",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\neffect offset() -> u32;\nasync effect fetch_one(n: u32) -> u32;\nfn apply(g: %c fn() -> u32) -> u32 where c: Type.vars.Closure {\n    g()\n}\npub fn fetch_with_offset(value: u32) -> #[builtin.AsyncRuntimeOps, offset] u32 {\n    do { fetch_one(value)#.await }# {\n        async fetch_one(x) => x + apply(|| -> u32 { offset()# }),\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2243"
+        ],
+        "diag_substrings": [
+          "offset"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

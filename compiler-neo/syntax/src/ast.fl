@@ -27,9 +27,9 @@ pub enum AstId {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AstId;
 
-impl Send for AstId {}
+unsafe impl Send for AstId {}
 
-impl Sync for AstId {}
+unsafe impl Sync for AstId {}
 
 impl AstId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
@@ -45,9 +45,9 @@ pub struct RawAstTag {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for RawAstTag;
 
-impl Send for RawAstTag {}
+unsafe impl Send for RawAstTag {}
 
-impl Sync for RawAstTag {}
+unsafe impl Sync for RawAstTag {}
 
 pub enum AstTag {
     invalid,
@@ -245,9 +245,9 @@ pub enum AstTag {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AstTag;
 
-impl Send for AstTag {}
+unsafe impl Send for AstTag {}
 
-impl Sync for AstTag {}
+unsafe impl Sync for AstTag {}
 
 pub struct TopLevelEntry {
     pub node: AstId,

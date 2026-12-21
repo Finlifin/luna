@@ -1,19 +1,7 @@
 -- Both early lexical return and outer-handler completion must retire scopes
 -- in order: handler, subject, installer, caller. A missing, repeated, or
 -- reordered destructor fails either its check or the final stage check.
-typealias Stage = .u8'builtin;
-
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for Stage {}
-
-impl Duplicate for *T where T {}
+typealias Stage = u8;
 
 struct Step {
     counter: *Stage,
@@ -21,7 +9,7 @@ struct Step {
     next: Stage,
 }
 
-impl Retire for Step {
+impl Drop for Step {
     fn drop(*self) {
         assumes self.counter.*.* == self.expected.*;
         self.counter.*.* = self.next.*;

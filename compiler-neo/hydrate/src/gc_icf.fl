@@ -1,0 +1,249 @@
+{-
+    `luna_hydrate.gc_icf` — Parallel-deterministic Mark-Sweep dead-section GC
+    and 1-WL cryptographic hash-refinement Safe ICF (`mold` ASPLOS '27 §1.3 & §1.4).
+
+    Key invariants:
+      - `.eh_frame` FDEs NEVER keep dead functions alive (reverse-liveness rule).
+      - Safe ICF preserves function-pointer uniqueness: any section with `address_taken`
+        receives a unique BLAKE3 salt in Round 0 so `&f != &g` always holds.
+      - Zero-payload compatible: Round 0 consumes `SectionToc.canonical_content_hash`
+        directly from Region 0, yielding 100% identical ICF folding in Path 2 and Path 3!
+-}
+use ids.{GlobalSecId, InputCguId}
+use luna_base.{Blake3Hasher, Digest256}
+use luna_pipeline.{SECTION_FLAG_ADDRESS_TAKEN, SECTION_FLAG_ICF_ELIGIBLE, SECTION_FLAG_WRITABLE}
+use std.mem.AllocErr;
+use std.prelude.*;
+
+pub const ICF_MAX_ROUNDS: usize = 32usize;
+
+pub struct GcSecNode {
+    pub sec_id: GlobalSecId,
+    pub cgu_id: InputCguId,
+    pub is_eh_frame: bool,
+    pub eh_owner_sec: GlobalSecId = GlobalSecId.invalid,
+    pub edge_start: u32,
+    pub edge_count: u32,
+}
+
+derive Clone, Copy, Eq, Debug for GcSecNode;
+
+{-
+    Mark-Sweep reachability GC from explicit root section IDs (`_start`, `main`,
+    exported symbols). Honors `.eh_frame` reverse liveness: an FDE becomes alive
+    if and only if its owning function section is alive.
+-}
+pub fn run_gc_sections(
+    nodes: Slice<GcSecNode>,
+    edges: Slice<GlobalSecId>,
+    roots: Slice<GlobalSecId>,
+) -> !AllocErr Vec<bool> {
+    let n = nodes.len();
+    var alive = Vec<bool>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        alive.try_push(false)!;
+    }
+
+    var worklist = Vec<GlobalSecId>.try_with_capacity(roots.len())!;
+    for i in 0usize..roots.len() {
+        let r = roots[i].*;
+        if r.index() < n and not alive.get(r.index()).unwrap() {
+            alive.set(r.index(), true);
+            worklist.try_push(r)!;
+        }
+    }
+
+    var head: usize = 0usize;
+    while head < worklist.len() {
+        let cur = worklist.get(head).unwrap();
+        head += 1usize;
+        let node = nodes[cur.index()].*;
+
+        -- FDEs never drive forward liveness onto dead functions
+        continue while node.is_eh_frame;
+        let start = node.edge_start.as(usize);
+        let end = start + node.edge_count.as(usize);
+        for e in start..end {
+            continue while e >= edges.len();
+            let dst = edges[e].*;
+            if dst.index() < n and not alive.get(dst.index()).unwrap() {
+                alive.set(dst.index(), true);
+                worklist.try_push(dst)!;
+            }
+        }
+    }
+
+    -- Reverse-liveness pass for `.eh_frame` FDEs: mark alive iff owner function is alive
+    for i in 0usize..n {
+        let node = nodes[i].*;
+        if node.is_eh_frame {
+            node.eh_owner_sec match {
+                .invalid => {},
+                .at(owner_raw) => {
+                    let owner_idx = owner_raw.as(usize);
+                    if owner_idx < n and alive.get(owner_idx).unwrap() {
+                        alive.set(i, true);
+                    }
+                },
+            }
+        }
+    }
+    alive
+}
+
+pub struct IcfSectionInput {
+    pub sec_id: GlobalSecId,
+    pub alive: bool,
+    pub icf_flags: u8,
+    pub canonical_content_hash: Digest256,
+    pub reloc_target_start: u32,
+    pub reloc_target_count: u32,
+}
+
+derive Clone, Copy, Eq, Debug for IcfSectionInput;
+
+pub struct IcfResult {
+    -- Maps each `GlobalSecId` index -> its Canonical Leader `GlobalSecId` (self if not folded).
+    pub leader: Vec<GlobalSecId>,
+    pub folded_count: usize,
+    pub rounds_run: usize,
+}
+
+fn hash_unique_section(sec_id: GlobalSecId) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.hydrate.icf.unique.v1");
+    h.write_u32(sec_id.raw_u32());
+    h.finish_256()
+}
+
+fn count_distinct_digests(digests: Slice<Digest256>) -> !AllocErr usize {
+    return 0usize while digests.is_empty();
+    var sorted = Vec<Digest256>.try_with_capacity(digests.len())!;
+    for i in 0usize..digests.len() {
+        sorted.try_push(digests[i].*)!;
+    }
+    sorted.as_slice().sort_unstable_by(|a, b| a.*.cmp(b));
+    var distinct: usize = 1usize;
+    for i in 1usize..sorted.len() {
+        if sorted.get(i).unwrap() != sorted.get(i - 1usize).unwrap() {
+            distinct += 1usize;
+        }
+    }
+    distinct
+}
+
+{-
+    1-WL cryptographic hash-refinement Safe ICF (`mold` ASPLOS '27 §1.4).
+    Deterministic across Path 2 and Path 3:
+      - Round 0 uses `canonical_content_hash` for eligible non-address-taken sections,
+        or a unique salted hash for non-eligible / `address_taken` / dead sections.
+      - Rounds `1..ICF_MAX_ROUNDS` refine hashes with sorted relocation target hashes
+        until the number of distinct equivalence classes reaches a fixed point.
+      - Every equivalence class elects its smallest `GlobalSecId` as Canonical Leader.
+-}
+pub fn run_safe_icf(
+    sections: Slice<IcfSectionInput>,
+    reloc_targets: Slice<GlobalSecId>,
+) -> !AllocErr IcfResult {
+    let n = sections.len();
+    var cur_hash = Vec<Digest256>.try_with_capacity(n)!;
+    var next_hash = Vec<Digest256>.try_with_capacity(n)!;
+    var eligible = Vec<bool>.try_with_capacity(n)!;
+
+    for i in 0usize..n {
+        let s = sections[i].*;
+        let can_fold =
+            s.alive
+                and builtin.math.bit_and(s.icf_flags, SECTION_FLAG_ICF_ELIGIBLE) != 0u8
+                and builtin.math.bit_and(s.icf_flags, SECTION_FLAG_ADDRESS_TAKEN) == 0u8
+                and builtin.math.bit_and(s.icf_flags, SECTION_FLAG_WRITABLE) == 0u8;
+        eligible.try_push(can_fold)!;
+        let h0 = if can_fold { s.canonical_content_hash } else { hash_unique_section(s.sec_id) }
+        cur_hash.try_push(h0)!;
+        next_hash.try_push(h0)!;
+    }
+
+    var prev_classes = count_distinct_digests(cur_hash.as_slice())!;
+    var rounds: usize = 0usize;
+
+    for round in 0usize..ICF_MAX_ROUNDS {
+        rounds = round + 1usize;
+        for i in 0usize..n {
+            if not eligible.get(i).unwrap() {
+                next_hash.set(i, cur_hash.get(i).unwrap());
+                continue;
+            }
+            let s = sections[i].*;
+            var h = Blake3Hasher.new();
+            h.write_str("luna.hydrate.icf.wl1.v1");
+            let prev_arr = cur_hash.get(i).unwrap().bytes;
+            h.write_bytes(prev_arr.as_slice());
+            let start = s.reloc_target_start.as(usize);
+            let end = start + s.reloc_target_count.as(usize);
+            h.write_u32(s.reloc_target_count);
+            for e in start..end {
+                if e < reloc_targets.len() {
+                    let target = reloc_targets[e].*;
+                    if target.index() < n {
+                        let tgt_arr = cur_hash.get(target.index()).unwrap().bytes;
+                        h.write_bytes(tgt_arr.as_slice());
+                    } else {
+                        h.write_u32(target.raw_u32());
+                    }
+                }
+            }
+            next_hash.set(i, h.finish_256());
+        }
+        for i in 0usize..n {
+            cur_hash.set(i, next_hash.get(i).unwrap());
+        }
+        let cur_classes = count_distinct_digests(cur_hash.as_slice())!;
+        break while cur_classes == prev_classes;
+        prev_classes = cur_classes;
+    }
+
+    -- Deterministic leader selection: group by final digest, pick smallest GlobalSecId
+    var order = Vec<usize>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        order.try_push(i)!;
+    }
+
+    -- Sort indices by (final_digest, sec_id)
+    let hashes_slice = cur_hash.as_slice();
+    order
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let da = hashes_slice[a.*].*;
+                let db = hashes_slice[b.*].*;
+                let c = da.cmp(db.ref);
+                if c matches .equal { a.*.cmp(b) } else { c }
+            },
+        );
+
+    var leader = Vec<GlobalSecId>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        leader.try_push(GlobalSecId.from_index(i).unwrap())!;
+    }
+
+    var folded_count: usize = 0usize;
+    var group_start: usize = 0usize;
+    while group_start < n {
+        let rep_idx = order.get(group_start).unwrap();
+        let rep_hash = cur_hash.get(rep_idx).unwrap();
+        let rep_id = sections[rep_idx].*.sec_id;
+        var cursor = group_start + 1usize;
+        while cursor < n {
+            let member_idx = order.get(cursor).unwrap();
+            break while cur_hash.get(member_idx).unwrap() != rep_hash;
+            if eligible.get(member_idx).unwrap() and eligible.get(rep_idx).unwrap() {
+                leader.set(member_idx, rep_id);
+                folded_count += 1usize;
+            }
+            cursor += 1usize;
+        }
+        group_start = cursor;
+    }
+
+    IcfResult { leader: leader, folded_count: folded_count, rounds_run: rounds }
+}

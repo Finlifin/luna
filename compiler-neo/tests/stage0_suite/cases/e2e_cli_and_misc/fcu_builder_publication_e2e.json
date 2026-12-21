@@ -1,0 +1,295 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_builder_publication_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_builder_publication_e2e::uncalled_public_method_requires_a_return_source",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Fallback { alternate: i32 }\n\ncomptime fn Make() -> Type {\n    let draft = meta.StructBuilder.new(.name = .Boxed);\n    draft.add_field(.generated, i32);\n    let ty = draft.Build();\n    let block = meta.ImplBuilder.new_inherent(ty);\n    let m = meta.FunctionBuilder.new(.echo, *i32);\n    m.set_visibility(meta.Visibility.public);\n    m.add_param(meta.ParamSpec.new(.input, *i32));\n    m.set_body_source(\"input\");\n    block.add_method(m);\n    block.publish() match {\n        _! => {},\n        error _ => return Fallback,\n    }\n    ty\n}\n\ntypealias Made = Make();\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "7304"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Uncalled public generated method returning *i32 without return_reach must report E7304 (1 error)."
+    },
+    {
+      "id": "fcu_builder_publication_e2e::package_method_can_infer_a_return_source",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Fallback { alternate: i32 }\n\ncomptime fn Make() -> Type {\n    let draft = meta.StructBuilder.new(.name = .Boxed);\n    draft.add_field(.generated, i32);\n    let ty = draft.Build();\n    let block = meta.ImplBuilder.new_inherent(ty);\n    let m = meta.FunctionBuilder.new(.echo, *i32);\n    \n    m.add_param(meta.ParamSpec.new(.input, *i32));\n    m.set_body_source(\"input\");\n    block.add_method(m);\n    block.publish() match {\n        _! => {},\n        error _ => return Fallback,\n    }\n    ty\n}\n\ntypealias Made = Make();\n\nfn main() -> i32 {\n    let v = Made { generated: 19i32 }\n    Made.echo(v.generated.ref).* - 19i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_builder_publication_e2e::rejected_batches_leave_the_first_method_and_allow_retry",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Fallback { alternate: i32 }\n\ncomptime fn Make() -> Type {\n    let draft = meta.StructBuilder.new(.name = .Boxed);\n    draft.add_field(.generated, i32);\n    draft.set_repr(meta.TypeRepr.custom_aligned(3usize));\n    draft.TryBuild() match {\n        error meta.BuildErr.InvalidLayout => {},\n        _ => return Fallback,\n    }\n    draft.set_repr(meta.TypeRepr.custom_aligned(32usize));\n    let ty = draft.Build();\n\n    let first = meta.ImplBuilder.new_inherent(ty);\n    let a = meta.FunctionBuilder.new(.answer, i32);\n    a.set_body_source(\"17i32\");\n    first.add_method(a);\n    first.publish() match {\n        _! => {},\n        error _ => return Fallback,\n    }\n\n    let overlap = meta.ImplBuilder.new_inherent(ty);\n    let b = meta.FunctionBuilder.new(.extra, i32);\n    b.set_body_source(\"29i32\");\n    overlap.add_method(b);\n    overlap.add_method(a);\n    overlap.publish() match {\n        error meta.BuildErr.ConflictingImpl => {},\n        _ => return Fallback,\n    }\n\n    let retry = meta.ImplBuilder.new_inherent(ty);\n    retry.add_method(b);\n    retry.publish() match {\n        _! => {},\n        error _ => return Fallback,\n    }\n    ty\n}\n\ntypealias Made = Make();\n\nstruct Pair { a: Made, b: Made }\n\nfn main() -> i32 {\n    if Type.align_of(Made) != 32usize or Type.size_of(Made) != 32usize {\n        return 1i32;\n    }\n    var p = Pair { a: Made { generated: 17i32 }, b: Made { generated: 29i32 } }\n    let left = unsafe { builtin.mem.ptr_addr(p.a.ref) }\n    let right = unsafe { builtin.mem.ptr_addr(p.b.ref) }\n    if right - left != 32usize or left % 32usize != 0usize {\n        return 2i32;\n    }\n    Made.answer() + Made.extra() - 46i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_builder_publication_e2e::unsupported_stage_and_foreign_target_report_distinct_errors",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Record { value: i32 }\n\ncomptime fn status() -> i32 {\n    let foreign = meta.ImplBuilder.new_inherent(i32);\n    let m = meta.FunctionBuilder.new(.probe, i32);\n    m.set_body_source(\"17i32\");\n    foreign.add_method(m);\n    foreign.publish() match {\n        error meta.BuildErr.OrphanViolation => {},\n        _ => return 1i32,\n    }\n    let local = meta.ImplBuilder.new_inherent(Record);\n    m.set_stage(meta.FunctionStage.quote_fn);\n    local.add_method(m);\n    local.publish() match {\n        error meta.BuildErr.InvalidStage => 0i32,\n        _ => 2i32,\n    }\n}\n\nconst code = status();\nfn main() -> i32 { code }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_builder_publication_e2e::frozen_and_runtime_layout_queries_match_nested_storage",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Trio { x: u64, y: u64, z: u64 }\ntypealias Wide = BitVec<257>;\nstruct Pair { a: Wide, b: Wide }\nstruct Wrap where T { item: T }\n\ncomptime fn Make() -> Type {\n    let draft = meta.StructBuilder.new(.name = .Aligned);\n    draft.add_field(.item, u32);\n    draft.set_repr(meta.TypeRepr.custom_aligned(32usize));\n    draft.Build()\n}\ntypealias Aligned = Make();\n\npure comptime fn measure() -> i32 {\n    if Type.size_of(Trio) != 24usize or Type.size_of(Wrap<Trio>) != 24usize {\n        return 1i32;\n    }\n    if Type.stride_of(BitVec<257>) != 48usize or Type.size_of(Wide) != 48usize {\n        return 2i32;\n    }\n    if Type.bit_width_of(Wide) != 257usize or Type.field_offset_of(Pair, .b) != 48usize {\n        return 3i32;\n    }\n    if Type.align_of(Aligned) != 32usize or Type.size_of(Aligned) != 32usize {\n        return 4i32;\n    }\n    0i32\n}\n\nconst frozen: i32 = measure();\n\nfn main() -> i32 {\n    if frozen != 0i32 {\n        return frozen;\n    }\n    var pair = Pair { a: 0, b: 0 }\n    let first = unsafe { builtin.mem.ptr_addr(pair.a.ref) }\n    let second = unsafe { builtin.mem.ptr_addr(pair.b.ref) }\n    let step = second - first;\n    if step != Type.stride_of(Wide) or step != Type.stride_of(BitVec<257>) {\n        return 5i32;\n    }\n    if step != Type.field_offset_of(Pair, .b) or Type.size_of(Pair) != 2usize * step {\n        return 6i32;\n    }\n    if Type.bit_width_of(BitVec<257>) != 257usize or Type.size_of(Trio) != 24usize {\n        return 7i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_builder_publication_e2e::meta_01_public_method_return_reachability_positive_and_negative::positive",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Fallback { alternate: i32 }\n\ncomptime fn Make() -> Type {\n    let draft = meta.StructBuilder.new(.name = .Boxed);\n    draft.add_field(.generated, i32);\n    let ty = draft.Build();\n    let block = meta.ImplBuilder.new_inherent(ty);\n\n    let m = meta.FunctionBuilder.new(.echo, *i32);\n    m.set_visibility(meta.Visibility.public);\n    m.add_param(meta.ParamSpec.new(.input, *i32));\n    m.add_return_reach(.input);\n    m.set_body_source(\"input\");\n    block.add_method(m);\n\n    let pick = meta.FunctionBuilder.new(.pick_first, *i32);\n    pick.set_visibility(meta.Visibility.public);\n    pick.add_param(meta.ParamSpec.new(.first, *i32));\n    pick.add_param(meta.ParamSpec.new(.second, *i32));\n    pick.add_return_reach(.first);\n    pick.set_body_source(\"first\");\n    block.add_method(pick);\n\n    -- Referencing a nonexistent parameter name must fail with `InvalidReachParam`.\n    let bad = meta.FunctionBuilder.new(.bad_reach, *i32);\n    bad.set_visibility(meta.Visibility.public);\n    bad.add_param(meta.ParamSpec.new(.input, *i32));\n    bad.add_return_reach(.missing);\n    bad.set_body_source(\"input\");\n    bad.validate() match {\n        error meta.BuildErr.InvalidReachParam => {},\n        _ => return Fallback,\n    }\n\n    block.publish() match {\n        _! => {},\n        error _ => return Fallback,\n    }\n    ty\n}\n\ntypealias Made = Make();\n\nfn main() -> i32 {\n    let a = Made { generated: 19i32 }\n    let b = Made { generated: 7i32 }\n    let r1 = Made.echo(a.generated.ref).*;\n    let r2 = Made.pick_first(a.generated.ref, b.generated.ref).*;\n    if r1 == 19i32 and r2 == 19i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_builder_publication_e2e::meta_01_public_method_return_reachability_positive_and_negative::negative_wrong_pick",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Fallback { alternate: i32 }\n\ncomptime fn Make() -> Type {\n    let draft = meta.StructBuilder.new(.name = .Boxed);\n    draft.add_field(.generated, i32);\n    let ty = draft.Build();\n    let block = meta.ImplBuilder.new_inherent(ty);\n    let pick = meta.FunctionBuilder.new(.wrong_pick, *i32);\n    pick.set_visibility(meta.Visibility.public);\n    pick.add_param(meta.ParamSpec.new(.first, *i32));\n    pick.add_param(meta.ParamSpec.new(.second, *i32));\n    pick.add_return_reach(.first);\n    pick.set_body_source(\"second\");\n    block.add_method(pick);\n    block.publish() match {\n        _! => {},\n        error _ => return Fallback,\n    }\n    ty\n}\n\ntypealias Made = Make();\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "7304"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_builder_publication_e2e::meta_02_comptime_and_pure_comptime_method_publication::positive",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Fallback { alternate: i32 }\n\ncomptime fn Make() -> Type {\n    let draft = meta.StructBuilder.new(.name = .Made);\n    draft.add_field(.value, i32);\n    let ty = draft.Build();\n\n    let block = meta.ImplBuilder.new_inherent(ty);\n\n    let answer = meta.FunctionBuilder.new(.answer, i32);\n    answer.set_visibility(meta.Visibility.public);\n    answer.set_stage(meta.FunctionStage.comptime_fn);\n    answer.add_param(meta.ParamSpec.new(.input, i32));\n    answer.set_body_source(\"input\");\n    block.add_method(answer);\n\n    let named = meta.FunctionBuilder.new(.named, i32);\n    named.set_visibility(meta.Visibility.public);\n    named.set_stage(meta.FunctionStage.pure_comptime_fn);\n    named.add_param(meta.ParamSpec.new(.input, i32, .is_named_optional = true, .default_source = \"1i32\"));\n    named.set_body_source(\"input\");\n    block.add_method(named);\n\n    let extract = meta.FunctionBuilder.new(.extract, i32);\n    extract.set_visibility(meta.Visibility.public);\n    extract.set_stage(meta.FunctionStage.comptime_fn);\n    extract.add_param(meta.ParamSpec.new(meta.str_to_symbol(\"self\"), ty));\n    extract.set_body_source(\"self.value\");\n    block.add_method(extract);\n\n    let twice = meta.FunctionBuilder.new(.twice, i32);\n    twice.set_visibility(meta.Visibility.public);\n    twice.set_stage(meta.FunctionStage.pure_comptime_fn);\n    twice.add_param(meta.ParamSpec.new(.input, i32));\n    twice.set_body_source(\"2i32 * input\");\n    block.add_method(twice);\n\n    block.publish() match {\n        _! => {},\n        error _ => return Fallback,\n    }\n    ty\n}\n\ntypealias Made = Make();\nfn runtime_number() -> i32 = 21i32;\n\nfn main() -> i32 {\n    let plain = Made.answer(19i32);\n    let computed = Made.twice(17i32 + 4i32);\n    let named = Made.named(.input = 9i32);\n    let defaulted = Made.named();\n    let receiver = Made { value: 8i32 }.extract();\n    plain + computed + named + defaulted + receiver - 79i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_builder_publication_e2e::meta_02_comptime_and_pure_comptime_method_publication::negative_runtime_inputs",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Fallback { alternate: i32 }\n\ncomptime fn Make() -> Type {\n    let draft = meta.StructBuilder.new(.name = .Made);\n    draft.add_field(.value, i32);\n    let ty = draft.Build();\n\n    let block = meta.ImplBuilder.new_inherent(ty);\n\n    let answer = meta.FunctionBuilder.new(.answer, i32);\n    answer.set_visibility(meta.Visibility.public);\n    answer.set_stage(meta.FunctionStage.comptime_fn);\n    answer.add_param(meta.ParamSpec.new(.input, i32));\n    answer.set_body_source(\"input\");\n    block.add_method(answer);\n\n    let named = meta.FunctionBuilder.new(.named, i32);\n    named.set_visibility(meta.Visibility.public);\n    named.set_stage(meta.FunctionStage.pure_comptime_fn);\n    named.add_param(meta.ParamSpec.new(.input, i32, .is_named_optional = true, .default_source = \"1i32\"));\n    named.set_body_source(\"input\");\n    block.add_method(named);\n\n    let extract = meta.FunctionBuilder.new(.extract, i32);\n    extract.set_visibility(meta.Visibility.public);\n    extract.set_stage(meta.FunctionStage.comptime_fn);\n    extract.add_param(meta.ParamSpec.new(meta.str_to_symbol(\"self\"), ty));\n    extract.set_body_source(\"self.value\");\n    block.add_method(extract);\n\n    let twice = meta.FunctionBuilder.new(.twice, i32);\n    twice.set_visibility(meta.Visibility.public);\n    twice.set_stage(meta.FunctionStage.pure_comptime_fn);\n    twice.add_param(meta.ParamSpec.new(.input, i32));\n    twice.set_body_source(\"2i32 * input\");\n    block.add_method(twice);\n\n    block.publish() match {\n        _! => {},\n        error _ => return Fallback,\n    }\n    ty\n}\n\ntypealias Made = Make();\nfn runtime_number() -> i32 = 21i32;\n\nfn positional(input: i32) -> i32 { Made.answer(input) }\nfn named(input: i32) -> i32 { Made.named(.input = input) }\nfn receiver(input: Made) -> i32 { input.extract() }\nfn other_phase(input: i32) -> i32 { Made.twice(input) }\nfn nested() -> i32 { Made.answer(runtime_number()) }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [
+          "cannot call runtime function `runtime_number`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Expects 4x E2268 + 1 runtime_number error (5 errors total)."
+    },
+    {
+      "id": "fcu_builder_publication_e2e::meta_03_trait_impl_publication_with_assoc_type_and_conflict_rollback",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Measure {\n    assoc Out: Type;\n    fn measure(*self) -> Out;\n}\n\nstruct Boxed { value: i32 }\n\ncomptime fn install_measure() -> i32 {\n    -- Assoc binding on an inherent impl reports UnsupportedDeclaration (distinct from ConflictingImpl).\n    let bad_inherent = meta.ImplBuilder.new_inherent(Boxed);\n    bad_inherent.set_assoc_type(.Out, i32);\n    bad_inherent.publish() match {\n        error meta.BuildErr.UnsupportedDeclaration => {},\n        _ => return 1i32,\n    }\n\n    -- Publish first trait impl for (Boxed, Measure) with `assoc Out = i32`.\n    let first = meta.ImplBuilder.new_trait(Boxed, Measure);\n    first.set_assoc_type(.Out, i32);\n    let m1 = meta.FunctionBuilder.new(.measure, i32);\n    m1.set_visibility(meta.Visibility.public);\n    m1.add_param(meta.ParamSpec.new(meta.str_to_symbol(\"self\"), *Boxed));\n    m1.set_body_source(\"self.value.* + 10i32\");\n    first.add_method(m1);\n    first.publish() match {\n        _! => {},\n        error _ => return 2i32,\n    }\n\n    -- Submitting a conflicting second trait impl must fail with ConflictingImpl and preserve first.\n    let conflict = meta.ImplBuilder.new_trait(Boxed, Measure);\n    conflict.set_assoc_type(.Out, i32);\n    let m2 = meta.FunctionBuilder.new(.measure, i32);\n    m2.set_visibility(meta.Visibility.public);\n    m2.add_param(meta.ParamSpec.new(meta.str_to_symbol(\"self\"), *Boxed));\n    m2.set_body_source(\"999i32\");\n    conflict.add_method(m2);\n    conflict.publish() match {\n        error meta.BuildErr.ConflictingImpl => {},\n        _ => return 3i32,\n    }\n\n    0i32\n}\n\nconst installed: i32 = install_measure();\n\nfn run_measure(x: *T) -> T.as(Measure).Out\nwhere\n    T,\n    requires T :- Measure,\n{\n    x.measure()\n}\n\nfn main() -> i32 {\n    if installed != 0i32 {\n        return installed;\n    }\n    let b = Boxed { value: 32i32 }\n    let res: i32 = run_measure(b.ref);\n    res - 42i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

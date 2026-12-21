@@ -20,7 +20,7 @@ fn shelf(i: i32) -> i32 =
 impl Editor {
     fn panels(*self, c: *Canvas) {
         let l = self.layout.*;
-        c.rect(0, 0, l.w, 34, 0x101010);
+        c.rect(0, 0, l.w, 34, demo_style.CANVAS);
         for j in 0..3 {
             c.line(12 + j * 6, 23, 18 + j * 6, 10, TXT);
             c.line(13 + j * 6, 23, 19 + j * 6, 10, TXT);
@@ -33,11 +33,15 @@ impl Editor {
             c.text(x + 6, 22, menu_title(i), TXT);
         }
         let search = l.search_x();
-        c.rect(search, 5, l.w - search - 9, 24, 0x262626);
-        c.ellipse(search + 13, 15, 5, 5, TXT);
-        c.line(search + 17, 19, search + 21, 23, TXT);
-        c.text(search + 30, 22, if self.menu.* == 11 { self.query.as_str() } else { "Search" }, DIM);
-        c.rect(0, 34, l.w, l.bar - 34, 0x1e1e1e);
+        if self.menu.* == 11 {
+            self.search_field(c, search, l.w - search - 9);
+        } else {
+            c.chip(search, 3, l.w - search - 9, 28, demo_style.SUBTLE);
+            c.ellipse(search + 13, 15, 5, 5, TXT);
+            c.line(search + 17, 19, search + 21, 23, TXT);
+            c.text(search + 30, 22, "Search commands", DIM);
+        }
+        c.rect(0, 34, l.w, l.bar - 34, demo_style.SURFACE);
         for i in 0..20 {
             let k = shelf(i);
             let col = i % l.cols;
@@ -46,10 +50,10 @@ impl Editor {
             let y = 34 + i / l.cols * l.shelf_h();
             let named = w >= 96;
             if l.shelf_at(self.x.*, self.y.*) == i {
-                c.rect(x + 2, y + 3, w - 4, l.shelf_h() - 6, 0x2b2b2b);
+                c.chip(x + 2, y + 3, w - 4, l.shelf_h() - 6, self.feedback.tint(demo_style.SUBTLE, MINT));
             }
             if i == 6 or i == 11 or i == 14 or i == 16 or i == 19 {
-                c.rect(x, y + 6, 1, l.shelf_h() - 12, 0x434343);
+                c.rect(x, y + 6, 1, l.shelf_h() - 12, demo_style.EDGE);
             }
             if self.pending.* == k and k != 0 or (k == 15 and self.grid.*) or (k == 18 and self.overlay.*) {
                 c.bracket(x + 2, y + 3, w - 4, l.shelf_h() - 6);
@@ -66,7 +70,7 @@ impl Editor {
                 c.type_at(x + 37, y + 22, title, TXT, 12u16);
             }
         }
-        c.rect(0, l.bar, 48, l.bottom - l.bar, 0x151515);
+        c.rect(0, l.bar, 48, l.bottom - l.bar, demo_style.CANVAS);
         for i in 0..4 {
             let y = l.bar + 6 + 45 * i;
             if self.tool.* == tool_at(i) {
@@ -90,7 +94,7 @@ impl Editor {
         for i in 0..4 {
             let y = l.bar + 204 + 38 * i;
             break while y + 32 >= l.bottom;
-            c.rect(6, y, 36, 30, 0x252525);
+            c.chip(6, y, 36, 30, demo_style.SUBTLE);
             c
                 .text(
                     15,
@@ -104,7 +108,7 @@ impl Editor {
                     TXT,
                 );
         }
-        c.rect(l.left, l.bar, l.right - l.left, l.top - l.bar, 0x141414);
+        c.rect(l.left, l.bar, l.right - l.left, l.top - l.bar, demo_style.CANVAS);
         let step = l.mode_step();
         for i in 0..4 {
             let x = l.left + step * i;
@@ -135,10 +139,10 @@ impl Editor {
     fn footer(*self, c: *Canvas) {
         let l = self.layout.*;
         let y = l.bottom;
-        c.rect(0, y, l.w, l.h - y, 0x191919);
+        c.rect(0, y, l.w, l.h - y, demo_style.SURFACE);
         let cursor = l.frame_x(self.frame.*);
-        c.rect(5, y + 3, l.track() + 11, 26, 0x232323);
-        c.rect(6, y + 4, cursor - 6, 24, 0x303030);
+        c.rect(5, y + 3, l.track() + 11, 26, demo_style.SURFACE);
+        c.rect(6, y + 4, cursor - 6, 24, demo_style.TINT);
         let step = if l.track() < 540 { 20i32 } else { 10i32 }
         for i in 1..121 {
             let x = l.frame_x(i);
@@ -157,14 +161,14 @@ impl Editor {
         }
         c.rect(cursor - 1, y + 3, 2, 26, TXT);
         c.rect(cursor - 4, y + 3, 8, 5, TXT);
-        c.rect(l.w - 164, y + 5, 41, 22, 0x101010);
+        c.rect(l.w - 164, y + 5, 41, 22, demo_style.CANVAS);
         c.num(l.w - 155, y + 21, self.frame.*, TXT);
         c.text(l.w - 110, y + 21, "<", TXT);
         c.text(l.w - 84, y + 21, ">", TXT);
         c.bracket(l.w - 64, y + 5, 56, 22);
         c.text(l.w - 54, y + 21, "Key S", TXT);
         if l.h - y >= 54 {
-            c.rect(0, y + 32, l.w, 1, 0x353535);
+            c.rect(0, y + 32, l.w, 1, demo_style.EDGE);
             c.text(14, y + 48, tool_name(self.tool.*), TXT);
             if self.status.* != tool_name(self.tool.*) {
                 c.text(130, y + 48, self.status.*, DIM);
@@ -216,7 +220,7 @@ impl Editor {
             for j in 0..6 {
                 let k = self.result_at(j);
                 break while k < 0;
-                c.rect(x, 34 + j * 31, 183, 31, 0x212121);
+                c.rect(x, 34 + j * 31, 183, 31, demo_style.SURFACE);
                 c.text(x + 14, 54 + j * 31, action(k), TXT);
             }
         }
@@ -224,7 +228,7 @@ impl Editor {
         if hover >= 0 and self.menu.* == 0 and self.drawer.* == 0 and not self.radial.* and self.drag.* == 0 {
             let x = (self.x.* - 60).max(0).min(l.w - 120);
             let y = 34 + (hover / l.cols + 1) * l.shelf_h();
-            c.rect(x, y, 120, 28, 0x080808);
+            c.rect(x, y, 120, 28, demo_style.CANVAS);
             c.centered(x + 60, y + 19, action(shelf(hover)), 13u16);
         }
         if self.radial.* {
@@ -256,7 +260,7 @@ impl Editor {
         }
         if y < 34 {
             if x >= l.search_x() {
-                self.query.clear();
+                self.query.* = silver_widgets.EditBuffer.new(.text, .limit = 128usize);
                 self.menu.* = 11;
             } else if x >= 44 and x < 44 + l.menu_count() * l.menu_step() {
                 self.menu.* = 1 + (x - 44) / l.menu_step();

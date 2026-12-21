@@ -1,8 +1,8 @@
 -- Explicit builtin constructor until package/prelude integration is connected.
-typealias Empty = .BitVec'builtin<0>;
-typealias Bit = .BitVec'builtin<1>;
-typealias Nine = .BitVec'builtin<9>;
-typealias Wide = .BitVec'builtin<257>;
+typealias Empty = BitVec<0>;
+typealias Bit = BitVec<1>;
+typealias Nine = BitVec<9>;
+typealias Wide = BitVec<257>;
 
 fn identity(value: T) -> T where T {
     value
@@ -49,25 +49,25 @@ fn branch(value: Bit) -> bool {
 }
 
 trait Read {
-    fn read(self) -> .u16'builtin;
+    fn read(self) -> u16;
 }
 
-impl Read for .BitVec'builtin<8> {
-    fn read(self) -> .u16'builtin {
-        self.as(.u16'builtin)
+impl Read for BitVec<8> {
+    fn read(self) -> u16 {
+        self.as(u16)
     }
 }
 
 impl Read for Nine {
-    fn read(self) -> .u16'builtin {
-        self.as(.u16'builtin)
+    fn read(self) -> u16 {
+        self.as(u16)
     }
 }
 
-fn invoke(value: T) -> .u16'builtin where T :- Read {
+fn invoke(value: T) -> u16 where T :- Read {
     value.read()
 }
 
-fn protocol() -> .u16'builtin {
+fn protocol() -> u16 {
     invoke(nine())
 }

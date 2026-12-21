@@ -1235,13 +1235,15 @@ fn preserve_left(counters: *Counters) -> i32 {
     left.*
 }
 
-static total: i32 = 10i32;
+static var total: i32 = 10i32;
 
 pub fn bump_total() -> i32
 where outcomes read(total'cell) and write(total'cell)
 {
-    total += 5i32;
-    total
+    unsafe {
+        total += 5i32;
+        total
+    }
 }
 
 pub fn set_if_zero(target: *i32, value: i32)
@@ -3670,7 +3672,7 @@ impl Utf8CodePoint {
 pub fn main() -> i32 {
     -- "Aé中😀" = 1 + 2 + 3 + 4 = 10 UTF-8 bytes
     let s = "Aé中😀";
-    let base = s.ptr();
+    let base = unsafe { s.ptr() };
 
     let p0 = unsafe { base.as(*Utf8CodePoint) };
     let (cp0, len0) = p0.decode_struct_pat();

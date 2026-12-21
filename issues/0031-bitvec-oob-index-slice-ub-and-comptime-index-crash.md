@@ -1,6 +1,8 @@
 # Issue 0031 · `BitVec<N>` 静态越界位索引/位切片未被拒绝并生成 LLVM `ret poison`/`ret undef`，且 comptime 合法位索引内部崩溃
 
-**待修复 · 严重度：High（Safe Soundness / LLVM Poison UB & Comptime BitVec Execution Failure）。** 对定宽 `BitVec<N>` 的位索引与位切片测试发现两项直接违背安全与阶段一致性契约的缺陷：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：High（Safe Soundness / LLVM Poison UB & Comptime BitVec Execution Failure）。** 对定宽 `BitVec<N>` 的位索引与位切片测试发现两项直接违背安全与阶段一致性契约的缺陷：
 1. **安全代码常量越界位索引与越界位切片被误收，O0/O2 分歧并折叠为 `ret i32 poison` / `ret i32 undef`（B31-A）**：对 4 位 `BitVec<4>` 执行 `b[9]` 或 `b[2..8]`，`check` 零报错通过；其中 `b[9]` 在 O0 返回 `1`，在 O2 被 LLVM 移位溢出折叠为 `ret i32 poison` / `ret i32 undef`（退出码 `232`）。
 2. **合法的 comptime `BitVec<4>` 位索引以内部 VM 类型错误失败（B31-B）**：`const OK: bool = do { let b: BitVec<4> = 0b1010; b[1] };` 在 `check` 阶段报错 `[E2503] type mismatch (expected BitVec): got (vm-u64 10)`，因为 `BitVec<4>` 字面量在 comptime VM 中被求值为普通 `vm-u64` 而非 `BitVec` 值。
 

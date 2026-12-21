@@ -1,0 +1,1547 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave1_verify_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_01_syntactic_decreases_does_not_emit_willreturn_or_satisfy_p5::snd_05_01_o0",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\npub fn spin_with_decreases(flag: bool) -> i32 {\n    while flag {\n        decreases 1i32;\n    }\n    7i32\n}\n\npub fn diverge_rec(n: i32) -> i32\nwhere\n    decreases n,\n{\n    if n <= 0i32 {\n        0i32\n    } else {\n        diverge_rec(n)\n    }\n}\n\npub fn main() -> i32 {\n    spin_with_decreases(false) + diverge_rec(0i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "spin_with_decreases",
+            "attr_absent": [
+              "willreturn"
+            ]
+          },
+          {
+            "fn": "diverge_rec",
+            "attr_absent": [
+              "willreturn"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_01_syntactic_decreases_does_not_emit_willreturn_or_satisfy_p5::snd_05_01_p5_loop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\nfn bad_spin(flag: bool) -> i32 {\n    while flag {\n        decreases 1i32;\n    }\n    0i32\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_01_syntactic_decreases_does_not_emit_willreturn_or_satisfy_p5::snd_05_01_p5_rec",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\nfn bad_rec(n: i32) -> i32\nwhere\n    decreases n,\n{\n    if n <= 0i32 { 0i32 } else { bad_rec(n) }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_02_multi_branch_text_origin_rejects_local_buffer_escape::snd_05_02_if",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn bad_if(cond: bool) -> str {\n    let buf: Array<u8, 4> = [65u8, 66u8, 67u8, 68u8];\n    let local_s = unsafe { builtin.mem.borrow_str(buf.ref, builtin.mem.ptr_addr(buf.ref), 4usize) };\n    if cond {\n        \"ok\"\n    } else {\n        local_s\n    }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7505"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_02_multi_branch_text_origin_rejects_local_buffer_escape::snd_05_02_match",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn bad_match(tag: i32) -> str {\n    let buf: Array<u8, 4> = [65u8, 66u8, 67u8, 68u8];\n    let local_s = unsafe { builtin.mem.borrow_str(buf.ref, builtin.mem.ptr_addr(buf.ref), 4usize) };\n    tag match {\n        0i32 => \"ok\",\n        _ => local_s,\n    }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7505"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_02_multi_branch_text_origin_rejects_local_buffer_escape::snd_05_02_overwrite",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn bad_overwrite(cond: bool) -> str {\n    let buf: Array<u8, 4> = [65u8, 66u8, 67u8, 68u8];\n    let local_s = unsafe { builtin.mem.borrow_str(buf.ref, builtin.mem.ptr_addr(buf.ref), 4usize) };\n    var out: str = local_s;\n    if cond {\n        out = \"ok\";\n    }\n    out\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7505"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_03_field_level_volatile_rejects_pure_and_drops_readonly_llvm_attrs::snd_05_03_pure_local_vol",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct MixedReg {\n    normal: i32,\n    ^attrs.mem.volatile\n    reg: i32,\n}\n\npure fn read_local_vol() -> i32 {\n    var m = MixedReg { normal: 1i32, reg: 2i32 };\n    m.reg\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_03_field_level_volatile_rejects_pure_and_drops_readonly_llvm_attrs::snd_05_03_p4_write_vol",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct MixedReg {\n    normal: i32,\n    ^attrs.mem.volatile\n    reg: i32,\n}\n\n^attrs.purity.p4\nfn write_local_vol() -> i32 {\n    var m = MixedReg { normal: 1i32, reg: 2i32 };\n    m.reg = 9i32;\n    m.normal\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_03_field_level_volatile_rejects_pure_and_drops_readonly_llvm_attrs::snd_05_03_pure_aliased_vol",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nconst mmio = attrs.mem.volatile;\n\nstruct MixedReg {\n    normal: i32,\n    ^mmio\n    reg: i32,\n}\n\npure fn read_aliased_vol() -> i32 {\n    var m = MixedReg { normal: 1i32, reg: 2i32 };\n    m.reg\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_03_field_level_volatile_rejects_pure_and_drops_readonly_llvm_attrs::snd_05_03_mixed_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nconst mmio = attrs.mem.volatile;\n\nstruct MixedReg {\n    normal: i32,\n    ^mmio\n    reg: i32,\n}\n\n^attrs.purity.p5\npub fn read_normal_only() -> i32 {\n    let m = MixedReg { normal: 11i32, reg: 22i32 };\n    m.normal\n}\n\npub fn read_volatile_field(m: *MixedReg) -> i32 {\n    m.reg.*\n}\n\npub fn main() -> i32 {\n    var m = MixedReg { normal: 1i32, reg: 3i32 };\n    read_normal_only() + read_volatile_field(m.ref)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_03_field_level_volatile_rejects_pure_and_drops_readonly_llvm_attrs::snd_05_03_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nconst mmio = attrs.mem.volatile;\n\nstruct MixedReg {\n    normal: i32,\n    ^mmio\n    reg: i32,\n}\n\n^attrs.purity.p5\npub fn read_normal_only() -> i32 {\n    let m = MixedReg { normal: 11i32, reg: 22i32 };\n    m.normal\n}\n\npub fn read_volatile_field(m: *MixedReg) -> i32 {\n    m.reg.*\n}\n\npub fn main() -> i32 {\n    var m = MixedReg { normal: 1i32, reg: 3i32 };\n    read_normal_only() + read_volatile_field(m.ref)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "read_volatile_field",
+            "attr_absent": [
+              "memory(read",
+              "memory(none",
+              "memory(argmem: read",
+              "nosync"
+            ],
+            "body_contains": [
+              "load volatile"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::div_05_04_static_purity_distinguishes_immutable_vs_uninit_volatile_and_write::div_05_04_bad_read_static",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic var TABLE_VAL: i32 = 17i32;\n\npure fn read_table() -> i32 {\n    unsafe { TABLE_VAL }\n}\n\npub fn main() -> i32 {\n    read_table()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::div_05_04_static_purity_distinguishes_immutable_vs_uninit_volatile_and_write::div_05_04_ok_const",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ncomptime const TABLE_VAL: i32 = 17i32;\n\npure fn read_table() -> i32 {\n    TABLE_VAL\n}\n\npub fn main() -> i32 {\n    read_table()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::div_05_04_static_purity_distinguishes_immutable_vs_uninit_volatile_and_write::div_05_04_ok_const_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ncomptime const TABLE_VAL: i32 = 17i32;\n\npure fn read_table() -> i32 {\n    TABLE_VAL\n}\n\npub fn main() -> i32 {\n    read_table()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 17,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::div_05_04_static_purity_distinguishes_immutable_vs_uninit_volatile_and_write::div_05_04_bad_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic var COUNTER: i32 = 0i32;\n\npure fn bump() -> i32 {\n    unsafe {\n        COUNTER += 1i32;\n        COUNTER\n    }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::div_05_04_static_purity_distinguishes_immutable_vs_uninit_volatile_and_write::div_05_04_bad_vol",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.mem.volatile\nstatic MMIO_REG: i32 = 5i32;\n\npure fn read_mmio() -> i32 {\n    MMIO_REG\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::div_05_04_static_purity_distinguishes_immutable_vs_uninit_volatile_and_write::div_05_04_bad_uninit",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic UNINIT_SLOT: i32;\n\npure fn read_uninit() -> i32 {\n    unsafe { UNINIT_SLOT }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::div_05_01_three_hop_loop_pointer_rotation_is_rejected",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn rotate_escape(n: i32) -> i32 {\n    var safe_val = 10i32;\n    var a = safe_val.ref;\n    var b = safe_val.ref;\n    var c = safe_val.ref;\n    var i = 0i32;\n    while i < n {\n        a = b;\n        b = c;\n        let inner = 99i32;\n        c = inner.ref;\n        i = i + 1i32;\n    }\n    a.*\n}\n\npub fn main() -> i32 {\n    rotate_escape(4i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_05_verified_fn_rejects_unproven_and_accepts_proven::snd_05_05_bad_assert",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn check_pos(x: i32) -> i32 {\n    asserts x > 0i32;\n    x\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_05_verified_fn_rejects_unproven_and_accepts_proven::snd_05_05_bad_ensures",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn check_ensures(x: i32) -> i32\nwhere\n    ensures x > 0i32,\n{\n    x\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_05_verified_fn_rejects_unproven_and_accepts_proven::snd_05_05_bad_decreases",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn check_decreases(n: i32) -> i32\nwhere\n    decreases n,\n{\n    if n <= 0i32 { 0i32 } else { check_decreases(n) }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_05_verified_fn_rejects_unproven_and_accepts_proven::snd_05_05_bad_div",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn check_div(a: i32, b: i32) -> i32 {\n    a / b\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7503"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_05_verified_fn_rejects_unproven_and_accepts_proven::snd_05_05_nonzero_only",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn nonzero_div(a: i32, b: i32) -> i32\nwhere requires b != 0i32\n{\n    a / b\n}\npub fn main() -> i32 { nonzero_div(42i32, 2i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7503"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_05_verified_fn_rejects_unproven_and_accepts_proven::snd_05_05_good",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nverified fn safe_div(a: i32, b: i32) -> i32\nwhere\n    requires b != 0i32 and b != -1i32,\n    ensures true,\n{\n    asserts 1i32 + 1i32 == 2i32;\n    a / b\n}\n\npub fn main() -> i32 {\n    safe_div(42i32, 2i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::snd_05_05_verified_fn_rejects_unproven_and_accepts_proven::snd_05_05_good_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nverified fn safe_div(a: i32, b: i32) -> i32\nwhere\n    requires b != 0i32 and b != -1i32,\n    ensures true,\n{\n    asserts 1i32 + 1i32 == 2i32;\n    a / b\n}\n\npub fn main() -> i32 {\n    safe_div(42i32, 2i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 21,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::assume_call",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn change(p: *i32) -> bool { p.* = 1i32; true }\nverified fn verify_input() -> i32 {\n    var x = 0i32;\n    assumes change(x.ref);\n    x\n}\npub fn main() -> i32 { verify_input() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [
+          "side-effect free"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::assert_call",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn change(p: *i32) -> bool { p.* = 1i32; true }\nverified fn verify_input() -> i32 {\n    var x = 0i32;\n    asserts change(x.ref);\n    x\n}\npub fn main() -> i32 { verify_input() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [
+          "side-effect free"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::assert_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn change(p: *i32) -> bool { p.* = 1i32; true }\nverified fn verify_input() -> i32 {\n    var x = 0i32;\n    asserts (x == 0i32) and do { x = x + 1i32; true };\n    x\n}\npub fn main() -> i32 { verify_input() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [
+          "side-effect free"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::assert_mutate_first",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn change(p: *i32) -> bool { p.* = 1i32; true }\nverified fn verify_input() -> i32 {\n    var x = 0i32;\n    asserts do { x = 1i32; x == 1i32 };\n    x\n}\npub fn main() -> i32 { verify_input() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [
+          "side-effect free"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::before_update",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn change(p: *i32) -> bool { p.* = 1i32; true }\nverified fn verify_input() -> i32 {\n    var x = 0i32;\n    asserts x == 1i32; x = 1i32;\n    x\n}\npub fn main() -> i32 { verify_input() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [
+          "statically evaluates to false"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::after_update",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn change(p: *i32) -> bool { p.* = 1i32; true }\nverified fn verify_input() -> i32 {\n    var x = 0i32;\n    asserts x == 0i32; x = 1i32; asserts x == 0i32;\n    x\n}\npub fn main() -> i32 { verify_input() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [
+          "statically evaluates to false"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::false_or",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn change(p: *i32) -> bool { p.* = 1i32; true }\nverified fn verify_input() -> i32 {\n    var x = 0i32;\n    asserts (x == 1i32) or do { x = 1i32; false };\n    x\n}\npub fn main() -> i32 { verify_input() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [
+          "side-effect free"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::stale_and",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn change(p: *i32) -> bool { p.* = 1i32; true }\nverified fn verify_input() -> i32 {\n    var x = 0i32;\n    asserts (x == 0i32) and do { x = 1i32; true }; asserts x == 0i32;\n    x\n}\npub fn main() -> i32 { verify_input() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [
+          "side-effect free"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::assume_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn change(p: *i32) -> bool { p.* = 1i32; true }\nverified fn verify_input() -> i32 {\n    var x = 0i32;\n    assumes (x == 0i32) and do { x = 1i32; true };\n    x\n}\npub fn main() -> i32 { verify_input() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [
+          "side-effect free"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::assume_pointer",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn change(p: *i32) -> bool { p.* = 1i32; true }\nverified fn verify_input() -> i32 {\n    var x = 0i32;\n    let p = x.ref; assumes do { p.* = 1i32; true };\n    x\n}\npub fn main() -> i32 { verify_input() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [
+          "side-effect free"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::nested_comparison",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn change(p: *i32) -> bool { p.* = 1i32; true }\nverified fn verify_input() -> i32 {\n    var x = 0i32;\n    if (x == 1i32) == (do { x = 1i32; true }) { } else { asserts false; }\n    x\n}\npub fn main() -> i32 { verify_input() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [
+          "statically evaluates to false"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::predicate_facts_follow_evaluation_order::predicate_program_point",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nfn one_byte(sl: Slice<u8>) -> i32 {\n    assumes sl.len() == 1usize;\n    sl.len().as(i32)\n}\npure fn positive(x: i32) -> bool { x > 0i32 }\nverified fn observe() -> i32 {\n    var x = 0i32;\n    asserts x == 0i32;\n    x = x + 1i32;\n    asserts x == 1i32;\n    assumes positive(x);\n    x\n}\npub fn main() -> i32 {\n    var bytes = Vec<u8>.new();\n    bytes.push(42u8);\n    observe() - one_byte(bytes.as_slice())\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::quote_view_effect_tracks_the_carried_parameter_not_the_callee_ordinal::quote_effect",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.mem.Allocator;\nuse std.prelude.*;\n\npub fn append_one(out: *Vec<u8, .A = A, .allocator = a>) -> !std.mem.AllocErr void\nwhere\n    A: Type, requires A :- Allocator, quote a: lift *A,\n    outcomes modify(out, A.as(Allocator).alloc_state_view(a)) and kill(out.buffer())\n        and read(.heap) and write(.heap) and kill(.heap) and system(),\n{\n    out.try_push(1u8)\n}\n\npub fn forward(src: *Vec<u8, .A = A, .allocator = first>, dst: *Vec<u8, .A = A, .allocator = second>) -> !std.mem.AllocErr void\nwhere\n    A: Type, requires A :- Allocator, quote first: lift *A, quote second: lift *A,\n    outcomes read(src) and modify(dst, A.as(Allocator).alloc_state_view(second))\n        and kill(dst.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),\n{\n    append_one(dst)\n}\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::quote_view_effect_tracks_the_carried_parameter_not_the_callee_ordinal::wrong_quote_effect",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Allocator;\nuse std.prelude.*;\n\npub fn append_one(out: *Vec<u8, .A = A, .allocator = a>) -> !std.mem.AllocErr void\nwhere\n    A: Type, requires A :- Allocator, quote a: lift *A,\n    outcomes modify(out, A.as(Allocator).alloc_state_view(a)) and kill(out.buffer())\n        and read(.heap) and write(.heap) and kill(.heap) and system(),\n{\n    out.try_push(1u8)\n}\n\npub fn forward(src: *Vec<u8, .A = A, .allocator = first>, dst: *Vec<u8, .A = A, .allocator = second>) -> !std.mem.AllocErr void\nwhere\n    A: Type, requires A :- Allocator, quote first: lift *A, quote second: lift *A,\n    outcomes read(src) and modify(dst, A.as(Allocator).alloc_state_view(first))\n        and kill(dst.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),\n{\n    append_one(dst)\n}\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::copied_views_keep_their_source_but_not_the_temporary_holder::copied_text",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\nfn copy_first(v: *Vec<str>) -> ?str {\n    v.get(0usize)\n}\n\nfn take_text(input: str) -> ?str {\n    var values = Vec<str>.new();\n    values.push(input);\n    copy_first(values.ref)\n}\n\npub fn main() -> i32 {\n    let text = take_text(\"stable\");\n    if text.unwrap_or(\"\") == \"stable\" { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::copied_views_keep_their_source_but_not_the_temporary_holder::copied_local_text",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\nfn copy_first(v: *Vec<str>) -> ?str {\n    v.get(0usize)\n}\n\nfn take_text(input: str) -> ?str {\n    var values = Vec<str>.new();\n    let s = String<>.from_str(input); values.push(s.as_str());\n    copy_first(values.ref)\n}\n\npub fn main() -> i32 {\n    let text = take_text(\"stable\");\n    if text.unwrap_or(\"\") == \"stable\" { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::arithmetic_requirements_are_checked_after_comptime_substitution::sized",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npure comptime fn width(n: usize) -> usize { n + 1usize }\n\nfn sized(comptime n: usize, comptime m: usize) -> i32\nwhere requires n != 0usize and width(n) * 2usize == m\n{\n    1\n}\n\npub fn main() -> i32 { sized(3usize, 8usize) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::arithmetic_requirements_are_checked_after_comptime_substitution::wrong_size",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime fn width(n: usize) -> usize { n + 1usize }\n\nfn sized(comptime n: usize, comptime m: usize) -> i32\nwhere requires n != 0usize and width(n) * 2usize == m\n{\n    1\n}\n\npub fn main() -> i32 { sized(3usize, 7usize) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::nested_allocations_survive_directory_growth_but_not_clear::nested_grow",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\nstruct Directory { entries: Vec<String<>> }\nimpl Directory {\n    spec fn storage(*self) -> MemoryView = self.entries[0usize].buffer();\n\n    pub fn first(*self) -> &self.storage() str {\n        self.entries[0usize].as_str()\n    }\n\n    pub fn grow(*self)\n    where outcomes modify(self) and read(.heap) and write(.heap)\n        and kill(self.entries.buffer()) and kill(.heap) and system()\n    {\n        self.entries.push(String<>.new());\n    }\n\n    pub fn clear(*self)\n    where outcomes modify(self) and read(.heap) and write(.heap)\n        and kill(self.storage()) and kill(self.entries.buffer()) and kill(.heap) and system()\n    {\n        self.entries.clear();\n    }\n}\n\npub fn main() -> i32 {\n    var d = Directory { entries: Vec<String<>>.new() }\n    d.entries.push(String<>.from_str(\"held\"));\n    let text = d.first();\n    d.grow();\n    if text == \"held\" { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::nested_allocations_survive_directory_growth_but_not_clear::nested_clear",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\nstruct Directory { entries: Vec<String<>> }\nimpl Directory {\n    spec fn storage(*self) -> MemoryView = self.entries[0usize].buffer();\n\n    pub fn first(*self) -> &self.storage() str {\n        self.entries[0usize].as_str()\n    }\n\n    pub fn grow(*self)\n    where outcomes modify(self) and read(.heap) and write(.heap)\n        and kill(self.entries.buffer()) and kill(.heap) and system()\n    {\n        self.entries.push(String<>.new());\n    }\n\n    pub fn clear(*self)\n    where outcomes modify(self) and read(.heap) and write(.heap)\n        and kill(self.storage()) and kill(self.entries.buffer()) and kill(.heap) and system()\n    {\n        self.entries.clear();\n    }\n}\n\npub fn main() -> i32 {\n    var d = Directory { entries: Vec<String<>>.new() }\n    d.entries.push(String<>.from_str(\"held\"));\n    let text = d.first();\n    d.clear();\n    if text == \"held\" { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::nested_allocations_survive_directory_growth_but_not_clear::directory_view",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\nstruct Directory { entries: Vec<String<>> }\nimpl Directory {\n    spec fn storage(*self) -> MemoryView = self.entries[0usize].buffer();\n\n    pub fn first(*self) -> &self.storage() str {\n        self.entries[0usize].as_str()\n    }\n\n    pub fn grow(*self)\n    where outcomes modify(self) and read(.heap) and write(.heap)\n        and kill(self.entries.buffer()) and kill(.heap) and system()\n    {\n        self.entries.push(String<>.new());\n    }\n\n    pub fn clear(*self)\n    where outcomes modify(self) and read(.heap) and write(.heap)\n        and kill(self.storage()) and kill(self.entries.buffer()) and kill(.heap) and system()\n    {\n        self.entries.clear();\n    }\n}\n\npub fn main() -> i32 {\n    var d = Directory { entries: Vec<String<>>.new() }\n    d.entries.push(String<>.from_str(\"held\"));\n    let text = d.entries.as_slice();\n    d.grow();\n    if text.len() > 0usize { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::moved_element_carries_its_own_borrows_across_slot_reuse::transferred_element",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\nfn extract(slots: *Vec<?T>) -> ?T where T {\n    let value = slots[0usize].take();\n    slots.clear();\n    value\n}\n\nfn read(input: str) -> ?str {\n    var slots = Vec<?str>.new();\n    slots.push(input);\n    extract(slots.ref)\n}\n\npub fn main() -> i32 {\n    if read(\"abc\").unwrap() == \"abc\" { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::moved_element_carries_its_own_borrows_across_slot_reuse::transferred_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\nfn extract(slots: *Vec<?T>) -> ?T where T {\n    let value = slots[0usize].take();\n    slots.clear();\n    value\n}\n\nfn read(input: str) -> ?str {\n    var slots = Vec<?str>.new();\n    let local = String<>.from_str(input); slots.push(local.as_str());\n    extract(slots.ref)\n}\n\npub fn main() -> i32 {\n    if read(\"abc\").unwrap() == \"abc\" { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::direct_request_payload_is_checked_with_its_concrete_shape::owned_request",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse builtin.emit_item;\nfn keep(comptime T: Type, value: T) -> ?T {\n    var result: ?T = null;\n    do { emit_item(value)#; }# {\n        emit_item(candidate) => { result = candidate; }\n    };\n    result\n}\npub fn main() -> i32 {\n    let n = 5i32;\n    keep(i32, n).unwrap()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::direct_request_payload_is_checked_with_its_concrete_shape::borrowed_request",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse builtin.emit_item;\nfn keep(comptime T: Type, value: T) -> ?T {\n    var result: ?T = null;\n    do { emit_item(value)#; }# {\n        emit_item(candidate) => { result = candidate; }\n    };\n    result\n}\npub fn main() -> i32 {\n    let n = 5i32;\n    keep(*i32, n.ref).unwrap().*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::private_pointer_writes_distinguish_data_from_captures::private_copy",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Pair { p: *i32, value: i32 }\nfn copy(dst: *Pair, src: *i32) {\n    dst.value.* = src.*;\n}\nfn fill(dst: *Pair) {\n    let local = 42i32;\n    copy(dst, local.ref);\n}\npub fn main() -> i32 {\n    let n = 0i32;\n    var out = Pair { p: n.ref, value: n }\n    fill(out.ref);\n    out.value\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::private_pointer_writes_distinguish_data_from_captures::private_capture",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Pair { p: *i32, value: i32 }\nfn copy(dst: *Pair, src: *i32) {\n    dst.p.* = src;\n}\nfn fill(dst: *Pair) {\n    let local = 42i32;\n    copy(dst, local.ref);\n}\npub fn main() -> i32 {\n    let n = 0i32;\n    var out = Pair { p: n.ref, value: n }\n    fill(out.ref);\n    out.value\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::reacquiring_a_guard_does_not_revive_prior_views::renewed_guard",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.sync.{Condvar, Mutex}\nfn inspect(m: *Mutex<i32>, c: *Condvar) -> i32 {\n    let guard = m.lock();\n    let renewed = c.wait_while(guard, |x| false);\n    renewed.as_ptr().*\n}\npub fn main() -> i32 {\n    let m = Mutex<i32>.new(42i32);\n    let c = Condvar.new();\n    inspect(m.ref, c.ref)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::reacquiring_a_guard_does_not_revive_prior_views::expired_guard_view",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.{Condvar, Mutex}\nfn inspect(m: *Mutex<i32>, c: *Condvar) -> i32 {\n    let guard = m.lock();\n    let old = guard.as_ptr(); let renewed = c.wait_while(guard, |x| false);\n    old.*\n}\npub fn main() -> i32 {\n    let m = Mutex<i32>.new(42i32);\n    let c = Condvar.new();\n    inspect(m.ref, c.ref)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

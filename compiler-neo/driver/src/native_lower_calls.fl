@@ -1,0 +1,2246 @@
+{-
+    `luna_driver.native_lower_calls` — Monomorphized direct/indirect/dynamic call
+    lowering (with `arg.parameter` reordering, by-reference passing, and `quote`
+    environment delivery), unified `SCALAR`/`PAIR16`/`SRET` return ABI, full
+    error-row (`err_wrap` / `err_elim` / `catch_arms`) lowering, OSDC algebraic
+    effect (`handle_scope` / `eff_request` / `eff_resume` / `eff_stack_pool`),
+    monomorphized cleanup/drop with deliveries, and runtime contract-check lowering.
+
+    Invariants:
+    - Error-row ops (`err_wrap`/`err_elim`) and algebraic effect ops (`handle_scope`/
+      `eff_request`/`eff_resume`) remain strictly disjoint opcodes and ABIs.
+    - Capturing/async `eff_request` increments `osdc_suspend_count` and targets
+      `flurry_ctx_switch` for Proposal 0004 static call-closure truncation.
+-}
+use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
+use luna_body_ir.{DecisionIdx, PatId, RawPatOp}
+use luna_flow_ir.{
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowAtomicOp,
+    FlowAtomicOrdering,
+    FlowCmpKind,
+    FlowIntBinOp,
+    FlowNodeFlags,
+    FlowRegionId,
+    FlowValId,
+    OverflowMode,
+    StateChainId,
+    verify_flow_graph,
+}
+use luna_iir.{
+    Call,
+    Catch,
+    Check,
+    Cleanup,
+    DropSite,
+    DynamicCall,
+    DynamicCast,
+    EffectRequest,
+    EffectSlot,
+    ErrorTransfer,
+    Handler,
+    IirInstId,
+    IirUnit,
+    Indirect,
+    Invocation,
+    StackPoolScope,
+    Switch,
+    TemporaryDrop,
+}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeId}
+use native_lower.{
+    ActiveEffectScope,
+    FlowLowerer,
+    SyntheticFlowUnit,
+    align_up_8_u32,
+    error_row_err_max_payload_bytes,
+    error_row_tag_for,
+    error_rows_same_tag_map,
+    flow_value_size_bytes,
+    intern_driver_sym,
+    is_void_or_unit_term,
+    layout_field_byte_offset,
+    layout_member_term,
+    layout_type_align_bytes,
+    nominal_decl_for_term,
+    region_ends_with_exit,
+    ret_abi_for_term,
+    unwrap_effect_term,
+    width_hint_for_term,
+}
+use requests.DriverErr;
+use std.prelude.*;
+
+const OSDC_CTX_BYTES: u32 = 64u32;
+const OSDC_CTX_POOL_OFF: i32 = 16i32;
+const OSDC_CTX_STATE_FLAGS_OFF: i32 = 24i32;
+const OSDC_CTX_EVIDENCE_HEAD_OFF: i32 = 48i32;
+
+const OSDC_EV_BYTES: u32 = 48u32;
+const OSDC_EV_NEXT_OFF: i32 = 0i32;
+const OSDC_EV_KEY_OFF: i32 = 8i32;
+const OSDC_EV_ENTRY_OFF: i32 = 16i32;
+const OSDC_EV_ENV_OFF: i32 = 24i32;
+const OSDC_EV_PREV_OFF: i32 = 32i32;
+const OSDC_EV_OWNER_OFF: i32 = 40i32;
+
+const OSDC_POOL_VTABLE_BYTES: u32 = 24u32;
+const OSDC_POOL_ACQUIRE_OFF: i32 = 0i32;
+const OSDC_POOL_RELEASE_OFF: i32 = 8i32;
+const OSDC_POOL_OWNER_OFF: i32 = 16i32;
+
+const OSDC_CANCEL_MASK: u32 = 2u32;
+const OSDC_KEEP_NON_CANCEL: u32 = u32.MAX - OSDC_CANCEL_MASK;
+
+pure fn effect_op_key(operation_raw: u32, op_args: u32) -> u64 =
+    (operation_raw'bitvec ++ op_args'bitvec).as(u64);
+
+fn type_may_contain_continuation(pool: *SemanticPool, term: TermId) -> bool {
+    let eff = unwrap_effect_term(pool, term);
+    return true while eff == TermId.ty_continuation;
+    return false while is_void_or_unit_term(eff)
+        or eff == TermId.ty_bool
+        or eff == TermId.ty_char
+        or eff == TermId.ty_str
+        or eff == TermId.ty_i8
+        or eff == TermId.ty_i16
+        or eff == TermId.ty_i32
+        or eff == TermId.ty_i64
+        or eff == TermId.ty_i128
+        or eff == TermId.ty_isize
+        or eff == TermId.ty_u8
+        or eff == TermId.ty_u16
+        or eff == TermId.ty_u32
+        or eff == TermId.ty_u64
+        or eff == TermId.ty_u128
+        or eff == TermId.ty_usize
+        or eff == TermId.ty_f32
+        or eff == TermId.ty_f64;
+    let tag = pool.tag_of(eff);
+    not (tag == RawTermTag.primitive_bitvec or tag == RawTermTag.pointer)
+}
+
+fn pattern_binds_local(u: *IirUnit, pat: PatId, depth: u32) -> bool {
+    return false while depth >= 64u32;
+    let op? = u.pattern_op(pat) else { return false; }
+    return true while op == RawPatOp.binding;
+    return false while op == RawPatOp.wild or op == RawPatOp.unit;
+    if op == RawPatOp.observe {
+        let raw? = u.pattern_data(pat) else { return false; }
+        let child? = PatId.new(raw'bitvec[32..64].as(u32)) else { return false; }
+        return pattern_binds_local(u, child, depth + 1u32);
+    }
+    false
+}
+
+impl:calls FlowLowerer {
+    fn lower_invocation_args(
+        *self,
+        rid: FlowRegionId,
+        inv: Invocation,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr Vec<FlowValId> {
+        let u = self.unit.*;
+        let n_ord = inv.arguments.len();
+        let n_env = inv.environments.len();
+        let unit_v = self.emit_const_unit(rid, span);
+        var values = Vec<FlowValId>.with_capacity(n_ord + n_env);
+        for _ in 0usize..n_ord {
+            values.push(unit_v);
+        }
+        for i in 0usize..n_ord {
+            let arg = u.argument(inv, i).ok_or(DriverErr.CompilationFailed)!;
+            let val = if arg.passing == .value {
+                self.lower_inst(rid, arg.value)!
+            } else {
+                self.lower_address_of(rid, arg.value, span, inst)!
+            }
+            let pidx = arg.parameter.as(usize);
+            return error DriverErr.CompilationFailed while pidx >= n_ord;
+            values.set(pidx, val);
+        }
+        for i in 0usize..n_env {
+            let env_inst = u.input(inv.environments, i).ok_or(DriverErr.CompilationFailed)!;
+            values.push(self.lower_inst(rid, env_inst)!);
+        }
+        values
+    }
+
+    fn lower_call_direct(
+        *self,
+        rid: FlowRegionId,
+        c: Call,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let u = self.unit.*;
+        let pool = self.fc.*.pool;
+        var args = if u.direct_call(c) is inv? do {
+            self.lower_invocation_args(rid, inv, span, inst)!
+        } else {
+            var flat = Vec<FlowValId>.with_capacity(c.arguments.len());
+            for k in 0usize..c.arguments.len() {
+                let child = u.input(c.arguments, k).ok_or(DriverErr.CompilationFailed)!;
+                flat.push(self.lower_inst(rid, child)!);
+            }
+            flat
+        }
+        if pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
+            let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+            args.push(ctx);
+        } else if self.unit_syms.*.callee_takes_ctx(u.callee_for(inst), c.target) {
+            let ctx = if self.active_ctx.* is cur? do {
+                cur
+            } else {
+                self.emit_const_int(rid, self.ty_u64.*, 0u64, span)
+            }
+            args.push(ctx);
+        }
+        let val_ty = TypeId.from_term(pool, unwrap_effect_term(pool, ty.term())).unwrap_or(ty);
+        let callee_sym = self.lookup_inst_callee_symbol(inst, c.target);
+        self.emit_apply_direct(rid, callee_sym, val_ty, args.as_slice(), span, inst)
+    }
+
+    fn lower_call_indirect(
+        *self,
+        rid: FlowRegionId,
+        ind: Indirect,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        self.call_facts.has_indirect_call.* = true;
+        let u = self.unit.*;
+        let pool = self.fc.*.pool;
+        let callee_v = self.lower_inst(rid, ind.callee)!;
+        let call_args = if u.indirect_call(ind) is inv? do {
+            self.lower_invocation_args(rid, inv, span, inst)!
+        } else {
+            var flat = Vec<FlowValId>.with_capacity(ind.arguments.len());
+            for k in 0usize..ind.arguments.len() {
+                let child = u.input(ind.arguments, k).ok_or(DriverErr.CompilationFailed)!;
+                flat.push(self.lower_inst(rid, child)!);
+            }
+            flat
+        }
+        let val_term = unwrap_effect_term(pool, ty.term());
+        let val_ty = TypeId.from_term(pool, val_term).unwrap_or(ty);
+        let (ret_abi, ret_bytes) = ret_abi_for_term(pool, self.layouts.*, val_term);
+        let is_eff = pool.tag_of(ty.term()) == RawTermTag.effect_qualified;
+        var vin = Vec<FlowValId>.with_capacity(3usize + call_args.len());
+        vin.push(callee_v);
+        if ret_abi == FLOW_RET_ABI_SRET {
+            let sret_slot = self.alloc_root_stack_slot(ret_bytes, span);
+            vin.push(sret_slot);
+        }
+        for i in 0usize..call_args.len() {
+            vin.push(call_args.get(i).unwrap());
+        }
+        if is_eff {
+            let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+            vin.push(ctx);
+        }
+        let st = [self.state_plan.io_chain.*];
+        let single_ty = [val_ty];
+        let vout = if is_void_or_unit_term(val_term) { Slice<TypeId>.empty() } else { single_ty.as_slice() }
+        let aux = [ret_abi];
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .apply_indirect,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    val_ty,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    vout,
+                    st.as_slice(),
+                    aux.as_slice(),
+                    span,
+                    inst,
+                );
+        fv
+    }
+
+    fn lower_dyn_call(
+        *self,
+        rid: FlowRegionId,
+        dc: DynamicCall,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        self.call_facts.has_dyn_call.* = true;
+        let u = self.unit.*;
+        let pool = self.fc.*.pool;
+        var vin = Vec<FlowValId>.with_capacity(dc.arguments.len() + 1usize);
+        for k in 0usize..dc.arguments.len() {
+            let child = u.input(dc.arguments, k).ok_or(DriverErr.CompilationFailed)!;
+            vin.push(self.lower_inst(rid, child)!);
+        }
+        if pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
+            let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+            vin.push(ctx);
+        }
+        let val_term = unwrap_effect_term(pool, ty.term());
+        let val_ty = TypeId.from_term(pool, val_term).unwrap_or(ty);
+        let st = [self.state_plan.io_chain.*];
+        let single_ty = [val_ty];
+        let vout = if is_void_or_unit_term(val_term) { Slice<TypeId>.empty() } else { single_ty.as_slice() }
+        let aux = [dc.slot, dc.member.raw_u32()];
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .apply_dyn,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    val_ty,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    vout,
+                    st.as_slice(),
+                    aux.as_slice(),
+                    span,
+                    inst,
+                );
+        fv
+    }
+
+    fn lower_dyn_cast(
+        *self,
+        rid: FlowRegionId,
+        dc: DynamicCast,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let u = self.unit.*;
+        var vin = Vec<FlowValId>.with_capacity(dc.arguments.len());
+        for k in 0usize..dc.arguments.len() {
+            let child = u.input(dc.arguments, k).ok_or(DriverErr.CompilationFailed)!;
+            vin.push(self.lower_inst(rid, child)!);
+        }
+        let aux = [dc.iface.raw_u32(), dc.selected.raw_u32()];
+        self.emit_pure_packet(rid, .dyn_cast, ty, vin.as_slice(), aux.as_slice(), span, inst)
+    }
+
+    fn emit_err_wrap_node(
+        *self,
+        rid: FlowRegionId,
+        payload_opt: ?FlowValId,
+        tag_u32: u32,
+        payload_w: u32,
+        ty: TypeId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let vout = [ty];
+        let aux = [tag_u32, payload_w];
+        let st = [self.state_plan.fallback_mem_chain()];
+        if payload_opt is pv? do {
+            let vin = [pv];
+            let (_, fv) =
+                self
+                    .emit_packet(
+                        rid,
+                        .err_wrap,
+                        FlowNodeFlags.STATEFUL_PACKET,
+                        ty,
+                        vin.as_slice(),
+                        st.as_slice(),
+                        vout.as_slice(),
+                        st.as_slice(),
+                        aux.as_slice(),
+                        span,
+                        origin,
+                    );
+            return fv;
+        }
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .err_wrap,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    ty,
+                    Slice<FlowValId>.empty(),
+                    st.as_slice(),
+                    vout.as_slice(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                    span,
+                    origin,
+                );
+        fv
+    }
+
+    -- Retag an error-slot value from `src_row` to `dst_row` (preserving payload bytes and mapping
+    -- every error label index by `TermId` identity).
+    fn emit_retag_error_slot(
+        *self,
+        rid: FlowRegionId,
+        src_slot: FlowValId,
+        src_row: TermId,
+        dst_row: TermId,
+        include_ok: bool,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !DriverErr FlowValId {
+        let pool = self.fc.*.pool;
+        let dst_sz = flow_value_size_bytes(pool, self.layouts.*, dst_row);
+        let out_slot = self.alloc_root_stack_slot(dst_sz, span);
+        let src_tag = self.emit_mem_load(rid, src_slot, 0i32, self.ty_u64.*, false, span, origin);
+
+        let n_src = pool.extra_slice(src_row).len_usize();
+        var arm_rids = Vec<FlowRegionId>.new();
+        var sw_aux = Vec<u32>.new();
+        sw_aux.push(0u32);
+        sw_aux.push(0u32);
+        var n_cases = 0u32;
+
+        if include_ok {
+            let ok_rid = self.alloc_child_region(rid, .gamma);
+            let zero = self.emit_const_int(ok_rid, self.ty_u64.*, 0u64, span);
+            self.emit_mem_store(ok_rid, out_slot, zero, self.ty_u64.*, 0i32, false, span, origin);
+            if pool.extra_word(src_row, 0usize) is ok_raw? do {
+                if TermId.from_raw(ok_raw) is ok_term? do {
+                    let ok_ty = TypeId.from_term(pool, ok_term).unwrap_or(self.ty_u64.*);
+                    let ok_val = self.emit_mem_load(ok_rid, src_slot, 8i32, ok_ty, false, span, origin);
+                    self.emit_mem_store(ok_rid, out_slot, ok_val, ok_ty, 8i32, false, span, origin);
+                }
+            }
+            arm_rids.push(ok_rid);
+            sw_aux.push(0u32);
+            sw_aux.push(ok_rid.raw_u32());
+            n_cases += 1u32;
+        }
+
+        for i in 2usize..n_src {
+            let raw? = pool.extra_word(src_row, i) else { continue; }
+            let err_term? = TermId.from_raw(raw) else { continue; }
+            let dst_tag? = error_row_tag_for(pool, dst_row, err_term) else { continue; }
+            let arm_rid = self.alloc_child_region(rid, .gamma);
+            let dt = self.emit_const_int(arm_rid, self.ty_u64.*, dst_tag.as(u64), span);
+            self.emit_mem_store(arm_rid, out_slot, dt, self.ty_u64.*, 0i32, false, span, origin);
+            let err_ty = TypeId.from_term(pool, err_term).unwrap_or(self.ty_u64.*);
+            let err_val = self.emit_mem_load(arm_rid, src_slot, 8i32, err_ty, false, span, origin);
+            self.emit_mem_store(arm_rid, out_slot, err_val, err_ty, 8i32, false, span, origin);
+            arm_rids.push(arm_rid);
+            sw_aux.push((i - 1usize).as(u32));
+            sw_aux.push(arm_rid.raw_u32());
+            n_cases += 1u32;
+        }
+
+        let def_rid = self.alloc_child_region(rid, .gamma);
+        self.emit_runtime_trap(def_rid, span, origin);
+        arm_rids.push(def_rid);
+        sw_aux.set(0usize, n_cases);
+        sw_aux.set(1usize, def_rid.raw_u32());
+
+        let vin = [src_tag];
+        let _ =
+            self
+                .emit_structured_control(
+                    rid,
+                    .gamma_switch,
+                    FlowNodeFlags.PURE_PACKET,
+                    vin.as_slice(),
+                    arm_rids.as_slice(),
+                    sw_aux.as_slice(),
+                    true,
+                    span,
+                    origin,
+                )!;
+        out_slot
+    }
+
+    fn lower_error_wrap(
+        *self,
+        rid: FlowRegionId,
+        ew: ErrorTransfer,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        -- `err_wrap`: 16B+ `{[+0]=u64 tag (0=Ok, >=1=Err), [+8]=payload}`, `aux = [tag_u32, payload_w]`.
+        let pool = self.fc.*.pool;
+        let src = self.lower_inst(rid, ew.source)!;
+        let src_term = self.unit.*.ty_of(ew.source).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+        let dst_term = ty.term();
+        ew.kind match {
+            .error_check => {
+                let tag_v = self.emit_mem_load(rid, src, 0i32, self.ty_u64.*, false, span, inst);
+                let zero_v = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                return self.emit_scalar_cmp(rid, FlowCmpKind.ne, ty, tag_v, zero_v, span, inst);
+            },
+            .error_payload => return self.emit_mem_load(rid, src, 8i32, ty, false, span, inst),
+            .error_coerce if ew.conversion != 0u32 => {
+                if dst_term == src_term or error_rows_same_tag_map(pool, src_term, dst_term) {
+                    return src;
+                }
+                return self.emit_retag_error_slot(rid, src, src_term, dst_term, true, span, inst);
+            },
+            _ => {},
+        }
+        let tag_u32 = if ew.kind == .error_new {
+            error_row_tag_for(pool, dst_term, src_term).unwrap_or(1u32 + ew.conversion)
+        } else {
+            0u32
+        }
+        let payload_w = width_hint_for_term(pool, self.layouts.*, src_term);
+        let p_opt: ?FlowValId = if payload_w == 0u32 { null } else { src }
+        self.emit_err_wrap_node(rid, p_opt, tag_u32, payload_w, ty, span, inst)
+    }
+
+    fn emit_propagate_error_exit(
+        *self,
+        rid: FlowRegionId,
+        err_slot: FlowValId,
+        src_row: TermId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !DriverErr void {
+        let pool = self.fc.*.pool;
+        let target_row = self.fn_ret_term.*;
+        let same_row = error_rows_same_tag_map(pool, src_row, target_row);
+        let out_slot = if same_row {
+            err_slot
+        } else {
+            self.emit_retag_error_slot(rid, err_slot, src_row, target_row, false, span, origin)!
+        }
+        let copy_row = if same_row { src_row } else { target_row }
+        let err_max = error_row_err_max_payload_bytes(pool, self.layouts.*, copy_row);
+        self.emit_restore_all_effect_scopes(rid, span, origin);
+        if self.fn_ret_abi.* == FLOW_RET_ABI_SRET {
+            if self.sret_arg.* is sret_ptr? do {
+                let copy_len = (8u32 + align_up_8_u32(err_max)).min(self.fn_ret_bytes.*).max(16u32);
+                let vin = [out_slot, sret_ptr];
+                let aux = [FLOW_RET_ABI_SRET, copy_len];
+                let st = [self.state_plan.fallback_mem_chain()];
+                let _ =
+                    self
+                        .emit_packet(
+                            rid,
+                            .early_exit,
+                            FlowNodeFlags.STATEFUL_PACKET,
+                            self.fn_ret_ty.*,
+                            vin.as_slice(),
+                            st.as_slice(),
+                            Slice<TypeId>.empty(),
+                            st.as_slice(),
+                            aux.as_slice(),
+                            span,
+                            origin,
+                        );
+                return;
+            }
+        }
+        self.emit_early_exit(rid, .ret_val, out_slot, self.fn_ret_ty.*, span, origin);
+    }
+
+    fn bind_catch_error_pat(
+        *self,
+        rid: FlowRegionId,
+        pat_raw: u32,
+        err_slot: FlowValId,
+        src_row: TermId,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) {
+        let pat? = PatId.new(pat_raw) else { return; }
+        let op? = self.unit.*.pattern_op(pat) else { return; }
+        return while op == RawPatOp.wild;
+        return while op != RawPatOp.binding;
+        let data = self.unit.*.pattern_data(pat).unwrap_or(0u64);
+        let lidx = data'bitvec[0..32].as(u32).as(usize);
+        let row_ty = TypeId.from_term(self.fc.*.pool, src_row).unwrap_or(self.ty_u64.*);
+        self.bind_local_val(rid, lidx, err_slot, row_ty, span, origin);
+    }
+
+    fn lower_catch_region(
+        *self,
+        crid: FlowRegionId,
+        err_slot: FlowValId,
+        src_row: TermId,
+        ec: Catch,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr void {
+        let u = self.unit.*;
+        let pool = self.fc.*.pool;
+        let produces_val = not is_void_or_unit_term(ty.term());
+
+        -- Simple fallback for synthetic tests without full `ec.patterns` header.
+        if ec.patterns.len < 4u32 {
+            let catch_target = if not ec.handlers.is_empty() {
+                u.input(ec.handlers, 0usize).unwrap_or(ec.checked)
+            } else {
+                ec.checked
+            }
+            let cv = self.lower_inst(crid, catch_target)!;
+            if produces_val {
+                let cv_arr = [cv];
+                self.set_region_results(crid, cv_arr.as_slice())!;
+            }
+            return;
+        }
+
+        let base = ec.patterns.start_usize();
+        let before = self.unit.*.extra_slice().get(base + 1usize).unwrap_or(u32.MAX);
+        let after = self.unit.*.extra_slice().get(base + 2usize).unwrap_or(u32.MAX);
+        let count = self.unit.*.extra_slice().get(base + 3usize).unwrap_or(0u32);
+
+        -- Fast zero-slot path for single catch-all suffix (`! { _ => ... }` / `! { e => ... }`).
+        if count == 0u32 and before == u32.MAX and after != u32.MAX {
+            self.bind_catch_error_pat(crid, after, err_slot, src_row, span, inst);
+            if not ec.handlers.is_empty() {
+                let last_inst =
+                    u.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(DriverErr.CompilationFailed)!;
+                let av = self.lower_inst(crid, last_inst)!;
+                if produces_val {
+                    let av_arr = [av];
+                    self.set_region_results(crid, av_arr.as_slice())!;
+                }
+            }
+            return;
+        }
+
+        -- Allocate catch-local merge/handled slots inside `crid` (not `root_rid`) so outer-region
+        -- mem2reg never kills slots whose only accesses live inside this `err_elim` catch region.
+        let merge_slot: ?FlowValId = if produces_val {
+            self.alloc_region_stack_slot(crid, flow_value_size_bytes(pool, self.layouts.*, ty.term()), span)
+        } else {
+            null
+        }
+        let handled_slot = self.alloc_region_stack_slot(crid, 8u32, span);
+        let zero_v = self.emit_const_int(crid, self.ty_bool.*, 0u64, span);
+        self.emit_mem_store(crid, handled_slot, zero_v, self.ty_u64.*, 0i32, false, span, inst);
+
+        if before != u32.MAX {
+            self.bind_catch_error_pat(crid, before, err_slot, src_row, span, inst);
+            if u.input(ec.handlers, 0usize) is prefix_inst? do {
+                let pv = self.lower_inst(crid, prefix_inst)!;
+                if merge_slot is slot? do {
+                    let pty = u.ty_of(prefix_inst).unwrap_or(ty);
+                    if not is_void_or_unit_term(pty.term()) {
+                        self.emit_mem_store(crid, slot, pv, pty, 0i32, false, span, prefix_inst);
+                    }
+                }
+            }
+        }
+
+        if count > 0u32 {
+            let tag_v = self.emit_mem_load(crid, err_slot, 0i32, self.ty_u64.*, false, span, inst);
+            var arm_rids = Vec<FlowRegionId>.with_capacity(count.as(usize) + 1usize);
+            var sw_aux = Vec<u32>.with_capacity(2usize + count.as(usize) * 2usize);
+            sw_aux.push(0u32);
+            sw_aux.push(0u32);
+            var n_cases = 0u32;
+            var cursor = base + 4usize;
+
+            for _ in 0u32..count {
+                break while cursor + 3usize > ec.patterns.end_usize();
+                let payload_raw = self.unit.*.extra_slice().get(cursor).unwrap_or(0u32);
+                let dlen = self.unit.*.extra_slice().get(cursor + 2usize).unwrap_or(0u32);
+                cursor += 3usize;
+                let payload_term? = TermId.from_raw(payload_raw) else {
+                    cursor += dlen.as(usize);
+                    continue;
+                }
+                let tag_idx? = error_row_tag_for(pool, src_row, payload_term) else {
+                    cursor += dlen.as(usize);
+                    continue;
+                }
+                let arm_rid = self.alloc_child_region(crid, .gamma);
+                if dlen != 0u32 and cursor + dlen.as(usize) <= ec.patterns.end_usize() {
+                    let payload_ty = TypeId.from_term(pool, payload_term).unwrap_or(self.ty_u64.*);
+                    let inner = self.emit_mem_load(arm_rid, err_slot, 8i32, payload_ty, false, span, inst);
+                    let range = ExtraSlice.new(cursor.as(u32), dlen).unwrap();
+                    let ops = u.operands(inst).ok_or(DriverErr.CompilationFailed)!;
+                    let tree = Switch {
+                        scrutinee: ec.source,
+                        root: self.unit.*.extra_slice().get(cursor).unwrap_or(0u32),
+                        decisions: range,
+                        branches: ops.inputs,
+                    }
+                    let root_dec = DecisionIdx.new(tree.root.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+                    self
+                        .lower_decision(
+                            arm_rid,
+                            tree,
+                            root_dec,
+                            inner,
+                            payload_term,
+                            merge_slot,
+                            handled_slot,
+                            span,
+                            inst,
+                        )!;
+                    cursor = range.end_usize();
+                }
+                arm_rids.push(arm_rid);
+                sw_aux.push(tag_idx);
+                sw_aux.push(arm_rid.raw_u32());
+                n_cases += 1u32;
+            }
+
+            let miss_rid = self.alloc_child_region(crid, .gamma);
+            arm_rids.push(miss_rid);
+            sw_aux.set(0usize, n_cases);
+            sw_aux.set(1usize, miss_rid.raw_u32());
+
+            let vin = [tag_v];
+            let _ =
+                self
+                    .emit_structured_control(
+                        crid,
+                        .gamma_switch,
+                        FlowNodeFlags.PURE_PACKET,
+                        vin.as_slice(),
+                        arm_rids.as_slice(),
+                        sw_aux.as_slice(),
+                        true,
+                        span,
+                        inst,
+                    )!;
+        }
+
+        -- Run suffix/default catch arm (or propagate/trap) only when no typed arm matched!
+        let handled_now = self.emit_mem_load(crid, handled_slot, 0i32, self.ty_u64.*, false, span, inst);
+        let done_rid = self.alloc_child_region(crid, .gamma);
+        let fallback_rid = self.alloc_child_region(crid, .gamma);
+        if after != u32.MAX {
+            self.bind_catch_error_pat(fallback_rid, after, err_slot, src_row, span, inst);
+            if not ec.handlers.is_empty() {
+                let last_inst =
+                    u.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(DriverErr.CompilationFailed)!;
+                let av = self.lower_inst(fallback_rid, last_inst)!;
+                if merge_slot is slot? do {
+                    self.emit_mem_store(fallback_rid, slot, av, ty, 0i32, false, span, last_inst);
+                }
+            }
+        } else if pool.tag_of(self.fn_ret_term.*) == RawTermTag.error_qualified {
+            self.emit_propagate_error_exit(fallback_rid, err_slot, src_row, span, inst)!;
+        } else {
+            self.emit_runtime_trap(fallback_rid, span, inst);
+        }
+        let _ = self.emit_gamma_branch(crid, handled_now, done_rid, fallback_rid, true, span, inst)!;
+
+        if merge_slot is slot? do {
+            let final_v = self.emit_mem_load(crid, slot, 0i32, ty, false, span, inst);
+            let res_arr = [final_v];
+            self.set_region_results(crid, res_arr.as_slice())!;
+        }
+    }
+
+    fn lower_error_elim(
+        *self,
+        rid: FlowRegionId,
+        ec: Catch,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        -- `err_elim`: `val_in = [err_slot_ptr, sret_ptr?]`, `aux = [propagates, catch_rid_or_0, ok_w, ret_abi]`.
+        let pool = self.fc.*.pool;
+        let src = self.lower_inst(rid, ec.source)!;
+        let src_row = self.unit.*.ty_of(ec.source).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+        let ok_w = width_hint_for_term(pool, self.layouts.*, ty.term());
+
+        let single_ty = [ty];
+        let vout = if is_void_or_unit_term(ty.term()) {
+            Slice<TypeId>.empty()
+        } else {
+            single_ty.as_slice()
+        }
+        let pair = self.control_state_chains();
+        let ch = pair.chains;
+        let ch_all = ch.as_slice();
+        let st_slice = ch_all.slice(0usize, pair.count).unwrap();
+
+        if ec.propagates {
+            let same_tags = error_rows_same_tag_map(pool, src_row, self.fn_ret_term.*);
+            let err_max = error_row_err_max_payload_bytes(pool, self.layouts.*, src_row);
+            let can_fast_prop =
+                same_tags
+                    and self.effect_scopes.is_empty()
+                    and ((self.fn_ret_abi.* == FLOW_RET_ABI_PAIR16 and (ok_w > 0u32 or err_max == 0u32))
+                        or (self.fn_ret_abi.* == FLOW_RET_ABI_SRET and ok_w >= err_max));
+
+            if can_fast_prop {
+                let aux = [1u32, 0u32, ok_w, self.fn_ret_abi.*];
+                if self.fn_ret_abi.* == FLOW_RET_ABI_SRET {
+                    if self.sret_arg.* is sret_ptr? do {
+                        let vin2 = [src, sret_ptr];
+                        let (_, fv) =
+                            self
+                                .emit_packet(
+                                    rid,
+                                    .err_elim,
+                                    FlowNodeFlags.STATEFUL_PACKET,
+                                    ty,
+                                    vin2.as_slice(),
+                                    st_slice,
+                                    vout,
+                                    st_slice,
+                                    aux.as_slice(),
+                                    span,
+                                    inst,
+                                );
+                        return fv;
+                    }
+                }
+                let vin = [src];
+                let (_, fv) =
+                    self
+                        .emit_packet(
+                            rid,
+                            .err_elim,
+                            FlowNodeFlags.STATEFUL_PACKET,
+                            ty,
+                            vin.as_slice(),
+                            st_slice,
+                            vout,
+                            st_slice,
+                            aux.as_slice(),
+                            span,
+                            inst,
+                        );
+                return fv;
+            }
+
+            -- Propagate via `catch_rid(err_slot_ptr)` so tag remapping, `void`-ok + `AllocErr`
+            -- payload, and `PAIR16` -> `SRET` propagation copy exact error bytes.
+            let crid = self.alloc_child_region(rid, .gamma);
+            let err_arg = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            self.set_region_args(crid, [err_arg].as_slice())!;
+            self.emit_propagate_error_exit(crid, err_arg, src_row, span, inst)!;
+            let vin = [src];
+            let aux = [0u32, crid.raw_u32(), ok_w, self.fn_ret_abi.*];
+            let (enid, fv) =
+                self
+                    .emit_packet(
+                        rid,
+                        .err_elim,
+                        FlowNodeFlags.STATEFUL_PACKET,
+                        ty,
+                        vin.as_slice(),
+                        st_slice,
+                        vout,
+                        st_slice,
+                        aux.as_slice(),
+                        span,
+                        inst,
+                    );
+            self.set_region_owner(crid, enid)!;
+            return fv;
+        }
+
+        let crid = self.alloc_child_region(rid, .gamma);
+        let err_arg = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        self.set_region_args(crid, [err_arg].as_slice())!;
+        self.lower_catch_region(crid, err_arg, src_row, ec, ty, span, inst)!;
+
+        let vin = [src];
+        let aux = [0u32, crid.raw_u32(), ok_w, self.fn_ret_abi.*];
+        let (enid, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .err_elim,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    ty,
+                    vin.as_slice(),
+                    st_slice,
+                    vout,
+                    st_slice,
+                    aux.as_slice(),
+                    span,
+                    inst,
+                );
+        self.set_region_owner(crid, enid)!;
+        fv
+    }
+
+    fn mark_uses_effect_rt(*self, capturing: bool) {
+        if self.effect_synth.* is synth? do {
+            synth.uses_effect_rt.* = true;
+            if capturing {
+                synth.uses_capturing_rt.* = true;
+            }
+        }
+    }
+
+    fn emit_apply_indirect_raw(
+        *self,
+        rid: FlowRegionId,
+        fn_ptr: FlowValId,
+        args: Slice<FlowValId>,
+        ret_ty: TypeId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        self.call_facts.has_indirect_call.* = true;
+        var vin = Vec<FlowValId>.with_capacity(1usize + args.len());
+        vin.push(fn_ptr);
+        for i in 0usize..args.len() {
+            vin.push(args[i].*);
+        }
+        let st = [self.state_plan.io_chain.*];
+        let single_ty = [ret_ty];
+        let vout = if is_void_or_unit_term(ret_ty.term()) {
+            Slice<TypeId>.empty()
+        } else {
+            single_ty.as_slice()
+        }
+        let aux = [FLOW_RET_ABI_SCALAR];
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .apply_indirect,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    ret_ty,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    vout,
+                    st.as_slice(),
+                    aux.as_slice(),
+                    span,
+                    origin,
+                );
+        fv
+    }
+
+    fn emit_store_to_out_ptr(
+        *self,
+        rid: FlowRegionId,
+        out_ptr: FlowValId,
+        val: FlowValId,
+        val_ty: TypeId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !DriverErr void {
+        let pool = self.fc.*.pool;
+        let sz = flow_value_size_bytes(pool, self.layouts.*, val_ty.term());
+        return while sz == 0u32;
+        if sz <= 8u32 {
+            self.emit_mem_store(rid, out_ptr, val, val_ty, 0i32, false, span, origin);
+            return;
+        }
+        let mc_sym = intern_driver_sym(self.fc.*, "flurry_memcpy")!;
+        let len_v = self.emit_const_int(rid, self.ty_u64.*, sz.as(u64), span);
+        let cp_args = [out_ptr, val, len_v];
+        let _ = self.emit_apply_direct(rid, mc_sym, self.ty_unit.*, cp_args.as_slice(), span, origin);
+    }
+
+    fn emit_load_from_out_ptr(
+        *self,
+        rid: FlowRegionId,
+        out_ptr: FlowValId,
+        val_ty: TypeId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let pool = self.fc.*.pool;
+        let sz = flow_value_size_bytes(pool, self.layouts.*, val_ty.term());
+        return self.emit_const_unit(rid, span) while sz == 0u32;
+        return self.emit_mem_load(rid, out_ptr, 0i32, val_ty, false, span, origin) while sz <= 8u32;
+        out_ptr
+    }
+
+    -- Allocate a zeroed 64-byte root `TaskContext` directly on the caller's stack (zero TLS).
+    fn emit_root_task_context(
+        *self,
+        rid: FlowRegionId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let ctx_slot = self.alloc_root_stack_slot(OSDC_CTX_BYTES, span);
+        let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+        for w in 0u32..8u32 {
+            self
+                .emit_mem_store(
+                    rid,
+                    ctx_slot,
+                    zero,
+                    self.ty_u64.*,
+                    (w * 8u32).as(i32),
+                    false,
+                    span,
+                    origin,
+                );
+        }
+        ctx_slot
+    }
+
+    -- Pack pointers to every enclosing local stack slot into a contiguous `frame` pointer table
+    -- so synthetic `flurry_arm_N` and `flurry_body_N` thunks read and mutate parent locals directly.
+    fn emit_capture_frame(*self, rid: FlowRegionId, span: ItemRelSpan, origin: ?IirInstId) -> FlowValId {
+        let n_locals = self.local_slots.len();
+        let frame_bytes = (n_locals.max(1usize) * 8usize).as(u32);
+        let frame_slot = self.alloc_root_stack_slot(frame_bytes, span);
+        let pool = self.fc.*.pool;
+        let u = self.unit.*;
+        for i in 0usize..n_locals {
+            let lcore = u.locals.get(i).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
+            let lty = TypeId.from_term(pool, lcore).unwrap_or(self.ty_u64.*);
+            let lslot = self.ensure_local_slot(i, lty, span);
+            self
+                .emit_mem_store(
+                    rid,
+                    frame_slot,
+                    lslot,
+                    self.ty_u64.*,
+                    (i * 8usize).as(i32),
+                    false,
+                    span,
+                    origin,
+                );
+        }
+        frame_slot
+    }
+
+    fn emit_pack_effect_args(
+        *self,
+        rid: FlowRegionId,
+        er: EffectRequest,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let u = self.unit.*;
+        let pool = self.fc.*.pool;
+        let n_args = er.arguments.len();
+        let arr_slot = self.alloc_root_stack_slot((n_args.max(1usize) * 8usize).as(u32), span);
+        for i in 0usize..n_args {
+            let child = u.input(er.arguments, i).ok_or(DriverErr.CompilationFailed)!;
+            let val = self.lower_inst(rid, child)!;
+            let cty = u.ty_of(child).unwrap_or(self.ty_u64.*);
+            let csz = flow_value_size_bytes(pool, self.layouts.*, cty.term());
+            let cell_ptr = if csz == 0u32 {
+                self.alloc_root_stack_slot(8u32, span)
+            } else if csz <= 8u32 {
+                let s = self.alloc_root_stack_slot(8u32, span);
+                self.emit_mem_store(rid, s, val, cty, 0i32, false, span, origin);
+                s
+            } else {
+                val
+            }
+            self
+                .emit_mem_store(
+                    rid,
+                    arr_slot,
+                    cell_ptr,
+                    self.ty_u64.*,
+                    (i * 8usize).as(i32),
+                    false,
+                    span,
+                    origin,
+                );
+        }
+        arr_slot
+    }
+
+    -- Execute an arm thunk with `ctx.evidence_head` temporarily switched to outer `prev_ev`
+    -- (preserving active stack, cleanup chain, and stack pool).
+    fn emit_call_arm_with_outer_evidence(
+        *self,
+        rid: FlowRegionId,
+        entry_ptr: FlowValId,
+        env_ptr: FlowValId,
+        ctx_ptr: FlowValId,
+        args_ptr: FlowValId,
+        cont_cell_ptr: FlowValId,
+        out_ptr: FlowValId,
+        prev_ev: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        let saved =
+            self
+                .emit_mem_load(
+                    rid,
+                    ctx_ptr,
+                    OSDC_CTX_EVIDENCE_HEAD_OFF,
+                    self.ty_u64.*,
+                    false,
+                    span,
+                    origin,
+                );
+        self
+            .emit_mem_store(
+                rid,
+                ctx_ptr,
+                prev_ev,
+                self.ty_u64.*,
+                OSDC_CTX_EVIDENCE_HEAD_OFF,
+                false,
+                span,
+                origin,
+            );
+        let call_args = [env_ptr, ctx_ptr, args_ptr, cont_cell_ptr, out_ptr];
+        let _ =
+            self
+                .emit_apply_indirect_raw(
+                    rid,
+                    entry_ptr,
+                    call_args.as_slice(),
+                    self.ty_unit.*,
+                    span,
+                    origin,
+                );
+        self
+            .emit_mem_store(
+                rid,
+                ctx_ptr,
+                saved,
+                self.ty_u64.*,
+                OSDC_CTX_EVIDENCE_HEAD_OFF,
+                false,
+                span,
+                origin,
+            );
+    }
+
+    -- Synthesize a uniform 5-arg out-pointer handler arm thunk:
+    -- `fn flurry_arm_N(frame: *u8, ctx: *TaskContext, args: *u64, cont_cell: *u64, out_ptr: *u8) -> void`.
+    fn emit_arm_thunk(
+        *self,
+        h: Handler,
+        slot: EffectSlot,
+        arm_ret_ty: TypeId,
+        parent_n_locals: usize,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr SymId {
+        let serial = do {
+            let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+            synth.next_serial()
+        }
+        let name_str = std.fmt.format("flurry_arm_{}", serial);
+        let thunk_sym = intern_driver_sym(self.fc.*, name_str.as_str())!;
+
+        let arm_ret_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, arm_ret_ty.term());
+        let is_cap = slot.abi == .capturing or slot.abi == .async_request;
+
+        var child =
+            self.new_child_thunk(name_str.as_str(), thunk_sym, parent_n_locals, arm_ret_ty, arm_ret_bytes)!;
+        let crid = child.root_rid;
+        let frame_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        let ctx_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        let args_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        let cont_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        let out_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        let rargs = [frame_arg, ctx_arg, args_arg, cont_arg, out_arg];
+        child.ref.set_region_args(crid, rargs.as_slice())!;
+        let _ = child.ref.emit_const_unit(crid, span);
+
+        -- Recover parent local stack-slot pointers from `frame`.
+        for li in 0usize..parent_n_locals {
+            let lptr =
+                child
+                    .ref
+                    .emit_mem_load(crid, frame_arg, (li * 8usize).as(i32), child.ty_u64, false, span, null);
+            child.local_slots.set(li, lptr);
+        }
+        child.active_ctx = ctx_arg;
+        child.arm_out_ptr = out_arg;
+        if is_cap {
+            child.active_cont_cell = cont_arg;
+        }
+
+        let n_arms = slot.arms.len_usize() / 3usize;
+        let arm_ok_slot = child.ref.alloc_root_stack_slot(8u32, span);
+
+        for j in 0usize..n_arms {
+            let u = self.unit.*;
+            let row = u.handler_arm(h, slot, j).ok_or(DriverErr.CompilationFailed)!;
+            let one = child.ref.emit_const_int(crid, child.ty_bool, 1u64, span);
+            child.ref.emit_mem_store(crid, arm_ok_slot, one, child.ty_u64, 0i32, false, span, origin);
+
+            let pat_raw = u.pattern_data(row.pattern).ok_or(DriverErr.CompilationFailed)!;
+            let pat_op = u.pattern_op(row.pattern).ok_or(DriverErr.CompilationFailed)!;
+            return error DriverErr.CompilationFailed while pat_op != RawPatOp.tuple;
+            let p_count = pat_raw'bitvec[0..32].as(usize);
+            let p_start = pat_raw'bitvec[32..64].as(usize);
+            var ordinary = 0u32;
+            var binds_cont = false;
+
+            for pi in 0usize..p_count {
+                let fraw = self.unit.*.pattern_word(p_start + pi).ok_or(DriverErr.CompilationFailed)!;
+                let arg_pat = PatId.new(fraw).ok_or(DriverErr.CompilationFailed)!;
+                let term_raw =
+                    self
+                        .fc
+                        .*
+                        .pool
+                        .extra_word(slot.signature.core, 2usize + pi)
+                        .ok_or(DriverErr.CompilationFailed)!;
+                let term = TermId.from_raw(term_raw).ok_or(DriverErr.CompilationFailed)!;
+                if term == TermId.ty_continuation and is_cap {
+                    let k_val =
+                        child.ref.emit_mem_load(crid, cont_arg, 0i32, child.ty_u64, false, span, origin);
+                    child
+                        .ref
+                        .match_pattern_rec(
+                            crid,
+                            arg_pat,
+                            k_val,
+                            TermId.ty_continuation,
+                            arm_ok_slot,
+                            span,
+                            origin,
+                            0u32,
+                        )!;
+                    if pattern_binds_local(self.unit.*, arg_pat, 0u32) {
+                        binds_cont = true;
+                    }
+                    continue;
+                }
+                let elem_ty = TypeId.from_term(self.fc.*.pool, term).unwrap_or(child.ty_u64);
+                let cell_ptr =
+                    child
+                        .ref
+                        .emit_mem_load(
+                            crid,
+                            args_arg,
+                            (ordinary * 8u32).as(i32),
+                            child.ty_u64,
+                            false,
+                            span,
+                            origin,
+                        );
+                ordinary += 1u32;
+                let arg_val = child.ref.emit_load_from_out_ptr(crid, cell_ptr, elem_ty, span, origin);
+                child.ref.match_pattern_rec(crid, arg_pat, arg_val, term, arm_ok_slot, span, origin, 0u32)!;
+            }
+
+            if row.guard is g_inst? do {
+                let still_ok =
+                    child.ref.emit_mem_load(crid, arm_ok_slot, 0i32, child.ty_u64, false, span, origin);
+                let g_rid = child.ref.alloc_child_region(crid, .gamma);
+                let g_skip = child.ref.alloc_child_region(crid, .gamma);
+                let gv = child.ref.lower_inst(g_rid, g_inst)!;
+                child.ref.emit_mem_store(g_rid, arm_ok_slot, gv, child.ty_u64, 0i32, false, span, g_inst);
+                let _ = child.ref.emit_gamma_branch(crid, still_ok, g_rid, g_skip, true, span, g_inst)!;
+            }
+
+            let matched =
+                child.ref.emit_mem_load(crid, arm_ok_slot, 0i32, child.ty_u64, false, span, origin);
+            let hit_rid = child.ref.alloc_child_region(crid, .gamma);
+            let miss_rid = child.ref.alloc_child_region(crid, .gamma);
+
+            let body_val = child.ref.lower_inst(hit_rid, row.body)!;
+            if not region_ends_with_exit(child.ref, hit_rid) {
+                -- 3-state `cont_cell` protocol: if the arm returned normally (did NOT call `resume`)
+                -- and its pattern explicitly bound `k: Continuation`, transfer ownership (`*cont_cell = 1`)
+                -- AFTER `row.body` so `resume` still reads the live `ContFrame*` and escaping `k` is not aborted.
+                if
+                    is_cap
+                        and binds_cont
+                        and type_may_contain_continuation(self.fc.*.pool, arm_ret_ty.term())
+                {
+                    let owned_sentinel = child.ref.emit_const_int(hit_rid, child.ty_u64, 1u64, span);
+                    child
+                        .ref
+                        .emit_mem_store(
+                            hit_rid,
+                            cont_arg,
+                            owned_sentinel,
+                            child.ty_u64,
+                            0i32,
+                            false,
+                            span,
+                            origin,
+                        );
+                }
+                child.ref.emit_store_to_out_ptr(hit_rid, out_arg, body_val, arm_ret_ty, span, row.body)!;
+                child.ref.emit_early_exit(hit_rid, .ret_val, null, child.ty_unit, span, row.body);
+            }
+            let _ = child.ref.emit_gamma_branch(crid, matched, hit_rid, miss_rid, true, span, origin)!;
+        }
+
+        child.ref.emit_runtime_trap(crid, span, origin);
+        child.ref.flush_all_regions()!;
+        verify_flow_graph(child.graph.ref)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let synth_out? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+        synth_out
+            .synth_units
+            .push(
+                SyntheticFlowUnit {
+                    sym: thunk_sym,
+                    graph: child.graph,
+                    import_syms: child.import_syms,
+                    call_facts: child.call_facts,
+                    is_rt_helper: false,
+                },
+            );
+        thunk_sym
+    }
+
+    -- Synthesize a capturing computation thunk:
+    -- `fn flurry_body_N(frame: *u8, out_ptr: *u8, ctx: *TaskContext) -> void`.
+    fn emit_computation_thunk(
+        *self,
+        h: Handler,
+        out_ty: TypeId,
+        parent_n_locals: usize,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr SymId {
+        let serial = do {
+            let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+            synth.next_serial()
+        }
+        let name_str = std.fmt.format("flurry_body_{}", serial);
+        let thunk_sym = intern_driver_sym(self.fc.*, name_str.as_str())!;
+
+        let out_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, out_ty.term());
+
+        var child = self.new_child_thunk(name_str.as_str(), thunk_sym, parent_n_locals, out_ty, out_bytes)!;
+        let crid = child.root_rid;
+        let frame_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        let out_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        let ctx_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        let rargs = [frame_arg, out_arg, ctx_arg];
+        child.ref.set_region_args(crid, rargs.as_slice())!;
+        let _ = child.ref.emit_const_unit(crid, span);
+
+        for li in 0usize..parent_n_locals {
+            let lptr =
+                child
+                    .ref
+                    .emit_mem_load(crid, frame_arg, (li * 8usize).as(i32), child.ty_u64, false, span, null);
+            child.local_slots.set(li, lptr);
+        }
+        child.active_ctx = ctx_arg;
+        child.arm_out_ptr = out_arg;
+
+        let comp_val = child.ref.lower_inst(crid, h.computation)!;
+        if not region_ends_with_exit(child.ref, crid) {
+            child.ref.emit_store_to_out_ptr(crid, out_arg, comp_val, out_ty, span, h.computation)!;
+            child.ref.emit_early_exit(crid, .ret_val, null, child.ty_unit, span, h.computation);
+        }
+        child.ref.flush_all_regions()!;
+        verify_flow_graph(child.graph.ref)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let synth_out? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+        synth_out
+            .synth_units
+            .push(
+                SyntheticFlowUnit {
+                    sym: thunk_sym,
+                    graph: child.graph,
+                    import_syms: child.import_syms,
+                    call_facts: child.call_facts,
+                    is_rt_helper: false,
+                },
+            );
+        thunk_sym
+    }
+
+    -- Structured RVSDG OSDC capturing dispatcher (`theta_loop`) handling:
+    -- normal completion, arbitrarily deep `resume` chains, outer-handler forwarding,
+    -- escaping `Continuation` transfer (`*token == 1`), and early-return OSDCU cancellation (`flurry_cont_abort`).
+    fn emit_capture_dispatch(
+        *self,
+        rid: FlowRegionId,
+        h: Handler,
+        out_ty: TypeId,
+        ctx: FlowValId,
+        frame: FlowValId,
+        parent_n_locals: usize,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let pool = self.fc.*.pool;
+        let out_bytes = flow_value_size_bytes(pool, self.layouts.*, out_ty.term());
+        let body_sym = self.emit_computation_thunk(h, out_ty, parent_n_locals, span, origin)!;
+        let body_imp = self.intern_import(body_sym);
+        let body_addr = self.emit_inline(rid, .fn_addr, self.ty_u64.*, body_imp.as(u64), span, origin);
+
+        let slot = self.alloc_root_stack_slot(out_bytes.max(8u32), span);
+        let token_slot = self.alloc_root_stack_slot(8u32, span);
+        let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+        let out_len_v = self.emit_const_int(rid, self.ty_u64.*, out_bytes.as(u64), span);
+
+        let cap_start_sym = intern_driver_sym(self.fc.*, "flurry_cap_start")!;
+        let start_args = [body_addr, frame, slot, ctx, zero, out_len_v];
+        let initial =
+            self.emit_apply_direct(rid, cap_start_sym, self.ty_u64.*, start_args.as_slice(), span, origin);
+
+        -- Trap on stack-allocation OOM sentinel (`initial == 1`).
+        let oom_sentinel = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
+        let is_oom =
+            self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, initial, oom_sentinel, span, origin);
+        let oom_rid = self.alloc_child_region(rid, .gamma);
+        let ok_start_rid = self.alloc_child_region(rid, .gamma);
+        self.emit_runtime_trap(oom_rid, span, origin);
+        let _ = self.emit_gamma_branch(rid, is_oom, oom_rid, ok_start_rid, true, span, origin)!;
+
+        self.emit_mem_store(rid, token_slot, initial, self.ty_u64.*, 0i32, false, span, origin);
+        let has_pending =
+            self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, initial, zero, span, origin);
+
+        let enter_rid = self.alloc_child_region(rid, .gamma);
+        let skip_rid = self.alloc_child_region(rid, .gamma);
+        let loop_rid = self.alloc_child_region(enter_rid, .theta);
+
+        let k_v = self.emit_mem_load(loop_rid, token_slot, 0i32, self.ty_u64.*, false, span, origin);
+        let op_sym = intern_driver_sym(self.fc.*, "flurry_cont_operation")!;
+        let op_args = [k_v];
+        let op_tag =
+            self.emit_apply_direct(loop_rid, op_sym, self.ty_u64.*, op_args.as_slice(), span, origin);
+
+        let find_sym = intern_driver_sym(self.fc.*, "flurry_find_operation")!;
+        let find_args = [ctx, op_tag];
+        let binding =
+            self.emit_apply_direct(loop_rid, find_sym, self.ty_u64.*, find_args.as_slice(), span, origin);
+        let owner =
+            self.emit_mem_load(loop_rid, binding, OSDC_EV_OWNER_OFF, self.ty_u64.*, false, span, origin);
+        let is_local =
+            self.emit_scalar_cmp(loop_rid, FlowCmpKind.eq, self.ty_bool.*, owner, ctx, span, origin);
+
+        let loc_rid = self.alloc_child_region(loop_rid, .gamma);
+        let fwd_rid = self.alloc_child_region(loop_rid, .gamma);
+
+        -- Forward path: yield to outer handler owning `op_tag`, then continue inner `k`.
+        let fwd_sym = intern_driver_sym(self.fc.*, "flurry_cont_forward")!;
+        let fwd_args = [ctx, k_v];
+        let _ = self.emit_apply_direct(fwd_rid, fwd_sym, self.ty_unit.*, fwd_args.as_slice(), span, origin);
+        let cont_sym = intern_driver_sym(self.fc.*, "flurry_cont_continue")!;
+        let fwd_cont_args = [k_v, slot, ctx];
+        let fwd_next =
+            self
+                .emit_apply_direct(
+                    fwd_rid,
+                    cont_sym,
+                    self.ty_u64.*,
+                    fwd_cont_args.as_slice(),
+                    span,
+                    origin,
+                );
+        self.emit_mem_store(fwd_rid, token_slot, fwd_next, self.ty_u64.*, 0i32, false, span, origin);
+
+        -- Local handler path: invoke arm thunk with outer evidence and check 3-state `token_slot`.
+        let entry_ptr =
+            self.emit_mem_load(loc_rid, binding, OSDC_EV_ENTRY_OFF, self.ty_u64.*, false, span, origin);
+        let env_ptr =
+            self.emit_mem_load(loc_rid, binding, OSDC_EV_ENV_OFF, self.ty_u64.*, false, span, origin);
+        let prev_ev =
+            self.emit_mem_load(loc_rid, binding, OSDC_EV_PREV_OFF, self.ty_u64.*, false, span, origin);
+        let args_sym = intern_driver_sym(self.fc.*, "flurry_cont_args")!;
+        let k_single = [k_v];
+        let args_ptr =
+            self.emit_apply_direct(loc_rid, args_sym, self.ty_u64.*, k_single.as_slice(), span, origin);
+        self
+            .emit_call_arm_with_outer_evidence(
+                loc_rid,
+                entry_ptr,
+                env_ptr,
+                ctx,
+                args_ptr,
+                token_slot,
+                slot,
+                prev_ev,
+                span,
+                origin,
+            );
+
+        let retained = self.emit_mem_load(loc_rid, token_slot, 0i32, self.ty_u64.*, false, span, origin);
+        let z_loc = self.emit_const_int(loc_rid, self.ty_u64.*, 0u64, span);
+        let was_resumed =
+            self.emit_scalar_cmp(loc_rid, FlowCmpKind.eq, self.ty_bool.*, retained, z_loc, span, origin);
+
+        let resume_rid = self.alloc_child_region(loc_rid, .gamma);
+        let stop_rid = self.alloc_child_region(loc_rid, .gamma);
+
+        let cont_args = [k_v, slot, ctx];
+        let next_k =
+            self.emit_apply_direct(resume_rid, cont_sym, self.ty_u64.*, cont_args.as_slice(), span, origin);
+        self.emit_mem_store(resume_rid, token_slot, next_k, self.ty_u64.*, 0i32, false, span, origin);
+
+        -- Stop path: `retained == 1` means ownership of `k` escaped into `slot`; otherwise abort `k`.
+        let one_stop = self.emit_const_int(stop_rid, self.ty_u64.*, 1u64, span);
+        let need_abort =
+            self
+                .emit_scalar_cmp(
+                    stop_rid,
+                    FlowCmpKind.ne,
+                    self.ty_bool.*,
+                    retained,
+                    one_stop,
+                    span,
+                    origin,
+                );
+        let do_abort_rid = self.alloc_child_region(stop_rid, .gamma);
+        let keep_k_rid = self.alloc_child_region(stop_rid, .gamma);
+        let abort_sym = intern_driver_sym(self.fc.*, "flurry_cont_abort")!;
+        let abort_args = [k_v, ctx];
+        let _ =
+            self
+                .emit_apply_direct(
+                    do_abort_rid,
+                    abort_sym,
+                    self.ty_unit.*,
+                    abort_args.as_slice(),
+                    span,
+                    origin,
+                );
+        let _ = self.emit_gamma_branch(stop_rid, need_abort, do_abort_rid, keep_k_rid, true, span, origin)!;
+        let z_stop = self.emit_const_int(stop_rid, self.ty_u64.*, 0u64, span);
+        self.emit_mem_store(stop_rid, token_slot, z_stop, self.ty_u64.*, 0i32, false, span, origin);
+
+        let _ = self.emit_gamma_branch(loc_rid, was_resumed, resume_rid, stop_rid, true, span, origin)!;
+        let _ = self.emit_gamma_branch(loop_rid, is_local, loc_rid, fwd_rid, true, span, origin)!;
+
+        let after_k = self.emit_mem_load(loop_rid, token_slot, 0i32, self.ty_u64.*, false, span, origin);
+        let z_loop = self.emit_const_int(loop_rid, self.ty_u64.*, 0u64, span);
+        let keep_loop =
+            self.emit_scalar_cmp(loop_rid, FlowCmpKind.ne, self.ty_bool.*, after_k, z_loop, span, origin);
+        let kres = [keep_loop];
+        self.set_region_results(loop_rid, kres.as_slice())!;
+        let l_rids = [loop_rid];
+        let l_aux = [loop_rid.raw_u32()];
+        let _ =
+            self
+                .emit_structured_control(
+                    enter_rid,
+                    .theta_loop,
+                    FlowNodeFlags.PURE_PACKET,
+                    Slice<FlowValId>.empty(),
+                    l_rids.as_slice(),
+                    l_aux.as_slice(),
+                    true,
+                    span,
+                    origin,
+                )!;
+        let _ = self.emit_gamma_branch(rid, has_pending, enter_rid, skip_rid, true, span, origin)!;
+        self.emit_load_from_out_ptr(rid, slot, out_ty, span, origin)
+    }
+
+    fn emit_restore_effect_scope(
+        *self,
+        rid: FlowRegionId,
+        scope: ActiveEffectScope,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        scope match {
+            .stack_pool { ctx, outer_pool } => {
+                self
+                    .emit_mem_store(
+                        rid,
+                        ctx,
+                        outer_pool,
+                        self.ty_u64.*,
+                        OSDC_CTX_POOL_OFF,
+                        false,
+                        span,
+                        origin,
+                    );
+            },
+            .handler { ctx, outer_ev, flags_ptr, saved_busy } => {
+                self
+                    .emit_mem_store(
+                        rid,
+                        ctx,
+                        outer_ev,
+                        self.ty_u64.*,
+                        OSDC_CTX_EVIDENCE_HEAD_OFF,
+                        false,
+                        span,
+                        origin,
+                    );
+                let cur_flags =
+                    self
+                        .emit_atomic_packet(
+                            rid,
+                            FlowAtomicOp.load,
+                            4u32,
+                            FlowAtomicOrdering.relaxed.code(),
+                            null,
+                            self.ty_u32.*,
+                            [flags_ptr].as_slice(),
+                            true,
+                            span,
+                            origin,
+                        );
+                let restored_flags =
+                    self
+                        .emit_int_binop(
+                            rid,
+                            FlowIntBinOp.bit_or,
+                            OverflowMode.wrapping,
+                            self.ty_u32.*,
+                            cur_flags,
+                            saved_busy,
+                            span,
+                            origin,
+                        );
+                let _ =
+                    self
+                        .emit_atomic_packet(
+                            rid,
+                            FlowAtomicOp.store,
+                            4u32,
+                            FlowAtomicOrdering.relaxed.code(),
+                            null,
+                            self.ty_unit.*,
+                            [flags_ptr, restored_flags].as_slice(),
+                            false,
+                            span,
+                            origin,
+                        );
+            },
+        }
+    }
+
+    fn emit_restore_all_effect_scopes(*self, rid: FlowRegionId, span: ItemRelSpan, origin: ?IirInstId) {
+        var i = self.effect_scopes.len();
+        while i > 0usize {
+            i -= 1usize;
+            let scope = self.effect_scopes.get(i).unwrap();
+            self.emit_restore_effect_scope(rid, scope, span, origin);
+        }
+    }
+
+    fn lower_effect_run(
+        *self,
+        rid: FlowRegionId,
+        h: Handler,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let pool_scope? = h.stack_pool else { return self.lower_inst(rid, h.computation); }
+        self.mark_uses_effect_rt(true);
+
+        let owner_v = self.lower_inst(rid, pool_scope.pool)!;
+        let acq_v = self.lower_inst(rid, pool_scope.acquire)!;
+        let rel_v = self.lower_inst(rid, pool_scope.release)!;
+
+        let vtable = self.alloc_root_stack_slot(OSDC_POOL_VTABLE_BYTES, span);
+        self.emit_mem_store(rid, vtable, acq_v, self.ty_u64.*, OSDC_POOL_ACQUIRE_OFF, false, span, inst);
+        self.emit_mem_store(rid, vtable, rel_v, self.ty_u64.*, OSDC_POOL_RELEASE_OFF, false, span, inst);
+        self.emit_mem_store(rid, vtable, owner_v, self.ty_u64.*, OSDC_POOL_OWNER_OFF, false, span, inst);
+
+        let saved_ctx = self.active_ctx.*;
+        let ctx = self.emit_cont_or_fallback_ctx(rid, span, inst)!;
+        let outer_pool = self.emit_mem_load(rid, ctx, OSDC_CTX_POOL_OFF, self.ty_u64.*, false, span, inst);
+        self.emit_mem_store(rid, ctx, vtable, self.ty_u64.*, OSDC_CTX_POOL_OFF, false, span, inst);
+        self.active_ctx.* = ctx;
+
+        let scope = ActiveEffectScope.stack_pool { ctx: ctx, outer_pool: outer_pool }
+        self.effect_scopes.push(scope);
+        let res = self.lower_inst(rid, h.computation);
+        let _ = self.effect_scopes.pop();
+        self.active_ctx.* = saved_ctx;
+        let result = res!;
+        if not region_ends_with_exit(self, rid) {
+            self.emit_restore_effect_scope(rid, scope, span, inst);
+        }
+        result
+    }
+
+    fn lower_effect_handle(
+        *self,
+        rid: FlowRegionId,
+        h: Handler,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        if h.stack_pool.is_some() {
+            return self.lower_effect_run(rid, h, ty, span, inst);
+        }
+        self.mark_uses_effect_rt(false);
+        let slot_count =
+            self
+                .unit
+                .*
+                .extra_slice()
+                .get(h.slots.start_usize())
+                .ok_or(DriverErr.CompilationFailed)!
+                .as(usize);
+
+        let saved_ctx = self.active_ctx.*;
+        let ctx = self.emit_cont_or_fallback_ctx(rid, span, inst)!;
+        let frame = self.emit_capture_frame(rid, span, inst);
+        let parent_n_locals = self.local_slots.len();
+
+        let outer_ev =
+            self.emit_mem_load(rid, ctx, OSDC_CTX_EVIDENCE_HEAD_OFF, self.ty_u64.*, false, span, inst);
+
+        -- Scope the cancellation bit on `ctx.state_flags` (preserving abort/active/unwind bits).
+        let flags_ptr = self.emit_ptr_offset(rid, ctx, OSDC_CTX_STATE_FLAGS_OFF, self.ty_u64.*, span, inst);
+        let old_flags =
+            self
+                .emit_atomic_packet(
+                    rid,
+                    FlowAtomicOp.load,
+                    4u32,
+                    FlowAtomicOrdering.relaxed.code(),
+                    null,
+                    self.ty_u32.*,
+                    [flags_ptr].as_slice(),
+                    true,
+                    span,
+                    inst,
+                );
+        let cancel_mask_v = self.emit_const_int(rid, self.ty_u32.*, OSDC_CANCEL_MASK.as(u64), span);
+        let keep_mask_v = self.emit_const_int(rid, self.ty_u32.*, OSDC_KEEP_NON_CANCEL.as(u64), span);
+        let saved_busy =
+            self
+                .emit_int_binop(
+                    rid,
+                    FlowIntBinOp.bit_and,
+                    OverflowMode.wrapping,
+                    self.ty_u32.*,
+                    old_flags,
+                    cancel_mask_v,
+                    span,
+                    inst,
+                );
+        let cleared_flags =
+            self
+                .emit_int_binop(
+                    rid,
+                    FlowIntBinOp.bit_and,
+                    OverflowMode.wrapping,
+                    self.ty_u32.*,
+                    old_flags,
+                    keep_mask_v,
+                    span,
+                    inst,
+                );
+        let _ =
+            self
+                .emit_atomic_packet(
+                    rid,
+                    FlowAtomicOp.store,
+                    4u32,
+                    FlowAtomicOrdering.relaxed.code(),
+                    null,
+                    self.ty_unit.*,
+                    [flags_ptr, cleared_flags].as_slice(),
+                    false,
+                    span,
+                    inst,
+                );
+
+        let out_term = unwrap_effect_term(self.fc.*.pool, ty.term());
+        let out_ty = TypeId.from_term(self.fc.*.pool, out_term).unwrap_or(ty);
+        var installed = outer_ev;
+        var any_capturing = false;
+
+        for i in 0usize..slot_count {
+            let slot = self.unit.*.handler_slot(h, i).ok_or(DriverErr.CompilationFailed)!;
+            let is_cap = slot.abi == .capturing or slot.abi == .async_request;
+            if is_cap {
+                any_capturing = true;
+            }
+            let arm_ret_ty = if is_cap {
+                out_ty
+            } else {
+                let r_raw =
+                    self
+                        .fc
+                        .*
+                        .pool
+                        .extra_word(slot.signature.core, 0usize)
+                        .ok_or(DriverErr.CompilationFailed)!;
+                let r_term = TermId.from_raw(r_raw).ok_or(DriverErr.CompilationFailed)!;
+                TypeId
+                    .from_term(self.fc.*.pool, unwrap_effect_term(self.fc.*.pool, r_term))
+                    .unwrap_or(self.ty_u64.*)
+            }
+            let arm_sym = self.emit_arm_thunk(h, slot, arm_ret_ty, parent_n_locals, span, inst)!;
+            let arm_imp = self.intern_import(arm_sym);
+            let arm_addr = self.emit_inline(rid, .fn_addr, self.ty_u64.*, arm_imp.as(u64), span, inst);
+
+            let entry_ptr = if slot.abi == .direct_passing {
+                let dp_sz =
+                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, arm_ret_ty.term()).max(8u32);
+                let dp_slot = self.alloc_root_stack_slot(dp_sz, span);
+                let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                let dp_args = [frame, ctx, zero, zero, dp_slot];
+                let _ =
+                    self
+                        .emit_apply_indirect_raw(
+                            rid,
+                            arm_addr,
+                            dp_args.as_slice(),
+                            self.ty_unit.*,
+                            span,
+                            inst,
+                        );
+                dp_slot
+            } else {
+                arm_addr
+            }
+
+            let binding = self.alloc_root_stack_slot(OSDC_EV_BYTES, span);
+            let op_k = effect_op_key(slot.operation.raw_u32(), slot.operation_arguments);
+            let op_k_v = self.emit_const_int(rid, self.ty_u64.*, op_k, span);
+            self
+                .emit_mem_store(
+                    rid,
+                    binding,
+                    installed,
+                    self.ty_u64.*,
+                    OSDC_EV_NEXT_OFF,
+                    false,
+                    span,
+                    inst,
+                );
+            self.emit_mem_store(rid, binding, op_k_v, self.ty_u64.*, OSDC_EV_KEY_OFF, false, span, inst);
+            self
+                .emit_mem_store(
+                    rid,
+                    binding,
+                    entry_ptr,
+                    self.ty_u64.*,
+                    OSDC_EV_ENTRY_OFF,
+                    false,
+                    span,
+                    inst,
+                );
+            self.emit_mem_store(rid, binding, frame, self.ty_u64.*, OSDC_EV_ENV_OFF, false, span, inst);
+            self.emit_mem_store(rid, binding, outer_ev, self.ty_u64.*, OSDC_EV_PREV_OFF, false, span, inst);
+            self.emit_mem_store(rid, binding, ctx, self.ty_u64.*, OSDC_EV_OWNER_OFF, false, span, inst);
+            installed = binding;
+        }
+
+        self
+            .emit_mem_store(
+                rid,
+                ctx,
+                installed,
+                self.ty_u64.*,
+                OSDC_CTX_EVIDENCE_HEAD_OFF,
+                false,
+                span,
+                inst,
+            );
+        self.active_ctx.* = ctx;
+        let scope = ActiveEffectScope.handler {
+            ctx: ctx,
+            outer_ev: outer_ev,
+            flags_ptr: flags_ptr,
+            saved_busy: saved_busy,
+        }
+        self.effect_scopes.push(scope);
+
+        let val_res = if any_capturing {
+            self.mark_uses_effect_rt(true);
+            self.call_facts.osdc_suspend_count.* += 1u32;
+            self.emit_capture_dispatch(rid, h, out_ty, ctx, frame, parent_n_locals, span, inst)
+        } else {
+            self.lower_inst(rid, h.computation)
+        }
+        let _ = self.effect_scopes.pop();
+        self.active_ctx.* = saved_ctx;
+        let value = val_res!;
+
+        -- Restore outer evidence chain and cancellation flag bit on normal completion.
+        if not region_ends_with_exit(self, rid) {
+            self.emit_restore_effect_scope(rid, scope, span, inst);
+        }
+        value
+    }
+
+    fn lower_effect_request(
+        *self,
+        rid: FlowRegionId,
+        er: EffectRequest,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let is_cap = er.abi == .capturing or er.abi == .async_request;
+        self.mark_uses_effect_rt(is_cap);
+        let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+        let args_ptr = self.emit_pack_effect_args(rid, er, span, inst)!;
+        let op_k = effect_op_key(er.operation.raw_u32(), er.operation_arguments);
+        let op_k_v = self.emit_const_int(rid, self.ty_u64.*, op_k, span);
+
+        let pool = self.fc.*.pool;
+        let val_term = unwrap_effect_term(pool, ty.term());
+        let val_ty = TypeId.from_term(pool, val_term).unwrap_or(ty);
+        let val_bytes = flow_value_size_bytes(pool, self.layouts.*, val_term);
+
+        if is_cap {
+            self.call_facts.osdc_suspend_count.* += 1u32;
+            let ans_slot = self.alloc_root_stack_slot(val_bytes.max(8u32), span);
+            let ans_len_v = self.emit_const_int(rid, self.ty_u64.*, val_bytes.as(u64), span);
+            let yield_sym = intern_driver_sym(self.fc.*, "flurry_cont_yield")!;
+            let y_args = [ctx, args_ptr, ans_slot, ans_len_v, op_k_v];
+            let _ = self.emit_apply_direct(rid, yield_sym, self.ty_unit.*, y_args.as_slice(), span, inst);
+            return self.emit_load_from_out_ptr(rid, ans_slot, val_ty, span, inst);
+        }
+
+        let find_sym = intern_driver_sym(self.fc.*, "flurry_find_operation")!;
+        let find_args = [ctx, op_k_v];
+        let binding =
+            self.emit_apply_direct(rid, find_sym, self.ty_u64.*, find_args.as_slice(), span, inst);
+        let entry_ptr =
+            self.emit_mem_load(rid, binding, OSDC_EV_ENTRY_OFF, self.ty_u64.*, false, span, inst);
+        if er.abi == .direct_passing {
+            return self.emit_load_from_out_ptr(rid, entry_ptr, val_ty, span, inst);
+        }
+
+        let env_ptr = self.emit_mem_load(rid, binding, OSDC_EV_ENV_OFF, self.ty_u64.*, false, span, inst);
+        let prev_ev = self.emit_mem_load(rid, binding, OSDC_EV_PREV_OFF, self.ty_u64.*, false, span, inst);
+        let res_slot = self.alloc_root_stack_slot(val_bytes.max(8u32), span);
+        let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+        self
+            .emit_call_arm_with_outer_evidence(
+                rid,
+                entry_ptr,
+                env_ptr,
+                ctx,
+                args_ptr,
+                zero,
+                res_slot,
+                prev_ev,
+                span,
+                inst,
+            );
+        self.emit_load_from_out_ptr(rid, res_slot, val_ty, span, inst)
+    }
+
+    fn lower_effect_resume(
+        *self,
+        rid: FlowRegionId,
+        arg: IirInstId,
+        _ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let y_val = self.lower_inst(rid, arg)!;
+        let pool = self.fc.*.pool;
+        let y_raw_ty = self.unit.*.ty_of(arg).unwrap_or(self.ty_u64.*);
+        let y_term = unwrap_effect_term(pool, y_raw_ty.term());
+        let y_ty = TypeId.from_term(pool, y_term).unwrap_or(y_raw_ty);
+        let y_bytes = flow_value_size_bytes(pool, self.layouts.*, y_term);
+
+        if self.active_cont_cell.* is cell? do {
+            self.mark_uses_effect_rt(true);
+            let k_v = self.emit_mem_load(rid, cell, 0i32, self.ty_u64.*, false, span, inst);
+            let y_ptr = if y_bytes == 0u32 {
+                self.alloc_root_stack_slot(8u32, span)
+            } else if y_bytes <= 8u32 {
+                let s = self.alloc_root_stack_slot(8u32, span);
+                self.emit_mem_store(rid, s, y_val, y_ty, 0i32, false, span, inst);
+                s
+            } else {
+                y_val
+            }
+            let y_len_v = self.emit_const_int(rid, self.ty_u64.*, y_bytes.as(u64), span);
+            let prep_sym = intern_driver_sym(self.fc.*, "flurry_cont_prepare")!;
+            let prep_args = [k_v, y_ptr, y_len_v];
+            let _ = self.emit_apply_direct(rid, prep_sym, self.ty_unit.*, prep_args.as_slice(), span, inst);
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            self.emit_mem_store(rid, cell, zero, self.ty_u64.*, 0i32, false, span, inst);
+            self.emit_early_exit(rid, .ret_val, null, self.ty_unit.*, span, inst);
+            return self.emit_const_unit(rid, span);
+        }
+
+        let out_ptr = self.arm_out_ptr.*.ok_or(DriverErr.CompilationFailed)!;
+        self.emit_store_to_out_ptr(rid, out_ptr, y_val, y_ty, span, inst)!;
+        self.emit_early_exit(rid, .ret_val, null, self.ty_unit.*, span, inst);
+        self.emit_const_unit(rid, span)
+    }
+
+    fn lower_cleanup_scope(
+        *self,
+        rid: FlowRegionId,
+        cl: Cleanup,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        if not cl.unwind.is_empty() {
+            self.call_facts.local_frame_est_bytes.* =
+                self.call_facts.local_frame_est_bytes.*.saturating_add(32u32);
+            let _ = self.emit_inline(rid, .osdc_drop_node, self.ty_u64.*, 32u64, span, inst);
+        }
+        let val = self.lower_inst(rid, cl.value)!;
+        let u = self.unit.*;
+        for k in 0usize..cl.drops.len() {
+            let drop_id = u.input(cl.drops, k).ok_or(DriverErr.CompilationFailed)!;
+            let _ = self.lower_inst(rid, drop_id)!;
+        }
+        val
+    }
+
+    fn collect_drop_deliveries(
+        *self,
+        rid: FlowRegionId,
+        deliveries: ExtraSlice,
+        args: *Vec<FlowValId>,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr void {
+        let u = self.unit.*;
+        for i in 0usize..deliveries.len_usize() {
+            let item? = u.deliveries.get(deliveries.start_usize() + i) else { continue; }
+            item.source match {
+                .omitted_default_global => {},
+                .from_global_static(gref) => {
+                    if DeclId.new(gref.raw_u32()) is gdecl? do {
+                        let sym =
+                            self
+                                .rodata
+                                .*
+                                .lookup_static_sym(gdecl)
+                                .unwrap_or(self.lookup_decl_symbol(gdecl));
+                        let imp_idx = self.intern_import(sym);
+                        let addr =
+                            self.emit_inline(rid, .static_addr, self.ty_u64.*, imp_idx.as(u64), span, inst);
+                        args.push(addr);
+                    }
+                },
+                .from_env_param(v) => {
+                    if u.env_params.get(v.as(usize)) is ep? do {
+                        let ety = TypeId.from_term(self.fc.*.pool, ep.ty).unwrap_or(self.ty_u64.*);
+                        args.push(self.lower_local_read(rid, ep.local, ety, span, inst));
+                    }
+                },
+                .from_local_addr(v) => {
+                    let lcore = u.locals.get(v.as(usize)).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
+                    let lty = TypeId.from_term(self.fc.*.pool, lcore).unwrap_or(self.ty_u64.*);
+                    args.push(self.ensure_local_slot(v.as(usize), lty, span));
+                },
+                .from_local_value(v) => {
+                    if luna_body_ir.LocalIdx.new(v) is lidx? do {
+                        let lcore = u.locals.get(v.as(usize)).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
+                        let lty = TypeId.from_term(self.fc.*.pool, lcore).unwrap_or(self.ty_u64.*);
+                        args.push(self.lower_local_read(rid, lidx, lty, span, inst));
+                    }
+                },
+            }
+        }
+    }
+
+    fn emit_osdc_drop_call(
+        *self,
+        rid: FlowRegionId,
+        target_ptr: FlowValId,
+        witness: ?DeclId,
+        deliveries: ExtraSlice,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        self.call_facts.osdc_drop_count.* += 1u32;
+        let drop_sym = if witness is w? do {
+            self.lookup_inst_callee_symbol(inst, w)
+        } else {
+            intern_driver_sym(self.fc.*, "flurry_osdc_drop_noop")!
+        }
+        let drop_imp_idx = self.intern_import(drop_sym);
+        let st = [self.state_plan.unwind_chain.*.unwrap_or(self.state_plan.io_chain.*)];
+        var vin = Vec<FlowValId>.with_capacity(1usize + deliveries.len_usize());
+        vin.push(target_ptr);
+        self.collect_drop_deliveries(rid, deliveries, vin.ref, span, inst)!;
+        let aux = [drop_imp_idx, FLOW_RET_ABI_SCALAR];
+        let _ =
+            self
+                .emit_packet(
+                    rid,
+                    .osdc_drop_call,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_unit.*,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    Slice<TypeId>.empty(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                    span,
+                    inst,
+                );
+        self.emit_const_unit(rid, span)
+    }
+
+    fn project_drop_target(
+        *self,
+        rid: FlowRegionId,
+        base_ptr: FlowValId,
+        base_term: TermId,
+        field: u32,
+        path: ExtraSlice,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        var cur_ptr = base_ptr;
+        var cur_term = base_term;
+        let pool = self.fc.*.pool;
+        let step_count = if not path.is_empty() {
+            path.len_usize()
+        } else if field != u32.MAX {
+            1usize
+        } else {
+            0usize
+        }
+        for si in 0usize..step_count {
+            let idx = if not path.is_empty() {
+                self.unit.*.extra_slice().get(path.start_usize() + si).unwrap_or(0u32)
+            } else {
+                field
+            }
+            let tag = pool.tag_of(cur_term);
+            if tag == RawTermTag.optional {
+                if TermId.from_raw(pool.data_of(cur_term)) is inner? do {
+                    let inner_layout = self.layouts.*.layout_of(inner)! {
+                        _ => break,
+                    }
+                    if inner_layout.niche == .none {
+                        let vin = [cur_ptr];
+                        let aux = [inner_layout.align];
+                        cur_ptr =
+                            self
+                                .emit_pure_packet(
+                                    rid,
+                                    .ptr_field,
+                                    self.ty_u64.*,
+                                    vin.as_slice(),
+                                    aux.as_slice(),
+                                    span,
+                                    inst,
+                                );
+                    }
+                    cur_term = inner;
+                }
+                continue;
+            }
+            if tag == RawTermTag.error_qualified {
+                let vin = [cur_ptr];
+                let aux = [8u32];
+                cur_ptr =
+                    self
+                        .emit_pure_packet(
+                            rid,
+                            .ptr_field,
+                            self.ty_u64.*,
+                            vin.as_slice(),
+                            aux.as_slice(),
+                            span,
+                            inst,
+                        );
+                cur_term =
+                    pool
+                        .extra_word(cur_term, 0usize)
+                        .and_then(|r| TermId.from_raw(r))
+                        .unwrap_or(TermId.ty_u64);
+                continue;
+            }
+            if nominal_decl_for_term(self.fc.*, self.info.*, cur_term) is decl? do {
+                if decl.kind == .enumeration {
+                    let off = layout_type_align_bytes(self.layouts.*, cur_term);
+                    let vin = [cur_ptr];
+                    let aux = [off];
+                    cur_ptr =
+                        self
+                            .emit_pure_packet(
+                                rid,
+                                .ptr_field,
+                                self.ty_u64.*,
+                                vin.as_slice(),
+                                aux.as_slice(),
+                                span,
+                                inst,
+                            );
+                    cur_term = layout_member_term(self.fc.*, self.info.*, cur_term, idx.as(usize));
+                    continue;
+                }
+            }
+            let foff = layout_field_byte_offset(self.layouts.*, self.fc.*, cur_term, idx);
+            if foff != 0i32 {
+                let vin = [cur_ptr];
+                let aux = [foff'bitvec.as(u32)];
+                cur_ptr =
+                    self
+                        .emit_pure_packet(
+                            rid,
+                            .ptr_field,
+                            self.ty_u64.*,
+                            vin.as_slice(),
+                            aux.as_slice(),
+                            span,
+                            inst,
+                        );
+            }
+            cur_term = layout_member_term(self.fc.*, self.info.*, cur_term, idx.as(usize));
+        }
+        cur_ptr
+    }
+
+    fn lower_drop_call(
+        *self,
+        rid: FlowRegionId,
+        ds: DropSite,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        return self.emit_const_unit(rid, span) while ds.unwind;
+        let lidx = ds.local.index();
+        let local_core = self.unit.*.locals.get(lidx).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
+        let local_ty = TypeId.from_term(self.fc.*.pool, local_core).unwrap_or(self.ty_u64.*);
+        let base_ptr = self.ensure_local_slot(lidx, local_ty, span);
+        let target_ptr = self.project_drop_target(rid, base_ptr, local_core, ds.field, ds.path, span, inst);
+        self.emit_osdc_drop_call(rid, target_ptr, ds.witness, ds.deliveries, span, inst)
+    }
+
+    fn lower_drop_call_ptr(
+        *self,
+        rid: FlowRegionId,
+        td: TemporaryDrop,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        return self.emit_const_unit(rid, span) while td.unwind;
+        let base_ptr = self.lower_inst(rid, td.value)!;
+        let ptr_core = self.unit.*.ty_of(td.value).map(|t| t.term()).unwrap_or(TermId.ty_ptr_u8);
+        let pointee = if self.fc.*.pool.tag_of(ptr_core) == RawTermTag.pointer {
+            TermId.from_raw(self.fc.*.pool.data_of(ptr_core)).unwrap_or(TermId.ty_u64)
+        } else {
+            ptr_core
+        }
+        let target_ptr = self.project_drop_target(rid, base_ptr, pointee, u32.MAX, td.path, span, inst);
+        self.emit_osdc_drop_call(rid, target_ptr, td.witness, td.deliveries, span, inst)
+    }
+
+    fn lower_runtime_check(
+        *self,
+        rid: FlowRegionId,
+        chk: Check,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let cond_v = self.lower_inst(rid, chk.condition)!;
+        let ok_rid = self.alloc_child_region(rid, .gamma);
+        let trap_rid = self.alloc_child_region(rid, .gamma);
+        self.emit_runtime_trap(trap_rid, span, inst);
+        let _ = self.emit_gamma_branch(rid, cond_v, ok_rid, trap_rid, true, span, inst)!;
+        self.emit_const_unit(rid, span)
+    }
+
+    fn lower_abort_oom(
+        *self,
+        rid: FlowRegionId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let sym = intern_driver_sym(self.fc.*, "flurry_runtime_abort")!;
+        self.emit_apply_direct(rid, sym, ty, Slice<FlowValId>.empty(), span, inst)
+    }
+}

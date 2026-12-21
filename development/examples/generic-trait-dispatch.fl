@@ -1,12 +1,3 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
 trait Mapper where A {
     fn pair(self, other: B) -> Tuple<A, B> where B;
 }
@@ -21,8 +12,8 @@ impl Mapper<X> for Holder<X> where X {
     }
 }
 
-fn apply(subject: S, value: T) -> Tuple<.u8'builtin, T> where S :- Mapper<.u8'builtin>, T {
-    subject.as(Mapper<.u8'builtin>).pair(value)
+fn apply(subject: S, value: T) -> Tuple<u8, T> where S :- Mapper<u8>, T {
+    subject.as(Mapper<u8>).pair(value)
 }
 
 trait Identity {
@@ -36,8 +27,8 @@ struct DefaultIdentity {}
 impl Identity for DefaultIdentity {}
 
 fn entry() -> bool {
-    let (first, flag) = apply(Holder<.u8'builtin> { value: 9 }, true);
-    let (second, letter) = apply(Holder<.u8'builtin> { value: 7 }, 'x');
+    let (first, flag) = apply(Holder<u8> { value: 9 }, true);
+    let (second, letter) = apply(Holder<u8> { value: 7 }, 'x');
     let accepted = DefaultIdentity {}.as(Identity).identity(flag);
     first == 9 and second == 7 and letter == 'x' and accepted
 }

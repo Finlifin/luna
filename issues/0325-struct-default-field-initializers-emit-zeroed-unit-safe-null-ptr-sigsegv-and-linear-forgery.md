@@ -1,7 +1,7 @@
 # Issue 0325: Omitted Struct Fields with Declared Default Values Emit Zeroed `emit_unit` Instead of Evaluating the Default Expression (100%-Safe Null-Pointer `SIGSEGV` and `Linear` Forgery)
 
 - **Severity**: Sev-0 (Critical Soundness & Semantic Miscompilation Breach)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs:13414-13431` (struct literal elaboration for omitted fields with default initializers)
 
 ## Authoritative `docs/` Citations

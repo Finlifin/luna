@@ -1,0 +1,363 @@
+{-
+    `flurry_rt.osdc_switch` — Zero-TLS 64B x86-64 context-switch frame layout, seeding,
+    and canonical native machine-code CGU byte templates (`flurry_ctx_switch`,
+    `flurry_ctx_seed`, `flurry_ctx_trampoline`).
+
+    Replaces the GNU-assembler text strings in `backend_llvm/src/rt_switch.fl` with
+    typed Flurry structures and direct machine-code bytes so `luna_hydrate` links
+    OSDC context switches with zero external assembler or libc.
+-}
+use std.prelude.*;
+
+pub const AMD64_SWITCH_FRAME_BYTES: usize = 64usize;
+pub const AARCH64_SWITCH_FRAME_BYTES: usize = 176usize;
+
+pub const X86_DEFAULT_MXCSR: u32 = 0x1F80u32;
+pub const X86_DEFAULT_FCW: u16 = 0x037Fu16;
+
+{-
+    Exact 64-byte x86-64 saved register frame laid out on a suspended continuation stack:
+      +0x00: mxcsr (u32), fcw (u16), _pad (u16)
+      +0x08: r15
+      +0x10: r14
+      +0x18: r13 (seeded with `ContFrame*` k)
+      +0x20: r12 (seeded with `flurry_cont_entry` address)
+      +0x28: rbx
+      +0x30: rbp
+      +0x38: rip (seeded with `flurry_ctx_trampoline` address)
+-}
+^attrs.packed.byte
+pub struct SwitchFrame64 {
+    pub mxcsr: u32,
+    pub fcw: u16,
+    pub _pad: u16,
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub rip: u64,
+}
+
+derive Clone, Copy, Eq, Debug for SwitchFrame64;
+
+impl SwitchFrame64 {
+    pub pure fn zeroed() -> Self {
+        Self {
+            mxcsr: 0u32,
+            fcw: 0u16,
+            _pad: 0u16,
+            r15: 0u64,
+            r14: 0u64,
+            r13: 0u64,
+            r12: 0u64,
+            rbx: 0u64,
+            rbp: 0u64,
+            rip: 0u64,
+        }
+    }
+}
+
+{-
+    Pure-Flurry equivalent of `flurry_ctx_seed(sp, cont_frame, entry_fn)` for x86-64.
+    Populates the 64B `SwitchFrame64` so the first `flurry_ctx_switch` pops
+    `r13 = cont_frame`, `r12 = entry_fn` and returns into `trampoline_addr`.
+-}
+pub fn flurry_ctx_seed_frame(
+    frame: *SwitchFrame64,
+    cont_addr: usize,
+    entry_addr: usize,
+    trampoline_addr: usize,
+) {
+    frame.* = SwitchFrame64 {
+        mxcsr: X86_DEFAULT_MXCSR,
+        fcw: X86_DEFAULT_FCW,
+        _pad: 0u16,
+        r15: 0u64,
+        r14: 0u64,
+        r13: cont_addr.as(u64),
+        r12: entry_addr.as(u64),
+        rbx: 0u64,
+        rbp: 0u64,
+        rip: trampoline_addr.as(u64),
+    }
+}
+
+{-
+    Exact x86-64 machine code for `flurry_ctx_switch(save_sp: *usize, next_sp: usize)`:
+      push rbp; push rbx; push r12; push r13; push r14; push r15
+      sub rsp, 8
+      stmxcsr [rsp]; fnstcw [rsp+4]
+      mov [rdi], rsp
+      mov rsp, rsi
+      ldmxcsr [rsp]; fldcw [rsp+4]
+      add rsp, 8
+      pop r15; pop r14; pop r13; pop r12; pop rbx; pop rbp
+      ret
+    Total: 51 bytes (using non-trapping `fnstcw` without `fwait`), zero external relocations, zero TLS.
+-}
+pub pure fn flurry_ctx_switch_x86_64_bytes() -> Array<u8, 51usize> {
+    [
+        0x55u8, -- push rbp
+        0x53u8, -- push rbx
+        0x41u8,
+        0x54u8, -- push r12
+        0x41u8,
+        0x55u8, -- push r13
+        0x41u8,
+        0x56u8, -- push r14
+        0x41u8,
+        0x57u8, -- push r15
+        0x48u8,
+        0x83u8,
+        0xECu8,
+        0x08u8, -- sub rsp, 8
+        0x0Fu8,
+        0xAEu8,
+        0x1Cu8,
+        0x24u8, -- stmxcsr [rsp]
+        0xD9u8,
+        0x7Cu8,
+        0x24u8,
+        0x04u8, -- fnstcw [rsp+4]
+        0x48u8,
+        0x89u8,
+        0x27u8, -- mov [rdi], rsp
+        0x48u8,
+        0x89u8,
+        0xF4u8, -- mov rsp, rsi
+        0x0Fu8,
+        0xAEu8,
+        0x14u8,
+        0x24u8, -- ldmxcsr [rsp]
+        0xD9u8,
+        0x6Cu8,
+        0x24u8,
+        0x04u8, -- fldcw [rsp+4]
+        0x48u8,
+        0x83u8,
+        0xC4u8,
+        0x08u8, -- add rsp, 8
+        0x41u8,
+        0x5Fu8, -- pop r15
+        0x41u8,
+        0x5Eu8, -- pop r14
+        0x41u8,
+        0x5Du8, -- pop r13
+        0x41u8,
+        0x5Cu8, -- pop r12
+        0x5Bu8, -- pop rbx
+        0x5Du8, -- pop rbp
+        0xC3u8, -- ret
+    ]
+}
+
+{-
+    Exact x86-64 machine code for `flurry_ctx_trampoline`:
+      mov rdi, r13    ; 4c 89 ef
+      call r12        ; 41 ff d4
+      ud2             ; 0f 0b
+    Total: 8 bytes.
+-}
+pub pure fn flurry_ctx_trampoline_x86_64_bytes() -> Array<u8, 8usize> {
+    [0x4Cu8, 0x89u8, 0xEFu8, 0x41u8, 0xFFu8, 0xD4u8, 0x0Fu8, 0x0Bu8]
+}
+
+{-
+    Exact 44-byte x86-64 machine code for `flurry_ctx_seed(rdi=frame:*SwitchFrame64,
+    rsi=cont_addr, rdx=entry_fn, rcx=trampoline_addr)`:
+    Initializes all 64 bytes of `SwitchFrame64` matching `flurry_ctx_switch`:
+      00: 31 c0                    xor eax, eax
+      02: c7 07 80 1f 00 00        mov dword ptr [rdi], 0x1F80       ; mxcsr
+      08: c7 47 04 7f 03 00 00     mov dword ptr [rdi+4], 0x037F     ; fcw + pad
+      0f: 48 89 47 08              mov [rdi+0x08], rax               ; r15 = 0
+      13: 48 89 47 10              mov [rdi+0x10], rax               ; r14 = 0
+      17: 48 89 77 18              mov [rdi+0x18], rsi               ; r13 = cont_addr
+      1b: 48 89 57 20              mov [rdi+0x20], rdx               ; r12 = entry_fn
+      1f: 48 89 47 28              mov [rdi+0x28], rax               ; rbx = 0
+      23: 48 89 47 30              mov [rdi+0x30], rax               ; rbp = 0
+      27: 48 89 4f 38              mov [rdi+0x38], rcx               ; rip = trampoline
+      2b: c3                       ret
+-}
+pub pure fn flurry_ctx_seed_x86_64_bytes() -> Array<u8, 44usize> {
+    [
+        0x31u8,
+        0xC0u8,
+        0xC7u8,
+        0x07u8,
+        0x80u8,
+        0x1Fu8,
+        0x00u8,
+        0x00u8,
+        0xC7u8,
+        0x47u8,
+        0x04u8,
+        0x7Fu8,
+        0x03u8,
+        0x00u8,
+        0x00u8,
+        0x48u8,
+        0x89u8,
+        0x47u8,
+        0x08u8,
+        0x48u8,
+        0x89u8,
+        0x47u8,
+        0x10u8,
+        0x48u8,
+        0x89u8,
+        0x77u8,
+        0x18u8,
+        0x48u8,
+        0x89u8,
+        0x57u8,
+        0x20u8,
+        0x48u8,
+        0x89u8,
+        0x47u8,
+        0x28u8,
+        0x48u8,
+        0x89u8,
+        0x47u8,
+        0x30u8,
+        0x48u8,
+        0x89u8,
+        0x4Fu8,
+        0x38u8,
+        0xC3u8,
+    ]
+}
+
+{-
+    Exact 1-byte x86-64 machine code for `flurry_osdc_drop_noop(rdi=target_ptr)`: `ret` (`0xC3`).
+-}
+pub pure fn flurry_osdc_drop_noop_x86_64_bytes() -> Array<u8, 1usize> {
+    [0xC3u8]
+}
+
+{-
+    Exact 107-byte x86-64 machine code for `flurry_osdc_unwind(rdi=ctx:*TaskContext, rsi=stop_addr:usize) -> rax:usize`:
+    Walks `ctx.cleanup_head` (`[rdi+0x00]`) over intrusive `DropNode` records (`+0x00 prev`, `+0x08 thunk`,
+    `+0x10 frame`, `+0x18 live_mask:u32`, `+0x1C kind:u32`) until reaching `0`, `stop_addr`, or
+    `CLEANUP_BOUNDARY (1)`. Traps (`ud2`) if a `CLEANUP_BARRIER (2)` or unknown node kind is crossed.
+    Unlinks `ctx.cleanup_head = node.prev` and clears `node.live_mask = 0` BEFORE invoking
+    `thunk(rdi=frame, rsi=live_mask, rdx=ctx)` with 16B-aligned `%rsp` (5 callee-saved pushes = 40B + 8B
+    retaddr = 48B, matching `RT_PRIMITIVE_SPECS["flurry_osdc_unwind"].min_frame_bytes == 48`).
+    Returns the number of invoked cleanup thunks in `rax`. Zero TLS, zero external relocations.
+-}
+pub pure fn flurry_osdc_unwind_x86_64_bytes() -> Array<u8, 107usize> {
+    [
+        0x53u8, -- push rbx
+        0x41u8,
+        0x54u8, -- push r12
+        0x41u8,
+        0x55u8, -- push r13
+        0x41u8,
+        0x56u8, -- push r14
+        0x41u8,
+        0x57u8, -- push r15
+        0x48u8,
+        0x89u8,
+        0xFBu8, -- mov rbx, rdi        ; rbx = ctx
+        0x49u8,
+        0x89u8,
+        0xF4u8, -- mov r12, rsi        ; r12 = stop_addr
+        0x45u8,
+        0x31u8,
+        0xEDu8, -- xor r13d, r13d      ; r13 = executed_count
+        0x4Cu8,
+        0x8Bu8,
+        0x33u8, -- mov r14, [rbx]      ; r14 = ctx.cleanup_head
+        -- .loop:
+        0x4Du8,
+        0x85u8,
+        0xF6u8, -- test r14, r14
+        0x74u8,
+        0x44u8, -- je .done
+        0x4Du8,
+        0x39u8,
+        0xE6u8, -- cmp r14, r12
+        0x74u8,
+        0x3Fu8, -- je .done
+        0x41u8,
+        0x8Bu8,
+        0x46u8,
+        0x1Cu8, -- mov eax, [r14+0x1c] ; kind
+        0x83u8,
+        0xF8u8,
+        0x01u8, -- cmp eax, 1          ; CLEANUP_BOUNDARY
+        0x74u8,
+        0x36u8, -- je .done
+        0x85u8,
+        0xC0u8, -- test eax, eax       ; CLEANUP_DROP == 0
+        0x75u8,
+        0x30u8, -- jne .barrier_trap
+        0x4Du8,
+        0x8Bu8,
+        0x3Eu8, -- mov r15, [r14]      ; r15 = node.prev
+        0x4Cu8,
+        0x89u8,
+        0x3Bu8, -- mov [rbx], r15      ; ctx.cleanup_head = prev
+        0x41u8,
+        0x8Bu8,
+        0x76u8,
+        0x18u8, -- mov esi, [r14+0x18] ; esi = live_mask
+        0x41u8,
+        0xC7u8,
+        0x46u8,
+        0x18u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8, -- mov dword ptr [r14+0x18], 0
+        0x85u8,
+        0xF6u8, -- test esi, esi
+        0x74u8,
+        0x15u8, -- je .next
+        0x49u8,
+        0x8Bu8,
+        0x46u8,
+        0x08u8, -- mov rax, [r14+0x08] ; thunk
+        0x48u8,
+        0x85u8,
+        0xC0u8, -- test rax, rax
+        0x74u8,
+        0x0Cu8, -- je .next
+        0x49u8,
+        0x8Bu8,
+        0x7Eu8,
+        0x10u8, -- mov rdi, [r14+0x10] ; frame
+        0x48u8,
+        0x89u8,
+        0xDAu8, -- mov rdx, rbx        ; ctx
+        0xFFu8,
+        0xD0u8, -- call rax
+        0x49u8,
+        0xFFu8,
+        0xC5u8, -- inc r13
+        -- .next:
+        0x4Du8,
+        0x89u8,
+        0xFEu8, -- mov r14, r15
+        0xEBu8,
+        0xB9u8, -- jmp .loop
+        -- .barrier_trap:
+        0x0Fu8,
+        0x0Bu8, -- ud2
+        -- .done:
+        0x4Cu8,
+        0x89u8,
+        0xE8u8, -- mov rax, r13
+        0x41u8,
+        0x5Fu8, -- pop r15
+        0x41u8,
+        0x5Eu8, -- pop r14
+        0x41u8,
+        0x5Du8, -- pop r13
+        0x41u8,
+        0x5Cu8, -- pop r12
+        0x5Bu8, -- pop rbx
+        0xC3u8, -- ret
+    ]
+}

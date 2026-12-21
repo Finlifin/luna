@@ -44,9 +44,9 @@ fn predicate_axis(s: str) -> ?u32 {
         "is_bool" => 16u32,
         "is_char" => 17u32,
         "is_symbol" => 18u32,
-        "is_integer" => 19u32,
-        "is_signed_integer" => 20u32,
-        "is_unsigned_integer" => 21u32,
+        "is_integer" or "is_int" => 19u32,
+        "is_signed_integer" or "is_signed_int" or "is_signed" => 20u32,
+        "is_unsigned_integer" or "is_unsigned_int" or "is_unsigned" => 21u32,
         "is_float" => 22u32,
         "is_struct" => 23u32,
         "is_enum" => ENUM_KIND,
@@ -121,7 +121,7 @@ test module_predicate_uses_owner_identity_before_and_after_mount {
     let axis = predicate_axis("is_module").unwrap() - 16u32;
     let tags = [true, false];
     let key = do {
-        var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+        var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
         let hir = expr_tests.frontend("pub mod api {} pub struct Item {}", fc.ref.strings);
         let declarations = fc.ref.decls.register_hir(hir.ref);
         std.panic.assert_eq(declarations.len_usize(), tags.len());
@@ -131,7 +131,7 @@ test module_predicate_uses_owner_identity_before_and_after_mount {
         }
         fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
-    var mounted = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var mounted = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     mounted.mount_upstream_flimg(path.as_str(), key).unwrap();
     for i in 0usize..tags.len() {
         let t = mounted.ref.pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, i.as(u32));

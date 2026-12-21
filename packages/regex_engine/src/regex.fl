@@ -119,8 +119,8 @@ fn match_fast_literal(fast_kind: FastKind, lit: Slice<u8>, text: str, start_pos:
         return null;
     }
     let lit_len = lit.len();
-    let text_ptr = text.ptr();
-    let lit_ptr = lit.ref.as_ptr();
+    let text_ptr = unsafe { text.ptr() };
+    let lit_ptr = unsafe { lit.ref.as_ptr() };
 
     fast_kind match {
         .exact_lit => {
@@ -179,7 +179,7 @@ where
         return;
     }
     let rlen = replacement.len();
-    let rptr = replacement.ptr();
+    let rptr = unsafe { replacement.ptr() };
     var i: usize = 0;
     var chunk_start: usize = 0;
     while i < rlen {

@@ -1,5 +1,5 @@
-typealias Byte = .u8'builtin;
-typealias Int = .Integer'builtin;
+typealias Byte = u8;
+typealias Int = Integer;
 
 fn narrowed(value: Byte) {
     assumes value < 200;

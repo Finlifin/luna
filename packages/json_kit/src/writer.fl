@@ -515,7 +515,7 @@ where
 fn alloc_kind_of(comptime A: Type) -> u8 {
     inline if A is do {
         'DefaultAllocator => 0,
-        'ArenaAllocator<> => 1,
+        'ArenaAllocator => 1,
         'FixedBufferAllocator => 2,
         'MimAllocator => 3,
         'PageAllocator => 4,
@@ -534,7 +534,7 @@ impl JsonRawSink {
         let kind = alloc_kind_of(A);
         let len = vec.len();
         let cap = vec.capacity();
-        let base = vec.as_ptr();
+        let base = unsafe { vec.as_ptr() }
         JsonRawSink {
             cur: unsafe { base.padding_add(len) },
             end: unsafe { base.padding_add(cap) },
@@ -570,7 +570,7 @@ impl JsonRawSink {
     fn grow_slow(*self, additional: usize) -> u8 {
         let kind = self.alloc_kind.*;
         return grow_vec_with_alloc(DefaultAllocator, self, additional) while kind == 0;
-        return grow_vec_with_alloc(ArenaAllocator<>, self, additional) while kind == 1;
+        return grow_vec_with_alloc(ArenaAllocator, self, additional) while kind == 1;
         return grow_vec_with_alloc(FixedBufferAllocator, self, additional) while kind == 2;
         return grow_vec_with_alloc(MimAllocator, self, additional) while kind == 3;
         return grow_vec_with_alloc(PageAllocator, self, additional) while kind == 4;

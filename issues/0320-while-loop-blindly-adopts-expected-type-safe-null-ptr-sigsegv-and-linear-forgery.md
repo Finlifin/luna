@@ -1,7 +1,7 @@
 # Issue 0320: `OwnedExprKind::Loop` (`while false {}`, `while true { break; }`) Blindly Adopts Any `expected` Type — 3-Line Safe Null-Pointer `SIGSEGV` and Universal `Linear` Fabrication
 
 - **Severity**: **Sev-0** (Universal 100%-safe fabrication of ANY type `T` — including `*T` null-pointer `SIGSEGV` and `Linear` resources — in 3 lines of safe Flurry with zero `unsafe` and zero casts)
-- **Status**: `Open` (live-verified on `luna-current` / `luna-s1-perf2` built from `dev@c0029b89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: `Open` (live-verified on `luna-current` / `luna-s1-perf2` built from `dev@c0029b89`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:2348-2350` (`OwnedExprKind::Loop` sets `let ty = expected.unwrap_or(TypeRef::from_closed(TermId::VOID))` with zero validation that `expected` is `void` or that a value-carrying `break` exists)
 

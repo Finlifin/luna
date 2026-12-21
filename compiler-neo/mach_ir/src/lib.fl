@@ -1,0 +1,84 @@
+{-
+    `luna_mach_ir` — Explicit public API re-exports (no wildcard `pub use`).
+-}
+pub use copy_prop.{CopyPropReport, propagate_ssa_mach_copies, try_propagate_ssa_mach_copies}
+pub use dce.{elide_redundant_post_ra_moves, eliminate_dead_mach_insts}
+pub use ddg.{DdgEdge, DepKind, MachDdg, apply_cc22_reductions, build_block_ddg, build_block_ddg_latencies}
+pub use display.{DdgDisplay, MachFuncDisplay}
+pub use errors.{MachErr, RegAllocErr, SchedErr, VerifyAllocErr}
+pub use frame.{FrameLayout, IpraSummary, compute_frame_layout, compute_ipra_summary}
+pub use ids.{
+    MachBlockId,
+    MachBlockTag,
+    MachId,
+    MachInstId,
+    MachInstTag,
+    MachSymId,
+    MachSymTag,
+    PReg,
+    PhysLoc,
+    SpillSlotId,
+    SpillSlotTag,
+    SplNodeId,
+    SplNodeTag,
+    VReg,
+}
+pub use ir.{
+    EdgeCopy,
+    EditMove,
+    FrameBudget,
+    MachBlock,
+    MachCallConv,
+    MachFunc,
+    MachInstFlags,
+    MachInstHotRow,
+    MachOperand,
+    OperandRole,
+    RegClass,
+    RegTargetConfig,
+    SpillSlotDesc,
+    SpillSlotKind,
+    SplKind,
+}
+pub use ra_chordal.{
+    ChordalAllocResult,
+    INF_DIST,
+    LOOP_EXIT_PENALTY,
+    LivenessInfo,
+    ParallelMove,
+    SeqMove,
+    allocate_chordal,
+    compute_liveness_and_next_use,
+    compute_vreg_affinities,
+    compute_vreg_spill_weights,
+    loop_depth_weight,
+    lower_all_edge_copies,
+    lower_parallel_moves,
+    materialize_spills_and_remats,
+}
+pub use ra_spl.{
+    HybridAllocResult,
+    HybridAllocTier,
+    SplDpConfig,
+    SplFallbackReason,
+    SplRaOutcome,
+    allocate_hybrid_3tier,
+    allocate_spl_dp,
+    canonicalize_coloring,
+}
+pub use ra_unison.{UnisonConfig, UnisonOutcome, is_unison_eligible, solve_unison_block}
+pub use ra_verify.verify_allocation;
+pub use sched.{
+    MicroArchProfile,
+    PostRaSchedResult,
+    PreRaSchedResult,
+    SchedInstDesc,
+    X64ReservationTable,
+    apply_post_ra_schedule,
+    schedule_post_ra,
+    schedule_pre_ra,
+}
+pub use tx.{MachMark, MachTx}
+pub use views.{MachInstSummary, MachInstView, MachInstViewPayload, MachInstViewTag}
+
+use tests;

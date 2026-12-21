@@ -1,17 +1,9 @@
 -- Invocation observes the function field; the owning record remains complete.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 struct Actions {
     call: fn() -> bool,
 }
 
-impl Retire for Actions {
+impl Drop for Actions {
     fn drop(*self) {}
 }
 

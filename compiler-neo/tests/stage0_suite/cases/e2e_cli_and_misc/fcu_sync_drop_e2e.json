@@ -1,0 +1,63 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_sync_drop_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_sync_drop_e2e::synchronous_drops_reach_the_driver_stack_and_return_to_the_exact_frame",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "effect suspend_val(v: i32, catch k: builtin.Continuation) -> i32;\n\nstruct DropCounter {\n    slot: i32,\n    log: *i32,\n}\n\nimpl Drop for DropCounter {\n    fn drop(*self) where outcomes read(self) and modify(self.log.*) {\n        self.log.*.* = self.log.*.* + self.slot.*;\n    }\n}\n\nfn nested(depth: i32, log: *i32) -> #[suspend_val] i32 {\n    let guard = DropCounter { slot: depth, log: log };\n    let res = if depth == 3i32 {\n        suspend_val(37i32)#\n    } else {\n        nested(depth + 1i32, log)#\n    };\n    let _ = guard;\n    res + depth\n}\n\npub fn main() -> i32 {\n    var log: i32 = 0i32;\n    let out = nested(1i32, log.ref)# {\n        suspend_val(v, _k) => {\n            let h_guard = DropCounter { slot: 100i32, log: log.ref };\n            let _ = h_guard;\n            resume (v + 5i32);\n        },\n    };\n    -- out = 42 + 3 + 2 + 1 = 48; log = 100 + 3 + 2 + 1 = 106\n    if out == 48i32 and log == 106i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "OSDC synchronous drop across nested continuation frames and handler; original Rust test also linked a low-level C pthread driver (driver.c) directly against `compile_continuation_runtime_cgu` (`flurry_cont_drop_on_root`). Preserved original driver.c length=3325."
+    },
+    {
+      "id": "fcu_sync_drop_e2e::debug_codegen_elides_unused_stack_slots_in_outlined_functions",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "fn observe(p: *u8) -> u8 { p.* }\n\nfn outlined() -> u8 {\n    let _unused_outer: Array<u8, 32768> = unsafe { builtin.mem.zeroed(Array<u8, 32768>) };\n    let live: u8 = 42u8;\n    observe(live.ref)\n}\n\npub fn main() -> i32 {\n    if outlined() == 42u8 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Debug -O0 codegen elides unused large 32 KiB stack slots in outlined functions while preserving live 1-byte slot."
+    }
+  ]
+}

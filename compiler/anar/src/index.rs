@@ -1583,7 +1583,7 @@ impl<'a> IndexBuilder<'a> {
                     self.walk_expr(&ctx, ty, false);
                     self.walk_expr(&ctx, init, false);
                 }
-                ItemKind::Static(ty, init) => {
+                ItemKind::Static(ty, init, _) => {
                     self.walk_expr(&ctx, ty, false);
                     if let Some(init) = init {
                         self.walk_expr(&ctx, init, false);
@@ -1690,15 +1690,6 @@ impl<'a> IndexBuilder<'a> {
                             .and_then(|sc| sc.parent);
                     }
                     (sid, false)
-                }
-                hir::common::PathAnchor::Package => {
-                    let pkg_scope = self
-                        .module_tree
-                        .scope_tree
-                        .ancestors(s)
-                        .find(|sc| sc.kind == resolve::scope::ScopeKind::Package)
-                        .map(|sc| sc.id);
-                    (pkg_scope, false)
                 }
             },
             None => (None, false),
@@ -2177,6 +2168,7 @@ impl<'a> IndexBuilder<'a> {
             | ExprKind::TakeCell(inner)
             | ExprKind::TakeReach(inner)
             | ExprKind::TakeCallOutcomes(inner)
+            | ExprKind::TakeDropOutcomes(inner)
             | ExprKind::TakeCallView(inner)
             | ExprKind::TakeBitVec(inner)
             | ExprKind::TakeTagName(inner)
@@ -2210,6 +2202,7 @@ impl<'a> IndexBuilder<'a> {
                 }
             }
             ExprKind::ContextualExprType(bindings, inner)
+            | ExprKind::UnsafeContextualExprType(bindings, inner)
             | ExprKind::ContextualPatternType(inner, bindings) => {
                 for b in bindings {
                     self.walk_expr(ctx, b.ty, false);
@@ -3340,7 +3333,7 @@ pub fn format_item_signature(
                 Vec::new(),
             )
         }
-        ItemKind::Static(ty, init) => {
+        ItemKind::Static(ty, init, _) => {
             let ty_s = format_expr_compact(ty, source_map);
             if let Some(init) = init {
                 let init_s = format_expr_compact(init, source_map);

@@ -116,7 +116,7 @@ pub fn select_trait_impl(
     overlay: *ImplOverlay<.A = OA, .allocator = oa>,
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
-    .builder: ?*BodyIrBuilder<> = null,
+    .builder: ?*BodyIrBuilder = null,
     .delivery: ?Slice<RuntimeDelivery> = null,
     .fuel: u32 = 65536u32,
 ) -> SelectOutcome
@@ -150,7 +150,7 @@ pub fn select_infer_impl(
     overlay: *ImplOverlay<.A = OA, .allocator = oa>,
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
-    .builder: ?*BodyIrBuilder<> = null,
+    .builder: ?*BodyIrBuilder = null,
     .delivery: ?Slice<RuntimeDelivery> = null,
     .fuel: u32 = 65536u32,
 ) -> SelectOutcome

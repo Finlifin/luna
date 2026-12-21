@@ -22,9 +22,9 @@ pub enum TokenId {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for TokenId;
 
-impl Send for TokenId {}
+unsafe impl Send for TokenId {}
 
-impl Sync for TokenId {}
+unsafe impl Sync for TokenId {}
 
 impl TokenId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
@@ -224,9 +224,9 @@ pub enum TokenKind {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for TokenKind;
 
-impl Send for TokenKind {}
+unsafe impl Send for TokenKind {}
 
-impl Sync for TokenKind {}
+unsafe impl Sync for TokenKind {}
 
 pub pure fn lookup_keyword(text: str) -> ?TokenKind {
     text match {

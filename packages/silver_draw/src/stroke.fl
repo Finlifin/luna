@@ -1,0 +1,107 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use primitives.BezierPrimitive;
+use silver_layout.{Rect, Vec2}
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+pub enum StrokePattern {
+    solid,
+    dots(f32),
+    dashes(f32, f32),
+}
+
+derive Clone, Copy for StrokePattern;
+
+pub struct PathStroke {
+    pub pattern: StrokePattern = .solid,
+    pub width: f32 = 2.0f32,
+    pub color: LinearColor,
+
+    -- Optional horizontal envelope for fading a plot into its margins.
+    pub fade: ?Rect = null,
+}
+
+derive Clone, Copy for PathStroke;
+
+impl PathStroke {
+    pub fn dot(self, items: *Vec<BezierPrimitive>, p: Vec2)
+    where
+        outcomes modify(items) and read(.heap) and write(.heap) and kill(items.buffer()) and kill(.heap) and system(),
+    {
+        var ink = self.color;
+        var width = self.width;
+        if self.fade is f? do {
+            let t = ((p.x - f.x).min(f.right() - p.x) / f.height.max(0.001f32)).max(0.0f32).min(1.0f32);
+            width *= 0.69f32 + 0.31f32 * t;
+            ink.a *= 0.19f32 + 0.81f32 * t;
+        }
+        items.push(BezierPrimitive { a: p, b: p, c: p, stroke_width: width, color: ink });
+    }
+
+    -- Return the distance to the next mark. Pass it to the next segment
+    -- so a join neither doubles a point nor restarts a dash pattern.
+    pub fn quad(self, items: *Vec<BezierPrimitive>, a: Vec2, b: Vec2, c: Vec2, phase: f32) -> f32
+    where
+        outcomes modify(items) and read(.heap) and write(.heap) and kill(items.buffer()) and kill(.heap) and system(),
+    {
+        let pitch = self.pattern match {
+            .solid => {
+                items.push(BezierPrimitive { a: a, b: b, c: c, stroke_width: self.width, color: self.color });
+                return 0.0f32;
+            },
+            .dots(spacing) => spacing.max(0.5f32),
+            .dashes(on, off) => on.max(0.25f32) + off.max(0.25f32),
+        }
+        let dash = self.pattern match {
+            .dashes(on, _) => on.max(0.25f32),
+            _ => 0.0f32,
+        }
+        var gap = phase.max(0.0f32);
+        var prev = a;
+        let mid = a.add(c).scale(0.5f32);
+        let steps = if b.x == mid.x and b.y == mid.y { 1usize } else { 32usize }
+        for step in 1usize..(steps + 1usize) {
+            let t = step.as(f32) / steps.as(f32);
+            let u = 1.0f32 - t;
+            let next = a.scale(u * u).add(b.scale(2.0f32 * u * t)).add(c.scale(t * t));
+            let segment = next.sub(prev);
+            let length = segment.length();
+            if length > 0.0f32 and length.is_finite() {
+                var offset = if dash > 0.0f32 and gap < pitch and gap + dash > pitch { gap - pitch } else { gap }
+                while offset < length {
+                    let start = prev.add(segment.scale(offset.max(0.0f32) / length));
+                    if dash > 0.0f32 {
+                        let stop = prev.add(segment.scale((offset + dash).min(length) / length));
+                        items
+                            .push(
+                                BezierPrimitive { a: start, b: start.add(stop).scale(0.5f32), c: stop, stroke_width: self.width, color: self.color },
+                            );
+                    } else {
+                        self.dot(items, start);
+                    }
+                    break while offset + pitch <= offset;
+                    offset += pitch;
+                }
+                gap = (offset - length).max(0.0f32);
+            }
+            prev = next;
+        }
+        gap
+    }
+}
+
+test plot_dots_keep_spacing_across_a_steep_join {
+    var dots = Vec<BezierPrimitive>.new();
+    let peak = Vec2.new(120.0f32, 42.0f32);
+    let stroke = PathStroke { color: LinearColor.from_hex(0xFFFFFFu32, 1.0f32), pattern: .dots(4.35f32) }
+    let gap = stroke.quad(dots.ref, Vec2.new(81.0f32, 160.0f32), Vec2.new(100.5f32, 42.0f32), peak, 0.0f32);
+    let _ = stroke.quad(dots.ref, peak, Vec2.new(139.5f32, 42.0f32), Vec2.new(159.0f32, 44.0f32), gap);
+    assert(dots.len() > 34usize);
+    for i in 1usize..dots.len() {
+        let point = dots[i].*;
+        let step = point.a.sub(dots[i - 1usize].a.*).length();
+        assert(step > 4.1f32 and step < 4.36f32);
+        assert(point.a.sub(point.c).length() == 0.0f32 and point.stroke_width < step);
+    }
+}

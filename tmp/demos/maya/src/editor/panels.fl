@@ -2,27 +2,22 @@ use canvas.*;
 use editor.*;
 use mesh_kit.{Face, Mesh, V, View, v}
 use silver_gui.style.linear_rgb;
-use silver_gui.{SilverApp, Theme, UiChildren, UiNode, Vec2, hbox, theme_ctx, vbox, window_config}
+use silver_gui.{SilverApp, UiChildren, UiNode, Vec2, hbox, theme_ctx, vbox, window_config}
 use silver_widgets.{Metrics, Palette}
 use std.collections.Vec;
 use std.prelude.*;
 
-fn make_gui(height: i32) -> SilverApp {
-    let cfg = window_config { title: "Modeling", width: 435u32, height: height.as(u32), scale_factor: 1.0f32, target_hz: 60u32 }
-    SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! {
+fn make_gui(height: i32, .width: u32 = 435u32) -> SilverApp {
+    let cfg = window_config { title: "Modeling", width: width, height: height.as(u32), scale_factor: 1.0f32, target_hz: 60u32 }
+    SilverApp.new_wgpu_fallback(cfg, demo_controls.theme())! {
         _ => builtin.control.runtime_abort(),
     }
 }
 
 impl Editor {
     fn tree(*self) -> #[theme_ctx] UiNode {
-        var p = Palette.dark();
-        p.surface = 0x1b1b1b;
-        p.tint = 0x303030;
-        p.muted = 0xbcbcbc;
-        p.on_tint = TXT;
-        p.ink = TXT;
-        p.metrics = Metrics { height: 28.0, radius: 0.0, font: 13u16 }
+        var p = Palette.current()#;
+        p.metrics = Metrics { height: 28.0, radius: 6.0, font: 13u16 }
         let id = self.scene.active.unwrap_or(usize.MAX);
         var rows = UiChildren.new();
         for j in 0usize..self.layout.rows() {
@@ -35,9 +30,9 @@ impl Editor {
                         width: 163px,
                         height: 22px,
                         tag: 1000u32 + i.as(u32),
-                        bg: linear_rgb(if i == id { 0x303030u32 } else { p.surface }),
-                        hbox { width: 3px, height: 22px, bg: linear_rgb(if i == id { 0xffffffu32 } else { p.surface }) },
-                        p.text("   +", 24.0, 22.0, .ink = 0xddddddu32)#,
+                        bg: linear_rgb(if i == id { demo_style.TINT } else { p.surface }),
+                        hbox { width: 3px, height: 22px, bg: linear_rgb(if i == id { demo_style.ACCENT } else { p.surface }) },
+                        p.text("   +", 24.0, 22.0, .ink = demo_style.INK)#,
                         p.text(m.name.as_str(), 134.0, 22.0, .size = 13u16)#,
                     },
                 );
@@ -115,7 +110,7 @@ impl Editor {
                 width: 260px,
                 height: silver_widgets.widgets.px(self.layout.dock_height().as(f32)),
                 padding: 10.0f32,
-                bg: linear_rgb(0x1b1b1b),
+                bg: linear_rgb(demo_style.SURFACE),
                 hbox { width: 240px, height: 24px, bg: linear_rgb(p.tint), p.text("  Channel Box", 239.0, 24.0, .size = 13u16)# },
                 p.caption("Drag values to adjust", 240.0)#,
                 vbox { width: 240px, height: 358px, fields },
@@ -125,9 +120,43 @@ impl Editor {
         }
     }
 
+    fn search_field(*self, c: *Canvas, x: i32, width: i32) {
+        -- Use the same editing, shaping and selection path as the gallery.
+        let dpi = c.dpi.*;
+        let w = layout.px(width, dpi);
+        let h = layout.px(28, dpi);
+        let start = layout.px(x, dpi);
+        let top = layout.px(3, dpi);
+        return while w <= 0 or start < 0 or start + w > c.width.* or top + h > c.height.*;
+        var palette = Palette.from_colors(demo_controls.scheme());
+        palette.metrics = Metrics { height: 28.0, radius: 7.0, font: 13u16 }
+        let field = self.query.field(palette, "Search commands", true, width.as(f32), .height = 28.0f32)# {
+            theme_ctx() => demo_controls.theme(),
+        }
+        if c.search matches null {
+            var app = make_gui(28, .width = width.as(u32));
+            app.fit_surface(w.as(u32), h.as(u32))! {
+                _ => builtin.control.runtime_abort(),
+            }
+            c.search.* = app;
+        }
+        let gui? = c.search else { return; }
+        let _ = gui.render_tree(field, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let bytes = gui.rgba_bytes();
+        for row in 0..h {
+            for col in 0..w {
+                let i = ((row * w + col) * 4).as(usize);
+                c.rgb[c.index(start + col, top + row)].* =
+                    bytes[i].*.as(u32) * 65536u32 + bytes[i + 1usize].*.as(u32) * 256u32 + bytes[i + 2usize].*.as(u32);
+            }
+        }
+    }
+
     fn docks(*self, c: *Canvas) {
         let root = self.tree()# {
-            theme_ctx() => Theme.silver_dark(),
+            theme_ctx() => demo_controls.theme(),
         }
         let _ = c.gui.render_tree(root, null)! {
             _ => builtin.control.runtime_abort(),
@@ -157,7 +186,7 @@ impl Editor {
         if not l.compact or self.drawer.* == 1 {
             let rows = l.rows().as(i32);
             let len = self.scene.items.len().as(i32).max(rows);
-            c.rect(218, l.dock_y() + 76 + rows * 22 * self.scroll.*.as(i32) / len, 3, rows * 22 * rows / len, 0x606060);
+            c.rect(218, l.dock_y() + 76 + rows * 22 * self.scroll.*.as(i32) / len, 3, rows * 22 * rows / len, demo_style.MUTED);
         }
     }
 

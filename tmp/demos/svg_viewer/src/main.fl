@@ -1,8 +1,11 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
 mod tests;
 mod files;
 mod viewer;
 
-use silver_desktop.DesktopWindow;
+use silver_desktop.{DesktopEvent, DesktopWindow}
 use silver_gui.CanvasSurface;
 use std.prelude.*;
 use viewer.{Viewer, config}
@@ -15,7 +18,7 @@ fn snapshot(path: str, dest: str) -> i32 {
     }
     var viewer = Viewer.new();
     viewer.open(path);
-    if viewer.doc.source.is_empty() {
+    if viewer.tabs.current().doc.source.is_empty() {
         let _ = std.fmt.println("{}", viewer.status);
         return 2i32;
     }
@@ -33,17 +36,76 @@ fn snapshot(path: str, dest: str) -> i32 {
     0i32
 }
 
-fn desktop(path: str) -> i32 {
+fn desktop(args: *Vec<String>) -> i32 {
     var win = DesktopWindow.open("Silver SVG", 1100u32, 740u32, .decoration = .client)! {
         _ => {
             let _ = std.fmt.println("Silver SVG needs a Wayland display and libsilver_window.so");
             return 1i32;
         },
     }
+    let _ = win.menu_key("Open SVG", .char(111u8), .ctrl = true);
+    let _ = win.menu_key("Fit", .home);
+    let _ = win.menu_key("Actual size", .char(49u8));
+    let _ = win.menu_key("Zoom in", .char(43u8));
+    let _ = win.menu_key("Zoom out", .char(45u8));
+    let _ = win.menu_key("Toggle grid", .char(103u8));
+    let _ = win.menu_key("Close tab", .char(119u8), .ctrl = true);
+    win.accept_files(true);
     var viewer = Viewer.new();
-    viewer.open(path);
+    if args.len() < 2usize {
+        viewer.open(SAMPLE);
+    } else {
+        for i in 1usize..args.len() {
+            viewer.open(args[i].as_str());
+        }
+    }
     CanvasSurface.run(win.ref, config(), viewer.ref)! {
         _ => return 2i32,
+    }
+    0i32
+}
+
+-- Time the same pointer capture, view diff and raster path as the desktop.
+fn bench(path: str) -> i32 {
+    var surface = CanvasSurface.new(config(), 1540u32, 1036u32, 1.4f32)! {
+        _ => return 1i32,
+    }
+    var viewer = Viewer.new();
+    viewer.open(path);
+    return 2i32 while viewer.tabs.current().doc.source.is_empty();
+    let _ = surface.draw(viewer.ref)! {
+        _ => return 3i32,
+    }
+    for pass in 0usize..2usize {
+        let down = DesktopEvent.mouse_down(770i32, 518i32, 1u8);
+        let up = DesktopEvent.mouse_up(770i32, 518i32, 1u8);
+        surface.input(viewer.ref, down.ref);
+        if pass == 1usize {
+            surface.input(viewer.ref, up.ref);
+        }
+        for i in 0usize..132usize {
+            let delta = if i / 6usize % 2usize == 0usize { 1i32 } else { -1i32 }
+            let x = (i % 12usize).as(i32);
+            let offset = if x < 6i32 { x + 1i32 } else { 11i32 - x }
+            let event = if pass == 0usize {
+                DesktopEvent.mouse_move(770i32 + 25i32 * offset, 518i32 + 7i32 * offset)
+            } else {
+                DesktopEvent.mouse_wheel(delta)
+            }
+            let start = std.time.Instant.now();
+            surface.input(viewer.ref, event.ref);
+            let drawn = surface.draw(viewer.ref)! {
+                _ => return 3i32,
+            }
+            let us = start.elapsed().as_micros().as(u64);
+            return 4i32 while not drawn or viewer.render_failed;
+            if i >= 12usize {
+                std.fmt.println("frame {} {}", pass, us)! {
+                    _ => return 5i32,
+                }
+            }
+        }
+        surface.input(viewer.ref, up.ref);
     }
     0i32
 }
@@ -52,13 +114,15 @@ pub fn main() -> i32 {
     let args = std.env.args()! {
         _ => return 1i32,
     }
-    return desktop(SAMPLE) while args.len() < 2usize;
-    if args[1].as_str() == "--snapshot" {
+    if args.len() >= 2usize and args[1].as_str() == "--bench" {
+        return bench(if args.len() >= 3usize { args[2].as_str() } else { SAMPLE });
+    }
+    if args.len() >= 2usize and args[1].as_str() == "--snapshot" {
         if args.len() < 3usize {
             let _ = std.fmt.println("Usage: svg_viewer --snapshot OUTPUT.ppm [FILE.svg]");
             return 1i32;
         }
         return snapshot(if args.len() >= 4usize { args[3].as_str() } else { SAMPLE }, args[2].as_str());
     }
-    desktop(args[1].as_str())
+    desktop(args.ref)
 }

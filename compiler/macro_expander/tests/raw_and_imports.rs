@@ -269,10 +269,10 @@ fn at_use_import_forms_shadowing_diamond_dedup_ambiguity_and_visibility() {
 }
 
 #[test]
-fn skips_comments_strings_take_views_token_buffers_and_ordinary_use_at_pkg() {
+fn skips_comments_strings_take_views_token_buffers_and_ordinary_use() {
     let src = r#"
-        use @attrs.derivation.default as automatic;
-        use @other.{item1, item2}
+        use attrs.derivation.default as automatic;
+        use other.{item1, item2}
         fn f(value: str) {
             -- @unknown { ignored in comment }
             {- nested {- @unknown { also ignored } -} -}
@@ -462,7 +462,7 @@ fn mode3_token_macros_compose_and_enforce_delimiters_depth_and_budgets() {
         }
     }
 
-    // 1. Chained Mode 3 + Mode 4 inside Mode 3 + Template macros + ordinary `use @local.helper;`
+    // 1. Chained Mode 3 + Mode 4 inside Mode 3 + Template macros + ordinary `use local.helper;`
     let mut exec = MockMode3Executor;
     let mut ctx = ExpansionContext {
         current_package: 0,
@@ -473,7 +473,7 @@ fn mode3_token_macros_compose_and_enforce_delimiters_depth_and_budgets() {
     let expanded = run_expand_with_context(
         r#"
         @use scripts.passthrough;
-        use @local.helper;
+        use local.helper;
 
         define mk_fn(name, val) {
             fn $name() -> i32 { $val }
@@ -489,7 +489,7 @@ fn mode3_token_macros_compose_and_enforce_delimiters_depth_and_budgets() {
     .unwrap();
     let out = expanded.source_text.as_deref().unwrap();
     assert!(
-        out.contains("use @local .helper ;") || out.contains("use @local.helper;"),
+        out.contains("use local .helper ;") || out.contains("use local.helper;"),
         "{out}"
     );
     assert!(out.contains("fn get_one() -> i32"), "{out}");
@@ -556,7 +556,7 @@ fn scan_referenced_macro_roots_filters_builtins_comments_strings_and_buffers() {
     let only_builtin = scan_referenced_macro_roots(
         r#"
         @use builtin.str.raw;
-        use @local.helper;
+        use local.helper;
         fn f(s: str) {
             -- @ghost.m { 1 }
             let x = "@fake.m { 2 }";

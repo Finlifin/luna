@@ -1,0 +1,86 @@
+# Phase 1 Native Compilation Stack Benchmark, Differential-Testing & Acceptance Harness
+
+Reproducible benchmark, differential-testing, streaming-hydration RSS, zero-dependency ELF audit, and zero-LLVM bootstrap fixed-point suite for **Proposal 0013** (§十) and **Spec 04** (`compiler-neo/docs/design/04-hydrate-linker-and-flurry-rt.md` §六).
+
+## Directory Layout
+
+| Path | Role |
+|---|---|
+| `run_phase1_bench.py` | Stdlib-only Python 3 benchmark & acceptance runner (`debug-speed`, `max-opt-perf`, `streaming-rss`, `zero-deps`, `diff-oracle`, `bootstrap-fixed-point`, `all` / `all-gates`, `self-test` / `--self-test`). |
+| `workloads/utf8_validate.fl` | High-throughput UTF-8 validation (`std.simd.bytes.{all_ascii,validate_utf8}` + `std.text.utf8.Utf8Byte` declarative `pattern enum` + negative invalid-sequence probes). |
+| `workloads/json_scan.fl` | Stage-1 SIMD structural JSON scanner (`Simd<u8, N>`, `Mask<N>`, carry-less `prefix_xor`, cross-chunk escape parity, `pattern enum` structural classifier & balanced nesting check). |
+| `workloads/bitvec_automata.fl` | Exhaustive 32-bit `discrete_tag` `PacketWord` bitfield decoder + 8-lane 64-state bit-parallel Shift-Or automaton (`BitVec` slicing, `count_ones`, `trailing_zeros`). |
+| `workloads/simd_memops.fl` | Bulk `memcpy`/`memmove`/`memset`/`memcmp`, 1..=64B branch-light `copy_bytes_short_64`, vectorized search/count, and native-width SIMD fold digest (exercises `flurry_rt` & IPRA). |
+| `workloads/osdc_coro.fl` | Zero-TLS OSDC delimited continuations (`BoundedStackPool<1024usize>`, compile-time `require_bounded_stack_bytes`, 16,384 coroutines × 4-round yield/resume + OSDCU `abort_raw` cancellation, 0 stack leaks). |
+| `workloads/graph_csr.fl` | DOD CSR graph with zero-niche 4B `?NodeId` handles, two-pass counting-sort construction, Kahn topological sort + longest-path DP, and Bellman-style relaxation sweeps (high RA pressure + `Ext-TSP`). |
+| `workloads/compile_scale_gen.py` | Deterministic synthetic `N`-function (`100` / `1,000` / `10,000` atomic CGUs) Flurry package generator + `--touch-single-fn` single-function hot-patch mutator. |
+
+Every runtime workload is 100% self-contained (zero external fixtures), deterministic, self-checking, and emits a canonical single-line checksum:
+
+```text
+bench=<name> iters=<N> checksum=<u64>
+```
+
+so `TPDE == max-opt == backend_llvm` equivalence is verified automatically on every run.
+
+## Acceptance Gates (Proposal 0013 §十 & Spec 04 §六)
+
+| Mode | Metric / Invariant | Hard Gate |
+|---|---|---|
+| `--mode debug-speed` | Cold compile+hydrate wall clock (`TPDE -O0` vs `LLVM -O0`) + 1-fn hot-patch | Cold speedup **>= 20.0×**; identical checksum; hot-patch latency recorded (`< 5 ms` target via `Wild` Path 1) |
+| `--mode max-opt-perf` | Interleaved A/B median runtime (`max-opt -O3 --native-target` vs `LLVM -O3 --native-target`) | **Peak >= +20.0%**, **Geometric Mean >= +5.0%**, 100% checksum identity |
+| `--mode streaming-rss` | Path 2 (`--hydrate-mode=parallel`) vs Path 3 (`--hydrate-mode=streaming --hydrate-mem-budget`) & `-j 1` vs `-j N` | **`sha256(Path2) == sha256(Path3)`**, **`sha256(j=1) == sha256(j=N)`**, peak RSS `<= budget * 1.15` |
+| `--mode zero-deps` | `readelf -d / -l / -s / -r` static ELF audit | **0 `libLLVM`**, **0 `libc`/`PT_INTERP`/`crt*.o`** (pure Flurry), **0 `STT_TLS` / `TPOFF`** |
+| `--mode diff-oracle` | 3-way behavioral equivalence on all 6 workloads | **0 exit-code or checksum drift** across `TPDE`, `max-opt`, and `backend_llvm` |
+| `--mode bootstrap-fixed-point` | Stage-0 → Stage-1 → Stage-2 → Stage-3 native self-compile | Stage-1 0 `libLLVM`, Stage-2 pure native, **`sha256(Stage-2) == sha256(Stage-3)`** |
+
+## Usage Examples
+
+```bash
+# 0. Offline harness self-test (no luna/cargo builds)
+python3 -B compiler-neo/tests/bench_phase1/run_phase1_bench.py --self-test
+
+# 1. Dry-run command inspection (all Phase-1 gates)
+python3 -B compiler-neo/tests/bench_phase1/run_phase1_bench.py --mode all-gates --dry-run
+
+# 2. Three-way differential equivalence (TPDE == max-opt == LLVM)
+python3 -B compiler-neo/tests/bench_phase1/run_phase1_bench.py \
+  --mode diff-oracle \
+  --native-luna compiler-neo/target/stage1/luna \
+  --llvm-luna target/release/luna \
+  -j 1
+
+# 3. Debug (-O0) compile+hydrate speed benchmark (1,000 atomic CGUs + Path 1 .flpatch)
+python3 -B compiler-neo/tests/bench_phase1/run_phase1_bench.py \
+  --mode debug-speed \
+  --scale-funcs 1000 \
+  --native-luna compiler-neo/target/stage1/luna \
+  --llvm-luna target/release/luna \
+  -j 1
+
+# 4. Max-opt runtime performance (pinned core, median-of-5, optional perf stat)
+python3 -B compiler-neo/tests/bench_phase1/run_phase1_bench.py \
+  --mode max-opt-perf \
+  --runs 5 --warmups 2 --taskset 0 --perf-stat \
+  --native-luna compiler-neo/target/stage1/luna \
+  --llvm-luna target/release/luna \
+  --json-out /tmp/flurry-bench-phase1/max_opt_report.json
+
+# 5. Bounded-memory streaming hydration RSS & determinism verification
+python3 -B compiler-neo/tests/bench_phase1/run_phase1_bench.py \
+  --mode streaming-rss \
+  --scale-funcs 10000 --budget-mib 512 --rodata-bytes 4096 \
+  --native-luna compiler-neo/target/stage1/luna \
+  -j 2
+
+# 6. Zero external dependencies & zero ELF TLS static audit
+python3 -B compiler-neo/tests/bench_phase1/run_phase1_bench.py \
+  --mode zero-deps \
+  --native-luna compiler-neo/target/stage1/luna
+```
+
+## Anti-OOM & Measurement Discipline
+
+- Every compilation acquires the shared `/tmp/luna-dev-002/luna-safe.lock` flock (strictly 1 compilation at a time), enforces `MemAvailable >= 6144 MiB` preflight (`--min-ram-mib`), defaults to `-j 1` (anti-OOM cap `<= 2`, matching `development/luna_safe.py` and `AGENTS.md` §6), and runs a 0.25s process-tree `/proc/<pid>/status` `VmRSS` + `MemAvailable` SIGKILL watchdog (`--max-rss-mib 6144`, `--kill-avail-mib 4096`).
+- Peak RSS combines per-child `os.wait4` (`ru_maxrss`) and sampled process-tree `VmRSS`, while blocking `os.wait4` keeps wall-clock measurements free of polling sleep quantization error (critical for `< 5 ms` hot-patch timing).
+- `max-opt-perf` interleaves `native` and `llvm` execution order across rounds (`A,B`, `B,A`, …) to neutralize CPU thermal throttling and turbo-boost drift, reporting median, `[min, max]`, IQR, and deterministic 95% bootstrap confidence intervals.

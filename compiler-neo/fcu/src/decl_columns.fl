@@ -14,9 +14,9 @@ use std.sync.{Send, Sync}
 use synth.SynthDefinition;
 use verify_summary.FnVerificationSummary;
 
-impl Send for DeclColumns {}
+unsafe impl Send for DeclColumns {}
 
-impl Sync for DeclColumns {}
+unsafe impl Sync for DeclColumns {}
 
 -- The checked projection list refines one local result bound. Only
 -- the portable footprint can cross the package boundary. Without the
@@ -58,7 +58,7 @@ struct DeclColumns {
     layouts: Vec<?TypeLayout>,
     offsets: Vec<u64>,
     body_indices: Vec<?u32>,
-    bodies: Vec<BodyIr<>>,
+    bodies: Vec<BodyIr>,
     fields: Vec<TermId>,
     field_names: Vec<SymId>,
     associated: Vec<DeclId>,
@@ -82,7 +82,7 @@ impl DeclColumns {
             layouts: Vec<?TypeLayout>.new(),
             offsets: Vec<u64>.new(),
             body_indices: Vec<?u32>.new(),
-            bodies: Vec<BodyIr<>>.new(),
+            bodies: Vec<BodyIr>.new(),
             fields: Vec<TermId>.new(),
             field_names: Vec<SymId>.new(),
             associated: Vec<DeclId>.new(),
@@ -168,6 +168,11 @@ impl DeclColumns {
                     );
             let index = self.local_index(id).unwrap();
             self.meta[index].is_module.* = owner.item_tag matches .mod_def or .mod_decl;
+            if owner.item_tag == .static_def {
+                self.meta[index].is_static.* = true;
+                self.meta[index].is_mutable_static.* = owner.modifiers.is_mutable;
+                self.meta[index].is_uninit_static.* = owner.body.is_none();
+            }
             let start = hir.diag_span(owner.node).unwrap().start;
             let rel = hir.node(owner.node).unwrap().span;
             let origin = if rel.is_expansion() { start } else { start - rel.rel_start }
@@ -237,6 +242,7 @@ impl DeclColumns {
         .names: Slice<SymId> = Slice<SymId>.empty(),
         .kind: NominalKind = .structure,
         .encoding: ?luna_pool.EnumRepr = null,
+        .has_quote_params: bool = false,
     ) -> bool
     where
         outcomes
@@ -270,6 +276,7 @@ impl DeclColumns {
         self.meta[i].fields.* = r;
         self.meta[i].encoding.* = encoding;
         self.meta[i].kind.* = kind;
+        self.meta[i].has_quote_params.* = has_quote_params;
         true
     }
 
@@ -349,13 +356,13 @@ impl DeclColumns {
         true
     }
 
-    fn body(*self, id: DeclId) -> &self ?*BodyIr<> {
+    fn body(*self, id: DeclId) -> &self ?*BodyIr {
         let i? = self.local_index(id) else { return null; }
         let k? = self.body_indices.get(i).unwrap() else { return null; }
         self.bodies.get_ref(k.as(usize))
     }
 
-    fn set_body(*self, id: DeclId, body: BodyIr<>, .transparent: bool = false) -> bool
+    fn set_body(*self, id: DeclId, body: BodyIr, .transparent: bool = false) -> bool
     where
         outcomes
             modify(self, body'cell)

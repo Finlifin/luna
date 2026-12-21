@@ -1,0 +1,1089 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_cmtt_purity_cmp_defer_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_cmtt_scope_extrusion_and_hygiene::s35a_uad_boxed",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Boxed { v: i32 }\nimpl Drop for Boxed { fn drop(*self) { self.v.* = 99i32; } }\n\nfn main() -> i32 {\n    const escaped = do {\n        let local = Boxed { v: 7i32 };\n        '(local.v)\n    };\n    ~<escaped>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2403"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-A: CMTT Scope Extrusion Rejection & Hygienic Controls ──────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_cmtt_scope_extrusion_and_hygiene::s35a_copy_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn main() -> i32 {\n    const escaped = do {\n        let local = 42i32;\n        '(local)\n    };\n    ~<escaped>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2403"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-A: CMTT Scope Extrusion Rejection & Hygienic Controls ──────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_cmtt_scope_extrusion_and_hygiene::s35a_coincidental_rebind",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn main() -> i32 {\n    let local = 100i32;\n    const escaped = do {\n        let local = 7i32;\n        '(local)\n    };\n    let _ = local;\n    ~<escaped>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2403"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-A: CMTT Scope Extrusion Rejection & Hygienic Controls ──────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_cmtt_scope_extrusion_and_hygiene::s35a_positive",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nfn selected(flag: bool) -> i32 {\n    let value = 1i32;\n    const keep_outer = '(value);\n    if flag {\n        let value = 2i32;\n        let _ = value;\n        ~<keep_outer>\n    } else {\n        let value = 2i32;\n        value\n    }\n}\n\nfn unused_inner() -> i32 {\n    const ok_code = do {\n        let unused = 99i32;\n        let _ = unused;\n        '(40i32)\n    };\n    ~<ok_code>\n}\n\nfn main() -> i32 {\n    let a = selected(true);\n    let b = selected(false);\n    let c = unused_inner();\n    a + b + c\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-A: CMTT Scope Extrusion Rejection & Hygienic Controls ──────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_cmtt_scope_extrusion_and_hygiene::s35a_positive_o0",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn selected(flag: bool) -> i32 {\n    let value = 1i32;\n    const keep_outer = '(value);\n    if flag {\n        let value = 2i32;\n        let _ = value;\n        ~<keep_outer>\n    } else {\n        let value = 2i32;\n        value\n    }\n}\n\nfn unused_inner() -> i32 {\n    const ok_code = do {\n        let unused = 99i32;\n        let _ = unused;\n        '(40i32)\n    };\n    ~<ok_code>\n}\n\nfn main() -> i32 {\n    let a = selected(true);\n    let b = selected(false);\n    let c = unused_inner();\n    a + b + c\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 43,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-A: CMTT Scope Extrusion Rejection & Hygienic Controls ──────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_purity_attributes_enforced::s35b_bad_p4",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.purity.p4\nfn bad_p4(p: *i32) -> i32 {\n    p.* = 1i32;\n    0i32\n}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-B: `^attrs.purity.{p4,p5}` Enforcement ────────────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_purity_attributes_enforced::s35b_bad_p5_loop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\nfn inf() -> i32 { while true {} 0i32 }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-B: `^attrs.purity.{p4,p5}` Enforcement ────────────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_purity_attributes_enforced::s35b_bad_p5_rec",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\nfn rec(n: i32) -> i32 { rec(n + 1i32) }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-B: `^attrs.purity.{p4,p5}` Enforcement ────────────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_purity_attributes_enforced::s35b_bad_p5_div",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\nfn div_fn(a: i32, b: i32) -> i32 { a / b }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-B: `^attrs.purity.{p4,p5}` Enforcement ────────────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_purity_attributes_enforced::s35b_bad_p5_vol_struct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.volatile\nstruct Reg { raw: u32 }\n\n^attrs.purity.p5\nfn read_reg(r: *Reg) -> u32 { r.*.raw }\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-B: `^attrs.purity.{p4,p5}` Enforcement ────────────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_purity_attributes_enforced::s35b_bad_p5_vol_field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct HasVol {\n    ^attrs.volatile\n    reg: u32,\n}\n\n^attrs.purity.p5\nfn read_field(h: *HasVol) -> u32 { h.*.reg }\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-B: `^attrs.purity.{p4,p5}` Enforcement ────────────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_purity_attributes_enforced::s35b_bad_p5_imported",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse attrs.purity.p5;\n\n^p5\nfn imported_div(a: i32, b: i32) -> i32 { a / b }\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-B: `^attrs.purity.{p4,p5}` Enforcement ────────────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_purity_attributes_enforced::s35b_good_purity",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse attrs.purity.p5;\n\n^attrs.purity.p4\nfn sum_to(n: i32) -> i32 {\n    var acc = 0i32;\n    var i = 1i32;\n    while i <= n {\n        acc = acc + i;\n        i = i + 1i32;\n    }\n    acc\n}\n\n^p5\nfn half_plus_one(a: i32) -> i32 {\n    var v = a / 2i32;\n    v = v + 1i32;\n    v\n}\n\nfn main() -> i32 {\n    sum_to(5i32) + half_plus_one(10i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-B: `^attrs.purity.{p4,p5}` Enforcement ────────────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0035_purity_attributes_enforced::s35b_good_o0",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse attrs.purity.p5;\n\n^attrs.purity.p4\nfn sum_to(n: i32) -> i32 {\n    var acc = 0i32;\n    var i = 1i32;\n    while i <= n {\n        acc = acc + i;\n        i = i + 1i32;\n    }\n    acc\n}\n\n^p5\nfn half_plus_one(a: i32) -> i32 {\n    var v = a / 2i32;\n    v = v + 1i32;\n    v\n}\n\nfn main() -> i32 {\n    sum_to(5i32) + half_plus_one(10i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 21,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0035 S35-B: `^attrs.purity.{p4,p5}` Enforcement ────────────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::i51_cmp_parity",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ncomptime fn check_ordered_ct() -> i32 {\n    var score = 0i32;\n    if 1.5f64 < 2.5f64 { score = score + 1i32; }\n    if 1.5f32 <= 2.5f32 { score = score + 2i32; }\n    if 2.5f64 > 1.5f64 { score = score + 4i32; }\n    if 2.5f64 >= 2.5f64 { score = score + 8i32; }\n    if 'a' < 'b' and 'b' <= 'b' and 'z' > 'a' and 'z' >= 'z' { score = score + 16i32; }\n    let nan = 0.0f64 / 0.0f64;\n    if not (nan < 1.0f64) and not (nan <= 1.0f64) and not (nan > 1.0f64) and not (nan >= 1.0f64) {\n        score = score + 32i32;\n    }\n    let inf = 1.0f64 / 0.0f64;\n    let ninf = -1.0f64 / 0.0f64;\n    if ninf < -0.0f64 and -0.0f64 <= 0.0f64 and 0.0f64 >= -0.0f64 and inf > 1.0e300f64 {\n        score = score + 64i32;\n    }\n    let b: BitVec<4> = 0b1010;\n    if (b[1] and not b[0]) == 1 {\n        score = score + 1i32;\n    }\n    score\n}\n\nconst CT_SCORE: i32 = check_ordered_ct();\n\nfn check_ordered_rt() -> i32 {\n    var score = 0i32;\n    if 1.5f64 < 2.5f64 { score = score + 1i32; }\n    if 1.5f32 <= 2.5f32 { score = score + 2i32; }\n    if 2.5f64 > 1.5f64 { score = score + 4i32; }\n    if 2.5f64 >= 2.5f64 { score = score + 8i32; }\n    if 'a' < 'b' and 'b' <= 'b' and 'z' > 'a' and 'z' >= 'z' { score = score + 16i32; }\n    let nan = 0.0f64 / 0.0f64;\n    if not (nan < 1.0f64) and not (nan <= 1.0f64) and not (nan > 1.0f64) and not (nan >= 1.0f64) {\n        score = score + 32i32;\n    }\n    let inf = 1.0f64 / 0.0f64;\n    let ninf = -1.0f64 / 0.0f64;\n    if ninf < -0.0f64 and -0.0f64 <= 0.0f64 and 0.0f64 >= -0.0f64 and inf > 1.0e300f64 {\n        score = score + 64i32;\n    }\n    let b: BitVec<4> = 0b1010;\n    if (b[1] and not b[0]) == 1 {\n        score = score + 1i32;\n    }\n    score\n}\n\nfn main() -> i32 {\n    let rt = check_ordered_rt();\n    if CT_SCORE == rt { CT_SCORE } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::i51_cmp_parity_o0",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ncomptime fn check_ordered_ct() -> i32 {\n    var score = 0i32;\n    if 1.5f64 < 2.5f64 { score = score + 1i32; }\n    if 1.5f32 <= 2.5f32 { score = score + 2i32; }\n    if 2.5f64 > 1.5f64 { score = score + 4i32; }\n    if 2.5f64 >= 2.5f64 { score = score + 8i32; }\n    if 'a' < 'b' and 'b' <= 'b' and 'z' > 'a' and 'z' >= 'z' { score = score + 16i32; }\n    let nan = 0.0f64 / 0.0f64;\n    if not (nan < 1.0f64) and not (nan <= 1.0f64) and not (nan > 1.0f64) and not (nan >= 1.0f64) {\n        score = score + 32i32;\n    }\n    let inf = 1.0f64 / 0.0f64;\n    let ninf = -1.0f64 / 0.0f64;\n    if ninf < -0.0f64 and -0.0f64 <= 0.0f64 and 0.0f64 >= -0.0f64 and inf > 1.0e300f64 {\n        score = score + 64i32;\n    }\n    let b: BitVec<4> = 0b1010;\n    if (b[1] and not b[0]) == 1 {\n        score = score + 1i32;\n    }\n    score\n}\n\nconst CT_SCORE: i32 = check_ordered_ct();\n\nfn check_ordered_rt() -> i32 {\n    var score = 0i32;\n    if 1.5f64 < 2.5f64 { score = score + 1i32; }\n    if 1.5f32 <= 2.5f32 { score = score + 2i32; }\n    if 2.5f64 > 1.5f64 { score = score + 4i32; }\n    if 2.5f64 >= 2.5f64 { score = score + 8i32; }\n    if 'a' < 'b' and 'b' <= 'b' and 'z' > 'a' and 'z' >= 'z' { score = score + 16i32; }\n    let nan = 0.0f64 / 0.0f64;\n    if not (nan < 1.0f64) and not (nan <= 1.0f64) and not (nan > 1.0f64) and not (nan >= 1.0f64) {\n        score = score + 32i32;\n    }\n    let inf = 1.0f64 / 0.0f64;\n    let ninf = -1.0f64 / 0.0f64;\n    if ninf < -0.0f64 and -0.0f64 <= 0.0f64 and 0.0f64 >= -0.0f64 and inf > 1.0e300f64 {\n        score = score + 64i32;\n    }\n    let b: BitVec<4> = 0b1010;\n    if (b[1] and not b[0]) == 1 {\n        score = score + 1i32;\n    }\n    score\n}\n\nfn main() -> i32 {\n    let rt = check_ordered_rt();\n    if CT_SCORE == rt { CT_SCORE } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 128,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::i51_bv_lt_rt",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn main() -> i32 {\n    let a: BitVec<4> = 0b0010;\n    let b: BitVec<4> = 0b0100;\n    if a < b { 1i32 } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::i51_bv_lt_ct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nconst R: i32 = do {\n    let a: BitVec<4> = 0b0010;\n    let b: BitVec<4> = 0b0100;\n    if a < b { 1i32 } else { 0i32 }\n};\nfn main() -> i32 { R }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::if_i32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 { if 42 { 10i32 } else { 20i32 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::if_str",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 { if \"hello\" { 10i32 } else { 20i32 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::if_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 { let x = 1i32; if x.ref { 10i32 } else { 20i32 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::if_bitvec_and_not",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 { let b: BitVec<4> = 0b1010; if b[1] and not b[0] { 42i32 } else { 1i32 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::if_bitvec_not",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 { let b: BitVec<4> = 0b1010; if not b[0] { 42i32 } else { 1i32 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::if_bitvec_index",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 { let b: BitVec<4> = 0b1010; if b[1] { 42i32 } else { 1i32 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::when_i32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 { when { 42 => 10i32, else => 20i32 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::return_while_i32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn f() -> i32 { return 10i32 while 42; 20i32 } fn main() -> i32 { f() }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0051_comptime_ordered_cmp_and_if_condition_checking::match_guard_i32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 { 1i32 match { x if 42 => x, _ => 0i32 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0051: Comptime Ordered Cmp & Condition Type Checking ───────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0045_defer_parameter_linearity::i45b_sink_defer_linear",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Tok { id: i32 }\nimpl Linear for Tok {}\ncomptime fn Pick(b: bool) -> Type { if b { Tok } else { i32 } }\n\nfn sink_defer(comptime b: bool, x: defer Pick(b)) -> i32 { 42i32 }\n\nfn main() -> i32 {\n    sink_defer(true, Tok { id: 7i32 })\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0045 Defect B: `defer` Parameter Linearity Enforcement ─────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0045_defer_parameter_linearity::i45b_sink_defer_copy",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Tok { id: i32 }\nimpl Linear for Tok {}\ncomptime fn Pick(b: bool) -> Type { if b { Tok } else { i32 } }\n\nfn sink_defer(comptime b: bool, x: defer Pick(b)) -> i32 { 42i32 }\n\nfn main() -> i32 {\n    sink_defer(false, 7i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0045 Defect B: `defer` Parameter Linearity Enforcement ─────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0045_defer_parameter_linearity::i45b_sink_defer_copy_o0",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Tok { id: i32 }\nimpl Linear for Tok {}\ncomptime fn Pick(b: bool) -> Type { if b { Tok } else { i32 } }\n\nfn sink_defer(comptime b: bool, x: defer Pick(b)) -> i32 { 42i32 }\n\nfn main() -> i32 {\n    sink_defer(false, 7i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0045 Defect B: `defer` Parameter Linearity Enforcement ─────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0045_defer_parameter_linearity::i45b_consume_defer",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Tok { id: i32 }\nimpl Linear for Tok {}\ncomptime fn Pick(b: bool) -> Type { if b { Tok } else { i32 } }\n\nfn consume_defer(comptime b: bool, x: defer Pick(b)) -> i32 {\n    inline if b {\n        let Tok { id } = x;\n        id\n    } else {\n        x\n    }\n}\n\nfn main() -> i32 {\n    consume_defer(true, Tok { id: 7i32 }) + consume_defer(false, 10i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0045 Defect B: `defer` Parameter Linearity Enforcement ─────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::issue_0045_defer_parameter_linearity::i45b_consume_defer_o0",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Tok { id: i32 }\nimpl Linear for Tok {}\ncomptime fn Pick(b: bool) -> Type { if b { Tok } else { i32 } }\n\nfn consume_defer(comptime b: bool, x: defer Pick(b)) -> i32 {\n    inline if b {\n        let Tok { id } = x;\n        id\n    } else {\n        x\n    }\n}\n\nfn main() -> i32 {\n    consume_defer(true, Tok { id: 7i32 }) + consume_defer(false, 10i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 17,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0045 Defect B: `defer` Parameter Linearity Enforcement ─────────────"
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::cmtt_loop_chain_and_local_ptr_purity_e2e::cmtt_dfa_chain",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Transition {\n    source: u32,\n    byte: u8,\n    target: u32,\n}\n\ncomptime fn build_step(edges: meta.List<Transition>) -> < state: u32, byte: u8 |- ?u32 > {\n    var code: < state: u32, byte: u8 |- ?u32 > = '(null);\n    var remaining = edges.len();\n    while remaining > 0usize {\n        remaining -= 1usize;\n        let edge = edges[remaining];\n        let src = edge.source;\n        let b = edge.byte;\n        let tgt = edge.target;\n        let previous = code;\n        code = '(if state == src and byte == b {\n            tgt\n        } else {\n            ~<previous>\n        });\n    }\n    code\n}\n\nfn step(state: u32, byte: u8) -> ?u32 {\n    const edges: meta.List<Transition> = [\n        Transition { source: 0u32, byte: 97u8, target: 1u32 },\n        Transition { source: 1u32, byte: 98u8, target: 1u32 },\n        Transition { source: 1u32, byte: 99u8, target: 1u32 },\n        Transition { source: 1u32, byte: 100u8, target: 2u32 },\n    ];\n    const dispatch = build_step(edges);\n    ~[state = state, byte = byte]<dispatch>\n}\n\nfn run_dfa(bytes: Array<u8, 4>, len: usize) -> bool {\n    var pos = 0usize;\n    var st = 0u32;\n    while pos < len {\n        let next? = step(st, bytes[pos].*) else { return false; };\n        st = next;\n        pos += 1usize;\n    }\n    st == 2u32\n}\n\nfn main() -> i32 {\n    var score = 0i32;\n    if run_dfa([97u8, 100u8, 0u8, 0u8], 2usize) { score = score + 10i32; }\n    if run_dfa([97u8, 98u8, 99u8, 100u8], 4usize) { score = score + 10i32; }\n    if not run_dfa([97u8, 98u8, 99u8, 0u8], 3usize) { score = score + 11i32; }\n    if not run_dfa([97u8, 100u8, 100u8, 0u8], 3usize) { score = score + 11i32; }\n    score\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::cmtt_loop_chain_and_local_ptr_purity_e2e::cmtt_dfa_chain_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Transition {\n    source: u32,\n    byte: u8,\n    target: u32,\n}\n\ncomptime fn build_step(edges: meta.List<Transition>) -> < state: u32, byte: u8 |- ?u32 > {\n    var code: < state: u32, byte: u8 |- ?u32 > = '(null);\n    var remaining = edges.len();\n    while remaining > 0usize {\n        remaining -= 1usize;\n        let edge = edges[remaining];\n        let src = edge.source;\n        let b = edge.byte;\n        let tgt = edge.target;\n        let previous = code;\n        code = '(if state == src and byte == b {\n            tgt\n        } else {\n            ~<previous>\n        });\n    }\n    code\n}\n\nfn step(state: u32, byte: u8) -> ?u32 {\n    const edges: meta.List<Transition> = [\n        Transition { source: 0u32, byte: 97u8, target: 1u32 },\n        Transition { source: 1u32, byte: 98u8, target: 1u32 },\n        Transition { source: 1u32, byte: 99u8, target: 1u32 },\n        Transition { source: 1u32, byte: 100u8, target: 2u32 },\n    ];\n    const dispatch = build_step(edges);\n    ~[state = state, byte = byte]<dispatch>\n}\n\nfn run_dfa(bytes: Array<u8, 4>, len: usize) -> bool {\n    var pos = 0usize;\n    var st = 0u32;\n    while pos < len {\n        let next? = step(st, bytes[pos].*) else { return false; };\n        st = next;\n        pos += 1usize;\n    }\n    st == 2u32\n}\n\nfn main() -> i32 {\n    var score = 0i32;\n    if run_dfa([97u8, 100u8, 0u8, 0u8], 2usize) { score = score + 10i32; }\n    if run_dfa([97u8, 98u8, 99u8, 100u8], 4usize) { score = score + 10i32; }\n    if not run_dfa([97u8, 98u8, 99u8, 0u8], 3usize) { score = score + 11i32; }\n    if not run_dfa([97u8, 100u8, 100u8, 0u8], 3usize) { score = score + 11i32; }\n    score\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::cmtt_loop_chain_and_local_ptr_purity_e2e::pure_local_multihop_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npure fn update_private() -> i32 {\n    var flag = 0i32;\n    let p = flag.ref;\n    let slot = p.ref;\n    slot.*.* = 42i32;\n    flag\n}\n\nfn main() -> i32 { update_private() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::cmtt_loop_chain_and_local_ptr_purity_e2e::pure_local_multihop_o2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure fn update_private() -> i32 {\n    var flag = 0i32;\n    let p = flag.ref;\n    let slot = p.ref;\n    slot.*.* = 42i32;\n    flag\n}\n\nfn main() -> i32 { update_private() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::cmtt_loop_chain_and_local_ptr_purity_e2e::pure_param_multihop_bad",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure fn mutate_param(out: *i32) -> void {\n    let slot = out.ref;\n    slot.*.* = 1i32;\n}\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::runtime_dependent_optional_self_preserves_storage_environment::rt_dep_self_opt",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct NodeStorage {\n    values: Array<u32, 3>,\n    left_indices: Array<u32, 3>,\n}\n\nstruct NodeIndex\nwhere quote storage: lift *NodeStorage\n{\n    index: u32,\n\n    unsafe fn value(*self) -> ?u32 {\n        let idx = self.index.*;\n        if idx < 3u32 {\n            storage.*.values[idx.as(usize)].*\n        } else {\n            null\n        }\n    }\n\n    unsafe fn left(*self) -> ?Self {\n        let idx = self.index.*;\n        if idx < 3u32 {\n            let child = storage.*.left_indices[idx.as(usize)].*;\n            if child < 3u32 {\n                Self { index: child }\n            } else {\n                null\n            }\n        } else {\n            null\n        }\n    }\n}\n\nfn main() -> i32 {\n    let storage = NodeStorage {\n        values: [10u32, 20u32, 22u32],\n        left_indices: [3u32, 0u32, 1u32],\n    };\n    let root = NodeIndex<storage.ref> { index: 2u32 };\n    unsafe {\n        let rv = root.value() match { v? => v, null => 0u32 };\n        let cv = root.left() match {\n            c? => c.value() match { v? => v, null => 0u32 },\n            null => 0u32,\n        };\n        (rv + cv).as(i32)\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_cmtt_purity_cmp_defer_e2e::runtime_dependent_optional_self_preserves_storage_environment::rt_dep_self_opt_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct NodeStorage {\n    values: Array<u32, 3>,\n    left_indices: Array<u32, 3>,\n}\n\nstruct NodeIndex\nwhere quote storage: lift *NodeStorage\n{\n    index: u32,\n\n    unsafe fn value(*self) -> ?u32 {\n        let idx = self.index.*;\n        if idx < 3u32 {\n            storage.*.values[idx.as(usize)].*\n        } else {\n            null\n        }\n    }\n\n    unsafe fn left(*self) -> ?Self {\n        let idx = self.index.*;\n        if idx < 3u32 {\n            let child = storage.*.left_indices[idx.as(usize)].*;\n            if child < 3u32 {\n                Self { index: child }\n            } else {\n                null\n            }\n        } else {\n            null\n        }\n    }\n}\n\nfn main() -> i32 {\n    let storage = NodeStorage {\n        values: [10u32, 20u32, 22u32],\n        left_indices: [3u32, 0u32, 1u32],\n    };\n    let root = NodeIndex<storage.ref> { index: 2u32 };\n    unsafe {\n        let rv = root.value() match { v? => v, null => 0u32 };\n        let cv = root.left() match {\n            c? => c.value() match { v? => v, null => 0u32 },\n            null => 0u32,\n        };\n        (rv + cv).as(i32)\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

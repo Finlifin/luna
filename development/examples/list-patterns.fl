@@ -1,5 +1,4 @@
-typealias Type = .Type'builtin;
-typealias Size = .u64'builtin;
+typealias Size = u64;
 
 pub trait ListView {
     assoc Element: Type;

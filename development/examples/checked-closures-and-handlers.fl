@@ -1,16 +1,9 @@
 -- Run with checked ownership and cleanup:
--- python3 -B development/cargo.py run -p luna -- development/examples/checked-closures-and-handlers.fl --interpret entry --copy-protocol Duplicate --drop-protocol Retire
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
 struct Ticket {
     ready: bool,
 }
 
-impl Retire for Ticket {
+impl Drop for Ticket {
     fn drop(*self) {
         -- Cleanup must still see the initialized field after each control exit.
         assumes self.ready.*;

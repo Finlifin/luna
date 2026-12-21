@@ -62,7 +62,7 @@ pub fn hkdf_sha256_expand_into(prk: Array<u8, 32>, info: Slice<u8>, okm: Slice<u
     }
     return while total == 0usize;
 
-    let okm_base = okm.ref.as_ptr();
+    let okm_base = unsafe { okm.ref.as_ptr() };
     var prev = Array<u8, 32>.from_repeat(0u8);
     var written: usize = 0usize;
     var counter: u8 = 1u8;

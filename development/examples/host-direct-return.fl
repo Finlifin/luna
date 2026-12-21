@@ -1,22 +1,12 @@
 -- The handler returns from install, not from the operation's machine entry.
--- Run with Duplicate/Retire; expected output: (bool true).
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
-typealias U = .u128'builtin;
+-- Uses builtin.prelude Copy/Drop protocols; expected output: (bool true).
+typealias U = u128;
 
 struct Watch {
     target: *bool,
 }
 
-impl Retire for Watch {
+impl Drop for Watch {
     fn drop(*self) {
         let previous = self.target.*.*;
         assumes not previous;

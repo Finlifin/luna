@@ -16,7 +16,7 @@ test hir_ids_and_variant_view {
     let pkg = PackageId.new(0u16).unwrap();
     let file = FileId.from_raw(0u32).unwrap();
     let module = ModuleId.new(0u32).unwrap();
-    var hir = FileHir<>.new(pkg, file, module);
+    var hir = FileHir.new(pkg, file, module);
     let target_decl = DeclId.new(99u32).unwrap();
     let e = hir.push_expr(HirExprTag.resolved_def, target_decl.raw_u32().as(u64), ItemRelSpan.SYNTHETIC);
 

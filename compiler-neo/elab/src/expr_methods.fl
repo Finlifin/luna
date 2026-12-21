@@ -33,7 +33,7 @@ struct Invocation {
 
 derive Copy, Clone for Invocation;
 
-fn type_arguments(body: *luna_body_ir.BodyIr<>, span: luna_base.ExtraSlice) -> !ElabErr Vec<TypeRef> {
+fn type_arguments(body: *luna_body_ir.BodyIr, span: luna_base.ExtraSlice) -> !ElabErr Vec<TypeRef> {
     let words = body.extra_slice();
     var out = Vec<TypeRef>.new();
     let at = span.start_usize();
@@ -51,6 +51,7 @@ struct Inherent {
     id: DeclId,
     parent: DeclId,
     inputs: Vec<TypeRef>,
+    open_receiver: bool = false,
 }
 
 impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
@@ -218,9 +219,22 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn member_binder(*self, id: DeclId) -> !ElabErr bool {
-        let file? = self.input.*.for_decl(id) else { return false; }
-        var signature = Binder.open(fc, file, id)!;
-        signature.ref.has_method_frame()
+        if self.input.*.for_decl(id) is file? do {
+            var signature = Binder.open(fc, file, id)!;
+            return signature.ref.has_method_frame();
+        }
+        let saved = fc.signature(id)! {
+            _ => return false,
+        }
+        let core? = saved else { return false; }
+        let sig? = sigs.function_core(fc, core.term()) else { return false; }
+        let count = fc.pool.extra_word(sig, 1usize).unwrap_or(0u32).as(usize);
+        for j in 0usize..count {
+            let word? = fc.pool.extra_word(sig, 2usize + count + j / 16usize) else { break; }
+            let sort = word.wrapping_shr((j % 16usize * 2usize).as(u32))'bitvec[0..2].as(u32);
+            return true while sort != 2u32;
+        }
+        false
     }
 
     fn member_signature(
@@ -283,8 +297,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn trait_arguments(*self, iface: DeclId, t: TypeRef, explicit: ?HirNodeId) -> !ElabErr ?Vec<TypeRef> {
         var caller = Binder.open(fc, self.input.*, self.source_owner())!;
         caller.evidence = self.unit.*;
-        if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
-            caller.alias_args = self.unit.*.subst.as_slice();
+        if self.input.default_owner.*.is_none() {
+            caller.alias_args = sigs.unit_alias_args(self.unit.*);
         }
 
         var args = Vec<TypeRef>.new();
@@ -469,7 +483,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             return not slot.is_mutable and (not slot.is_param or self.quote_scope.*.is_some());
         }
-        return true while self.observing_inline.* and self.observed_types.contains(term);
+        return true while self.checking_inline.* and self.observed_types.contains(term);
         return false while tag == RawTermTag.function;
 
         if luna_pool.data_is_term(tag) {
@@ -508,7 +522,22 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let contract = self.method_id(interface, name);
         let provided = self.method_id(owner, name);
-        let d = if provided is method? do {
+        let overridden =
+            contract.is_some()
+                and luna_resolution
+                    .has_pending_specialization(
+                        self.pt.*,
+                        t,
+                        interface,
+                        record.phase,
+                        self.unit.*.overlay,
+                        self.unit.*.inf,
+                        self.unit.*.ptc,
+                        .trait_args = arguments,
+                    );
+        let d = if overridden {
+            contract.unwrap()
+        } else if provided is method? do {
             method
         } else {
             -- A default keeps the selected implementation as evidence.
@@ -593,6 +622,20 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.UnresolvedMandatoryObligation while not universal!;
     }
 
+    fn is_proven_tuple(*self, t: TypeRef) -> !ElabErr bool {
+        return false while luna_pool.all_closed(fc.pool, [t.core].as_slice());
+        var binder = Binder.open(fc, self.input.*, self.source_owner())!;
+        if infra_inherent.evidence(binder.ref, t.core, null)! is known? do {
+            return true while known matches .category(.product);
+        }
+        for i in 0usize..self.tuple_domains.len() {
+            let other = self.tuple_domains.get(i).unwrap();
+            return true while other == t.core
+                or self.unit.*.ptc.prove(.ty_eq(other, t.core), .pool = fc.pool) matches .proved(_);
+        }
+        false
+    }
+
     fn inherent_member(*self, t: TypeRef, name: SymId, constant: bool) -> !ElabErr ?Inherent {
         var picked: ?Inherent = null;
         var depth: ?u32 = null;
@@ -657,6 +700,112 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
 
+        -- A type parameter proven to be a tuple via `Type.predicates.is_tuple(T)`
+        -- may invoke unconstrained parametric inherent methods on `Tuple`
+        -- (for example `src_ptr.elem_ptr(i)` inside `inline for`).
+        if (picked matches null) and (self.is_proven_tuple(t)!) {
+            if ingest.builtin_binding(fc, self.input.*, "Tuple") is tuple_decl? do {
+                let tuple_key =
+                    fc.pool.application(RawTermTag.normal_form_type, tuple_decl, Slice<TermId>.empty());
+                for k in 0usize..fc.mounted_image_count() + 1usize {
+                    let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+                    let group = fc.inherent_bucket_for(lane, tuple_key)! {
+                        _ => return error ElabErr.InvalidCall,
+                    }
+                    for i in group.start_usize()..group.end_usize() {
+                        let entry = fc.impl_entry(lane, i)! {
+                            _ => return error ElabErr.InvalidCall,
+                        }
+                        let phase_ok = self.phase() match {
+                            .runtime_phase => entry.phase != .compile_time,
+                            .comptime_phase => entry.phase != .runtime,
+                        }
+                        continue while not phase_ok or not entry.constraints.is_empty();
+                        continue while fc.pool.tag_of(entry.subject) != RawTermTag.normal_form_type;
+
+                        let id? = self.method_id(entry.impl_decl, name, .constant = constant) else {
+                            continue;
+                        }
+                        if lane != 0u8 {
+                            let row = fc.metadata(id)! {
+                                _ => return error ElabErr.InvalidDeclaration,
+                            }
+                            continue while not row.exported;
+                        }
+
+                        let words = fc.pool.extra_slice(entry.subject);
+                        continue while words.len < 3u32
+                            or fc.pool.extra_word(entry.subject, 0usize) != tuple_decl.raw_u32();
+                        var bound = Vec<TermId>.new();
+                        var parametric = true;
+                        for w in 2usize..words.len_usize() {
+                            let raw? = fc.pool.extra_word(entry.subject, w) else {
+                                parametric = false;
+                                break;
+                            }
+                            let formal? = TermId.from_raw(raw) else {
+                                parametric = false;
+                                break;
+                            }
+                            let ftag = fc.pool.tag_of(formal);
+                            if
+                                ftag != RawTermTag.bound
+                                    and ftag != RawTermTag.bound_large
+                                    and ftag != RawTermTag.hole
+                            {
+                                parametric = false;
+                                break;
+                            }
+                            for prev in 0usize..bound.len() {
+                                if bound.get(prev).unwrap() == formal {
+                                    parametric = false;
+                                    break;
+                                }
+                            }
+                            break while not parametric;
+                            bound.push(formal);
+                        }
+                        continue while not parametric or bound.len() != entry.params.as(usize);
+
+                        var inputs = Vec<TypeRef>.new();
+                        for p in 0usize..entry.params.as(usize) {
+                            var sort = luna_pool.Sort.comptime_val;
+                            for b_idx in 0usize..bound.len() {
+                                let b = bound.get(b_idx).unwrap();
+                                let btag = fc.pool.tag_of(b);
+                                if btag == RawTermTag.bound or btag == RawTermTag.bound_large {
+                                    let (_, slot, _) = fc.pool.bound_parts(b);
+                                    if slot == p.as(u32) {
+                                        sort = fc.pool.sort(b);
+                                        break;
+                                    }
+                                }
+                            }
+                            let arg_term = sort match {
+                                .ty => TermId.ty_any,
+                                .comptime_val =>
+                                    fc.pool.alloc_term(RawTermTag.rigid_value, t.core.raw_u32()),
+                                .runtime_val =>
+                                    fc.pool.alloc_term(RawTermTag.rigid_runtime, t.core.raw_u32()),
+                            }
+                            inputs.push(ty(arg_term));
+                        }
+
+                        let precision = entry.precision;
+                        continue while precision < depth.unwrap_or(0u32);
+                        tied = depth == precision;
+                        depth = precision;
+                        picked = Inherent {
+                            id: id,
+                            parent: entry.impl_decl,
+                            inputs: inputs,
+                            open_receiver: true,
+                        }
+                    }
+                }
+            }
+        }
+
         if tied {
             let msg =
                 std
@@ -676,9 +825,19 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let sig = self.inherent_signature(member, t)!;
         let decl = member.id.*;
 
-        -- The VM binds the receiver in its own frame. Only runtime calls
-        -- carry the impl slots through verification and monomorphization.
-        if member.inputs.is_empty() or self.phase() == .comptime_phase {
+        -- Retain impl substitutions for both runtime and pure comptime calls
+        -- so generic comptime inherent methods carry their specialization into
+        -- the VM frame and trait dispatch.
+        var has_env = false;
+        if self.phase() == .comptime_phase {
+            for i in 0usize..member.inputs.len() {
+                if member.inputs.get(i).unwrap().has_runtime_env() {
+                    has_env = true;
+                    break;
+                }
+            }
+        }
+        if member.inputs.is_empty() or has_env {
             return self.emit(n, RawOp.function, decl.raw_u32().as(u64), sig);
         }
 
@@ -700,7 +859,42 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             owner.evidence = self.unit.*;
             requirements.check(self.pt.*, self.unit.*, owner.ref, owner.owner.node, inputs)!;
         }
-        self.instance_signature(sig, parent, t, inputs, member.id.*)
+        let specialized = self.instance_signature(sig, parent, t, inputs, member.id.*)!;
+        return specialized while not member.open_receiver.*;
+
+        -- An inherent impl on `Tuple<.Es = Es>` spells `Self` as `Tuple<.Es = Es>`.
+        -- When invoked on an abstract type parameter `Tup` proven by `is_tuple(Tup)`,
+        -- rebind the receiver parameter (`*Self` or `Self`) to `Tup` so receiver
+        -- adaptation and argument inference match `*Tup` / `Tup`.
+        let fn_core? = sigs.function_core(fc, specialized.core) else { return specialized; }
+        let count = fc.pool.extra_word(fn_core, 1usize).unwrap().as(usize);
+        return specialized while count == 0usize;
+        let first = self.signature_term(fn_core, 2usize)!;
+        let expected_self = if (self.member_binder(member.id.*)!) {
+            fc.pool.try_lift_under_binders(t.core, 1u32).unwrap()
+        } else {
+            t.core
+        }
+        let replacement: ?TermId = if fc.pool.tag_of(first) == RawTermTag.pointer {
+            let pointee = TermId.from_raw(fc.pool.data_of(first)).ok_or(ElabErr.InvalidType)!;
+            if fc.pool.tag_of(pointee) == RawTermTag.normal_form_type {
+                fc.pool.alloc_term(RawTermTag.pointer, expected_self.raw_u32())
+            } else {
+                null
+            }
+        } else if fc.pool.tag_of(first) == RawTermTag.normal_form_type {
+            expected_self
+        } else {
+            null
+        }
+        let next_first? = replacement else { return specialized; }
+        var words = Vec<u32>.new();
+        for i in 0usize..fc.pool.extra_slice(fn_core).len_usize() {
+            words.push(fc.pool.extra_word(fn_core, i).unwrap());
+        }
+        words.set(2usize, next_first.raw_u32());
+        let rebuilt = fc.pool.intern(RawTermTag.function, 0u32, words.as_slice());
+        TypeRef.with_env(infra_methods.wrap_signature(fc, specialized.core, rebuilt)!, specialized.env)
     }
 
     -- A trait qualifier restricts lookup without converting the receiver.
@@ -713,10 +907,30 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         } else {
             target
         }
-        let name? = self.node(head).name else { return null; }
-        let iface? = sigs.reference(fc, self.input.*, head, name) else { return null; }
-        let declaration? = fc.decls.source(iface) else { return null; }
-        return null while declaration.owner.item_tag != .trait_def;
+        let hnode = self.node(head);
+        let name? = hnode.name else { return null; }
+        var found = sigs.reference(fc, self.input.*, head, name);
+        if found.is_none() and not hnode.children.is_empty() {
+            if self.child(hnode, 0usize) is first! do {
+                if self.kind(first) == .resolved_module {
+                    if self.module_decl(head, hnode) is d! do {
+                        found = d;
+                    }
+                }
+            }
+        }
+        let iface? = found else { return null; }
+        if fc.decls.source(iface) is declaration? do {
+            return null while declaration.owner.item_tag != .trait_def;
+            return iface;
+        }
+        let meta = fc.metadata(iface)! {
+            _ => return null,
+        }
+        return null while meta.is_module
+            or meta.is_static
+            or not meta.fields.is_empty()
+            or meta.associated.is_empty();
         iface
     }
 
@@ -742,7 +956,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
 
-        let source = self.check(origin, null)!;
+        let source = self.check_place(origin)!;
 
         -- Reachability constrains the producer's result. Select members
         -- on the carried value but keep the original expression and env
@@ -839,11 +1053,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         arguments: Slice<TypeRef>,
     ) -> !ElabErr ?Invocation {
         if qualified is iface? do {
-            -- Inline observation checks a signature before the generator
-            -- runs. Only its rollback-only trial can use this provisional
-            -- receiver. The selected path must still select a real impl.
-            -- Exhaust pointer lookup before deferring the pointee.
-            let probing = self.observing_inline.* and (receiver.is_none() or self.pointee(t).is_none());
+            -- Inline observation and deferred open inline control check a body
+            -- before the generator runs. Only those non-concrete paths may use
+            -- a provisional frame-dependent receiver; the specialized path must
+            -- still select a real impl. Exhaust pointer lookup before deferring.
+            let probing = self.checking_inline.* and (receiver.is_none() or self.pointee(t).is_none());
             if
                 (self.phase() == .comptime_phase or self.quote_scope.*.is_some() or probing)
                     and not t.has_runtime_env()
@@ -886,6 +1100,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let picked = self.inherent_member(t, name, false)!;
 
         if picked is member? do {
+            if member.open_receiver and self.staging.* {
+                self.open_selector.* = true;
+            }
             let method = self.inherent_callee(n, member.ref, t)!;
             let by_ref = if self.input.*.for_decl(member.id) is f? do {
                 f.owner(member.id).unwrap().modifiers.is_comptime
@@ -893,7 +1110,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 fc.pool.tag_of(self.value_type(method).core) == RawTermTag.comptime_function
             }
 
-            return Invocation { callee: method, receiver: receiver, by_ref: by_ref, subject: t }
+            return Invocation {
+                callee: method,
+                receiver: receiver,
+                by_ref: by_ref,
+                subject: t,
+                open_receiver: member.open_receiver,
+            }
         }
         let static_member =
             receiver.is_none()
@@ -978,12 +1201,23 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if fc.pool.tag_of(first) == RawTermTag.pointer and fc.pool.data_of(first) == expected.raw_u32() {
             let target = self.pointer_to(subject);
             call.receiver = if actual == subject {
+                return error self.packed_address() while self.projects_packed_field(receiver);
                 self.emit(n, RawOp.address_of, receiver.raw_u32().as(u64), target)
             } else {
                 self.coerce(n, receiver, target)!
             }
-        } else if actual != subject {
-            call.receiver = self.coerce(n, receiver, subject)!;
+        } else {
+            if
+                not invocation.by_ref
+                    and not self.unsafe_access()
+                    and self.static_place_read(receiver)
+                    and self.needs_move(actual)
+            {
+                self.reject_static_move(actual)!;
+            }
+            if actual != subject {
+                call.receiver = self.coerce(n, receiver, subject)!;
+            }
         }
         call
     }
@@ -1205,4 +1439,155 @@ test method_lookup_uses_an_active_associated_type_equation {
     let missing = expr_tests.program(scalar.as_str(), code.ref, .nested_owner = true);
     std.panic.assert(missing.is_err());
     std.panic.assert_eq(code, 2201u16);
+}
+
+test mounted_upstream_metadata_preserves_traits_nominals_statics_and_comptime_method_binders {
+    let path = std.fmt.format("/tmp/luna-upstream-meta-{}.flimg", std.process.id());
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let (key, builder, tag, imm_s, mut_s, len_m, elem_m) = do {
+        var upstream = Fcu.new(target);
+        let file =
+            expr_tests
+                .frontend(
+                    "pub struct Builder {} "
+                    "pub trait Tag { fn tag(self) -> u32; } "
+                    "pub static LIMIT: u32 = 10u32; "
+                    "pub static var COUNTER: u32 = 0u32; "
+                    "impl Builder { "
+                    "pub fn len(*self) -> usize { 0usize } "
+                    "pub unsafe fn get(*self, comptime index: usize) -> u32 { 0u32 } }",
+                    upstream.ref.strings,
+                );
+        let unit_in = input.UnitInput.new(file.ref, ingest.ingest_file(upstream.ref, file.ref)).unwrap();
+        var pt = luna_fcu.PerThread<upstream.ref>.new(0u8);
+        infra_tests.register(unit_in, pt.ref);
+        let b = infra_tests.find(upstream.ref, unit_in, "Builder");
+        let t = infra_tests.find(upstream.ref, unit_in, "Tag");
+        let s1 = infra_tests.find(upstream.ref, unit_in, "LIMIT");
+        let s2 = infra_tests.find(upstream.ref, unit_in, "COUNTER");
+        let len_sym = upstream.ref.strings.intern("len").unwrap();
+        let get_sym = upstream.ref.strings.intern("get").unwrap();
+        var m1 = b;
+        var m2 = b;
+        for i in 0usize..unit_in.range.len_usize() {
+            let d = unit_in.decl(i).unwrap();
+            let o = unit_in.owner(d).unwrap();
+            if o.name == len_sym {
+                m1 = d;
+            }
+            if o.name == get_sym {
+                m2 = d;
+            }
+        }
+        let digest = upstream.export_flimg(file.pkg, path.as_str()).unwrap();
+        (digest, b, t, s1, s2, m1, m2)
+    }
+    var mounted = Fcu.new(target);
+    mounted.mount_upstream_flimg(path.as_str(), key).unwrap();
+    std.panic.assert(mounted.ref.decls.source(builder).is_none());
+    let b_sig = mounted.signature(builder).unwrap().unwrap().term();
+    std.panic.assert(mounted.ref.pool.sort(b_sig) == .ty);
+    let t_meta = mounted.metadata(tag).unwrap();
+    std
+        .panic
+        .assert(
+            not t_meta.is_module
+                and not t_meta.is_static
+                and t_meta.fields.is_empty()
+                and not t_meta.associated.is_empty(),
+        );
+    let s1_meta = mounted.metadata(imm_s).unwrap();
+    std.panic.assert(s1_meta.is_static and not s1_meta.is_mutable_static and not s1_meta.is_uninit_static);
+    let s2_meta = mounted.metadata(mut_s).unwrap();
+    std.panic.assert(s2_meta.is_static and s2_meta.is_mutable_static and not s2_meta.is_uninit_static);
+    let local_file = expr_tests.frontend("fn dummy() -> u32 { 0u32 }", mounted.ref.strings);
+    let local_in =
+        input.UnitInput.new(local_file.ref, ingest.ingest_file(mounted.ref, local_file.ref)).unwrap();
+    var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+    let dummy_decl = local_in.decl(0usize).unwrap();
+    var unit = unit_elab.UnitElab.new(dummy_decl);
+    var state = Expressions<mounted.ref, exprs.RuntimeOwner> {
+        pt: pt.ref,
+        input: local_in,
+        unit: unit.ref,
+        returns: ty(TermId.ty_u32),
+        site: local_in.owner(dummy_decl).unwrap().node,
+        frames: Vec<exprs.Frame>.new(),
+    }
+    std.panic.assert(not state.ref.member_binder(len_m).unwrap());
+    std.panic.assert(state.ref.member_binder(elem_m).unwrap());
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test proven_tuple_receiver_resolves_parametric_tuple_inherent_methods {
+    var code = 0u16;
+    let header =
+        "struct List where T {} "
+        "impl List<T> where T { pub pure comptime fn len(self) -> usize { 1usize } } "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "pub pure comptime fn TupleElemType(es: List<Type>, idx: usize) -> Type { u32 } "
+        "fn mk_elem_ptr(p: *S) -> &p *R where S, R; "
+        "impl Tuple<.Es = Es> where Es: List<Type> { "
+        "pub pure comptime fn arity() -> usize { Es.len() } "
+        "pub pure comptime fn ElementType(index: usize) -> Type { TupleElemType(Es, index) } "
+        "pub fn elem_ptr(*self, comptime index: usize) -> &self *TupleElemType(Es, index) { "
+        "mk_elem_ptr<Self, TupleElemType(Es, index)>(self) } "
+        "pub fn count(*self) -> usize { 1usize } } "
+        "impl Tuple<u32, u32> { pub fn only_pair(*self) -> u32 { 0u32 } } "
+        "fn read_ptr(p: *T) -> T where T; "
+        "fn write_ptr(p: *T, value: T) where T; "
+        "fn sink(x: T) where T; "
+        "fn produce() -> T where T; ";
+
+    -- Parametric Tuple inherent methods resolve on `*Tup` with `is_tuple(Tup)`
+    -- and open `comptime_call` element types interoperate inside `inline for`.
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(p: *Tup) -> usize where Tup: Type, requires Type.predicates.is_tuple(Tup) "
+                "{{ inline for i in 0usize..Tup.arity() {{ const F = Tup.ElementType(i); "
+                "let fp = p.elem_ptr(i); let elem = read_ptr(fp); sink<F>(elem); "
+                "let out: F = produce<F>(); write_ptr(fp, out); }} p.count() }}",
+                header,
+            );
+    let body = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.function_instance));
+
+    -- Concrete type mismatches inside `inline for` still reject with E2202.
+    code = 0u16;
+    let bad_ty =
+        std
+            .fmt
+            .format(
+                "{}fn bad(p: *Tup) where Tup: Type, requires Type.predicates.is_tuple(Tup) "
+                "{{ inline for _ in 0usize..Tup.arity() {{ let wrong: u32 = true; }} }}",
+                header,
+            );
+    std.panic.assert(expr_tests.program(bad_ty.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+
+    -- Unconstrained generic type parameter still rejects with E2201.
+    code = 0u16;
+    let missing_pred = std.fmt.format("{}fn bad(p: *T) -> usize where T: Type {{ p.count() }}", header);
+    std
+        .panic
+        .assert(expr_tests.program(missing_pred.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+
+    -- Specialized concrete Tuple impl (`Tuple<u32, u32>`) is NOT selected by `is_tuple(Tup)`.
+    code = 0u16;
+    let specialized =
+        std
+            .fmt
+            .format(
+                "{}fn bad(p: *Tup) -> u32 where Tup: Type, requires Type.predicates.is_tuple(Tup) "
+                "{{ p.only_pair() }}",
+                header,
+            );
+    std
+        .panic
+        .assert(expr_tests.program(specialized.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
 }

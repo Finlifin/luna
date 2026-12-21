@@ -1,8 +1,6 @@
 -- Compile-time type-list inputs determine runtime local types.
 use meta.List;
 
-typealias Type = .Type'builtin;
-
 comptime fn First() -> Type where Es: List<Type> {
     Es[0]
 }
@@ -38,7 +36,7 @@ fn defaulted(value: defer First<Es>()) -> defer First<Es>() where .Es: List<Type
 fn defaulted_callbacks() -> bool {
     let annotated: fn(bool) -> bool = defaulted;
     let inferred = defaulted;
-    let explicit: fn(.u8'builtin) -> .u8'builtin = defaulted<.Es = [.u8'builtin]>;
+    let explicit: fn(u8) -> u8 = defaulted<.Es = [u8]>;
     annotated(true) and inferred(true) and explicit(42) == 42 and invoke(defaulted)
 }
 
@@ -52,7 +50,7 @@ fn reverse(value: defer First<Es>()) -> T where T, .Es: List<Type> = [T] {
 
 fn inferred_callbacks() -> bool {
     let flag: fn(bool) -> bool = forward;
-    let byte: fn(.u8'builtin) -> .u8'builtin = forward;
+    let byte: fn(u8) -> u8 = forward;
     let from_result: fn(bool) -> bool = reverse;
     flag(true) and byte(42) == 42 and from_result(true) and invoke(forward)
 }
@@ -76,17 +74,17 @@ fn captured_clauses() -> bool {
     a and b and not state
 }
 
-fn tagged(value: defer First<Es>(), state: *.u8'builtin) -> defer First<Es>() where Es: List<Type>, tag: .u8'builtin {
+fn tagged(value: defer First<Es>(), state: *u8) -> defer First<Es>() where Es: List<Type>, tag: u8 {
     state.* = tag;
     value
 }
 
-fn tagged_factory() -> fn(bool, *.u8'builtin) -> bool where tag: .u8'builtin {
+fn tagged_factory() -> fn(bool, *u8) -> bool where tag: u8 {
     tagged<[bool], tag>
 }
 
 fn captured_integer_clauses() -> bool {
-    var state: .u8'builtin = 0;
+    var state: u8 = 0;
     let first = tagged_factory<7>();
     let second = tagged_factory<255>();
     let a = first(true, state.ref);
@@ -110,20 +108,20 @@ fn evaluation_order() -> bool {
                 true
             },
         );
-    let byte = factory<.u8'builtin>();
+    let byte = factory<u8>();
     result and callee and argument and byte(42) == 42
 }
 
 fn run() -> bool {
-    let first: First<[bool, .u8'builtin]>() = true;
-    let second: Second<[.u8'builtin, bool]>() = true;
+    let first: First<[bool, u8]>() = true;
+    let second: Second<[u8, bool]>() = true;
     let fallback: Defaulted<>() = true;
-    let explicit: Defaulted<.Es = [bool, .u8'builtin]>() = true;
+    let explicit: Defaulted<.Es = [bool, u8]>() = true;
     let forwarded: Forward<[bool]>() = true;
     let flag = identity<[bool]>(forwarded);
-    let byte = identity<[.u8'builtin]>(42);
+    let byte = identity<[u8]>(42);
     let callback: fn(bool) -> bool = identity<[bool]>;
-    let byte_callback: fn(.u8'builtin) -> .u8'builtin = identity<[.u8'builtin]>;
+    let byte_callback: fn(u8) -> u8 = identity<[u8]>;
     let captured: fn(bool) -> bool = identity<[bool]>;
     let closure = || captured(true);
     first

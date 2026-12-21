@@ -1,0 +1,166 @@
+{-
+    Phase 1 Benchmark Workload: `simd_memops`
+
+    Exercises bulk & short buffer copy, overlapping move, vectorized comparison,
+    needle search, byte counting, and SIMD lane-parallel mixing/hashing:
+    - `std.simd.bytes.{copy_bytes_short_64, eq_bytes, find_byte, find_any_byte2, count_byte}`
+    - `std.simd.{Mask, Simd, native_lanes}`
+    - `builtin.mem.{copy_bytes, copy_bytes_nonoverlapping, set_bytes, compare_bytes}`
+      (routed to CGU-native `flurry_rt` multi-version SIMD `mem*` + IPRA in Phase 1)
+
+    Deterministic in-memory buffers -> prints canonical checksum for cross-backend
+    (`TPDE == max-opt == backend_llvm`) differential verification.
+-}
+use attrs.compilation.inline_always;
+use std.prelude.*;
+use std.simd.bytes.{copy_bytes_short_64, count_byte, eq_bytes, find_any_byte2, find_byte}
+use std.simd.{Mask, Simd, native_lanes}
+
+const FNV_OFFSET: u64 = 0xCBF29CE484222325u64;
+const FNV_PRIME: u64 = 0x100000001B3u64;
+const BENCH_ITERS: usize = 64usize;
+const BUF_LEN: usize = 65536usize;
+const N: usize = native_lanes(u8);
+
+^inline_always
+pure fn fnv_mix(h: u64, v: u64) -> u64 {
+    builtin.math.bit_xor(h, v) *% FNV_PRIME
+}
+
+^inline_always
+pure fn xorshift64(s: u64) -> u64 {
+    var x = s;
+    x = builtin.math.bit_xor(x, builtin.math.wrapping_shl(x, 13u32));
+    x = builtin.math.bit_xor(x, builtin.math.wrapping_shr(x, 7u32));
+    x = builtin.math.bit_xor(x, builtin.math.wrapping_shl(x, 17u32));
+    x
+}
+
+fn build_buffer(len: usize, seed: u64) -> Vec<u8> {
+    var buf = Vec<u8>.with_capacity(len);
+    var st = seed;
+    var i: usize = 0usize;
+    while i < len {
+        st = xorshift64(st);
+
+        -- Keep values in [1..=250] so sentinel needles (0xFE, 0xFF) are controlled
+        let b = (1u64 +% (st % 250u64)).as(u8);
+        buf.ref.push(b);
+        i += 1usize;
+    }
+
+    -- Plant deterministic sentinel needles near the tail for search workloads
+    let _ = buf.ref.set(len - 193usize, 0xFEu8);
+    let _ = buf.ref.set(len - 71usize, 0xFFu8);
+    buf
+}
+
+{-
+    SIMD lane-parallel XOR + wrapping-add digest over `bytes`.
+    Exercises vector loads, lane arithmetic, and horizontal reductions.
+-}
+fn simd_fold_digest(bytes: Slice<u8>) -> u64 {
+    let base = bytes.as_addr();
+    let len = bytes.len();
+    var acc_xor = Simd<u8, N>.zero();
+    var acc_sum = Simd<u8, N>.zero();
+    var off: usize = 0usize;
+    while off + N <= len {
+        let v = unsafe { Simd<u8, N>.load_unaligned_addr(base +% off) }
+        acc_xor = acc_xor.bit_xor(v);
+        acc_sum = acc_sum.add(v);
+        off += N;
+    }
+    if off < len {
+        let tail = Mask<N>.first_n(len - off);
+        let v = unsafe { Simd<u8, N>.load_masked_addr(base +% off, tail, Simd<u8, N>.zero()) }
+        acc_xor = acc_xor.bit_xor(v);
+        acc_sum = acc_sum.add(v);
+    }
+    var h = FNV_OFFSET;
+    h = fnv_mix(h, acc_xor.reduce_xor().as(u64));
+    h = fnv_mix(h, acc_sum.reduce_sum().as(u64));
+    h = fnv_mix(h, acc_xor.reduce_sum().as(u64));
+    h
+}
+
+{-
+    Exercises branch-light overlapping power-of-2 copies for every size in 1..=64
+    bytes, mirroring hot-path `flurry_rt.flurry_memcpy` short-size dispatch.
+-}
+fn exercise_short_copies(src: *Vec<u8>, dst: *Vec<u8>) -> u64 {
+    let src_addr = src.as_addr();
+    let dst_addr = dst.as_addr();
+    var copied_bytes: u64 = 0u64;
+    var off: usize = 0usize;
+    var step: usize = 1usize;
+    while off + 64usize <= BUF_LEN {
+        unsafe {
+            copy_bytes_short_64(dst_addr +% off, src_addr +% off, step);
+        }
+        copied_bytes = copied_bytes +% step.as(u64);
+        off += 64usize;
+        step += 1usize;
+        if step > 64usize {
+            step = 1usize;
+        }
+    }
+    copied_bytes
+}
+
+pub fn main() -> i32 {
+    var src = build_buffer(BUF_LEN, 0x9E3779B97F4A7C15u64);
+    var dst = build_buffer(BUF_LEN, 0x517CC1B727220A95u64);
+    var scratch = build_buffer(BUF_LEN, 0xD1B54A32D192ED03u64);
+
+    var checksum: u64 = FNV_OFFSET;
+    var iter: usize = 0usize;
+    while iter < BENCH_ITERS {
+        -- 1. Bulk non-overlapping copy src -> dst and verify byte-exact equality
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(dst.ref.as_addr(), src.as_addr(), BUF_LEN);
+        }
+        if not eq_bytes(src.as_slice(), dst.as_slice()) {
+            return 2i32;
+        }
+        if unsafe { builtin.mem.compare_bytes(src.as_addr(), dst.as_addr(), BUF_LEN) } != 0i32 {
+            return 5i32;
+        }
+
+        -- 2. Overlapping forward & backward memmove inside dst + memset tail scrub
+        let slide: usize = 257usize + (iter % 31usize);
+        let span: usize = BUF_LEN - 512usize;
+        unsafe {
+            builtin.mem.copy_bytes(dst.ref.as_addr() +% slide, dst.as_addr(), span);
+            builtin.mem.copy_bytes(dst.ref.as_addr(), dst.as_addr() +% slide, span);
+            builtin.mem.set_bytes(scratch.ref.as_addr(), (iter % 251usize).as(u8), 512usize);
+        }
+
+        -- 3. Short-copy sweep (1..=64 bytes) from dst -> scratch
+        let short_sum = exercise_short_copies(dst.ref, scratch.ref);
+
+        -- 4. Vectorized search + byte counting + SIMD digest
+        let p_fe = find_byte(src.as_slice(), 0xFEu8) match {
+            idx? => idx.as(u64),
+            null => return 3i32,
+        }
+        let p_any = find_any_byte2(src.as_slice(), 0xFFu8, 0xFEu8) match {
+            idx? => idx.as(u64),
+            null => return 4i32,
+        }
+        let cnt_a = count_byte(src.as_slice(), 0x42u8).as(u64);
+        let d_dst = simd_fold_digest(dst.as_slice());
+        let d_scr = simd_fold_digest(scratch.as_slice());
+
+        checksum = fnv_mix(checksum, short_sum);
+        checksum = fnv_mix(checksum, p_fe +% p_any +% cnt_a);
+        checksum = fnv_mix(checksum, d_dst);
+        checksum = fnv_mix(checksum, d_scr +% iter.as(u64));
+        iter += 1usize;
+    }
+
+    println("bench=simd_memops iters={} checksum={}", BENCH_ITERS, checksum)! {
+        _ => return 1i32,
+    }
+    0i32
+}

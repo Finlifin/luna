@@ -2,7 +2,6 @@
   Reflect a computed generic source before implementation subjects are ready.
   The generated record retains the nested field's nominal identity.
 -}
-use primitives.Type;
 
 struct Payload {
     enabled: bool,

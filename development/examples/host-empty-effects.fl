@@ -1,6 +1,6 @@
 -- luna host-empty-effects.fl --build run --output /tmp/flurry-empty-effects
 -- Expected native output: (unsigned-integer 42)
-typealias Count = .u32'builtin;
+typealias Count = u32;
 
 fn value() -> #[] Count {
     42

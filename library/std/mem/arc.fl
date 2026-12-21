@@ -91,9 +91,9 @@ impl Display for ArcRef<T> where T :- Display {
     }
 }
 
-impl Send for ArcRef<T> where T :- Sync {}
+unsafe impl Send for ArcRef<T> where T :- Sync {}
 
-impl Sync for ArcRef<T> where T :- Sync {}
+unsafe impl Sync for ArcRef<T> where T :- Sync {}
 
 struct ArcInner where T {
     strong: AtomicUsize,
@@ -337,7 +337,7 @@ where
     }
 }
 
-impl Send for Arc<T, .A = A, .allocator = alloc>
+unsafe impl Send for Arc<T, .A = A, .allocator = alloc>
 where
     T :- Send + Sync,
     A: Type,
@@ -345,7 +345,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for Arc<T, .A = A, .allocator = alloc>
+unsafe impl Sync for Arc<T, .A = A, .allocator = alloc>
 where
     T :- Send + Sync,
     A: Type,

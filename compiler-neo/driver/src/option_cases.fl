@@ -46,15 +46,15 @@ impl Discovery {
     fn bind(
         *self,
         queue: *MonoQueue<fc>,
-        overlay: *ImplOverlay<>,
+        overlay: *ImplOverlay,
         iface: DeclId,
         owner: DeclId,
         t: TermId,
     ) -> !DriverErr void where quote fc: *Fcu {
         var pt = PerThread<fc>.new(0u8);
-        var inf = InferenceArena<>.new();
-        var ptc = PtcSolver<>.new();
-        var builder = BodyIrBuilder<>.new(owner);
+        var inf = InferenceArena.new();
+        var ptc = PtcSolver.new();
+        var builder = BodyIrBuilder.new(owner);
         let empty = Vec<TypeRef>.new();
         let hit =
             select_trait_impl(
@@ -87,7 +87,7 @@ impl Discovery {
         self.entries.push(CodegenOptionCase { subject: t, is_some: presence, make_null: absent });
     }
 
-    fn subjects(*self, unit: *IirUnit<>) -> !DriverErr Vec<TermId> where quote fc: *Fcu {
+    fn subjects(*self, unit: *IirUnit) -> !DriverErr Vec<TermId> where quote fc: *Fcu {
         var result = Vec<TermId>.new();
         let pool = fc.pool;
         var pending = Vec<TermId>.new();
@@ -148,7 +148,7 @@ impl Discovery {
 
 -- Physical evidence must agree with both signatures before the caller
 -- and either callee can be partitioned into independent modules.
-fn check_targets(fc: *Fcu<>, units: Slice<IirUnit<>>, row: CodegenOptionCase) -> !DriverErr void {
+fn check_targets(fc: *Fcu, units: Slice<IirUnit>, row: CodegenOptionCase) -> !DriverErr void {
     var seen_test = false;
     var seen_absent = false;
     for i in 0usize..units.len() {

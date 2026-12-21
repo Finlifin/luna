@@ -30,7 +30,7 @@ impl RuntimeScope {
     -- call argument delivery, and retain its pointer carrier for checking.
     fn origin(
         *self,
-        pool: *luna_pool.SemanticPool<>,
+        pool: *luna_pool.SemanticPool,
         name: SymId,
         .address: bool = false,
     ) -> !ElabErr ?TermId {
@@ -112,12 +112,15 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             binder.quote_captures = cmtt.QuoteCaptures { scope: scope_id, locals: self.quote_captures }
         }
         binder.evidence = self.unit.*;
+        if self.input.default_owner.*.is_some() {
+            binder.scope_start = self.scope_start.*;
+        }
 
         let args = self.field_arguments()!;
         if not args.is_empty() {
             binder.alias_args = args.as_slice();
-        } else if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
-            binder.alias_args = self.unit.*.subst.as_slice();
+        } else if self.input.default_owner.*.is_none() {
+            binder.alias_args = sigs.unit_alias_args(self.unit.*);
         }
 
         let core = binder.resolve(id)!;
@@ -617,13 +620,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let meta = self.unit.*.inf.fresh_meta(sort, node.span);
             let t = self.unit.*.inf.try_intern_term(.meta(meta)).unwrap();
             if value is src? do {
-                let term = if defaulted {
-                    sigs.resolve_type(fc, input, d, src)!
+                let resolved = if defaulted {
+                    ty(sigs.resolve_type(fc, input, d, src)!)
                 } else {
-                    self.type_at(src)!
+                    self.local_type(src)!
                 }
 
-                let actual = self.unit.*.inf.try_intern_term(.frozen(ty(term))).unwrap();
+                let actual = self.unit.*.inf.try_intern_term(.frozen(resolved)).unwrap();
                 let ok = self.unit.*.inf.unify_in(fc.pool, t, actual)! {
                     _ => return error ElabErr.InvalidType,
                 }
@@ -877,4 +880,17 @@ test method_quote_domain_retains_receiver_inputs_and_runtime_identity {
             .fmt
             .format("{}{}", source, "var p=0u32; let y=Cell<u32,p.ref>{item:3u32} x.pin<u8,y.ref>(42u8) }");
     std.panic.assert(expr_tests.program(other.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test explicit_type_arguments_preserve_caller_runtime_environment {
+    let source =
+        "struct ChannelState where T, A, quote alloc: lift *A { item: T, } "
+        "fn try_alloc_box(val: U) -> U where U, A, quote alloc: lift *A { val } "
+        "fn try_channel(v: T) -> ChannelState<T, A, alloc> where T, A, quote alloc: lift *A { "
+        "let st = ChannelState<T, A, alloc> { item: v } "
+        "try_alloc_box<ChannelState<T, A, alloc>, A, alloc>(st) }";
+    var code = 0u16;
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.function_instance));
 }

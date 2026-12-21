@@ -19,9 +19,9 @@ pub enum Visibility {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for Visibility;
 
-impl Send for Visibility {}
+unsafe impl Send for Visibility {}
 
-impl Sync for Visibility {}
+unsafe impl Sync for Visibility {}
 
 pub enum StagePhase {
     runtime_phase,
@@ -30,9 +30,9 @@ pub enum StagePhase {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for StagePhase;
 
-impl Send for StagePhase {}
+unsafe impl Send for StagePhase {}
 
-impl Sync for StagePhase {}
+unsafe impl Sync for StagePhase {}
 
 pub enum PurityTier {
     p0,
@@ -45,9 +45,9 @@ pub enum PurityTier {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for PurityTier;
 
-impl Send for PurityTier {}
+unsafe impl Send for PurityTier {}
 
-impl Sync for PurityTier {}
+unsafe impl Sync for PurityTier {}
 
 pub enum SafetyLevel {
     safe_lvl,
@@ -57,9 +57,9 @@ pub enum SafetyLevel {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for SafetyLevel;
 
-impl Send for SafetyLevel {}
+unsafe impl Send for SafetyLevel {}
 
-impl Sync for SafetyLevel {}
+unsafe impl Sync for SafetyLevel {}
 
 pub enum EffectFlavor {
     direct_passing,
@@ -70,9 +70,9 @@ pub enum EffectFlavor {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for EffectFlavor;
 
-impl Send for EffectFlavor {}
+unsafe impl Send for EffectFlavor {}
 
-impl Sync for EffectFlavor {}
+unsafe impl Sync for EffectFlavor {}
 
 ^attrs.packed.bit
 pub struct FnModifiers {
@@ -86,7 +86,9 @@ pub struct FnModifiers {
     pub is_async: bool,
     pub is_quote: bool,
     pub is_open: bool,
-    pub _reserved: u6,
+    pub is_mutable: bool,
+    pub is_negative: bool,
+    pub _reserved: u4,
 }
 
 impl Clone for FnModifiers {
@@ -96,12 +98,17 @@ impl Clone for FnModifiers {
 impl Copy for FnModifiers {}
 
 impl Eq for FnModifiers {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self, other),
+    {
+        self.*'bitvec.as(u16) == other.*'bitvec.as(u16)
+    }
 }
 
-impl Send for FnModifiers {}
+unsafe impl Send for FnModifiers {}
 
-impl Sync for FnModifiers {}
+unsafe impl Sync for FnModifiers {}
 
 impl FnModifiers {
     pub const NONE: Self = Self {
@@ -115,7 +122,9 @@ impl FnModifiers {
         is_async: false,
         is_quote: false,
         is_open: false,
-        _reserved: 0u6,
+        is_mutable: false,
+        is_negative: false,
+        _reserved: 0u4,
     }
 
     pub pure fn to_u16(self) -> u16 = self'bitvec.as(u16);
@@ -165,9 +174,9 @@ pub struct OpPostfix {
 
 derive Clone, Copy, Eq, Hash, Debug for OpPostfix;
 
-impl Send for OpPostfix {}
+unsafe impl Send for OpPostfix {}
 
-impl Sync for OpPostfix {}
+unsafe impl Sync for OpPostfix {}
 
 impl OpPostfix {
     pub const EMPTY: Self = Self { bytes: [0u8, 0u8, 0u8, 0u8], len: 0u8 }

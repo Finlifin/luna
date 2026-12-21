@@ -67,10 +67,10 @@ pub struct MyRecord {
     id: u64,
     name: String,
 
-    impl use @codec_impl.json_encode;
+    impl use codec_impl.json_encode;
 }
 ```
-要点：`impl use` 不引入词法名、不支持 `*`/`as`/`pub`、同一具名实现最多挂载一次、自动随类型规范导出，修改实现方法体不会扰动 `types.fl` 的头部哈希；同级子模块相对路径可写 `impl use submod.name;`，从包根起写 `impl use @submod.name;`。（注：若在泛型运行时依赖结构体上遇到跨 CGU 链接符号缺口，暂保留同包普通 `impl`。）
+要点：`impl use` 不引入词法名、不支持 `*`/`as`/`pub`、同一具名实现最多挂载一次、自动随类型规范导出，修改实现方法体不会扰动 `types.fl` 的头部哈希；路径遵循普通词法与前导 `.` 父级相对路径规则（`impl use submod.name;`，若子模块名被字段或局部项遮蔽则用前导 `.`，如 `impl use .submod.name;`；`@` 严格保留给宏系统）。（注：若在泛型运行时依赖结构体上遇到跨 CGU 链接符号缺口，暂保留同包普通 `impl`。）
 
 ### 3.3 结构精度特化（Precision 0 + Precision 1+）与重叠陷阱
 - 结构精度按归一主体的**一致具体深度**计算：`T` = 0、`Vec<T>` = 1、`Pair<Vec<T>, U>` = 1（被 `U` 封顶）、`Pair<Vec<T>, Box<U>>` = 2。

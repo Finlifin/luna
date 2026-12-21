@@ -1,7 +1,7 @@
 # Issue 0232 · `scc.rs` & `llvm_emit.rs` miss `Drop` and generic trait-dispatch cycles -> infinite recursion certified `P5`/`verified`/`willreturn` (`-O0` `SIGSEGV` vs `-O2` deletion) & `E9001` cycle crash on private `Drop`
 
 - **Severity**: Sev-0 (Soundness Breach — O0-vs-O2 Miscompilation deleting infinite stack-overflow recursion via LLVM `willreturn memory(none)` in 100%-safe `verified` + `^attrs.purity.p5` code; plus verifier `E9001` crash on private `Drop` cycles)
-- **Status**: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `496d28fe`, `c2dd0dd5`. Originally: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/scc.rs:83-107, 202-275` (`discover_private_scc`, `direct_callees_for_cycle_check`, `discover_same_pkg_mutual_cycle`)
   - `compiler/fcu_iir/src/llvm_emit.rs:3850-3896` (`scan_emit_safety`)

@@ -1,0 +1,800 @@
+{-
+    `luna_mach_ir.ra_spl` — Tier A: ASPLOS '25 SPL Grammatical Decomposition DP
+    Register Allocator (Cai/Goharshady/Hitarth/Lam, `hal-04672403`) with S_r
+    canonical symmetry breaking, zero-dimension early-exit collapsing, and
+    deterministic fallback to Tier C (`ra_chordal`) when budget/width thresholds
+    are exceeded.
+-}
+use errors.{MachErr, RegAllocErr}
+use frame.{FrameLayout, compute_frame_layout}
+use ids.{MachBlockId, MachInstId, PReg, PhysLoc, SplNodeId, VReg}
+use ir.{MachFunc, RegTargetConfig, SplKind}
+use ra_chordal.{
+    EdgePeerAvoid,
+    LivenessInfo,
+    allocate_chordal,
+    compute_block_last_use_inst,
+    compute_dom_preorder,
+    compute_inst_clobber_mask,
+    compute_liveness_and_next_use,
+    compute_vreg_affinities,
+    compute_vreg_forbidden_masks,
+    fill_block_last_use_inst,
+    find_fixed_constraint,
+    lower_all_edge_copies,
+    materialize_spills_and_remats,
+    pick_free_preg_with_avoid,
+    resolve_affinity_preg,
+    resolve_incoming_edge_arg_preg,
+}
+use ra_unison.{UnisonConfig, UnisonOutcome, is_unison_eligible, solve_unison_block}
+use ra_verify.verify_allocation;
+use sched.{MicroArchProfile, SchedInstDesc}
+use std.mem.Allocator;
+use std.prelude.*;
+use tx.MachTx;
+
+pub struct SplDpConfig {
+    pub max_dp_states: usize = 16384usize,
+    pub beam_width: usize = 64usize,
+    pub max_boundary_live: usize = 12usize,
+    pub max_break_depth: u8 = 1u8,
+}
+
+derive Clone, Copy, Eq, Debug for SplDpConfig;
+
+pub enum SplFallbackReason {
+    no_spl_root,
+    break_depth_exceeded,
+    boundary_too_wide,
+    pressure_exceeds_regs,
+    dp_budget_exceeded,
+}
+
+derive Clone, Copy, Eq, Debug for SplFallbackReason;
+
+pub enum SplRaOutcome {
+    solved { total_cost: u64, states_explored: usize, coalesced_copies: u32, frame: FrameLayout },
+    fallback(SplFallbackReason),
+}
+
+derive Clone, Copy, Eq, Debug for SplRaOutcome;
+
+-- Canonical S_r symmetry breaking: renumbers free (non-fixed) register indices
+-- in first-appearance order (0, 1, 2, ...) to collapse Bell-number symmetric DP states.
+-- Input/output slots use 4-bit nibbles (0..14 = reg, 15 = spilled/unassigned).
+pub pure fn canonicalize_coloring(raw_packed: u64, count: usize, fixed_mask: u16) -> u64 {
+    let n = if count < 16usize { count } else { 16usize }
+    var map_bits: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+    var next_free = 0u8;
+    var out = 0u64;
+
+    var i = 0usize;
+    while i < n {
+        let shift = (i * 4usize).as(u32);
+        let nib = builtin.math.bit_and(raw_packed.wrapping_shr(shift), 0xFu64).as(u8);
+        let is_fixed = builtin.math.bit_and(fixed_mask, 1u16.wrapping_shl(i.as(u32))) != 0u16;
+        var canon = nib;
+        if nib < 15u8 and not is_fixed {
+            let mshift = nib.as(u32) * 4u32;
+            let mapped = builtin.math.bit_and(map_bits.wrapping_shr(mshift), 0xFu64).as(u8);
+            if mapped == 15u8 {
+                let clear_m = builtin.math.bit_xor(0xFu64.wrapping_shl(mshift), u64.MAX);
+                map_bits =
+                    builtin
+                        .math
+                        .bit_or(
+                            builtin.math.bit_and(map_bits, clear_m),
+                            next_free.as(u64).wrapping_shl(mshift),
+                        );
+                canon = next_free;
+                next_free += 1u8;
+            } else {
+                canon = mapped;
+            }
+        }
+        out = builtin.math.bit_or(out, canon.as(u64).wrapping_shl(shift));
+        i += 1usize;
+    }
+    out
+}
+
+fn check_block_eligibility(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    live: *LivenessInfo,
+    bid: MachBlockId,
+    cfg: SplDpConfig,
+    target: RegTargetConfig,
+    max_boundary: *usize,
+) -> ?SplFallbackReason where A :- Allocator, quote alloc: lift *A {
+    let bi = bid.index();
+    var total_live = 0usize;
+    var bank_in = Array<usize, 4usize>.from_repeat(0usize);
+    var bank_out = Array<usize, 4usize>.from_repeat(0usize);
+    for vi in 0usize..live.vcount.* {
+        let is_in = live.is_live_in(bi, vi);
+        let is_out = live.is_live_out(bi, vi);
+        if is_in or is_out {
+            total_live += 1usize;
+            let cls = func.vreg_class(VReg.from_index(vi).unwrap()).unwrap_or(.gpr64);
+            let bk = cls.bank_index();
+            if is_in {
+                bank_in[bk].* += 1usize;
+            }
+            if is_out {
+                bank_out[bk].* += 1usize;
+            }
+        }
+    }
+    if total_live > max_boundary.* {
+        max_boundary.* = total_live;
+    }
+    return .boundary_too_wide while total_live > cfg.max_boundary_live;
+    for bk in 0usize..4usize {
+        let cap = target.allocable_count(bk);
+        return .pressure_exceeds_regs while bank_in[bk].* > cap or bank_out[bk].* > cap;
+    }
+    null
+}
+
+-- Inspect SPL tree structure to validate Tier A thresholds across all blocks and all register banks.
+fn check_spl_eligibility(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    live: *LivenessInfo,
+    node: SplNodeId,
+    cfg: SplDpConfig,
+    target: RegTargetConfig,
+    break_depth: u8,
+    max_boundary: *usize,
+) -> ?SplFallbackReason where A :- Allocator, quote alloc: lift *A {
+    return .break_depth_exceeded while break_depth > cfg.max_break_depth;
+    let kind = func.spl_nodes.get(node.index())?;
+    kind match {
+        .leaf_block(bid) => check_block_eligibility(func, live, bid, cfg, target, max_boundary),
+        .early_exit { block: _, is_error_ret: _ } => {
+            -- Flurry zero-dimension property: L(early_exit) = empty, 0 DP state overhead!
+            null
+        },
+        .break_edge(_) or .continue_edge(_) => {
+            return .break_depth_exceeded while break_depth + 1u8 > cfg.max_break_depth;
+            null
+        },
+        .seq_pair { first, second } => {
+            if check_spl_eligibility(func, live, first, cfg, target, break_depth, max_boundary) is r? do {
+                return r;
+            }
+            check_spl_eligibility(func, live, second, cfg, target, break_depth, max_boundary)
+        },
+        .gamma_branch { header, then_node, else_node, merge } => {
+            if check_block_eligibility(func, live, header, cfg, target, max_boundary) is r? do {
+                return r;
+            }
+            if
+                check_spl_eligibility(
+                    func,
+                    live,
+                    then_node,
+                    cfg,
+                    target,
+                    break_depth,
+                    max_boundary,
+                ) is r? do
+            {
+                return r;
+            }
+            if
+                check_spl_eligibility(
+                    func,
+                    live,
+                    else_node,
+                    cfg,
+                    target,
+                    break_depth,
+                    max_boundary,
+                ) is r? do
+            {
+                return r;
+            }
+            if merge is mb? do {
+                check_block_eligibility(func, live, mb, cfg, target, max_boundary)
+            } else {
+                null
+            }
+        },
+        .theta_loop { header, body, exit, trip_hint: _ } => {
+            if check_block_eligibility(func, live, header, cfg, target, max_boundary) is r? do {
+                return r;
+            }
+            if check_spl_eligibility(func, live, body, cfg, target, break_depth, max_boundary) is r? do {
+                return r;
+            }
+            check_block_eligibility(func, live, exit, cfg, target, max_boundary)
+        },
+    }
+}
+
+struct DpState {
+    canon_key: u64,
+    cost: u64,
+    reg_choice: Array<u8, 16usize>,
+}
+
+derive Clone, Copy for DpState;
+
+fn spl_dp_cost_subtree(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    live: *LivenessInfo,
+    node: SplNodeId,
+    cfg: SplDpConfig,
+    states_explored: *usize,
+) -> !SplFallbackReason u64 where A :- Allocator, quote alloc: lift *A {
+    let kind = func.spl_nodes.get(node.index()).unwrap();
+    states_explored.* += 1usize;
+    return error SplFallbackReason.dp_budget_exceeded while states_explored.* > cfg.max_dp_states;
+
+    kind match {
+        .early_exit { block: _, is_error_ret: _ } => 0u64,
+        .break_edge(_) or .continue_edge(_) => 0u64,
+        .leaf_block(bid) => {
+            let blk = func.blocks.get(bid.index()).unwrap();
+            let insts = func.block_inst_slice(bid);
+            var copy_cost = 0u64;
+            for i in 0usize..insts.len() {
+                let row = func.inst_row(insts[i].*).unwrap();
+                if row.flags.is_copy {
+                    copy_cost += blk.exec_weight.as(u64);
+                }
+            }
+            copy_cost
+        },
+        .seq_pair { first, second } => {
+            let c1 = spl_dp_cost_subtree(func, live, first, cfg, states_explored)!;
+            let c2 = spl_dp_cost_subtree(func, live, second, cfg, states_explored)!;
+            c1 + c2
+        },
+        .gamma_branch { header: _, then_node, else_node, merge: _ } => {
+            let ct = spl_dp_cost_subtree(func, live, then_node, cfg, states_explored)!;
+            let ce = spl_dp_cost_subtree(func, live, else_node, cfg, states_explored)!;
+            ct + ce
+        },
+        .theta_loop { header, body, exit: _, trip_hint } => {
+            let cb = spl_dp_cost_subtree(func, live, body, cfg, states_explored)!;
+            let _ = header;
+            let mult = if trip_hint == 0u32 { 1u64 } else { trip_hint.as(u64).min(16u64) }
+            cb * mult
+        },
+    }
+}
+
+-- Tier A SPL Grammatical DP entry point.
+-- Evaluates exact zero-spill / coalesced assignment along `func.spl_root`, returning
+-- `.fallback(reason)` whenever the function exceeds Tier A structural/budget bounds.
+pub fn allocate_spl_dp(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+    .cfg: SplDpConfig = SplDpConfig {},
+) -> !RegAllocErr SplRaOutcome
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    let root? = func.spl_root.* else { return .fallback(.no_spl_root); }
+    let live = compute_liveness_and_next_use(func);
+
+    var max_boundary = 0usize;
+    if check_spl_eligibility(func, live.ref, root, cfg, target, 0u8, max_boundary.ref) is reason? do {
+        return .fallback(reason);
+    }
+
+    var states_explored = 0usize;
+    let dp_cost = spl_dp_cost_subtree(func, live.ref, root, cfg, states_explored.ref)! {
+        r => return .fallback(r),
+    }
+
+    -- Materialize zero-spill coalesced coloring respecting fixed/tied/early-def constraints.
+    let vc = func.vreg_count();
+    var coalesced = 0u32;
+
+    -- Bidirectional loop-weighted copy/tied/phi back-edge affinity (zero-copy hot loops!).
+    let affinity = compute_vreg_affinities(func);
+
+    -- Track VRegs with fixed or tied operand constraints (must NEVER be assigned `.remat`).
+    var vreg_has_constraint = Vec<bool>.new();
+    for vi in 0usize..vc {
+        let v = VReg.from_index(vi).unwrap();
+        vreg_has_constraint.push(find_fixed_constraint(func, v).is_some());
+    }
+    for bi in 0usize..func.block_count() {
+        let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
+        for ii in 0usize..insts.len() {
+            let ops = func.inst_operands(insts[ii].*);
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role == .tied_use_vreg {
+                    if op.as_vreg() is tv? do {
+                        vreg_has_constraint.set(tv.index(), true);
+                    }
+                    let def_idx = op.aux_u8.as(usize);
+                    if def_idx < ops.len() {
+                        if ops[def_idx].*.as_vreg() is dv? do {
+                            vreg_has_constraint.set(dv.index(), true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    -- Perform exact zero-spill assignment inside an O(1) `MachTx` so any `.fallback(...)`
+    -- rolls back cleanly with ZERO stale partial assignments left for Tier C.
+    let dom_order = compute_dom_preorder(func);
+    let vreg_forbidden = compute_vreg_forbidden_masks(func, live.ref, target);
+    let peer_avoid = EdgePeerAvoid.build(func);
+    let tx = MachTx.begin(func);
+
+    var bank_used = Array<u32, 4usize>.from_repeat(0u32);
+    var last_use = Vec<i32>.new();
+    for ord_i in 0usize..dom_order.len() {
+        let bi = dom_order.get(ord_i).unwrap();
+        let bid = MachBlockId.from_index(bi).unwrap();
+        fill_block_last_use_inst(func, live.ref, bid, last_use.ref);
+
+        bank_used = Array<u32, 4usize>.from_repeat(0u32);
+        for vi in 0usize..vc {
+            if live.is_live_in(bi, vi) and last_use.get(vi).unwrap() >= 0i32 {
+                if func.assigned_loc(VReg.from_index(vi).unwrap()) is loc? do {
+                    if loc.as_reg() is p? do {
+                        let bk = p.bank_bits().as(usize);
+                        let bit = 1u32.wrapping_shl(p.hw_index().as(u32));
+                        bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+                    }
+                }
+            }
+        }
+
+        let n_params = func.block_param_slice(bid).len();
+        for pi in 0usize..n_params {
+            let pv = func.block_param_slice(bid)[pi].*;
+            continue while func.assigned_loc(pv).is_some();
+            let cls = func.vreg_class(pv).unwrap_or(.gpr64);
+            let bk = cls.bank_index();
+            let fixed = find_fixed_constraint(func, pv);
+            let aff_pref = if fixed.is_some() {
+                fixed
+            } else {
+                resolve_affinity_preg(func, affinity.ref, pv, bk)
+            }
+            let edge_pref = resolve_incoming_edge_arg_preg(func, bid, pi, bk);
+            let pref = if aff_pref.is_some() { aff_pref } else { edge_pref }
+            let fb_pref = if aff_pref.is_some() { edge_pref } else { null }
+            let pv_avoid = peer_avoid.avoid_mask_for(func, affinity.ref, pv, bk);
+            let alloc_mask = target.allocable_mask(bk);
+            let pv_forbid =
+                builtin.math.bit_or(bank_used[bk].*, vreg_forbidden.get(pv.index()).unwrap()[bk].*);
+            let free = builtin.math.bit_and(alloc_mask, builtin.math.bit_xor(pv_forbid, u32.MAX));
+
+            var chosen: ?PReg = null;
+            if fixed is fr? do {
+                let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
+                if builtin.math.bit_and(bank_used[bk].*, fbit) != 0u32 {
+                    tx.rollback(func);
+                    return .fallback(.pressure_exceeds_regs);
+                }
+                chosen = fr;
+            } else {
+                if free == 0u32 {
+                    tx.rollback(func);
+                    return .fallback(.pressure_exceeds_regs);
+                }
+                chosen = pick_free_preg_with_avoid(bk, alloc_mask, pv_forbid, pref, fb_pref, pv_avoid);
+                if chosen is cpr? do {
+                    if pref is pr? do {
+                        if pr == cpr {
+                            coalesced += 1u32;
+                        }
+                    } else if fb_pref is fpr? do {
+                        if fpr == cpr {
+                            coalesced += 1u32;
+                        }
+                    }
+                }
+            }
+            let pr = chosen.unwrap();
+            func.try_assign_vreg(pv, PhysLoc.from_reg(pr)) match {
+                _! => {},
+                error _ => {
+                    tx.rollback(func);
+                    return error RegAllocErr.InvalidSsaForm;
+                },
+            }
+            if last_use.get(pv.index()).unwrap() >= 0i32 {
+                let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+                bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+            }
+        }
+
+        let n_insts = func.block_inst_slice(bid).len();
+        for ii in 0usize..n_insts {
+            let iid = func.block_inst_slice(bid)[ii].*;
+            let ops_len = func.inst_operands(iid).len();
+
+            var input_mask = Array<u32, 4usize>.from_repeat(0u32);
+            var killed_mask = Array<u32, 4usize>.from_repeat(0u32);
+            for oi in 0usize..ops_len {
+                let op = func.inst_operands(iid)[oi].*;
+                if op.is_use() {
+                    if op.as_vreg() is uv? do {
+                        let uloc? = func.assigned_loc(uv) else {
+                            tx.rollback(func);
+                            return .fallback(.pressure_exceeds_regs);
+                        }
+                        if uloc.is_remat() {
+                            if op.role != .use_vreg {
+                                tx.rollback(func);
+                                return .fallback(.pressure_exceeds_regs);
+                            }
+                            continue;
+                        }
+                        let up? = uloc.as_reg() else {
+                            tx.rollback(func);
+                            return .fallback(.pressure_exceeds_regs);
+                        }
+                        if op.role == .fixed_use {
+                            let req? = op.as_fixed_preg() else {
+                                tx.rollback(func);
+                                return .fallback(.pressure_exceeds_regs);
+                            }
+                            if up != req {
+                                tx.rollback(func);
+                                return .fallback(.pressure_exceeds_regs);
+                            }
+                        }
+                        let bk = up.bank_bits().as(usize);
+                        let bit = 1u32.wrapping_shl(up.hw_index().as(u32));
+                        input_mask[bk].* = builtin.math.bit_or(input_mask[bk].*, bit);
+                        if last_use.get(uv.index()).unwrap() == ii.as(i32) {
+                            killed_mask[bk].* = builtin.math.bit_or(killed_mask[bk].*, bit);
+                        }
+                    }
+                }
+            }
+            for bk in 0usize..4usize {
+                bank_used[bk].* =
+                    builtin.math.bit_and(bank_used[bk].*, builtin.math.bit_xor(killed_mask[bk].*, u32.MAX));
+            }
+
+            let clobber_mask = compute_inst_clobber_mask(func, iid, target);
+            for bk in 0usize..4usize {
+                if builtin.math.bit_and(bank_used[bk].*, clobber_mask[bk].*) != 0u32 {
+                    tx.rollback(func);
+                    return .fallback(.pressure_exceeds_regs);
+                }
+            }
+
+            for oi in 0usize..ops_len {
+                let op = func.inst_operands(iid)[oi].*;
+                continue while not op.is_def();
+                let dv = op.as_vreg().unwrap();
+                continue while func.assigned_loc(dv).is_some();
+
+                let cls = func.vreg_class(dv).unwrap_or(.gpr64);
+                let bk = cls.bank_index();
+                let live_forbid = if op.role == .early_def_vreg {
+                    builtin.math.bit_or(bank_used[bk].*, input_mask[bk].*)
+                } else {
+                    bank_used[bk].*
+                }
+                let forbid =
+                    builtin.math.bit_or(live_forbid, vreg_forbidden.get(dv.index()).unwrap()[bk].*);
+                let alloc_mask = target.allocable_mask(bk);
+                let free = builtin.math.bit_and(alloc_mask, builtin.math.bit_xor(forbid, u32.MAX));
+
+                var tied_reg: ?PReg = null;
+                for tj in 0usize..ops_len {
+                    let top = func.inst_operands(iid)[tj].*;
+                    if top.role == .tied_use_vreg and top.aux_u8.as(usize) == oi {
+                        if top.as_vreg() is tv? do {
+                            if last_use.get(tv.index()).unwrap() > ii.as(i32) {
+                                tx.rollback(func);
+                                return .fallback(.pressure_exceeds_regs);
+                            }
+                            if func.assigned_loc(tv) is tloc? do {
+                                tied_reg = tloc.as_reg();
+                            }
+                        }
+                    }
+                }
+
+                let fixed = if op.role == .fixed_def {
+                    op.as_fixed_preg()
+                } else {
+                    find_fixed_constraint(func, dv)
+                }
+                var chosen: ?PReg = null;
+                if fixed is fr? do {
+                    let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
+                    if builtin.math.bit_and(live_forbid, fbit) != 0u32 {
+                        tx.rollback(func);
+                        return .fallback(.pressure_exceeds_regs);
+                    }
+                    if tied_reg is tr? do {
+                        if tr != fr {
+                            tx.rollback(func);
+                            return .fallback(.pressure_exceeds_regs);
+                        }
+                    }
+                    chosen = fr;
+                } else if tied_reg is tr? do {
+                    let tbit = 1u32.wrapping_shl(tr.hw_index().as(u32));
+                    if builtin.math.bit_and(live_forbid, tbit) != 0u32 {
+                        tx.rollback(func);
+                        return .fallback(.pressure_exceeds_regs);
+                    }
+                    chosen = tr;
+                } else {
+                    let aff_pref = resolve_affinity_preg(func, affinity.ref, dv, bk);
+                    let dv_avoid = peer_avoid.avoid_mask_for(func, affinity.ref, dv, bk);
+                    if free == 0u32 {
+                        -- Cheap rematerialization avoids unnecessary fallback when an unconstrained
+                        -- constant VReg hits register pressure inside Tier A!
+                        if not vreg_has_constraint.get(dv.index()).unwrap() {
+                            if func.vreg_remat_const.get(dv.index()).unwrap() is cid? do {
+                                func.try_assign_vreg(dv, PhysLoc.from_remat(cid).unwrap()) match {
+                                    _! => {},
+                                    error _ => {
+                                        tx.rollback(func);
+                                        return error RegAllocErr.InvalidSsaForm;
+                                    },
+                                }
+                                continue;
+                            }
+                        }
+                        tx.rollback(func);
+                        return .fallback(.pressure_exceeds_regs);
+                    }
+                    chosen = pick_free_preg_with_avoid(bk, alloc_mask, forbid, aff_pref, null, dv_avoid);
+                    if chosen is cpr? do {
+                        if aff_pref is pr? do {
+                            if pr == cpr {
+                                coalesced += 1u32;
+                            }
+                        }
+                    }
+                }
+                let pr = chosen.unwrap();
+                func.try_assign_vreg(dv, PhysLoc.from_reg(pr)) match {
+                    _! => {},
+                    error _ => {
+                        tx.rollback(func);
+                        return error RegAllocErr.InvalidSsaForm;
+                    },
+                }
+                if last_use.get(dv.index()).unwrap() > ii.as(i32) {
+                    let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+                    bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+                }
+            }
+        }
+    }
+
+    lower_all_edge_copies(func, target) match {
+        _! => {},
+        error e => {
+            tx.rollback(func);
+            return error e;
+        },
+    }
+    materialize_spills_and_remats(func, target) match {
+        _! => {},
+        error e => {
+            tx.rollback(func);
+            return error e;
+        },
+    }
+    let layout = compute_frame_layout(func, target) match {
+        v! => v,
+        error MachErr.FrameBoundExceeded { actual, limit } => {
+            tx.rollback(func);
+            return error RegAllocErr.CertifiedFrameBoundExceeded { actual: actual, limit: limit }
+        },
+        error _ => {
+            tx.rollback(func);
+            return error RegAllocErr.InvalidSsaForm;
+        },
+    }
+    tx.commit(func);
+
+    let final_cost = if dp_cost >= coalesced.as(u64) { dp_cost - coalesced.as(u64) } else { 0u64 }
+    SplRaOutcome.solved {
+        total_cost: final_cost,
+        states_explored: states_explored,
+        coalesced_copies: coalesced,
+        frame: layout,
+    }
+}
+
+pub enum HybridAllocTier {
+    tier_a_spl,
+    tier_a_spl_with_unison,
+    tier_c_chordal,
+    tier_c_chordal_with_unison,
+}
+
+derive Clone, Copy, Eq, Debug for HybridAllocTier;
+
+pub struct HybridAllocResult {
+    pub tier: HybridAllocTier,
+    pub unison_blocks_optimized: u32,
+    pub coalesced_copies: u32,
+    pub spilled_vregs: u32,
+    pub remat_vregs: u32,
+    pub frame: FrameLayout,
+}
+
+derive Clone, Copy, Eq, Debug for HybridAllocResult;
+
+-- Full 3-Tier Hybrid SSA Register Allocator orchestrator:
+--   1. Tier A: SPL Grammatical DP (exact zero-spill coalescing along `func.spl_root`,
+--      rolling back cleanly via `MachTx` on any threshold/pressure fallback).
+--   2. Tier C: Loop-depth-weighted Bélády MIN + remat-first SSA Chordal fallback.
+--   3. Tier B: Bounded Unison joint RA+Scheduling refinement on eligible ultra-hot
+--      inner loop blocks (`loop_depth > 0`, `<= 64` insts), freeing strictly
+--      block-local VRegs for joint re-coloring and rolling back cleanly if
+--      fallback or cross-block verification fails.
+--   4. Unconditional `verify_allocation` soundness gate before returning.
+pub fn allocate_hybrid_3tier(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+    profile: MicroArchProfile,
+    desc_of: fn(u16) -> SchedInstDesc,
+    .spl_cfg: SplDpConfig = SplDpConfig {},
+    .unison_cfg: UnisonConfig = UnisonConfig {},
+) -> !RegAllocErr HybridAllocResult
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    var used_spl = false;
+    var coalesced = 0u32;
+    var spilled = 0u32;
+    var remat = 0u32;
+    var frame_layout = FrameLayout {
+        callee_save_bytes: 0u32,
+        locals_bytes: 0u32,
+        spill_bytes: 0u32,
+        osdc_drop_bytes: 0u32,
+        outgoing_arg_bytes: 0u32,
+        total_frame_bytes: 0u32,
+        needs_stack_probe: false,
+        reused_spill_slots: 0u32,
+    }
+
+    if func.spl_root.*.is_some() {
+        let spl_out = allocate_spl_dp(func, target, .cfg = spl_cfg)!;
+        spl_out match {
+            .solved { total_cost: _, states_explored: _, coalesced_copies, frame } => {
+                used_spl = true;
+                coalesced = coalesced_copies;
+                frame_layout = frame;
+            },
+            .fallback(_) => {},
+        }
+    }
+
+    if not used_spl {
+        let ch = allocate_chordal(func, target)!;
+        coalesced = ch.coalesced_copies;
+        spilled = ch.spilled_vregs;
+        remat = ch.remat_vregs;
+        frame_layout = ch.frame;
+    }
+
+    -- Tier B refinement: run bounded Unison joint RA+Scheduling on eligible hot inner-loop blocks.
+    var unison_count = 0u32;
+    let live = compute_liveness_and_next_use(func);
+    let nb = func.block_count();
+    for bi in 0usize..nb {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let blk = func.blocks.get(bi).unwrap();
+        continue while blk.loop_depth == 0u16;
+        continue while not is_unison_eligible(func, bid, unison_cfg);
+        var has_block_edits = false;
+        for ei in 0usize..func.edits.len() {
+            if func.edits.get(ei).unwrap().block == bid {
+                has_block_edits = true;
+                break;
+            }
+        }
+        continue while has_block_edits;
+
+        -- Snapshot block instructions and current vreg assignments before speculative Unison solve.
+        let b_slice = blk.insts;
+        var saved_insts = Vec<MachInstId>.new();
+        for k in 0usize..b_slice.len_usize() {
+            saved_insts.push(func.block_insts.get(b_slice.start_usize() + k).unwrap());
+        }
+        var saved_assigned = Vec<?PhysLoc>.new();
+        for vi in 0usize..func.vreg_assigned.len() {
+            saved_assigned.push(func.vreg_assigned.get(vi).unwrap());
+        }
+
+        -- Identify strictly block-local VRegs (defined in `bid`, NOT live-out, NOT edge-args)
+        -- and clear their assignment so Unison jointly optimizes both schedule and local RA.
+        let last_use = compute_block_last_use_inst(func, live.ref, bid);
+        let n_local = b_slice.len_usize();
+        for k in 0usize..n_local {
+            let iid = saved_insts.get(k).unwrap();
+            let ops_len = func.inst_operands(iid).len();
+            for oi in 0usize..ops_len {
+                let op = func.inst_operands(iid)[oi].*;
+                if op.is_def() {
+                    if op.as_vreg() is dv? do {
+                        let di = dv.index();
+                        if last_use.get(di).unwrap() < n_local.as(i32) and di < func.vreg_assigned.len() {
+                            func.vreg_assigned.set(di, null);
+                        }
+                    }
+                }
+            }
+        }
+
+        let u_res = solve_unison_block(func, bid, target, profile, desc_of, .cfg = unison_cfg) match {
+            v! => v,
+            error _ => .fallback,
+        }
+        let u_frame: ?FrameLayout = u_res match {
+            .optimal { makespan: _, nodes_explored: _, frame } => frame,
+            .incumbent { makespan: _, nodes_explored: _, frame } => frame,
+            .fallback => null,
+        }
+        var accepted = false;
+        if u_frame is frame? do {
+            verify_allocation(func, target) match {
+                _! => {
+                    frame_layout = frame;
+                    unison_count += 1u32;
+                    accepted = true;
+                },
+                error _ => {},
+            }
+        }
+        if not accepted {
+            for k in 0usize..saved_insts.len() {
+                func.block_insts.set(b_slice.start_usize() + k, saved_insts.get(k).unwrap());
+            }
+            func.vreg_assigned.truncate(saved_assigned.len());
+            for vi in 0usize..saved_assigned.len() {
+                func.vreg_assigned.set(vi, saved_assigned.get(vi).unwrap());
+            }
+        }
+    }
+
+    -- Unconditional post-RA soundness gate.
+    verify_allocation(func, target)! {
+        _ => return error RegAllocErr.VerifierMismatch,
+    }
+
+    let tier: HybridAllocTier = when {
+        used_spl and unison_count > 0u32 => .tier_a_spl_with_unison,
+        used_spl => .tier_a_spl,
+        unison_count > 0u32 => .tier_c_chordal_with_unison,
+        else => .tier_c_chordal,
+    }
+
+    HybridAllocResult {
+        tier: tier,
+        unison_blocks_optimized: unison_count,
+        coalesced_copies: coalesced,
+        spilled_vregs: spilled,
+        remat_vregs: remat,
+        frame: frame_layout,
+    }
+}

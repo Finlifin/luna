@@ -1,14 +1,8 @@
 -- A computed tuple pattern in a quote contract, with explicit Copy evidence.
--- Run: python3 -B development/host_examples.py quote-contract-patterns --release-driver --compare-optimization
-use tuples.Tuple;
 
 -- This local protocol is explicitly bound as Copy by the runner. Defining a
 -- local trait implementation for the external Tuple is legal; claiming an
--- implementation of resources.Copy in this package would violate ownership.
-trait Duplicate {}
-
-impl Duplicate for Tuple<bool, bool> {}
-
+-- implementation of Copy in this package would violate ownership.
 trait Checked {
     quote fn keep(self, pair: Tuple<bool, bool>) -> bool
     where

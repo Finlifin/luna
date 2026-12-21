@@ -1,13 +1,7 @@
 -- Driver-bound identities for this standalone resource-analysis example.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
 struct Ticket {}
 
-impl Retire for Ticket {
+impl Drop for Ticket {
     fn drop(*self) {}
 }
 

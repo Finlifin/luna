@@ -24,7 +24,7 @@ fn available(phase: ImplPhase, stage: StagePhase) -> bool =
 -- declaration identities. Only explicit pairs in this overlay are aliases
 -- for coherence. Their subjects and applied arguments must still agree.
 fn paired_requirement(
-    unit: *Fcu<>,
+    unit: *Fcu,
     world: *ImplOverlay<.A = A, .allocator = alloc>,
     runtime: ImplRequirement,
     staged: ImplRequirement,
@@ -64,7 +64,7 @@ fn paired_requirement(
 }
 
 fn complementary(
-    unit: *Fcu<>,
+    unit: *Fcu,
     world: *ImplOverlay<.A = A, .allocator = alloc>,
     x: Candidate,
     y: Candidate,
@@ -106,7 +106,7 @@ fn complementary(
 
 test applied_phase_constraints_keep_their_argument_identity {
     use luna_pool.TermId;
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let runtime = DeclId.new(1u32).unwrap();
     let staged = DeclId.new(2u32).unwrap();
     let pool = fc.ref.pool;
@@ -116,7 +116,7 @@ test applied_phase_constraints_keep_their_argument_identity {
     let c = pool.application(RawTermTag.nominal, staged, [TermId.ty_bool].as_slice());
     let left = ImplRequirement.applied(subject, a);
     let right = ImplRequirement.applied(subject, b);
-    var overlay = ImplOverlay<>.new();
+    var overlay = ImplOverlay.new();
     std.panic.assert(not paired_requirement(fc.ref, overlay.ref, left, right).unwrap());
     let mark = overlay.checkpoint();
     overlay.register(.comptime_trait(runtime), staged);

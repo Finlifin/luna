@@ -62,13 +62,13 @@ struct IntrinsicCall {
     ty: LlvmTypeKind,
     arguments: Slice<Operand>,
 
-    impl use @emit_scalar.scalar;
-    impl use @emit_simd.vectors;
-    impl use @emit_text.text_intrinsics;
-    impl use @emit_atomic.atomic_intrinsics;
-    impl use @emit_memory.memory_intrinsics;
-    impl use @emit_integer.numeric;
-    impl use @emit_libm.math_library;
+    impl use emit_scalar.scalar;
+    impl use emit_simd.vectors;
+    impl use emit_text.text_intrinsics;
+    impl use emit_atomic.atomic_intrinsics;
+    impl use emit_memory.memory_intrinsics;
+    impl use emit_integer.numeric;
+    impl use emit_libm.math_library;
 }
 
 impl IntrinsicCall {
@@ -261,7 +261,7 @@ use luna_iir.{CodegenDecl, CodegenInfo, CodegenIntrinsic, RawIirOp}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId}
 
 test intrinsic_family_is_selected_by_declaration_and_variant {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
@@ -271,7 +271,7 @@ test intrinsic_family_is_selected_by_declaration_and_variant {
     let family = DeclId.new(1u32).unwrap();
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 1u32, operation: .leading_zeros });
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 2u32, operation: .count_ones });
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var u = emit_data.test_unit(pool.ref);
     u.unsafe_function = true;
     let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
@@ -284,8 +284,8 @@ test intrinsic_family_is_selected_by_declaration_and_variant {
 }
 
 test wrapping_intrinsics_reduce_counts_before_native_shifts {
-    var pool = SemanticPool<>.new();
-    var strings = StringPool<>.new();
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),

@@ -404,6 +404,9 @@ impl StreamPred {
             Self::ModEq { modulus, rem } => {
                 if *modulus == 0 {
                     Ok(false)
+                } else if *modulus == 1 || *modulus == -1 {
+                    // Euclidean remainder modulo ±1 is always 0 (avoids `i64::MIN.rem_euclid(-1)` overflow).
+                    Ok(*rem == 0)
                 } else {
                     Ok(x.rem_euclid(*modulus) == *rem)
                 }
@@ -1957,5 +1960,21 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn issue_0209_mod_eq_min_i64_neg_one_does_not_panic() {
+        let p_zero = StreamPred::ModEq {
+            modulus: -1,
+            rem: 0,
+        };
+        assert_eq!(p_zero.eval(i64::MIN).expect("no panic"), true);
+        assert_eq!(p_zero.eval(7).expect("no panic"), true);
+
+        let p_one = StreamPred::ModEq {
+            modulus: -1,
+            rem: 1,
+        };
+        assert_eq!(p_one.eval(i64::MIN).expect("no panic"), false);
     }
 }

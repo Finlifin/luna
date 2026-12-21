@@ -150,20 +150,42 @@ pub trait Animator {
 
 -- Indices refer to byte boundaries in the displayed string, including masked text.
 struct Editing {
+    source_offset: usize = 0usize,
     cursor: usize,
     anchor: usize,
     focused: bool,
     placeholder: bool,
+    multiline: bool = false,
 }
 
-derive Clone, Copy, Debug, Eq for Editing;
+derive Clone, Copy, Debug for Editing;
+derive Eq.use(silver_layout.visual_eq) for Editing;
+
+-- The track and its labels share one control, focus target and hit area.
+pub struct WideTrack {
+    pub background: ?u32 = null,
+    pub opacity: f32 = 1.0f32,
+    pub ticks: u8 = 0u8,
+    pub key_step: f32 = 0.01f32,
+    pub grip: bool = true,
+}
+
+derive Clone, Copy, Debug for WideTrack;
+derive Eq.use(silver_layout.visual_eq) for WideTrack;
 
 pub struct UiProps {
+    monochrome: ?silver_raster.LumaPaint = null,
+    backdrop: ?silver_raster.BackdropFilter = null,
+    icon: ?app.SvgIcon = null,
+    track: ?WideTrack = null,
+    overlay: ?overlay.Policy = null,
+    interaction: interaction.Interaction,
     editing: ?Editing,
     watch: ?u8,
     binding: ?u32,
     motion_slot: ?u32,
     visual: Visual,
+    transition_visual: bool = false,
     style: LayoutStyle,
     fill: ?FillStyle,
     text_color: ?LinearColor,
@@ -177,6 +199,10 @@ pub struct UiProps {
     -- The optional offset is in physical pixels, after snapping.
     snapped_text_dx: ?u32,
     single_line: bool,
+    explicit_font: bool = false,
+    explicit_padding: bool = false,
+    tabular: bool = false,
+    ellipsis: bool = false,
     text_align: f32,
     font_px: u16,
     tag: ?u32,
@@ -191,6 +217,7 @@ derive Clone, Copy, Debug for UiProps;
 impl UiProps {
     pub pure fn default() -> Self {
         UiProps {
+            interaction: interaction.Interaction {},
             editing: null,
             style: LayoutStyle.default(),
             watch: null,
@@ -281,11 +308,23 @@ impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
                     meta.compilation.err("grid_cols requires a grid")
                 }
                 inline if
-                    (key == .snapped_text_dx or key == .single_line or key == .text_align or key == .font_px or key == .color)
+                    (key == .tabular
+                        or key == .ellipsis
+                        or key == .snapped_text_dx
+                        or key == .single_line
+                        or key == .text_align
+                        or key == .font_px
+                        or key == .color)
                         and kind != .label
                         and kind != .button
                 {
                     meta.compilation.err("text properties require a label or button")
+                }
+                inline if key == .icon {
+                    meta.compilation.err("use svg_button or svg_image")
+                }
+                inline if key == .track and kind != .wide_slider and kind != .wide_progress {
+                    meta.compilation.err("track requires wide_slider or wide_progress")
                 }
                 inline if key == .value or key == .progress_value {
                     meta.compilation.err("pass the progress ratio as the first argument")
@@ -322,6 +361,18 @@ impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
             p.style.mode = LayoutMode.grid;
             p.style.grid_cols = p.style.grid_cols.max(1u16);
         }
+        inline if Type.predicates.has_field(Ps, .font_px) or Type.predicates.has_field(Ps, .appearance) {
+            p.explicit_font = true;
+        }
+        inline if Type.predicates.has_field(Ps, .padding) {
+            p.explicit_padding = true;
+        }
+        inline if kind == .button and not Type.predicates.has_field(Ps, .single_line) {
+            p.single_line = true;
+        }
+        inline if kind == .button and not Type.predicates.has_field(Ps, .text_align) {
+            p.text_align = 0.5f32;
+        }
         WidgetProps<kind> { props: p }
     }
 }
@@ -335,6 +386,8 @@ enum Identity {
 derive Clone, Copy, Eq for Identity;
 
 struct Decoration {
+    strokes: ?Box<Vec<silver_draw.BezierPrimitive>> = null,
+    accessible_name: ?Box<String> = null,
     inks: InkSpans,
     identity: Identity,
     animation: ?Motion,
@@ -357,23 +410,87 @@ impl UiNode {
         }
     }
 
-    fn decorate(*self) -> &self.decoration *Decoration {
-        if self.decoration matches null {
-            self.decoration.* = Box<Decoration>.new(Decoration { identity: Identity.position, animation: null, inks: InkSpans.new() });
+    -- Mutate the owned box without retaining a view into the optional
+    -- while its payload or the buffers it owns are being replaced.
+    fn take_decoration(*self) -> Box<Decoration> {
+        let item? = self.decoration.take() else {
+            return Box<Decoration>.new(Decoration { identity: Identity.position, animation: null, inks: InkSpans.new() });
         }
-        self.decoration match {
-            item? => item.as_ptr(),
-            null => builtin.control.runtime_abort(),
-        }
+        item
     }
 
     fn identify(*self, id: Identity) {
-        self.decorate().identity.* = id;
+        let decoration = self.take_decoration();
+        decoration.as_ptr().identity.* = id;
+        self.decoration.* = decoration;
+    }
+
+    pub fn interactive(self, behavior: interaction.Interaction) -> &self Self {
+        var item = self;
+        item.props.interaction = behavior;
+        item
+    }
+
+    pub fn named(self, title: str) -> &self Self {
+        var node = self;
+        let name = Box<String>.new(String.from_str(title));
+        let decoration = node.take_decoration();
+        decoration.as_ptr().accessible_name.* = name;
+        node.decoration = decoration;
+        node
+    }
+
+    pub fn action(self, command: interaction.Action) -> &self Self {
+        var item = self;
+        item.props.tag = command.id;
+        item.props.interaction.shortcut = command.shortcut;
+        item.props.interaction.disabled = not command.enabled;
+        item.props.interaction.checked = command.checked;
+        item
+    }
+
+    -- Local logical coordinates. Strokes are clipped to the node and
+    -- painted between its background and children, with one hit target.
+    pub fn strokes(self, paths: Vec<silver_draw.BezierPrimitive>) -> &self &paths Self {
+        var node = self;
+        let strokes = Box<Vec<silver_draw.BezierPrimitive>>.new(paths);
+        let decoration = node.take_decoration();
+        decoration.as_ptr().strokes.* = strokes;
+        node.decoration = decoration;
+        node
+    }
+
+    -- A persistent, prefiltered image below the node's text and children.
+    pub fn monochrome(self, paint: silver_raster.LumaPaint) -> &self Self {
+        var node = self;
+        node.props.monochrome = paint;
+        node
+    }
+
+    -- Filter earlier scene content before painting the tint and children.
+    pub fn glass(self, filter: silver_raster.BackdropFilter) -> &self Self {
+        var item = self;
+        item.props.backdrop = filter;
+        if item.props.fill matches null {
+            item.props.fill = FillStyle.solid(LinearColor.transparent());
+        }
+        item
+    }
+
+    -- Tween between successive retained paint states in logical pixels.
+    -- No entry animation. Explicit motion slots retain ownership of Visual.
+    pub fn transition_visual(self, target: Visual) -> &self Self {
+        var node = self;
+        node.props.visual = target;
+        node.props.transition_visual = true;
+        node
     }
 
     pub fn motion(self, config: Motion) -> &self Self {
         var node = self;
-        node.decorate().animation.* = config;
+        let decoration = node.take_decoration();
+        decoration.as_ptr().animation.* = config;
+        node.decoration = decoration;
         node
     }
 
@@ -383,13 +500,33 @@ impl UiNode {
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.decoration) and kill(.heap) and system(),
     {
         return false while start >= end or end > self.text.len() or not self.text.is_char_boundary(start) or not self.text.is_char_boundary(end);
-        self.decorate().inks.push(start, end, rgb)
+        let decoration = self.take_decoration();
+        let added = decoration.as_ptr().inks.push(start, end, rgb);
+        self.decoration.* = decoration;
+        added
     }
 
-    pub fn editable(self, cursor: usize, anchor: usize, focused: bool, .placeholder: bool = false) -> &self Self {
+    pub fn editable(
+        self,
+        cursor: usize,
+        anchor: usize,
+        focused: bool,
+        .placeholder: bool = false,
+        .multiline: bool = false,
+        .source_offset: usize = 0usize,
+    ) -> &self Self {
         var node = self;
-        node.props.single_line = true;
-        node.props.editing = Editing { cursor: cursor, anchor: anchor, focused: focused, placeholder: placeholder }
+        node.props.single_line = not multiline;
+        node
+            .props
+            .editing = Editing {
+            source_offset: source_offset,
+            cursor: cursor,
+            anchor: anchor,
+            focused: focused,
+            placeholder: placeholder,
+            multiline: multiline,
+        }
         node
     }
 
@@ -467,7 +604,11 @@ impl UiChildren {
         }
     }
 
-    pub fn from_fn(count: usize, build: %c fn(usize) -> UiNode) -> Self where c: Type.vars.Closure {
+    pub fn from_fn(count: usize, build: %c fn(usize) -> UiNode) -> Self
+    where
+        c: Type.vars.Closure,
+        requires repeatable(build),
+    {
         var items = Vec<UiNode>.with_capacity(count);
         for index in 0usize..count {
             items.push(build(index));
@@ -487,11 +628,13 @@ pub fn branch(
     child
 }
 
-pub fn each(
-    count: usize,
-    key: %k fn(usize) -> u64,
-    build: %c fn(usize) -> #[theme_ctx] UiNode,
-) -> #[theme_ctx] UiChildren where k: Type.vars.Closure, c: Type.vars.Closure {
+pub fn each(count: usize, key: %k fn(usize) -> u64, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren
+where
+    k: Type.vars.Closure,
+    c: Type.vars.Closure,
+    requires repeatable(key),
+    requires repeatable(build),
+{
     var items = Vec<UiNode>.with_capacity(count);
     for i in 0usize..count {
         let id = key(i);
@@ -502,7 +645,11 @@ pub fn each(
     UiChildren { items: items }
 }
 
-pub fn repeat(count: usize, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren where c: Type.vars.Closure {
+pub fn repeat(count: usize, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren
+where
+    c: Type.vars.Closure,
+    requires repeatable(build),
+{
     var items = Vec<UiNode>.with_capacity(count);
     for index in 0usize..count {
         items.push(build(index)#);
@@ -511,13 +658,13 @@ pub fn repeat(count: usize, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[the
 }
 
 impl VariadicCollector for UiChildren {
-    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void }
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
 
-    fn variadic_init() -> Tmp<S> where S {
+    fn variadic_init() -> Tmp(S) where S {
         ()
     }
 
-    fn variadic_collect(_tmp: *Tmp<S>, args: S) -> Self where S {
+    fn variadic_collect(_tmp: *Tmp(S), args: S) -> Self where S {
         var children = UiChildren.new();
         inline if Type.predicates.is_tuple(S) {
             inline for (_idx, elem) in args'tuple_indexed {
@@ -567,6 +714,22 @@ pub fn hbox(...children: UiChildren, ...props: WidgetProps<.hbox>) -> &children 
     UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
 }
 
+pub fn stack(...children: UiChildren, ...props: WidgetProps<.vbox>) -> &children UiNode {
+    var p = props.props;
+    p.style.mode = LayoutMode.stack;
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
+}
+
+pub fn flow(...children: UiChildren, ...props: WidgetProps<.hbox>) -> &children UiNode {
+    var p = props.props;
+    p.style.mode = LayoutMode.flow;
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
+}
+
+pub fn positioned(x: f32, y: f32, w: f32, h: f32, item: UiNode) -> &item UiNode {
+    vbox { width: Dimension.px(w), height: Dimension.px(h), margin: LogicalInsets.new(x, y, 0.0f32, 0.0f32), item }
+}
+
 pub fn grid(...children: UiChildren, ...props: WidgetProps<.grid>) -> &children UiNode {
     var p = props.props;
     var s = p.style;
@@ -608,11 +771,8 @@ pub fn card(...children: UiChildren, ...props: WidgetProps<.card>) -> #[theme_ct
     if p.fill matches null {
         p.fill = FillStyle.solid(t.card);
     }
-    if p.border_color matches null {
+    if p.border_width > 0.0f32 and p.border_color matches null {
         p.border_color = t.border;
-        if p.border_width <= 0.0f32 {
-            p.border_width = 1.0f32;
-        }
     }
     if p.radius matches null {
         p.radius = t.radius;
@@ -627,13 +787,49 @@ pub fn label(content: str, ...props: WidgetProps<.label>) -> #[theme_ctx] UiNode
     make_label(content, props)#
 }
 
+fn text_baseline(p: *UiProps) {
+    if p.single_line.* and p.style.baseline.* matches null {
+        let height = p.style.height.*.unwrap_px_or(0.0f32);
+        if height > 0.0f32 {
+            p.style.baseline.* = height * 0.5f32 + p.font_px.*.as(f32) * 0.36f32;
+        }
+    }
+}
+
 fn make_label(content: str, props: WidgetProps<.label>) -> #[theme_ctx] UiNode {
     let t = theme_ctx()#;
     var p = props.props;
     if p.text_color matches null {
         p.text_color = t.text_primary;
     }
+    text_baseline(p.ref);
     UiNode { projection: null, decoration: null, kind: UiNodeKind.label, props: p, text: owned_text(content), children: Vec<UiNode>.new() }
+}
+
+-- The accessible name is independent of the graphic. Retain the same
+-- keyboard, pointer, focus and activation contract as a text button.
+pub fn svg_button(icon: app.SvgIcon, name: str, ...props: WidgetProps<.button>) -> #[theme_ctx] UiNode {
+    var config = props;
+    config.props.icon = icon;
+    if not config.props.style.width.is_definite() {
+        config.props.style.width = Dimension.px((icon.size.as(f32) + 16.0f32).max(36.0f32));
+    }
+    if not config.props.style.height.is_definite() {
+        config.props.style.height = Dimension.px((icon.size.as(f32) + 16.0f32).max(36.0f32));
+    }
+    if config.props.fill matches null {
+        config.props.fill = FillStyle.solid(LinearColor.transparent());
+    }
+    make_button("", config)#.named(name)
+}
+
+pub fn svg_image(icon: app.SvgIcon) -> UiNode {
+    var p = UiProps.default();
+    p.icon = icon;
+    p.interaction.role = .image;
+    p.style.width = Dimension.px(icon.size.as(f32));
+    p.style.height = Dimension.px(icon.size.as(f32));
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: Vec<UiNode>.new() }
 }
 
 pub fn button(title: str, ...props: WidgetProps<.button>) -> #[theme_ctx] UiNode {
@@ -657,12 +853,16 @@ fn make_button(title: str, props: WidgetProps<.button>) -> #[theme_ctx] UiNode {
     }
     var s = p.style;
     if not s.height.is_definite() {
-        s.height = 36px;
+        s.height = Dimension.px(t.density.height());
     }
-    if s.padding.inline_start <= 0.0f32 {
-        s.padding = LogicalInsets.symmetric(14.0f32, 8.0f32);
+    if not p.explicit_font {
+        p.font_px = t.density.font_size();
+    }
+    if not p.explicit_padding and s.padding.inline_start <= 0.0f32 {
+        s.padding = LogicalInsets.symmetric(t.density.inset(), t.density.gap());
     }
     p.style = s;
+    text_baseline(p.ref);
     UiNode { projection: null, decoration: null, kind: UiNodeKind.button, props: p, text: owned_text(title), children: Vec<UiNode>.new() }
 }
 
@@ -687,6 +887,35 @@ fn make_toggle(title: str, selected: bool, props: WidgetProps<.button>) -> #[the
         }
     }
     make_button(title, config)#
+}
+
+pub fn wide_slider(value: f32, ...children: UiChildren, ...props: WidgetProps<.wide_slider>) -> #[theme_ctx] &children UiNode {
+    make_wide(value, children, props.props, true)#
+}
+
+pub fn wide_progress(value: f32, ...children: UiChildren, ...props: WidgetProps<.wide_progress>) -> #[theme_ctx] &children UiNode {
+    make_wide(value, children, props.props, false)#
+}
+
+fn make_wide(value: f32, children: UiChildren, props: UiProps, adjustable: bool) -> #[theme_ctx] &children UiNode {
+    let t = theme_ctx()#;
+    var p = props;
+    p.track = p.track.unwrap_or(WideTrack {});
+    p.style.mode = LayoutMode.flex;
+    p.style.direction = FlexDirection.row;
+    p.style.align_items = AlignItems.center;
+    if not p.style.height.is_definite() {
+        p.style.height = 56px;
+    }
+    if p.radius matches null {
+        p.radius = 14.0f32;
+    }
+    if p.fill matches null {
+        p.fill = FillStyle.solid(t.accent.to_linear().with_alpha(0.24f32));
+    }
+    p.progress_value = f32_clamp(value, 0.0f32, 1.0f32);
+    let kind = if adjustable { UiNodeKind.slider } else { UiNodeKind.progress }
+    UiNode { projection: null, decoration: null, kind: kind, props: p, text: String.new(), children: children.items }
 }
 
 pub fn slider(value: f32, ...props: WidgetProps<.slider>) -> #[theme_ctx] UiNode {

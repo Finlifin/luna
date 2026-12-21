@@ -511,8 +511,8 @@ impl Display for ItemKind<'_> {
             Self::Use(path) => form!(f, "use", "import" => path),
             Self::ImplUse(mount) => form!(f, "impl-use", "mount" => mount.use_path),
             Self::Const(ty, value) => form!(f, "const", "type" => ty, "value" => value),
-            Self::Static(ty, initializer) => {
-                form!(f, "static", "type" => ty, "initializer" => Maybe(*initializer))
+            Self::Static(ty, initializer, is_mut) => {
+                form!(f, "static", "mut" => *is_mut, "type" => ty, "initializer" => Maybe(*initializer))
             }
             Self::Invalid => form!(f, "invalid"),
         }
@@ -674,7 +674,7 @@ impl Display for ImplementationPhase {
 
 impl Display for ImplDef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        form!(f, "impl-definition", "unsafe" => self.is_unsafe, "phase" => self.phase, "generation-trait" => Maybe(self.generation_trait), "self-type" => self.self_ty, "trait" => Maybe(self.trait_ref),
+        form!(f, "impl-definition", "unsafe" => self.is_unsafe, "negative" => self.is_negative, "phase" => self.phase, "generation-trait" => Maybe(self.generation_trait), "self-type" => self.self_ty, "trait" => Maybe(self.trait_ref),
             "clause-params" => List(self.clause_params), "constraints" => List(self.clause_constraints), "items" => Owners(&self.items))
     }
 }
@@ -722,7 +722,6 @@ impl Display for QualifiedPath<'_, '_> {
                 match self.0 {
                     PathAnchor::Local => form!(f, "local"),
                     PathAnchor::Super(levels) => form!(f, "super", "levels" => levels),
-                    PathAnchor::Package => form!(f, "package"),
                 }
             }
         }
@@ -860,8 +859,13 @@ impl Display for ExprKind<'_> {
                 }
                 f.write_str("))")
             }
-            Self::ContextualExprType(bindings, result) => {
-                f.write_str("(contextual-expr-type (context")?;
+            Self::ContextualExprType(bindings, result)
+            | Self::UnsafeContextualExprType(bindings, result) => {
+                if matches!(self, Self::UnsafeContextualExprType(..)) {
+                    f.write_str("(unsafe-contextual-expr-type (context")?;
+                } else {
+                    f.write_str("(contextual-expr-type (context")?;
+                }
                 for entry in bindings {
                     write!(
                         f,
@@ -1100,6 +1104,7 @@ impl Display for ExprKind<'_> {
             }
             Self::TakeReach(value) => form!(f, "take-reach", "value" => value),
             Self::TakeCallOutcomes(call) => form!(f, "take-call-outcomes", "call" => call),
+            Self::TakeDropOutcomes(value) => form!(f, "take-drop-outcomes", "value" => value),
             Self::TakeCallView(call) => form!(f, "take-call-view", "call" => call),
             Self::TakeIntrinsic(value) => form!(f, "take-intrinsic", "tag" => value),
             Self::TakeAttribute(value) => form!(f, "take-attribute", "value" => value),

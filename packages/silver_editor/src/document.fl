@@ -1,0 +1,625 @@
+use motion.{cluster_end, cluster_width, locate, measure, word_boundary}
+use rope.{Checkpoint, EditErr, Rope}
+use std.prelude.*;
+
+pub struct Selection {
+    pub anchor: usize,
+    pub caret: usize,
+}
+
+derive Clone, Copy, Eq, Default, Debug for Selection;
+
+impl Selection {
+    pub pure fn start(self) -> usize = self.anchor.min(self.caret);
+    pub pure fn end(self) -> usize = self.anchor.max(self.caret);
+    pub pure fn empty(self) -> bool = self.anchor == self.caret;
+}
+
+pub struct Position {
+    pub line: usize,
+    pub column: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Position;
+
+pub enum LineEdit {
+    indent,
+    outdent,
+    toggle_comment,
+    duplicate,
+    remove,
+}
+
+derive Clone, Copy, Eq for LineEdit;
+
+pub enum Move {
+    word_left,
+    word_right,
+    left,
+    right,
+    up,
+    down,
+    home,
+    end,
+    first,
+    last,
+}
+
+derive Clone, Copy, Eq for Move;
+
+pub struct LineWindow {
+    pub text: String,
+    pub start: usize,
+    pub column: usize,
+    pub clipped: bool,
+}
+
+struct Stop {
+    byte: usize,
+    column: usize,
+}
+
+derive Clone, Copy for Stop;
+
+struct Revision {
+    changed: usize,
+    tree: Checkpoint,
+    selection: Selection,
+    id: u64,
+}
+
+derive Clone, Copy for Revision;
+
+pub struct Editor {
+    text: Rope,
+    stops: Vec<Stop>,
+    indexed: ?usize = null,
+    complete: bool = false,
+    crlf: bool,
+    selection: Selection,
+    undo_stack: Vec<Revision>,
+    redo_stack: Vec<Revision>,
+    preferred: ?usize = null,
+    current: u64 = 0u64,
+    serial: u64 = 0u64,
+    saved: u64 = 0u64,
+}
+
+impl Editor {
+    pub fn new(text: str) -> Self {
+        Self.from_string(String.from_str(text))
+    }
+
+    pub fn from_string(text: String) -> Self {
+        let crlf = text.as_str().find("\n") match {
+            i? => i > 0u64 and text.as_str().byte(i - 1u64) == 13u8,
+            null => false,
+        }
+        Editor {
+            text: Rope.from_string(text),
+            stops: Vec<Stop>.new(),
+            crlf: crlf,
+            selection: Selection.default(),
+            undo_stack: Vec<Revision>.new(),
+            redo_stack: Vec<Revision>.new(),
+        }
+    }
+
+    pub spec fn display_buffer(*self) -> MemoryView {
+        self.stops.buffer()
+    }
+
+    pub fn byte_len(*self) -> usize = self.text.byte_len();
+    pub fn line_count(*self) -> usize = self.text.line_count();
+    pub fn line_start(*self, line: usize) -> ?usize = self.text.line_start(line);
+    pub fn cursor_line(*self) -> usize = self.text.line_at(self.selection.caret.*).unwrap();
+    pub fn selection(*self) -> Selection = self.selection.*;
+    pub fn revision(*self) -> u64 = self.current.*;
+    pub fn dirty(*self) -> bool = self.saved.* != self.current.*;
+
+    pub fn mark_saved(*self) {
+        self.saved.* = self.current.*;
+    }
+
+    pub fn contents(*self) -> String = self.text.to_string();
+    fn span(*self, start: usize, end: usize) -> String =
+        self.text.slice(start, end)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    pub fn selected(*self) -> String = self.span(self.selection.*.start(), self.selection.*.end());
+
+    fn line_end(*self, index: usize, start: usize) -> usize {
+        let end = self.line_start(index + 1usize) match {
+            next? => next - 1usize,
+            null => self.byte_len(),
+        }
+        if end > start and self.text.byte_at(end - 1usize) == 13u8 { end - 1usize } else { end }
+    }
+
+    pub fn line(*self, index: usize) -> ?String {
+        let start? = self.line_start(index) else { return null; }
+        self.span(start, self.line_end(index, start))
+    }
+
+    -- Keep one sparse display index. Anchor only at cluster boundaries so
+    -- tabs, joined emoji and combining marks survive horizontal clipping.
+    fn index_line(*self, start: usize, end: usize) {
+        if self.indexed.* != start {
+            self.stops.clear();
+            self.indexed.* = start;
+            self.complete.* = false;
+        }
+        return while self.complete.*;
+        if self.stops.is_empty() {
+            self.stops.push(Stop { byte: start, column: 0usize });
+        }
+        let last = self.stops[self.stops.len() - 1usize].*;
+        let suffix = self.span(last.byte, end);
+        let text = suffix.as_str();
+        var i = 0usize;
+        var col = last.column;
+        var checkpoint = 0usize;
+        while i < text.len() {
+            col += cluster_width(text, i, col);
+            i = cluster_end(text, i);
+            if i - checkpoint >= 512usize {
+                self.stops.push(Stop { byte: last.byte + i, column: col });
+                checkpoint = i;
+            }
+        }
+        self.complete.* = true;
+    }
+
+    fn lower(*self, key: usize, columns: bool) -> usize {
+        var lo = 0usize;
+        var hi = self.stops.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let stop = self.stops[mid].*;
+            if columns.select(stop.column, stop.byte) < key {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    -- An insertion may extend the cluster just before the edit. Drop the
+    -- checkpoint at that exact byte too, including on undo and redo.
+    fn invalidate(*self, changed: usize) {
+        self.complete.* = false;
+        self.stops.truncate(self.lower(changed, false));
+    }
+
+    fn window(*self, start: usize, end: usize, first: usize, last: usize, columns: bool) -> LineWindow {
+        if end - start <= 4096usize {
+            return LineWindow { text: self.span(start, end), start: start, column: 0usize, clipped: false }
+        }
+        self.index_line(start, end);
+        let a = self.stops[self.lower(first, columns).saturating_sub(1usize)].*;
+        let idx = self.lower(last, columns);
+        let limit = if idx < self.stops.len() { self.stops[idx].byte.* } else { end }
+        LineWindow { text: self.span(a.byte, limit), start: a.byte, column: a.column, clipped: a.byte != start or limit != end }
+    }
+
+    pub fn viewport(*self, index: usize, column: usize, width: usize) -> ?LineWindow
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.stops.buffer()) and kill(.heap) and system(),
+    {
+        let start? = self.line_start(index) else { return null; }
+        self.window(start, self.line_end(index, start), column, column.saturating_add(width.max(1usize)), true)
+    }
+
+    pub fn select(*self, anchor: usize, caret: usize) -> bool {
+        return false while self.text.byte_to_char(anchor) == null or self.text.byte_to_char(caret) == null;
+        self.selection.* = Selection { anchor: anchor, caret: caret }
+        self.preferred.* = null;
+        true
+    }
+
+    pub fn select_all(*self) {
+        let _ = self.select(0usize, self.byte_len());
+    }
+
+    pub fn position(*self) -> Position
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.stops.buffer()) and kill(.heap) and system(),
+    {
+        let index = self.cursor_line();
+        let start = self.line_start(index).unwrap();
+        let at = self.selection.caret.*;
+        let part = self.window(start, self.line_end(index, start), at, at, false);
+        let (column, _) = measure(part.text.as_str(), at - part.start, part.column);
+        Position { line: index, column: column }
+    }
+
+    pub fn hit(*self, line: usize, column: usize) -> usize
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.stops.buffer()) and kill(.heap) and system(),
+    {
+        let part? = self.viewport(line, column, 1usize) else { return self.byte_len(); }
+        part.start + locate(part.text.as_str(), column, part.column)
+    }
+
+    pub fn move_to(*self, offset: usize, selecting: bool) -> bool {
+        self.select(selecting.select(self.selection.anchor.*, offset), offset)
+    }
+
+    pub fn navigate(*self, dir: Move, .selecting: bool = false)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.stops.buffer()) and kill(.heap) and system(),
+    {
+        let sel = self.selection.*;
+        let index = self.cursor_line();
+        let start = self.line_start(index).unwrap();
+        let end = self.line_end(index, start);
+        let vertical = dir == Move.up or dir == Move.down;
+        let goal = if vertical {
+            self.preferred.* match {
+                x? => x,
+                null => self.position().column,
+            }
+        } else {
+            0usize
+        }
+        let dest = dir match {
+            .first => 0usize,
+            .last => self.byte_len(),
+            .home => start,
+            .end => end,
+            .up => self.hit(index.saturating_sub(1usize), goal),
+            .down => self.hit((index + 1usize).min(self.line_count() - 1usize), goal),
+            .word_left =>
+                if sel.caret == start and index > 0usize {
+                    self.hit(index - 1usize, usize.MAX)
+                } else {
+                    start + word_boundary(self.line(index).unwrap().as_str(), sel.caret - start, true)
+                },
+            .word_right =>
+                if sel.caret >= end {
+                    self.line_start(index + 1usize).unwrap_or(self.byte_len())
+                } else {
+                    start + word_boundary(self.line(index).unwrap().as_str(), sel.caret - start, false)
+                },
+            .left =>
+                when {
+                    not selecting and not sel.empty() => sel.start(),
+                    sel.caret > start => {
+                        let part = self.window(start, end, sel.caret, sel.caret, false);
+                        let (_, prev) = measure(part.text.as_str(), sel.caret - part.start, part.column);
+                        part.start + prev
+                    },
+                    index == 0usize => 0usize,
+                    else => self.hit(index - 1usize, usize.MAX),
+                },
+            .right =>
+                when {
+                    not selecting and not sel.empty() => sel.end(),
+                    sel.caret >= end => self.line_start(index + 1usize).unwrap_or(self.byte_len()),
+                    else => {
+                        let part = self.window(start, end, sel.caret, sel.caret + 1usize, false);
+                        part.start + cluster_end(part.text.as_str(), sel.caret - part.start)
+                    },
+                },
+        }
+        let _ = self.move_to(dest, selecting);
+        if vertical {
+            self.preferred.* = goal;
+        }
+    }
+
+    fn snapshot(*self, changed: usize) -> Revision =
+        Revision { changed: changed, tree: self.text.checkpoint(), selection: self.selection.*, id: self.current.* }
+
+    fn restore(*self, state: Revision) {
+        assert(self.text.restore(state.tree));
+        self.invalidate(state.changed);
+        self.selection.* = state.selection;
+        self.current.* = state.id;
+        self.preferred.* = null;
+    }
+
+    fn record(*self, before: Revision) {
+        self.invalidate(before.changed);
+        self.undo_stack.push(before);
+        self.redo_stack.clear();
+        self.serial.* += 1u64;
+        self.current.* = self.serial.*;
+        self.preferred.* = null;
+    }
+
+    pub fn undo(*self) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.stops.buffer())
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let previous? = self.undo_stack.pop() else { return false; }
+        self.redo_stack.push(self.snapshot(previous.changed));
+        self.restore(previous);
+        true
+    }
+
+    pub fn redo(*self) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.stops.buffer())
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let next? = self.redo_stack.pop() else { return false; }
+        self.undo_stack.push(self.snapshot(next.changed));
+        self.restore(next);
+        true
+    }
+
+    pub fn compact(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.text)
+                and kill(self.stops.buffer())
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        self.text.compact();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    pub fn insert(*self, value: str) -> !EditErr void
+    where
+        outcomes
+            modify(self)
+                and read(value, .heap)
+                and write(.heap)
+                and kill(self.text)
+                and kill(self.stops.buffer())
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let before = self.snapshot(self.selection.*.start());
+        let sel = before.selection;
+        return while sel.empty() and value.is_empty();
+        self.text.replace(sel.start(), sel.end(), value)!;
+        let end = sel.start() + value.len();
+        self.selection.* = Selection { anchor: end, caret: end }
+        self.record(before);
+    }
+
+    pub fn erase(*self, .backward: bool = true, .word: bool = false) -> !EditErr void
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.text)
+                and kill(self.stops.buffer())
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let original = self.selection.*;
+        if original.empty() {
+            let dir = if word {
+                if backward { Move.word_left } else { Move.word_right }
+            } else {
+                if backward { Move.left } else { Move.right }
+            }
+            self.navigate(dir, .selecting = true);
+        }
+        return while self.selection.*.empty();
+        self.insert("")! {
+            _ as err => {
+                self.selection.* = original;
+                return error err;
+            },
+        }
+        self.undo_stack[self.undo_stack.len() - 1usize].selection.* = original;
+    }
+
+    -- If the selection ends at the start of the next line, leave that
+    -- next line alone. The returned span includes its final line separator.
+    pub fn whole_lines(*self) -> Selection {
+        let sel = self.selection.*;
+        let first = self.text.line_at(sel.start()).unwrap();
+        var last = self.text.line_at(sel.end()).unwrap();
+        if last > first and self.line_start(last) == sel.end() {
+            last -= 1usize;
+        }
+        Selection { anchor: self.line_start(first).unwrap(), caret: self.line_start(last + 1usize).unwrap_or(self.byte_len()) }
+    }
+
+    pub fn line_ending(*self) -> str = if self.crlf.* { "\r\n" } else { "\n" }
+
+    pub fn edit_lines(*self, action: LineEdit) -> !EditErr void
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.text)
+                and kill(self.stops.buffer())
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let original = self.selection.*;
+        let span = self.whole_lines();
+        let start = span.anchor;
+        let end = span.caret;
+        let before = self.snapshot(0usize);
+        var result = String.new();
+        var dest = start;
+        if action == LineEdit.duplicate {
+            let block = self.span(start, end);
+            if not block.as_str().ends_with("\n") {
+                result.push_str(self.line_ending());
+            }
+            let delta = block.len() + result.len();
+            result.push_str(block.as_str());
+            self.text.replace(end, end, result.as_str())!;
+            self.selection.* = Selection { anchor: original.anchor + delta, caret: original.caret + delta }
+        } else if action == LineEdit.remove {
+            if end == self.byte_len() and start > 0usize and (end == start or self.text.byte_at(end - 1usize) != 10u8) {
+                dest -= 1usize;
+                if dest > 0usize and self.text.byte_at(dest - 1usize) == 13u8 {
+                    dest -= 1usize;
+                }
+            }
+            return while dest == end;
+            self.text.replace(dest, end, "")!;
+            self.selection.* = Selection { anchor: dest, caret: dest }
+        } else {
+            let block = self.span(start, end);
+            let text = block.as_str();
+            var at = 0usize;
+            var remove = action == LineEdit.toggle_comment;
+            while remove and at < text.len() {
+                let tail = text.slice(at.as(u64), text.byte_length()).unwrap();
+                if not tail.starts_with("-- ") {
+                    remove = false;
+                    break;
+                }
+                let n? = tail.find("\n") else { break; }
+                at += n.as(usize) + 1usize;
+            }
+            at = 0usize;
+            var caret = original.caret;
+            while true {
+                let tail = text.slice(at.as(u64), text.byte_length()).unwrap();
+                let size = tail.find("\n") match {
+                    n? => n.as(usize) + 1usize,
+                    null => tail.len(),
+                }
+                var skip = 0usize;
+                if action == LineEdit.indent {
+                    result.push_str("    ");
+                } else if action == LineEdit.outdent {
+                    if tail.starts_with("\t") {
+                        skip = 1usize;
+                    } else {
+                        while skip < 4usize and tail.byte(skip.as(u64)) == 32u8 {
+                            skip += 1usize;
+                        }
+                    }
+                } else if remove {
+                    skip = 3usize;
+                } else {
+                    result.push_str("-- ");
+                }
+                if original.empty() {
+                    caret = start + result.len() + (original.caret - start).saturating_sub(skip);
+                }
+                result.push_str(tail.slice(skip.as(u64), size.as(u64)).unwrap());
+                at += size;
+                break while at >= text.len();
+            }
+            return while result.equals_str(text);
+            self.text.replace(start, end, result.as_str())!;
+            let finish = start + result.len();
+            self.selection.* = if original.empty() {
+                Selection { anchor: caret, caret: caret }
+            } else if original.anchor > original.caret {
+                Selection { anchor: finish, caret: start }
+            } else {
+                Selection { anchor: start, caret: finish }
+            }
+        }
+        self.preferred.* = null;
+        self.record(before);
+    }
+
+    -- Read a bounded window including the overlap needed by a match that
+    -- begins in one block and ends in the next. Avoid flattening the rope.
+    fn search(*self, query: str, start: usize, limit: usize) -> ?usize {
+        return null while query.is_empty() or start > limit or query.len() > limit - start;
+        var at = start;
+        while at <= limit - query.len() {
+            var next = limit.min(at.saturating_add(query.len().max(8192usize)));
+            while next < limit and self.text.byte_to_char(next) == null {
+                next += 1usize;
+            }
+            var end = limit.min(next.saturating_add(query.len() - 1usize));
+            while end < limit and self.text.byte_to_char(end) == null {
+                end += 1usize;
+            }
+            let part = self.span(at, end);
+            if part.as_str().find(query) is offset? do {
+                return at + offset.as(usize);
+            }
+            at = next;
+        }
+        null
+    }
+
+    pub fn find_next(*self, query: str, .wrap: bool = true) -> bool {
+        let start = self.selection.*.end();
+        if self.search(query, start, self.byte_len()) is at? do {
+            return self.select(at, at + query.len());
+        }
+        return false while not wrap;
+        let at? = self.search(query, 0usize, start) else { return false; }
+        self.select(at, at + query.len())
+    }
+
+    -- Ranges refer to the pre-edit document, in ascending nonoverlapping
+    -- order. Validate first, splice backwards, publish just one undo entry.
+    pub fn replace_ranges(*self, ranges: Slice<Selection>, text: str) -> !EditErr void
+    where
+        outcomes
+            modify(self)
+                and read(ranges, text, .heap)
+                and write(.heap)
+                and kill(self.text)
+                and kill(self.stops.buffer())
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        return while ranges.len() == 0usize;
+        var end = 0usize;
+        for i in 0usize..ranges.len() {
+            let sel = ranges.get(i).unwrap();
+            return error EditErr.InvalidRange while sel.start() < end or sel.end() > self.byte_len();
+            return error EditErr.NotBoundary while self.text.byte_to_char(sel.start()) == null or self.text.byte_to_char(sel.end()) == null;
+            end = sel.end();
+        }
+        let before = self.snapshot(ranges.get(0usize).unwrap().start());
+        var i = ranges.len();
+        while i > 0usize {
+            i -= 1usize;
+            let sel = ranges.get(i).unwrap();
+            self.text.replace(sel.start(), sel.end(), text)! {
+                _ as err => {
+                    self.restore(before);
+                    return error err;
+                },
+            }
+        }
+        let caret = ranges.get(0usize).unwrap().start() + text.len();
+        self.selection.* = Selection { anchor: caret, caret: caret }
+        self.record(before);
+    }
+}

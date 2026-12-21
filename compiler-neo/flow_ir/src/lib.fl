@@ -1,0 +1,202 @@
+{-
+    `luna_flow_ir` — 唯一中端 IR（RVSDG + HO-DOSL 状态拆分 + NestingTree + 跨 CGU 内联 +
+    SPL-PCSP $O(n)$ 活跃分析与 LOSPRE + Exo 2 Cursor + MimIR 方言 + Lisp S-expr Display）
+    显式公开导出入口（严禁 `pub use m.*;`）。
+-}
+pub use cursor.{CursorForwardMap, FlowCursor}
+pub use dce.{
+    DEFAULT_DCE_MAX_ROUNDS,
+    DceConfig,
+    DceReport,
+    eliminate_dead_flow_nodes,
+    try_eliminate_dead_flow_nodes,
+}
+pub use dialect.{DialectOpSpec, DialectRegistry, FlowDialect}
+pub use display.{FlowDisplay, dump_flow_graph, write_flow_graph_sexpr, write_sexpr_str}
+pub use errors.{CursorErr, FlowErr, SplErr}
+pub use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow, FlowUndoEntry}
+pub use ho_dosl.{
+    MAX_DISJOINT_MEM_CHAINS,
+    MemRootAccess,
+    ParamMemPartition,
+    StatePartitionPlan,
+    build_state_partition,
+    ensure_volatile_chain,
+    try_build_state_partition,
+}
+pub use hoist_opt.{HoistReport, hoist_loop_invariants_with_lospre, try_hoist_loop_invariants_with_lospre}
+pub use ids.{DialectOpId, FlowNodeId, FlowRegionId, FlowValId, NestNodeId, SplNodeId, StateChainId}
+pub use if_convert.{
+    CMOV_SELECT_SUBOP,
+    DEFAULT_IF_CONVERT_MAX_ARM_NODES,
+    IfConvertReport,
+    if_convert_pure_gammas,
+    try_if_convert_pure_gammas,
+}
+pub use inline_summary.{
+    DEFAULT_INLINE_COST_BUDGET,
+    FrameBudget,
+    FrozenFlowNode,
+    FrozenFlowSlice,
+    InlineGateConfig,
+    InlineHint,
+    InlineSummary,
+    IsaFeatureMask,
+    MAX_INLINE_DEPTH,
+    SpliceReport,
+    build_inline_summary,
+    check_inline_gates,
+    is_hot_inline_profitable,
+    try_build_inline_summary,
+    try_splice_lambda_into_call,
+}
+pub use lospre.{
+    LOSPRE_INF,
+    LospreCandidate,
+    LospreConfig,
+    LospreDpScratch,
+    LospreDpTable,
+    LospreSolution,
+    LospreTraceRow,
+    MAX_LOSPRE_CANDIDATES,
+    Q8_EPS_BASE,
+    Q8_SPILL_COST,
+    Q8_WARN_COEFF,
+    VertexCandFlags,
+    apply_pressure_delta,
+    lifetime_cost_q8,
+    solve_lospre_candidate,
+    try_solve_lospre_candidate,
+}
+pub use lower_iir.{
+    LowerResult,
+    lower_iir_to_flow,
+    lower_iir_to_flow_structured,
+    map_raw_iir_op,
+    try_lower_iir_to_flow,
+    try_lower_iir_to_flow_structured,
+    verify_flow_graph,
+}
+pub use mem2reg.{Mem2RegReport, promote_stack_slots_to_ssa, try_promote_stack_slots_to_ssa}
+pub use nesting.{NestNodeRow, NestingTree, NestingTreeDisplay, build_nesting_tree, try_build_nesting_tree}
+pub use ops.{
+    EarlyExitKind,
+    FLOW_AGG_PACK_MAGIC,
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowAtomicOp,
+    FlowAtomicOrdering,
+    FlowCmpKind,
+    FlowCpuHint,
+    FlowIntBinOp,
+    FlowNodeFlags,
+    FlowOpKind,
+    FlowPacket,
+    OverflowMode,
+    RegionKind,
+    SimdMemMode,
+    SimdSubOp,
+    StateChainKind,
+    pack_agg_field_desc,
+    purity_from_u3,
+    purity_min,
+    purity_name,
+    purity_rank,
+    purity_to_u3,
+    unpack_agg_field_bit_off,
+    unpack_agg_field_bit_width,
+}
+pub use pre.{
+    DEFAULT_PRE_MAX_CANDIDATES,
+    PreConfig,
+    PreReport,
+    eliminate_partial_redundancies_with_lospre,
+    try_eliminate_partial_redundancies_with_lospre,
+}
+pub use sccp.{
+    DEFAULT_SCCP_MAX_ROUNDS,
+    FlowConstSummary,
+    SccpConfig,
+    SccpReport,
+    run_flow_sccp_and_copy_prop,
+    summarize_flow_const_return,
+    try_run_flow_sccp_and_copy_prop,
+}
+pub use slp.{
+    DEFAULT_SLP_MAX_TREE_DEPTH,
+    DEFAULT_SLP_WIDTH_BYTES,
+    SlpConfig,
+    SlpReport,
+    slp_vectorize_graph,
+    slp_vectorize_region,
+    try_slp_vectorize_graph,
+    try_slp_vectorize_region,
+}
+pub use spl_liveness.{
+    AtomGenDef,
+    LivenessResult,
+    MAX_LABELED_BREAK_DEPTH,
+    PressurePoint,
+    RegClass,
+    SlabBitset,
+    SplBoundaryRow,
+    SplFlowProjection,
+    SplHotRow,
+    SplNodeFlags,
+    SplNodeKind,
+    SplSkeleton,
+    SplSkeletonDisplay,
+    analyze_flow_liveness,
+    run_spl_liveness,
+    static_freq_q8,
+    try_analyze_flow_liveness,
+    try_project_flow_to_spl,
+    try_project_flow_to_spl_with_defs,
+    try_run_spl_liveness,
+}
+pub use tco.{
+    DEFAULT_TCO_MAX_SIBLING_ARGS,
+    TcoConfig,
+    TcoReport,
+    optimize_tail_calls_and_tre,
+    try_optimize_tail_calls_and_tre,
+}
+pub use tx.{FlowMark, FlowTx}
+pub use unroll.{
+    CountedThetaInfo,
+    DEFAULT_UNROLL_EST_BYTES_PER_COPY,
+    DEFAULT_UNROLL_FACTOR,
+    DEFAULT_UNROLL_MAX_BODY_NODES,
+    DEFAULT_UNROLL_MAX_UNROLLED_NODES,
+    UnrollConfig,
+    UnrollReport,
+    analyze_counted_theta,
+    try_unroll_counted_loops,
+    try_unroll_counted_theta,
+    unroll_counted_loops,
+    unroll_counted_theta,
+}
+pub use vectorize.{
+    DEFAULT_VECTOR_WIDTH_BYTES,
+    DEFAULT_VEC_MAX_BODY_NODES,
+    VectorizeConfig,
+    VectorizeReport,
+    auto_vectorize_loops,
+    auto_vectorize_scan_loops,
+    try_auto_vectorize_loops,
+    try_auto_vectorize_scan_loops,
+    try_vectorize_loop,
+    vectorize_loop,
+}
+pub use views.{
+    ConstNodePayload,
+    DialectNodePayload,
+    FlowNodeView,
+    FlowNodeViewPayload,
+    FlowNodeViewTag,
+    PacketNodePayload,
+    RegionNodePayload,
+}
+
+use tests;

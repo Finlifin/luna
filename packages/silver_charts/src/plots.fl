@@ -1,0 +1,168 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use silver_gui.{BezierPrimitive, Dimension, LinearColor, PathStroke, Rect, Size, StrokePattern, UiNode, Vec2, hbox}
+use std.prelude.*;
+
+pub struct Scale {
+    pub min: f32,
+    pub max: f32,
+}
+
+derive Clone, Copy for Scale;
+
+impl Scale {
+    pub pure fn ratio(self, value: f32) -> f32 {
+        return 0.5f32 while self.max == self.min;
+        ((value - self.min) / (self.max - self.min)).min(1.0f32).max(0.0f32)
+    }
+}
+
+pub struct ChartCursor {
+    pub first: f32,
+    pub step: f32,
+    pub count: usize,
+}
+
+derive Clone, Copy for ChartCursor;
+
+impl ChartCursor {
+    pub pure fn nearest(self, x: f32) -> ?usize {
+        return null while self.count == 0usize or self.step <= 0.0f32;
+        ((x - self.first) / self.step).round().max(0.0f32).min((self.count - 1usize).as(f32)).as(usize)
+    }
+
+    pub pure fn x(self, index: usize) -> f32 = self.first + index.as(f32) * self.step;
+}
+
+pub struct FocusMarker {
+    pub ink: LinearColor,
+    pub diameter: f32 = 7.0f32,
+    pub halo: f32 = 53.0f32,
+}
+
+derive Clone, Copy for FocusMarker;
+
+impl FocusMarker {
+    pub fn paint(self, items: *Vec<BezierPrimitive>, p: Vec2)
+    where
+        outcomes modify(items) and read(.heap) and write(.heap) and kill(items.buffer()) and kill(.heap) and system(),
+    {
+        let widths = [self.halo, self.diameter * 2.0f32, self.diameter];
+        let alpha = [0.065f32, 0.17f32, 1.0f32];
+        for i in 0usize..3usize {
+            let pen = PathStroke { color: self.ink.with_alpha(alpha[i].*), width: widths[i].* }
+            pen.dot(items, p);
+        }
+    }
+}
+
+pub struct Sparkline {
+    pub size: Size,
+    pub plot: Rect,
+    pub scale: Scale,
+    pub pen: PathStroke,
+    pub baseline: ?f32 = null,
+}
+
+derive Clone, Copy for Sparkline;
+
+impl Sparkline {
+    pub pure fn cursor(self, n: usize) -> ChartCursor {
+        ChartCursor { first: self.plot.x, step: self.plot.width / n.max(2usize).saturating_sub(1usize).as(f32), count: n }
+    }
+
+    pub pure fn y(self, v: f32) -> f32 = self.plot.bottom() - self.plot.height * self.scale.ratio(v);
+
+    fn slope(self, data: Slice<f32>, i: usize) -> f32 {
+        return 0.0f32 while i == 0usize or i + 1usize >= data.len();
+        let a = self.y(data[i].*) - self.y(data[i - 1usize].*);
+        let b = self.y(data[i + 1usize].*) - self.y(data[i].*);
+        if a * b <= 0.0f32 { 0.0f32 } else { 2.0f32 * a * b / (a + b) }
+    }
+
+    pub fn view(self, data: Slice<f32>, selected: ?usize, .details: bool = false, .tag: ?u32 = null) -> UiNode {
+        let axis = self.cursor(data.len());
+        let ink = self.pen.color;
+        var lines = Vec<BezierPrimitive>.with_capacity(self.size.width.max(0.0f32).min(4096.0f32).as(usize) / 2usize);
+        if self.baseline is y? do {
+            let grid = PathStroke { color: ink.with_alpha(0.12f32), width: 1.2f32, pattern: .dots(6.0f32) }
+            let a = Vec2.new(0.05f32 * self.size.width, y);
+            let c = Vec2.new(0.95f32 * self.size.width, y);
+            let _ = grid.quad(lines.ref, a, a.add(c).scale(0.5f32), c, 0.0f32);
+            if selected is i? do {
+                if i < data.len() {
+                    let p = Vec2.new(axis.x(i), self.y(data[i].*));
+                    let end = Vec2.new(p.x, y);
+                    let guide = PathStroke { color: ink.with_alpha(0.55f32), width: 1.5f32, pattern: .dots(4.0f32) }
+                    let _ = guide.quad(lines.ref, p, p.add(end).scale(0.5f32), end, 0.0f32);
+                }
+            }
+        }
+        var gap = 0.0f32;
+        for i in 1usize..data.len() {
+            let left = i - 1usize;
+            let start = Vec2.new(axis.x(left), self.y(data[left].*));
+            let end = Vec2.new(axis.x(i), self.y(data[i].*));
+            let a = start.add(Vec2.new(axis.step * 0.25f32, self.slope(data, left) * 0.25f32));
+            let b = end.sub(Vec2.new(axis.step * 0.25f32, self.slope(data, i) * 0.25f32));
+            let mid = a.add(b).scale(0.5f32);
+            gap = self.pen.quad(lines.ref, start, a, mid, gap);
+            gap = self.pen.quad(lines.ref, mid, b, end, gap);
+        }
+        let node = PathStroke { color: ink, width: 6.0f32 }
+        for i in 0usize..data.len() {
+            let p = Vec2.new(axis.x(i), self.y(data[i].*));
+            if selected.contains(i) {
+                let marker = FocusMarker { ink: ink }
+                marker.paint(lines.ref, p);
+            } else if details or data.len() == 1usize {
+                node.dot(lines.ref, p);
+            }
+        }
+        hbox { width: Dimension.px(self.size.width), height: Dimension.px(self.size.height), tag: tag }.strokes(lines)
+    }
+}
+
+pub struct SparkBars {
+    pub size: Size,
+    pub gap: f32,
+    pub scale: Scale,
+    pub ink: LinearColor,
+    pub highlight: LinearColor,
+}
+
+impl SparkBars {
+    pub fn view(self, values: Slice<f32>, selected: ?usize) -> UiNode {
+        var bars = Vec<BezierPrimitive>.with_capacity(values.len());
+        let n = values.len().max(1usize).as(f32);
+        let pitch = (self.size.width + self.gap) / n;
+        let w = (pitch - self.gap).max(0.0f32);
+        for i in 0usize..values.len() {
+            let height = self.size.height * self.scale.ratio(values[i].*);
+            let width = w.min(height);
+            continue while width <= 0.0f32;
+            let x = pitch * i.as(f32) + w * 0.5f32;
+            let top = Vec2.new(x, self.size.height - height + width * 0.5f32);
+            let bottom = Vec2.new(x, self.size.height - width * 0.5f32);
+            bars
+                .push(
+                    BezierPrimitive {
+                        a: top,
+                        b: top.add(bottom).scale(0.5f32),
+                        c: bottom,
+                        stroke_width: width,
+                        color: if selected.contains(i) { self.highlight } else { self.ink },
+                    },
+                );
+        }
+        hbox { width: Dimension.px(self.size.width), height: Dimension.px(self.size.height) }.strokes(bars)
+    }
+}
+
+test cursor_bounds_and_scale {
+    let axis = ChartCursor { first: 10.0f32, step: 6.0f32, count: 5usize }
+    assert(axis.nearest(-2.0f32).contains(0usize) and axis.nearest(60.0f32).contains(4usize));
+    assert(axis.nearest(20.0f32).contains(2usize));
+    let flat = Scale { min: 1.0f32, max: 1.0f32 }
+    assert(flat.ratio(2.0f32) == 0.5f32);
+}

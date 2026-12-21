@@ -1,7 +1,7 @@
 # Issue 0058: `fcu_verify` Arith/Termination Prover Soundness Bypasses (Prefix `continue`, Discarded `and`/`or` & Effect-Handler Env, Signed `INT_MIN / -1` `P5` Trap Elision)
 
 - **Severity**: Critical (Soundness / Verified-Mode False Accept / Silent `asserts` Elision / O0-vs-O2 Miscompilation via LLVM `willreturn` & `memory(none)`)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/flow_behavior.rs` (`inspect_loop_header` L741-822, `verify_loop` L1398-1471, `ExprView::IntBinary` L1876-1925, `ExprView::And` / `ExprView::Or` L2301-2333, `ExprView::EffectHandle` L2397-2418)
   - `compiler/fcu_verify/src/arith_prover.rs` (`eval_expr_arith`, `eval_bool_predicate`)

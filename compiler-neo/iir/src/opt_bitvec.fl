@@ -13,7 +13,7 @@ use views.IirInstView;
 
 fn fused_store(
     unit: *IirUnit<.A = A, .allocator = alloc>,
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     store: BitStore,
 ) -> ?u64 where A :- Allocator, quote alloc: lift *A {
     let range = store.selections;
@@ -52,7 +52,7 @@ fn fused_store(
     unit.try_encode(inputs.as_slice(), aux.as_slice()).ok()
 }
 
-pub fn fold_bitvec(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>) -> usize
+pub fn fold_bitvec(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool) -> usize
 where
     A :- Allocator,
     quote alloc: lift *A,

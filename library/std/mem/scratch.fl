@@ -53,13 +53,13 @@ impl ScratchAllocator {
         ScratchMark { cursor: self.cursor.* }
     }
 
-    pub fn rewind(*self, saved: ScratchMark) {
+    pub unsafe fn rewind(*self, saved: ScratchMark) {
         if saved.cursor >= self.base.* and saved.cursor <= self.cursor.* {
             self.cursor.* = saved.cursor;
         }
     }
 
-    pub fn reset(*self) {
+    pub unsafe fn reset(*self) {
         self.cursor.* = self.base.*;
     }
 
@@ -99,7 +99,7 @@ impl ScratchAllocator {
     }
 }
 
-impl Allocator for ScratchAllocator {
+unsafe impl Allocator for ScratchAllocator {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         self.alloc_raw(layout)
     }

@@ -22,9 +22,9 @@ test comptime_val_64bit_and_bc_inst_32bit_layouts {
     std.panic.assert_eq(ah.arena_kind(), 7u8);
     std.panic.assert_eq(ah.arena_index(), 123u32);
 
-    var arena = ComptimeArena<>.new();
+    var arena = ComptimeArena.new();
     arena.reset();
-    let slots = ComptimeSlots<>.new();
+    let slots = ComptimeSlots.new();
     std.panic.assert_eq(slots.len(), 0usize);
 }
 

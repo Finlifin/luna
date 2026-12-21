@@ -12,9 +12,9 @@ pub struct BodyIrBudget {
     peak: AtomicUsize,
 }
 
-impl Send for BodyIrBudget {}
+unsafe impl Send for BodyIrBudget {}
 
-impl Sync for BodyIrBudget {}
+unsafe impl Sync for BodyIrBudget {}
 
 impl BodyIrBudget {
     pub const DEFAULT_CAP_BYTES: usize = 67_108_864usize;

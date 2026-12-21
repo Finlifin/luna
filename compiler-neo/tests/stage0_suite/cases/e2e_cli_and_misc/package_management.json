@@ -1,0 +1,1035 @@
+{
+  "source_rs": "compiler/luna/tests/package_management.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "package_management::help_lists_and_describes_all_package_management_commands::root_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "run",
+          "init",
+          "new",
+          "add",
+          "tree",
+          "lock",
+          "metadata"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::help_lists_and_describes_all_package_management_commands::run_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "run",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna run"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::help_lists_and_describes_all_package_management_commands::init_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "init",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna init"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::help_lists_and_describes_all_package_management_commands::new_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "new",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna new"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::help_lists_and_describes_all_package_management_commands::add_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "add",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna add"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::help_lists_and_describes_all_package_management_commands::tree_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "tree",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna tree"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::help_lists_and_describes_all_package_management_commands::lock_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lock",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna lock"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::help_lists_and_describes_all_package_management_commands::metadata_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "metadata",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna metadata"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::new_and_init_lib_and_bin_build_test_and_run_with_auto_sysroot::new_lib",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "new",
+        "{dir}/my_lib",
+        "--lib",
+        "--namespace",
+        "acme"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::new_and_init_lib_and_bin_build_test_and_run_with_auto_sysroot::new_bin",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "new",
+        "{dir}/my_app",
+        "--bin"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::new_and_init_lib_and_bin_build_test_and_run_with_auto_sysroot::init_umbrella",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "init",
+        "--umbrella",
+        "--name",
+        "demo_ws"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::new_and_init_lib_and_bin_build_test_and_run_with_auto_sysroot::no_sysroot_conflict",
+      "mode": "cli",
+      "files": {
+        "package.fl": "pub const PACKAGE = { name: \"app\", version: \"0.1.0\", entry: \"src/main.fl\", dependencies: {} }\n",
+        "src/main.fl": "pub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "--no-sysroot",
+        "--sysroot",
+        "{sysroot}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::add_tree_lock_tamper_detection_and_metadata_workflow::diamond_test",
+      "mode": "test_ok",
+      "files": {
+        "core/package.fl": "pub const PACKAGE = { name: \"core\", version: \"0.1.0\", dependencies: {} }\n",
+        "core/src/lib.fl": "use builtin.u64;\npub pure fn base() -> u64 { 10u64 }\n",
+        "left/package.fl": "pub const PACKAGE = { name: \"left\", version: \"0.1.0\", dependencies: { core: { path: \"../core\" } } }\n",
+        "left/src/lib.fl": "use builtin.u64;\nuse core.base;\npub pure fn left_val() -> u64 { base() + 5u64 }\n",
+        "right/package.fl": "pub const PACKAGE = { name: \"right\", version: \"0.1.0\", dependencies: { core_alias: { package: \"core\", path: \"../core\" } } }\n",
+        "right/src/lib.fl": "use builtin.u64;\nuse core_alias.base;\npub pure fn right_val() -> u64 { base() + 27u64 }\n",
+        "app/package.fl": "pub const PACKAGE = { name: \"app\", version: \"0.1.0\", entry: \"src/main.fl\", dependencies: { left: { path: \"../left\" }, right: { path: \"../right\" } } }\n",
+        "app/src/main.fl": "use builtin.u64;\nuse left.left_val;\nuse right.right_val;\npub fn main() -> u64 { left_val() + right_val() }\ntest diamond_sum { let actual = main(); assumes actual == 52u64; }\n"
+      },
+      "c_sources": {},
+      "entry": "app",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "diamond_sum"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::add_tree_lock_tamper_detection_and_metadata_workflow::tree",
+      "mode": "cli",
+      "files": {
+        "core/package.fl": "pub const PACKAGE = { name: \"core\", version: \"0.1.0\", dependencies: {} }\n",
+        "core/src/lib.fl": "use builtin.u64;\npub pure fn base() -> u64 { 10u64 }\n",
+        "left/package.fl": "pub const PACKAGE = { name: \"left\", version: \"0.1.0\", dependencies: { core: { path: \"../core\" } } }\n",
+        "left/src/lib.fl": "use builtin.u64;\nuse core.base;\npub pure fn left_val() -> u64 { base() + 5u64 }\n",
+        "right/package.fl": "pub const PACKAGE = { name: \"right\", version: \"0.1.0\", dependencies: { core_alias: { package: \"core\", path: \"../core\" } } }\n",
+        "right/src/lib.fl": "use builtin.u64;\nuse core_alias.base;\npub pure fn right_val() -> u64 { base() + 27u64 }\n",
+        "app/package.fl": "pub const PACKAGE = { name: \"app\", version: \"0.1.0\", entry: \"src/main.fl\", dependencies: { left: { path: \"../left\" }, right: { path: \"../right\" } } }\n",
+        "app/src/main.fl": "use builtin.u64;\nuse left.left_val;\nuse right.right_val;\npub fn main() -> u64 { left_val() + right_val() }\ntest diamond_sum { let actual = main(); assumes actual == 52u64; }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "tree",
+        "--manifest-path",
+        "{dir}/app/package.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "app v0.1.0",
+          "left v0.1.0",
+          "core_alias -> core v0.1.0",
+          "(*)"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::add_tree_lock_tamper_detection_and_metadata_workflow::tree_depth_1",
+      "mode": "cli",
+      "files": {
+        "core/package.fl": "pub const PACKAGE = { name: \"core\", version: \"0.1.0\", dependencies: {} }\n",
+        "core/src/lib.fl": "use builtin.u64;\npub pure fn base() -> u64 { 10u64 }\n",
+        "left/package.fl": "pub const PACKAGE = { name: \"left\", version: \"0.1.0\", dependencies: { core: { path: \"../core\" } } }\n",
+        "left/src/lib.fl": "use builtin.u64;\nuse core.base;\npub pure fn left_val() -> u64 { base() + 5u64 }\n",
+        "right/package.fl": "pub const PACKAGE = { name: \"right\", version: \"0.1.0\", dependencies: { core_alias: { package: \"core\", path: \"../core\" } } }\n",
+        "right/src/lib.fl": "use builtin.u64;\nuse core_alias.base;\npub pure fn right_val() -> u64 { base() + 27u64 }\n",
+        "app/package.fl": "pub const PACKAGE = { name: \"app\", version: \"0.1.0\", entry: \"src/main.fl\", dependencies: { left: { path: \"../left\" }, right: { path: \"../right\" } } }\n",
+        "app/src/main.fl": "use builtin.u64;\nuse left.left_val;\nuse right.right_val;\npub fn main() -> u64 { left_val() + right_val() }\ntest diamond_sum { let actual = main(); assumes actual == 52u64; }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "tree",
+        "--depth",
+        "1",
+        "--manifest-path",
+        "{dir}/app/package.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "core v0.1.0"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [
+          "left v0.1.0"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::add_tree_lock_tamper_detection_and_metadata_workflow::tree_duplicates",
+      "mode": "cli",
+      "files": {
+        "core/package.fl": "pub const PACKAGE = { name: \"core\", version: \"0.1.0\", dependencies: {} }\n",
+        "core/src/lib.fl": "use builtin.u64;\npub pure fn base() -> u64 { 10u64 }\n",
+        "left/package.fl": "pub const PACKAGE = { name: \"left\", version: \"0.1.0\", dependencies: { core: { path: \"../core\" } } }\n",
+        "left/src/lib.fl": "use builtin.u64;\nuse core.base;\npub pure fn left_val() -> u64 { base() + 5u64 }\n",
+        "right/package.fl": "pub const PACKAGE = { name: \"right\", version: \"0.1.0\", dependencies: { core_alias: { package: \"core\", path: \"../core\" } } }\n",
+        "right/src/lib.fl": "use builtin.u64;\nuse core_alias.base;\npub pure fn right_val() -> u64 { base() + 27u64 }\n",
+        "app/package.fl": "pub const PACKAGE = { name: \"app\", version: \"0.1.0\", entry: \"src/main.fl\", dependencies: { left: { path: \"../left\" }, right: { path: \"../right\" } } }\n",
+        "app/src/main.fl": "use builtin.u64;\nuse left.left_val;\nuse right.right_val;\npub fn main() -> u64 { left_val() + right_val() }\ntest diamond_sum { let actual = main(); assumes actual == 52u64; }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "tree",
+        "--duplicates",
+        "--manifest-path",
+        "{dir}/app/package.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "core v0.1.0",
+          "(*)"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::add_tree_lock_tamper_detection_and_metadata_workflow::metadata_json",
+      "mode": "cli",
+      "files": {
+        "core/package.fl": "pub const PACKAGE = { name: \"core\", version: \"0.1.0\", dependencies: {} }\n",
+        "core/src/lib.fl": "use builtin.u64;\npub pure fn base() -> u64 { 10u64 }\n",
+        "left/package.fl": "pub const PACKAGE = { name: \"left\", version: \"0.1.0\", dependencies: { core: { path: \"../core\" } } }\n",
+        "left/src/lib.fl": "use builtin.u64;\nuse core.base;\npub pure fn left_val() -> u64 { base() + 5u64 }\n",
+        "right/package.fl": "pub const PACKAGE = { name: \"right\", version: \"0.1.0\", dependencies: { core_alias: { package: \"core\", path: \"../core\" } } }\n",
+        "right/src/lib.fl": "use builtin.u64;\nuse core_alias.base;\npub pure fn right_val() -> u64 { base() + 27u64 }\n",
+        "app/package.fl": "pub const PACKAGE = { name: \"app\", version: \"0.1.0\", entry: \"src/main.fl\", dependencies: { left: { path: \"../left\" }, right: { path: \"../right\" } } }\n",
+        "app/src/main.fl": "use builtin.u64;\nuse left.left_val;\nuse right.right_val;\npub fn main() -> u64 { left_val() + right_val() }\ntest diamond_sum { let actual = main(); assumes actual == 52u64; }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "metadata",
+        "--format",
+        "json",
+        "--manifest-path",
+        "{dir}/app/package.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "\"format_version\": 1",
+          "\"name\": \"app\"",
+          "\"name\": \"core\"",
+          "\"alias\": \"core_alias\""
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::add_tree_lock_tamper_detection_and_metadata_workflow::metadata_text",
+      "mode": "cli",
+      "files": {
+        "core/package.fl": "pub const PACKAGE = { name: \"core\", version: \"0.1.0\", dependencies: {} }\n",
+        "core/src/lib.fl": "use builtin.u64;\npub pure fn base() -> u64 { 10u64 }\n",
+        "left/package.fl": "pub const PACKAGE = { name: \"left\", version: \"0.1.0\", dependencies: { core: { path: \"../core\" } } }\n",
+        "left/src/lib.fl": "use builtin.u64;\nuse core.base;\npub pure fn left_val() -> u64 { base() + 5u64 }\n",
+        "right/package.fl": "pub const PACKAGE = { name: \"right\", version: \"0.1.0\", dependencies: { core_alias: { package: \"core\", path: \"../core\" } } }\n",
+        "right/src/lib.fl": "use builtin.u64;\nuse core_alias.base;\npub pure fn right_val() -> u64 { base() + 27u64 }\n",
+        "app/package.fl": "pub const PACKAGE = { name: \"app\", version: \"0.1.0\", entry: \"src/main.fl\", dependencies: { left: { path: \"../left\" }, right: { path: \"../right\" } } }\n",
+        "app/src/main.fl": "use builtin.u64;\nuse left.left_val;\nuse right.right_val;\npub fn main() -> u64 { left_val() + right_val() }\ntest diamond_sum { let actual = main(); assumes actual == 52u64; }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "metadata",
+        "--format",
+        "text",
+        "--manifest-path",
+        "{dir}/app/package.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "package app v0.1.0"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::umbrella_workspace_check_test_build_dev_deps_and_sibling_isolation::check_workspace",
+      "mode": "cli",
+      "files": {
+        "umbrella.fl": "pub const UMBRELLA = {\n    name: \"flurry_suite\",\n    members: [\"crates/*\"],\n    exclude: [\"crates/isolated\"],\n    dependencies: {\n        core: { namespace: \"suite\", version: \"^1.0.0\", path: \"crates/core\" },\n        test_kit: { namespace: \"suite\", version: \"0.1.0\", path: \"crates/test_kit\" },\n    },\n}\n",
+        "crates/test_kit/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"test_kit\", version: \"0.1.0\", dependencies: {} }\n",
+        "crates/test_kit/src/lib.fl": "use builtin.u64;\npub pure fn expected_magic() -> u64 { 42u64 }\n",
+        "crates/core/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"core\", version: \"1.2.0\", dependencies: {}, dev_dependencies: { test_kit: { workspace: true } } }\n",
+        "crates/core/src/lib.fl": "use builtin.u64;\npub pure fn magic() -> u64 { 42u64 }\ntest core_magic_is_42 { assumes magic() == 42u64; }\n",
+        "crates/math_ext/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"math_ext\", version: \"0.1.0\", dependencies: { core: { workspace: true } } }\n",
+        "crates/math_ext/src/lib.fl": "use builtin.u64;\nuse core.magic;\npub pure fn doubled() -> u64 { magic() * 2u64 }\ntest doubled_is_84 { assumes doubled() == 84u64; }\n",
+        "crates/app/package.fl": "pub const PACKAGE = {\n    namespace: \"suite\", name: \"app\", version: \"0.1.0\",\n    entry: \"src/main.fl\", bin: \"src/main.fl\",\n    bins: { alt: \"src/bin/alt.fl\" },\n    examples: { demo: \"examples/demo.fl\" },\n    dependencies: { math_ext: { path: \"../math_ext\", version: \"^0.1.0\" } },\n    dev_dependencies: { test_kit: { workspace: true } },\n}\n",
+        "crates/app/src/main.fl": "use builtin.u64;\nuse math_ext.doubled;\npub fn main() -> u64 { doubled() }\ntest app_computes_84 { let actual = main(); assumes actual == 84u64; }\n",
+        "crates/app/src/bin/alt.fl": "use builtin.i32;\nuse math_ext.doubled;\npub fn main() -> i32 { (doubled() + 1u64).as(i32) }\n",
+        "crates/app/examples/demo.fl": "use builtin.i32;\nuse test_kit.expected_magic;\npub fn main() -> i32 { expected_magic().as(i32) }\n",
+        "crates/isolated/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"isolated\", version: \"0.1.0\", dependencies: {}, dev_dependencies: { test_kit: { path: \"../test_kit\", version: \"0.1.0\" } } }\n",
+        "crates/isolated/src/lib.fl": "use builtin.u64;\nuse test_kit.expected_magic;\ntest dev_dep_works_in_test { assumes expected_magic() == 42u64; }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "--workspace",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Checked core",
+          "Checked math_ext",
+          "Checked app"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::umbrella_workspace_check_test_build_dev_deps_and_sibling_isolation::test_workspace",
+      "mode": "cli",
+      "files": {
+        "umbrella.fl": "pub const UMBRELLA = {\n    name: \"flurry_suite\",\n    members: [\"crates/*\"],\n    exclude: [\"crates/isolated\"],\n    dependencies: {\n        core: { namespace: \"suite\", version: \"^1.0.0\", path: \"crates/core\" },\n        test_kit: { namespace: \"suite\", version: \"0.1.0\", path: \"crates/test_kit\" },\n    },\n}\n",
+        "crates/test_kit/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"test_kit\", version: \"0.1.0\", dependencies: {} }\n",
+        "crates/test_kit/src/lib.fl": "use builtin.u64;\npub pure fn expected_magic() -> u64 { 42u64 }\n",
+        "crates/core/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"core\", version: \"1.2.0\", dependencies: {}, dev_dependencies: { test_kit: { workspace: true } } }\n",
+        "crates/core/src/lib.fl": "use builtin.u64;\npub pure fn magic() -> u64 { 42u64 }\ntest core_magic_is_42 { assumes magic() == 42u64; }\n",
+        "crates/math_ext/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"math_ext\", version: \"0.1.0\", dependencies: { core: { workspace: true } } }\n",
+        "crates/math_ext/src/lib.fl": "use builtin.u64;\nuse core.magic;\npub pure fn doubled() -> u64 { magic() * 2u64 }\ntest doubled_is_84 { assumes doubled() == 84u64; }\n",
+        "crates/app/package.fl": "pub const PACKAGE = {\n    namespace: \"suite\", name: \"app\", version: \"0.1.0\",\n    entry: \"src/main.fl\", bin: \"src/main.fl\",\n    bins: { alt: \"src/bin/alt.fl\" },\n    examples: { demo: \"examples/demo.fl\" },\n    dependencies: { math_ext: { path: \"../math_ext\", version: \"^0.1.0\" } },\n    dev_dependencies: { test_kit: { workspace: true } },\n}\n",
+        "crates/app/src/main.fl": "use builtin.u64;\nuse math_ext.doubled;\npub fn main() -> u64 { doubled() }\ntest app_computes_84 { let actual = main(); assumes actual == 84u64; }\n",
+        "crates/app/src/bin/alt.fl": "use builtin.i32;\nuse math_ext.doubled;\npub fn main() -> i32 { (doubled() + 1u64).as(i32) }\n",
+        "crates/app/examples/demo.fl": "use builtin.i32;\nuse test_kit.expected_magic;\npub fn main() -> i32 { expected_magic().as(i32) }\n",
+        "crates/isolated/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"isolated\", version: \"0.1.0\", dependencies: {}, dev_dependencies: { test_kit: { path: \"../test_kit\", version: \"0.1.0\" } } }\n",
+        "crates/isolated/src/lib.fl": "use builtin.u64;\nuse test_kit.expected_magic;\ntest dev_dep_works_in_test { assumes expected_magic() == 42u64; }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--workspace",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Testing core v1.2.0 ... ok",
+          "Testing math_ext v0.1.0 ... ok",
+          "Testing app v0.1.0 ... ok",
+          "workspace test result: ok. 4/4 packages passed; 3 passed; 0 failed; 0 filtered out;"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::umbrella_workspace_check_test_build_dev_deps_and_sibling_isolation::run_bin_alt",
+      "mode": "cli",
+      "files": {
+        "umbrella.fl": "pub const UMBRELLA = {\n    name: \"flurry_suite\",\n    members: [\"crates/*\"],\n    exclude: [\"crates/isolated\"],\n    dependencies: {\n        core: { namespace: \"suite\", version: \"^1.0.0\", path: \"crates/core\" },\n        test_kit: { namespace: \"suite\", version: \"0.1.0\", path: \"crates/test_kit\" },\n    },\n}\n",
+        "crates/test_kit/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"test_kit\", version: \"0.1.0\", dependencies: {} }\n",
+        "crates/test_kit/src/lib.fl": "use builtin.u64;\npub pure fn expected_magic() -> u64 { 42u64 }\n",
+        "crates/core/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"core\", version: \"1.2.0\", dependencies: {}, dev_dependencies: { test_kit: { workspace: true } } }\n",
+        "crates/core/src/lib.fl": "use builtin.u64;\npub pure fn magic() -> u64 { 42u64 }\ntest core_magic_is_42 { assumes magic() == 42u64; }\n",
+        "crates/math_ext/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"math_ext\", version: \"0.1.0\", dependencies: { core: { workspace: true } } }\n",
+        "crates/math_ext/src/lib.fl": "use builtin.u64;\nuse core.magic;\npub pure fn doubled() -> u64 { magic() * 2u64 }\ntest doubled_is_84 { assumes doubled() == 84u64; }\n",
+        "crates/app/package.fl": "pub const PACKAGE = {\n    namespace: \"suite\", name: \"app\", version: \"0.1.0\",\n    entry: \"src/main.fl\", bin: \"src/main.fl\",\n    bins: { alt: \"src/bin/alt.fl\" },\n    examples: { demo: \"examples/demo.fl\" },\n    dependencies: { math_ext: { path: \"../math_ext\", version: \"^0.1.0\" } },\n    dev_dependencies: { test_kit: { workspace: true } },\n}\n",
+        "crates/app/src/main.fl": "use builtin.u64;\nuse math_ext.doubled;\npub fn main() -> u64 { doubled() }\ntest app_computes_84 { let actual = main(); assumes actual == 84u64; }\n",
+        "crates/app/src/bin/alt.fl": "use builtin.i32;\nuse math_ext.doubled;\npub fn main() -> i32 { (doubled() + 1u64).as(i32) }\n",
+        "crates/app/examples/demo.fl": "use builtin.i32;\nuse test_kit.expected_magic;\npub fn main() -> i32 { expected_magic().as(i32) }\n",
+        "crates/isolated/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"isolated\", version: \"0.1.0\", dependencies: {}, dev_dependencies: { test_kit: { path: \"../test_kit\", version: \"0.1.0\" } } }\n",
+        "crates/isolated/src/lib.fl": "use builtin.u64;\nuse test_kit.expected_magic;\ntest dev_dep_works_in_test { assumes expected_magic() == 42u64; }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "run",
+        "-p",
+        "app",
+        "--bin",
+        "alt",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 85,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::umbrella_workspace_check_test_build_dev_deps_and_sibling_isolation::run_example_demo",
+      "mode": "cli",
+      "files": {
+        "umbrella.fl": "pub const UMBRELLA = {\n    name: \"flurry_suite\",\n    members: [\"crates/*\"],\n    exclude: [\"crates/isolated\"],\n    dependencies: {\n        core: { namespace: \"suite\", version: \"^1.0.0\", path: \"crates/core\" },\n        test_kit: { namespace: \"suite\", version: \"0.1.0\", path: \"crates/test_kit\" },\n    },\n}\n",
+        "crates/test_kit/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"test_kit\", version: \"0.1.0\", dependencies: {} }\n",
+        "crates/test_kit/src/lib.fl": "use builtin.u64;\npub pure fn expected_magic() -> u64 { 42u64 }\n",
+        "crates/core/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"core\", version: \"1.2.0\", dependencies: {}, dev_dependencies: { test_kit: { workspace: true } } }\n",
+        "crates/core/src/lib.fl": "use builtin.u64;\npub pure fn magic() -> u64 { 42u64 }\ntest core_magic_is_42 { assumes magic() == 42u64; }\n",
+        "crates/math_ext/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"math_ext\", version: \"0.1.0\", dependencies: { core: { workspace: true } } }\n",
+        "crates/math_ext/src/lib.fl": "use builtin.u64;\nuse core.magic;\npub pure fn doubled() -> u64 { magic() * 2u64 }\ntest doubled_is_84 { assumes doubled() == 84u64; }\n",
+        "crates/app/package.fl": "pub const PACKAGE = {\n    namespace: \"suite\", name: \"app\", version: \"0.1.0\",\n    entry: \"src/main.fl\", bin: \"src/main.fl\",\n    bins: { alt: \"src/bin/alt.fl\" },\n    examples: { demo: \"examples/demo.fl\" },\n    dependencies: { math_ext: { path: \"../math_ext\", version: \"^0.1.0\" } },\n    dev_dependencies: { test_kit: { workspace: true } },\n}\n",
+        "crates/app/src/main.fl": "use builtin.u64;\nuse math_ext.doubled;\npub fn main() -> u64 { doubled() }\ntest app_computes_84 { let actual = main(); assumes actual == 84u64; }\n",
+        "crates/app/src/bin/alt.fl": "use builtin.i32;\nuse math_ext.doubled;\npub fn main() -> i32 { (doubled() + 1u64).as(i32) }\n",
+        "crates/app/examples/demo.fl": "use builtin.i32;\nuse test_kit.expected_magic;\npub fn main() -> i32 { expected_magic().as(i32) }\n",
+        "crates/isolated/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"isolated\", version: \"0.1.0\", dependencies: {}, dev_dependencies: { test_kit: { path: \"../test_kit\", version: \"0.1.0\" } } }\n",
+        "crates/isolated/src/lib.fl": "use builtin.u64;\nuse test_kit.expected_magic;\ntest dev_dep_works_in_test { assumes expected_magic() == 42u64; }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "run",
+        "-p",
+        "app",
+        "--example",
+        "demo",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::umbrella_workspace_check_test_build_dev_deps_and_sibling_isolation::dev_dep_rejected_in_check",
+      "mode": "check_reject",
+      "files": {
+        "umbrella.fl": "pub const UMBRELLA = {\n    name: \"flurry_suite\",\n    members: [\"crates/*\"],\n    exclude: [\"crates/isolated\"],\n    dependencies: {\n        core: { namespace: \"suite\", version: \"^1.0.0\", path: \"crates/core\" },\n        test_kit: { namespace: \"suite\", version: \"0.1.0\", path: \"crates/test_kit\" },\n    },\n}\n",
+        "crates/test_kit/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"test_kit\", version: \"0.1.0\", dependencies: {} }\n",
+        "crates/test_kit/src/lib.fl": "use builtin.u64;\npub pure fn expected_magic() -> u64 { 42u64 }\n",
+        "crates/core/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"core\", version: \"1.2.0\", dependencies: {}, dev_dependencies: { test_kit: { workspace: true } } }\n",
+        "crates/core/src/lib.fl": "use builtin.u64;\npub pure fn magic() -> u64 { 42u64 }\ntest core_magic_is_42 { assumes magic() == 42u64; }\n",
+        "crates/math_ext/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"math_ext\", version: \"0.1.0\", dependencies: { core: { workspace: true } } }\n",
+        "crates/math_ext/src/lib.fl": "use builtin.u64;\nuse core.magic;\npub pure fn doubled() -> u64 { magic() * 2u64 }\ntest doubled_is_84 { assumes doubled() == 84u64; }\n",
+        "crates/app/package.fl": "pub const PACKAGE = {\n    namespace: \"suite\", name: \"app\", version: \"0.1.0\",\n    entry: \"src/main.fl\", bin: \"src/main.fl\",\n    bins: { alt: \"src/bin/alt.fl\" },\n    examples: { demo: \"examples/demo.fl\" },\n    dependencies: { math_ext: { path: \"../math_ext\", version: \"^0.1.0\" } },\n    dev_dependencies: { test_kit: { workspace: true } },\n}\n",
+        "crates/app/src/main.fl": "use builtin.u64;\nuse math_ext.doubled;\npub fn main() -> u64 { doubled() }\ntest app_computes_84 { let actual = main(); assumes actual == 84u64; }\n",
+        "crates/app/src/bin/alt.fl": "use builtin.i32;\nuse math_ext.doubled;\npub fn main() -> i32 { (doubled() + 1u64).as(i32) }\n",
+        "crates/app/examples/demo.fl": "use builtin.i32;\nuse test_kit.expected_magic;\npub fn main() -> i32 { expected_magic().as(i32) }\n",
+        "crates/isolated/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"isolated\", version: \"0.1.0\", dependencies: {}, dev_dependencies: { test_kit: { path: \"../test_kit\", version: \"0.1.0\" } } }\n",
+        "crates/isolated/src/lib.fl": "use builtin.u64;\nuse test_kit.expected_magic;\ntest dev_dep_works_in_test { assumes expected_magic() == 42u64; }\n"
+      },
+      "c_sources": {},
+      "entry": "crates/isolated",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::umbrella_workspace_check_test_build_dev_deps_and_sibling_isolation::sibling_isolation_rejected",
+      "mode": "check_reject",
+      "files": {
+        "umbrella.fl": "pub const UMBRELLA = {\n    name: \"flurry_suite\",\n    members: [\"crates/*\"],\n    exclude: [\"crates/isolated\"],\n    dependencies: {\n        core: { namespace: \"suite\", version: \"^1.0.0\", path: \"crates/core\" },\n        test_kit: { namespace: \"suite\", version: \"0.1.0\", path: \"crates/test_kit\" },\n    },\n}\n",
+        "crates/test_kit/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"test_kit\", version: \"0.1.0\", dependencies: {} }\n",
+        "crates/test_kit/src/lib.fl": "use builtin.u64;\npub pure fn expected_magic() -> u64 { 42u64 }\n",
+        "crates/core/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"core\", version: \"1.2.0\", dependencies: {}, dev_dependencies: { test_kit: { workspace: true } } }\n",
+        "crates/core/src/lib.fl": "use builtin.u64;\npub pure fn magic() -> u64 { 42u64 }\ntest core_magic_is_42 { assumes magic() == 42u64; }\n",
+        "crates/math_ext/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"math_ext\", version: \"0.1.0\", dependencies: { core: { workspace: true } } }\n",
+        "crates/math_ext/src/lib.fl": "use builtin.u64;\nuse core.magic;\npub pure fn doubled() -> u64 { magic() * 2u64 }\ntest doubled_is_84 { assumes doubled() == 84u64; }\n",
+        "crates/app/package.fl": "pub const PACKAGE = {\n    namespace: \"suite\", name: \"app\", version: \"0.1.0\",\n    entry: \"src/main.fl\", bin: \"src/main.fl\",\n    bins: { alt: \"src/bin/alt.fl\" },\n    examples: { demo: \"examples/demo.fl\" },\n    dependencies: { math_ext: { path: \"../math_ext\", version: \"^0.1.0\" } },\n    dev_dependencies: { test_kit: { workspace: true } },\n}\n",
+        "crates/app/src/main.fl": "use builtin.u64;\nuse math_ext.doubled;\npub fn main() -> u64 { doubled() }\ntest app_computes_84 { let actual = main(); assumes actual == 84u64; }\n",
+        "crates/app/src/bin/alt.fl": "use builtin.i32;\nuse math_ext.doubled;\npub fn main() -> i32 { (doubled() + 1u64).as(i32) }\n",
+        "crates/app/examples/demo.fl": "use builtin.i32;\nuse test_kit.expected_magic;\npub fn main() -> i32 { expected_magic().as(i32) }\n",
+        "crates/isolated/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"isolated\", version: \"0.1.0\", dependencies: {}, dev_dependencies: { test_kit: { path: \"../test_kit\", version: \"0.1.0\" } } }\n",
+        "crates/isolated/src/lib.fl": "use builtin.u64;\nuse test_kit.expected_magic;\ntest dev_dep_works_in_test { assumes expected_magic() == 42u64; }\n",
+        "crates/no_dep/package.fl": "pub const PACKAGE = { namespace: \"suite\", name: \"no_dep\", version: \"0.1.0\", dependencies: {} }\n",
+        "crates/no_dep/src/lib.fl": "use core.magic;\npub pure fn sneak() -> u64 { magic() }\n"
+      },
+      "c_sources": {},
+      "entry": "crates/no_dep",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::run_forwards_program_arguments_and_propagates_exit_codes::forwarded_ok",
+      "mode": "cli",
+      "files": {
+        "package.fl": "pub const PACKAGE = { name: \"arg_echo\", version: \"0.1.0\", entry: \"src/main.fl\", dependencies: { std: { namespace: \"lang.flurry\" } } }\n",
+        "src/main.fl": "use std.prelude.*;\nuse std.fs.read;\n\nfn bytes_contain_arg(bytes: *Vec<u8>, target: str) -> bool {\n    let n = bytes.len();\n    let m = target.as(TextBytes).len();\n    if m == 0usize or n < m { return false; }\n    var i: usize = 0usize;\n    while i + m <= n {\n        var matched = true;\n        var j: usize = 0usize;\n        var ju: u64 = 0u64;\n        while j < m {\n            let b = bytes.get(i + j) match { v? => v, null => 0u8 };\n            let tb = target.as(TextBytes).byte(ju) match { v? => v, null => 0u8 };\n            if b != tb { matched = false; break; }\n            j += 1usize;\n            ju += 1u64;\n        }\n        if matched { return true; }\n        i += 1usize;\n    }\n    false\n}\n\npub fn main() -> i32 {\n    let raw = read(\"/proc/self/cmdline\") match { data! => data, error _ => { assumes false; return 1i32; } };\n    let has_hello = bytes_contain_arg(raw.ref, \"hello_arg\");\n    let has_flag = bytes_contain_arg(raw.ref, \"--custom-flag\");\n    assumes has_hello;\n    assumes has_flag;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "run",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1",
+        "--",
+        "hello_arg",
+        "--custom-flag"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::semver_mismatch_and_dependency_cycle_are_rejected_with_clear_diagnostics::semver_mismatch",
+      "mode": "check_reject",
+      "files": {
+        "prov/package.fl": "pub const PACKAGE = { name: \"prov\", version: \"1.2.0\", dependencies: {} }\n",
+        "prov/src/lib.fl": "pub pure fn p() -> bool { true }\n",
+        "cons/package.fl": "pub const PACKAGE = { name: \"cons\", version: \"0.1.0\", dependencies: { prov: { version: \"^2.0.0\", path: \"../prov\" } } }\n",
+        "cons/src/lib.fl": "pub pure fn c() -> bool { true }\n"
+      },
+      "c_sources": {},
+      "entry": "cons",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "^2.0.0",
+          "1.2.0"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::semver_mismatch_and_dependency_cycle_are_rejected_with_clear_diagnostics::dep_cycle",
+      "mode": "check_reject",
+      "files": {
+        "a/package.fl": "pub const PACKAGE = { name: \"a\", version: \"0.1.0\", dependencies: { b: { path: \"../b\" } } }\n",
+        "a/src/lib.fl": "pub pure fn f() -> bool { true }\n",
+        "b/package.fl": "pub const PACKAGE = { name: \"b\", version: \"0.1.0\", dependencies: { c: { path: \"../c\" } } }\n",
+        "b/src/lib.fl": "pub pure fn f() -> bool { true }\n",
+        "c/package.fl": "pub const PACKAGE = { name: \"c\", version: \"0.1.0\", dependencies: { a: { path: \"../a\" } } }\n",
+        "c/src/lib.fl": "pub pure fn f() -> bool { true }\n"
+      },
+      "c_sources": {},
+      "entry": "a",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "a -> b -> c -> a"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "package_management::workspace_test_returns_nonzero_when_any_member_test_fails",
+      "mode": "cli",
+      "files": {
+        "umbrella.fl": "pub const UMBRELLA = { name: \"fail_ws\", members: [\"ok_pkg\", \"bad_pkg\"], dependencies: {} }\n",
+        "ok_pkg/package.fl": "pub const PACKAGE = { name: \"ok_pkg\", version: \"0.1.0\", dependencies: {} }\n",
+        "ok_pkg/src/lib.fl": "test passes { assumes true; }\n",
+        "bad_pkg/package.fl": "pub const PACKAGE = { name: \"bad_pkg\", version: \"0.1.0\", dependencies: {} }\n",
+        "bad_pkg/src/lib.fl": "test breaks { assumes false; }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--workspace",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [
+          "Testing ok_pkg v0.1.0 ... ok",
+          "Testing bad_pkg v0.1.0 ... FAILED",
+          "workspace test result: FAILED. 1/2 packages passed; 1 passed; 1 failed; 0 filtered out;"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

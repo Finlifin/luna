@@ -26,7 +26,7 @@ struct Signature {
     missing: Vec<Place> = Vec<Place>.new(),
 }
 
-fn term(pool: *SemanticPool<>, id: TermId, index: usize) -> !VerifyErr TermId {
+fn term(pool: *SemanticPool, id: TermId, index: usize) -> !VerifyErr TermId {
     let raw = pool.extra_word(id, index).ok_or(VerifyErr.CfgMalformed)!;
     let item = TermId.from_raw(raw).ok_or(VerifyErr.CfgMalformed)!;
     return error VerifyErr.CfgMalformed while not pool.contains(item);
@@ -35,11 +35,21 @@ fn term(pool: *SemanticPool<>, id: TermId, index: usize) -> !VerifyErr TermId {
 
 -- Decode the leaf first. At the root the final depth is known, so
 -- unwinding uses the same width for every ordinal as Place.project.
-fn return_root(pool: *SemanticPool<>, path: TermId, .offset: u32 = 0u32) -> !VerifyErr ?Place {
+fn return_root(pool: *SemanticPool, path: TermId, .offset: u32 = 0u32) -> !VerifyErr ?Place {
     let tag = pool.tag_of(path);
     if tag matches .bound or .bound_large {
         let (_, index, _) = pool.bound_parts(path);
         return Place { root: .param, ordinal: index, depth: offset }
+    }
+    if tag == RawTermTag.rigid_runtime {
+        return Place { root: .impl_quote, ordinal: pool.data_of(path), depth: offset }
+    }
+    if tag == RawTermTag.hole {
+        let slot = pool.data_of(path)'bitvec[0..16].as(u32);
+        return Place { root: .env_param, ordinal: slot, depth: offset }
+    }
+    if tag == RawTermTag.runtime_global {
+        return Place { root: .global, ordinal: pool.data_of(path), depth: offset }
     }
     return null while tag != RawTermTag.runtime_field;
     return error VerifyErr.CfgMalformed while offset >= Place.MAX_DEPTH;
@@ -60,7 +70,7 @@ fn return_root(pool: *SemanticPool<>, path: TermId, .offset: u32 = 0u32) -> !Ver
 
 -- The argument prefix and the enclosing arm selectors use the same
 -- TermId encoding. Only the former can contribute a return dependency.
-fn call_arity(pool: *SemanticPool<>, view: TermId) -> !VerifyErr usize {
+fn call_arity(pool: *SemanticPool, view: TermId) -> !VerifyErr usize {
     let size = pool.extra_slice(view).len_usize();
     return error VerifyErr.CfgMalformed while pool.tag_of(view) != .call_view or size < 2usize;
     let count = pool.extra_word(view, 1usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
@@ -83,7 +93,7 @@ fn call_arity(pool: *SemanticPool<>, view: TermId) -> !VerifyErr usize {
 -- never discharge this requirement. Abstract Self is evidence only
 -- for callers of a checked method, never for its implementation.
 fn projection(
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     call: TermId,
     .caller: bool = false,
     .selected: bool = false,
@@ -105,6 +115,71 @@ fn projection(
     result
 }
 
+-- A concrete trait-impl view recipe (`types == 2, count == 1`) retains
+-- the resolved impl declaration alongside the trait spec member and the
+-- receiver path so `selected_projections` can expand it soundly without
+-- leaking uninstantiated type parameters.
+fn concrete_projection(pool: *SemanticPool, call: TermId) -> !VerifyErr ?Tuple<Place, DeclId, DeclId> {
+    return null while pool.tag_of(call) != RawTermTag.comptime_call
+        or pool.extra_slice(call).len != 7u32
+        or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
+        or pool.extra_word(call, 2usize) != 2u32
+        or pool.extra_word(call, 3usize) != 1u32;
+    let impl_term = term(pool, call, 5usize)!;
+    return null while pool.tag_of(impl_term) != RawTermTag.nominal_nullary;
+    let impl_decl = DeclId.new(pool.data_of(impl_term)).ok_or(VerifyErr.CfgMalformed)!;
+    let path = term(pool, call, 6usize)!;
+    let p? = return_root(pool, path)! else { return null; }
+    let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+    let member = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+    var result = p;
+    result.projection = impl_decl;
+    (result, impl_decl, member)
+}
+
+fn impl_spec_member(fc: *Fcu, impl_decl: DeclId, member: DeclId) -> !VerifyErr ?DeclId {
+    let target = fc.metadata(member)! {
+        _ => return null,
+    }
+    let owner = fc.metadata(impl_decl)! {
+        _ => return null,
+    }
+    for j in 0usize..owner.associated.len_usize() {
+        let candidate = fc.associated(impl_decl, j)! {
+            _ => return null,
+        }
+        let meta = fc.metadata(candidate)! {
+            _ => continue,
+        }
+        return candidate while meta.name == target.name;
+    }
+    member
+}
+
+fn append_concrete_returned(
+    fc: *Fcu,
+    decl: DeclId,
+    base: Place,
+    site: luna_body_ir.ExprId,
+    out: *Vec<Place>,
+) -> !VerifyErr bool {
+    let contract = fc.contract_words(decl)! {
+        _ => return false,
+    }
+    let words? = contract else { return false; }
+    let width = places.Fact.WIDTH;
+    return error VerifyErr.CfgMalformed while words.len() % width != 0usize;
+    var found = false;
+    for j in 0usize..words.len() / width {
+        let f = places.Fact.decode(words.as_slice(), j * width).ok_or(VerifyErr.CfgMalformed)!;
+        continue while f.action != .returned;
+        return false while f.place.root != .param or f.place.ordinal != 0u32;
+        out.push(f.place.rebase(base, site)!);
+        found = true;
+    }
+    found
+}
+
 struct ViewOperand {
     term_id: TermId,
     receiver: Place,
@@ -115,7 +190,7 @@ derive Clone, Copy for ViewOperand;
 -- Rebase every leaf on the original receiver. Keep the temporary set
 -- private until the last operand succeeds. An opaque operand invalidates
 -- the proof, whereas a trusted empty operand contributes no roots.
-fn selected_projections(fc: *Fcu<>, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Place> {
+fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Place> {
     let pool = fc.pool;
     let site = luna_body_ir.ExprId.new(0u32).unwrap();
     let root = Place { root: .param, ordinal: 0u32 }
@@ -130,6 +205,30 @@ fn selected_projections(fc: *Fcu<>, recipes: Slice<TermId>) -> !VerifyErr ?Vec<P
         fuel -= 1usize;
         let call = item.term_id;
         continue while empty_projection(pool, call);
+        if (concrete_projection(pool, call)!) is found? do {
+            let (proj, impl_decl, member) = found;
+            return null while proj.root != .param or proj.ordinal != 0u32;
+            var rel = proj;
+            rel.projection = null;
+            let base = rel.rebase(item.receiver, site)!;
+            let concrete? = impl_spec_member(fc, impl_decl, member)! else { return null; }
+            if fc.decls.forwarded_views(concrete) is next? do {
+                return error VerifyErr.MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
+                for j in 0usize..next.len() {
+                    let sub = next.get(j).unwrap();
+
+                    -- Fail closed if an inner concrete impl's recipe still
+                    -- references an uninstantiated generic type parameter.
+                    if pool.tag_of(sub) == RawTermTag.comptime_call {
+                        return null while (projection(pool, sub)!).is_some();
+                    }
+                    pending.push(ViewOperand { term_id: sub, receiver: base });
+                }
+                continue;
+            }
+            return null while not append_concrete_returned(fc, concrete, base, site, result.ref)!;
+            continue;
+        }
         let projected = if pool.tag_of(call) == RawTermTag.comptime_call {
             projection(pool, call, .selected = true)!
         } else {
@@ -150,11 +249,14 @@ fn selected_projections(fc: *Fcu<>, recipes: Slice<TermId>) -> !VerifyErr ?Vec<P
         let base = path.rebase(item.receiver, site)!;
         let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
         let decl = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
-        let next? = fc.decls.forwarded_views(decl) else { return null; }
-        return error VerifyErr.MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
-        for j in 0usize..next.len() {
-            pending.push(ViewOperand { term_id: next.get(j).unwrap(), receiver: base });
+        if fc.decls.forwarded_views(decl) is next? do {
+            return error VerifyErr.MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
+            for j in 0usize..next.len() {
+                pending.push(ViewOperand { term_id: next.get(j).unwrap(), receiver: base });
+            }
+            continue;
         }
+        return null while not append_concrete_returned(fc, decl, base, site, result.ref)!;
     }
     result
 }
@@ -162,7 +264,7 @@ fn selected_projections(fc: *Fcu<>, recipes: Slice<TermId>) -> !VerifyErr ?Vec<P
 -- Only the declaration barrier can publish a zero-argument
 -- forwarding recipe, after resolving the trusted empty operation.
 -- A raw call in a user signature is never evidence of emptiness.
-fn empty_projection(pool: *SemanticPool<>, recipe: TermId) -> bool {
+fn empty_projection(pool: *SemanticPool, recipe: TermId) -> bool {
     pool.tag_of(recipe) == RawTermTag.comptime_call
         and pool.extra_slice(recipe).len == 4u32
         and pool.extra_word(recipe, 1usize) == TermId.ty_memory_view.raw_u32()
@@ -170,7 +272,7 @@ fn empty_projection(pool: *SemanticPool<>, recipe: TermId) -> bool {
         and pool.extra_word(recipe, 3usize) == 0u32
 }
 
-pub fn append_view_root(pool: *SemanticPool<>, path: TermId, words: *Vec<u32>) -> !VerifyErr void {
+pub fn append_view_root(pool: *SemanticPool, path: TermId, words: *Vec<u32>) -> !VerifyErr void {
     let place? = return_root(pool, path)! else { return; }
     let fact = places.Fact { action: .returned, place: place }
     fact.encode(words);
@@ -179,9 +281,9 @@ pub fn append_view_root(pool: *SemanticPool<>, path: TermId, words: *Vec<u32>) -
 -- Freeze only the additional input paths justified by the declaration
 -- guard. No solver or local equivalence class survives this barrier.
 pub fn append_parametric_roots(
-    fc: *Fcu<>,
+    fc: *Fcu,
     id: DeclId,
-    solver: *luna_resolution.PtcSolver<>,
+    solver: *luna_resolution.PtcSolver,
     words: *Vec<u32>,
 ) -> !VerifyErr void {
     return while not contracts.boundary(fc, id);
@@ -203,7 +305,7 @@ pub fn append_parametric_roots(
     }
 }
 
-fn make_row(pool: *SemanticPool<>, tag: RawTermTag, items: *Vec<u32>) -> TermId {
+fn make_row(pool: *SemanticPool, tag: RawTermTag, items: *Vec<u32>) -> TermId {
     items.set(0usize, items.len().as(u32) - 1u32);
     pool.intern(tag, 0u32, items.as_slice())
 }
@@ -232,7 +334,7 @@ impl Signature {
     -- An implementation can narrow its result dependencies. Only a
     -- syntactically absent qualifier inherits the requirement. A spec
     -- expression that has no direct Place must not grant extra roots.
-    fn read(fc: *Fcu<>, id: DeclId, .implementation: ?DeclId = null) -> !VerifyErr Self {
+    fn read(fc: *Fcu, id: DeclId, .implementation: ?DeclId = null) -> !VerifyErr Self {
         var sig = Self.declared(fc, id)!;
         var inherited = implementation.is_some();
         if not sig.declares_reach and sig.result.is_some() {
@@ -299,7 +401,7 @@ impl Signature {
     -- Ordinary methods carry a return template only for the single
     -- receiver call resolved at the declaration barrier. Explicit impl
     -- qualifiers still constrain the implementation itself.
-    fn inherited_roots(*self, fc: *Fcu<>, member: DeclId) -> !VerifyErr void {
+    fn inherited_roots(*self, fc: *Fcu, member: DeclId) -> !VerifyErr void {
         let source? = fc.decls.source(member) else { return; }
         return while source.owner.modifiers.is_spec;
         if fc.decls.forwarded_views(member) is paths? do {
@@ -326,7 +428,7 @@ impl Signature {
 
     -- Substitute the actual argument path for the spec's formal. The
     -- frozen footprint is relative to its parameter, not to the callee.
-    fn resolve_views(*self, fc: *Fcu<>, member: DeclId) -> !VerifyErr void {
+    fn resolve_views(*self, fc: *Fcu, member: DeclId) -> !VerifyErr void {
         let pool = fc.pool;
         var unresolved = Vec<TermId>.new();
         for i in 0usize..self.views.len() {
@@ -443,7 +545,7 @@ impl Signature {
     -- an implementation would incorrectly accept a sibling projection.
     fn opaque_view_inputs(
         *self,
-        pool: *SemanticPool<>,
+        pool: *SemanticPool,
         .defer_callbacks: bool = false,
     ) -> !VerifyErr Vec<places.Fact> {
         var out = Vec<places.Fact>.new();
@@ -494,7 +596,7 @@ impl Signature {
         out
     }
 
-    fn declared(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
+    fn declared(fc: *Fcu, id: DeclId) -> !VerifyErr Self {
         let found = fc.signature(id)! {
             _ => return error VerifyErr.CfgMalformed,
         }
@@ -518,7 +620,7 @@ impl Signature {
         info
     }
 
-    fn decode(pool: *SemanticPool<>, ty: TermId) -> !VerifyErr Self {
+    fn decode(pool: *SemanticPool, ty: TermId) -> !VerifyErr Self {
         var info = Self.empty();
         var t = ty;
         for _ in 0usize..128usize {
@@ -552,7 +654,7 @@ impl Signature {
         error VerifyErr.CfgMalformed
     }
 
-    fn read_result(*self, pool: *SemanticPool<>, result: TermId) -> !VerifyErr void {
+    fn read_result(*self, pool: *SemanticPool, result: TermId) -> !VerifyErr void {
         var errors = Vec<u32>.new();
         var effects = Vec<u32>.new();
         errors.push(0u32);
@@ -632,7 +734,7 @@ impl Signature {
 }
 
 test qualified_result_has_disjoint_rows_and_borrow_root {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let p = pool.ref;
     let formal = p.try_bound(0u32, 3u32, 2u32).unwrap();
     let rw = [TermId.ty_str.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
@@ -652,7 +754,7 @@ test qualified_result_has_disjoint_rows_and_borrow_root {
 }
 
 test result_dereference_is_distinct_from_field_zero_in_frozen_facts {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let p = pool.ref;
     let formal = p.try_bound(0u32, 2u32, 2u32).unwrap();
     let ptr = [formal.raw_u32(), u32.MAX];
@@ -681,7 +783,7 @@ test direct_view_preserves_the_loaded_receiver {
 }
 
 test result_paths_use_the_same_slot_width_as_summary_places {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let p = pool.ref;
     let arg = p.try_bound(0u32, 0u32, 2u32).unwrap();
     var term_id = arg;
@@ -708,10 +810,40 @@ test result_paths_use_the_same_slot_width_as_summary_places {
     std.panic.assert(return_root(p, term_id) matches error VerifyErr.CfgMalformed);
 }
 
+test return_root_decodes_impl_quote_env_and_global_roots {
+    var pool = SemanticPool.new();
+    let p = pool.ref;
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let impl_quote = p.alloc_term(RawTermTag.rigid_runtime, 2u32);
+    let env_hole = p.alloc_term(RawTermTag.hole, 3u32);
+    let global_ref = p.alloc_term(RawTermTag.runtime_global, 11u32);
+
+    std
+        .panic
+        .assert_eq(
+            return_root(p, impl_quote).unwrap().unwrap(),
+            Place { root: .impl_quote, ordinal: 2u32 },
+        );
+    std
+        .panic
+        .assert_eq(return_root(p, env_hole).unwrap().unwrap(), Place { root: .env_param, ordinal: 3u32 });
+    std
+        .panic
+        .assert_eq(return_root(p, global_ref).unwrap().unwrap(), Place { root: .global, ordinal: 11u32 });
+
+    let deref_quote = p.intern(RawTermTag.runtime_field, 0u32, [impl_quote.raw_u32(), u32.MAX].as_slice());
+    std
+        .panic
+        .assert_eq(
+            return_root(p, deref_quote).unwrap().unwrap(),
+            Place { root: .impl_quote, ordinal: 2u32 }.pointee(site).unwrap(),
+        );
+}
+
 -- Only by-value storage can carry the opaque environment back out.
 -- A nominal argument on its own may be phantom. Function signatures,
 -- pointer targets and refinement predicates are not stored fields.
-fn stores_context(fc: *Fcu<>, result: TermId, context: TermId) -> !VerifyErr bool {
+fn stores_context(fc: *Fcu, result: TermId, context: TermId) -> !VerifyErr bool {
     var pending = Vec<TermId>.new();
     var seen = Vec<TermId>.new();
     pending.push(result);
@@ -753,7 +885,7 @@ fn stores_context(fc: *Fcu<>, result: TermId, context: TermId) -> !VerifyErr boo
 
 -- An opaque closure context is a by-value element. Transport its
 -- incoming origins, without borrowing the local parameter slot.
-fn closure_origins(fc: *Fcu<>, result: TermId, callable: TermId) -> !VerifyErr Vec<Place> {
+fn closure_origins(fc: *Fcu, result: TermId, callable: TermId) -> !VerifyErr Vec<Place> {
     var origins = Vec<Place>.new();
     let count = fc.pool.extra_word(callable, 1usize).ok_or(VerifyErr.CfgMalformed)!;
 

@@ -43,10 +43,8 @@ struct Word {
 
 derive Clone, Copy for Word;
 
-fn identifiers(
-    pool: *StringPool<>,
-) -> !DriverErr Vec<Word> where quote map: *SourceMap, quote file: FileId {
-    var diagnostics = Vec<CompilerDiag<>>.new();
+fn identifiers(pool: *StringPool) -> !DriverErr Vec<Word> where quote map: *SourceMap, quote file: FileId {
+    var diagnostics = Vec<CompilerDiag>.new();
     let tokens = frontend.scan<map, file>(pool, diagnostics.ref)! {
         _ => return error DriverErr.CompilationFailed,
     }
@@ -85,7 +83,7 @@ fn name_span(words: *Vec<Word>, full: DiagSpan, name: SymId, last: bool) -> ?Dia
     result
 }
 
-fn parents(h: *FileHir<>) -> Vec<?HirNodeId> {
+fn parents(h: *FileHir) -> Vec<?HirNodeId> {
     var result = Vec<?HirNodeId>.new();
     for i in 0usize..h.node_count() {
         let id = HirNodeId.new(i).unwrap();
@@ -99,7 +97,7 @@ fn parents(h: *FileHir<>) -> Vec<?HirNodeId> {
     result
 }
 
-fn scope_of(h: *FileHir<>, links: *Vec<?HirNodeId>, id: HirNodeId, hit: *Hit) {
+fn scope_of(h: *FileHir, links: *Vec<?HirNodeId>, id: HirNodeId, hit: *Hit) {
     var current = id;
     while links.get(current.index()).unwrap() is parent? do {
         let span = h.diag_span(parent).unwrap();
@@ -132,7 +130,7 @@ fn lookup_local(hits: *Vec<Hit>, name: SymId, here: DiagSpan) -> ?Target {
     null
 }
 
-fn import_target(scope: *ResolvedPackageSet<>, module: ModuleId, name: SymId) -> ?Target {
+fn import_target(scope: *ResolvedPackageSet, module: ModuleId, name: SymId) -> ?Target {
     let target = scope.tree.local(module, name)?.target;
     target match {
         .decl(d) or .named_impl(d) or .named_derive(d) or .macro_def(d) => .declared(d),
@@ -140,7 +138,7 @@ fn import_target(scope: *ResolvedPackageSet<>, module: ModuleId, name: SymId) ->
     }
 }
 
-fn impl_head(h: *FileHir<>, links: *Vec<?HirNodeId>, node: HirNodeId) -> bool {
+fn impl_head(h: *FileHir, links: *Vec<?HirNodeId>, node: HirNodeId) -> bool {
     var id = node;
     while links.get(id.index()).unwrap() is p? do {
         let kind = h.kind_name(p);
@@ -152,9 +150,9 @@ fn impl_head(h: *FileHir<>, links: *Vec<?HirNodeId>, node: HirNodeId) -> bool {
 }
 
 fn collect(
-    strings: *StringPool<>,
-    h: *FileHir<>,
-    scope: *ResolvedPackageSet<>,
+    strings: *StringPool,
+    h: *FileHir,
+    scope: *ResolvedPackageSet,
     hits: *Vec<Hit>,
     words: *Vec<Word>,
     generated: bool,
@@ -231,7 +229,7 @@ fn collect(
 
 -- A byte-identical file can still have different binding targets
 -- after import or declaration edits in a sibling module.
-fn index_key(h: *FileHir<>, scope: *ResolvedPackageSet<>) -> luna_base.Digest128 {
+fn index_key(h: *FileHir, scope: *ResolvedPackageSet) -> luna_base.Digest128 {
     var hash = luna_base.Blake3Hasher.new();
     hash.write_u32(h.module.*.raw_u32());
     for i in 0usize..h.node_count() {
@@ -258,10 +256,10 @@ fn index_key(h: *FileHir<>, scope: *ResolvedPackageSet<>) -> luna_base.Digest128
 }
 
 fn index(
-    files: *Vec<FileHir<>>,
-    scope: *ResolvedPackageSet<>,
-    map: *SourceMap<>,
-    strings: *StringPool<>,
+    files: *Vec<FileHir>,
+    scope: *ResolvedPackageSet,
+    map: *SourceMap,
+    strings: *StringPool,
     original: usize,
     primary: luna_base.PackageId,
     .revision: ?*revisions.Revision = null,

@@ -1,14 +1,5 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Bits4 = .BitVec'builtin<4>;
-typealias Bits8 = .BitVec'builtin<8>;
+typealias Bits4 = BitVec<4>;
+typealias Bits8 = BitVec<8>;
 
 comptime fn high() -> Bits4 {
     10
@@ -18,7 +9,7 @@ comptime fn low() -> Bits4 {
     5
 }
 
-comptime fn zero() -> .BitVec'builtin<0> {
+comptime fn zero() -> BitVec<0> {
     0
 }
 
@@ -37,15 +28,15 @@ fn empty(value: Bits4) -> bool {
     value matches 0b <zero()> <high()>
 }
 
-comptime fn one() -> .BitVec'builtin<1> {
+comptime fn one() -> BitVec<1> {
     1
 }
 
-comptime fn none() -> .BitVec'builtin<1> {
+comptime fn none() -> BitVec<1> {
     0
 }
 
-fn complete(value: .BitVec'builtin<1>) -> bool {
+fn complete(value: BitVec<1>) -> bool {
     value match {
         0b <one()> => true,
         0b <none()> => false,

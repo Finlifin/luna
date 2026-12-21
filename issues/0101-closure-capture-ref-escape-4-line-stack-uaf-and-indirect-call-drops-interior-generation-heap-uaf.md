@@ -1,7 +1,7 @@
 # Issue 0101: 4-Line Safe Stack UAF via Closure Capture `.ref` Escape (`|| -> *i32 { x.ref }`) & Function-Pointer Heap UAF (`eval_call` Preserving `interior_generation: None`)
 
 - **Severity**: Sev-0 (Trivial 4-Line 100%-Safe Stack UAF + 100%-Safe Function-Pointer Heap UAF)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:4831-4940` (`ExprView::Closure` omits capture bindings from `is_clos_local` escape check and drops capture-node provenance on returned views)
   - `compiler/fcu_verify/src/memory_effects.rs:5407-5428` (`eval_call` indirect-call return propagation only refreshes `if dep.interior_generation.is_some()`, preserving `None` from `*Vec` pointer arguments!)

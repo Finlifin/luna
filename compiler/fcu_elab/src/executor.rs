@@ -12,6 +12,8 @@
 
 use std::sync::{Arc, RwLock};
 
+use smallvec::SmallVec;
+
 use body_ir::{
     AnalUnitId, BodyFlags, BodyIr, BodyIrBuilder, CompactOutcomeCase, ContractBoundary, ExprId,
     FunctionPhase, ReachabilityEntry, SafetyLevel,
@@ -83,6 +85,9 @@ pub struct FcuElabExecutor {
     flimg_pkg_indices: RwLock<FxHashMap<PackageId, Option<Arc<crate::flimg_codec::FlimgHirIndex>>>>,
     flimg_decoded_files: RwLock<FxHashMap<(PackageId, u32), Arc<OwnedFileHir>>>,
     open_instance_bodies: RwLock<FxHashMap<OpenInstanceId, BodyIrHandle>>,
+    pending_called_derives: RwLock<Vec<(DeclId, Vec<TermId>)>>,
+    specialized_spec_bodies:
+        RwLock<FxHashMap<(DeclId, SmallVec<[TermId; 4]>), Option<Arc<BodyIr>>>>,
 }
 
 impl Default for FcuElabExecutor {
@@ -101,7 +106,25 @@ impl FcuElabExecutor {
             flimg_pkg_indices: RwLock::new(FxHashMap::default()),
             flimg_decoded_files: RwLock::new(FxHashMap::default()),
             open_instance_bodies: RwLock::new(FxHashMap::default()),
+            pending_called_derives: RwLock::new(Vec::new()),
+            specialized_spec_bodies: RwLock::new(FxHashMap::default()),
         }
+    }
+
+    pub(crate) fn record_called_derive(&self, decl: DeclId, args: Vec<TermId>) {
+        self.pending_called_derives
+            .write()
+            .expect("pending_called_derives lock poisoned")
+            .push((decl, args));
+    }
+
+    pub(crate) fn take_pending_called_derives(&self) -> Vec<(DeclId, Vec<TermId>)> {
+        std::mem::take(
+            &mut *self
+                .pending_called_derives
+                .write()
+                .expect("pending_called_derives lock poisoned"),
+        )
     }
 
     /// Queue a layout-only `NormalFormRole` candidate (e.g. `Tuple`, `List`, `Array`).
@@ -473,7 +496,12 @@ impl UnitExecutor for FcuElabExecutor {
                 let out = elaborate_impl_bucket(self, pt, bucket_id)?;
                 // Verify coherence over the newly populated bucket via `fcu_tyres::check_bucket_coherence`.
                 if let Some(key) = pt.fcu.impl_index.bucket_key(bucket_id) {
-                    let impls = pt.fcu.impl_index.lookup_bucket(key.trait_id, key.head);
+                    let mut impls = pt.fcu.impl_index.lookup_bucket(key.trait_id, key.head);
+                    impls.extend(
+                        pt.fcu
+                            .impl_index
+                            .lookup_negative_bucket(key.trait_id, key.head),
+                    );
                     if impls.len() > 1 {
                         let ptc_stack = fcu_ptc::LocalPtcStack::new();
                         let mut world = FcuPtcWorld::new(pt.fcu);
@@ -832,6 +860,24 @@ impl FcuElabExecutor {
             ty: resolved_ty,
             val: frozen_val,
         };
+        if resolved_ty != TermId::ANY_TYPE {
+            pt.ensure_protocol_impl_headers_for_term(resolved_ty, self);
+            if crate::sigs::is_type_linear(pt.fcu, resolved_ty, 0) {
+                let ty_str = crate::type_display::format_term(pt.fcu, resolved_ty);
+                let diag = pt.fcu.diags.emit(
+                    unit,
+                    file.file_id,
+                    item.span,
+                    Severity::Error,
+                    Some(7404),
+                    format!(
+                        "`const` declaration `{}` cannot have `Linear` type `{ty_str}`",
+                        item.name
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
         pt.fcu.decls.consts.publish(decl.0, cv);
         pt.fcu.deps.set_fingerprint(
             Dependee::ConstVal(decl),
@@ -848,11 +894,34 @@ impl FcuElabExecutor {
         let Some((file, item)) = self.load_decl_hir(pt.fcu, decl) else {
             return Err(ElabError::MissingData(unit));
         };
-        let OwnedItemKind::Static { ty, init } = &item.kind else {
+        let OwnedItemKind::Static {
+            ty,
+            init,
+            is_mut: explicit_var,
+        } = &item.kind
+        else {
             return Err(ElabError::MissingData(unit));
         };
         let scope = TypeEvalScope::new();
         let static_ty = eval_type_expr(self, pt, &file, *ty, &scope)?;
+        if static_ty != TermId::ANY_TYPE {
+            pt.ensure_protocol_impl_headers_for_term(static_ty, self);
+            if crate::sigs::is_type_linear(pt.fcu, static_ty, 0) {
+                let ty_str = crate::type_display::format_term(pt.fcu, static_ty);
+                let diag = pt.fcu.diags.emit(
+                    unit,
+                    file.file_id,
+                    item.span,
+                    Severity::Error,
+                    Some(7404),
+                    format!(
+                        "`static` declaration `{}` cannot have `Linear` type `{ty_str}`",
+                        item.name
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
 
         // Register canonical global runtime origin for `&STATIC`.
         let _gid = pt
@@ -977,7 +1046,51 @@ impl FcuElabExecutor {
             .decls
             .meta(decl)
             .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI));
-        let is_mut = init.is_none() || volatile || is_c_abi;
+        let is_mut = *explicit_var || init.is_none() || volatile || is_c_abi;
+
+        // DR-0016 (`docs/resource-management/bindings.md:45`): default immutable `static`
+        // declarations (`static id: T = init`) are safely shareable across threads and MUST
+        // satisfy `T :- std.sync.Sync`. Non-`Sync` globals require `static var` with `unsafe`
+        // access (or wrapping in a `Sync` synchronization primitive like `Atomic*`/`Mutex`).
+        if !is_mut
+            && static_ty != TermId::ANY_TYPE
+            && let Some(sync_tr) = pt.fcu.protocols.sync_trait
+        {
+            let empty_overlay = fcu_tyres::LocalImplOverlay::new();
+            let empty_named = fcu_tyres::MountedNamedImpls::new();
+            let qctx = fcu_tyres::ImplQueryContext::new(&empty_overlay, &empty_named)
+                .with_caller_pkg(file.pkg);
+            let empty_caps = fcu_tyres::CapabilityEnv::new();
+            let ptc_stack = fcu_ptc::LocalPtcStack::new();
+            let mut vis = smallvec::SmallVec::new();
+            if !crate::pipeline::type_satisfies_send_or_sync(
+                pt,
+                self,
+                &qctx,
+                &empty_caps,
+                &ptc_stack,
+                sync_tr,
+                fcu_tyres::QueryPhase::Runtime,
+                static_ty,
+                &mut vis,
+                0,
+            ) {
+                let ty_str = crate::type_display::format_term(pt.fcu, static_ty);
+                let diag = pt.fcu.diags.emit(
+                    unit,
+                    file.file_id,
+                    item.span,
+                    Severity::Error,
+                    Some(2237),
+                    format!(
+                        "immutable `static` `{}` of type `{ty_str}` requires `{ty_str} :- Sync`; implement `Sync` or declare `static var` with `unsafe` access",
+                        item.name
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+
         pt.fcu.decls.statics.publish(
             decl.0,
             StaticData {
@@ -1726,6 +1839,19 @@ impl FcuElabExecutor {
                             });
                         }
                     }
+                    fcu_tyres::ClauseItem::ComptimePred { expr, expected } => {
+                        let e = if cap_rigids.is_empty() {
+                            expr
+                        } else {
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), expr, 0, &cap_rigids)
+                        };
+                        let rhs = if expected {
+                            TermId::VAL_TRUE
+                        } else {
+                            TermId::VAL_FALSE
+                        };
+                        elab.ptc.assume(fcu_ptc::Formula::term_eq(e, rhs));
+                    }
                     _ => {}
                 }
             }
@@ -2121,6 +2247,25 @@ impl FcuElabExecutor {
                                     fcu_ptc::Formula::Not(Box::new(base))
                                 });
                             }
+                        }
+                        fcu_tyres::ClauseItem::ComptimePred { expr, expected } => {
+                            let e = if rigid_terms.is_empty() {
+                                expr
+                            } else {
+                                semantic_pool::subst_term(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    expr,
+                                    0,
+                                    &rigid_terms,
+                                )
+                            };
+                            let rhs = if expected {
+                                TermId::VAL_TRUE
+                            } else {
+                                TermId::VAL_FALSE
+                            };
+                            elab.ptc.assume(fcu_ptc::Formula::term_eq(e, rhs));
                         }
                         _ => {}
                     }
@@ -2862,6 +3007,7 @@ impl FcuElabExecutor {
                 matches!(
                     tpl_file.expr(t).kind,
                     crate::hir_repr::OwnedExprKind::ContextualExprType(..)
+                        | crate::hir_repr::OwnedExprKind::UnsafeContextualExprType(..)
                 )
             }) || cp.name == "body";
             if is_body_port {
@@ -3147,6 +3293,206 @@ impl FcuElabExecutor {
                 .push((self_sym, None, self_term, TermId::TYPE));
             if parent_is_deriver {
                 concrete_clauses.push(self_term);
+                // Record the `(pkg, module)` of the matching `derive ... for Self;` site so
+                // field/nominal visibility checks inside `derive fn` methods (`meta.structs.field_ptr`,
+                // `construct_struct`, etc.) enforce access from the exact `derive` site rather than
+                // the deriver strategy's defining package. Match `imp.subject` structurally against
+                // `self_term` (not just `TypeHeadKey`) and select the unique highest-precision match
+                // so e.g. `derive Sum for Wrapper<i64>` in `attacker_pkg` can never steal
+                // `owner_pkg`'s `derive Sum for Wrapper<u32>` site.
+                fn match_derive_subject(
+                    pool: &semantic_pool::SemanticPool,
+                    pat: TermId,
+                    actual: TermId,
+                    bound: &mut [Option<TermId>],
+                    depth: u32,
+                ) -> bool {
+                    if depth > 24 {
+                        return false;
+                    }
+                    if pat == actual {
+                        return true;
+                    }
+                    match (pool.view(pat), pool.view(actual)) {
+                        (
+                            TermData::Bound {
+                                depth: 0, index, ..
+                            },
+                            _,
+                        ) => {
+                            let idx = index as usize;
+                            let Some(slot) = bound.get_mut(idx) else {
+                                return false;
+                            };
+                            match *slot {
+                                Some(prev) => prev == actual,
+                                None => {
+                                    *slot = Some(actual);
+                                    true
+                                }
+                            }
+                        }
+                        (TermData::Pointer(p), TermData::Pointer(a))
+                        | (TermData::Optional(p), TermData::Optional(a))
+                        | (TermData::Lift(p), TermData::Lift(a)) => {
+                            match_derive_subject(pool, p, a, bound, depth + 1)
+                        }
+                        (
+                            TermData::Nominal { decl: pd, args: pa },
+                            TermData::Nominal { decl: ad, args: aa },
+                        ) => {
+                            pd == ad
+                                && pa.len() == aa.len()
+                                && pa.iter().zip(aa.iter()).all(|(&p, &a)| {
+                                    match_derive_subject(pool, p, a, bound, depth + 1)
+                                })
+                        }
+                        (
+                            TermData::NormalForm {
+                                head: ph, args: pa, ..
+                            },
+                            TermData::NormalForm {
+                                head: ah, args: aa, ..
+                            },
+                        ) => {
+                            ph == ah
+                                && pa.len() == aa.len()
+                                && pa.iter().zip(aa.iter()).all(|(&p, &a)| {
+                                    match_derive_subject(pool, p, a, bound, depth + 1)
+                                })
+                        }
+                        (TermData::Tuple(pa), TermData::Tuple(aa)) => {
+                            pa.len() == aa.len()
+                                && pa.iter().zip(aa.iter()).all(|(&p, &a)| {
+                                    match_derive_subject(pool, p, a, bound, depth + 1)
+                                })
+                        }
+                        (
+                            TermData::ErrorResult {
+                                errors: pe,
+                                result: pr,
+                            },
+                            TermData::ErrorResult {
+                                errors: ae,
+                                result: ar,
+                            },
+                        ) => {
+                            match_derive_subject(pool, pr, ar, bound, depth + 1)
+                                && pe.len() == ae.len()
+                                && pe.iter().zip(ae.iter()).all(|(&p, &a)| {
+                                    match_derive_subject(pool, p, a, bound, depth + 1)
+                                })
+                        }
+                        _ => false,
+                    }
+                }
+                let self_head = fcu_tyres::type_head_key_of_term(elab.pool(), self_term);
+                let trait_decl_opt = parent_item.and_then(|pi| {
+                    if let OwnedItemKind::Deriver { trait_ref, .. } = &pi.kind {
+                        let mut tr_e = *trait_ref;
+                        while let crate::hir_repr::OwnedExprKind::NFApplication(h, _)
+                        | crate::hir_repr::OwnedExprKind::Application(h, _)
+                        | crate::hir_repr::OwnedExprKind::ExtendedApplication(h, _) =
+                            &file.expr(tr_e).kind
+                        {
+                            tr_e = *h;
+                        }
+                        crate::sigs::resolve_expr_to_decl(elab.pt, &file, tr_e)
+                    } else {
+                        None
+                    }
+                });
+                let match_derive_impl_precision =
+                    |fcu: &fcu::Fcu, imp_decl: DeclId| -> Option<u32> {
+                        let imp = fcu.decls.impls.get(imp_decl.0)?;
+                        if let Some(tr_decl) = trait_decl_opt
+                            && imp.trait_decl != tr_decl
+                        {
+                            return None;
+                        }
+                        if !fcu.pool.extra_slice(imp.methods).contains(&decl.0) {
+                            return None;
+                        }
+                        let subj_head = fcu_tyres::type_head_key_of_term(&fcu.pool, imp.subject);
+                        if subj_head != self_head && subj_head.kind != fcu::TypeHeadKind::Any {
+                            return None;
+                        }
+                        let params = fcu_tyres::decode_param_decls(&fcu.pool, imp.type_params);
+                        let mut bound: smallvec::SmallVec<[Option<TermId>; 4]> =
+                            smallvec::smallvec![None; params.len()];
+                        if !match_derive_subject(&fcu.pool, imp.subject, self_term, &mut bound, 0) {
+                            return None;
+                        }
+                        let mut budget = fcu_tyres::Budget::default();
+                        let prec = fcu_tyres::compute_structural_precision(
+                            &fcu.pool,
+                            imp.subject,
+                            &mut budget,
+                        )
+                        .map(|p| p.depth)
+                        .unwrap_or(0);
+                        Some(prec)
+                    };
+                let mut best_prec: Option<u32> = None;
+                let mut found_site: Option<(fcu::PackageId, fcu::ModuleId)> = None;
+                let mut ambiguous = false;
+                let consider_candidate =
+                    |fcu: &fcu::Fcu,
+                     imp_decl: DeclId,
+                     best_prec: &mut Option<u32>,
+                     found_site: &mut Option<(fcu::PackageId, fcu::ModuleId)>,
+                     ambiguous: &mut bool| {
+                        let Some(prec) = match_derive_impl_precision(fcu, imp_decl) else {
+                            return;
+                        };
+                        let Some(im) = fcu.decls.meta(imp_decl) else {
+                            return;
+                        };
+                        let site = (im.pkg, im.module);
+                        match *best_prec {
+                            None => {
+                                *best_prec = Some(prec);
+                                *found_site = Some(site);
+                                *ambiguous = false;
+                            }
+                            Some(bp) if prec > bp => {
+                                *best_prec = Some(prec);
+                                *found_site = Some(site);
+                                *ambiguous = false;
+                            }
+                            Some(bp) if prec == bp => {
+                                if *found_site != Some(site) {
+                                    *ambiguous = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    };
+                if let Some(tr_decl) = trait_decl_opt {
+                    let mut cands = elab.pt.fcu.impl_index.lookup_bucket(tr_decl, self_head);
+                    cands.extend(elab.pt.fcu.impl_index.lookup_blankets(tr_decl));
+                    for imp_decl in cands {
+                        consider_candidate(
+                            elab.pt.fcu,
+                            imp_decl,
+                            &mut best_prec,
+                            &mut found_site,
+                            &mut ambiguous,
+                        );
+                    }
+                }
+                if found_site.is_none() {
+                    for raw_id in 0..elab.pt.fcu.decls.decl_count() {
+                        consider_candidate(
+                            elab.pt.fcu,
+                            DeclId(raw_id),
+                            &mut best_prec,
+                            &mut found_site,
+                            &mut ambiguous,
+                        );
+                    }
+                }
+                elab.derive_site = if ambiguous { None } else { found_site };
             } else if let Ok(tr) = elab.pt.ensure_trait_header(parent_decl, self) {
                 if let TermData::Rigid {
                     decl: self_rigid_decl,
@@ -3669,10 +4015,11 @@ impl FcuElabExecutor {
                 continue;
             }
             let param_local = body_ir::LocalIdx::new(pi as u32);
-            let param_ty = elab.locals.slots.get(pi).map_or(
-                TypeRef::from_closed(TermId::ANY_TYPE),
-                |s| s.ty,
-            );
+            let param_ty = elab
+                .locals
+                .slots
+                .get(pi)
+                .map_or(TypeRef::from_closed(TermId::ANY_TYPE), |s| s.ty);
             elab.refinement_value_subjects.push((param_local, param_ty));
             for req in val_refs {
                 match elaborate_predicate(self, elab, file, req) {
@@ -3977,6 +4324,45 @@ impl VerifyBodyProvider for ElabVerifyProvider<'_> {
             VerifyKey::Instance(id) => self.exec.open_instance_body(id).filter(|h| h.is_live()),
             VerifyKey::DropGlue(_) => None,
         }
+    }
+
+    fn specialized_spec_body(
+        &self,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        type_args: &[TermId],
+    ) -> Option<Arc<BodyIr>> {
+        let cacheable = type_args.iter().all(|&t| {
+            !matches!(
+                pt.fcu.pool.view(t),
+                semantic_pool::TermData::Hole { .. } | semantic_pool::TermData::Bound { .. }
+            )
+        });
+        let key: (DeclId, SmallVec<[TermId; 4]>) = (decl, SmallVec::from_slice(type_args));
+        if cacheable
+            && let Some(cached) = self
+                .exec
+                .specialized_spec_bodies
+                .read()
+                .expect("specialized_spec_bodies lock poisoned")
+                .get(&key)
+        {
+            return cached.clone();
+        }
+        let body = comptime_vm::maybe_grow_stack(512 * 1024, 8 * 1024 * 1024, || {
+            self.exec
+                .elaborate_specialized_fn_body(pt, decl, type_args, false)
+                .ok()
+                .flatten()
+        });
+        if cacheable {
+            self.exec
+                .specialized_spec_bodies
+                .write()
+                .expect("specialized_spec_bodies lock poisoned")
+                .insert(key, body.clone());
+        }
+        body
     }
 
     fn options(&self) -> VerifyOptions {

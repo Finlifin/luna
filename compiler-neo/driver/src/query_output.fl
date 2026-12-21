@@ -5,26 +5,26 @@ use requests.{DriverErr, OutputFormat}
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
 
-pub fn coordinate(map: *SourceMap<>, file: FileId, offset: usize) -> !DriverErr Tuple<usize, usize> {
+pub fn coordinate(map: *SourceMap, file: FileId, offset: usize) -> !DriverErr Tuple<usize, usize> {
     let p = rpc_text.byte_to_utf16(map, file, offset).ok_or(DriverErr.InvalidRequest)!;
     (p.line, p.column)
 }
 
-fn text(map: *SourceMap<>, span: DiagSpan) -> &map.buffer() str {
+fn text(map: *SourceMap, span: DiagSpan) -> &map.buffer() str {
     map.slice_bytes(span.file, span.start.as(usize), (span.start + span.len).as(usize)).unwrap_or("")
 }
 
 fn show(
-    map: *SourceMap<>,
-    strings: *StringPool<>,
+    map: *SourceMap,
+    strings: *StringPool,
     row: Hit,
     detail: str,
     format: OutputFormat,
-    out: *String<>,
+    out: *String,
 ) -> !DriverErr void {
     let span = row.span;
     let file = span.file;
-    let path = String<>.from_str(map.name(file).ok_or(DriverErr.InvalidRequest)!);
+    let path = String.from_str(map.name(file).ok_or(DriverErr.InvalidRequest)!);
     let (line, column) = coordinate(map, file, span.start.as(usize))!;
     let (end_line, end_column) = coordinate(map, file, (span.start + span.len).as(usize))!;
 

@@ -1,0 +1,761 @@
+{-
+    `luna_mach_ir.ra_color` — Tier C SSA Chordal Decoupled Register Allocator
+    (Braun & Hack CC '09 loop-depth-weighted Bélády MIN spilling + remat-first +
+    Hack/Grund/Goos CC '06 dominator-preorder chordal k-coloring + peer edge-target
+    anti-affinity + transitive loop coalescing).
+-}
+use errors.{MachErr, RegAllocErr}
+use frame.{FrameLayout, compute_frame_layout}
+use ids.{MachBlockId, PReg, PhysLoc, VReg}
+use ir.{EditMove, MachFunc, RegClass, RegTargetConfig, SpillSlotDesc}
+use ra_affinity.{
+    EdgePeerAvoid,
+    compute_vreg_affinities,
+    compute_vreg_spill_weights,
+    pick_free_preg_with_avoid,
+    resolve_affinity_preg,
+    resolve_incoming_edge_arg_preg,
+}
+use ra_liveness.{
+    INF_DIST,
+    LivenessInfo,
+    compute_dom_preorder,
+    compute_inst_clobber_mask,
+    compute_liveness_and_next_use,
+    compute_vreg_forbidden_masks,
+    fill_block_last_use_inst,
+    find_fixed_constraint,
+    lower_all_edge_copies,
+}
+use ra_spill.materialize_spills_and_remats;
+use std.mem.Allocator;
+use std.prelude.*;
+
+pub struct ChordalAllocResult {
+    pub spilled_vregs: u32,
+    pub remat_vregs: u32,
+    pub coalesced_copies: u32,
+    pub edge_moves_emitted: u32,
+    pub frame: FrameLayout,
+}
+
+derive Clone, Copy, Eq, Debug for ChordalAllocResult;
+
+-- Allocate a fresh stack spill slot for `v` and record its assignment.
+fn spill_vreg_to_new_slot(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    live: *LivenessInfo,
+    v: VReg,
+    cls: RegClass,
+) -> !RegAllocErr PhysLoc
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and read(live)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    let slot = func
+        .try_add_spill_slot(
+            SpillSlotDesc {
+                size_bytes: cls.byte_size(),
+                align_bytes: cls.align_bytes(),
+                kind: .spill,
+                live_start: live.first_pos_global.get(v.index()).unwrap(),
+                live_end: live.last_pos_global.get(v.index()).unwrap(),
+            },
+        )! {
+        _ => return error RegAllocErr.NoAllocatableRegister,
+    }
+    let sloc = PhysLoc.from_stack(slot.raw_u32()).unwrap();
+    func.try_assign_vreg(v, sloc)! {
+        _ => return error RegAllocErr.InvalidSsaForm,
+    }
+    sloc
+}
+
+-- Evict an active spillable (unconstrained or fixed_def-only) VReg currently occupying fixed register `fr`.
+fn evict_fixed_active_conflict(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    live: *LivenessInfo,
+    active_vregs: *Vec<VReg>,
+    bank_used: *Array<u32, 4usize>,
+    spilled: *Vec<bool>,
+    protected_mask: *Vec<bool>,
+    fr: PReg,
+    bk: usize,
+) -> !RegAllocErr bool
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), active_vregs, bank_used, spilled, .heap)
+            and read(live, protected_mask)
+            and kill(func.state_view(), active_vregs.buffer(), spilled.buffer(), .heap)
+            and system(),
+{
+    let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
+    for ai in 0usize..active_vregs.len() {
+        let av = active_vregs.get(ai).unwrap();
+        if func.assigned_loc(av) is aloc? do {
+            if aloc.as_reg() is ap? do {
+                if ap == fr and not protected_mask.get(av.index()).unwrap() {
+                    let acls = func.vreg_class(av).unwrap_or(.gpr64);
+                    let _ = spill_vreg_to_new_slot(func, live, av, acls)!;
+                    spilled.set(av.index(), true);
+                    bank_used[bk].* =
+                        builtin.math.bit_and(bank_used[bk].*, builtin.math.bit_xor(fbit, u32.MAX));
+                    let _ = active_vregs.swap_remove(ai);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+struct EvictOutcome {
+    reg: ?PReg,
+    spilled_delta: u32,
+    remat_delta: u32,
+}
+
+-- 1. Remat-first eviction; 2. Loop-depth-weighted Bélády MIN eviction for an unconstrained def `dv`.
+fn try_evict_for_def(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    live: *LivenessInfo,
+    active_vregs: *Vec<VReg>,
+    bank_used: *Array<u32, 4usize>,
+    spilled: *Vec<bool>,
+    vreg_has_any_constraint: *Vec<bool>,
+    vreg_spill_protected: *Vec<bool>,
+    vreg_weights: *Vec<u64>,
+    vreg_next_dist: *Vec<u32>,
+    input_mask: *Array<u32, 4usize>,
+    dv: VReg,
+    bk: usize,
+    dv_clobber_forbid: u32,
+) -> !RegAllocErr EvictOutcome
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), active_vregs, bank_used, spilled, .heap)
+            and read(
+                live,
+                vreg_has_any_constraint,
+                vreg_spill_protected,
+                vreg_weights,
+                vreg_next_dist,
+                input_mask,
+            )
+            and kill(func.state_view(), active_vregs.buffer(), spilled.buffer(), .heap)
+            and system(),
+{
+    -- 1. Remat-first eviction: reclaim a physical reg held by a cheap rematerializable constant.
+    var remat_ai: ?usize = null;
+    var remat_reg: ?PReg = null;
+    for ai in 0usize..active_vregs.len() {
+        let av = active_vregs.get(ai).unwrap();
+        continue while vreg_has_any_constraint.get(av.index()).unwrap();
+        continue while func.vreg_remat_const.get(av.index()).unwrap().is_none();
+        if func.assigned_loc(av) is aloc? do {
+            if aloc.as_reg() is ap? do {
+                continue while ap.bank_bits().as(usize) != bk;
+                let abit = 1u32.wrapping_shl(ap.hw_index().as(u32));
+                continue while builtin.math.bit_and(input_mask[bk].*, abit) != 0u32;
+                continue while builtin.math.bit_and(dv_clobber_forbid, abit) != 0u32;
+                remat_ai = ai;
+                remat_reg = ap;
+                break;
+            }
+        }
+    }
+    if remat_ai is rai? do {
+        let victim = active_vregs.get(rai).unwrap();
+        let vreg_pr = remat_reg.unwrap();
+        let cid = func.vreg_remat_const.get(victim.index()).unwrap().unwrap();
+        func.vreg_assigned.set(victim.index(), PhysLoc.from_remat(cid).unwrap());
+        let vbit = 1u32.wrapping_shl(vreg_pr.hw_index().as(u32));
+        bank_used[bk].* = builtin.math.bit_and(bank_used[bk].*, builtin.math.bit_xor(vbit, u32.MAX));
+        let _ = active_vregs.swap_remove(rai);
+        return EvictOutcome { reg: vreg_pr, spilled_delta: 0u32, remat_delta: 1u32 }
+    }
+
+    -- 2. Loop-depth-weighted Bélády MIN eviction: protect hot inner-loop accumulators (`10^depth`).
+    let dv_w = vreg_weights.get(dv.index()).unwrap();
+    let dv_dist = vreg_next_dist.get(dv.index()).unwrap();
+    var best_ai: ?usize = null;
+    var best_w = dv_w;
+    var best_dist = dv_dist;
+    var best_reg: ?PReg = null;
+    for ai in 0usize..active_vregs.len() {
+        let av = active_vregs.get(ai).unwrap();
+        continue while vreg_spill_protected.get(av.index()).unwrap();
+        if func.assigned_loc(av) is aloc? do {
+            if aloc.as_reg() is ap? do {
+                continue while ap.bank_bits().as(usize) != bk;
+                let abit = 1u32.wrapping_shl(ap.hw_index().as(u32));
+                continue while builtin.math.bit_and(input_mask[bk].*, abit) != 0u32;
+                continue while builtin.math.bit_and(dv_clobber_forbid, abit) != 0u32;
+                let aw = vreg_weights.get(av.index()).unwrap();
+                let adist = vreg_next_dist.get(av.index()).unwrap();
+                if aw < best_w or (aw == best_w and adist > best_dist) {
+                    best_w = aw;
+                    best_dist = adist;
+                    best_ai = ai;
+                    best_reg = ap;
+                }
+            }
+        }
+    }
+    if best_ai is vai? do {
+        let victim = active_vregs.get(vai).unwrap();
+        let vreg_pr = best_reg.unwrap();
+        let vcls = func.vreg_class(victim).unwrap_or(.gpr64);
+        let _ = spill_vreg_to_new_slot(func, live, victim, vcls)!;
+        spilled.set(victim.index(), true);
+        let vbit = 1u32.wrapping_shl(vreg_pr.hw_index().as(u32));
+        bank_used[bk].* = builtin.math.bit_and(bank_used[bk].*, builtin.math.bit_xor(vbit, u32.MAX));
+        let _ = active_vregs.swap_remove(vai);
+        return EvictOutcome { reg: vreg_pr, spilled_delta: 1u32, remat_delta: 0u32 }
+    }
+
+    EvictOutcome { reg: null, spilled_delta: 0u32, remat_delta: 0u32 }
+}
+
+-- Tier C: SSA Chordal Decoupled Spilling (loop-depth-weighted Bélády MIN + remat-first) +
+-- Dominator-Preorder Chordal k-Coloring + Zero-Copy Loop Coalescing + Parallel Copy Lowering.
+pub fn allocate_chordal(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+) -> !RegAllocErr ChordalAllocResult
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    let live = compute_liveness_and_next_use(func);
+    let vc = func.vreg_count();
+    let nb = func.block_count();
+    let dom_order = compute_dom_preorder(func);
+    let vreg_forbidden = compute_vreg_forbidden_masks(func, live.ref, target);
+    let vreg_weights = compute_vreg_spill_weights(func);
+    let vreg_affinity = compute_vreg_affinities(func);
+    let peer_avoid = EdgePeerAvoid.build(func);
+
+    -- Phase 1: Precompute per-VReg fixed/tied constraints and global next-use distance (Bélády MIN).
+    -- `vreg_spill_protected` protects `.fixed_use` and `.tied` VRegs while allowing active
+    -- `fixed_def`-only VRegs to be spilled (`ra_spill.fl` stores `req -> stack` after the fixed
+    -- def and reloads later unconstrained uses into scratch regs).
+    var spilled = Vec<bool>.new();
+    var vreg_next_dist = Vec<u32>.new();
+    var vreg_has_any_constraint = Vec<bool>.new();
+    var vreg_spill_protected = Vec<bool>.new();
+    for vi in 0usize..vc {
+        spilled.push(false);
+        vreg_has_any_constraint.push(false);
+        vreg_spill_protected.push(false);
+        var min_d = INF_DIST;
+        for bi in 0usize..nb {
+            let d = live.dist_in(bi, vi);
+            if d < min_d {
+                min_d = d;
+            }
+        }
+        vreg_next_dist.push(min_d);
+    }
+    for bi in 0usize..nb {
+        let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
+        for ii in 0usize..insts.len() {
+            let ops = func.inst_operands(insts[ii].*);
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role == .fixed_def {
+                    if op.as_vreg() is fv? do {
+                        vreg_has_any_constraint.set(fv.index(), true);
+                    }
+                } else if op.role == .fixed_use {
+                    if op.as_vreg() is fv? do {
+                        vreg_has_any_constraint.set(fv.index(), true);
+                        vreg_spill_protected.set(fv.index(), true);
+                    }
+                } else if op.role == .tied_use_vreg {
+                    if op.as_vreg() is tv? do {
+                        vreg_has_any_constraint.set(tv.index(), true);
+                        vreg_spill_protected.set(tv.index(), true);
+                    }
+                    let def_idx = op.aux_u8.as(usize);
+                    if def_idx < ops.len() {
+                        if ops[def_idx].*.as_vreg() is dv? do {
+                            vreg_has_any_constraint.set(dv.index(), true);
+                            vreg_spill_protected.set(dv.index(), true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var spilled_count = 0u32;
+    var remat_count = 0u32;
+    var coalesced = 0u32;
+
+    -- Reusable per-block buffers hoisted outside the dominator-preorder loop.
+    var active_vregs = Vec<VReg>.new();
+    var last_use = Vec<i32>.new();
+    var bank_used = Array<u32, 4usize>.from_repeat(0u32);
+
+    -- Phase 2: Dominator-tree preorder chordal coloring (PEO reverse order on SSA dom-tree).
+    for ord_i in 0usize..dom_order.len() {
+        let bi = dom_order.get(ord_i).unwrap();
+        let bid = MachBlockId.from_index(bi).unwrap();
+        fill_block_last_use_inst(func, live.ref, bid, last_use.ref);
+
+        -- Reconstruct live physical register bitmask at block entry from already-colored live-ins.
+        bank_used = Array<u32, 4usize>.from_repeat(0u32);
+        active_vregs.clear();
+        for vi in 0usize..vc {
+            continue while not live.is_live_in(bi, vi);
+            continue while last_use.get(vi).unwrap() < 0i32;
+            let v = VReg.from_index(vi).unwrap();
+            if func.assigned_loc(v) is loc? do {
+                if loc.as_reg() is p? do {
+                    let bk = p.bank_bits().as(usize);
+                    let bit = 1u32.wrapping_shl(p.hw_index().as(u32));
+                    bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+                    active_vregs.push(v);
+                }
+            }
+        }
+
+        -- Color block parameters first (with transitive affinity + incoming edge-arg fallback).
+        let n_params = func.block_param_slice(bid).len();
+        for pi in 0usize..n_params {
+            let pv = func.block_param_slice(bid)[pi].*;
+            continue while func.assigned_loc(pv).is_some();
+            let cls = func.vreg_class(pv).unwrap_or(.gpr64);
+            let bk = cls.bank_index();
+            let fixed = find_fixed_constraint(func, pv);
+            let aff_pref = if fixed.is_some() {
+                fixed
+            } else {
+                resolve_affinity_preg(func, vreg_affinity.ref, pv, bk)
+            }
+            let edge_pref = resolve_incoming_edge_arg_preg(func, bid, pi, bk);
+            let pref = if aff_pref.is_some() { aff_pref } else { edge_pref }
+            let fallback_pref = if aff_pref.is_some() { edge_pref } else { null }
+            let pv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity.ref, pv, bk);
+
+            let alloc_mask = target.allocable_mask(bk);
+            let pv_forbid =
+                builtin.math.bit_or(bank_used[bk].*, vreg_forbidden.get(pv.index()).unwrap()[bk].*);
+            var chosen_reg: ?PReg = null;
+            if fixed is fr? do {
+                let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
+                if builtin.math.bit_and(bank_used[bk].*, fbit) == 0u32 {
+                    chosen_reg = fr;
+                } else {
+                    let evicted =
+                        evict_fixed_active_conflict(
+                            func,
+                            live.ref,
+                            active_vregs.ref,
+                            bank_used.ref,
+                            spilled.ref,
+                            vreg_spill_protected.ref,
+                            fr,
+                            bk,
+                        )!;
+                    if evicted {
+                        spilled_count += 1u32;
+                        chosen_reg = fr;
+                    }
+                }
+            } else {
+                chosen_reg =
+                    pick_free_preg_with_avoid(bk, alloc_mask, pv_forbid, pref, fallback_pref, pv_avoid);
+            }
+
+            if chosen_reg is pr? do {
+                if pref is pf? do {
+                    if pf == pr {
+                        coalesced += 1u32;
+                    }
+                }
+                func.try_assign_vreg(pv, PhysLoc.from_reg(pr))! {
+                    _ => return error RegAllocErr.InvalidSsaForm,
+                }
+                if last_use.get(pv.index()).unwrap() >= 0i32 {
+                    let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+                    bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+                    active_vregs.push(pv);
+                }
+            } else {
+                let _ = spill_vreg_to_new_slot(func, live.ref, pv, cls)!;
+                spilled.set(pv.index(), true);
+                spilled_count += 1u32;
+            }
+        }
+
+        -- Scan instructions sequentially within block.
+        let n_insts = func.block_inst_slice(bid).len();
+        for ii in 0usize..n_insts {
+            let iid = func.block_inst_slice(bid)[ii].*;
+            let row = func.inst_row(iid).unwrap();
+            let ops_len = func.inst_operands(iid).len();
+
+            var input_mask = Array<u32, 4usize>.from_repeat(0u32);
+            var killed_mask = Array<u32, 4usize>.from_repeat(0u32);
+            var copy_pref: ?PReg = null;
+
+            for oi in 0usize..ops_len {
+                let op = func.inst_operands(iid)[oi].*;
+                if op.is_use() {
+                    if op.as_vreg() is uv? do {
+                        if func.assigned_loc(uv) is uloc? do {
+                            if uloc.as_reg() is up? do {
+                                let bk = up.bank_bits().as(usize);
+                                let bit = 1u32.wrapping_shl(up.hw_index().as(u32));
+                                input_mask[bk].* = builtin.math.bit_or(input_mask[bk].*, bit);
+                                if row.flags.is_copy or op.role == .tied_use_vreg {
+                                    copy_pref = up;
+                                }
+                                if last_use.get(uv.index()).unwrap() == ii.as(i32) {
+                                    killed_mask[bk].* = builtin.math.bit_or(killed_mask[bk].*, bit);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            -- Release truly killed uses before ordinary defs.
+            for bk in 0usize..4usize {
+                bank_used[bk].* =
+                    builtin.math.bit_and(bank_used[bk].*, builtin.math.bit_xor(killed_mask[bk].*, u32.MAX));
+            }
+            var ak = active_vregs.len();
+            while ak > 0usize {
+                ak -= 1usize;
+                let av = active_vregs.get(ak).unwrap();
+                if last_use.get(av.index()).unwrap() <= ii.as(i32) {
+                    if func.assigned_loc(av) is aloc? do {
+                        if aloc.as_reg() is ap? do {
+                            let abk = ap.bank_bits().as(usize);
+                            let abit = 1u32.wrapping_shl(ap.hw_index().as(u32));
+                            bank_used[abk].* =
+                                builtin.math.bit_and(bank_used[abk].*, builtin.math.bit_xor(abit, u32.MAX));
+                        }
+                    }
+                    let _ = active_vregs.swap_remove(ak);
+                }
+            }
+
+            -- Compute any `fixed_def` physical registers defined by `iid` (and any spilled
+            -- `.fixed_use` reload targets) so we NEVER emit a post-inst call-restore into a
+            -- `fixed_def` reg or let a pre-inst `.fixed_use` reload clobber a live/peer reg.
+            var fixed_def_mask = Array<u32, 4usize>.from_repeat(0u32);
+            var clobber_mask = compute_inst_clobber_mask(func, iid, target);
+            for oi in 0usize..ops_len {
+                let op = func.inst_operands(iid)[oi].*;
+                if op.role == .fixed_def {
+                    if op.as_fixed_preg() is fp? do {
+                        let fbk = fp.bank_bits().as(usize);
+                        let fbit = 1u32.wrapping_shl(fp.hw_index().as(u32));
+                        fixed_def_mask[fbk].* = builtin.math.bit_or(fixed_def_mask[fbk].*, fbit);
+                    }
+                } else if op.role == .fixed_use {
+                    if op.as_vreg() is uv? do {
+                        if func.assigned_loc(uv) is uloc? do {
+                            if uloc.as_reg().is_none() {
+                                if op.as_fixed_preg() is fp? do {
+                                    for oj in 0usize..ops_len {
+                                        let peer = func.inst_operands(iid)[oj].*;
+                                        continue while not peer.is_use();
+                                        if peer.as_vreg() is pv? do {
+                                            continue while pv == uv;
+                                            if func.assigned_loc(pv) is ploc? do {
+                                                if ploc.as_reg() is pp? do {
+                                                    return error RegAllocErr.NoAllocatableRegister while pp
+                                                        == fp;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let fbk = fp.bank_bits().as(usize);
+                                    let fbit = 1u32.wrapping_shl(fp.hw_index().as(u32));
+                                    fixed_def_mask[fbk].* =
+                                        builtin.math.bit_or(fixed_def_mask[fbk].*, fbit);
+                                    clobber_mask[fbk].* = builtin.math.bit_or(clobber_mask[fbk].*, fbit);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            -- Enforce call + explicit clobbers: bracket surviving live-after VRegs with EditMoves.
+            var ai = active_vregs.len();
+            while ai > 0usize {
+                ai -= 1usize;
+                let av = active_vregs.get(ai).unwrap();
+                continue while last_use.get(av.index()).unwrap() <= ii.as(i32);
+                if func.assigned_loc(av) is aloc? do {
+                    if aloc.as_reg() is ap? do {
+                        let bk = ap.bank_bits().as(usize);
+                        let bit = 1u32.wrapping_shl(ap.hw_index().as(u32));
+                        if
+                            builtin.math.bit_and(fixed_def_mask[bk].*, bit) != 0u32
+                                and not vreg_spill_protected.get(av.index()).unwrap()
+                        {
+                            let acls = func.vreg_class(av).unwrap_or(.gpr64);
+                            let _ = spill_vreg_to_new_slot(func, live.ref, av, acls)!;
+                            spilled.set(av.index(), true);
+                            spilled_count += 1u32;
+                            bank_used[bk].* =
+                                builtin.math.bit_and(bank_used[bk].*, builtin.math.bit_xor(bit, u32.MAX));
+                            let _ = active_vregs.swap_remove(ai);
+                            continue;
+                        }
+                        if builtin.math.bit_and(clobber_mask[bk].*, bit) != 0u32 {
+                            let acls = func.vreg_class(av).unwrap_or(.gpr64);
+                            let gpos = live.block_start_pos.get(bi).unwrap() + ii.as(u32);
+                            let slot = func
+                                .try_add_spill_slot(
+                                    SpillSlotDesc {
+                                        size_bytes: acls.byte_size(),
+                                        align_bytes: acls.align_bytes(),
+                                        kind: .spill,
+                                        live_start: gpos,
+                                        live_end: gpos + 1u32,
+                                    },
+                                )! {
+                                _ => return error RegAllocErr.NoAllocatableRegister,
+                            }
+                            let sloc = PhysLoc.from_stack(slot.raw_u32()).unwrap();
+                            func
+                                .try_record_edit(
+                                    EditMove {
+                                        block: bid,
+                                        pos_in_block: ii.as(u32),
+                                        before_inst: true,
+                                        src: aloc,
+                                        dst: sloc,
+                                        reg_class: acls,
+                                    },
+                                )! {
+                                _ => return error RegAllocErr.NoAllocatableRegister,
+                            }
+                            func
+                                .try_record_edit(
+                                    EditMove {
+                                        block: bid,
+                                        pos_in_block: ii.as(u32),
+                                        before_inst: false,
+                                        src: sloc,
+                                        dst: aloc,
+                                        reg_class: acls,
+                                    },
+                                )! {
+                                _ => return error RegAllocErr.NoAllocatableRegister,
+                            }
+                            spilled_count += 1u32;
+                        }
+                    }
+                }
+            }
+
+            -- Assign each defined VReg.
+            for oi in 0usize..ops_len {
+                let op = func.inst_operands(iid)[oi].*;
+                continue while not op.is_def();
+                let dv = op.as_vreg().unwrap();
+                continue while func.assigned_loc(dv).is_some();
+
+                let cls = func.vreg_class(dv).unwrap_or(.gpr64);
+                let bk = cls.bank_index();
+                let fixed = if op.role == .fixed_def {
+                    op.as_fixed_preg()
+                } else {
+                    find_fixed_constraint(func, dv)
+                }
+
+                var tied_loc: ?PhysLoc = null;
+                for tj in 0usize..ops_len {
+                    let top = func.inst_operands(iid)[tj].*;
+                    if top.role == .tied_use_vreg and top.aux_u8.as(usize) == oi {
+                        if top.as_vreg() is tv? do {
+                            return error RegAllocErr.InvalidSsaForm while last_use.get(tv.index()).unwrap()
+                                > ii.as(i32);
+                            tied_loc = func.assigned_loc(tv);
+                        }
+                    }
+                }
+
+                let live_forbid = if op.role == .early_def_vreg {
+                    builtin.math.bit_or(bank_used[bk].*, input_mask[bk].*)
+                } else {
+                    bank_used[bk].*
+                }
+                let dv_clobber_forbid = vreg_forbidden.get(dv.index()).unwrap()[bk].*;
+                let forbid = builtin.math.bit_or(live_forbid, dv_clobber_forbid);
+                let alloc_mask = target.allocable_mask(bk);
+
+                if tied_loc is tl? do {
+                    if tl.is_remat() {
+                        return error RegAllocErr.InvalidSsaForm;
+                    }
+                    if tl.is_stack() {
+                        if tl.as_stack_slot() is slot_raw? do {
+                            let s_idx = slot_raw.as(usize);
+                            if func.spill_slots.get(s_idx) is cur_desc? do {
+                                var updated = cur_desc;
+                                let dv_start = live.first_pos_global.get(dv.index()).unwrap();
+                                let dv_end = live.last_pos_global.get(dv.index()).unwrap();
+                                if dv_start < updated.live_start {
+                                    updated.live_start = dv_start;
+                                }
+                                if dv_end > updated.live_end {
+                                    updated.live_end = dv_end;
+                                }
+                                updated.size_bytes = updated.size_bytes.max(cls.byte_size());
+                                updated.align_bytes = updated.align_bytes.max(cls.align_bytes());
+                                func.spill_slots.set(s_idx, updated);
+                            }
+                        }
+                        func.try_assign_vreg(dv, tl)! {
+                            _ => return error RegAllocErr.InvalidSsaForm,
+                        }
+                        spilled.set(dv.index(), true);
+                        continue;
+                    }
+                }
+
+                let dv_can_remat =
+                    func.vreg_remat_const.get(dv.index()).unwrap().is_some()
+                        and not vreg_has_any_constraint.get(dv.index()).unwrap();
+
+                var chosen: ?PReg = null;
+                if fixed is fr? do {
+                    let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
+                    if builtin.math.bit_and(live_forbid, fbit) == 0u32 {
+                        chosen = fr;
+                    } else {
+                        let evicted =
+                            evict_fixed_active_conflict(
+                                func,
+                                live.ref,
+                                active_vregs.ref,
+                                bank_used.ref,
+                                spilled.ref,
+                                vreg_spill_protected.ref,
+                                fr,
+                                bk,
+                            )!;
+                        if evicted {
+                            spilled_count += 1u32;
+                            chosen = fr;
+                        } else if op.role == .fixed_def {
+                            return error RegAllocErr.NoAllocatableRegister;
+                        }
+                    }
+                } else if tied_loc is tl? do {
+                    if tl.as_reg() is tr? do {
+                        let tbit = 1u32.wrapping_shl(tr.hw_index().as(u32));
+                        return error RegAllocErr.NoAllocatableRegister while builtin
+                            .math
+                            .bit_and(live_forbid, tbit)
+                            != 0u32;
+                        if builtin.math.bit_and(dv_clobber_forbid, tbit) == 0u32 {
+                            chosen = tr;
+                        }
+                    }
+                } else {
+                    let aff_pref = resolve_affinity_preg(func, vreg_affinity.ref, dv, bk);
+                    let eff_pref = if copy_pref.is_some() { copy_pref } else { aff_pref }
+                    let fb_pref = if copy_pref.is_some() { aff_pref } else { null }
+                    let dv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity.ref, dv, bk);
+                    chosen = pick_free_preg_with_avoid(bk, alloc_mask, forbid, eff_pref, fb_pref, dv_avoid);
+                    if chosen.is_none() and not dv_can_remat {
+                        let ev =
+                            try_evict_for_def(
+                                func,
+                                live.ref,
+                                active_vregs.ref,
+                                bank_used.ref,
+                                spilled.ref,
+                                vreg_has_any_constraint.ref,
+                                vreg_spill_protected.ref,
+                                vreg_weights.ref,
+                                vreg_next_dist.ref,
+                                input_mask.ref,
+                                dv,
+                                bk,
+                                dv_clobber_forbid,
+                            )!;
+                        chosen = ev.reg;
+                        spilled_count += ev.spilled_delta;
+                        remat_count += ev.remat_delta;
+                    }
+                }
+
+                if chosen is pr? do {
+                    let matched_pref = if copy_pref.is_some() {
+                        copy_pref
+                    } else {
+                        resolve_affinity_preg(func, vreg_affinity.ref, dv, bk)
+                    }
+                    if matched_pref is cp? do {
+                        if cp == pr {
+                            coalesced += 1u32;
+                        }
+                    }
+                    func.try_assign_vreg(dv, PhysLoc.from_reg(pr))! {
+                        _ => return error RegAllocErr.InvalidSsaForm,
+                    }
+                    if last_use.get(dv.index()).unwrap() > ii.as(i32) {
+                        let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+                        bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+                        active_vregs.push(dv);
+                    }
+                } else if dv_can_remat {
+                    let cid = func.vreg_remat_const.get(dv.index()).unwrap().unwrap();
+                    func.try_assign_vreg(dv, PhysLoc.from_remat(cid).unwrap())! {
+                        _ => return error RegAllocErr.InvalidSsaForm,
+                    }
+                    remat_count += 1u32;
+                } else {
+                    let _ = spill_vreg_to_new_slot(func, live.ref, dv, cls)!;
+                    spilled.set(dv.index(), true);
+                    spilled_count += 1u32;
+                }
+            }
+        }
+    }
+
+    -- Phase 3: lower parallel edge copies, materialize spilled/remat operands to scratch regs,
+    -- & validate CertifiedBound frame layout.
+    let edge_moves = lower_all_edge_copies(func, target)!;
+    let _ = materialize_spills_and_remats(func, target)!;
+    let layout = compute_frame_layout(func, target)! {
+        MachErr.FrameBoundExceeded {
+            actual,
+            limit,
+        } => return error RegAllocErr.CertifiedFrameBoundExceeded { actual: actual, limit: limit },
+        _ => return error RegAllocErr.InvalidSsaForm,
+    }
+
+    ChordalAllocResult {
+        spilled_vregs: spilled_count,
+        remat_vregs: remat_count,
+        coalesced_copies: coalesced,
+        edge_moves_emitted: edge_moves,
+        frame: layout,
+    }
+}

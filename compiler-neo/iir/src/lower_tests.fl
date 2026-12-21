@@ -39,9 +39,9 @@ fn physical(d: DeclId) -> PhysicalCodegenKey {
 fn certificate() -> FnVerificationSummary = FnVerificationSummary.new(ErrorRowId.EMPTY, EffectRowId.EMPTY);
 
 test specialized_flow_and_cleanup_retain_order {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add(.module = 5u32);
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let ty = TypeRef.pure_core(fc.pool.try_bound(0u32, 0u32, 0u32).unwrap());
     let slot =
         b
@@ -148,9 +148,9 @@ test specialized_flow_and_cleanup_retain_order {
 }
 
 test global_substitution_eliminates_quote_slot {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let pointer = TermId.ty_ptr_u8;
     let k =
         b
@@ -218,10 +218,10 @@ test global_substitution_eliminates_quote_slot {
 }
 
 test explicit_match_edges_and_guards {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
     let domain = fc.decls.add();
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let input = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.nominal_nullary, domain.raw_u32()));
     let ty = TypeRef.pure_core(TermId.ty_i32);
     let local =
@@ -282,7 +282,7 @@ test explicit_match_edges_and_guards {
 use luna_body_ir.{BodyOperand, pack_sub}
 
 test nested_packed_newtype_crosses_word_boundaries {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let inner = fc.decls.add();
     let wrap = fc.decls.add();
@@ -296,7 +296,7 @@ test nested_packed_newtype_crosses_word_boundaries {
     std.panic.assert(fc.decls.set_fields(inner, nested.as_slice(), .kind = .packed_bit));
     std.panic.assert(fc.decls.set_fields(wrap, repr.as_slice()));
     std.panic.assert(fc.decls.set_fields(outer, combo.as_slice(), .kind = .packed_bit));
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let flag = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.ty_bool));
     let full = b.push_expr(RawOp.lit_u64, u64.MAX, TypeRef.pure_core(TermId.ty_u64));
     let args = [BodyOperand.word(2u32), BodyOperand.expr(flag), BodyOperand.expr(full)];
@@ -348,13 +348,13 @@ test nested_packed_newtype_crosses_word_boundaries {
 }
 
 test error_transfer_has_one_source_and_two_lazy_projections {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let e = fc.decls.add();
     let errors = [fc.pool.alloc_term(RawTermTag.nominal_nullary, e.raw_u32())];
     let qualified = fc.pool.error_result(TermId.ty_u32, errors.as_slice());
     let ty = TypeRef.pure_core(TermId.ty_u32);
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let value = b.push_expr(RawOp.lit_u64, 37u64, ty, .span = origin());
     let result =
         b
@@ -417,7 +417,7 @@ test instantiated_operations_share_the_same_handler_key {
 }
 
 fn check_handler(generic: bool) {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let op = fc.decls.add();
     let fields = [TermId.ty_u32.raw_u32(), 0u32];
@@ -427,7 +427,7 @@ fn check_handler(generic: bool) {
     let args = if generic { params.as_slice() } else { Slice<TermId>.empty() }
     let key = if generic { fc.pool.effect_result(TermId.ty_void, op, args).raw_u32() } else { 0u32 }
     let suspended = TypeRef.pure_core(fc.pool.effect_result(ty.core, op, args));
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let local =
         b
             .push_local(
@@ -525,7 +525,7 @@ use lower_rows.AllocationContract;
 use luna_body_ir.pack2;
 
 test allocator_decision_uses_decl_and_singleton_identities {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let decider = fc.decls.add();
     let allocation = fc.decls.add();
@@ -559,7 +559,7 @@ test allocator_decision_uses_decl_and_singleton_identities {
         let call_result = if i == 0usize { deferred } else { domain_result }
         let row = if i == 0usize { plain } else { with_domain }
         let unrelated_decider = if i == 0usize { allocation } else { domain }
-        var b = BodyIrBuilder<>.new(owner);
+        var b = BodyIrBuilder.new(owner);
         let slot =
             b
                 .push_local(
@@ -686,7 +686,7 @@ use luna_fcu.{ImplEntry, ImplIndexBuilder}
 use luna_resolution.ImplOverlay;
 
 test instantiated_drop_uses_overlay_and_records_concrete_method {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let nominal = fc.decls.add();
     let iface = fc.decls.add();
@@ -713,9 +713,9 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
     }
     std.panic.assert(table.add_for(fc.pool.ref, entry));
     fc.impl_index = table.freeze();
-    var overlay = ImplOverlay<>.new();
+    var overlay = ImplOverlay.new();
     overlay.register(.resource(.drop), iface);
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let _ =
         b
             .push_local(
@@ -811,10 +811,10 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
 }
 
 test call_targets_follow_emitted_instructions_across_reordering {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let callee = fc.decls.add();
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let ty = TypeRef.pure_core(TermId.ty_u32);
     let _ =
         b
@@ -884,9 +884,9 @@ test call_targets_follow_emitted_instructions_across_reordering {
 }
 
 test quote_formals_are_separate_from_pointer_contracts_and_both_rows {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let ptr = TypeRef.pure_core(TermId.ty_ptr_u8);
     var item = LocalMeta {
         name: SymId.empty,
@@ -936,10 +936,10 @@ test quote_formals_are_separate_from_pointer_contracts_and_both_rows {
 }
 
 test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
     let callee = fc.decls.add();
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let fields = [2u32, 1u32, TermId.ty_u32.raw_u32(), 2u32, TermId.ty_ptr_u8.raw_u32()];
     let rec = TypeRef.pure_core(fc.pool.intern(RawTermTag.record, 0u32, fields.as_slice()));
     var meta = LocalMeta {
@@ -999,7 +999,7 @@ test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
 }
 
 test reflected_field_addresses_preserve_variant_guard {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let fields = [1u32, 7u32, TermId.ty_u32.raw_u32()];
     let rec = fc.pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let d = fc.decls.add();
@@ -1008,7 +1008,7 @@ test reflected_field_addresses_preserve_variant_guard {
     let child = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     for variant in 0usize..2usize {
         let decl = fc.decls.add();
-        var b = BodyIrBuilder<>.new(decl);
+        var b = BodyIrBuilder.new(decl);
         let parent = if variant == 0usize { rec } else { sum }
         let ty = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, parent.raw_u32()));
         let p =
@@ -1056,7 +1056,7 @@ test reflected_field_addresses_preserve_variant_guard {
 }
 
 test projected_drop_paths_survive_nonzero_certificate_offsets {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
     let list = fc.decls.add();
     let container = fc.decls.add();
@@ -1066,7 +1066,7 @@ test projected_drop_paths_survive_nonzero_certificate_offsets {
     std.panic.assert(fc.decls.set_fields(list, Slice<TermId>.empty(), .kind = .array));
     std.panic.assert(fc.decls.set_fields(container, [array].as_slice()));
     let holder = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.nominal_nullary, container.raw_u32()));
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let _ =
         b
             .push_local(
@@ -1127,10 +1127,10 @@ test projected_drop_paths_survive_nonzero_certificate_offsets {
 }
 
 test bit_views_preserve_operand_edges_and_target_types {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let bits = fc.pool.alloc_term(RawTermTag.primitive_bitvec, 32u32);
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let raw = b.push_expr(RawOp.lit_f32, 0x80000000u64, TypeRef.pure_core(TermId.ty_f32));
     let view =
         b.push_expr(RawOp.take_view, raw.raw_u32().as(u64), TypeRef.pure_core(bits), .span = origin());
@@ -1166,9 +1166,9 @@ test bit_views_preserve_operand_edges_and_target_types {
 }
 
 test pool_installation_lowers_callbacks_and_computation_in_order {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let owner = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     let base = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
     let size = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_usize.raw_u32());
@@ -1243,12 +1243,12 @@ test pool_installation_lowers_callbacks_and_computation_in_order {
 }
 
 test inherited_quote_uses_receiver_carrier_or_static_identity {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
     let storage = fc.decls.add();
     let pointer = TermId.ty_ptr_u8;
     let bound = fc.pool.try_bound(0u32, 0u32, 2u32).unwrap();
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let read = b.push_expr(RawOp.lit_term, bound.raw_u32().as(u64), TypeRef.pure_core(pointer));
     let body = b.finish(read).unwrap();
     let summary = certificate();
@@ -1291,9 +1291,9 @@ test inherited_quote_uses_receiver_carrier_or_static_identity {
 }
 
 test abstract_inline_iteration_requires_specialization {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let t = TypeRef.pure_core(TermId.ty_void);
     let step = b.push_expr(RawOp.unit, 0u64, t);
     let root = b.push_expr(RawOp.inline_control, step.raw_u32().as(u64), t);
@@ -1313,12 +1313,12 @@ test abstract_inline_iteration_requires_specialization {
 }
 
 test frozen_type_bindings_are_erased_but_runtime_reads_still_fail {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let summary = certificate();
     let t = TypeRef.pure_core(TermId.ty_type);
     for i in 0usize..2usize {
-        var b = BodyIrBuilder<>.new(owner);
+        var b = BodyIrBuilder.new(owner);
         let slot =
             b
                 .push_local(
@@ -1363,11 +1363,11 @@ test frozen_type_bindings_are_erased_but_runtime_reads_still_fail {
 }
 
 test frozen_data_reads_materialize_literals_without_runtime_storage {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let summary = certificate();
     let t = TypeRef.pure_core(TermId.ty_u32);
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let slot =
         b
             .push_local(
@@ -1411,14 +1411,14 @@ test frozen_data_reads_materialize_literals_without_runtime_storage {
 
 test enum_variant_index_is_checked_after_specialization {
     for is_enum in [true, false] {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let shape = fc.decls.add();
         let members = [TermId.ty_unit, TermId.ty_i32];
         let kind = if is_enum { luna_pool.NominalKind.enumeration } else { luna_pool.NominalKind.structure }
         std.panic.assert(fc.decls.set_fields(shape, members.as_slice(), .kind = kind));
         let owner = fc.pool.alloc_term(RawTermTag.nominal_nullary, shape.raw_u32());
         let decl = fc.decls.add();
-        var b = BodyIrBuilder<>.new(decl);
+        var b = BodyIrBuilder.new(decl);
         let t = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
         let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, t.raw_u32()));
         let local =
@@ -1468,7 +1468,7 @@ test enum_variant_index_is_checked_after_specialization {
 }
 
 test specialized_handlers_keep_only_possible_error_labels {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let decider = fc.decls.add();
     let allocation = fc.decls.add();
@@ -1502,7 +1502,7 @@ test specialized_handlers_keep_only_possible_error_labels {
         let call_result = if i == 0usize { deferred } else { domain_result }
         let row = if i == 0usize { plain } else { with_domain }
 
-        var b = BodyIrBuilder<>.new(owner);
+        var b = BodyIrBuilder.new(owner);
         let slot =
             b
                 .push_local(

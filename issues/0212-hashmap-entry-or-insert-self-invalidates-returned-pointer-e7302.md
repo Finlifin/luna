@@ -1,7 +1,7 @@
 # Issue 0212: `HashMap.entry(k).or_insert(v)` Self-Invalidates Its Own Returned `*V` Pointer With False `E7302`
 
 - **Severity**: Sev-1 (Canonical `std.collections.HashMap` Entry API is completely unusable — every dereference of the returned `*V` is falsely rejected with `E7302`)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `261c87c6`, `abeba842`, `6a91a7ac`. Originally: Open on `dev@ba924ba9` (`luna-s1-wave18`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs` (post-call return view inherits pre-call `self.buffer()` generation instead of post-`kill(self.buffer())` generation)
   - `library/std/collections/hash_map.fl:972-1115` (`VacantEntry.try_insert`, `VacantEntry.insert`, `Entry.try_or_insert`, `Entry.or_insert`, `Entry.try_or_insert_with`, `Entry.or_insert_with`)

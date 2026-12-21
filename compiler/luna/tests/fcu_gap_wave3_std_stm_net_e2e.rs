@@ -155,8 +155,8 @@ impl Drop for TrackedVal {
     }
 }
 
-impl Send for TrackedVal {}
-impl Sync for TrackedVal {}
+unsafe impl Send for TrackedVal {}
+unsafe impl Sync for TrackedVal {}
 
 pub fn main() -> i32 {
     -- 1. Single-threaded read-your-own-writes, write-after-write, and Drop-tracked `TVar`.

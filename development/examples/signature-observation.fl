@@ -5,7 +5,7 @@ fn entry() -> Bits {
     42
 }
 
-fn byte() -> .u8'builtin {
+fn byte() -> u8 {
     0
 }
 

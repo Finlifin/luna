@@ -1,0 +1,484 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave2_despec_ptc_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::cmp_02_02_ptc_atoms_wired_through_fcu_elab",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Point {\n    x: i32,\n    y: i32,\n}\n\nnewtype Meters = u32;\n\nenum FooErr {\n    Boom,\n}\n\nenum BarErr {\n    Zap,\n}\n\n-- `IntCmp`: `requires N > 4` entails `N > 0` and refutes `N == 0` via `fcu_ptc`!\nfn check_int_cmp() -> i32\nwhere\n    .N: usize = 8usize,\n    requires N > 4usize,\n{\n    inline if N > 0usize {\n        inline if N == 0usize {\n            99i32\n        } else {\n            10i32\n        }\n    } else {\n        88i32\n    }\n}\n\n-- `IntCongruent`: `requires (N % 4) == 0` entails `(N % 2) == 0` via `fcu_ptc` CRT!\nfn check_int_congruent() -> i32\nwhere\n    .N: usize = 12usize,\n    requires (N % 4usize) == 0usize,\n{\n    inline if (N % 2usize) == 0usize {\n        20i32\n    } else {\n        77i32\n    }\n}\n\n-- `HasKind` + `HasField` + `NotSized` + `Subtype` + `BitVecWidthEq` + `ErrorRow*`\nfn check_predicates() -> i32 {\n    var acc: i32 = 0i32;\n\n    inline if Type.predicates.is_bool(bool) { acc += 1i32; }\n    inline if Type.predicates.is_char(char) { acc += 1i32; }\n    inline if Type.predicates.is_signed_integer(i32) { acc += 1i32; }\n    inline if Type.predicates.is_unsigned_integer(u64) { acc += 1i32; }\n    inline if Type.predicates.is_float(f64) { acc += 1i32; }\n    inline if Type.predicates.is_newtype(Meters) { acc += 1i32; }\n    inline if Type.predicates.is_function(fn(i32) -> i32) { acc += 1i32; }\n    inline if not Type.predicates.is_not_sized(Point) { acc += 1i32; }\n    inline if Type.predicates.has_field(Point, .x) { acc += 1i32; }\n    inline if not Type.predicates.has_field(Point, .missing) { acc += 1i32; }\n    inline if Type.predicates.is_subtype(i32, ?i32) { acc += 1i32; }\n    inline if not Type.predicates.is_subtype(u8, u32) { acc += 1i32; }\n    inline if Type.predicates.bitvec_width_eq(BitVec<8>, BitVec<8>) { acc += 1i32; }\n    inline if not Type.predicates.bitvec_width_eq(BitVec<8>, BitVec<16>) { acc += 1i32; }\n    inline if Type.predicates.error_row_contains(!FooErr i32, FooErr) { acc += 1i32; }\n    inline if Type.predicates.error_row_disjoint(!FooErr i32, !BarErr i32) { acc += 1i32; }\n\n    acc\n}\n\n-- `HasKind` lattice refinement: `requires Type.predicates.is_signed_integer(T)` entails\n-- `Type.predicates.is_integer(T)` and refutes `Type.predicates.is_unsigned_integer(T)`.\nfn check_kind_lattice() -> i32\nwhere\n    .T: Type = i32,\n    requires Type.predicates.is_signed_integer(T),\n{\n    inline if Type.predicates.is_integer(T) and not Type.predicates.is_unsigned_integer(T) {\n        30i32\n    } else {\n        0i32\n    }\n}\n\npub fn main() -> i32 {\n    let a = check_int_cmp(.N = 8usize);\n    let b = check_int_congruent(.N = 12usize);\n    let c = check_predicates();\n    let d = check_kind_lattice(.T = i32);\n    if a == 10i32 and b == 20i32 and c == 16i32 and d == 30i32 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::gap_02_08_and_03_13_user_tuple_and_list_never_get_special_routing",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n-- User-defined `struct Tuple` and `struct List` MUST NOT be hijacked by builtin\n-- `NormalFormRole::{Tuple, List}` or variadic `Tuple` bypasses (`AGENTS.md` §5)!\nstruct Tuple {\n    sum: i32,\n}\n\nimpl VariadicCollector for Tuple {\n    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { i32 };\n\n    fn variadic_init() -> Tmp<S> where S {\n        0i32\n    }\n\n    fn variadic_collect(tmp: *Tmp<S>, args: S) -> Self where S {\n        var acc: i32 = tmp.*;\n        inline if Type.predicates.is_tuple(S) {\n            inline for (_, elem) in args'tuple_indexed {\n                inline if elem'type == i32 {\n                    acc = acc + elem;\n                } else {\n                    assumes false;\n                }\n            }\n        }\n        Tuple { sum: acc }\n    }\n}\n\nstruct List {\n    count: usize,\n}\n\nfn sum_into_user_tuple(...items: Tuple) -> i32 {\n    items.sum\n}\n\npub fn main() -> i32 {\n    -- 1. User `Tuple` must route through `VariadicCollector` (not raw builtin tuple bypass).\n    let total = sum_into_user_tuple(10i32, 20i32, 12i32);\n    if total != 42i32 {\n        return 1i32;\n    }\n\n    -- 2. User `Tuple` is a `struct`, NOT `TypeKind::Tuple`!\n    inline if Type.predicates.is_tuple(Tuple) {\n        return 2i32;\n    }\n    inline if not Type.predicates.is_struct(Tuple) {\n        return 3i32;\n    }\n\n    -- 3. User `List` is a normal runtime struct (NOT comptime-only `meta.List`)!\n    let l = List { count: 7usize }\n    if Type.size_of(List) != Type.size_of(usize) or l.count != 7usize {\n        return 4i32;\n    }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::closure_send_sync_structural_propagation_unblocks_snd_09_02::pos_closure_spawn",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.mem.Arc;\nuse std.sync.atomics.{AtomicOrdering, AtomicUsize};\nuse std.sync.thread;\n\nfn abort() -> NoReturn {\n    builtin.control.runtime_abort()\n}\n\nfn require_send(f: F) -> i32\nwhere\n    F: Type,\n    requires F :- std.sync.Send,\n{\n    let _ = f;\n    1i32\n}\n\nfn require_sync(f: F) -> i32\nwhere\n    F: Type,\n    requires F :- std.sync.Sync,\n{\n    let _ = f;\n    1i32\n}\n\npub fn main() -> i32 {\n    let offset: i32 = 17i32;\n    let shared = Arc<AtomicUsize>.new(AtomicUsize.new(25usize));\n    let shared_worker = shared.clone();\n\n    -- Capturing closure (`i32` + `Arc<AtomicUsize>`) satisfies `(%c fn() -> i32) :- Send`!\n    let handle = thread.spawn(|| -> i32 {\n        let base = unsafe { shared_worker.as_ptr() }.load(AtomicOrdering.acquire);\n        offset + base.as(i32)\n    })! {\n        _ => abort(),\n    };\n    let res = handle.join()! { _ => abort() };\n    if res != 42i32 {\n        return 1i32;\n    }\n\n    -- Capturing `i32` satisfies both `Send` and `Sync`.\n    let k: i32 = 5i32;\n    let _ = require_send(|| -> i32 { k });\n    let _ = require_sync(|| -> i32 { k });\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::closure_send_sync_structural_propagation_unblocks_snd_09_02::neg_closure_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.thread;\n\npub fn main() -> i32 {\n    var x: i32 = 10i32;\n    let p: *i32 = x.ref;\n    let h = thread.spawn(|| -> i32 { p.* })! {\n        _ => return 1i32,\n    };\n    let _ = h.join();\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Send"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::closure_send_sync_structural_propagation_unblocks_snd_09_02::neg_closure_non_sync_alloc",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nuse std.mem.{FixedBufferAllocator, Layout, RawBlock};\nuse std.sync.thread;\n\npub fn main() -> i32 {\n    var buf = Array<u64, 16usize>.from_repeat(0u64);\n    let layout = Layout.new(128u64, 8u64).unwrap();\n    let block = unsafe { RawBlock.from_raw_parts(buf.as_ptr().addr(), layout) };\n    var alloc = unsafe { FixedBufferAllocator.from_raw_block(block) };\n    let v = Vec<i32, .A = FixedBufferAllocator, .allocator = alloc.ref>.new();\n    let h = thread.spawn(|| -> usize { v.len() })! {\n        _ => return 1i32,\n    };\n    let _ = h.join();\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Send"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::closure_send_sync_structural_propagation_unblocks_snd_09_02::neg_closure_sync_file",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.fs.File;\n\nfn require_sync(f: %c fn() -> i32) -> i32\nwhere\n    c: Type.vars.Closure,\n    requires (%c fn() -> i32) :- std.sync.Sync,\n{\n    f()\n}\n\nfn check_file(file: File) -> i32 {\n    require_sync(|| -> i32 {\n        let _ = file;\n        0i32\n    })\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Sync"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::gap_04_43_evaluated_attrs_align_volatile_precision_and_metadata_hygiene::attrs_pos",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nconst CUSTOM_ALIGN: usize = 32usize;\n\n^attrs.layout.align(16usize)\nstruct Aligned16 {\n    tag: u8,\n    val: u32,\n}\n\n^attrs.layout.align(CUSTOM_ALIGN)\nstruct AlignedConst {\n    tag: u8,\n}\n\n^{ note: \"packed cold test\" }\nstruct PlainWithMetadata {\n    a: u8,\n    b: u64,\n}\n\nstruct MmioDevice {\n    ^attrs.mem.volatile\n    status: u32,\n    cached_id: u32,\n}\n\n-- Reading non-volatile sibling `cached_id` in `pure fn` MUST succeed (no raw `\"volatile\"` struct taint)!\npure fn read_cached(dev: MmioDevice) -> u32 {\n    dev.cached_id\n}\n\npub fn main() -> i32 {\n    if Type.align_of(Aligned16) != 16usize {\n        return 1i32;\n    }\n    if Type.align_of(AlignedConst) != 32usize {\n        return 2i32;\n    }\n    -- PlainWithMetadata must NOT be packed (align must be 8, not 1).\n    if Type.align_of(PlainWithMetadata) != Type.align_of(u64) {\n        return 3i32;\n    }\n    let dev = MmioDevice { status: 1u32, cached_id: 99u32 }\n    if read_cached(dev) != 99u32 {\n        return 4i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::gap_04_43_evaluated_attrs_align_volatile_precision_and_metadata_hygiene::attrs_neg_vol_field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct MmioDevice {\n    ^attrs.mem.volatile\n    status: u32,\n    cached_id: u32,\n}\n\npure fn read_status(dev: MmioDevice) -> u32 {\n    dev.status\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "7501"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::gap_04_43_evaluated_attrs_align_volatile_precision_and_metadata_hygiene::attrs_neg_bad_align",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.layout.align(3usize)\nstruct BadAlign {\n    x: u32,\n}\n\npub fn main() -> i32 {\n    let _ = Type.align_of(BadAlign);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2001"
+        ],
+        "diag_substrings": [
+          "power-of-two"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::gap_04_43_evaluated_attrs_align_volatile_precision_and_metadata_hygiene::attrs_neg_align_packed",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.layout.align(16usize)\n^attrs.packed.byte\nstruct BadAlignPacked {\n    x: u32,\n}\n\npub fn main() -> i32 {\n    let _ = Type.align_of(BadAlignPacked);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2107"
+        ],
+        "diag_substrings": [
+          "attrs.packed"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::wave1_followups_member_spans_impl_use_and_private_struct_fields::member_spans",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse meta;\n\nstruct RecordSpan {\n    first_field: u32,\n    second_field: u64,\n}\n\nenum EventSpan {\n    alpha(u32),\n    beta {\n        code: u16,\n        flag: bool,\n    },\n}\n\npure comptime fn verify_member_spans() -> bool {\n    let fspans = meta.struct_field_spans(RecordSpan);\n    if fspans.len() != 2 { return false; }\n    if not (fspans[0].start() < fspans[1].start()) { return false; }\n\n    let vspans = meta.enum_variant_spans(EventSpan);\n    if vspans.len() != 2 { return false; }\n    if not (vspans[0].start() < vspans[1].start()) { return false; }\n\n    let vfspans = meta.enum_variant_field_spans(EventSpan);\n    if vfspans.len() != 2 { return false; }\n    if vfspans[0].len() != 1 or vfspans[1].len() != 2 { return false; }\n    if not (vfspans[1][0].start() < vfspans[1][1].start()) { return false; }\n    true\n}\n\nconst SPANS_OK: bool = verify_member_spans();\n\npub fn main() -> i32 {\n    if SPANS_OK { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::wave1_followups_member_spans_impl_use_and_private_struct_fields::sub2",
+      "mode": "build_run",
+      "files": {
+        "package.fl": "pub const PACKAGE = {\n    namespace: \"test.wave2\",\n    name: \"vis_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
+        "src/vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
+        "src/vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
+        "src/vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
+        "src/lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\nuse vault.child.child_read_and_bump;\n\npub fn main() -> i32 {\n    var v = Vault.make(5i32, 41i32);\n    if v.label_plus_ten() != 15i32 {\n        return 1i32;\n    }\n    let bumped = child_read_and_bump(v.ref);\n    if bumped != 42i32 or v.reveal() != 42i32 {\n        return 2i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": ".",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::wave1_followups_member_spans_impl_use_and_private_struct_fields::sub3",
+      "mode": "check_reject",
+      "files": {
+        "package.fl": "pub const PACKAGE = {\n    namespace: \"test.wave2\",\n    name: \"vis_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
+        "src/vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
+        "src/vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
+        "src/vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
+        "src/lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    let v = Vault.make(1i32, 2i32); v.secret\n}\n"
+      },
+      "c_sources": {},
+      "entry": ".",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2271"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::wave1_followups_member_spans_impl_use_and_private_struct_fields::sub4",
+      "mode": "check_reject",
+      "files": {
+        "package.fl": "pub const PACKAGE = {\n    namespace: \"test.wave2\",\n    name: \"vis_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
+        "src/vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
+        "src/vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
+        "src/vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
+        "src/lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    var v = Vault.make(1i32, 2i32); v.secret = 9i32; 0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": ".",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2271"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::wave1_followups_member_spans_impl_use_and_private_struct_fields::sub5",
+      "mode": "check_reject",
+      "files": {
+        "package.fl": "pub const PACKAGE = {\n    namespace: \"test.wave2\",\n    name: \"vis_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
+        "src/vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
+        "src/vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
+        "src/vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
+        "src/lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    let _ = Vault { label: 1i32, secret: 2i32 }; 0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": ".",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2271"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_despec_ptc_e2e::wave1_followups_member_spans_impl_use_and_private_struct_fields::sub6",
+      "mode": "check_reject",
+      "files": {
+        "package.fl": "pub const PACKAGE = {\n    namespace: \"test.wave2\",\n    name: \"vis_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
+        "src/vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
+        "src/vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
+        "src/vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
+        "src/lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    let v = Vault.make(1i32, 2i32); let Vault { label: _, secret: s } = v; s\n}\n"
+      },
+      "c_sources": {},
+      "entry": ".",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2271"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

@@ -1,0 +1,97 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use silver_gui.style.linear_rgb;
+use silver_gui.{UiNode, button, label, theme_ctx}
+use std.prelude.*;
+use widgets.px;
+
+pub const BG: u32 = 0x151516u32;
+pub const PANEL: u32 = 0x212123u32;
+pub const INK: u32 = 0xF5F4F1u32;
+pub const DIM: u32 = 0xAEAEB4u32;
+pub const MINT: u32 = 0x97E8BAu32;
+pub const PEACH: u32 = 0xFFA894u32;
+
+pub fn caption(
+    s: str,
+    w: f32,
+    h: f32,
+    .size: u16 = 15u16,
+    .color: u32 = INK,
+    .align: f32 = 0.0f32,
+    .ellipsis: bool = false,
+    .tabular: bool = false,
+) -> #[theme_ctx] UiNode {
+    label {
+        s,
+        width: px(w),
+        height: px(h),
+        single_line: true,
+        font_px: size,
+        color: linear_rgb(color),
+        text_align: align,
+        ellipsis: ellipsis,
+        tabular: tabular,
+    }#
+}
+
+pub fn action(tag: u32, s: str, w: f32, .h: f32 = 34.0f32, .bg: u32 = PANEL, .ink: u32 = INK, .size: u16 = 14u16) -> #[theme_ctx] UiNode {
+    button {
+        s,
+        tag: tag,
+        width: px(w),
+        height: px(h),
+        font_px: size,
+        single_line: true,
+        text_align: 0.5f32,
+        padding: 0.0f32,
+        radius: 10.0f32,
+        color: linear_rgb(ink),
+        bg: linear_rgb(bg),
+    }#
+        .motion(silver_gui.feedback.press(.rail = true))
+}
+
+pub fn status_badge(value: str, width: f32, height: f32, color: u32) -> #[theme_ctx] UiNode {
+    caption(value, width, height, .align = 1.0f32, .size = 13u16, .color = color, .tabular = true)#
+}
+
+pub fn tab_strip(
+    labels: Slice<str>,
+    selected: usize,
+    first: u32,
+    width: f32,
+    height: f32,
+    gap: f32,
+    .accent: u32 = 0x313133u32,
+) -> #[theme_ctx] UiNode {
+    var tabs = silver_gui.UiChildren.new();
+    for i in 0usize..labels.len() {
+        tabs
+            .push(
+                button {
+                    labels[i].*,
+                    tag: first + i.as(u32),
+                    width: px(width),
+                    height: px(height),
+                    padding: 0.0f32,
+                    bg: linear_rgb(accent).with_alpha(0.0f32),
+                    color: linear_rgb(if i == selected { INK } else { DIM }),
+                    radius: 10.0f32,
+                    interaction: silver_gui.Interaction { role: .tab },
+                }#
+                    .motion(silver_gui.feedback.press(.rail = true)),
+            );
+    }
+    let total = ((width + gap) * labels.len().as(f32) - gap).max(0.0f32);
+    let indicator =
+        silver_gui.hbox { width: px(width), height: px(height), radius: 10.0f32, bg: linear_rgb(accent) }
+            .transition_visual(silver_gui.Visual.offset((width + gap) * selected.as(f32), 0.0f32));
+    silver_gui.stack {
+        width: px(total),
+        height: px(height),
+        clip: true,
+        indicator,
+        silver_gui.hbox { width: px(total), height: px(height), gap: gap, tabs },
+    }
+}

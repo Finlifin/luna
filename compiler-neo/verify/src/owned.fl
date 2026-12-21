@@ -23,7 +23,7 @@ impl Members {
 
     fn len(*self) -> usize = self.repeat.*.unwrap_or(self.fields.len());
 
-    fn of(fc: *Fcu<>, value: TypeRef) -> !VerifyErr Self {
+    fn of(fc: *Fcu, value: TypeRef) -> !VerifyErr Self {
         let p = fc.pool;
 
         -- A callback guarantee adds no capture or storage projection.

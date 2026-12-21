@@ -1,7 +1,7 @@
 # Issue 0233 · `flow_behavior` `ExprView::Closure` leaks closure `return_paths` and `has_unbounded_loop` into enclosing function, causing false `E7504`/`E7501` rejects
 
 - **Severity**: Sev-1 (Verifier False Reject — valid `verified fn` and `^attrs.purity.p5` functions rejected whenever they construct a closure containing `return` or a loop)
-- **Status**: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `64f4e8ca`. Originally: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
 - **Affected Subsystem**: `compiler/fcu_verify/src/flow_behavior.rs:2358-2368, 3268-3280`
 - **Authoritative Spec**:
   - `docs/resource-management/runtime-purity.md` §不同使用位置的保证 (L135): "回调／闭包 | 构造、调用、销毁分别求摘要" — constructing a closure is distinct from calling it; the closure's own `return` and loop termination belong to the closure's body, NOT the enclosing function's return paths or termination!

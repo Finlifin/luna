@@ -1,0 +1,265 @@
+{-
+    `luna_flow_ir.lower_iir` — `IirUnit -> FlowGraph` 降级公开入口与扁平降级路径。
+
+    子模块划分：
+    - `lower_iir_common`：84 条 `RawIirOp -> FlowOpKind` 映射、标志位与状态链路由；
+    - `lower_iir_structured`：层次化 RVSDG 区域构造与非逃逸局部 SSA 穿透；
+    - `verify`：`verify_flow_graph` 图不变量与 Packet 完整性硬检验；
+    - 本模块：扁平快速降级与统一公开入口（自动分派至结构化或扁平路径）。
+-}
+use errors.FlowErr;
+use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
+use ho_dosl.{StatePartitionPlan, try_build_state_partition}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+pub use lower_iir_common.{LowerResult, map_raw_iir_op}
+use lower_iir_common.{build_child_region_for_op, build_flags, op_needs_state, select_state_chain}
+pub use lower_iir_structured.{lower_iir_to_flow_structured, try_lower_iir_to_flow_structured}
+use lower_iir_structured.unit_needs_structured_lowering;
+use luna_base.{ExtraSlice, ItemRelSpan, PurityTier, deliver_domain_alloc}
+use luna_fcu.FnVerificationSummary;
+use luna_iir.{IirInstId, IirUnit, RawIirOp}
+use luna_pool.{RuntimeEnvId, TypeId}
+use ops.{EarlyExitKind, FlowOpKind, OverflowMode, RegionKind}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+pub use verify.verify_flow_graph;
+
+pub fn try_lower_iir_to_flow(
+    unit: *IirUnit,
+    summary: ?FnVerificationSummary,
+    summary_extra: Slice<u32>,
+) -> ![AllocErr, FlowErr] LowerResult<.A = A, .allocator = alloc>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    if unit_needs_structured_lowering(unit) {
+        return try_lower_iir_to_flow_structured<.A = A, .alloc = alloc>(unit, summary, summary_extra);
+    }
+    var graph = FlowGraph<.A = A, .allocator = alloc>.try_new(unit.physical_key.*, unit.symbol.*)!;
+    var plan = try_build_state_partition(graph.ref, unit, summary, summary_extra)!;
+
+    -- 1. 创建根 Lambda 区域并分配函数形参 FlowValId
+    var root_arg_words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(unit.params.len())!;
+    var param_local_to_idx = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
+    for p in 0usize..unit.params.len() {
+        let arg_val = graph.alloc_region_arg_val().ok_or(AllocErr.InvalidLayout)!;
+        root_arg_words.try_push(arg_val.raw_u32())!;
+        if unit.params[p].local.* is lidx? do {
+            param_local_to_idx.try_push((lidx.raw_u32(), p.as(u32)))!;
+        }
+    }
+    let args_slice = graph.try_push_extra_words(root_arg_words.as_slice())!;
+
+    var state_in_words = Vec<u32, .A = A, .allocator = alloc>.new();
+    for s in 0usize..graph.state_chain_count() {
+        let sid = StateChainId.from_index(s).ok_or(AllocErr.InvalidLayout)!;
+        state_in_words.try_push(sid.raw_u32())!;
+    }
+    let sin_slice = graph.try_push_extra_words(state_in_words.as_slice())!;
+
+    let root_rid =
+        graph
+            .try_append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: plan.fn_purity,
+                    owner_node: null,
+                    parent: null,
+                    args: args_slice,
+                    results: ExtraSlice.EMPTY,
+                    state_in: sin_slice,
+                    state_out: sin_slice,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            )!;
+    graph.root_region = root_rid;
+
+    -- 2. 扫描逃逸局部（被 address_of 取址的局部槽保持为 stack_slot；其余提升为纯 SSA）
+    let n_insts = unit.inst_count();
+    var inst_to_val = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n_insts)!;
+    var inst_to_param = Vec<?u32, .A = A, .allocator = alloc>.try_with_capacity(n_insts)!;
+    for _ in 0usize..n_insts {
+        inst_to_val.try_push(null)!;
+        inst_to_param.try_push(null)!;
+    }
+
+    var root_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_insts)!;
+    var lowered: u32 = 0u32;
+
+    -- 3. 按后序线性扫描全部 IirInstId（保证子指令在父指令之前已生成 FlowValId）
+    for i in 0usize..n_insts {
+        let inst_id = IirInstId.from_index(i).ok_or(FlowErr.UnsupportedIirInst)!;
+        let raw_op? = unit.op_of(inst_id) else { return error FlowErr.UnsupportedIirInst; }
+        let ty? = unit.ty_of(inst_id) else { return error FlowErr.UnsupportedIirInst; }
+        let span = unit.span_of(inst_id).unwrap_or(ItemRelSpan.SYNTHETIC);
+        let env = unit.env_of(inst_id).unwrap_or(RuntimeEnvId.empty);
+
+        -- 若指令为局部参数读取，记录其对应的形参索引以精准匹配 HO-DOSL 状态链
+        if raw_op.code() == RawIirOp.local.code() {
+            let local_raw = unit.raw_data_of(inst_id).unwrap_or(0u64).as(u32);
+            for k in 0usize..param_local_to_idx.len() {
+                let (lraw, pidx) = param_local_to_idx[k].*;
+                if lraw == local_raw {
+                    inst_to_param.set(i, pidx);
+                    if root_arg_words.get(pidx.as(usize)) is arg_w? do {
+                        inst_to_val.set(i, FlowValId.new(arg_w));
+                    }
+                    break;
+                }
+            }
+        }
+
+        let flow_op = map_raw_iir_op(raw_op);
+        var val_in = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+        var aux_words = Vec<u32, .A = A, .allocator = alloc>.new();
+        var ptr_param_hint: ?u32 = null;
+
+        if unit.operands(inst_id) is ops? do {
+            for j in 0usize..ops.inputs.len() {
+                if unit.input(ops.inputs, j) is child? do {
+                    if j == 0usize {
+                        ptr_param_hint = inst_to_param.get(child.index()).unwrap_or(null);
+                    }
+                    if inst_to_val.get(child.index()).unwrap_or(null) is cv? do {
+                        val_in.try_push(cv)!;
+                    }
+                }
+            }
+            let extra = unit.extra_slice();
+            for j in ops.aux.start_usize()..ops.aux.end_usize() {
+                if extra.get(j) is w? do {
+                    aux_words.try_push(w)!;
+                }
+            }
+        }
+
+        -- 若为 early_exit (break/continue/return)，将具体退出种类编码进 aux[0]
+        raw_op match {
+            .return_op => aux_words.try_push(EarlyExitKind.ret_val.code())!,
+            .break_op => aux_words.try_push(EarlyExitKind.break_loop.code())!,
+            .continue_op => aux_words.try_push(EarlyExitKind.continue_loop.code())!,
+            .int_binary => aux_words.try_push(OverflowMode.checked_trap.code())!,
+            _ => {},
+        }
+
+        -- 检查是否为结构化控制流节点（分配子 RVSDG 区域以便 SPL/NestingTree/Cursor 操作）
+        let is_struct = flow_op.is_structural();
+        let next_node_id = FlowNodeId.from_index(graph.node_count()).ok_or(AllocErr.InvalidLayout)!;
+        if is_struct {
+            let child_kind = flow_op match {
+                .gamma_branch or .gamma_switch => RegionKind.gamma,
+                .theta_loop => RegionKind.theta,
+                .lambda_fn => RegionKind.fn_region,
+                .handle_scope => RegionKind.handle,
+                _ => RegionKind.seq,
+            }
+            let child_rid =
+                build_child_region_for_op(graph.ref, root_rid, next_node_id, child_kind, plan.fn_purity)!;
+
+            -- 子区域 ID 放在 aux 头部供 FlowNodeView 与 Display 读取
+            -- `gamma_switch` 严格遵循 #212 §1 规范头: [num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]
+            if flow_op.code() == FlowOpKind.gamma_switch.code() {
+                var sw_aux = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(2usize)!;
+                sw_aux.try_push(0u32)!;
+                sw_aux.try_push(child_rid.raw_u32())!;
+                aux_words = sw_aux;
+            } else {
+                var reordered =
+                    Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(aux_words.len() + 1usize)!;
+                reordered.try_push(child_rid.raw_u32())!;
+                for k in 0usize..aux_words.len() {
+                    reordered.try_push(aux_words[k].*)!;
+                }
+                aux_words = reordered;
+            }
+        }
+
+        let maybe_chain = if op_needs_state(raw_op) {
+            select_state_chain(raw_op, plan.ref, ptr_param_hint)
+        } else {
+            null
+        }
+
+        var st_in = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+        var st_out = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+        if maybe_chain is cid? do {
+            st_in.try_push(cid)!;
+            st_out.try_push(cid)!;
+        }
+
+        let use_packet =
+            not flow_op.is_inline_const()
+                or not val_in.is_empty()
+                or not st_in.is_empty()
+                or not aux_words.is_empty();
+        let out_tys_arr = [ty];
+        let data_word = if use_packet {
+            graph
+                .try_encode_packet(
+                    val_in.as_slice(),
+                    st_in.as_slice(),
+                    out_tys_arr.as_slice(),
+                    st_out.as_slice(),
+                    aux_words.as_slice(),
+                )!
+        } else {
+            unit.raw_data_of(inst_id).unwrap_or(0u64)
+        }
+
+        let flags = build_flags(raw_op, use_packet, maybe_chain.is_some(), unit.link_attrs.is_cold.*);
+        let nid =
+            graph
+                .try_append_node(
+                    FlowNodeHotRow {
+                        op: flow_op,
+                        flags: flags,
+                        region: root_rid,
+                        result_ty: ty,
+                        data: data_word,
+                    },
+                    FlowNodeColdRow { span: span, origin_inst: inst_id, dialect_op: null, proof_tag: 0u32 },
+                    env,
+                )!;
+        root_nodes.try_push(nid.raw_u32())!;
+        if inst_to_val.get(i).unwrap_or(null).is_none() {
+            let out_val = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+            inst_to_val.set(i, out_val);
+        }
+        lowered += 1u32;
+    }
+
+    -- 4. 回填根区域节点列表与根结果端口
+    let nodes_slice = graph.try_push_extra_words(root_nodes.as_slice())!;
+    var res_words = Vec<u32, .A = A, .allocator = alloc>.new();
+    if unit.root.* is root_inst? do {
+        if inst_to_val.get(root_inst.index()).unwrap_or(null) is rv? do {
+            res_words.try_push(rv.raw_u32())!;
+        }
+    }
+    let res_slice = graph.try_push_extra_words(res_words.as_slice())!;
+    let prev_root = graph.region_row(root_rid).unwrap();
+    var updated_root = prev_root;
+    updated_root.nodes = nodes_slice;
+    updated_root.results = res_slice;
+    graph.try_update_region_row(root_rid, updated_root)!;
+
+    LowerResult<.A = A, .allocator = alloc> { graph: graph, state_plan: plan, lowered_insts: lowered }
+}
+
+pub fn lower_iir_to_flow(
+    unit: *IirUnit,
+    summary: ?FnVerificationSummary,
+    summary_extra: Slice<u32>,
+) -> !DecideAllocErr(alloc) !FlowErr LowerResult<.A = A, .allocator = alloc>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<
+        alloc>(FlowErr, try_lower_iir_to_flow<.A = A, .alloc = alloc>(unit, summary, summary_extra))
+}
+
+-- 校验 FlowGraph 四大核心结构不变量（区域归属、Packet 边界、状态链有效性、区域树无环）

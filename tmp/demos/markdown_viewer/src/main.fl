@@ -1,3 +1,6 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
 {-
     Silver Markdown GPU Viewer Demo (`tmp/demos/markdown_viewer`):
     - Desktop GPU window (Vulkan 1.3 / WebGPU / CPU fallback):
@@ -22,7 +25,7 @@ fn run_snapshot(out_path: str, light: bool) -> i32 {
     let doc = parse_markdown(raw.as_str())! {
         _ => return 10i32,
     }
-    let th = if light { MarkdownTheme.light() } else { MarkdownTheme.dark() }
+    let th = MarkdownTheme.from_colors(demo_controls.scheme(.mode = if light { .light } else { .dark }), .metrics = viewer.reading_metrics());
     var gpu = MarkdownGpuRenderer.new_offscreen(1080u32, 820u32, .theme = th)! {
         _ => return 11i32,
     }
@@ -62,7 +65,7 @@ fn run_bench() -> i32 {
     }
     let parse_us = t0.elapsed().as_micros().as(u64);
 
-    var gpu = MarkdownGpuRenderer.new_offscreen(1200u32, 800u32, .theme = MarkdownTheme.dark())! {
+    var gpu = MarkdownGpuRenderer.new_offscreen(1200u32, 800u32, .theme = MarkdownTheme.from_colors(demo_controls.scheme(), .metrics = viewer.reading_metrics()))! {
         _ => return 21i32,
     }
     let t1 = std.time.Instant.now();
@@ -100,9 +103,46 @@ fn run_bench() -> i32 {
     0i32
 }
 
+-- Exercise the same label tree and snapped glyphs as the desktop reader.
+fn run_window_bench(scale: f32) -> i32 {
+    let cfg = window_config { title: "Silver Markdown", width: 1200u32, height: 800u32 }
+    let theme = demo_controls.theme();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => return 30i32,
+    }
+    app.fit_surface((1200.0f32 * scale).round().as(u32), (800.0f32 * scale).round().as(u32))! {
+        _ => return 30i32,
+    }
+    var v = Viewer.new("Preview");
+    v.load_tab(.stress);
+    return 31i32 while v.md.doc.top_block_count() == 0usize;
+    for i in 0usize..132usize {
+        let forward = i < 72usize;
+        let start = std.time.Instant.now();
+        v.scroll_px(if forward { 36.0f32 } else { -36.0f32 });
+        var scope = viewer.Scope.new();
+        let tree = v.build_ui(scope.ref)# {
+            silver_gui.theme_ctx() => theme,
+        }
+        let root = scope.mount(v.ref, tree)# {
+            silver_gui.theme_ctx() => theme,
+        }
+        let _ = app.render_tree(root, null)! {
+            _ => return 32i32,
+        }
+        let us = start.elapsed().as_micros().as(u64);
+        if i >= 12usize {
+            std.fmt.println("frame {} {}", forward.select(0usize, 1usize), us)! {
+                _ => return 33i32,
+            }
+        }
+    }
+    0i32
+}
+
 fn run_window_snapshot(out_path: str, scroll_y: f32, with_selection: bool, light: bool, scale: f32) -> i32 {
     let cfg = window_config { title: "Silver Markdown", width: 1200u32, height: 800u32 }
-    let theme = Theme.from_colors(MarkdownTheme.reading_colors(if light { .light } else { .dark }));
+    let theme = demo_controls.theme(.mode = if light { .light } else { .dark });
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => return 30i32,
     }
@@ -160,6 +200,7 @@ pub fn main() -> i32 {
     var backend: ?BackendKind = null;
     var trace = false;
     var bench = false;
+    var window_bench = false;
     var light = false;
     var select_demo = false;
     var scale = 1.0f32;
@@ -176,6 +217,7 @@ pub fn main() -> i32 {
             arg == "--vulkan" => backend = BackendKind.vulkan_native,
             arg == "--profile" => trace = true,
             arg == "--bench" => bench = true,
+            arg == "--bench-window" => window_bench = true,
             arg == "--scale" and i + 1usize < args.len() => {
                 i += 1usize;
                 scale = f32.from_str(args[i].as_str())! {
@@ -199,6 +241,9 @@ pub fn main() -> i32 {
         i += 1usize;
     }
 
+    if window_bench {
+        return run_window_bench(scale);
+    }
     if bench {
         return run_bench();
     }
@@ -209,11 +254,15 @@ pub fn main() -> i32 {
         return run_snapshot(path.as_str(), light);
     }
 
-    let win = DesktopWindow.open("Silver Markdown", 1200u32, 800u32, .decoration = .client)! {
+    var win = DesktopWindow.open("Silver Markdown", 1200u32, 800u32, .decoration = .client)! {
         _ => return 3i32,
     }
+    let _ = win.menu_key("Copy selection", .char(99u8), .ctrl = true);
+    let _ = win.menu_key("Select all", .char(97u8), .ctrl = true);
+    let _ = win.menu_key("Clear selection", .char(108u8), .ctrl = true);
+    let _ = win.menu_key("Toggle theme", .char(100u8), .ctrl = true);
     let cfg = window_config { title: "Silver Markdown", width: 1200u32, height: 800u32, target_hz: 240u32 }
-    let app = SilverApp.new_wgpu_fallback(cfg, Theme.from_colors(MarkdownTheme.reading_colors(.dark)))! {
+    let app = SilverApp.new_wgpu_fallback(cfg, demo_controls.theme())! {
         _ => return 4i32,
     }
     let name = backend match {
@@ -226,13 +275,14 @@ pub fn main() -> i32 {
     if backend is choice? do {
         ui.use_renderer(choice);
     }
+    ui.enable_navigation();
     ui.profile_renderer(trace);
     ui.run()
 }
 
 test demo_documents_mount_and_render_on_gpu {
     let cfg = window_config { title: "Silver Markdown Demo Test", width: 1200u32, height: 800u32 }
-    let theme = Theme.from_colors(MarkdownTheme.reading_colors(.dark));
+    let theme = demo_controls.theme();
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => {
             assert(false);
@@ -242,6 +292,11 @@ test demo_documents_mount_and_render_on_gpu {
     var v = Viewer.new("GPU");
     for tab in [viewer.DocTab.showcase, viewer.DocTab.architecture, viewer.DocTab.stress] {
         v.load_tab(tab);
+        if tab == viewer.DocTab.architecture {
+            v.menu = silver_gui.Vec2.new(1199.0f32, 799.0f32);
+        } else {
+            v.menu = null;
+        }
         var scope = viewer.Scope.new();
         let tree = v.build_ui(scope.ref)# {
             silver_gui.theme_ctx() => theme,
@@ -255,7 +310,18 @@ test demo_documents_mount_and_render_on_gpu {
                 return;
             },
         }
+        if tab == viewer.DocTab.architecture {
+            let row = app.rect_of_tag(60002u32).unwrap();
+            assert(app.hit_test_tag(row.center()) == 60002u32);
+            assert(app.hit_test_tag(silver_gui.Vec2.new(20.0f32, 20.0f32)) == 60000u32);
+            assert(app.focused_tag() == 60002u32);
+        }
         assert(frame.instanced_draw_calls == 1u32);
         assert(frame.instanced_sdf_count > 10usize);
     }
+}
+
+test demo_colors_match_reader {
+    assert(demo_controls.scheme() == MarkdownTheme.reading_colors(.dark));
+    assert(demo_controls.scheme(.mode = .light) == MarkdownTheme.reading_colors(.light));
 }

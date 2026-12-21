@@ -1,14 +1,4 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 trait Shape {
     comptime fn Output(self) -> Type;
@@ -57,7 +47,7 @@ impl Size for Selector {
 }
 
 fn bits() -> bool {
-    let value: .BitVec'builtin<Selector {}.as(Size).size()> = 255;
+    let value: BitVec<Selector {}.as(Size).size()> = 255;
     value == 255
 }
 

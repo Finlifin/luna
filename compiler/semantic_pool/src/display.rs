@@ -352,7 +352,11 @@ impl fmt::Display for TermDisplay<'_> {
                 f.write_str("))")
             }
             TermData::CodeExpr { context, result } => {
-                f.write_str("(code-expr (context (")?;
+                if pool.is_code_expr_unsafe(self.1) {
+                    f.write_str("(unsafe-code-expr (context (")?;
+                } else {
+                    f.write_str("(code-expr (context (")?;
+                }
                 for (i, &(name, ty)) in context.iter().enumerate() {
                     if i > 0 {
                         f.write_str(" ")?;

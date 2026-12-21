@@ -1,5 +1,6 @@
 # Issue 0049: `async effect` Unawaited Task Accesses Dropped Local (`E7302` Bypass) and `async` Handler Arm Returns Freed Child-Task Stack Pointer (`E7306` Bypass)
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
 - **Severity**: Critical (Safe Async Use-After-Drop & Safe Async Child-Task Stack Use-After-Free)
 - **Category**: Async Algebraic Effects (`EffectAbi::Async`) / Reachability Verification (`memory_effects`)
 - **Tested Binary**: `/home/fin/luna/tmp/formals/deep-audit/luna-wave1` (Post-Wave-1 `dev`)

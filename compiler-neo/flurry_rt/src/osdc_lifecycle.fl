@@ -1,0 +1,334 @@
+{-
+    `flurry_rt.osdc_lifecycle` — Complete Proposal 0004 continuation lifecycle &
+    evidence lookup primitives (`flurry_cap_prepare_frame`, `flurry_cont_yield_save`,
+    `flurry_cont_prepare`, `flurry_cont_claim`, `flurry_cont_continue_enter`,
+    `flurry_cont_forward_setup`, `flurry_cont_abort_begin`, `flurry_abort_enter_state`,
+    `flurry_find_operation`).
+
+    Absorbs `backend_llvm/src/{rt_start,rt_resume,rt_yield,rt_cancel,rt_evidence}.fl`
+    as pure, atomic-CGU Flurry functions with zero TLS and zero libc.
+-}
+use abi_types.{
+    ABORT_MASK,
+    CANCEL_MASK,
+    ContFrame,
+    ContState,
+    EvidenceBinding,
+    FRAME_RESERVE,
+    KEEP_NON_CANCEL,
+    RtErr,
+    STATE_ABORTED,
+    STATE_COMPLETED,
+    STATE_PREPARED,
+    STATE_RUNNING,
+    STATE_SUSPENDED,
+    StackPoolVtable,
+    StackReceipt,
+    TaskContext,
+}
+use mem_ops.flurry_memcpy;
+use osdc_stack.{flurry_current_thread_id, validate_stack_capacity}
+use osdc_switch.{AMD64_SWITCH_FRAME_BYTES, SwitchFrame64, flurry_ctx_seed_frame}
+use osdc_unwind.flurry_osdc_unwind_next;
+use std.prelude.*;
+use std.sync.AtomicOrdering;
+
+const ALIGN_DOWN_16: usize = usize.MAX - 15usize;
+
+pub struct PreparedContLayout {
+    pub frame_addr: usize,
+    pub output_addr: usize,
+    pub initial_sp: usize,
+}
+
+derive Clone, Copy, Eq, Debug for PreparedContLayout;
+
+pub enum AbortDisposition {
+    handoff_to_parent { parent_sp: usize, cont_addr: usize },
+    unwind_root_stack { cleanup_head: usize },
+}
+
+derive Clone, Copy, Eq, Debug for AbortDisposition;
+
+{-
+    Direct-passing algebraic effect evidence lookup along `ctx.evidence_head`.
+-}
+pub unsafe fn flurry_find_operation(ctx: *TaskContext, key: u64) -> !RtErr *EvidenceBinding {
+    var cur = ctx.evidence_head.*;
+    while cur != 0usize {
+        let binding = builtin.mem.raw_ptr(EvidenceBinding, cur);
+        return binding while binding.key.* == key;
+        cur = binding.next.*;
+    }
+    error RtErr.MissingOperationEvidence
+}
+
+pub fn flurry_cont_args(k: *ContFrame) -> usize = k.args.*;
+
+pub fn flurry_cont_operation(k: *ContFrame) -> u64 = k.operation.*;
+
+pub fn flurry_cont_origin_thread_id(k: *ContFrame) -> u64 = k.origin_thread.*;
+
+{-
+    Compute aligned addresses for `ContFrame`, output slot, and initial 64B `SwitchFrame64`
+    inside a freshly acquired continuation stack `[base_addr .. base_addr + stack_bytes)`.
+-}
+pub pure fn compute_cont_stack_layout(
+    base_addr: usize,
+    stack_bytes: usize,
+    requested_min: usize,
+    output_bytes: usize,
+    is_custom_pool: bool,
+    receipt: StackReceipt,
+) -> !RtErr PreparedContLayout {
+    let high =
+        validate_stack_capacity(
+            base_addr,
+            stack_bytes,
+            requested_min,
+            AMD64_SWITCH_FRAME_BYTES,
+            output_bytes,
+            is_custom_pool,
+            receipt,
+        )!;
+    let aligned = builtin.math.bit_and(high, ALIGN_DOWN_16);
+    let record_addr = builtin.math.wrapping_sub(aligned, FRAME_RESERVE);
+    let out_raw = builtin.math.wrapping_sub(record_addr, output_bytes);
+    let out_aligned = builtin.math.bit_and(out_raw, ALIGN_DOWN_16);
+    let initial_sp = builtin.math.wrapping_sub(out_aligned, AMD64_SWITCH_FRAME_BYTES);
+    PreparedContLayout { frame_addr: record_addr, output_addr: out_aligned, initial_sp: initial_sp }
+}
+
+{-
+    Seed a `ContFrame` and its initial 64B switch frame on a freshly acquired stack,
+    inheriting `task_id`, `evidence_head`, and optional custom `pool` from `parent_ctx`.
+-}
+pub unsafe fn flurry_cap_init_frame(
+    layout: PreparedContLayout,
+    base_addr: usize,
+    stack_bytes: usize,
+    entry_fn_addr: usize,
+    env_addr: usize,
+    output_bytes: u64,
+    trampoline_addr: usize,
+    cont_entry_addr: usize,
+    parent_ctx: *TaskContext,
+    custom_pool: ?StackPoolVtable,
+    receipt: StackReceipt,
+) -> *ContFrame {
+    let switch_ptr = builtin.mem.raw_ptr(SwitchFrame64, layout.initial_sp);
+    flurry_ctx_seed_frame(switch_ptr, layout.frame_addr, cont_entry_addr, trampoline_addr);
+
+    let frame = builtin.mem.raw_ptr(ContFrame, layout.frame_addr);
+    frame.* = ContFrame.zeroed();
+    frame.saved_sp.* = layout.initial_sp;
+    frame.entry.* = entry_fn_addr;
+    frame.env.* = env_addr;
+    frame.output.* = layout.output_addr;
+    frame.output_bytes.* = output_bytes;
+    frame.stack_base.* = base_addr;
+    frame.stack_bytes.* = stack_bytes.as(u64);
+    frame.origin_thread.* = flurry_current_thread_id();
+    frame.inner.active_cont.* = layout.frame_addr;
+    frame.inner.task_id.* = parent_ctx.task_id.*;
+    frame.inner.evidence_head.* = parent_ctx.evidence_head.*;
+    if custom_pool is pool_vt? do {
+        frame.receipt.* = receipt;
+        frame.pool.* = pool_vt;
+        frame.inner.pool.* = builtin.mem.ptr_addr(frame.pool);
+    }
+    frame
+}
+
+{-
+    Record yield payload on the active continuation and transition state to `SUSPENDED`
+    with release ordering. Returns the saved `parent_sp` to switch back to.
+-}
+pub unsafe fn flurry_cont_yield_save(
+    ctx: *TaskContext,
+    args_addr: usize,
+    answer_slot_addr: usize,
+    answer_bytes: u64,
+    op_id: u64,
+) -> !RtErr Tuple<*ContFrame, usize> {
+    let k_addr = ctx.active_cont.*;
+    return error RtErr.MissingActiveContinuation while k_addr == 0usize;
+    let k = builtin.mem.raw_ptr(ContFrame, k_addr);
+    k.args.* = args_addr;
+    k.answer.* = answer_slot_addr;
+    k.answer_bytes.* = answer_bytes;
+    k.operation.* = op_id;
+    k.state.store(STATE_SUSPENDED, AtomicOrdering.release);
+    (k, k.parent_sp.*)
+}
+
+{-
+    Verify caller thread ownership matches the continuation's `origin_thread`.
+-}
+pub fn flurry_cont_check_owner(k: *ContFrame, caller_tid: u64) -> !RtErr void {
+    return error RtErr.WrongOriginThread while k.origin_thread.* != caller_tid;
+}
+
+{-
+    Atomically claim a `SUSPENDED` continuation (`SUSPENDED -> RUNNING`) after validating owner thread.
+-}
+pub fn flurry_cont_claim(k: *ContFrame, caller_tid: u64) -> !RtErr void {
+    flurry_cont_check_owner(k, caller_tid)!;
+    k
+        .state
+        .compare_exchange(
+            STATE_SUSPENDED,
+            STATE_RUNNING,
+            AtomicOrdering.acq_rel,
+            AtomicOrdering.acquire,
+        ) match {
+        _! => {},
+        error _ => return error RtErr.InvalidContinuationState,
+    }
+}
+
+{-
+    Copy resume answer bytes into `k.answer` and transition `k` to `PREPARED` (release).
+-}
+pub unsafe fn flurry_cont_prepare(
+    k: *ContFrame,
+    caller_tid: u64,
+    value_src_addr: usize,
+    value_size: u64,
+) -> !RtErr void {
+    flurry_cont_claim(k, caller_tid)!;
+    let expected_size = k.answer_bytes.*;
+    if expected_size != value_size {
+        -- Restore SUSPENDED state so a size mismatch never strands `k` in RUNNING.
+        k.state.store(STATE_SUSPENDED, AtomicOrdering.release);
+        return error RtErr.AnswerSizeMismatch;
+    }
+    let dst = k.answer.*;
+    if expected_size > 0u64 {
+        let _ = flurry_memcpy(dst, value_src_addr, expected_size.as(usize));
+    }
+    k.state.store(STATE_PREPARED, AtomicOrdering.release);
+}
+
+{-
+    Atomically transition a `PREPARED` continuation to `RUNNING` prior to context-switch drive.
+-}
+pub fn flurry_cont_continue_enter(k: *ContFrame, caller_tid: u64) -> !RtErr void {
+    flurry_cont_check_owner(k, caller_tid)!;
+    k
+        .state
+        .compare_exchange(
+            STATE_PREPARED,
+            STATE_RUNNING,
+            AtomicOrdering.acq_rel,
+            AtomicOrdering.acquire,
+        ) match {
+        _! => {},
+        error _ => return error RtErr.InvalidContinuationState,
+    }
+}
+
+{-
+    Mark continuation finished (`COMPLETED`) and return `parent_sp` for final return switch.
+-}
+pub fn flurry_cont_complete(k: *ContFrame) -> usize {
+    k.state.store(STATE_COMPLETED, AtomicOrdering.release);
+    k.parent_sp.*
+}
+
+{-
+    Recursively cancel child continuations, unwind `k.inner.cleanup_head` on host stack `S0`,
+    and invoke `retire_fn(k)` to return the stack to its pool.
+-}
+pub unsafe fn flurry_cont_cancel_chain(
+    k: *ContFrame,
+    ctx: *TaskContext,
+    invoke_thunk: %c fn(usize, usize, u32, *TaskContext),
+    retire_fn: %r fn(*ContFrame),
+) -> !RtErr usize
+where
+    c: Type.vars.Closure,
+    r: Type.vars.Closure,
+    requires repeatable(invoke_thunk),
+    requires repeatable(retire_fn),
+{
+    -- Reverse the singly-linked `child` chain in-place so we unwind deepest child -> parent
+    -- iteratively with O(1) stack depth and zero closure-move recursion.
+    var prev_addr: usize = 0usize;
+    var cur_addr = builtin.mem.ptr_addr(k);
+    while cur_addr != 0usize {
+        let cur_ptr = builtin.mem.raw_ptr(ContFrame, cur_addr);
+        let next_addr = cur_ptr.child.*;
+        cur_ptr.child.* = prev_addr;
+        prev_addr = cur_addr;
+        cur_addr = next_addr;
+    }
+
+    var unwound: usize = 0usize;
+    var walk = prev_addr;
+    while walk != 0usize {
+        let frame_ptr = builtin.mem.raw_ptr(ContFrame, walk);
+        let parent_addr = frame_ptr.child.*;
+        frame_ptr.child.* = 0usize;
+        var cur_node = frame_ptr.inner.cleanup_head.*;
+        frame_ptr.inner.cleanup_head.* = 0usize;
+        while flurry_osdc_unwind_next(cur_node, 0usize)! is step? do {
+            invoke_thunk(step.thunk, step.frame, step.live_mask, ctx);
+            unwound += 1usize;
+            cur_node = step.next_node;
+        }
+        retire_fn(frame_ptr);
+        walk = parent_addr;
+    }
+    unwound
+}
+
+{-
+    Abort a suspended continuation from its handler (`CANCEL_MASK` reentrancy guard +
+    `claim` + recursive `cancel_chain`).
+-}
+pub unsafe fn flurry_cont_abort(
+    k: *ContFrame,
+    ctx: *TaskContext,
+    caller_tid: u64,
+    invoke_thunk: %c fn(usize, usize, u32, *TaskContext),
+    retire_fn: %r fn(*ContFrame),
+) -> !RtErr usize
+where
+    c: Type.vars.Closure,
+    r: Type.vars.Closure,
+    requires repeatable(invoke_thunk),
+    requires repeatable(retire_fn),
+{
+    let prev_flags = ctx.state_flags.fetch_or(CANCEL_MASK, AtomicOrdering.acq_rel);
+    let already_cancelling = builtin.math.bit_and(prev_flags, CANCEL_MASK) != 0u32;
+    let claim_res = flurry_cont_claim(k, caller_tid);
+    if claim_res is error e do {
+        if not already_cancelling {
+            let _ = ctx.state_flags.fetch_and(KEEP_NON_CANCEL, AtomicOrdering.release);
+        }
+        return error e;
+    }
+    let unwind_res = flurry_cont_cancel_chain(k, ctx, invoke_thunk, retire_fn);
+    if not already_cancelling {
+        let _ = ctx.state_flags.fetch_and(KEEP_NON_CANCEL, AtomicOrdering.release);
+    }
+    unwind_res
+}
+
+{-
+    Enter abort propagation on `ctx` (`ABORT_MASK` double-abort guard, publishes `payload`,
+    and determines whether to hand off to parent continuation or unwind the root stack).
+-}
+pub unsafe fn flurry_abort_enter_state(ctx: *TaskContext, payload_addr: usize) -> !RtErr AbortDisposition {
+    let prev_flags = ctx.state_flags.fetch_or(ABORT_MASK, AtomicOrdering.acq_rel);
+    return error RtErr.DoubleAbort while builtin.math.bit_and(prev_flags, ABORT_MASK) != 0u32;
+    ctx.abort_payload.* = payload_addr;
+    let active_addr = ctx.active_cont.*;
+    if active_addr != 0usize {
+        let k = builtin.mem.raw_ptr(ContFrame, active_addr);
+        k.state.store(STATE_ABORTED, AtomicOrdering.release);
+        return .handoff_to_parent { parent_sp: k.parent_sp.*, cont_addr: active_addr }
+    }
+    .unwind_root_stack { cleanup_head: ctx.cleanup_head.* }
+}

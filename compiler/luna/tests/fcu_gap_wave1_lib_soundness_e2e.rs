@@ -124,9 +124,9 @@ use std.sync.Send;
 
 struct NonSyncAlloc {}
 
-impl Send for NonSyncAlloc {}
+unsafe impl Send for NonSyncAlloc {}
 
-impl Allocator for NonSyncAlloc {
+unsafe impl Allocator for NonSyncAlloc {
     fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock {
         error AllocErr.OutOfMemory
     }
@@ -333,7 +333,7 @@ struct WakeTask {
     flag: Arc<AtomicUsize>,
 }
 
-impl std.sync.Send for WakeTask {}
+unsafe impl std.sync.Send for WakeTask {}
 
 fn waker_entry(task: WakeTask) -> i32 {
     thread.sleep(Duration.from_millis(10u64));

@@ -10,3 +10,9 @@ pub pure comptime fn target_feature(features: str) -> Object {
     let attr = { __flurry_target_feature: features }
     attr
 }
+
+{- Route a `fn`, `static`, or `mod` onto an explicit compilation projection protocol. -}
+pub pure comptime fn project(protocol: T) -> Object where T {
+    let attr = { __flurry_pipeline_projection: protocol }
+    attr
+}

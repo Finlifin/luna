@@ -4,7 +4,7 @@
 -}
 use backend.LlvmBackendErr;
 use emit_fn.Writer;
-use ir_helpers.{Operand, kind_of}
+use ir_helpers.{Operand, addr_of, kind_of}
 use luna_body_ir.{PatId, RawPatOp}
 use luna_iir.{IirInstId, PatternBind}
 use luna_pool.{RawTermTag, TermId}
@@ -126,8 +126,15 @@ impl:patterns Writer {
         var count = lo.as(usize);
         var cursor = hi.as(usize);
         var direct = false;
+        var borrowed = false;
         if op == RawPatOp.variant_unit or op == RawPatOp.variant_op {
-            let decl = m.nominal(t).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let owner = if m.pool.*.tag_of(t) == RawTermTag.pointer {
+                borrowed = true;
+                TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!
+            } else {
+                t
+            }
+            let decl = m.nominal(owner).ok_or(LlvmBackendErr.VerificationFailed)!;
             let tag = self.tag_value(v, t, decl.fields.len)!;
             let target = if op == RawPatOp.variant_unit {
                 hi
@@ -137,9 +144,16 @@ impl:patterns Writer {
             self.test_pattern(self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), (target).as(u64))), fail);
             return while op == RawPatOp.variant_unit;
             cursor += 1usize;
-            kind = m.member(t, target.as(usize))!;
+            kind = m.member(owner, target.as(usize))!;
             direct = m.pool.*.tag_of(kind) != RawTermTag.record;
-            base = self.variant_payload(v, t, target, kind)!;
+            if borrowed {
+                return error LlvmBackendErr.VerificationFailed while decl.kind != .enumeration
+                    or decl.encoding.is_some()
+                    or kind_of(v) != .pointer;
+                base = emit_fn.pointer(self.ir.at_offset(addr_of(v), m.layout(owner)!.align));
+            } else {
+                base = self.variant_payload(v, owner, target, kind)!;
+            }
         }
 
         if op == RawPatOp.record or op == RawPatOp.variant_op {
@@ -155,8 +169,21 @@ impl:patterns Writer {
             let raw = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!;
             cursor += 1usize;
             let child = self.child_pattern(raw, id)!;
-            let elem = if direct { kind } else { m.member(kind, field)! }
-            let value = if direct {
+            let raw_elem = if direct { kind } else { m.member(kind, field)! }
+            let elem = if borrowed {
+                m.pool.*.alloc_term(RawTermTag.pointer, raw_elem.raw_u32())
+            } else {
+                raw_elem
+            }
+            let value = if borrowed {
+                if direct {
+                    base
+                } else {
+                    let bits = self.frame.field_offset(kind, field)!;
+                    return error LlvmBackendErr.VerificationFailed while bits % 8u32 != 0u32;
+                    emit_fn.pointer(self.ir.at_offset(addr_of(base), bits / 8u32))
+                }
+            } else if direct {
                 base
             } else {
                 self.ir.take(base, self.frame.field_offset(kind, field)!, m.kind(elem)!)!

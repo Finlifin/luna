@@ -1,7 +1,7 @@
 # Issue 0135: Diverging `EffectHandle` Computation Poisons `state.diverged = true` in Both `memory_effects` and `affine_cleanup`, Universally Disabling `E7302`/`E7306`/`E7401`/`E7409`/`Drop` and Bypassing `0095`
 
 - **Severity**: **Sev-0 (Catastrophic Universal Soundness Kill-Switch — Safe UAF, Double-Move/Double-Free, Stack Escape, `Linear` Leak, Silent `Drop` Elision, and Second-Order `0095` `SIGILL`)**
-- **Status**: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs` (`ExprView::EffectHandle`, L5839–6028)
   - `compiler/fcu_verify/src/affine_cleanup.rs` (`ExprView::EffectHandle`, L2824–2950)

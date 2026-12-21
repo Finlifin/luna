@@ -666,3 +666,464 @@ int32_t c_verify_flurry_exports(void) {
         );
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn issue_0224_sysv_noclass_live_c_interop_and_cross_target_signatures() {
+    let fl_src = r#"
+^attrs.abi(.c)
+^attrs.layout.align(16)
+pub struct AlignedI32 { x: i32 }
+
+^attrs.abi(.c)
+^attrs.layout.align(16)
+pub struct AlignedF32 { x: f32 }
+
+^attrs.abi(.c)
+^attrs.layout.align(16)
+pub struct AlignedF64 { x: f64 }
+
+^attrs.abi(.c)
+^attrs.layout.align(8)
+pub struct Aligned8F32 { b: f32 }
+
+^attrs.abi(.c)
+pub struct TwoF32Padded { a: f32, s: Aligned8F32 }
+
+^attrs.abi(.c)
+pub unsafe fn c_take_aligned_i32(a: AlignedI32, sentinel: i32) -> i32;
+
+^attrs.abi(.c)
+pub unsafe fn c_take_aligned_f32(a: AlignedF32, sentinel: i32) -> i32;
+
+^attrs.abi(.c)
+pub unsafe fn c_take_aligned_f64(a: AlignedF64, sentinel: i32) -> i32;
+
+^attrs.abi(.c)
+pub unsafe fn c_ret_aligned_f32(x: f32) -> AlignedF32;
+
+^attrs.abi(.c)
+pub unsafe fn c_echo_two_padded(v: TwoF32Padded) -> TwoF32Padded;
+
+^attrs.abi(.c)
+pub fn fl_ret_aligned_i32(x: i32) -> AlignedI32 {
+    AlignedI32 { x }
+}
+
+^attrs.abi(.c)
+pub fn fl_ret_aligned_f32(x: f32) -> AlignedF32 {
+    AlignedF32 { x }
+}
+
+^attrs.abi(.c)
+pub fn fl_echo_two_padded(v: TwoF32Padded) -> TwoF32Padded {
+    TwoF32Padded { a: v.a + 1.0f32, s: Aligned8F32 { b: v.s.b + 2.0f32 } }
+}
+
+^attrs.abi(.c)
+pub unsafe fn c_verify_flurry_aligned() -> i32;
+
+pub fn main() -> i32 {
+    let r1 = unsafe { c_take_aligned_i32(AlignedI32 { x: 3i32 }, 77i32) };
+    let r2 = unsafe { c_take_aligned_f32(AlignedF32 { x: 4.0f32 }, 88i32) };
+    let r3 = unsafe { c_take_aligned_f64(AlignedF64 { x: 5.0f64 }, 99i32) };
+    let rf = unsafe { c_ret_aligned_f32(6.5f32) };
+    let tp = unsafe { c_echo_two_padded(TwoF32Padded { a: 1.5f32, s: Aligned8F32 { b: 9.25f32 } }) };
+    let r4 = unsafe { c_verify_flurry_aligned() };
+    var mask = 0i32;
+    if r1 != 0i32 { mask = mask + 1i32; }
+    if r2 != 0i32 { mask = mask + 2i32; }
+    if r3 != 0i32 { mask = mask + 4i32; }
+    if rf.x != 6.5f32 { mask = mask + 8i32; }
+    if tp.a != 11.5f32 or tp.s.b != 29.25f32 { mask = mask + 16i32; }
+    if r4 != 0i32 { mask = mask + 32i32; }
+    mask
+}
+"#;
+
+    let c_src = r#"
+#include <stdint.h>
+
+struct __attribute__((aligned(16))) AlignedI32 { int32_t x; };
+struct __attribute__((aligned(16))) AlignedF32 { float x; };
+struct __attribute__((aligned(16))) AlignedF64 { double x; };
+struct __attribute__((aligned(8))) Aligned8F32 { float b; };
+struct TwoF32Padded { float a; struct Aligned8F32 s; };
+
+extern struct AlignedI32 fl_ret_aligned_i32(int32_t x);
+extern struct AlignedF32 fl_ret_aligned_f32(float x);
+extern struct TwoF32Padded fl_echo_two_padded(struct TwoF32Padded v);
+
+int32_t c_take_aligned_i32(struct AlignedI32 a, int32_t sentinel) {
+    return (a.x == 3 && sentinel == 77) ? 0 : 1;
+}
+int32_t c_take_aligned_f32(struct AlignedF32 a, int32_t sentinel) {
+    return (a.x == 4.0f && sentinel == 88) ? 0 : 2;
+}
+int32_t c_take_aligned_f64(struct AlignedF64 a, int32_t sentinel) {
+    return (a.x == 5.0 && sentinel == 99) ? 0 : 3;
+}
+struct AlignedF32 c_ret_aligned_f32(float x) {
+    struct AlignedF32 r = { x };
+    return r;
+}
+struct TwoF32Padded c_echo_two_padded(struct TwoF32Padded v) {
+    struct TwoF32Padded r = { v.a + 10.0f, { v.s.b + 20.0f } };
+    return r;
+}
+int32_t c_verify_flurry_aligned(void) {
+    struct AlignedI32 ai = fl_ret_aligned_i32(42);
+    if (ai.x != 42) return 1;
+    struct AlignedF32 af = fl_ret_aligned_f32(7.5f);
+    if (af.x != 7.5f) return 2;
+    struct TwoF32Padded tp = fl_echo_two_padded((struct TwoF32Padded){ 3.0f, { 5.0f } });
+    if (tp.a != 4.0f || tp.s.b != 7.0f) return 3;
+    return 0;
+}
+"#;
+
+    let ir = emit_llvm_ir("issue_0224_sysv_ir", fl_src, OptimizationLevel::O0);
+    assert!(
+        ir.contains("declare i32 @c_take_aligned_i32(i32, i32)"),
+        "AlignedI32 must omit NO_CLASS eightbyte (i32, i32):\n{ir}"
+    );
+    assert!(
+        ir.contains("declare i32 @c_take_aligned_f32(float, i32)"),
+        "AlignedF32 must omit NO_CLASS eightbyte (float, i32):\n{ir}"
+    );
+    assert!(
+        ir.contains("declare i32 @c_take_aligned_f64(double, i32)"),
+        "AlignedF64 must omit NO_CLASS eightbyte (double, i32):\n{ir}"
+    );
+    assert!(
+        ir.contains("declare float @c_ret_aligned_f32(float)"),
+        "AlignedF32 return must be float, not {{ float, i64 }}:\n{ir}"
+    );
+
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let case = TempCase::new(&format!("issue_0224_live_{opt:?}"));
+        let fl_path = case.write("main.fl", fl_src);
+        let c_path = case.write("helper.c", c_src);
+        let fl_obj = case.root.join("flurry.o");
+        let c_obj = case.root.join("helper.o");
+        let exe = case.root.join("interop_prog");
+
+        let obj_bytes = emit_artifact_path_fcu(
+            &fl_path,
+            &sysroot_dir(),
+            shared_cache_dir(),
+            FcuBuildOptions {
+                opt_level: opt,
+                lto_mode: LtoMode::None,
+                jobs: 2,
+                verify_modules: true,
+                ..FcuBuildOptions::default()
+            },
+            SingleModuleArtifact::Object,
+        )
+        .unwrap_or_else(|e| panic!("issue_0224 object emit failed at {opt:?}: {e}"));
+        fs::write(&fl_obj, obj_bytes).expect("write flurry.o");
+
+        let cc_compile = Command::new("cc")
+            .args(["-O2", "-c"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&c_obj)
+            .output()
+            .expect("invoke cc -c");
+        assert!(
+            cc_compile.status.success(),
+            "cc -c failed: {}",
+            String::from_utf8_lossy(&cc_compile.stderr)
+        );
+        let cc_link = Command::new("cc")
+            .arg(&fl_obj)
+            .arg(&c_obj)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("invoke cc link");
+        assert!(
+            cc_link.status.success(),
+            "cc link failed: {}",
+            String::from_utf8_lossy(&cc_link.stderr)
+        );
+        let run = Command::new(&exe).output().expect("run interop_prog");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "issue_0224 live C interop failed at {opt:?}: exit={:?} stderr={}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    // Cross-target LLVM IR checks for i686 (sret/byval) and aarch64 (WrapI128 -> i128).
+    let i686_src = r#"
+^attrs.abi(.c)
+pub struct WrapI32 { x: i32 }
+
+^attrs.abi(.c)
+pub struct WrapF32 { x: f32 }
+
+^attrs.abi(.c)
+pub unsafe fn c_ret_wrap_i32(x: i32) -> WrapI32;
+
+^attrs.abi(.c)
+pub unsafe fn c_ret_wrap_f32(x: f32) -> WrapF32;
+
+pub fn main() -> i32 {
+    let a = unsafe { c_ret_wrap_i32(1i32) };
+    let b = unsafe { c_ret_wrap_f32(2.0f32) };
+    a.x + b.x.as(i32)
+}
+"#;
+    let i686_case = TempCase::new("issue_0224_i686");
+    let i686_entry = i686_case.write("main.fl", i686_src);
+    let i686_ir_bytes = emit_artifact_path_fcu(
+        &i686_entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            target_triple: Some("i686-unknown-linux-gnu".to_string()),
+            ..FcuBuildOptions::default()
+        },
+        SingleModuleArtifact::LlvmIr,
+    )
+    .expect("emit i686 LLVM IR");
+    let i686_ir = String::from_utf8(i686_ir_bytes).expect("utf8");
+    assert!(
+        i686_ir.contains("declare void @c_ret_wrap_i32(ptr noalias sret(")
+            && i686_ir.contains("declare void @c_ret_wrap_f32(ptr noalias sret("),
+        "i686 Linux single-field <= 4B structs must return via hidden sret:\n{i686_ir}"
+    );
+
+    let aarch64_src = r#"
+^attrs.abi(.c)
+pub struct WrapI128 { x: i128 }
+
+^attrs.abi(.c)
+pub unsafe fn take_i128_wrap(pad: i32, w: WrapI128, k: i32) -> i64;
+
+pub fn main() -> i32 {
+    unsafe { take_i128_wrap(1i32, WrapI128 { x: 2i128 }, 3i32) }.as(i32)
+}
+"#;
+    let a64_case = TempCase::new("issue_0224_aarch64");
+    let a64_entry = a64_case.write("main.fl", aarch64_src);
+    let a64_ir_bytes = emit_artifact_path_fcu(
+        &a64_entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            target_triple: Some("aarch64-unknown-linux-gnu".to_string()),
+            ..FcuBuildOptions::default()
+        },
+        SingleModuleArtifact::LlvmIr,
+    )
+    .expect("emit aarch64 LLVM IR");
+    let a64_ir = String::from_utf8(a64_ir_bytes).expect("utf8");
+    assert!(
+        a64_ir.contains("declare i64 @take_i128_wrap(i32, i128, i32)"),
+        "AAPCS64 WrapI128 must lower to i128 operand for even-register alignment:\n{a64_ir}"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn issue_0286_nested_float_union_live_c_interop_o0_and_o2() {
+    let fl_src = r#"
+^attrs.abi(.c)
+pub union FloatUnion {
+    a: f64,
+    b: f32,
+}
+
+impl Clone for FloatUnion {
+    fn clone(*self) -> Self {
+        unsafe { FloatUnion { a: self.a.* } }
+    }
+}
+impl Copy for FloatUnion {}
+
+^attrs.abi(.c)
+pub struct WrapUnion {
+    u: FloatUnion,
+}
+
+^attrs.abi(.c)
+pub union OuterUnion {
+    inner: FloatUnion,
+    y: f32,
+}
+
+^attrs.abi(.c)
+pub struct PairUnion {
+    u: FloatUnion,
+    tag: i64,
+}
+
+^attrs.abi(.c)
+pub fn fl_id_union(u: FloatUnion) -> FloatUnion { u }
+
+^attrs.abi(.c)
+pub fn fl_id_wrap_union(w: WrapUnion) -> WrapUnion { w }
+
+^attrs.abi(.c)
+pub fn fl_id_outer_union(o: OuterUnion) -> OuterUnion { o }
+
+^attrs.abi(.c)
+pub unsafe fn c_add_union(u: FloatUnion) -> FloatUnion;
+
+^attrs.abi(.c)
+pub unsafe fn c_add_wrap_union(w: WrapUnion) -> WrapUnion;
+
+^attrs.abi(.c)
+pub unsafe fn c_add_outer_union(o: OuterUnion) -> OuterUnion;
+
+^attrs.abi(.c)
+pub unsafe fn c_bump_pair_union(p: PairUnion) -> PairUnion;
+
+^attrs.abi(.c)
+pub unsafe fn c_verify_flurry_unions() -> i32;
+
+pub fn main() -> i32 {
+    let u = unsafe { c_add_union(FloatUnion { a: 10.0f64 }) };
+    let w = unsafe { c_add_wrap_union(WrapUnion { u: FloatUnion { a: 20.0f64 } }) };
+    let o = unsafe { c_add_outer_union(OuterUnion { inner: FloatUnion { a: 30.0f64 } }) };
+    let p = unsafe { c_bump_pair_union(PairUnion { u: FloatUnion { a: 40.0f64 }, tag: 7i64 }) };
+    let c_ok = unsafe { c_verify_flurry_unions() };
+    var mask = 0i32;
+    if unsafe { u.a } != 11.5f64 { mask = mask + 1i32; }
+    if unsafe { w.u.a } != 22.5f64 { mask = mask + 2i32; }
+    if unsafe { o.inner.a } != 33.5f64 { mask = mask + 4i32; }
+    if unsafe { p.u.a } != 44.5f64 or p.tag != 17i64 { mask = mask + 8i32; }
+    if c_ok != 0i32 { mask = mask + 16i32; }
+    mask
+}
+"#;
+
+    let c_src = r#"
+#include <stdint.h>
+
+union FloatUnion { double a; float b; };
+struct WrapUnion { union FloatUnion u; };
+union OuterUnion { union FloatUnion inner; float y; };
+struct PairUnion { union FloatUnion u; int64_t tag; };
+
+extern union FloatUnion fl_id_union(union FloatUnion u);
+extern struct WrapUnion fl_id_wrap_union(struct WrapUnion w);
+extern union OuterUnion fl_id_outer_union(union OuterUnion o);
+
+union FloatUnion c_add_union(union FloatUnion u) {
+    union FloatUnion r;
+    r.a = u.a + 1.5;
+    return r;
+}
+struct WrapUnion c_add_wrap_union(struct WrapUnion w) {
+    struct WrapUnion r;
+    r.u.a = w.u.a + 2.5;
+    return r;
+}
+union OuterUnion c_add_outer_union(union OuterUnion o) {
+    union OuterUnion r;
+    r.inner.a = o.inner.a + 3.5;
+    return r;
+}
+struct PairUnion c_bump_pair_union(struct PairUnion p) {
+    struct PairUnion r;
+    r.u.a = p.u.a + 4.5;
+    r.tag = p.tag + 10;
+    return r;
+}
+int32_t c_verify_flurry_unions(void) {
+    union FloatUnion u; u.a = 42.0;
+    if (fl_id_union(u).a != 42.0) return 1;
+    struct WrapUnion w; w.u.a = 43.0;
+    if (fl_id_wrap_union(w).u.a != 43.0) return 2;
+    union OuterUnion o; o.inner.a = 44.0;
+    if (fl_id_outer_union(o).inner.a != 44.0) return 3;
+    return 0;
+}
+"#;
+
+    let ir = emit_llvm_ir("issue_0286_ir", fl_src, OptimizationLevel::O0);
+    assert!(
+        ir.contains("define double @fl_id_union(double"),
+        "FloatUnion must pass/return in SSE double:\n{ir}"
+    );
+    assert!(
+        ir.contains("define double @fl_id_wrap_union(double"),
+        "WrapUnion wrapping FloatUnion must pass/return in SSE double:\n{ir}"
+    );
+    assert!(
+        ir.contains("define double @fl_id_outer_union(double"),
+        "OuterUnion nesting FloatUnion must pass/return in SSE double:\n{ir}"
+    );
+
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let case = TempCase::new(&format!("issue_0286_live_{opt:?}"));
+        let fl_path = case.write("main.fl", fl_src);
+        let c_path = case.write("helper.c", c_src);
+        let fl_obj = case.root.join("flurry.o");
+        let c_obj = case.root.join("helper.o");
+        let exe = case.root.join("interop_prog");
+
+        let obj_bytes = emit_artifact_path_fcu(
+            &fl_path,
+            &sysroot_dir(),
+            shared_cache_dir(),
+            FcuBuildOptions {
+                opt_level: opt,
+                lto_mode: LtoMode::None,
+                jobs: 2,
+                verify_modules: true,
+                ..FcuBuildOptions::default()
+            },
+            SingleModuleArtifact::Object,
+        )
+        .unwrap_or_else(|e| panic!("issue_0286 object emit failed at {opt:?}: {e}"));
+        fs::write(&fl_obj, obj_bytes).expect("write flurry.o");
+
+        let cc_compile = Command::new("cc")
+            .args(["-O2", "-c"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&c_obj)
+            .output()
+            .expect("invoke cc -c");
+        assert!(
+            cc_compile.status.success(),
+            "cc -c failed: {}",
+            String::from_utf8_lossy(&cc_compile.stderr)
+        );
+        let cc_link = Command::new("cc")
+            .arg(&fl_obj)
+            .arg(&c_obj)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("invoke cc link");
+        assert!(
+            cc_link.status.success(),
+            "cc link failed: {}",
+            String::from_utf8_lossy(&cc_link.stderr)
+        );
+        let run = Command::new(&exe).output().expect("run interop_prog");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "issue_0286 live C interop failed at {opt:?}: exit={:?} stderr={}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}

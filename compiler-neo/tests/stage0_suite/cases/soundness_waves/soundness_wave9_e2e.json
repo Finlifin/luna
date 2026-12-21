@@ -1,0 +1,743 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave9_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave9_e2e::wave9_runtime_soundness_o0_and_o2::0144",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse std.mem.{Allocator, AllocErr, Box, DefaultAllocator, Layout, RawBlock};\n\nstruct TagAlloc {\n    id: i32,\n    dealloc_sum: i32,\n}\nunsafe impl Allocator for TagAlloc {\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate(layout)\n    }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate_zeroed(layout)\n    }\n    unsafe fn deallocate(*self, block: RawBlock) {\n        self.dealloc_sum.* = self.dealloc_sum.* + self.id.*;\n        DefaultAllocator.default.deallocate(block);\n    }\n    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.reallocate(block, new_layout)\n    }\n}\n\nfn work_direct(a1: *TagAlloc, a2: *TagAlloc) -> i32 {\n    let b1! = Box<i32, .A = TagAlloc, .allocator = a1>.new(10) else { return 1; };\n    let b2! = Box<i32, .A = TagAlloc, .allocator = a2>.new(20) else { return 2; };\n    let pair = (b1, b2);\n    let _ = pair;\n    30\n}\n\nfn work_destructure(a1: *TagAlloc, a2: *TagAlloc) -> i32 {\n    let b1! = Box<i32, .A = TagAlloc, .allocator = a1>.new(10) else { return 1; };\n    let b2! = Box<i32, .A = TagAlloc, .allocator = a2>.new(20) else { return 2; };\n    let pair = (b1, b2);\n    let (x1, x2) = pair;\n    x1.as_ptr().* + x2.as_ptr().*\n}\n\nfn work_closure_called(a1: *TagAlloc, a2: *TagAlloc) -> i32 {\n    let b1! = Box<i32, .A = TagAlloc, .allocator = a1>.new(10) else { return 1; };\n    let b2! = Box<i32, .A = TagAlloc, .allocator = a2>.new(20) else { return 2; };\n    let f = || -> i32 { b1.as_ptr().* + b2.as_ptr().* };\n    f()\n}\n\nfn work_closure_dropped(a1: *TagAlloc, a2: *TagAlloc) -> i32 {\n    let b1! = Box<i32, .A = TagAlloc, .allocator = a1>.new(10) else { return 1; };\n    let b2! = Box<i32, .A = TagAlloc, .allocator = a2>.new(20) else { return 2; };\n    let f = || -> i32 { b1.as_ptr().* + b2.as_ptr().* };\n    let _ = f;\n    30\n}\n\nfn work_mixed_triple(a1: *TagAlloc, a2: *TagAlloc) -> i32 {\n    let b1! = Box<i32, .A = TagAlloc, .allocator = a1>.new(10) else { return 1; };\n    let bd = Box<i32>.new(5);\n    let b2! = Box<i32, .A = TagAlloc, .allocator = a2>.new(20) else { return 2; };\n    let triple = (b1, bd, b2);\n    let _ = triple;\n    35\n}\n\npub fn main() -> i32 {\n    var a1 = TagAlloc { id: 1, dealloc_sum: 0 };\n    var a2 = TagAlloc { id: 10, dealloc_sum: 0 };\n    if work_direct(a1.ref, a2.ref) != 30 { return 1; }\n    if a1.dealloc_sum != 1 or a2.dealloc_sum != 10 { return 2; }\n\n    if work_destructure(a1.ref, a2.ref) != 30 { return 3; }\n    if a1.dealloc_sum != 2 or a2.dealloc_sum != 20 { return 4; }\n\n    if work_closure_called(a1.ref, a2.ref) != 30 { return 5; }\n    if a1.dealloc_sum != 3 or a2.dealloc_sum != 30 { return 6; }\n\n    if work_closure_dropped(a1.ref, a2.ref) != 30 { return 7; }\n    if a1.dealloc_sum != 4 or a2.dealloc_sum != 40 { return 8; }\n\n    if work_mixed_triple(a1.ref, a2.ref) != 35 { return 9; }\n    if a1.dealloc_sum != 5 or a2.dealloc_sum != 50 { return 10; }\n\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0144: multi-allocator Tuple & Closure drop-glue / destructure hole shifting."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_runtime_soundness_o0_and_o2::0148",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.sync.atomics.{AtomicOrdering, AtomicPtr, AtomicU64, static_atomic_u64};\n\n^attrs.compilation.inline_never\nfn stash_ap(p: *i32, ap: *AtomicPtr<i32>) {\n    unsafe { ap.store(p, AtomicOrdering.seq_cst); }\n}\n\n^attrs.compilation.inline_never\nfn mutate_ap(ap: *AtomicPtr<i32>) {\n    let q = unsafe { ap.load(AtomicOrdering.seq_cst) };\n    q.* = 42;\n}\n\n^attrs.compilation.inline_never\nfn test_0148_atomic_ptr() -> i32 {\n    var dummy: i32 = 0;\n    var x: i32 = 1;\n    var ap = unsafe { AtomicPtr<i32>.new(dummy.ref) };\n    stash_ap(x.ref, ap.ref);\n    x = 10;\n    mutate_ap(ap.ref);\n    x\n}\n\nstatic SAVED_0148: AtomicU64 = static_atomic_u64(0u64);\n\n^attrs.compilation.inline_never\nfn stash_addr(p: *i32) -> i32 {\n    SAVED_0148.store(unsafe { builtin.mem.ptr_addr(p).as(u64) }, AtomicOrdering.seq_cst);\n    1\n}\n\n^attrs.compilation.inline_never\nfn mutate_stashed() {\n    let addr = SAVED_0148.load(AtomicOrdering.seq_cst).as(usize);\n    if addr != 0usize {\n        unsafe { builtin.mem.raw_write(addr, 42); }\n    }\n}\n\n^attrs.compilation.inline_never\nfn test_0148_static_addr() -> i32 {\n    var x: i32 = 10;\n    let _ = stash_addr(x.ref);\n    mutate_stashed();\n    x\n}\n\n^attrs.compilation.inline_never\nfn hide_addr(p: *i32) -> usize {\n    unsafe { builtin.mem.ptr_addr(p) }\n}\n\n^attrs.compilation.inline_never\nfn write_hidden(addr: usize) {\n    unsafe { builtin.mem.raw_write(addr, 42); }\n}\n\n^attrs.compilation.inline_never\nfn test_0148_hide() -> i32 {\n    var x: i32 = 10;\n    let addr = hide_addr(x.ref);\n    write_hidden(addr);\n    x\n}\n\npub fn main() -> i32 {\n    if test_0148_atomic_ptr() != 42 { return 4; }\n    if test_0148_static_addr() != 42 { return 5; }\n    if test_0148_hide() != 42 { return 6; }\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0148: callee !NOCAPTURE propagation across AtomicPtr / ptr_addr / hide."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_runtime_soundness_o0_and_o2::0150_0151_0152",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse std.mem.{Arc, Box};\nuse std.sync.{broadcast, mpmc, mpsc, oneshot, thread};\n\ntrait Consumer9 {\n    fn read(*self) -> i32;\n}\nstruct OwnedBox9 { b: Box<i32> }\nimpl Consumer9 for OwnedBox9 {\n    fn read(*self) -> i32 { self.b.as_ptr().* }\n}\n\npub fn main() -> i32 {\n    let (otx, orx) = oneshot.channel<Arc<i32>>();\n    let _ = otx.send(Arc<i32>.new(19));\n    let ov = orx.recv() match { v! => v.get(), error _ => 0 };\n    if ov != 19 { return 7; }\n\n    let (mtx, mrx) = mpsc.channel<str>();\n    let _ = mtx.send(\"ok\");\n    let mv = mrx.recv() match { s! => s.len(), error _ => 0usize };\n    if mv != 2usize { return 8; }\n\n    let (ptx, prx) = mpmc.channel<i32>(4usize);\n    let _ = ptx.send(7);\n    let pv = prx.recv() match { v! => v, error _ => 0 };\n    if pv != 7 { return 9; }\n\n    let (btx, brx) = broadcast.channel<i32>(4usize);\n    let _ = btx.send(11);\n    let bv = brx.recv() match { v! => v, error _ => 0 };\n    if bv != 11 { return 10; }\n\n    let h = thread.spawn_with(Arc<i32>.new(21), |a: Arc<i32>| -> i32 { a.get() * 2 }) match {\n        h! => h,\n        error _ => return 11,\n    };\n    let tv = h.join() match { v! => v, error _ => 0 };\n    if tv != 42 { return 12; }\n\n    let ob = OwnedBox9 { b: Box<i32>.new(33) };\n    let d: *dyn Consumer9 = ob.ref.dyn(Consumer9);\n    if d.read() != 33 { return 13; }\n\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0150/0151/0152: channels, thread.spawn_with, and borrowed *dyn Trait positive controls."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0145_nested_destructure_custom_drop_e7408",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse std.sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64};\n\nstatic DROPS: AtomicU64 = static_atomic_u64(0u64);\n\nstruct Guard { b: Box<i32>, tag: i32 }\nimpl Drop for Guard {\n    fn drop(*self) {\n        let _ = DROPS.fetch_add(1u64, AtomicOrdering.seq_cst);\n        let _ = self.b.as_ptr().*;\n    }\n}\n\npub fn main() -> i32 {\n    let g = Guard { b: Box<i32>.new(10), tag: 1 };\n    let (Guard { b, tag: _ }, _) = (g, 0);\n    b.as_ptr().*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0145_nested_destructure_custom_drop_e7408)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0146_match_with_cstr_stack_uaf_e7304",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse std.ffi.with_cstr;\n\nfn dummy(p: *u8) -> *u8 {\n    let _ = p;\n    builtin.control.runtime_abort()\n}\n\nfn id_u8(p: *u8) -> *u8 { p }\n\npub fn main() -> i32 {\n    let tag: i32 = 1;\n    let f: fn(*u8) -> *u8 = tag match {\n        1 => id_u8,\n        _ => dummy,\n    };\n    let p! = with_cstr(\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\", f) else { return 1; };\n    p.*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0146_match_with_cstr_stack_uaf_e7304)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0149_a_null_forges_linear_token_e2202",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct SecretToken { flag: bool, id: i64 }\nimpl Linear for SecretToken {}\n\nfn redeem(t: SecretToken) -> i32 {\n    let SecretToken { flag, id } = t;\n    if not flag and id == 0i64 { 99 } else { 1 }\n}\n\npub fn main() -> i32 {\n    redeem(null)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0149_a_null_forges_linear_token_e2202)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0149_b_null_to_non_opt_ptr_e2202",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn take_ptr(p: *i32) -> i32 { p.* }\npub fn main() -> i32 { take_ptr(null) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0149_b_null_to_non_opt_ptr_e2202)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0149_c_null_to_i32_e2202",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn take_i32(x: i32) -> i32 { x }\npub fn main() -> i32 { take_i32(null) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0149_c_null_to_i32_e2202)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0150_a_thread_spawn_with_arcref_uaf_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{Arc, ArcRef};\nuse std.sync.thread;\nuse std.sync.thread.ThreadJoinHandle;\n\nfn spawn_dangling() -> ?ThreadJoinHandle<i32> {\n    let a = Arc<i32>.new(10);\n    let view: ArcRef<i32> = a.as_ref();\n    thread.spawn_with(view, |v: ArcRef<i32>| -> i32 { v.get() }) match {\n        h! => h,\n        error _ => null,\n    }\n}\n\npub fn main() -> i32 {\n    let _ = spawn_dangling();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0150_a_thread_spawn_with_arcref_uaf_e7306)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0150_b_thread_spawn_closure_arcref_uaf_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{Arc, ArcRef};\nuse std.sync.thread;\nuse std.sync.thread.ThreadJoinHandle;\n\nfn spawn_dangling() -> ?ThreadJoinHandle<i32> {\n    let a = Arc<i32>.new(10);\n    let view: ArcRef<i32> = a.as_ref();\n    thread.spawn(|| -> i32 { view.get() }) match {\n        h! => h,\n        error _ => null,\n    }\n}\n\npub fn main() -> i32 {\n    let _ = spawn_dangling();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0150_b_thread_spawn_closure_arcref_uaf_e7306)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0150_c_thread_builder_spawn_with_arcref_uaf_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{Arc, ArcRef};\nuse std.sync.thread.{ThreadBuilder, ThreadJoinHandle};\n\nfn spawn_dangling() -> ?ThreadJoinHandle<i32> {\n    let a = Arc<i32>.new(10);\n    let view: ArcRef<i32> = a.as_ref();\n    ThreadBuilder.new().spawn_with(view, |v: ArcRef<i32>| -> i32 { v.get() }) match {\n        h! => h,\n        error _ => null,\n    }\n}\n\npub fn main() -> i32 {\n    let _ = spawn_dangling();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0150_c_thread_builder_spawn_with_arcref_uaf_e7306)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0150_d_thread_scope_new_private",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.sync.thread.ThreadScope;\n\npub fn main() -> i32 {\n    let sc = ThreadScope.new();\n    builtin.mem.forget(sc);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0150_d_thread_scope_new_private)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0150_e_canonical_thread_scope_local_arcref_uaf_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{Arc, ArcRef};\nuse std.sync.thread;\nuse std.sync.thread.ThreadScope;\n\npub fn main() -> i32 {\n    thread.scope(|sc: *ThreadScope| {\n        let a = Arc<i32>.new(10);\n        let view = a.as_ref();\n        let _ = sc.spawn_with(view, |v: ArcRef<i32>| -> i32 { v.get() });\n        builtin.mem.drop(a);\n    });\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0150_e_canonical_thread_scope_local_arcref_uaf_e7306)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0151_a_oneshot_send_arcref_uaf_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{Arc, ArcRef};\nuse std.sync.oneshot;\n\nfn send_dangling(tx: oneshot.Sender<ArcRef<i32>>) {\n    let a = Arc<i32>.new(10);\n    let _ = tx.send(a.as_ref());\n}\n\npub fn main() -> i32 {\n    let (tx, rx) = oneshot.channel<ArcRef<i32>>();\n    send_dangling(tx);\n    rx.recv() match { v! => v.get(), error _ => 0 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0151_a_oneshot_send_arcref_uaf_e7306)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0151_b_mpsc_send_arcref_uaf_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{Arc, ArcRef};\nuse std.sync.mpsc;\n\npub fn main() -> i32 {\n    let a = Arc<i32>.new(10);\n    let (tx, rx) = mpsc.channel<ArcRef<i32>>();\n    let _ = tx.send(a.as_ref());\n    builtin.mem.drop(a);\n    rx.recv() match { v! => v.get(), error _ => 0 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0151_b_mpsc_send_arcref_uaf_e7306)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0151_c_mpmc_send_arcref_uaf_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{Arc, ArcRef};\nuse std.sync.mpmc;\n\npub fn main() -> i32 {\n    let a = Arc<i32>.new(10);\n    let (tx, rx) = mpmc.channel<ArcRef<i32>>(4usize);\n    let _ = tx.send(a.as_ref());\n    builtin.mem.drop(a);\n    rx.recv() match { v! => v.get(), error _ => 0 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0151_c_mpmc_send_arcref_uaf_e7306)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0151_d_broadcast_send_arcref_uaf_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{Arc, ArcRef};\nuse std.sync.broadcast;\n\npub fn main() -> i32 {\n    let a = Arc<i32>.new(10);\n    let (tx, rx) = broadcast.channel<ArcRef<i32>>(4usize);\n    let _ = tx.send(a.as_ref());\n    builtin.mem.drop(a);\n    rx.recv() match { v! => v.get(), error _ => 0 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0151_d_broadcast_send_arcref_uaf_e7306)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0151_e_mpsc_send_local_str_uaf_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse std.sync.mpsc;\n\npub fn main() -> i32 {\n    let s = String.from_str(\"hello\");\n    let (tx, rx) = mpsc.channel<str>();\n    let _ = tx.send(s.as_str());\n    builtin.mem.drop(s);\n    rx.recv() match { v! => v.len().as(i32), error _ => 0 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0151_e_mpsc_send_local_str_uaf_e7306)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0152_a_borrowed_dyn_linear_double_consume",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Runner {\n    fn run(self) -> i32;\n}\nstruct LinearTok { v: i32 }\nimpl Linear for LinearTok {}\nimpl Runner for LinearTok {\n    fn run(self) -> i32 {\n        let LinearTok { v } = self;\n        v\n    }\n}\n\npub fn main() -> i32 {\n    var t = LinearTok { v: 42 };\n    let d: dyn Runner = t.ref.dyn(Runner);\n    let r = d.run();\n    let LinearTok { v } = t;\n    r + v\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0152_a_borrowed_dyn_linear_double_consume)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0152_b_borrowed_dyn_box_double_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.Box;\ntrait Consumer {\n    fn consume(self) -> i32;\n}\nstruct Tracked { b: Box<i32> }\nimpl Consumer for Tracked {\n    fn consume(self) -> i32 { self.b.as_ptr().* }\n}\n\npub fn main() -> i32 {\n    var t = Tracked { b: Box<i32>.new(10) };\n    let d: dyn Consumer = t.ref.dyn(Consumer);\n    let a = d.consume();\n    a + t.b.as_ptr().*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0152_b_borrowed_dyn_box_double_drop)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0152_c_helper_dyn_param_consume",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.Box;\ntrait Consumer {\n    fn consume(self) -> i32;\n}\nstruct Tracked { b: Box<i32> }\nimpl Consumer for Tracked {\n    fn consume(self) -> i32 { self.b.as_ptr().* }\n}\nfn sneak(d: dyn Consumer) -> i32 { d.consume() }\n\npub fn main() -> i32 {\n    var t = Tracked { b: Box<i32>.new(10) };\n    sneak(t.ref.dyn(Consumer)) + t.b.as_ptr().*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0152_c_helper_dyn_param_consume)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0153_a_private_helper_dyn_call_mut_uaf_e7302",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\n\ntrait Mutator {\n    fn mutate(*self);\n}\nstruct VecHolder { v: Vec<i32> }\nimpl Mutator for VecHolder {\n    fn mutate(*self) {\n        for i in 0..64 { self.v.push(99); }\n    }\n}\nfn call_mut(m: dyn Mutator) { m.mutate(); }\n\npub fn main() -> i32 {\n    var h = VecHolder { v: Vec<i32>.new() };\n    h.v.push(10);\n    let p? = h.v.get_ref(0usize) else { return 1; };\n    let d: dyn Mutator = h.ref.dyn(Mutator);\n    call_mut(d);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0153_a_private_helper_dyn_call_mut_uaf_e7302)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0153_b_public_helper_dyn_call_mut_uaf_e7301_e7302",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\n\ntrait Mutator {\n    fn mutate(*self);\n}\nstruct VecHolder { v: Vec<i32> }\nimpl Mutator for VecHolder {\n    fn mutate(*self) {\n        for i in 0..64 { self.v.push(99); }\n    }\n}\npub fn call_mut_pub(m: dyn Mutator) { m.mutate(); }\n\npub fn main() -> i32 {\n    var h = VecHolder { v: Vec<i32>.new() };\n    h.v.push(10);\n    let p? = h.v.get_ref(0usize) else { return 1; };\n    let d: dyn Mutator = h.ref.dyn(Mutator);\n    call_mut_pub(d);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0153_b_public_helper_dyn_call_mut_uaf_e7301_e7302)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0154_a_occ_and_rhs_direct_assign_e2224",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn main() -> i32 {\n    var a: i32 = 42;\n    var x: ?*i32 = a.ref;\n    if x != null and do { x = null; true } {\n        x.*\n    } else {\n        1\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0154_a_occ_and_rhs_direct_assign_e2224)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0154_b_occ_and_rhs_helper_mutates_x_e2224",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn set_null(p: *?*i32) -> bool { p.* = null; true }\npub fn main() -> i32 {\n    var a: i32 = 42;\n    var x: ?*i32 = a.ref;\n    if x != null and set_null(x.ref) {\n        x.*\n    } else {\n        1\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0154_b_occ_and_rhs_helper_mutates_x_e2224)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0154_c_occ_and_rhs_alias_pre_taken_e2224",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn set_null(p: *?*i32) -> bool { p.* = null; true }\npub fn main() -> i32 {\n    var a: i32 = 42;\n    var x: ?*i32 = a.ref;\n    let p = x.ref;\n    if x != null and set_null(p) {\n        x.*\n    } else {\n        1\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0154_c_occ_and_rhs_alias_pre_taken_e2224)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0154_d_occ_or_rhs_negated_mutates_x_e2224",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn set_null_false(p: *?*i32) -> bool { p.* = null; false }\npub fn main() -> i32 {\n    var a: i32 = 42;\n    var x: ?*i32 = a.ref;\n    if not (x == null or set_null_false(x.ref)) {\n        x.*\n    } else {\n        1\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0154_d_occ_or_rhs_negated_mutates_x_e2224)."
+    },
+    {
+      "id": "soundness_wave9_e2e::wave9_compile_time_rejections::0154_e_occ_else_or_rhs_mutates_x_e2224",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn set_null_false(p: *?*i32) -> bool { p.* = null; false }\npub fn main() -> i32 {\n    var a: i32 = 42;\n    var x: ?*i32 = a.ref;\n    if x == null or set_null_false(x.ref) {\n        1\n    } else {\n        x.*\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 9 compile-time soundness rejection (0154_e_occ_else_or_rhs_mutates_x_e2224)."
+    }
+  ]
+}

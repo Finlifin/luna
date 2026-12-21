@@ -6,7 +6,7 @@ use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.patterns.OptionCase;
 use protocols.resources.{Clone, Copy}
-use verification.MemoryView;
+use verification.{MemoryView, read}
 
 {-
     Non-null typed pointer wrapper. Stored as an integer address so
@@ -108,6 +108,10 @@ impl Clone for NonNull<T> where T {
 impl Copy for NonNull<T> where T {}
 
 impl Eq for NonNull<T> where T {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        read(self) and read(other)
+    }
+
     fn eq(*self, other: *Self) -> bool {
         self.addr.* == other.addr.*
     }

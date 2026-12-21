@@ -612,7 +612,7 @@ impl Cursor {
     {
         let len = vec.len();
         let cap = vec.capacity();
-        let base = vec.as_ptr();
+        let base = unsafe { vec.as_ptr() };
         Cursor {
             cur: unsafe { base.padding_add(len) },
             end: unsafe { base.padding_add(cap) },
@@ -752,7 +752,7 @@ pub fn main() -> i32 {
     var buf: Array<u8, 8> = [11u8, 22u8, 33u8, 44u8, 55u8, 66u8, 77u8, 88u8];
     let base_from_arr = unsafe { buf.as_ptr() };
     let base = unsafe { buf.ref.as(*u8) };
-    let lit_ptr = "abcd".ptr();
+    let lit_ptr = unsafe { "abcd".ptr() };
     let end = unsafe { base.padding_add(8) };
     var cur = Cursor { cur: base, end: end, base: base };
     unsafe {
@@ -812,7 +812,7 @@ pub fn main() -> i32 {
     var v = Vec<u8>.new();
     v.ref.push(7u8)! { _ => builtin.control.runtime_abort() };
     v.ref.push(8u8)! { _ => builtin.control.runtime_abort() };
-    let vp_autoref = v.as_ptr();
+    let vp_autoref = unsafe { v.as_ptr() };
     var vcur = Cursor.for_vec<DefaultAllocator, DefaultAllocator.default>(v.ref);
     unsafe {
         vcur.ref.set_cur(vp_autoref);

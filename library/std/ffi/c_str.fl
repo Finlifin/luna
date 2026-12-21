@@ -88,8 +88,13 @@ impl CStr {
         self.raw_len == 0usize
     }
 
-    pub fn as_ptr(self) -> &self *u8 {
-        unsafe { builtin.mem.raw_ptr(u8, self.raw_addr) }
+    pub unsafe fn as_ptr(self) -> &self *u8 {
+        builtin.mem.raw_ptr(u8, self.raw_addr)
+    }
+
+    pub fn byte_at(self, index: usize) -> ?u8 {
+        return null while index >= self.raw_len;
+        unsafe { builtin.mem.raw_read(u8, self.raw_addr +% index) }
     }
 
     pub fn as_addr(self) -> usize {
@@ -181,8 +186,13 @@ where
         self.bytes.buffer()
     }
 
-    pub fn as_ptr(*self) -> &self.bytes.buffer() *u8 {
-        unsafe { builtin.mem.raw_ptr(u8, self.bytes.as_addr()) }
+    pub unsafe fn as_ptr(*self) -> &self.bytes.buffer() *u8 {
+        builtin.mem.raw_ptr(u8, self.bytes.as_addr())
+    }
+
+    pub fn byte_at(*self, index: usize) -> ?u8 {
+        return null while index >= self.len();
+        self.bytes.get(index)
     }
 
     pub fn as_addr(*self) -> usize {
@@ -233,5 +243,5 @@ where R: Type, c: Type.vars.Closure, requires nonescaping_args(f)
         return f(ptr);
     }
     let owned = CString.new(text)!;
-    f(owned.as_ptr())
+    f(unsafe { owned.as_ptr() })
 }

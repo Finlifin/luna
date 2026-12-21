@@ -1,6 +1,8 @@
 # Issue 0036 · `.as(...)` 在安全代码允许任意 `newtype` 跨类型强转、带载荷枚举伪造指针与非法 `char` 构造（安全区 `transmute` 与 SIGSEGV）
 
-**待修复 · 严重度：Critical（Safe Soundness / Universal Safe `transmute<A, B>`, Arbitrary Pointer Forgery & Invalid `enum`/`char` Values）。** `compiler/fcu_elab/src/exprs.rs` 中的 `is_valid_as_cast` 在纯安全代码（零 `unsafe`）中放行了三类破坏基本类型表示不变量的 `.as(...)` 转换：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（Safe Soundness / Universal Safe `transmute<A, B>`, Arbitrary Pointer Forgery & Invalid `enum`/`char` Values）。** `compiler/fcu_elab/src/exprs.rs` 中的 `is_valid_as_cast` 在纯安全代码（零 `unsafe`）中放行了三类破坏基本类型表示不变量的 `.as(...)` 转换：
 1. **任意类型经 `newtype` 互转（安全区通用 `transmute`，SIGSEGV）**：`is_valid_as_cast` 只要 `src` 或 `dst` 为 `newtype` 就直接返回 `true`，不校验另一侧是否为该 `newtype` 声明的底层类型。仅需一行 `newtype WrapB = B;`，即可在纯安全代码中将 `struct A { x: i32 }` 强转为 `struct B { p: *i32 }` 并解引用伪造指针触发 **SIGSEGV**。
 2. **整数强转任意普通/带载荷 `enum`（安全区伪造指针 SIGSEGV & 非法判别值 `ret undef`）**：`(1u8).as(Val)` 可在安全代码构造带未初始化指针载荷的 `Val.ptr(garbage)` 并触发 **SIGSEGV**；`(99u8).as(Color)` 构造越界枚举判别值，O0 触发 **SIGILL**、O2 退化为 LLVM `ret undef`（`232`）。
 3. **任意整数安全强转 `char`（违背 Unicode 标量值不变量）**：`(0xD800u32).as(char)`（UTF-16 代理项）与 `(0x110000u32).as(char)`（超出 `0x10FFFF`）均在安全代码零报错通过。

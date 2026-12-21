@@ -252,7 +252,7 @@ impl:construction Vm {
             else => return error ComptimeErr.InvalidValue,
         }
 
-        let n = num_big.BigInt<>.from_u64(raw)! {
+        let n = num_big.BigInt.from_u64(raw)! {
             _ => return error ComptimeErr.AllocationFailed,
         }
         self.bits(n.ref, i.ty, width)

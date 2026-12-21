@@ -1,13 +1,4 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 fn dependent() -> bool {
     true
@@ -40,7 +31,7 @@ comptime fn captured(accepted: bool) -> bool {
     check()
 }
 
-comptime fn Select(accepted: bool) -> .Type'builtin {
+comptime fn Select(accepted: bool) -> Type {
     assumes accepted;
     bool
 }

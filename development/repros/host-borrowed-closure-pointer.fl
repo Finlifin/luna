@@ -1,12 +1,4 @@
 -- Pointer-based calls need a borrowed callable-place contract.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 fn run() -> bool {
     var flag = false;
     let next = || {

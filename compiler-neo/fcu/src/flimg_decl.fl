@@ -36,9 +36,22 @@ const INTRINSIC_ENUM: u32 = 1024u32;
 -- v4 interpretation of both the nominal role and all declaration flags.
 const MODULE: u32 = 2048u32;
 
+-- Bits twelve through fourteen persist static storage identity, mutability,
+-- and uninitialized/extern status across package boundaries.
+const STATIC_STORAGE: u32 = 4096u32;
+const MUTABLE_STATIC: u32 = 8192u32;
+const UNINIT_STATIC: u32 = 16384u32;
+
 fn check_roles(attributes: u32, flags: u32, fields: u32) -> !FlimgErr void {
-    return error FlimgErr.InvalidRecord while attributes >= 2u32 * MODULE;
-    if attributes >= MODULE {
+    return error FlimgErr.InvalidRecord while attributes >= 2u32 * UNINIT_STATIC;
+    if attributes >= STATIC_STORAGE {
+        let has_static = attributes % MUTABLE_STATIC >= STATIC_STORAGE;
+        let other = attributes % STATIC_STORAGE;
+        return error FlimgErr.InvalidRecord while not has_static
+            or (other != 0u32 and other != PACKAGE_SOURCE)
+            or flags % 64u32 > 1u32
+            or fields != 0u32;
+    } else if attributes >= MODULE {
         -- A module may carry package provenance, but never a storage
         -- role, an operation ABI or any runtime fields.
         let other = attributes % MODULE;
@@ -75,6 +88,7 @@ fn niche_code(niche: NicheKind) -> u32 {
         .non_zero => 2u32,
         .u32_max => 3u32,
         .option_case_custom => 4u32,
+        .discrete_sentinel => 5u32,
     }
 }
 
@@ -93,7 +107,7 @@ fn append_layout(out: *Section, layout: ?TypeLayout) {
     out.word(l.is_zst.select(1u32, 0u32));
 }
 
-fn exports(table: *DeclColumns, strings: *StringPool<>, plan: *TermPlan) -> !FlimgErr Section {
+fn exports(table: *DeclColumns, strings: *StringPool, plan: *TermPlan) -> !FlimgErr Section {
     var swiss = Swiss.new(table.len())!;
     for i in 0usize..table.len() {
         let row = table.meta.get(i).unwrap();
@@ -155,10 +169,13 @@ fn declarations(
                 + row.transparent.select(2u32, 0u32)
                 + row.comptime_phase.select(4u32, 0u32);
 
-        -- Operation ABI and trait receiver contracts are disjoint.
+        -- Operation ABI, trait receiver contracts, and nominal quote params are disjoint.
         if row.value_receiver {
-            return error FlimgErr.InvalidRecord while row.operation_abi.is_some();
+            return error FlimgErr.InvalidRecord while row.operation_abi.is_some() or row.has_quote_params;
             flags += 5u32 * 8u32;
+        } else if row.has_quote_params {
+            return error FlimgErr.InvalidRecord while row.operation_abi.is_some();
+            flags += 6u32 * 8u32;
         } else if row.operation_abi is op? do {
             flags += (op.as(u32) + 1u32) * 8u32;
         }
@@ -205,6 +222,17 @@ fn declarations(
 
         if row.is_module {
             kind += MODULE;
+        }
+        if row.is_static {
+            kind += STATIC_STORAGE;
+            if row.is_mutable_static {
+                kind += MUTABLE_STATIC;
+            }
+            if row.is_uninit_static {
+                kind += UNINIT_STATIC;
+            }
+        } else {
+            return error FlimgErr.InvalidRecord while row.is_mutable_static or row.is_uninit_static;
         }
         check_roles(kind, flags, row.fields.len)!;
         out.word(kind);
@@ -410,7 +438,7 @@ impl:decl_access MappedFlimg {
         let flags = col(v, 2usize);
         var abi: ?SymId = null;
         let op = flags'bitvec[3..6].as(u8);
-        return error FlimgErr.InvalidRecord while op > 5u8;
+        return error FlimgErr.InvalidRecord while op > 6u8;
 
         if flags >= 64u32 {
             abi = pool.mapped_symbol(self.lane.*, flags / 64u32 - 1u32).ok_or(FlimgErr.InvalidHandle)!;
@@ -442,17 +470,22 @@ impl:decl_access MappedFlimg {
             _ => return error FlimgErr.InvalidRecord,
         }
 
+        let attrs = col(v, 4usize);
         DeclMeta {
             name: pool.mapped_symbol(self.lane.*, col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             module: col(v, 1usize),
             exported: flags % 2u32 == 1u32,
             transparent: flags % 4u32 >= 2u32,
             abi: abi,
-            c_variadic: col(v, 4usize) % INTRINSIC_ENUM >= C_VARIADIC,
-            intrinsic_enum: col(v, 4usize) % MODULE >= INTRINSIC_ENUM,
-            is_module: col(v, 4usize) >= MODULE,
+            c_variadic: attrs % INTRINSIC_ENUM >= C_VARIADIC,
+            intrinsic_enum: attrs % MODULE >= INTRINSIC_ENUM,
+            is_module: attrs % STATIC_STORAGE >= MODULE,
+            is_static: attrs % MUTABLE_STATIC >= STATIC_STORAGE,
+            is_mutable_static: attrs % UNINIT_STATIC >= MUTABLE_STATIC,
+            is_uninit_static: attrs >= UNINIT_STATIC,
             value_receiver: op == 5u8,
-            operation_abi: if op == 0u8 or op == 5u8 { null } else { op - 1u8 },
+            has_quote_params: op == 6u8,
+            operation_abi: if op == 0u8 or op >= 5u8 { null } else { op - 1u8 },
             comptime_phase: flags % 8u32 >= 4u32,
             kind: kind,
             fields: fields,
@@ -526,6 +559,7 @@ impl:decl_access MappedFlimg {
             2u32 => .non_zero,
             3u32 => .u32_max,
             4u32 => .option_case_custom,
+            5u32 => .discrete_sentinel,
             _ => return error FlimgErr.InvalidRecord,
         }
         TypeLayout {
@@ -551,7 +585,7 @@ impl:decl_access MappedFlimg {
 test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     let path = std.fmt.format("/tmp/luna-modes-{}.flimg", std.process.id());
     let key = do {
-        var upstream = fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+        var upstream = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
         let name = upstream.ref.strings.intern("entry").unwrap();
         let abi = upstream.ref.strings.intern("system").unwrap();
         let caller = upstream.ref.decls.add(.name = name, .exported = true);
@@ -599,9 +633,26 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
                     .decls
                     .set_fields(packet, [payload].as_slice(), .kind = .enumeration, .encoding = repr),
             );
+        let imm_static =
+            upstream
+                .ref
+                .decls
+                .add(.name = upstream.ref.strings.intern("imm_static").unwrap(), .exported = true);
+        std.panic.assert(upstream.ref.decls.set_static_storage(imm_static));
+        let mut_static =
+            upstream
+                .ref
+                .decls
+                .add(.name = upstream.ref.strings.intern("mut_static").unwrap(), .exported = true);
+        std
+            .panic
+            .assert(
+                upstream.ref.decls.set_static_storage(mut_static, .mutable = true, .uninitialized = true),
+            );
+        std.panic.assert(upstream.ref.decls.set_call_attributes(mut_static, c, false));
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
-    var fc = fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let _ = fc.ref.strings.intern("different symbol sequence").unwrap();
     fc.mount_upstream_flimg(path.as_str(), key).unwrap();
     let row = fc.metadata(DeclId.new(0u32).unwrap()).unwrap();
@@ -635,18 +686,51 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.panic.assert_eq(fc.ref.strings.get(foreign.abi.unwrap()), "c");
     std.panic.assert(not fc.upstream(imported).unwrap().owns_source(imported).unwrap());
     std.panic.assert(not fc.ref.decls.set_c_variadic(DeclId.new(2u32).unwrap()));
+    let imm_s = fc.metadata(DeclId.new(7u32).unwrap()).unwrap();
+    std
+        .panic
+        .assert(
+            imm_s.is_static
+                and not imm_s.is_mutable_static
+                and not imm_s.is_uninit_static
+                and not imm_s.is_module,
+        );
+    let mut_s = fc.metadata(DeclId.new(8u32).unwrap()).unwrap();
+    std
+        .panic
+        .assert(
+            mut_s.is_static and mut_s.is_mutable_static and mut_s.is_uninit_static and not mut_s.is_module,
+        );
+    std.panic.assert_eq(fc.ref.strings.get(mut_s.abi.unwrap()), "c");
     std.fs.remove_file(path.as_str()).unwrap();
 }
 
 test module_predicate_preserves_v4_reserved_bit_checks {
     check_roles(PACKAGE_SOURCE, 1u32, 0u32).unwrap();
     check_roles(MODULE + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
-    let invalid = [MODULE * 2u32, MODULE + role(.vector), MODULE + C_VARIADIC, MODULE + INTRINSIC_ENUM];
+    check_roles(STATIC_STORAGE + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
+    check_roles(STATIC_STORAGE + MUTABLE_STATIC + UNINIT_STATIC, 65u32, 0u32).unwrap();
+    let invalid =
+        [
+            UNINIT_STATIC * 2u32,
+            MUTABLE_STATIC,
+            UNINIT_STATIC,
+            MUTABLE_STATIC + UNINIT_STATIC,
+            STATIC_STORAGE + MODULE,
+            STATIC_STORAGE + role(.vector),
+            STATIC_STORAGE + C_VARIADIC,
+            STATIC_STORAGE + INTRINSIC_ENUM,
+            MODULE + role(.vector),
+            MODULE + C_VARIADIC,
+            MODULE + INTRINSIC_ENUM,
+        ];
     for i in 0usize..invalid.len() {
         std.panic.assert(check_roles(invalid[i].*, 0u32, 0u32) matches error FlimgErr.InvalidRecord);
     }
     std.panic.assert(check_roles(MODULE, 0u32, 1u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(MODULE, 64u32, 0u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(STATIC_STORAGE, 0u32, 1u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(STATIC_STORAGE, 2u32, 0u32) matches error FlimgErr.InvalidRecord);
 }
 
 test indexed_vector_is_unique_even_with_valid_image_checksums {

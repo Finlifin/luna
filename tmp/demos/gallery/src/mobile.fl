@@ -1,0 +1,426 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
+-- Portrait control study. The activity samples are local fixtures.
+use silver_desktop.DesktopWindow;
+use silver_gui.style.linear_rgb;
+use silver_gui.{
+    AlignItems,
+    Animator,
+    BackendKind,
+    BindingSet,
+    DesktopSession,
+    FillStyle,
+    LogicalInsets,
+    MountableView,
+    MountedState,
+    SilverApp,
+    SvgIcon,
+    Theme,
+    UiChildren,
+    UiNode,
+    Vec2,
+    Visual,
+    WideTrack,
+    WidgetEvent,
+    hbox,
+    label,
+    svg_button,
+    theme_ctx,
+    vbox,
+    wide_slider,
+    window_config,
+}
+use silver_widgets.widgets.px;
+use std.prelude.*;
+
+const PAPER: u32 = 0xF5F2F1u32;
+const MUTED: u32 = 0xBAB5B6u32;
+const GRAPHITE: u32 = 0x1C1C1Fu32;
+
+enum Action {
+    reset,
+    tone,
+    panel(usize),
+    adjust(usize),
+    preset(bool),
+}
+
+derive Clone, Copy for Action;
+
+typealias Scope = BindingSet<Dashboard, usize, Action>;
+typealias Screen = MountedState<Dashboard, usize, Action>;
+
+struct Buttons {
+    reset: SvgIcon,
+    tone: SvgIcon,
+}
+
+derive Clone, Copy for Buttons;
+
+fn load_buttons(app: *SilverApp, path: str) -> !silver_gui.GuiErr Buttons {
+    let reset = if path.len() == 0usize {
+        app
+            .svg_icon(
+                "<svg viewBox='0 0 24 24'><path d='M4 11a8 8 0 1 1 2 7M4 5v6h6' fill='none' stroke='#f5f2f1' stroke-linejoin='round' stroke-linecap='round' stroke-width='1.8'/></svg>",
+                .size = 22u16,
+            )!
+    } else {
+        app.load_svg_icon(path, .size = 22u16)!
+    }
+    let tone =
+        app
+            .svg_icon(
+                "<svg viewBox='0 0 24 24'><path d='M5 4v16M12 4v16M19 4v16' stroke='#f5f2f1' stroke-linecap='round' stroke-width='1.5'/><circle cx='5' cy='9' r='2.6' fill='#f5f2f1'/><circle cx='12' cy='15' r='2.6' fill='#f4b2a4'/><circle cx='19' cy='7' r='2.6' fill='#b3d2f2'/></svg>",
+                .size = 22u16,
+            )!;
+    Buttons { reset: reset, tone: tone }
+}
+
+struct Dashboard {
+    icons: Buttons,
+    open: usize = 2usize,
+    cool: bool = false,
+    goals: Array<u32, 3> = [537u32, 40u32, 8u32],
+}
+
+fn text(s: str, w: f32, h: f32, .size: u16 = 15u16, .color: u32 = PAPER, .align: f32 = 0.0f32) -> #[theme_ctx] UiNode {
+    label { s, width: px(w), height: px(h), single_line: true, font_px: size, color: linear_rgb(color), text_align: align }#
+}
+
+fn icon(image: SvgIcon, name: str) -> #[theme_ctx] UiNode {
+    svg_button { image, name, width: 52px, height: 52px, radius: 18.0f32, bg: linear_rgb(GRAPHITE) }#.motion(demo_controls.press())
+}
+
+fn header(s: *Scope, icons: Buttons) -> #[theme_ctx] UiNode {
+    var bars = UiChildren.new();
+    for n in [9.0f32, 18.0f32, 25.0f32, 15.0f32, 8.0f32] {
+        bars.push(hbox { width: 3px, height: px(n), radius: 1.5f32, bg: linear_rgb(PAPER) });
+    }
+    var dots = UiChildren.new();
+    for _ in 0usize..3usize {
+        dots.push(text("·    ·    ·    ·    ·    ·    ·    ·    ·", 194.0f32, 16.0f32, .size = 13u16, .color = 0x363638u32, .align = 0.5f32)#);
+    }
+    hbox {
+        width: 384px,
+        height: 52px,
+        gap: 8.0f32,
+        hbox {
+            width: 54px,
+            height: 52px,
+            radius: 18.0f32,
+            bg: linear_rgb(GRAPHITE),
+            align_items: AlignItems.center,
+            padding: LogicalInsets.symmetric(13.5f32, 0.0f32),
+            gap: 3.0f32,
+            bars,
+        },
+        vbox { width: 202px, height: 52px, dots },
+        s.on(.reset, icon(icons.reset, "Reset goals")#),
+        s.on(.tone, icon(icons.tone, "Switch palette")#),
+    }
+}
+
+fn stat(title: str, value: str, w: f32) -> #[theme_ctx] UiNode {
+    vbox { width: px(w), height: 46px, text(title, w, 19.0f32, .size = 13u16, .color = 0xD1C7C9u32)#, text(value, w, 27.0f32, .size = 16u16)# }
+}
+
+fn history(index: usize) -> UiNode {
+    let samples =
+        [
+            2usize,
+            3usize,
+            6usize,
+            16usize,
+            12usize,
+            4usize,
+            6usize,
+            24usize,
+            14usize,
+            3usize,
+            4usize,
+            9usize,
+            6usize,
+            21usize,
+            4usize,
+            8usize,
+            15usize,
+            6usize,
+            11usize,
+            26usize,
+            14usize,
+            5usize,
+            3usize,
+            4usize,
+            8usize,
+            4usize,
+            6usize,
+            4usize,
+            2usize,
+            3usize,
+            2usize,
+            2usize,
+        ];
+    var marks = UiChildren.new();
+    for i in 0usize..samples.len() {
+        let level = samples[(i + index * 7usize) % samples.len()].*;
+        let ink = if level > 4usize { PAPER } else { 0x8F8588u32 }
+        marks.push(hbox { width: 5px, height: px(level.as(f32)), radius: 2.5f32, bg: linear_rgb(ink) });
+    }
+    hbox { width: 340px, height: 30px, align_items: AlignItems.center, gap: 5.8f32, marks }
+}
+
+fn panel(index: usize, selected: bool, cool: bool, s: *Scope) -> #[theme_ctx] UiNode {
+    let titles = ["Sleep", "Heart rate", "Activity"];
+    let values = ["7 h 42 min", "68 bpm", "Today"];
+    let title = titles[index].*;
+    let warm = if cool { 0x435566u32 } else { 0x785454u32 }
+    let bg = if selected {
+        FillStyle
+            .linear_gradient(
+                linear_rgb(warm),
+                linear_rgb(0x29272Au32),
+                Vec2.new(20.0f32, 104.0f32 + 64.0f32 * index.as(f32)),
+                Vec2.new(316.0f32, 318.0f32 + 64.0f32 * index.as(f32)),
+            )
+    } else {
+        FillStyle.solid(linear_rgb(GRAPHITE))
+    }
+    let heading =
+        hbox {
+            width: 384px,
+            height: 58px,
+            radius: 19.0f32,
+            padding: LogicalInsets.symmetric(22.0f32, 0.0f32),
+            text(title, 114.0f32, 58.0f32, .size = 16u16)#,
+            text(if selected { "" } else { values[index].* }, 196.0f32, 58.0f32, .color = MUTED, .align = 1.0f32)#,
+            text(if selected { "⌃" } else { "⌄" }, 30.0f32, 58.0f32, .size = 18u16, .align = 1.0f32)#,
+        }
+            .named(title);
+    let button = s.on(.panel(index), heading);
+    if not selected {
+        return vbox { width: 384px, height: 58px, bg: bg, radius: 20.0f32, button }
+    }
+    let names = ["Asleep", "Deep", "Awake", "Average", "Resting", "Peak", "Move", "Exercise", "Stand"];
+    let data = ["7 h 42 m", "1 h 18 m", "24 min", "68 bpm", "54 bpm", "126 bpm", "421 kcal", "32 min", "7 hrs"];
+    let titles2 = ["Sleep stages", "Pulse", "Movement"];
+    let period = ["Last night", "Today", "Today"];
+    let j = index * 3usize;
+    vbox {
+        width: 384px,
+        height: 222px,
+        radius: 23.0f32,
+        bg: bg,
+        button,
+        vbox {
+            width: 384px,
+            height: 164px,
+            gap: 12.0f32,
+            padding: LogicalInsets.symmetric(22.0f32, 7.0f32),
+            hbox {
+                width: 340px,
+                height: 46px,
+                stat(names[j].*, data[j].*, 132.0f32)#,
+                stat(names[j + 1usize].*, data[j + 1usize].*, 124.0f32)#,
+                stat(names[j + 2usize].*, data[j + 2usize].*, 84.0f32)#,
+            },
+            hbox { width: 340px, height: 1px, bg: linear_rgb(PAPER).with_alpha(0.13f32) },
+            hbox {
+                width: 340px,
+                height: 22px,
+                text(titles2[index].*, 210.0f32, 22.0f32, .size = 14u16)#,
+                text(period[index].*, 130.0f32, 22.0f32, .size = 14u16, .align = 1.0f32, .color = 0xD1C7C9u32)#,
+            },
+            history(index),
+        }
+            .motion(silver_gui.Motion.new(.initial = silver_gui.Pose.new(.y = -4.0f32, .opacity = 0.0f32))),
+    }
+}
+
+fn preset(title: str, info: str, color: u32) -> #[theme_ctx] UiNode {
+    vbox {
+        width: 189px,
+        height: 88px,
+        padding: 16.0f32,
+        radius: 20.0f32,
+        gap: 6.0f32,
+        bg: linear_rgb(GRAPHITE),
+        hbox { width: 157px, height: 24px, text(title, 130.0f32, 24.0f32, .size = 16u16)#, text("↗", 27.0f32, 24.0f32, .align = 1.0f32)# },
+        text(info, 157.0f32, 20.0f32, .size = 13u16, .color = color)#,
+    }
+        .named(title)
+        .motion(demo_controls.press(.rail = true))
+}
+
+const LIMITS: Array<u32, 3> = [1000u32, 100u32, 16u32];
+
+impl Dashboard {
+    fn move_value(*self) -> f32 = self.goals[0usize].*.as(f32) / 1000.0f32;
+    fn exercise_value(*self) -> f32 = self.goals[1usize].*.as(f32) / 100.0f32;
+    fn stand_value(*self) -> f32 = self.goals[2usize].*.as(f32) / 16.0f32;
+    fn calories(*self) -> String = std.fmt.format("{} kcal", self.goals[0usize].*);
+    fn minutes(*self) -> String = std.fmt.format("{} min", self.goals[1usize].*);
+    fn hours(*self) -> String = std.fmt.format("{} hr", self.goals[2usize].*);
+
+    fn apply(*self, action: Action, value: f32, s: *Scope) {
+        action match {
+            .tone => self.cool.* = not self.cool.*,
+            .reset => self.goals.* = [537u32, 40u32, 8u32],
+            .panel(i) => self.open.* = i,
+            .adjust(i) => {
+                self.goals[i].* = (value * LIMITS[i].*.as(f32)).round().as(u32);
+                s.publish(i);
+                return;
+            },
+            .preset(busy) => self.goals.* = if busy { [720u32, 60u32, 12u32] } else { [320u32, 20u32, 6u32] },
+        }
+        s.refresh();
+    }
+}
+
+fn goal(i: usize, s: *Scope, cool: bool) -> #[theme_ctx] UiNode {
+    let names = ["Move", "Exercise", "Stand"];
+    let name = names[i].*;
+    let get = [Dashboard.move_value, Dashboard.exercise_value, Dashboard.stand_value];
+    let read = [Dashboard.calories, Dashboard.minutes, Dashboard.hours];
+    let ink = if cool { 0x9DBAD3u32 } else { 0xC7B5ACu32 }
+    let value = s.text(i, text("", 112.0f32, 26.0f32, .size = 16u16, .align = 1.0f32)#, read[i].*);
+    let bar =
+        wide_slider {
+            0.0f32,
+            width: 384px,
+            height: 56px,
+            radius: 15.0f32,
+            track: WideTrack { background: 0x282729u32, ticks: if i == 0usize { 0u8 } else { 10u8 }, key_step: 1.0f32 / LIMITS[i].*.as(f32) },
+            bg: linear_rgb(ink).with_alpha(0.17f32),
+            padding: LogicalInsets.symmetric(22.0f32, 0.0f32),
+            text(name, 228.0f32, 26.0f32, .size = 16u16, .color = 0xDCD8D6u32)#,
+            value,
+        }#
+            .named(name);
+    s.on(.adjust(i), s.value(i, bar, get[i].*))
+}
+
+impl Animator for Dashboard {
+    fn sample(*self, slot: u32) -> Visual = Visual.offset(0.0f32, 0.0f32);
+}
+
+impl MountableView<usize, Action> for Dashboard {
+    fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode {
+        let cool = self.cool.*;
+        let active = self.open.*;
+        var s = scope.fresh();
+        let top = header(s.ref, self.icons.*)#;
+        var cards = UiChildren.new();
+        for i in 0usize..3usize {
+            cards.push(panel(i, active == i, cool, s.ref)#);
+        }
+        let tree = vbox {
+            width: 416px,
+            height: 822px,
+            bg: linear_rgb(0x09090Bu32),
+            padding: LogicalInsets.symmetric(16.0f32, 22.0f32),
+            top,
+            hbox { height: 26px },
+            vbox { width: 384px, height: 350px, gap: 6.0f32, cards },
+            hbox {
+                width: 384px,
+                height: 60px,
+                text("Daily goals", 224.0f32, 60.0f32, .size = 17u16)#,
+                text("Drag to adjust", 160.0f32, 60.0f32, .align = 1.0f32, .size = 13u16, .color = MUTED)#,
+            },
+            vbox { width: 384px, height: 180px, gap: 6.0f32, goal(0usize, s.ref, cool)#, goal(1usize, s.ref, cool)#, goal(2usize, s.ref, cool)# },
+            hbox { height: 20px },
+            hbox {
+                width: 384px,
+                height: 88px,
+                gap: 6.0f32,
+                s.on(.preset(false), preset("Rest day", "320 kcal  ·  20 min", 0xADCBBFu32)#),
+                s.on(.preset(true), preset("Active day", "720 kcal  ·  60 min", 0xE4B8ADu32)#),
+            },
+        }
+        scope.* = s;
+        tree
+    }
+
+    fn tick(*self, dt: f32) -> bool = false;
+
+    fn receive(*self, event: WidgetEvent, win: *DesktopWindow, s: *Scope) -> bool {
+        event match {
+            .action(
+                tag,
+            ) =>
+                if s.message(tag) is a? do {
+                    self.apply(a, 0.0f32, s);
+                },
+            .value_changed(
+                tag,
+                v,
+            ) =>
+                if s.message(tag) is a? do {
+                    self.apply(a, v, s);
+                },
+            .desktop_key(.escape, _) => return false,
+            _ => {},
+        }
+        true
+    }
+}
+
+fn config() -> silver_gui.WindowConfig = window_config { title: "Silver Activity", width: 416u32, height: 822u32, target_hz: 120u32 }
+
+pub fn run(backend: ?BackendKind, trace: bool, path: str) -> i32 {
+    let win = DesktopWindow.open("Silver Activity", 416u32, 822u32)! {
+        _ => return 3i32,
+    }
+    var app = SilverApp.new_wgpu_fallback(config(), demo_controls.theme().with_colors(demo_controls.scheme(.accent = .custom(0xBEB0A9u32))))! {
+        _ => return 4i32,
+    }
+    let images = load_buttons(app.ref, path)! {
+        _ => {
+            std.fmt.eprintln("Cannot load SVG icon: {}", path)! {
+                _ => return 5i32,
+            }
+            return 5i32;
+        },
+    }
+    var session = DesktopSession<Screen>.new(win, app, Screen.new(Dashboard { icons: images }));
+    if backend is selected? do {
+        session.use_renderer(selected);
+    }
+    session.enable_navigation();
+    session.profile_renderer(trace);
+    session.run()
+}
+
+test portrait_controls {
+    let theme = demo_controls.theme();
+    var app = SilverApp.new_wgpu_fallback(config(), theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let images = load_buttons(app.ref, "")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var dashboard = Dashboard { icons: images }
+    var scope = Scope.new();
+    for i in 0usize..3usize {
+        dashboard.apply(.panel(i), 0.0f32, scope.ref);
+        let view = dashboard.compose(scope.ref)# {
+            theme_ctx() => theme,
+        }
+        let root = scope.mount(dashboard.ref, view)# {
+            theme_ctx() => theme,
+        }
+        let _ = app.render_tree(root, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let tag = app.hit_test_tag(Vec2.new(312.0f32, 536.0f32)).unwrap();
+        let .adjust(0usize) = scope.message(tag).unwrap() else { builtin.control.runtime_abort(); }
+        dashboard.apply(.adjust(0usize), 0.855f32, scope.ref);
+        assert(dashboard.goals[0usize].* == 855u32);
+        dashboard.apply(.preset(true), 0.0f32, scope.ref);
+        assert(dashboard.goals[0usize].* == 720u32);
+        dashboard.apply(.reset, 0.0f32, scope.ref);
+        assert(dashboard.goals[0usize].* == 537u32);
+    }
+}

@@ -1,12 +1,3 @@
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-typealias Type = .Type'builtin;
 typealias Callback = fn(comptime T: Type, value: T) -> bool;
 
 fn selected(comptime T: Type, value: T) -> bool where answer: bool {

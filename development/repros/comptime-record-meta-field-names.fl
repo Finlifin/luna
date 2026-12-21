@@ -1,5 +1,5 @@
 struct Fields {
-    Closure: .Type'builtin,
+    Closure: Type,
     value: bool,
 }
 

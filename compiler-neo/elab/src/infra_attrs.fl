@@ -57,7 +57,7 @@ impl MergedObject {
         self.types.push(ty);
     }
 
-    fn apply(*self, fc: *Fcu<>, value: TermId) -> !ElabErr void {
+    fn apply(*self, fc: *Fcu, value: TermId) -> !ElabErr void {
         let pool = fc.pool;
         return error ElabErr.InvalidType while pool.tag_of(value) != RawTermTag.val_record;
         let count = pool.extra_word(value, 0usize).ok_or(ElabErr.InvalidType)!.as(usize);
@@ -72,7 +72,7 @@ impl MergedObject {
         }
     }
 
-    fn freeze(*self, fc: *Fcu<>) -> TermId {
+    fn freeze(*self, fc: *Fcu) -> TermId {
         self.words.set(0usize, self.types.len().as(u32));
         for i in 0usize..self.types.len() {
             self.words.push(self.types.get(i).unwrap());
@@ -111,7 +111,7 @@ fn merged(pt: *PerThread<fc>, input: UnitInput, target: Target) -> !ElabErr Term
     pt.observe(Observation.new(.src_header_hash, decl.raw_u32().as(u64), owner.header_hash));
     return result.ref.freeze(fc) while owner.attrs.is_empty() and owner.configs.is_empty();
 
-    var unit = UnitElab<>.new(decl);
+    var unit = UnitElab.new(decl);
     var previous = input.attribute_stack;
     while previous is node? do {
         return error ElabErr.ComptimeFailed while node.declaration.* == decl
@@ -172,7 +172,7 @@ fn merged(pt: *PerThread<fc>, input: UnitInput, target: Target) -> !ElabErr Term
 -- Query only the declarations reachable from a prefix. This does not
 -- select callbacks: a referenced constructor may return a different
 -- Object, and outer prefixes may override any of its fields.
-fn may_configure_pipeline(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> bool {
+fn may_configure_pipeline(fc: *Fcu, input: UnitInput, decl: DeclId) -> bool {
     let owner? = input.owner(decl) else { return false; }
     return false while owner.attrs.is_empty() and owner.configs.is_empty();
     let marker = fc.strings.lookup("__flurry_pipeline");
@@ -294,7 +294,7 @@ fn tag(input: UnitInput, id: HirNodeId) -> ?HirExprTag {
     input.hir.expr_tag(e)
 }
 
-fn constructor(fc: *Fcu<>, input: UnitInput, pkg: PackageId, id: HirNodeId) -> ?DeclId {
+fn constructor(fc: *Fcu, input: UnitInput, pkg: PackageId, id: HirNodeId) -> ?DeclId {
     if input.resolved(id) is d? do {
         let source = input.for_decl(d)?;
         return d while source.hir.pkg.* == pkg;
@@ -480,7 +480,7 @@ fn read(b: *Binder) -> !ElabErr Attributes {
 }
 
 test rooted_attribute_data_selects_packing_and_call_mode {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -510,7 +510,7 @@ test rooted_attribute_data_selects_packing_and_call_mode {
 }
 
 test attribute_conflicts_and_foreign_bindings_are_distinct {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -528,7 +528,7 @@ test attribute_conflicts_and_foreign_bindings_are_distinct {
 }
 
 test c_aggregate_abi_preserves_distinct_struct_and_union_layouts {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -569,7 +569,7 @@ test c_aggregate_abi_preserves_distinct_struct_and_union_layouts {
 }
 
 test merged_attributes_use_source_order_dynamic_type_and_decl_targets {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -644,7 +644,7 @@ test attribute_views_reject_runtime_and_recursive_evaluation {
     let quoted =
         expr_tests.program("struct S {} comptime fn bad() -> <|-Object> { '(S'attribute) }", code.ref);
     std.panic.assert(quoted matches error ElabErr.InvalidExpression);
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file = expr_tests.frontend("struct Loop { .recursive Loop'attribute, }", fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     var pt = PerThread<fc.ref>.new(0u8);
@@ -655,7 +655,7 @@ test attribute_views_reject_runtime_and_recursive_evaluation {
 }
 
 test attribute_instances_use_the_original_normal_form_head {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -693,7 +693,7 @@ test attribute_instances_use_the_original_normal_form_head {
 }
 
 test pipeline_callbacks_are_values_in_the_merged_attribute_object {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(

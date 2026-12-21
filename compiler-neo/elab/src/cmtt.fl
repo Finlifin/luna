@@ -17,9 +17,15 @@ fn contextual_type(binder: *Binder, id: HirNodeId, kind: HirExprTag) -> !ElabErr
     let pattern_code = kind == .ctx_pat_ty;
     let at = pattern_code.select(0usize, count - 1usize);
     let value = binder.resolve(binder.child(id, at)!)!;
+    let mods = hir.node(id).unwrap().flags'bitvec.as(luna_base.FnModifiers);
     var words = Vec<u32>.new();
     words.push(value.raw_u32());
-    words.push(count.as(u32) - 1u32);
+    let count_word = if not pattern_code and mods.is_unsafe {
+        builtin.math.bit_or(count.as(u32) - 1u32, luna_pool.CODE_EXPR_UNSAFE_BIT)
+    } else {
+        count.as(u32) - 1u32
+    }
+    words.push(count_word);
     for i in 0usize..count {
         continue while i == at;
         let source = binder.child(id, i)!;
@@ -47,6 +53,7 @@ struct QuoteScope {
     start: usize,
     end: usize,
     captures: usize,
+    outer_unsafe: ?usize,
 }
 
 derive Copy, Clone for QuoteScope;
@@ -68,6 +75,364 @@ impl QuoteCaptures {
         }
         self.locals.push(slot);
     }
+}
+
+fn push_extra_exprs(
+    body: *luna_body_ir.BodyIr,
+    slice: luna_base.ExtraSlice,
+    stride: usize,
+    offset: usize,
+    work: *Vec<ExprId>,
+) {
+    let words = body.extra_slice();
+    var p = slice.start_usize();
+    while p + offset < slice.end_usize() {
+        let raw = words[p + offset].*;
+        if raw != u32.MAX {
+            if ExprId.new(raw) is eid? do {
+                if eid.index() < body.expr_count() {
+                    work.push(eid);
+                }
+            }
+        }
+        p += stride;
+    }
+}
+
+fn push_match_plan_exprs(
+    body: *luna_body_ir.BodyIr,
+    plan_idx: luna_body_ir.MatchPlanIdx,
+    work: *Vec<ExprId>,
+) {
+    let plans = body.match_plans_slice();
+    return while plan_idx.index() >= plans.len();
+    let plan = plans[plan_idx.index()].*;
+    let arms = body.arms_slice();
+    for i in plan.arms.start_usize()..plan.arms.end_usize() {
+        continue while i >= arms.len();
+        let arm = arms[i].*;
+        work.push(arm.body);
+        if arm.guard is g? do {
+            work.push(g);
+        }
+    }
+}
+
+fn fragment_contains_unsafe(
+    pool: *luna_pool.SemanticPool,
+    body: *luna_body_ir.BodyIr,
+    root: ExprId,
+) -> bool {
+    let n = body.expr_count();
+    return false while root.index() >= n;
+    var visited = Vec<bool>.new();
+    for _ in 0usize..n {
+        visited.push(false);
+    }
+    var work = Vec<ExprId>.new();
+    work.push(root);
+    let ops = body.ops_slice();
+    let words = body.extra_slice();
+    while work.pop() is eid? do {
+        let idx = eid.index();
+        continue while idx >= n or visited.get(idx).unwrap_or(true);
+        visited.set(idx, true);
+        let op = ops[idx].*;
+        return true while op == RawOp.unsafe_scope or op == RawOp.intrinsic_op;
+
+        -- Never walk into a nested quote body; its safety belongs to that quote.
+        continue while op == RawOp.quote_expr;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: eid }
+        if view is .splice(s) do {
+            -- Check the spliced code type without walking into the meta-stage generator `s.code`.
+            if body.ty_of(s.code) is cty? do {
+                return true while pool.code_expr_is_unsafe(cty.core);
+            }
+            continue;
+        }
+        view match {
+            .constant(.present(child))
+            or .capture(.store { capture: _, value: child })
+            or .residual(child)
+            or .take_view(child) => work.push(child),
+
+            .local_write(
+                w,
+            ) =>
+                w match {
+                    .bind { local: _, value }
+                    or .assign { local: _, value }
+                    or .place { local: _, fields: _, value } => work.push(value),
+                    .pattern { pattern: _, value, guard, otherwise } => {
+                        work.push(value);
+                        if guard is g? do {
+                            work.push(g);
+                        }
+                        if otherwise is o? do {
+                            work.push(o);
+                        }
+                    },
+                },
+
+            .control_flow(
+                flow,
+            ) =>
+                flow match {
+                    .block { op: _, statements, result } => {
+                        push_extra_exprs(body, statements, 1usize, 0usize, work.ref);
+                        if result is r? do {
+                            work.push(r);
+                        }
+                    },
+                    .branch { condition, yes, no } => {
+                        work.push(condition);
+                        work.push(yes);
+                        if no is o? do {
+                            work.push(o);
+                        }
+                    },
+                    .select_arm { scrutinee, plan, arms: _ } => {
+                        work.push(scrutinee);
+                        push_match_plan_exprs(body, plan, work.ref);
+                    },
+                    .cycle { label: _, body: b } => work.push(b),
+                    .leave { label: _, value } or .ret(value) => {
+                        if value is v? do {
+                            work.push(v);
+                        }
+                    },
+                    .scope { op: _, child } => work.push(child),
+                    .repeat(_) => {},
+                },
+
+            .call_witness(w) => {
+                if w.actuals() is actuals? do {
+                    if w.indexed {
+                        push_extra_exprs(body, actuals, 2usize, 1usize, work.ref);
+                    } else {
+                        push_extra_exprs(body, actuals, 1usize, 0usize, work.ref);
+                    }
+                }
+                push_extra_exprs(body, w.environments, 1usize, 0usize, work.ref);
+            },
+
+            .call(
+                c,
+            ) =>
+                c match {
+                    .simple { callee, arguments } => {
+                        work.push(callee);
+                        push_extra_exprs(body, arguments, 1usize, 0usize, work.ref);
+                    },
+                    .general { callee, arguments, environments, bindings: _ } => {
+                        work.push(callee);
+                        push_extra_exprs(body, arguments, 2usize, 1usize, work.ref);
+                        push_extra_exprs(body, environments, 1usize, 0usize, work.ref);
+                    },
+                    .dyn_cast { value, env_args, ... } => {
+                        work.push(value);
+                        push_extra_exprs(body, env_args, 1usize, 0usize, work.ref);
+                    },
+                    .dyn_call { receiver, arguments, ... } => {
+                        work.push(receiver);
+                        push_extra_exprs(body, arguments, 2usize, 1usize, work.ref);
+                    },
+                    .comptime_call { statements, arguments, ... } => {
+                        push_extra_exprs(body, statements, 1usize, 0usize, work.ref);
+                        push_extra_exprs(body, arguments, 1usize, 0usize, work.ref);
+                    },
+                    _ => {},
+                },
+
+            .error_op(
+                e,
+            ) =>
+                e match {
+                    .convert { conversion: _, value } or .propagate(value) => work.push(value),
+                    .handle { value, pre: _, before, post: _, after, handlers } => {
+                        work.push(value);
+                        if before is b? do {
+                            work.push(b);
+                        }
+                        if after is a? do {
+                            work.push(a);
+                        }
+                        var off = handlers.start_usize() + 1usize;
+                        while off < handlers.end_usize() {
+                            if luna_body_ir.MatchPlanIdx.new(words[off].*) is pi? do {
+                                push_match_plan_exprs(body, pi, work.ref);
+                            }
+                            off += 2usize;
+                        }
+                    },
+                },
+
+            .effect_op(
+                e,
+            ) =>
+                e match {
+                    .resume_with(x)
+                    or .propagate(x)
+                    or .async_op(x)
+                    or .computation { body: x, effects: _ }
+                    or .run { computation: x, slots: _ } => work.push(x),
+                    .request {
+                        arguments,
+                        ...,
+                    } => push_extra_exprs(body, arguments, 1usize, 0usize, work.ref),
+                    .using_pool { computation, pool: p, acquire, release } => {
+                        work.push(p);
+                        work.push(acquire);
+                        work.push(release);
+                        work.push(computation);
+                    },
+                    .handle { computation, handlers, outer: _ } => {
+                        work.push(computation);
+                        var p = handlers.start_usize();
+                        while p + 7usize <= handlers.end_usize() {
+                            let count = words[p + 6usize].*.as(usize);
+                            p += 7usize;
+                            for _ in 0usize..count {
+                                break while p + 3usize > handlers.end_usize();
+                                if ExprId.new(words[p + 1usize].*) is g? do {
+                                    if g.index() < n {
+                                        work.push(g);
+                                    }
+                                }
+                                if ExprId.new(words[p + 2usize].*) is arm? do {
+                                    if arm.index() < n {
+                                        work.push(arm);
+                                    }
+                                }
+                                p += 3usize;
+                            }
+                        }
+                    },
+                },
+
+            .closure(c) => {
+                work.push(c.body);
+                push_extra_exprs(body, c.captures, 4usize, 3usize, work.ref);
+            },
+
+            .arithmetic(
+                a,
+            ) =>
+                a match {
+                    .unary { op: _, value }
+                    or .convert { conversion: _, value }
+                    or .slice_bits { op: _, value, start: _, end: _ }
+                    or .store_bits { value, ... }
+                    or .update_bits { value, ... } => work.push(value),
+                    .binary { op: _, left, right }
+                    or .write_pointer { pointer: left, value: right, selections: _ } => {
+                        work.push(left);
+                        work.push(right);
+                    },
+                    .window { value, start, end } => {
+                        work.push(value);
+                        work.push(start);
+                        work.push(end);
+                    },
+                },
+
+            .aggregate(
+                a,
+            ) =>
+                a match {
+                    .sequence { op: _, items }
+                    or .record { decl: _, fields: items }
+                    or .variant {
+                        decl: _,
+                        index: _,
+                        fields: items,
+                    } => push_extra_exprs(body, items, 1usize, 0usize, work.ref),
+                    .object { fields } => push_extra_exprs(body, fields, 2usize, 1usize, work.ref),
+                    .field { op: _, value, index: _ } or .named { value, name: _ } => work.push(value),
+                },
+
+            .memory(
+                m,
+            ) =>
+                m match {
+                    .unary { op: _, value }
+                    or .constant { decl: _, value }
+                    or .field { op: _, pointer: value, index: _ }
+                    or .store_field { local: _, field: _, value } => work.push(value),
+                    .write { pointer: left, value: right }
+                    or .index { value: left, index: right }
+                    or .store_index { local: _, index: left, value: right } => {
+                        work.push(left);
+                        work.push(right);
+                    },
+                    .address(_) => {},
+                },
+
+            .reflection(
+                r,
+            ) =>
+                r match {
+                    .query { op: _, selector: _, operand }
+                    or .unary { op: _, value: operand } => work.push(operand),
+                    .binary { op: _, left, right } => {
+                        work.push(left);
+                        work.push(right);
+                    },
+                    .projection { op: _, subject, variant, field } => {
+                        work.push(subject);
+                        work.push(variant);
+                        work.push(field);
+                    },
+                    .code_branch { condition, yes, no } => {
+                        work.push(condition);
+                        work.push(yes);
+                        work.push(no);
+                    },
+                    .entry { value, field, ty } => {
+                        work.push(value);
+                        work.push(field);
+                        work.push(ty);
+                    },
+                    _ => {},
+                },
+
+            .spec_op(
+                s,
+            ) =>
+                s match {
+                    .capability { value, required: _ }
+                    or .condition_check { role: _, condition: value }
+                    or .unary { kind: _, operand: value }
+                    or .nonescaping_args(value)
+                    or .returns_only(value)
+                    or .repeatable(value)
+                    or .reach_static(value) => work.push(value),
+                    .cell { target, range } => {
+                        work.push(target);
+                        if range is r? do {
+                            work.push(r);
+                        }
+                    },
+                    .union_views(items) => push_extra_exprs(body, items, 1usize, 0usize, work.ref),
+                    .atomic_effect { kind: _, view, target } => {
+                        if view is v? do {
+                            work.push(v);
+                        }
+                        if target is t? do {
+                            work.push(t);
+                        }
+                    },
+                    .binary { op: _, left, right } or .reach_subset { value: left, bound: right } => {
+                        work.push(left);
+                        work.push(right);
+                    },
+                    _ => {},
+                },
+
+            _ => {},
+        }
+    }
+    false
 }
 
 impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
@@ -138,7 +503,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         let text = std.fmt.format("{} `{}`", message, key);
-        var d = CompilerDiag<>.new(code, .error_sev, span, text.as_str());
+        var d = CompilerDiag.new(code, .error_sev, span, text.as_str());
         diagnostics
             .label(d.ref, self.input.*.span(fragment), "this fragment determines the context interface");
         diagnostics.help(d.ref, advice);
@@ -147,7 +512,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn substitutions(*self, n: HirNode, core: TermId) -> !ElabErr Vec<SymId> {
-        let count = fc.pool.extra_word(core, 1usize).unwrap().as(usize);
+        let count = fc.pool.code_port_count(core);
         var source = Vec<SymId>.new();
         for i in 0usize..count {
             source.push(self.port_name(core, i)!);
@@ -255,20 +620,24 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.quote_step.* = null;
         let holes = self.holes.*;
         let stage = self.staging.*;
+        let previous_unsafe = self.unsafe_scope.*;
         let scope = QuoteScope {
             start: self.scope_start.*,
             end: self.unit.*.slots.len(),
             captures: self.quote_captures.len(),
+            outer_unsafe: previous_unsafe,
         }
         self.quote_scope.* = scope;
         self.scope_start.* = scope.end;
         self.holes.* = 0u8;
         self.staging.* = false;
+        self.unsafe_scope.* = null;
         let result = self.quote_fragment(n, pattern, want, scope);
         self.quote_scope.* = outer;
         self.quote_step.* = previous_step;
         self.staging.* = stage;
         self.holes.* = holes;
+        self.unsafe_scope.* = previous_unsafe;
         self.scope_start.* = scope.start;
         self.unit.*.slots.truncate(scope.end);
         self.quote_captures.truncate(scope.captures);
@@ -352,6 +721,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             -- still needs an independently inferred runtime type.
             let gradual = target == ty(TermId.ty_any);
             let value = self.check(source, if gradual { null } else { target })!;
+            let frag_is_unsafe = fragment_contains_unsafe(fc.pool, self.unit.*.body.body, value);
             if gradual {
                 let actual = self.value_type(value);
                 let _ = self.runtime_port(actual.core)!;
@@ -362,9 +732,25 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     and not reflection_projections.deferred(self.unit.*.body.body, value);
             }
 
-            if want.is_none() {
+            if want is expected? do {
+                if frag_is_unsafe and not fc.pool.code_expr_is_unsafe(expected.core) {
+                    let exp_str = self.printer().format(expected);
+                    let fnd_str =
+                        self.printer().format(ty(fc.pool.code_expr_with_safety(expected.core, true)));
+                    let msg =
+                        std
+                            .fmt
+                            .format(
+                                "type mismatch: expected safe code type `{}`, found `unsafe` code type `{}`",
+                                exp_str.as_str(),
+                                fnd_str.as_str(),
+                            );
+                    return error self.reject(ElabErr.TypeMismatch, diag_codes.E2202, msg.as_str());
+                }
+            } else {
                 let t = self.runtime_port(self.value_type(value).core)!;
-                let data = [t.core.raw_u32(), 0u32];
+                let count_word = if frag_is_unsafe { luna_pool.CODE_EXPR_UNSAFE_BIT } else { 0u32 }
+                let data = [t.core.raw_u32(), count_word];
                 context = ty(fc.pool.intern(tag, 0u32, data.as_slice()));
             }
 
@@ -405,9 +791,12 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             runtime.push(slots.get(i).unwrap());
         }
         slots.truncate(scope.end);
+        let inner_unsafe = self.unsafe_scope.*;
         self.scope_start.* = scope.start;
         self.quote_scope.* = null;
+        self.unsafe_scope.* = scope.outer_unsafe;
         let checked = self.check(at, null);
+        self.unsafe_scope.* = inner_unsafe;
         self.quote_scope.* = scope;
         self.scope_start.* = start;
         slots.truncate(scope.end);
@@ -480,6 +869,16 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let code = checked!;
         let t = self.value_type(code);
         return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.contextual_code;
+        if fc.pool.code_expr_is_unsafe(t.core) and not self.unsafe_access() {
+            return error self
+                .reject(
+                    ElabErr.InvalidExpression,
+                    diag_codes.E2262,
+                    "splicing `unsafe` code fragment requires an `unsafe` block or function",
+                    .at = self.input.*.span(site),
+                    .hint = "verify the fragment's safety requirements and splice inside an `unsafe` block",
+                );
+        }
 
         let ports = self.substitutions(n, t.core)!;
         var actuals = Vec<CodePort>.new();
@@ -521,7 +920,9 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             for i in 0usize..self.fragments.len() {
                 let item = self.fragments.get_ref(i).unwrap();
                 continue while item.local.* != slot;
-                return error ElabErr.TypeMismatch while item.proof.ty.* != t.core;
+                return error ElabErr.TypeMismatch while not fc
+                    .pool
+                    .code_expr_assignable(item.proof.ty.*, t.core);
                 self.unit.*.body.rollback(mark);
                 let frozen = self.fragments.get_ref(i).unwrap();
                 return expr_stage
@@ -536,7 +937,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         var proof = self.generator(n, code, mark)!;
-        return error ElabErr.TypeMismatch while proof.ty != t.core;
+        return error ElabErr.TypeMismatch while not fc.pool.code_expr_assignable(proof.ty, t.core);
         if expr_stage.reads_owner(proof.ref, self.unit.*.owner.*) {
             let frozen = self.materialize_fragment(n, proof.ref)!;
             self.unit.*.body.rollback(mark);
@@ -955,4 +1356,122 @@ test generators_rehydrate_outer_comptime_bindings_without_copying_runtime_slots 
                 )
                 matches error _,
         );
+}
+
+test unsafe_code_quote_types_enforce_safety_and_widening {
+    var diag = 0u16;
+
+    -- Unsafe quote spliced inside an unsafe block succeeds.
+    let ok = expr_tests
+        .program(
+            "comptime fn emit() -> unsafe <x: u32 |- u32> { '(unsafe { x + 1u32 }) } "
+            "fn run(arg: u32) -> u32 { unsafe { ~[x = arg]<emit()> } }",
+            diag.ref,
+        )! {
+        _ => std.panic.panic("unsafe_quote: ok failed"),
+    }
+    std.panic.assert(not expr_tests.contains(ok.ref, RawOp.splice_expr));
+    std.panic.assert(expr_tests.contains(ok.ref, RawOp.unsafe_scope));
+
+    -- Safe fragment widens to unsafe code type; unsafe loop accumulation works (gradual Any).
+    let loop_ok = expr_tests
+        .program(
+            "fn run(arg: u32) -> u32 { "
+            "const code: unsafe <x: u32 |- Type.vars.Any> = do { "
+            "var acc: unsafe <x: u32 |- Type.vars.Any> = '(unsafe { x }); "
+            "let prev: unsafe <x: u32 |- Type.vars.Any> = acc; "
+            "acc = '(unsafe { ~[x = x]<prev> }); acc }; "
+            "unsafe { ~[x = arg]<code> } }",
+            diag.ref,
+        )! {
+        _ => std.panic.panic("unsafe_quote: loop_ok failed"),
+    }
+    std.panic.assert(not expr_tests.contains(loop_ok.ref, RawOp.splice_expr));
+    std.panic.assert(expr_tests.contains(loop_ok.ref, RawOp.unsafe_scope));
+
+    let widened = expr_tests
+        .program(
+            "comptime fn emit() -> unsafe <x: u32 |- u32> { "
+            "let safe_c: <x: u32 |- u32> = '(x + 1u32); safe_c } "
+            "fn run(arg: u32) -> u32 { unsafe { ~[x = arg]<emit()> } }",
+            diag.ref,
+        )! {
+        _ => std.panic.panic("unsafe_quote: widened failed"),
+    }
+    std.panic.assert(not expr_tests.contains(widened.ref, RawOp.splice_expr));
+
+    -- Unsafe quote cannot satisfy a safe code type (E2202).
+    diag = 0u16;
+    let bad_quote =
+        expr_tests
+            .program(
+                "comptime fn emit() -> <|- u32> { '(unsafe { 42u32 }) } fn run() -> u32 { ~<emit()> }",
+                diag.ref,
+            );
+    if not bad_quote.is_err() or diag != diag_codes.E2202.number {
+        std.panic.panic("unsafe_quote: bad_quote failed");
+    }
+
+    -- Unsafe code value cannot narrow to a safe code type (E2202).
+    diag = 0u16;
+    let bad_narrow =
+        expr_tests
+            .program(
+                "comptime fn emit() -> <|- u32> { let u: unsafe <|- u32> = '(unsafe { 42u32 }); u } "
+                "fn run() -> u32 { ~<emit()> }",
+                diag.ref,
+            );
+    if not bad_narrow.is_err() or diag != diag_codes.E2202.number {
+        std.panic.panic("unsafe_quote: bad_narrow failed");
+    }
+
+    -- Splicing an unsafe code value outside an unsafe block or function fails (E2262).
+    diag = 0u16;
+    let bad_splice =
+        expr_tests
+            .program(
+                "comptime fn emit() -> unsafe <|- u32> { '(unsafe { 42u32 }) } "
+                "fn run() -> u32 { ~<emit()> }",
+                diag.ref,
+            );
+    if not bad_splice.is_err() or diag != diag_codes.E2262.number {
+        std.panic.panic("unsafe_quote: bad_splice failed");
+    }
+
+    -- Quoted `unsafe` block must NOT leak into meta-stage splice_input (E2262).
+    diag = 0u16;
+    let leak_blocked =
+        expr_tests
+            .program(
+                "comptime fn emit(f: unsafe fn() -> <|- u32>) -> unsafe <|- u32> { "
+                "'(unsafe { ~<f()> }) }",
+                diag.ref,
+            );
+    if not leak_blocked.is_err() or diag != diag_codes.E2262.number {
+        std.panic.panic("unsafe_quote: leak_blocked failed");
+    }
+
+    -- Outer `unsafe` authorizes meta-stage splice_input without tainting the safe runtime quote.
+    diag = 0u16;
+    let meta_unsafe_safe_quote = expr_tests
+        .program(
+            "comptime fn emit(f: unsafe fn() -> <|- u32>) -> <|- u32> { "
+            "unsafe { '(~<f()>) } }",
+            diag.ref,
+        )! {
+        _ => std.panic.panic("unsafe_quote: meta_unsafe_safe_quote failed"),
+    }
+    std.panic.assert(expr_tests.contains(meta_unsafe_safe_quote.ref, RawOp.quote_expr));
+
+    -- Meta-stage `unsafe { ... }` inside splice_input must NOT taint a safe runtime quote.
+    diag = 0u16;
+    let inline_meta_unsafe = expr_tests
+        .program(
+            "comptime fn emit(f: unsafe fn() -> <|- u32>) -> <|- u32> { "
+            "'(~<unsafe { f() }>) }",
+            diag.ref,
+        )! {
+        _ => std.panic.panic("unsafe_quote: inline_meta_unsafe failed"),
+    }
+    std.panic.assert(expr_tests.contains(inline_meta_unsafe.ref, RawOp.quote_expr));
 }

@@ -13,7 +13,7 @@ use tests.read_tokens;
 use token.{TokenId, TokenKind}
 use trivia.{TriviaKind, TriviaPiece}
 
-fn append_pieces(out: *String<>, source: str, pieces: Slice<TriviaPiece>) {
+fn append_pieces(out: *String, source: str, pieces: Slice<TriviaPiece>) {
     for i in 0usize..pieces.len() {
         let piece = pieces[i].*;
         std.panic.assert_eq(out.len(), piece.start.as(usize));
@@ -30,7 +30,7 @@ where
     quote alloc: lift *A,
 {
     let source = map.text(file).unwrap();
-    var out = String<>.new();
+    var out = String.new();
     for i in 0usize..tokens.len() {
         let id = TokenId.new(i.as(u32)).unwrap();
         append_pieces(out.ref, source, tokens.leading_trivia(id));
@@ -61,12 +61,12 @@ where
 test bom_and_lossless_trivia_with_arena {
     let source =
         "\x{FEFF}--- doc\r\n--% .skip\n{- outer {- inner -} -} 你好\t -- inline\n  π\x{301} -- eof\n";
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("trivia.fl", source)! {
         _ => std.panic.panic("source"),
     }
-    var arena = ArenaAllocator<>.new();
-    var strings = StringPool<.A = ArenaAllocator<>, .allocator = arena.ref>.new()! {
+    var arena = ArenaAllocator.new();
+    var strings = StringPool<.A = ArenaAllocator, .allocator = arena.ref>.new()! {
         _ => std.panic.panic("pool"),
     }
     let tokens = with_arena<map.ref, file>(strings.ref)! {
@@ -92,11 +92,11 @@ test bom_and_lossless_trivia_with_arena {
 }
 
 fn check_file(path: str) {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.load(path)! {
         _ => std.panic.panic("load sample"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let tokens = read_tokens<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
@@ -115,7 +115,7 @@ struct Observed {
 }
 
 fn collect(
-    strings: *StringPool<>,
+    strings: *StringPool,
     diags: *Vec<Observed>,
     .limit: usize = 32usize,
 ) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
@@ -126,11 +126,11 @@ fn collect(
 
 test errors_continue_to_eof {
     let source = "0B1 0xAb 0b2 12_ 1e6 \"\\q\" '' 'ab' 🐟 a ++++++ b; {- missing";
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("bad.fl", source)! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var diags = Vec<Observed>.new();
     let tokens = collect<map.ref, file>(strings.ref, diags.ref)! {
         _ => std.panic.panic("lex"),
@@ -154,11 +154,11 @@ test errors_continue_to_eof {
 
 test interpolation_depth_budget {
     let source = "\"\${\"\${x}\"}\"";
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("depth.fl", source)! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var diags = Vec<Observed>.new();
     std
         .panic
@@ -176,11 +176,11 @@ test interpolation_depth_budget {
 test recover_to_the_quote_or_physical_line_end {
     let source =
         "a ->>>>> b;\n'12' '\\nab' 'a ' '123\n\"hello \\\nlet next = 42;\n\"bad \\q\\\r\nlet last = 5;";
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("recovery.fl", source)! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var diags = Vec<Observed>.new();
     let tokens = collect<map.ref, file>(strings.ref, diags.ref)! {
         _ => std.panic.panic("lex"),
@@ -199,12 +199,12 @@ test recover_to_the_quote_or_physical_line_end {
 }
 
 test unterminated_interpolated_string_points_back_to_opening_quote {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("quotes.fl", "const x = \"世界 \$name\nconst next = 1;")! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
-    var diags = Vec<luna_base.CompilerDiag<>>.new();
+    var strings = StringPool.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
     let result = tokenize_file<map.ref, file>(strings.ref)# {
         emit_diag(d) => save_diag(diags.ref, d),
     }
@@ -221,7 +221,7 @@ test unterminated_interpolated_string_points_back_to_opening_quote {
     std.panic.assert(strings.lookup("next").is_some());
 }
 
-fn save_diag(diags: *Vec<luna_base.CompilerDiag<>>, d: luna_base.CompilerDiag<>) {
+fn save_diag(diags: *Vec<luna_base.CompilerDiag>, d: luna_base.CompilerDiag) {
     diags.push(d);
 }
 
@@ -229,9 +229,9 @@ test raw_macro_arguments_are_lossless_before_string_lexing {
     let source =
         "@use builtin.str.raw as literal; @use builtin.str.*; const a = @literal { \" { 中文 } -- }; "
         "const b = @raw_aligned { \" }; const c = @builtin.str.raw { \" };";
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("raw.fl", source);
-    var symbols = StringPool<>.new();
+    var symbols = StringPool.new();
     let tokens = read_tokens<map.ref, file>(symbols.ref).unwrap();
     roundtrip(tokens.ref);
     var count = 0usize;

@@ -64,7 +64,7 @@ where
 {
     pure fn new() -> Self = Self { leaves: Vec<Rc<Leaf<T>, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(), count: 0usize }
     fn len(*self) -> usize = self.leaves.len();
-    fn page(*self, i: usize) -> *Leaf<T> = self.leaves[i].as_ptr();
+    fn page(*self, i: usize) -> *Leaf<T> = unsafe { self.leaves[i].as_ptr() };
 
     fn shares(*self, i: usize, other: *Self, j: usize) -> bool {
         return false while i >= self.len() or j >= other.len();

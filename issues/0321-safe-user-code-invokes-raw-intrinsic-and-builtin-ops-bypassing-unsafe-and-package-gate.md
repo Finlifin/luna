@@ -1,7 +1,7 @@
 # Issue 0321: 100%-Safe User Code Can Directly Call Raw `'intrinsic` and `'builtin` Operations (`target.Memory.raw_read'intrinsic`, `ptr_write'intrinsic`, `zeroed'intrinsic`) Without `unsafe` or Builtin-Package Restriction
 
 - **Severity**: **Sev-0** (Total bypass of Flurry's `unsafe` boundary, `let` immutability, memory safety, `Linear` resource invariants, and builtin-package encapsulation in 100% safe user code with zero `unsafe` and zero imports)
-- **Status**: `Open` (live-verified on `luna-current` / `luna-s1-perf2` built from `dev@c0029b89`)
+- **Status**: Resolved on `swarm/fix-elab` (enforced `unsafe` gate and explicit `.as(T)` output-type rule on `'intrinsic` calls, and restricted direct `.op'builtin(...)` calls to builtin packages)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:13012-13077` (`elaborate_call_expr` for `OwnedExprKind::TakeIntrinsic` and `OwnedExprKind::Builtin`: zero builtin-package check, zero `unsafe` check, zero argument/signature check, and unchecked `res_ty = expected.unwrap_or(ANY_TYPE)`)
 

@@ -1,18 +1,8 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 typealias Flag = bool;
 
 pure comptime fn Config<value: Tuple<Int, Flag>> -> Type {
-    .u8'builtin
+    u8
 }
 
 pure comptime fn Tagged<T: Type, value: T> -> Type {
@@ -51,7 +41,7 @@ comptime fn Nested(ty: Type) -> Type {
 }
 
 comptime fn Types(ty: Type) -> Type {
-    Tagged<ty, (.u8'builtin, true)>
+    Tagged<ty, (u8, true)>
 }
 
 comptime fn Ordered(ty: Type) -> Type {
@@ -77,7 +67,7 @@ fn same(value: First) -> Second {
     value
 }
 
-typealias ByteConfig = Typed(Tuple<.u8'builtin, Flag>);
-typealias PartialConfig = Partial(.u8'builtin);
-typealias NestedConfig = Nested(Tuple<Tuple<.u8'builtin, Flag>, ""'type>);
+typealias ByteConfig = Typed(Tuple<u8, Flag>);
+typealias PartialConfig = Partial(u8);
+typealias NestedConfig = Nested(Tuple<Tuple<u8, Flag>, ""'type>);
 typealias TypeConfig = Types(Tuple<Type, Flag>);

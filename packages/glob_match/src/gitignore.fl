@@ -48,7 +48,7 @@ where
 
 fn strip_leading_slash_or_dot_slash(path: str) -> &path str {
     let len = path.len();
-    let ptr = path.ptr();
+    let ptr = unsafe { path.ptr() };
     var start: usize = 0;
     if len >= 2 and unsafe { read_byte_ptr(ptr, 0) } == 46 and unsafe { read_byte_ptr(ptr, 1) } == 47 {
         start = 2;
@@ -115,7 +115,7 @@ where
                 and kill(.heap)
                 and system(),
     {
-        let ptr = raw_line.ptr();
+        let ptr = unsafe { raw_line.ptr() };
         let end = trim_gitignore_line_end(ptr, raw_line.len());
         if end == 0 {
             return false;
@@ -207,7 +207,7 @@ where
 
     fn parse_raw(content: str) -> ![AllocErr, GlobErr] Self {
         var set = RuleSet<.A = A, .allocator = alloc>.new();
-        let ptr = content.ptr();
+        let ptr = unsafe { content.ptr() };
         let len = content.len();
         var line_start: usize = 0;
         while line_start <= len {

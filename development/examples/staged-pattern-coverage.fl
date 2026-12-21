@@ -1,14 +1,5 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Bits = .BitVec'builtin<2>;
-typealias Byte = .i8'builtin;
+typealias Bits = BitVec<2>;
+typealias Byte = i8;
 
 comptime fn bit_partition(value: T) -> bool
 where

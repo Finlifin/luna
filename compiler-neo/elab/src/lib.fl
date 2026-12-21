@@ -35,6 +35,7 @@ use infra_tests;
 use tests;
 pub use infra_eval.{elaborate_const_val, eval_frozen}
 use infra_host_tests;
+use soundness_wave_tests;
 pub use literals.prepare_literals;
 pub use sigs.{SourceNames, initializer_reference, reference}
 use binder_tests;

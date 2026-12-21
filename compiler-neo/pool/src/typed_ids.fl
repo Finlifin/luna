@@ -33,9 +33,9 @@ pub typealias EffectRowId = TermHandle<EffectDomain>;
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for TermHandle<Domain> where Domain;
 
-impl Send for TermHandle<Domain> where Domain {}
+unsafe impl Send for TermHandle<Domain> where Domain {}
 
-impl Sync for TermHandle<Domain> where Domain {}
+unsafe impl Sync for TermHandle<Domain> where Domain {}
 
 impl TermHandle<Domain> where Domain {
     pub pure fn term(self) -> TermId = self.raw;
@@ -78,7 +78,7 @@ impl TermHandle<EffectDomain> {
 }
 
 test handle_domains_are_checked_and_preserve_niches {
-    var p = SemanticPool<>.new();
+    var p = SemanticPool.new();
     std.panic.assert_eq(Type.size_of(?TypeId), 4usize);
     std.panic.assert_eq(Type.size_of(?ValId), 4usize);
     std.panic.assert_eq(Type.size_of(?ErrorRowId), 4usize);

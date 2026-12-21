@@ -1,15 +1,6 @@
--- Build with --build run --copy-protocol Duplicate --drop-protocol Retire.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 struct Token {}
 
-impl Retire for Token {
+impl Drop for Token {
     fn drop(*self) {}
 }
 

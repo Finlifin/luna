@@ -24,7 +24,7 @@ fn path_present(path: str) -> !DriverErr bool {
     true
 }
 
-fn create(path: str, text: *String<>) -> !DriverErr void {
+fn create(path: str, text: *String) -> !DriverErr void {
     var file = std
         .fs
         .File
@@ -39,14 +39,14 @@ fn create(path: str, text: *String<>) -> !DriverErr void {
     }
 }
 
-fn manifest_template(name: str, opts: PackageOptions) -> String<> {
+fn manifest_template(name: str, opts: PackageOptions) -> String {
     if opts.kind == .umbrella {
-        var src = String<>.from_str("pub const UMBRELLA = {\n    name: ");
+        var src = String.from_str("pub const UMBRELLA = {\n    name: ");
         quoted(src.ref, name);
         src.push_str(",\n    members: [],\n    exclude: [],\n    dependencies: {},\n}\n");
         return src;
     }
-    var out = String<>.from_str("pub const PACKAGE = {\n    namespace: ");
+    var out = String.from_str("pub const PACKAGE = {\n    namespace: ");
     quoted(out.ref, opts.namespace);
     out.push_str(",\n    name: ");
     quoted(out.ref, name);
@@ -65,10 +65,10 @@ fn manifest_template(name: str, opts: PackageOptions) -> String<> {
     out
 }
 
-fn starter(name: str, bin: bool) -> String<> {
+fn starter(name: str, bin: bool) -> String {
     if bin {
         var out =
-            String<>.from_str("use std.prelude.*;\n\npub fn main() -> i32 {\n    println(\"Hello from ");
+            String.from_str("use std.prelude.*;\n\npub fn main() -> i32 {\n    println(\"Hello from ");
         out.push_str(name);
         out
             .push_str(
@@ -77,20 +77,20 @@ fn starter(name: str, bin: bool) -> String<> {
             );
         return out;
     }
-    String<>
+    String
         .from_str(
             "use builtin.u64;\n\npub pure fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n\n"
             "test add_works {\n    assumes add(2u64, 2u64) == 4u64;\n}\n",
         )
 }
 
-fn initialize(dir: str, opts: PackageOptions, exclusive: bool) -> !DriverErr String<> {
+fn initialize(dir: str, opts: PackageOptions, exclusive: bool) -> !DriverErr String {
     let present = path_present(dir)!;
     return error DriverErr.InvalidRequest while present and exclusive;
-    var name = String<>.from_str(opts.name);
+    var name = String.from_str(opts.name);
 
     if name.is_empty() {
-        let base = if present { canonical(dir)! } else { String<>.from_str(dir) }
+        let base = if present { canonical(dir)! } else { String.from_str(dir) }
         let raw = Path.new(base.as_str()).file_name().unwrap_or("flurry_pkg");
 
         for c in raw.chars() {
@@ -167,7 +167,7 @@ fn dependency(root: str, requested: str) -> !DriverErr Project {
     p
 }
 
-fn field(block: *String<>, name: str, value: str) {
+fn field(block: *String, name: str, value: str) {
     block.push_str("\n            ");
     block.push_str(name);
     block.push_str(": ");
@@ -176,9 +176,9 @@ fn field(block: *String<>, name: str, value: str) {
 }
 
 struct Addition {
-    alias: String<>,
-    body: String<>,
-    detail: String<>,
+    alias: String,
+    body: String,
+    detail: String,
 }
 
 impl Addition {
@@ -186,8 +186,8 @@ impl Addition {
         let requested = opts.dependency;
         return error DriverErr.InvalidRequest while requested.is_empty()
             or luna_resolve.is_implicit_prelude_sysroot_pkg(requested);
-        var alias = String<>.from_str(opts.alias);
-        var body = String<>.new();
+        var alias = String.from_str(opts.alias);
+        var body = String.new();
 
         if not opts.version.is_empty() {
             let _ = VersionReq.parse(opts.version)! {
@@ -205,7 +205,7 @@ impl Addition {
             }
 
             field(body.ref, "namespace", "lang.flurry");
-            return Self { alias: alias, body: body, detail: String<>.from_str("std (sysroot)") }
+            return Self { alias: alias, body: body, detail: String.from_str("std (sysroot)") }
         }
 
         let dep = dependency(root, requested)!;
@@ -292,7 +292,7 @@ fn insertion(t: *Tokens, section: str) -> ?Tuple<usize, bool> {
     null
 }
 
-fn splice(path: str, source: str, section: str, entry: *Addition, empty: bool) -> !DriverErr String<> {
+fn splice(path: str, source: str, section: str, entry: *Addition, empty: bool) -> !DriverErr String {
     let t = Tokens.scan(path, source)!;
     let (close, inside)? = insertion(t.ref, section) else { return error DriverErr.ManifestError; }
     return error DriverErr.ManifestError while not inside and not empty;
@@ -300,7 +300,7 @@ fn splice(path: str, source: str, section: str, entry: *Addition, empty: bool) -
     let at = t.words[close].start.*;
     let prev = close - 1usize;
     let end = t.words[prev].end.*;
-    var text = String<>.from_str(source.slice(0u64, end).unwrap());
+    var text = String.from_str(source.slice(0u64, end).unwrap());
 
     if not (t.word(prev) matches "{" or ",") {
         text.push_str(",");
@@ -333,7 +333,7 @@ fn splice(path: str, source: str, section: str, entry: *Addition, empty: bool) -
     text
 }
 
-fn add(path: str, opts: PackageOptions) -> !DriverErr String<> {
+fn add(path: str, opts: PackageOptions) -> !DriverErr String {
     let target = Project.load(path, false, "", true)!;
     return error DriverErr.InvalidRequest while target.graph.packages.is_empty();
     let idx = target.graph.primary_index;

@@ -14,7 +14,7 @@ pub pure comptime fn os_page_size() -> usize {
 }
 
 const WASM_HEAP_BYTES: usize = 262128usize;
-static wasm_heap_slot: ?Array<u8, 262144> = null;
+static var wasm_heap_slot: ?Array<u8, 262144> = null;
 static wasm_heap_cursor: AtomicU64 = static_atomic_u64(0u64);
 
 pub fn stdin_handle() -> i64 {

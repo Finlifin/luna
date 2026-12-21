@@ -1,7 +1,7 @@
 # Issue 0314: Comptime `eval_scalar_eq_val` & `val_structural_eq` Short-Circuit Handle Identity `left == right` to `true`, Making `NaN == NaN` Evaluate to `true` Inside Optionals and Tuples
 
 - **Severity**: Sev-1 (Silent comptime-vs-runtime semantic contradiction on IEEE-754 `NaN` equality inside `?f64`, `?f32`, tuples, structs, enums, and lists)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `luna-s1-upstream1` (`dev@6db02240`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/val_ops.rs:791-818` (`eval_scalar_eq_val` returns `Ok(ComptimeVal::TRUE)` when `left == right` for any arena handle other than bare `f64`/`f32`/`f16`/`bf16`)
   - `compiler/comptime_vm/src/val_ops.rs:896-898` (`val_structural_eq` likewise short-circuits `if left == right { return Ok(ComptimeVal::TRUE); }`)

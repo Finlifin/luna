@@ -1,17 +1,8 @@
--- luna host-closure-cleanup.fl --build run --copy-protocol Duplicate --drop-protocol Retire --output /tmp/flurry-closure-cleanup
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 struct Watch {
     target: *bool,
 }
 
-impl Retire for Watch {
+impl Drop for Watch {
     fn drop(*self) {
         self.target.*.* = not self.target.*.*;
     }

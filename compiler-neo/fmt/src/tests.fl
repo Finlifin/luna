@@ -37,7 +37,7 @@ test directives_commit_a_whole_line {
 
 use formatter.format_source;
 
-fn formatted(source: str) -> String<> {
+fn formatted(source: str) -> String {
     let cfg = FormatConfig.default_config();
     let output = format_source(source, cfg.ref)! {
         .ParseFailed => std.panic.panic("source rejected"),
@@ -138,10 +138,10 @@ test invalid_source_and_config {
 }
 
 test arena_and_unified_diff {
-    var arena = ArenaAllocator<>.new();
+    var arena = ArenaAllocator.new();
     let style = FormatConfig.default_config();
     let input = "fn f(){}\n";
-    let result = format_source<.A = ArenaAllocator<>, .allocator = arena.ref>(input, style.ref)! {
+    let result = format_source<.A = ArenaAllocator, .allocator = arena.ref>(input, style.ref)! {
         _ => std.panic.panic("arena layout"),
     }
     let diff = result.unified(input, "example.fl")! {
@@ -164,7 +164,7 @@ fn stage_zero(path: str) {
     let config = std.fs.read_to_string(style)! {
         _ => std.panic.panic("config"),
     }
-    let settings = FormatSettings<>.parse(config.as_str())! {
+    let settings = FormatSettings.parse(config.as_str())! {
         _ => std.panic.panic("settings"),
     }
     let output = format_source(source.as_str(), settings.ref.style)! {
@@ -475,4 +475,19 @@ test aligned_run_is_independent_of_the_preceding_comment {
         "    let a = 3;    -- second\n}\n";
     let code = formatted(source);
     std.panic.assert_eq(code.as_str(), source);
+}
+
+test unsafe_contextual_code_type_marks_angle_delimiter {
+    let spaced =
+        "comptime fn emit() -> unsafe < src: *u32 |- u32 > {\n"
+        "    const code: unsafe < src: *u32 |- u32 > = '(unsafe { src.* });\n"
+        "    code\n"
+        "}\n";
+    let unspaced =
+        "comptime fn emit() -> unsafe <src: *u32 |- u32> {\n"
+        "    const code: unsafe <src: *u32 |- u32> = '(unsafe { src.* });\n"
+        "    code\n"
+        "}\n";
+    std.panic.assert_eq(formatted(spaced).as_str(), spaced);
+    std.panic.assert_eq(formatted(unspaced).as_str(), unspaced);
 }

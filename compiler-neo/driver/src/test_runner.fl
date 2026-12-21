@@ -11,7 +11,7 @@ use std.prelude.*;
 use std.process.Command;
 use std.time.Instant;
 
-fn run(build: *Native, log: *String<>) -> !DriverErr i32 where quote fc: *Fcu {
+fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
     var passed = 0usize;
     var failed = 0usize;
     var filtered = 0usize;
@@ -42,7 +42,7 @@ fn run(build: *Native, log: *String<>) -> !DriverErr i32 where quote fc: *Fcu {
                     work.path.as_str(),
                     log,
                 )!;
-        var command = Command<>.new(path.as_str());
+        var command = Command.new(path.as_str());
         let then = Instant.now();
         let report = command.output()! {
             _ => return error DriverErr.IoFailed,
@@ -64,8 +64,8 @@ fn run(build: *Native, log: *String<>) -> !DriverErr i32 where quote fc: *Fcu {
                 std.fmt.format_into(log, "  exit code {}\n", linker.exit_code(report.status));
             }
 
-            log.push_str(String<>.from_utf8_lossy(report.stdout_bytes()).as_str());
-            log.push_str(String<>.from_utf8_lossy(report.stderr_bytes()).as_str());
+            log.push_str(String.from_utf8_lossy(report.stdout_bytes()).as_str());
+            log.push_str(String.from_utf8_lossy(report.stderr_bytes()).as_str());
         }
     }
 

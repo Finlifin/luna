@@ -1,0 +1,61 @@
+{-
+    Official pipeline augmentation attributes (`^attrs.pipeline.*`).
+    Each constructor wraps its reserved `__flurry_pipeline_*` key into a comptime
+    `Object` consumed by `luna_elab` and `luna_pipeline`.
+-}
+use bindings.{Object, Symbol, str, usize}
+
+{- Attach a posterior superoptimization rule package to the target atom or module closure. -}
+pub pure comptime fn with_rules(pkg: T) -> Object where T {
+    let attr = { __flurry_pipeline_with_rules: pkg }
+    attr
+}
+
+{- Inject a custom pass at a standard Typed Pass DAG anchor (`.after_iir`, `.before_inline`, etc.). -}
+pub pure comptime fn with_pass(anchor: Symbol, pass: T) -> Object where T {
+    let entry = { anchor: anchor, pass: pass }
+    let attr = { __flurry_pipeline_with_pass: entry }
+    attr
+}
+
+{- Attach an Exo 2 style user-space Cursor schedule library to a function or module. -}
+pub pure comptime fn schedule(cursor_fn: T) -> Object where T {
+    let attr = { __flurry_pipeline_schedule: cursor_fn }
+    attr
+}
+
+{- Override optimization profile (`.debug`, `.o1`, `.release_safe`, `.max_opt`, `.release_small`). -}
+pub pure comptime fn profile(mode: Symbol) -> Object {
+    let attr = { __flurry_pipeline_profile: mode }
+    attr
+}
+
+{- Select backend RA/scheduling tier (`.auto`, `.spl_dp`, `.bounded_unison`, `.ssa_chordal`). -}
+pub pure comptime fn joint_ra_sched(mode: Symbol) -> Object {
+    let attr = { __flurry_pipeline_joint_ra_sched: mode }
+    attr
+}
+
+{- Fork a function into target-feature multiversion variants with an automatic CPUID dispatch stub. -}
+pub pure comptime fn multiversion(targets: T) -> Object where T {
+    let attr = { __flurry_pipeline_multiversion: targets }
+    attr
+}
+
+{- Assign a `fn`, `static`, or `mod` atom to a named HydrationGraph `Merge` group. -}
+pub pure comptime fn hydrate_group(group: Symbol) -> Object {
+    let attr = { __flurry_pipeline_hydrate_group: group }
+    attr
+}
+
+{- Place a `fn` or `static` atom into an explicit target section (e.g. `".rodata.hot"`). -}
+pub pure comptime fn section(name: str) -> Object {
+    let attr = { __flurry_pipeline_section: name }
+    attr
+}
+
+{- Require minimum section alignment in bytes (power of two `<= 2^29`). -}
+pub pure comptime fn align_section(bytes: usize) -> Object {
+    let attr = { __flurry_pipeline_align_section: bytes }
+    attr
+}

@@ -2,7 +2,7 @@ use engine.DriverEngine;
 use requests.{SemanticRequest, SessionOptions}
 use std.prelude.*;
 
-fn overlay_path(stem: str) -> String<> {
+fn overlay_path(stem: str) -> String {
     std.fmt.format("/tmp/{}-{}.fl", stem, std.process.id())
 }
 
@@ -10,7 +10,7 @@ test resident_views_are_shared_by_check_format_and_dump_and_close_restores_disk 
     let path = overlay_path("luna-buffer");
     let original = "pub fn f() -> u32 { 9u32 }";
     std.fs.write_str(path.as_str(), original).unwrap();
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let req = SemanticRequest { path: path.as_str() }
     engine.set_overlay(req.path, "pub fn bad() -> u32 { false }").unwrap();
     let broken = engine.execute_semantic(.check_cmd, req).unwrap();
@@ -34,7 +34,7 @@ test resident_views_are_shared_by_check_format_and_dump_and_close_restores_disk 
 test resident_checks_replay_diagnostics_and_invalidate_on_input_changes {
     let path = overlay_path("entry");
     let file = path.as_str();
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let req = SemanticRequest { path: file }
     let bad = "pub fn answer()->u32{false}";
     engine.set_overlay(file, bad).unwrap();
@@ -70,12 +70,12 @@ test mounted_epoch_reuses_summary_until_overlay_changes {
     let good = "pub fn answer()->u32{7u32}";
     let req = SemanticRequest { path: file, cache_dir: dir.as_str() };
     do {
-        var writer = DriverEngine<>.new(SessionOptions.default_options());
+        var writer = DriverEngine.new(SessionOptions.default_options());
         writer.set_overlay(file, good).unwrap();
         std.panic.assert_eq(writer.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
         std.panic.assert_eq(writer.check_stats().checks, 1usize);
     }
-    var reader = DriverEngine<>.new(SessionOptions.default_options());
+    var reader = DriverEngine.new(SessionOptions.default_options());
     reader.set_overlay(file, good).unwrap();
     std.panic.assert_eq(reader.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
     std.panic.assert_eq(reader.check_stats().mounts, 1usize);
@@ -104,7 +104,7 @@ test mounted_epoch_reuses_summary_until_overlay_changes {
 test document_index_serves_multiple_views_without_confusing_checks_with_syntax {
     let name = overlay_path("luna-index");
     let file = name.as_str();
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let req = SemanticRequest { path: file }
     let use_site = SemanticRequest { path: file, entry: "fetch" }
     engine.set_overlay(file, "pub fn fetch() -> u32 { false } pub fn run() -> u32 { fetch() }").unwrap();
@@ -142,7 +142,7 @@ test signature_evaluation_can_observe_a_later_trait_impl {
     for i in 0usize..2usize {
         var opts = SessionOptions.default_options();
         opts.jobs = jobs[i].*;
-        var engine = DriverEngine<>.new(opts);
+        var engine = DriverEngine.new(opts);
         engine.set_overlay(req.path, source).unwrap();
         let checked = engine.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(checked.exit_code, 0i32);
@@ -153,7 +153,7 @@ test signature_evaluation_can_observe_a_later_trait_impl {
 test invalid_impl_preserves_independent_signature_diagnostics {
     let path = overlay_path("luna-invalid-index");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let source =
         "trait A { assoc E: Type; } struct B {} impl A for B { typealias E = Missing; } fn f() -> Other;";
     engine.set_overlay(req.path, source).unwrap();
@@ -186,7 +186,7 @@ test invalid_method_does_not_erase_independent_impl_heads {
     for i in 0usize..jobs.len() {
         var opts = SessionOptions.default_options();
         opts.jobs = jobs[i].*;
-        var engine = DriverEngine<>.new(opts);
+        var engine = DriverEngine.new(opts);
         engine.set_overlay(req.path, rejected).unwrap();
         let failure = engine.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(failure.exit_code, 1i32);
@@ -205,7 +205,7 @@ test resident_file_revisions_preserve_independent_units_and_refresh_callers {
     let path = "compiler-neo/driver/fixtures/wave65_edit/src/api.fl";
     let request = SemanticRequest { path: root }
     let inspect = SemanticRequest { path: root, entry: "other" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     std.panic.assert_eq(engine.execute_semantic(.check_cmd, request).unwrap().exit_code, 0i32);
     let before = engine.execute_semantic(.inspect_cmd(.verify_insp), inspect).unwrap();
     std.panic.assert(before.payload.contains("(bytes 96)"));
@@ -237,7 +237,7 @@ test resident_index_keys_include_binding_destinations {
     let request = SemanticRequest { path: root, entry: "load" }
     var opts = SessionOptions.default_options();
     opts.format = .json;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
     let initial = engine.execute_semantic(.query_cmd(.refs_q), request).unwrap();
     std.panic.assert(initial.payload.contains("resolved_def"));
     engine.set_overlay(file, "pub fn load(value: u32) -> u32 { value + 2u32 }").unwrap();
@@ -253,7 +253,7 @@ test resident_index_keys_include_binding_destinations {
 test typed_edits_refresh_expression_spans_and_do_not_reuse_stale_types {
     let root = "compiler-neo/driver/fixtures/wave65_edit";
     let file = "compiler-neo/driver/fixtures/wave65_edit/src/unrelated.fl";
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     var request = SemanticRequest { path: root, file: file, offset: 25usize }
     engine.set_overlay(file, "pub fn other() -> bool { true }").unwrap();
     let first = engine.execute_semantic(.query_cmd(.type_q), request).unwrap();
@@ -279,7 +279,7 @@ test independent_invalid_impls_in_different_modules_are_reported_and_recover {
     let api = "compiler-neo/driver/fixtures/wave65_edit/src/api.fl";
     let unrelated = "compiler-neo/driver/fixtures/wave65_edit/src/unrelated.fl";
     let req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave65_edit" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     engine
         .set_overlay(
             api,
@@ -321,7 +321,7 @@ test constrained_impl_heads_are_checked_after_candidate_collection {
     for i in 0usize..2usize {
         var opts = SessionOptions.default_options();
         opts.jobs = jobs[i].*;
-        var engine = DriverEngine<>.new(opts);
+        var engine = DriverEngine.new(opts);
         engine.set_overlay(req.path, good).unwrap();
         let checked = engine.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(checked.exit_code, 0i32);
@@ -337,7 +337,7 @@ test constrained_impl_heads_are_checked_after_candidate_collection {
 test selected_derivation_produces_checked_members {
     let path = overlay_path("luna-derive");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let defs =
         "trait Flag { fn enabled(self) -> bool; } derive fn yes for Flag { fn enabled(self) -> bool { "
         "true } } struct S {} ";
@@ -354,7 +354,7 @@ test selected_derivation_produces_checked_members {
 test selected_derivation_guards {
     let path = overlay_path("luna-derive-guards");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let defs =
         "trait Flag {} trait Ready {} const choose = { __flurry_derivation_default: true } ^choose "
         "derive fn yes for Flag {} ^choose derive fn need for Ready where requires Self :- Flag {} "
@@ -378,7 +378,7 @@ test selected_derivation_guards {
 test selected_derivation_rejects_wrong_interface_and_invalid_method {
     let path = overlay_path("luna-derive-invalid");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let cases =
         [
             "trait A {} trait B {} derive fn local for B {} struct S {} derive A.use(local) for S;",
@@ -405,7 +405,7 @@ test selected_derivation_rejects_wrong_interface_and_invalid_method {
 test selected_derivation_checks_shape_at_the_application {
     let path = overlay_path("luna-derive-shape");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let defs =
         "trait A {} derive fn make for A where requires Type.predicates.is_struct(Self) or "
         "Type.predicates.is_enum(Self) {} ";
@@ -434,7 +434,7 @@ test selected_derivation_checks_shape_at_the_application {
 test derivation_guards_cannot_use_their_own_conclusions {
     let path = overlay_path("luna-derive-cycle");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let direct =
         "trait A {} struct S {} derive fn x for A where requires Self :- A {} derive A.use(x) for S;";
     let cycle =
@@ -454,7 +454,7 @@ test derivation_guards_cannot_use_their_own_conclusions {
 test derivation_proofs_relocate_the_enclosing_module {
     let path = overlay_path("luna-derive-module");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let defs = "trait A {} derive fn make for A where requires Type.predicates.is_struct(Self) {} ";
     let ok = std.fmt.format("{}mod inner {{ struct Value {{}} derive A.use(make) for Value; }}", defs);
     engine.set_overlay(req.path, ok.as_str()).unwrap();
@@ -474,7 +474,7 @@ test derivation_proofs_relocate_the_enclosing_module {
 test strategy_members_check_fields_and_results_under_each_generated_owner {
     let path = overlay_path("derive-owner");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let defs =
         "trait Report { fn report_value(*self) -> u32; } "
         "derive fn inspect for Report { fn report_value(*self) -> u32 { self.code.* } } "
@@ -492,7 +492,7 @@ test strategy_members_check_fields_and_results_under_each_generated_owner {
 test inline_receiver_refinement_is_local_to_the_strategy_branch {
     let path = overlay_path("derive-receiver");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let strategy =
         "trait Bits { fn test_bit(*self,x:u32) -> bool; } derive fn report for Bits { "
         "fn test_bit(*self,x:u32) -> bool { inline when { Self == bool => if ";
@@ -520,7 +520,7 @@ test inline_receiver_refinement_is_local_to_the_strategy_branch {
 test opaque_closure_results_keep_only_their_declared_or_owned_origins {
     let path = overlay_path("closure-origins");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let cases =
         [
             "pub fn forward(f:%c fn()->u32) -> %c fn()->u32 where c:Type.vars.Closure { f }",
@@ -555,7 +555,7 @@ test opaque_closure_results_keep_only_their_declared_or_owned_origins {
 test open_field_names_require_a_fixed_head_and_a_transparent_query {
     let path = overlay_path("luna-field-names");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let record =
         "struct Record where T { a:T, b:u32, } impl Record<T> where T { "
         "pub fn count(*self) -> u32 { const names = ";
@@ -588,7 +588,7 @@ test open_field_names_require_a_fixed_head_and_a_transparent_query {
 test reflected_generic_fields_preserve_the_callers_trait_evidence {
     let path = overlay_path("luna-projected-field");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let strategy =
         "trait Compare { fn same(*self, other:*Self) -> bool; } "
         "derive fn by_fields for Compare where requires Type.predicates.is_struct(Self) { "
@@ -611,7 +611,7 @@ test reflected_generic_fields_preserve_the_callers_trait_evidence {
 test canonical_mounts_preserve_lexical_scope_and_compete_in_the_ordinary_index {
     let path = overlay_path("luna-mount");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let parts =
         "pub mod parts { fn seven()->u32 { 7u32 } "
         "impl:build Thing { pub fn value()->u32 { seven() } } "
@@ -619,8 +619,8 @@ test canonical_mounts_preserve_lexical_scope_and_compete_in_the_ordinary_index {
     let calls = "fn main()->i32 { (Thing.value() + Thing.add()).as(i32) }";
     for
         location in [
-            "pub struct Thing { impl use @parts.{build, extra}; } ",
-            "pub struct Thing {} impl use @parts.build; impl use @parts.extra; ",
+            "pub struct Thing { impl use parts.{build, extra}; } ",
+            "pub struct Thing {} impl use parts.build; impl use parts.extra; ",
         ]
     {
         let source = std.fmt.format("{}{}{}", parts, location, calls);
@@ -630,7 +630,7 @@ test canonical_mounts_preserve_lexical_scope_and_compete_in_the_ordinary_index {
 
     let api = "trait Key { fn read(*self)->u32; } ";
     let consumer =
-        "struct Thing { p:u32, impl use @parts.show; } "
+        "struct Thing { p:u32, impl use parts.show; } "
         "fn main()->i32 { Thing { p:1u32 }.as(Key).read().as(i32) }";
     for
         provider in [
@@ -652,7 +652,7 @@ test canonical_mounts_preserve_lexical_scope_and_compete_in_the_ordinary_index {
 test signatures_cannot_observe_unmounted_spec_methods {
     let path = overlay_path("luna-mount-view");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let prefix =
         "struct Inner { ptr:*u8, } "
         "impl:views Inner { spec fn region(*self) -> MemoryView { self.ptr.*'refcell } } ";
@@ -668,26 +668,26 @@ test signatures_cannot_observe_unmounted_spec_methods {
 test invalid_mounts_do_not_bind_or_reactivate_the_fragment {
     let path = overlay_path("luna-mount-errors");
     let req = SemanticRequest { path: path.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let parts =
         "pub struct Thing {} pub mod parts { impl:build Thing { pub fn value()->u32 { 7u32 } } "
         "pub impl:exposed Thing {} } ";
     for
         invalid in [
-            "impl use @parts.build; impl use @parts.build;",
-            "use parts.build as b; impl use b; impl use @parts.build;",
-            "impl use @parts.exposed;",
-            "struct Wrong { impl use @parts.build; }",
-            "mod wrong { impl use @parts.build; }",
-            "impl use @parts.build as chosen;",
-            "impl use @parts.*;",
-            "pub impl use @parts.build;",
-            "comptime impl use @parts.build;",
-            "trait Other { impl use @parts.build; }",
-            "impl Thing { impl use @parts.build; }",
-            "impl use @Thing;",
-            "impl use @parts.build; fn w(t:Thing)->Thing { t.as(parts.build) }",
-            "impl use @parts.build; fn w()->u32 { build.value() }",
+            "impl use parts.build; impl use parts.build;",
+            "use parts.build as b; impl use b; impl use parts.build;",
+            "impl use parts.exposed;",
+            "struct Wrong { impl use parts.build; }",
+            "mod wrong { impl use parts.build; }",
+            "impl use parts.build as chosen;",
+            "impl use parts.*;",
+            "pub impl use parts.build;",
+            "comptime impl use parts.build;",
+            "trait Other { impl use parts.build; }",
+            "impl Thing { impl use parts.build; }",
+            "impl use Thing;",
+            "impl use parts.build; fn w(t:Thing)->Thing { t.as(parts.build) }",
+            "impl use parts.build; fn w()->u32 { build.value() }",
             "use parts.build; fn w()->u32 { Thing.value() }",
         ]
     {
@@ -700,7 +700,7 @@ test invalid_mounts_do_not_bind_or_reactivate_the_fragment {
 test inline_deriver_selects_the_known_head_of_an_open_subject {
     let path = overlay_path("luna-open-head");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let source =
         "trait Code { fn code(*self) -> usize; } "
         "derive fn by_kind for Code where requires Type.predicates.is_struct(Self) or "
@@ -717,7 +717,7 @@ test inline_deriver_selects_the_known_head_of_an_open_subject {
 test generic_deriver_keeps_impl_and_method_shape_parameters_distinct {
     let path = overlay_path("luna-generic-guard");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let before =
         "struct Record where T { raw:u32, } "
         "trait Code { fn code(*self, other:*Record<U>) -> usize where U; } "
@@ -741,7 +741,7 @@ test generic_deriver_keeps_impl_and_method_shape_parameters_distinct {
 test inline_deriver_cannot_apply_subject_guards_to_unrelated_operands {
     let path = overlay_path("luna-shape-guard");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let source =
         "trait Code { fn code(*self) -> usize; } "
         "derive fn by_kind for Code where requires Type.predicates.is_struct(Self) or "
@@ -758,7 +758,7 @@ test inline_deriver_cannot_apply_subject_guards_to_unrelated_operands {
 test gradual_comptime_recovery_rejects_unrelated_or_stale_evidence {
     let path = overlay_path("luna-gradual");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let cases =
         [
             "pub fn main() -> i32 { const n=meta.value_as(42u32,i32); n }",
@@ -781,7 +781,7 @@ test gradual_comptime_recovery_rejects_unrelated_or_stale_evidence {
 test code_composition_checks_all_children_before_runtime_selection {
     let path = overlay_path("luna-code-join");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let inputs =
         [
             "meta.seq(x,x)",
@@ -812,7 +812,7 @@ test code_composition_checks_all_children_before_runtime_selection {
 test flat_snapshots_reject_type_handles_without_reporting_missing_dependencies {
     let path = overlay_path("luna-flat-rejected");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     engine
         .set_overlay(
             req.path,
@@ -832,7 +832,7 @@ test flat_snapshots_reject_type_handles_without_reporting_missing_dependencies {
 test pointer_view_uses_the_package_that_defines_the_protocol {
     let path = overlay_path("luna-pointer-view");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let protocols =
         "pub const convert = .mem_addr_ptr'builtin; "
         "pub spec fn from_bits(x:usize) -> *T where T { convert(x) } "
@@ -862,7 +862,7 @@ test pointer_view_uses_the_package_that_defines_the_protocol {
 test implicit_context_construction_keeps_protocol_fields_package_visible {
     let path = overlay_path("luna-implicit-context");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let source =
         "fn value(implicit chosen:u32) -> u32 { chosen } "
         "fn run() -> u32 { value() + value(.chosen = 1u32) }";
@@ -879,7 +879,7 @@ test implicit_context_construction_keeps_protocol_fields_package_visible {
 test implicit_sources_use_the_actual_call_even_after_multiline_arguments {
     let path = overlay_path("luna-implicit-site");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let prefix =
         "fn with_arg(n:u32, implicit __line__:u32) -> u32 { __line__ }\n"
         "fn main() -> i32 {\n"

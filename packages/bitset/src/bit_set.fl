@@ -213,7 +213,7 @@ where
         self.fill_words(0usize, self.word_len(), false);
     }
 
-    pub fn for_each_set(*self, f: %c fn(usize)) where c: Type.vars.Closure {
+    pub fn for_each_set(*self, f: %c fn(usize)) where c: Type.vars.Closure, requires repeatable(f) {
         for i in 0usize..self.word_len() {
             var word = self.word_as_bitvec(i);
             while word.any() {

@@ -1,7 +1,7 @@
 # Issue 0311: `is_outer_resource` Checks `id.0 >= limit` Before Origin, Letting Lazily Allocated `static` Nodes Bypass `E7405` Unsynchronized Concurrent Write Checks in `async effect` Handler Arms
 
 - **Severity**: Sev-0 (100%-safe unsynchronized concurrent data race across `async effect` subtasks on any mutable `static` first referenced inside the handler arm — direct assignment `COUNTER = ...`, pointer write `COUNTER.ref.* = ...`, and helper call `bump_ptr(COUNTER.ref, n)` all silently pass `luna check`)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`, directly introduced in upstream commit `0c607317`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `0f0ce603`. Originally: Open on `luna-s1-upstream1` (`dev@6db02240`, directly introduced in upstream commit `0c607317`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:2112-2125` (`MemoryVerifier::is_outer_resource` returns `false` for any `id.0 >= limit` before inspecting `state.nodes[id.0 as usize].origin`)
   - Callers at `memory_effects.rs:3740, 4465, 7153, 8309` (all four `async_arm_outer_write_limit` enforcement points)

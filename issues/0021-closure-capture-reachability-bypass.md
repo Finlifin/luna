@@ -1,6 +1,8 @@
 # Issue 0021 · 闭包调用不校验捕获视图有效性且结构体/枚举包装闭包绕过 E7306，导致安全代码 UAF 与枚举类型混淆
 
-**待修复 · 严重度：Critical（Safe Soundness / Use-After-Drop, Layout-Stability Bypass & Stack UAF）。** 在纯安全代码（零 `unsafe`）中，捕获指针或视图的闭包存在两条相互叠加的可达性验证缺口：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（Safe Soundness / Use-After-Drop, Layout-Stability Bypass & Stack UAF）。** 在纯安全代码（零 `unsafe`）中，捕获指针或视图的闭包存在两条相互叠加的可达性验证缺口：
 1. **调用点缺失捕获依赖校验**：直接调用闭包 `f()` 时，验证器只检查实参依赖，完全不校验闭包自身环境捕获的 `ViewDep`（`callee_deps`）。由此，文档[闭包环境、调用与清理](../docs/functions/closure-environments.md#有类型的闭包仍可能逃逸非法)明确列为**拒绝例**的 `do` 块逃逸闭包被误收，且同一作用域内枚举覆写后经闭包读取旧载荷（绕过 `E7303`）也被误收。
 2. **复合载体包装闭包绕过函数逃逸检查**：将捕获局部指针的闭包放入 `struct` 或 `enum` 后从函数返回，完全绕过 `E7306`，在 O2 下直接编译为 `ret i32 undef`。
 

@@ -12,10 +12,10 @@ use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeRef}
 use std.prelude.*;
 
 pub struct TypePrinter {
-    pub fc: *Fcu<>,
+    pub fc: *Fcu,
     pub input: ?UnitInput = null,
     pub owner: ?DeclId = null,
-    pub body: ?*BodyIr<> = null,
+    pub body: ?*BodyIr = null,
 }
 
 derive Clone, Copy for TypePrinter;
@@ -73,8 +73,8 @@ fn param(input: UnitInput, owner: DeclId, kind: ParamKind, slot: usize) -> ?HirN
 }
 
 impl TypePrinter {
-    pub fn format(self, t: TypeRef) -> String<> {
-        var text = String<>.new();
+    pub fn format(self, t: TypeRef) -> String {
+        var text = String.new();
         var budget = 512usize;
         self.write(text.ref, t.core, t.env, 0usize, budget.ref);
         text
@@ -184,7 +184,7 @@ impl TypePrinter {
         types
     }
 
-    fn write(self, out: *String<>, term: TermId, env: RuntimeEnvId, depth: usize, budget: *usize) {
+    fn write(self, out: *String, term: TermId, env: RuntimeEnvId, depth: usize, budget: *usize) {
         let pool = self.fc.pool;
         return out.push_str("…") while depth >= 48usize or budget.* == 0usize;
         budget.* -= 1usize;
@@ -273,13 +273,13 @@ impl TypePrinter {
         }
     }
 
-    fn child(self, out: *String<>, children: Children, slot: usize) {
+    fn child(self, out: *String, children: Children, slot: usize) {
         let raw? = self.fc.pool.extra_word(children.parent, slot) else { return out.push_str("_"); }
         let t? = TermId.from_raw(raw) else { return out.push_str("_"); }
         self.write(out, t, children.env, children.depth, children.budget);
     }
 
-    fn sequence(self, out: *String<>, children: Children, first: usize) {
+    fn sequence(self, out: *String, children: Children, first: usize) {
         for i in first..children.len {
             if i > first {
                 out.push_str(", ");
@@ -290,7 +290,7 @@ impl TypePrinter {
         }
     }
 
-    fn primitive(self, out: *String<>, term: TermId) {
+    fn primitive(self, out: *String, term: TermId) {
         let pool = self.fc.pool;
         let names =
             [
@@ -343,7 +343,7 @@ impl TypePrinter {
         return out.push_str("_");
     }
 
-    fn prefixed(self, out: *String<>, children: Children, tag: RawTermTag, data: u32) {
+    fn prefixed(self, out: *String, children: Children, tag: RawTermTag, data: u32) {
         let prefix = tag match {
             .pointer => "*",
             .optional => "?",
@@ -360,7 +360,7 @@ impl TypePrinter {
         return self.write(out, inner, children.env, children.depth, children.budget);
     }
 
-    fn bound_name(self, out: *String<>, term: TermId) {
+    fn bound_name(self, out: *String, term: TermId) {
         let pool = self.fc.pool;
         let (level, index, sort) = pool.bound_parts(term);
         var decl = self.owner;
@@ -379,7 +379,7 @@ impl TypePrinter {
             );
     }
 
-    fn named_argument(self, out: *String<>, head: u32, index: usize) {
+    fn named_argument(self, out: *String, head: u32, index: usize) {
         let input? = self.input else { return; }
         let decl? = DeclId.new(head) else { return; }
         let file? = input.for_decl(decl) else { return; }
@@ -392,7 +392,7 @@ impl TypePrinter {
         }
     }
 
-    fn application(self, out: *String<>, children: Children, tag: RawTermTag) {
+    fn application(self, out: *String, children: Children, tag: RawTermTag) {
         let pool = self.fc.pool;
         if tag == RawTermTag.trait_object {
             out.push_str("dyn ");
@@ -430,7 +430,7 @@ impl TypePrinter {
         out.push_str(">");
     }
 
-    fn argument_label(self, out: *String<>, term: TermId, index: usize) {
+    fn argument_label(self, out: *String, term: TermId, index: usize) {
         let id? = self.owner else { return; }
         let sig? = self.fc.decls.signature(id) else { return; }
         if sigs.function_core(self.fc, sig.term()) == term {
@@ -439,7 +439,7 @@ impl TypePrinter {
         }
     }
 
-    fn signature(self, out: *String<>, children: Children) {
+    fn signature(self, out: *String, children: Children) {
         let pool = self.fc.pool;
         let count =
             pool
@@ -465,14 +465,14 @@ impl TypePrinter {
 
     -- Pool order uses internal IDs. Keep diagnostic text stable when
     -- unrelated declarations are reordered. Return the first unprinted slot.
-    fn sorted_errors(self, out: *String<>, children: Children) -> usize {
+    fn sorted_errors(self, out: *String, children: Children) -> usize {
         let pool = self.fc.pool;
         var i = 2usize;
-        var errors = Vec<String<>>.new();
+        var errors = Vec<String>.new();
 
         while i < children.len and children.budget.* != 0usize {
             let member? = TermId.from_raw(pool.extra_word(children.parent, i).unwrap()) else { break; }
-            var text = String<>.new();
+            var text = String.new();
             self.write(text.ref, member, children.env, children.depth, children.budget);
             errors.push(text);
             i += 1usize;
@@ -489,7 +489,7 @@ impl TypePrinter {
         i
     }
 
-    fn effect_member(self, out: *String<>, children: Children, slot: usize) -> usize {
+    fn effect_member(self, out: *String, children: Children, slot: usize) -> usize {
         let pool = self.fc.pool;
         var i = slot;
         out.push_str(self.decl_name(pool.extra_word(children.parent, i).unwrap()));
@@ -513,7 +513,7 @@ impl TypePrinter {
         i
     }
 
-    fn qualified_result(self, out: *String<>, children: Children, is_effect: bool) {
+    fn qualified_result(self, out: *String, children: Children, is_effect: bool) {
         out.push_str(is_effect.select("#", "!"));
         let many = self.fc.pool.extra_word(children.parent, 1usize) != 1u32;
         if many {
@@ -546,14 +546,14 @@ impl TypePrinter {
         self.child(out, children, 0usize);
     }
 
-    fn deferred_result(self, out: *String<>, children: Children) {
+    fn deferred_result(self, out: *String, children: Children) {
         out.push_str("!");
         self.child(out, children, 0usize);
         out.push_str(" ");
         self.child(out, children, 1usize);
     }
 
-    fn refined(self, out: *String<>, children: Children) {
+    fn refined(self, out: *String, children: Children) {
         if children.len == 3usize {
             out.push_str("&");
             self.child(out, children, 2usize);
@@ -572,14 +572,14 @@ impl TypePrinter {
         self.child(out, children, 0usize);
     }
 
-    fn closure(self, out: *String<>, children: Children, contextual: bool) {
+    fn closure(self, out: *String, children: Children, contextual: bool) {
         out.push_str("%");
         self.child(out, children, contextual.select(0usize, 2usize));
         out.push_str(" ");
         self.child(out, children, contextual.select(1usize, 0usize));
     }
 
-    fn record(self, out: *String<>, children: Children) {
+    fn record(self, out: *String, children: Children) {
         let pool = self.fc.pool;
         out.push_str("{");
 
@@ -602,7 +602,7 @@ impl TypePrinter {
         out.push_str("}");
     }
 
-    fn associated(self, out: *String<>, children: Children) {
+    fn associated(self, out: *String, children: Children) {
         let pool = self.fc.pool;
         self.child(out, children, 2usize);
         out.push_str(".as(");
@@ -611,8 +611,11 @@ impl TypePrinter {
         out.push_str(self.decl_name(pool.extra_word(children.parent, 1usize).unwrap_or(u32.MAX)));
     }
 
-    fn contextual_code(self, out: *String<>, children: Children, pattern: bool) {
+    fn contextual_code(self, out: *String, children: Children, pattern: bool) {
         let pool = self.fc.pool;
+        if not pattern and pool.code_expr_is_unsafe(children.parent) {
+            out.push_str("unsafe ");
+        }
         out.push_str("<");
 
         if pattern {
@@ -642,7 +645,7 @@ impl TypePrinter {
         out.push_str(">");
     }
 
-    fn runtime_field(self, out: *String<>, children: Children) {
+    fn runtime_field(self, out: *String, children: Children) {
         let pool = self.fc.pool;
         self.child(out, children, 0usize);
 
@@ -664,7 +667,7 @@ impl TypePrinter {
 }
 
 test object_display_separates_positional_values_from_type_metadata {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let key = fc.ref.strings.intern("flag").unwrap();
     let words =
         [

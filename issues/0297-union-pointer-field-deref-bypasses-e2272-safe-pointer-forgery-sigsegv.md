@@ -1,7 +1,7 @@
 # Issue 0297: `elaborate_projection_inner` (`29b7cea5`) Skips `E2272` Union `unsafe` Check When `usage == ProjectionUse::Deref` — 10-Line 100%-Safe `u.ref.field.*` Arbitrary Pointer Forgery `SIGSEGV` (`O0=139`, `O2=0`)
 
 - **Severity**: **Sev-0** (Universal 10-line bypass of `E2272` on untagged `union` field reads via `u.ref.field.*` or `ptr.field.*`, enabling 100%-safe arbitrary pointer forgery & `transmute` -> `SIGSEGV` at `-O0`, UB divergence `0` at `-O2`)
-- **Status**: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121`, `--sysroot library-s1-astra3`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121`, `--sysroot library-s1-astra3`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:2440-2455` (`OwnedExprKind::Deref` passes `ProjectionUse::Deref` to `elaborate_projection_inner`)
   - `compiler/fcu_elab/src/exprs.rs:19594-19614` (`elaborate_projection_inner` guards `E2272` with `if is_union && usage != ProjectionUse::Deref && !IN_UNSAFE`)

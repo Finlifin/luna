@@ -1,7 +1,7 @@
 # Issue 0335: CMTT `elaborate_code_quote` Fails to Isolate `expected_return_ty` — Spliced `return` Hijacks Target Function Return Type for 100% Safe `u64 -> *i32` `SIGSEGV`, `Linear` Forgery, and LLVM Verifier ICE
 
 - **Severity**: Sev-0 (100% safe arbitrary return-type transmutation across CMTT splice boundaries — `FakeEnum.a(0xDEAD_BEEFu64)` -> `PtrEnum.a(*i32)` `SIGSEGV` at both `-O0` and `-O2`, `FakeTicket` -> `Linear Ticket` forgery, plus pre-opt LLVM verifier ICE for non-isomorphic return types)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved on `swarm/fix-elab` (isolated `expected_return_ty`, `captures`, `effects`, and `handled_effect_ops` in `elaborate_code_quote`, `elaborate_code_pattern_quote`, and `invoke_code_comptime_fn`; rejected `return` with no enclosing function/closure target per DR-0019 Option 1)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/cmtt_elab.rs:216-241` (`elaborate_code_quote` swaps `elab.body`, `elab.locals`, `elab.control`, and `elab.uninit_locals`, but **never saves/clears `elab.expected_return_ty`**, allowing `return expr;` inside `'(do { return ...; })` to type-check against the *quoting* function's return type and execute as a raw `ret` inside any *splicing* function with an unrelated return type!)
 

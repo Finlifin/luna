@@ -1,7 +1,7 @@
 # Issue 0262: `ExprView::AssignPlace` Missing Moved-Root Diagnostic (`E7402`/`E7409`) and Unconditional Drop on Conditionally Moved Nested Fields
 
 - **Severity**: Sev-0 (Missing `E7401`/`E7402`/`E7409` diagnostics causing duplicate `Drop` calls, `Drop` resource leaks, and silently discarded `Linear` values)
-- **Status**: Open on `luna-s1-astra1` (`dev@652734f3`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`ExprView::AssignPlace` rejects assigning into moved/maybe-moved/uninitialized roots (`E7401`/`E7402`) and requires depth >= 2 parent fields to be unconditionally live).
 - **Related**: Repro A overlaps `issues/0235-nested-assignplace-on-moved-or-maybe-moved-parent-double-drops-and-leaks-linear.md`; Repros B and C extend it to depth-1 field assignment on a completely `Moved` root (`p.a = ...`, `h.tok = ...`).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:1168-1284` (`ExprView::AssignPlace`: missing validation that `root` is live/partially-initialized, and line `1224` emitting unconditional `DropPartialField` when `field_status == 1 && place.field_count() >= 2`)

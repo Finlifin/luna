@@ -1,0 +1,603 @@
+{-
+    `luna_flow_ir.graph` — 扁平热/冷分离 `SoaVec` RVSDG `FlowGraph` 与自描述 `ExtraSlice` Packet。
+
+    核心不变量（对齐 `flurry-dod-programming` 与 Design Spec 02 §3.2）：
+    - 拥有型 DOD 容器绝不实现 `AsCell`，按独立存储拆分 `hot_view` / `cold_view` / `region_view` /
+      `extra_view` / `state_view` 具名 `spec fn -> MemoryView` 视图；
+    - 多列追加严格采用「全预留先行」原子写入，中途 `AllocErr` 绝不留下列长错位；
+    - `envs` 采用懒分配列（初始 0 字节，首次非空回填，回滚归零释放）；
+    - `state_chains[0]` 恒定保留为 `StateChainKind.system_io`（对应 `StateChainId.root_io`）；
+    - 活字节统计严格按各列实际步长之和计算，绝不乘以带对齐填充的行结构体 `size_of`。
+-}
+use errors.FlowErr;
+use ids.{DialectOpId, FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use luna_base.{Blake3Hasher, Digest128, Digest256, ExtraSlice, ItemRelSpan, PurityTier, SymId}
+use luna_body_ir.pack2;
+use luna_iir.{IirInstId, PhysicalCodegenKey}
+use luna_pool.{RuntimeEnvId, TypeId}
+use ops.{FlowNodeFlags, FlowOpKind, FlowPacket, RegionKind, StateChainKind}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct FlowNodeHotRow {
+    pub op: FlowOpKind,
+    pub flags: FlowNodeFlags,
+    pub region: FlowRegionId,
+    pub result_ty: TypeId,
+    pub data: u64,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for FlowNodeHotRow;
+
+unsafe impl Send for FlowNodeHotRow {}
+
+unsafe impl Sync for FlowNodeHotRow {}
+
+pub struct FlowNodeColdRow {
+    pub span: ItemRelSpan,
+    pub origin_inst: ?IirInstId,
+    pub dialect_op: ?DialectOpId,
+    pub proof_tag: u32,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for FlowNodeColdRow;
+
+unsafe impl Send for FlowNodeColdRow {}
+
+unsafe impl Sync for FlowNodeColdRow {}
+
+pub struct FlowRegionRow {
+    pub kind: RegionKind,
+    pub purity_bound: PurityTier,
+    pub owner_node: ?FlowNodeId,
+    pub parent: ?FlowRegionId,
+    pub args: ExtraSlice,
+    pub results: ExtraSlice,
+    pub state_in: ExtraSlice,
+    pub state_out: ExtraSlice,
+    pub nodes: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for FlowRegionRow;
+
+unsafe impl Send for FlowRegionRow {}
+
+unsafe impl Sync for FlowRegionRow {}
+
+pub enum FlowUndoEntry {
+    hot_row { index: usize, prev: FlowNodeHotRow },
+    cold_row { index: usize, prev: FlowNodeColdRow },
+    region_row { index: usize, prev: FlowRegionRow },
+}
+
+derive Clone, Copy, Debug for FlowUndoEntry;
+
+unsafe impl Send for FlowUndoEntry {}
+
+unsafe impl Sync for FlowUndoEntry {}
+
+pub struct FlowGraph
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub physical_key: PhysicalCodegenKey,
+    pub symbol: SymId,
+    pub root_region: ?FlowRegionId,
+    pub epoch: u64,
+
+    impl use tx.tx;
+    impl use display.sexpr;
+
+    hot: SoaVec<FlowNodeHotRow, .A = A, .allocator = allocator>,
+    cold: SoaVec<FlowNodeColdRow, .A = A, .allocator = allocator>,
+    regions: SoaVec<FlowRegionRow, .A = A, .allocator = allocator>,
+    extra: Vec<u32, .A = A, .allocator = allocator>,
+    envs: Vec<RuntimeEnvId, .A = A, .allocator = allocator>,
+    state_chains: Vec<StateChainKind, .A = A, .allocator = allocator>,
+    undo_log: Vec<FlowUndoEntry, .A = A, .allocator = allocator>,
+    next_val_slot: u32,
+}
+
+impl FlowGraph<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn hot_view(*self) -> MemoryView = self.hot.buffer();
+
+    pub spec fn cold_view(*self) -> MemoryView = self.cold.buffer();
+
+    pub spec fn region_view(*self) -> MemoryView = self.regions.buffer();
+
+    pub spec fn extra_view(*self) -> MemoryView = self.extra.buffer();
+
+    pub spec fn state_view(*self) -> MemoryView = self.state_chains.buffer();
+
+    pub spec fn undo_view(*self) -> MemoryView = self.undo_log.buffer();
+
+    pub spec fn env_view(*self) -> MemoryView = self.envs.buffer();
+
+    pub fn try_new(physical_key: PhysicalCodegenKey, symbol: SymId) -> !AllocErr Self {
+        var chains = Vec<StateChainKind, .A = A, .allocator = alloc>.try_with_capacity(4usize)!;
+        chains.try_push(StateChainKind.system_io)!;
+        Self {
+            physical_key: physical_key,
+            symbol: symbol,
+            root_region: null,
+            epoch: 0u64,
+            hot: SoaVec<FlowNodeHotRow, .A = A, .allocator = alloc>.new(),
+            cold: SoaVec<FlowNodeColdRow, .A = A, .allocator = alloc>.new(),
+            regions: SoaVec<FlowRegionRow, .A = A, .allocator = alloc>.new(),
+            extra: Vec<u32, .A = A, .allocator = alloc>.new(),
+            envs: Vec<RuntimeEnvId, .A = A, .allocator = alloc>.new(),
+            state_chains: chains,
+            undo_log: Vec<FlowUndoEntry, .A = A, .allocator = alloc>.new(),
+            next_val_slot: 0u32,
+        }
+    }
+
+    pub fn new(physical_key: PhysicalCodegenKey, symbol: SymId) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(physical_key, symbol))
+    }
+
+    pub fn node_count(*self) -> usize = self.hot.len();
+
+    pub fn region_count(*self) -> usize = self.regions.len();
+
+    pub fn state_chain_count(*self) -> usize = self.state_chains.len();
+
+    pub fn extra_len(*self) -> usize = self.extra.len();
+
+    pub fn env_column_len(*self) -> usize = self.envs.len();
+
+    pub fn ops_slice(*self) -> &self.hot_view() Slice<FlowOpKind> = self.hot.col(.op);
+
+    pub fn extra_slice(*self) -> &self.extra_view() Slice<u32> = self.extra.as_slice();
+
+    -- 精确按列步长求和统计活字节数（绝不乘以带对齐填充的行结构体 size_of）
+    pub fn live_bytes(*self) -> usize {
+        let hot_stride =
+            Type.size_of(FlowOpKind)
+                + Type.size_of(FlowNodeFlags)
+                + Type.size_of(FlowRegionId)
+                + Type.size_of(TypeId)
+                + Type.size_of(u64);
+        let cold_stride =
+            Type.size_of(ItemRelSpan)
+                + Type.size_of(?IirInstId)
+                + Type.size_of(?DialectOpId)
+                + Type.size_of(u32);
+        let reg_stride =
+            Type.size_of(RegionKind)
+                + Type.size_of(PurityTier)
+                + Type.size_of(?FlowNodeId)
+                + Type.size_of(?FlowRegionId)
+                + 5usize * Type.size_of(ExtraSlice);
+        self.hot.len() * hot_stride
+            + self.cold.len() * cold_stride
+            + self.regions.len() * reg_stride
+            + self.extra.len() * Type.size_of(u32)
+            + self.envs.len() * Type.size_of(RuntimeEnvId)
+            + self.state_chains.len() * Type.size_of(StateChainKind)
+    }
+
+    pub fn alloc_region_arg_val(*self) -> ?FlowValId {
+        let slot = self.next_val_slot.*;
+        let val = FlowValId.arg_at(slot)?;
+        self.next_val_slot.* = slot + 1u32;
+        val
+    }
+
+    pub fn alloc_node_out_val(*self) -> ?FlowValId {
+        let slot = self.next_val_slot.*;
+        let val = FlowValId.out_at(slot)?;
+        self.next_val_slot.* = slot + 1u32;
+        val
+    }
+
+    pub fn op_of(*self, id: FlowNodeId) -> ?FlowOpKind = self.hot.col_get(.op, id.index());
+
+    pub fn flags_of(*self, id: FlowNodeId) -> ?FlowNodeFlags = self.hot.col_get(.flags, id.index());
+
+    pub fn region_of(*self, id: FlowNodeId) -> ?FlowRegionId = self.hot.col_get(.region, id.index());
+
+    pub fn result_ty_of(*self, id: FlowNodeId) -> ?TypeId = self.hot.col_get(.result_ty, id.index());
+
+    pub fn raw_data_of(*self, id: FlowNodeId) -> ?u64 = self.hot.col_get(.data, id.index());
+
+    pub fn hot_row(*self, id: FlowNodeId) -> ?FlowNodeHotRow {
+        let idx = id.index();
+        return null while idx >= self.hot.len();
+        FlowNodeHotRow {
+            op: self.hot.col_get(.op, idx)?,
+            flags: self.hot.col_get(.flags, idx)?,
+            region: self.hot.col_get(.region, idx)?,
+            result_ty: self.hot.col_get(.result_ty, idx)?,
+            data: self.hot.col_get(.data, idx)?,
+        }
+    }
+
+    pub fn cold_row(*self, id: FlowNodeId) -> ?FlowNodeColdRow {
+        let idx = id.index();
+        return null while idx >= self.cold.len();
+        FlowNodeColdRow {
+            span: self.cold.col_get(.span, idx)?,
+            origin_inst: self.cold.col_get(.origin_inst, idx)?,
+            dialect_op: self.cold.col_get(.dialect_op, idx)?,
+            proof_tag: self.cold.col_get(.proof_tag, idx)?,
+        }
+    }
+
+    pub fn env_of(*self, id: FlowNodeId) -> ?RuntimeEnvId {
+        return null while id.index() >= self.hot.len();
+        self.envs.get(id.index()).unwrap_or(RuntimeEnvId.empty)
+    }
+
+    pub fn region_row(*self, id: FlowRegionId) -> ?FlowRegionRow {
+        let idx = id.index();
+        return null while idx >= self.regions.len();
+        FlowRegionRow {
+            kind: self.regions.col_get(.kind, idx)?,
+            purity_bound: self.regions.col_get(.purity_bound, idx)?,
+            owner_node: self.regions.col_get(.owner_node, idx)?,
+            parent: self.regions.col_get(.parent, idx)?,
+            args: self.regions.col_get(.args, idx)?,
+            results: self.regions.col_get(.results, idx)?,
+            state_in: self.regions.col_get(.state_in, idx)?,
+            state_out: self.regions.col_get(.state_out, idx)?,
+            nodes: self.regions.col_get(.nodes, idx)?,
+        }
+    }
+
+    pub fn state_chain_kind(*self, id: StateChainId) -> ?StateChainKind {
+        self.state_chains.get(id.index())
+    }
+
+    pub fn extra_word(*self, idx: usize) -> ?u32 = self.extra.get(idx);
+
+    pub fn try_push_state_chain(*self, kind: StateChainKind) -> !AllocErr StateChainId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        let idx = self.state_chains.len();
+        let id = StateChainId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
+        self.state_chains.try_push(kind)!;
+        id
+    }
+
+    pub fn push_state_chain(*self, kind: StateChainKind) -> !DecideAllocErr(alloc) StateChainId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push_state_chain(kind))
+    }
+
+    pub fn try_push_extra_words(*self, words: Slice<u32>) -> !AllocErr ExtraSlice
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(words, .heap)
+                and write(.heap)
+                and kill(self.extra_view(), .heap)
+                and system(),
+    {
+        let start = self.extra.len();
+        let count = words.len();
+        return error AllocErr.InvalidLayout while start + count > u32.MAX.as(usize);
+        self.extra.try_reserve(count)!;
+        for i in 0usize..count {
+            self.extra.try_push(words[i].*)!;
+        }
+        ExtraSlice.new(start.as(u32), count.as(u32)).ok_or(AllocErr.InvalidLayout)
+    }
+
+    pub fn push_extra_words(*self, words: Slice<u32>) -> !DecideAllocErr(alloc) ExtraSlice
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(words, .heap)
+                and write(.heap)
+                and kill(self.extra_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push_extra_words(words))
+    }
+
+    -- 编码自描述 4 字头 Packet 到共享 extra，返回打包后的 u64 (start, len)
+    pub fn try_encode_packet(
+        *self,
+        val_in: Slice<FlowValId>,
+        state_in: Slice<StateChainId>,
+        val_out_tys: Slice<TypeId>,
+        state_out: Slice<StateChainId>,
+        aux: Slice<u32>,
+    ) -> !AllocErr u64
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(val_in, state_in, val_out_tys, state_out, aux, .heap)
+                and write(.heap)
+                and kill(self.extra_view(), .heap)
+                and system(),
+    {
+        let start = self.extra.len();
+        let total =
+            4usize + val_in.len() + state_in.len() + val_out_tys.len() + state_out.len() + aux.len();
+        return error AllocErr.InvalidLayout while start + total > u32.MAX.as(usize);
+        self.extra.try_reserve(total)!;
+        self.extra.try_push(val_in.len().as(u32))!;
+        self.extra.try_push(state_in.len().as(u32))!;
+        self.extra.try_push(val_out_tys.len().as(u32))!;
+        self.extra.try_push(state_out.len().as(u32))!;
+        for i in 0usize..val_in.len() {
+            self.extra.try_push(val_in[i].*.raw_u32())!;
+        }
+        for i in 0usize..state_in.len() {
+            self.extra.try_push(state_in[i].*.raw_u32())!;
+        }
+        for i in 0usize..val_out_tys.len() {
+            self.extra.try_push(val_out_tys[i].*.term().raw_u32())!;
+        }
+        for i in 0usize..state_out.len() {
+            self.extra.try_push(state_out[i].*.raw_u32())!;
+        }
+        for i in 0usize..aux.len() {
+            self.extra.try_push(aux[i].*)!;
+        }
+        pack2(start.as(u32), total.as(u32))
+    }
+
+    pub fn encode_packet(
+        *self,
+        val_in: Slice<FlowValId>,
+        state_in: Slice<StateChainId>,
+        val_out_tys: Slice<TypeId>,
+        state_out: Slice<StateChainId>,
+        aux: Slice<u32>,
+    ) -> !DecideAllocErr(alloc) u64
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(val_in, state_in, val_out_tys, state_out, aux, .heap)
+                and write(.heap)
+                and kill(self.extra_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_encode_packet(val_in, state_in, val_out_tys, state_out, aux))
+    }
+
+    pub fn decode_packet(*self, id: FlowNodeId) -> ?FlowPacket {
+        let flags = self.flags_of(id)?;
+        return null while not flags.is_packet;
+        let data = self.raw_data_of(id)?;
+        let start = data'bitvec[0..32].as(u32);
+        let len = data'bitvec[32..64].as(u32);
+        return null while len < 4u32;
+        let slice = ExtraSlice.new(start, len)?;
+        return null while slice.end_usize() > self.extra.len();
+        let s = slice.start_usize();
+        let n_vin = self.extra.get(s)?;
+        let n_sin = self.extra.get(s + 1usize)?;
+        let n_vout = self.extra.get(s + 2usize)?;
+        let n_sout = self.extra.get(s + 3usize)?;
+        let body_sum =
+            4u32.checked_add(n_vin)?.checked_add(n_sin)?.checked_add(n_vout)?.checked_add(n_sout)?;
+        return null while body_sum > len;
+        let p_vin = start + 4u32;
+        let p_sin = p_vin + n_vin;
+        let p_vout = p_sin + n_sin;
+        let p_sout = p_vout + n_vout;
+        let p_aux = p_sout + n_sout;
+        FlowPacket {
+            val_in: ExtraSlice.new(p_vin, n_vin)?,
+            state_in: ExtraSlice.new(p_sin, n_sin)?,
+            val_out_tys: ExtraSlice.new(p_vout, n_vout)?,
+            state_out: ExtraSlice.new(p_sout, n_sout)?,
+            aux: ExtraSlice.new(p_aux, len - body_sum)?,
+        }
+    }
+
+    pub fn packet_val_in(*self, pkt: FlowPacket, i: usize) -> ?FlowValId {
+        return null while i >= pkt.val_in.len_usize();
+        FlowValId.new(self.extra.get(pkt.val_in.start_usize() + i)?)
+    }
+
+    pub fn packet_state_in(*self, pkt: FlowPacket, i: usize) -> ?StateChainId {
+        return null while i >= pkt.state_in.len_usize();
+        let id = StateChainId.new(self.extra.get(pkt.state_in.start_usize() + i)?)?;
+        return null while id.index() >= self.state_chains.len();
+        id
+    }
+
+    pub fn packet_state_out(*self, pkt: FlowPacket, i: usize) -> ?StateChainId {
+        return null while i >= pkt.state_out.len_usize();
+        let id = StateChainId.new(self.extra.get(pkt.state_out.start_usize() + i)?)?;
+        return null while id.index() >= self.state_chains.len();
+        id
+    }
+
+    pub fn packet_aux(*self, pkt: FlowPacket, i: usize) -> ?u32 {
+        return null while i >= pkt.aux.len_usize();
+        self.extra.get(pkt.aux.start_usize() + i)
+    }
+
+    -- 全预留先行多列原子写入：绝不在 AllocErr 早退时留下 hot/cold/envs 长度错位
+    pub fn try_append_node(
+        *self,
+        hot: FlowNodeHotRow,
+        cold: FlowNodeColdRow,
+        env: RuntimeEnvId,
+    ) -> !AllocErr FlowNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.hot_view(), self.cold_view(), self.envs.buffer(), .heap)
+                and system(),
+    {
+        let idx = self.hot.len();
+        let new_id = FlowNodeId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
+        self.hot.try_reserve(1usize)!;
+        self.cold.try_reserve(1usize)!;
+        if not env.is_empty() or not self.envs.is_empty() {
+            self.envs.try_reserve(idx + 1usize - self.envs.len())!;
+            while self.envs.len() < idx {
+                self.envs.try_push(RuntimeEnvId.empty)!;
+            }
+            self.envs.try_push(env)!;
+        }
+        self.hot.try_push(hot)!;
+        self.cold.try_push(cold)!;
+        new_id
+    }
+
+    pub fn append_node(
+        *self,
+        hot: FlowNodeHotRow,
+        cold: FlowNodeColdRow,
+        env: RuntimeEnvId,
+    ) -> !DecideAllocErr(alloc) FlowNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.hot_view(), self.cold_view(), self.envs.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_append_node(hot, cold, env))
+    }
+
+    pub fn try_append_region(*self, row: FlowRegionRow) -> !AllocErr FlowRegionId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.region_view(), .heap)
+                and system(),
+    {
+        let idx = self.regions.len();
+        let id = FlowRegionId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
+        self.regions.try_push(row)!;
+        id
+    }
+
+    pub fn append_region(*self, row: FlowRegionRow) -> !DecideAllocErr(alloc) FlowRegionId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.region_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_append_region(row))
+    }
+
+    -- 记录 undo_log 的事务安全原地更新
+    pub fn try_update_hot_row(*self, id: FlowNodeId, next: FlowNodeHotRow) -> ![AllocErr, FlowErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.undo_view(), .heap)
+                and system(),
+    {
+        let prev? = self.hot_row(id) else { return error FlowErr.InvalidNodeId; }
+        self.undo_log.try_push(FlowUndoEntry.hot_row { index: id.index(), prev: prev })!;
+        self.set_hot_row_unchecked(id.index(), next);
+    }
+
+    pub fn try_update_cold_row(*self, id: FlowNodeId, next: FlowNodeColdRow) -> ![AllocErr, FlowErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.undo_view(), .heap)
+                and system(),
+    {
+        let prev? = self.cold_row(id) else { return error FlowErr.InvalidNodeId; }
+        self.undo_log.try_push(FlowUndoEntry.cold_row { index: id.index(), prev: prev })!;
+        self.set_cold_row_unchecked(id.index(), next);
+    }
+
+    pub fn try_update_region_row(*self, id: FlowRegionId, next: FlowRegionRow) -> ![AllocErr, FlowErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.undo_view(), .heap)
+                and system(),
+    {
+        let prev? = self.region_row(id) else { return error FlowErr.InvalidRegionId; }
+        self.undo_log.try_push(FlowUndoEntry.region_row { index: id.index(), prev: prev })!;
+        self.set_region_row_unchecked(id.index(), next);
+    }
+
+    fn set_hot_row_unchecked(*self, idx: usize, row: FlowNodeHotRow) {
+        std.panic.assert(self.hot.col_set(.op, idx, row.op));
+        std.panic.assert(self.hot.col_set(.flags, idx, row.flags));
+        std.panic.assert(self.hot.col_set(.region, idx, row.region));
+        std.panic.assert(self.hot.col_set(.result_ty, idx, row.result_ty));
+        std.panic.assert(self.hot.col_set(.data, idx, row.data));
+    }
+
+    fn set_cold_row_unchecked(*self, idx: usize, row: FlowNodeColdRow) {
+        std.panic.assert(self.cold.col_set(.span, idx, row.span));
+        std.panic.assert(self.cold.col_set(.origin_inst, idx, row.origin_inst));
+        std.panic.assert(self.cold.col_set(.dialect_op, idx, row.dialect_op));
+        std.panic.assert(self.cold.col_set(.proof_tag, idx, row.proof_tag));
+    }
+
+    fn set_region_row_unchecked(*self, idx: usize, row: FlowRegionRow) {
+        std.panic.assert(self.regions.col_set(.kind, idx, row.kind));
+        std.panic.assert(self.regions.col_set(.purity_bound, idx, row.purity_bound));
+        std.panic.assert(self.regions.col_set(.owner_node, idx, row.owner_node));
+        std.panic.assert(self.regions.col_set(.parent, idx, row.parent));
+        std.panic.assert(self.regions.col_set(.args, idx, row.args));
+        std.panic.assert(self.regions.col_set(.results, idx, row.results));
+        std.panic.assert(self.regions.col_set(.state_in, idx, row.state_in));
+        std.panic.assert(self.regions.col_set(.state_out, idx, row.state_out));
+        std.panic.assert(self.regions.col_set(.nodes, idx, row.nodes));
+    }
+
+    -- 按内容指纹计算结构哈希（不混入 span、进程局部 lane 或指针地址）
+    pub fn structural_digest(*self) -> Digest128 {
+        var h = Blake3Hasher.new();
+        h.write_str("FLIR1.flow-graph");
+        h.write_u32(self.physical_key.decl.*.raw_u32());
+        h.write_u64(self.hot.len().as(u64));
+        h.write_u64(self.regions.len().as(u64));
+        h.write_u64(self.state_chains.len().as(u64));
+        for i in 0usize..self.hot.len() {
+            let op = self.hot.col_get(.op, i).unwrap();
+            let flags = self.hot.col_get(.flags, i).unwrap();
+            continue while flags.is_dead;
+            h.write_u32(op.code().as(u32));
+            h.write_u32(flags.to_u16().as(u32));
+            h.write_u32(self.hot.col_get(.region, i).unwrap().raw_u32());
+            h.write_u64(self.hot.col_get(.data, i).unwrap());
+        }
+        h.finish_128()
+    }
+}

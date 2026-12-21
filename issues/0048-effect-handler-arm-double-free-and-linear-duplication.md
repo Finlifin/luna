@@ -1,5 +1,6 @@
 # Issue 0048: Effect Handler Arms Allow Moving Outer Non-Copy Locals Across Multiple Invocations (Safe Triple-Free & `Linear` Triplication)
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
 - **Severity**: Critical (Safe Heap Double/Triple-Free on `std.collections.Vec` & `Drop` Types + Safe `Linear` Resource Triplication)
 - **Category**: Resource Verification (`affine_cleanup`) / Effect Handler Multi-Shot Capture Soundness
 - **Tested Binary**: `/home/fin/luna/tmp/formals/deep-audit/luna-wave1` (Post-Wave-1 `dev`)

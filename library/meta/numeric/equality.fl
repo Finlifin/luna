@@ -41,6 +41,16 @@ pub pure comptime trait ComptimeEq where .Rhs: Type = Self {
     comptime fn ne(self, other: Rhs) -> bool = not self.as(ComptimeEq<.Rhs = Rhs>).eq(other);
 }
 
+comptime impl ComptimeEq for T
+where
+    T: builtin.Type,
+    requires builtin.Type.predicates.is_integer(T),
+{
+    comptime fn eq(self, other: Self) -> bool {
+        self == other
+    }
+}
+
 comptime impl ComptimeEq for u8 {
     comptime fn eq(self, other: Self) -> bool {
         self == other

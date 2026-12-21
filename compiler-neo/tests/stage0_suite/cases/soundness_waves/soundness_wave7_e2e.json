@@ -1,0 +1,431 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave7_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave7_e2e::wave7_runtime_soundness_o0_and_o2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.mem.{Allocator, AllocErr, ArenaAllocator, Box, DefaultAllocator, Id, Layout, RawBlock};\nuse std.string.String;\n\n-- \u2500\u2500 Issue 0088 Defect A: Closure capturing runtime-dependent Box \u2500\u2500\nstruct TrackAlloc88 { pub allocs: i32, pub deallocs: i32 }\nunsafe impl Allocator for TrackAlloc88 {\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        self.allocs.* = self.allocs.* + 1i32;\n        DefaultAllocator.default.allocate(layout)\n    }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        self.allocs.* = self.allocs.* + 1i32;\n        DefaultAllocator.default.allocate_zeroed(layout)\n    }\n    unsafe fn deallocate(*self, block: RawBlock) {\n        self.deallocs.* = self.deallocs.* + 1i32;\n        DefaultAllocator.default.deallocate(block);\n    }\n    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.reallocate(block, new_layout)\n    }\n}\n\nfn test_0088_closure() -> i32 {\n    var tr = TrackAlloc88 { allocs: 0i32, deallocs: 0i32 };\n    do {\n        let b = Box<i32, .A = TrackAlloc88, .allocator = tr.ref>.new(42i32)! { _ => return 11i32 };\n        let f = || -> i32 { b.get() };\n        let got = f();\n        if got != 42i32 { return 12i32; }\n    };\n    if tr.deallocs != 1i32 { return 13i32; }\n    0\n}\n\n-- \u2500\u2500 Issue 0088 Defects B & C: Tuple, generic struct, and generic enum with runtime-dependent Box \u2500\u2500\nstruct Wrap88 where T { pub inner: T }\nenum Hold88 where T { some(T), none }\n\nfn test_0088_aggregates() -> i32 {\n    var arena = ArenaAllocator.new();\n    let b1 = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(42i32)! { _ => return 14i32 };\n    let pair = (b1, 1i32);\n    let r_tup = pair match {\n        (v, _) => v.get(),\n    };\n    if r_tup != 42i32 { return 15i32; }\n\n    let b2 = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(42i32)! { _ => return 16i32 };\n    let w = Wrap88<Box<i32, .A = ArenaAllocator, .allocator = arena.ref>> { inner: b2 };\n    if w.inner.get() != 42i32 { return 17i32; }\n\n    let b3 = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(42i32)! { _ => return 18i32 };\n    let h = Hold88<Box<i32, .A = ArenaAllocator, .allocator = arena.ref>>.some(b3);\n    let r_enum = h match {\n        .some(v) => v.get(),\n        .none => 0i32,\n    };\n    if r_enum != 42i32 { return 19i32; }\n    0\n}\n\n-- \u2500\u2500 Issue 0097 Defect A: Canonical LabeledText partial move + full destructure runs user Drop \u2500\u2500\nstruct LabeledText97 {\n    text: String,\n    log: *i32,\n}\nimpl Drop for LabeledText97 {\n    fn drop(*self) {\n        self.log.*.* = self.log.*.* + 1;\n    }\n}\n\nfn take_text_97(value: LabeledText97) -> String {\n    value.text\n}\n\nfn make_labeled_97(log: *i32) -> LabeledText97 {\n    var s = String.new();\n    s.push_str(\"hello\");\n    LabeledText97 { text: s, log: log }\n}\n\nfn test_0097() -> i32 {\n    var log: i32 = 0;\n    do {\n        let lt = make_labeled_97(log.ref);\n        let taken = take_text_97(lt);\n        if taken.len() != 5usize { return 21; }\n    };\n    if log != 1 { return 22; }\n\n    do {\n        let lt2 = make_labeled_97(log.ref);\n        let taken2 = lt2.text;\n        if taken2.len() != 5usize { return 23; }\n    };\n    if log != 2 { return 24; }\n\n    do {\n        let lt3 = make_labeled_97(log.ref);\n        let LabeledText97 { text, log: _ } = lt3;\n        if text.len() != 5usize { return 25; }\n    };\n    if log != 3 { return 26; }\n    0\n}\n\n-- \u2500\u2500 Issue 0125 Part 3: Duplicate immutable witness passed for two quote params \u2500\u2500\nstruct Tag125 where quote v: lift i32 { n: i32 }\n\nfn require_same_125(a: Tag125<x>, b: Tag125<y>) -> i32\nwhere\n    quote x: lift i32,\n    quote y: lift i32,\n    requires Id<x> == Id<y>,\n{\n    a.n + b.n\n}\n\nfn test_0125_dup_witness() -> i32 {\n    let k: i32 = 1;\n    let t1: Tag125<k> = Tag125<k> { n: 10 };\n    let t2: Tag125<k> = Tag125<k> { n: 32 };\n    if require_same_125(t1, t2) != 42 { return 31; }\n    0\n}\n\n-- \u2500\u2500 Issue 0134: String.push_string(s.ref) & String.push_str(s.as_str()) self-realloc \u2500\u2500\nfn test_0134() -> i32 {\n    var s1 = String.from_str(\"ABCDEFGH\");\n    var i: i32 = 0;\n    while i < 8 {\n        s1.push_string(s1.ref);\n        i = i + 1;\n    }\n    if s1.len() != 2048usize or not s1.is_valid_utf8() { return 41; }\n    let sl1 = s1.as_bytes();\n    var j: usize = 0usize;\n    while j < sl1.len() {\n        let b = sl1[j].*;\n        if b < 65u8 or b > 72u8 { return 42; }\n        j = j + 1usize;\n    }\n\n    var s2 = String.from_str(\"ABCDEFGH\");\n    var k: i32 = 0;\n    while k < 8 {\n        s2.push_str(s2.as_str());\n        k = k + 1;\n    }\n    if s2.len() != 2048usize or not s2.is_valid_utf8() { return 43; }\n    let sl2 = s2.as_bytes();\n    var m: usize = 0usize;\n    while m < sl2.len() {\n        let b = sl2[m].*;\n        if b < 65u8 or b > 72u8 { return 44; }\n        m = m + 1usize;\n    }\n    0\n}\n\npub fn main() -> i32 {\n    let r1 = test_0088_closure();\n    if r1 != 0 { return r1; }\n    let r2 = test_0088_aggregates();\n    if r2 != 0 { return r2; }\n    let r3 = test_0097();\n    if r3 != 0 { return r3; }\n    let r4 = test_0125_dup_witness();\n    if r4 != 0 { return r4; }\n    let r5 = test_0134();\n    if r5 != 0 { return r5; }\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 runtime soundness (0088, 0097, 0125, 0134)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0097_full_destructure_drop_reads_moved",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.Box;\nstruct Guard { b: Box<i32>, log: *i32 }\nimpl Drop for Guard {\n    fn drop(*self) { self.log.*.* = self.log.*.* + self.b.as_ptr().*; }\n}\npub fn main() -> i32 {\n    var log: i32 = 0;\n    let g = Guard { b: Box<i32>.new(42), log: log.ref };\n    let Guard { b, log: _ } = g;\n    let _ = b.as_ptr().*;\n    log\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0097_full_destructure_drop_reads_moved)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0097_drop_self_var_alias",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.Box;\nstruct Guard { b: Box<i32>, log: *i32 }\nimpl Drop for Guard {\n    fn drop(*self) {\n        var s = self;\n        self.log.*.* = s.b.as_ptr().*;\n    }\n}\npub fn main() -> i32 {\n    var log: i32 = 0;\n    let g = Guard { b: Box<i32>.new(42), log: log.ref };\n    let moved = g.b;\n    let _ = moved.as_ptr().*;\n    log\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0097_drop_self_var_alias)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0122_oncelock_take_invalidates_get",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.sync.OnceLock;\nuse std.mem.Box;\npub fn main() -> i32 {\n    var cell = OnceLock<Box<i32>>.new();\n    let _ = cell.set(Box<i32>.new(11));\n    let p_box? = unsafe { cell.get() } else { return 0; };\n    let p_val = p_box.as_ptr();\n    let _ = unsafe { cell.take() };\n    p_val.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0122_oncelock_take_invalidates_get)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0122_oncelock_with_ref_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.sync.OnceLock;\nfn make_dangling() -> ?*i32 {\n    var cell = OnceLock<i32>.new();\n    let _ = cell.set(42);\n    unsafe { cell.with_ref(|p| p) }\n}\npub fn main() -> i32 {\n    make_dangling() match { p? => p.*, null => 0 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0122_oncelock_with_ref_escape)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0125_dangling_allocator_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{Allocator, AllocErr, Box, Layout, RawBlock, SystemAllocator};\nstruct SentinelAlloc { alive: u64, inner: SystemAllocator }\nimpl Drop for SentinelAlloc {\n    fn drop(*self) { self.alive.* = 0u64; }\n}\nunsafe impl Allocator for SentinelAlloc {\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock { self.inner.as(Allocator).allocate(layout) }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock { self.inner.as(Allocator).allocate_zeroed(layout) }\n    unsafe fn deallocate(*self, block: RawBlock) { self.inner.as(Allocator).deallocate(block); }\n    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock { self.inner.as(Allocator).reallocate(block, new_layout) }\n}\npub fn main() -> i32 {\n    var a1 = SentinelAlloc { alive: 1u64, inner: SystemAllocator {} };\n    var p: *SentinelAlloc = a1.ref;\n    if true {\n        let b1 = Box<i32, .A = SentinelAlloc, .allocator = p>.new(42)! { _ => return 1 };\n        if true {\n            var inner = SentinelAlloc { alive: 2u64, inner: SystemAllocator {} };\n            p = inner.ref;\n        }\n        let _ = b1;\n    }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0125_dangling_allocator_drop)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0127_stored_fnptr_with_cstr_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.ffi.with_cstr;\nfn id_u8(p: *u8) -> *u8 { p }\nstruct Holder { f: fn(*u8) -> *u8 }\npub fn main() -> i32 {\n    let h = Holder { f: id_u8 };\n    let p! = with_cstr(\"hello\", h.f) else { return 0; };\n    p.*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0127_stored_fnptr_with_cstr_escape)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0128_hof_closure_param_kills_vec",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\nfn run(v: *Vec<i32>, f: %c fn(*Vec<i32>)) where c: Type.vars.Closure {\n    f(v);\n}\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(10);\n    let sl = v.as_slice();\n    run(v.ref, |vp| {\n        var i: i32 = 0;\n        while i < 64 { vp.push(i); i = i + 1; }\n    });\n    sl[0usize].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0128_hof_closure_param_kills_vec)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0129_bufreader_consume_invalidates_fill_buf",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.io.{Cursor, BufReader};\nuse std.collections.Vec;\npub fn main() -> i32 {\n    var src = Vec<u8>.new();\n    src.push(65u8);\n    var br = BufReader<Cursor>.with_capacity(16usize, Cursor.new(src));\n    let sl! = br.fill_buf() else { return 1; };\n    br.consume(1usize);\n    let _ = br.read_byte();\n    sl[0usize].*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0129_bufreader_consume_invalidates_fill_buf)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0132_arc_clone_invalidates_get_mut",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.Arc;\npub fn main() -> i32 {\n    var a = Arc<i32>.new(10);\n    let p? = a.get_mut() else { return 1; };\n    let a2 = a.clone();\n    p.* = 20;\n    a2.get()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0132_arc_clone_invalidates_get_mut)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0133_hashmap_occ_insert_invalidates_get",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.HashMap;\nuse std.mem.Box;\npub fn main() -> i32 {\n    var m = HashMap<i32, Box<i32>>.new();\n    let _ = m.insert(1, Box<i32>.new(10));\n    m.entry(1) match {\n        .occupied(occ) => {\n            var o = occ;\n            let p_val = o.get().as_ptr();\n            let _ = o.insert(Box<i32>.new(22));\n            p_val.*\n        },\n        .vacant(_) => 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0133_hashmap_occ_insert_invalidates_get)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0133_hashmap_or_insert_invalidates_get_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.HashMap;\npub fn main() -> i32 {\n    var m = HashMap<i32, i32>.new();\n    let _ = m.insert(1, 10);\n    let p? = m.get_ptr(1.ref) else { return 1; };\n    let _ = m.entry(2).or_insert(20);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0133_hashmap_or_insert_invalidates_get_ptr)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0133_hashmap_or_insert_invalidates_stale_entry",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.HashMap;\npub fn main() -> i32 {\n    var m = HashMap<i32, i32>.new();\n    let _ = m.insert(1, 10);\n    let e = m.entry(1);\n    let _ = m.entry(2).or_insert(20);\n    e match {\n        .occupied(occ) => occ.get().*,\n        .vacant(_) => 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0133_hashmap_or_insert_invalidates_stale_entry)."
+    },
+    {
+      "id": "soundness_wave7_e2e::wave7_compile_time_soundness_rejections::0133_hashmap_concurrent_vacant_entries",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.HashMap;\npub fn main() -> i32 {\n    var m = HashMap<i32, i32>.new();\n    let e1 = m.entry(42);\n    let e2 = m.entry(42);\n    let _ = e1.or_insert(10);\n    let _ = e2.or_insert(20);\n    m.len().as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 7 compile-time soundness rejection (0133_hashmap_concurrent_vacant_entries)."
+    },
+    {
+      "id": "soundness_wave7_e2e::slice_index_forwards_nested_allocator_by_logical_hole",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.mem.{Allocator, ArenaAllocator, Box};\nuse std.collections.Vec;\n\nfn head(values: Slice<Box<i32, .A = A, .allocator = alloc>>) -> i32\nwhere A: Type, requires A :- Allocator, quote alloc: lift *A\n{\n    values[0usize].get()\n}\n\npub fn main() -> i32 {\n    var arena = ArenaAllocator.new();\n    var values = Vec<Box<i32, .A = ArenaAllocator, .allocator = arena.ref>>.new();\n    let value = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(42i32)! {\n        _ => return 1i32,\n    };\n    values.push(value);\n    head(values.as_slice())\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Slice indexing forwards nested allocator witness by logical hole."
+    },
+    {
+      "id": "soundness_wave7_e2e::drop_uses_physical_witness_for_aliased_allocator_parameters",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.mem.{Allocator, ArenaAllocator};\nuse std.collections.Vec;\n\nstruct Batch where A :- Allocator, quote alloc: lift *A {\n    items: Vec<i32, .A = A, .allocator = alloc>,\n}\n\nfn consume(first: *Batch<A, a>, other: Batch<B, b>) -> usize\nwhere A :- Allocator, quote a: lift *A, B :- Allocator, quote b: lift *B\n{\n    let items = other.items;\n    first.items.len() + items.len()\n}\n\npub fn main() -> i32 {\n    var arena = ArenaAllocator.new();\n    var values = Vec<i32, .A = ArenaAllocator, .allocator = arena.ref>.new();\n    values.push(42i32)! { _ => return 1i32 };\n    let left = Batch<ArenaAllocator, arena.ref> {\n        items: Vec<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(),\n    }\n    let right = Batch<ArenaAllocator, arena.ref> { items: values }\n    if consume(left.ref, right) == 1usize { 42 } else { 2 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Drop uses physical witness for aliased allocator parameters."
+    }
+  ]
+}

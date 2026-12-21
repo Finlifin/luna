@@ -1,0 +1,994 @@
+{
+  "source_rs": "compiler/luna/tests/cli_agent_and_mcp.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "cli_agent_and_mcp::help_lists_all_new_agent_and_mcp_subcommands::root_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "outline",
+          "query",
+          "inspect",
+          "expand",
+          "explain",
+          "eval",
+          "refactor",
+          "mcp"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::help_lists_all_new_agent_and_mcp_subcommands::outline_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "outline",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::help_lists_all_new_agent_and_mcp_subcommands::query_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "query",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::help_lists_all_new_agent_and_mcp_subcommands::inspect_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "inspect",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::help_lists_all_new_agent_and_mcp_subcommands::expand_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "expand",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::help_lists_all_new_agent_and_mcp_subcommands::explain_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "explain",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::help_lists_all_new_agent_and_mcp_subcommands::eval_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "eval",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::help_lists_all_new_agent_and_mcp_subcommands::refactor_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "refactor",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::help_lists_all_new_agent_and_mcp_subcommands::mcp_help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "mcp",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::explain_text_json_and_list_work_end_to_end::explain_E6001_json",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "explain",
+        "E6001",
+        "--format",
+        "json"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "\"code\"",
+          "\"E6001\"",
+          "\"elab\""
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::explain_text_json_and_list_work_end_to_end::explain_E2271",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "explain",
+        "E2271"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "E4012"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::explain_text_json_and_list_work_end_to_end::explain_E4012",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "explain",
+        "E4012"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "E2271"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::explain_text_json_and_list_work_end_to_end::explain_E2272",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "explain",
+        "E2272"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "E2271"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::explain_text_json_and_list_work_end_to_end::explain_list_verify_json",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "explain",
+        "--list",
+        "--stage",
+        "verify",
+        "--format",
+        "json"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "\"codes\""
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::check_json_jsonl_concise_max_diagnostics_and_overlay_work::fail_json_max_1",
+      "mode": "cli",
+      "files": {
+        "broken.fl": "pub fn main() -> i32 {\n    let x: i32 = true;\n    x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "broken.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "--format",
+        "json",
+        "--max-diagnostics",
+        "1",
+        "--sysroot",
+        "{sysroot}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [
+          "\"diagnostics\"",
+          "\"ok\""
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::check_json_jsonl_concise_max_diagnostics_and_overlay_work::overlay_pass_json",
+      "mode": "cli",
+      "files": {
+        "broken.fl": "pub fn main() -> i32 {\n    let x: i32 = true;\n    x\n}\n",
+        "fixed_draft.fl": "pub fn main() -> i32 { 42 }\n"
+      },
+      "c_sources": {},
+      "entry": "broken.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "--format",
+        "json",
+        "--overlay",
+        "{dir}/broken.fl={dir}/fixed_draft.fl",
+        "--sysroot",
+        "{sysroot}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "\"ok\"",
+          "true"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::check_json_jsonl_concise_max_diagnostics_and_overlay_work::overlay_pass_jsonl",
+      "mode": "cli",
+      "files": {
+        "broken.fl": "pub fn main() -> i32 {\n    let x: i32 = true;\n    x\n}\n",
+        "fixed_draft.fl": "pub fn main() -> i32 { 42 }\n"
+      },
+      "c_sources": {},
+      "entry": "broken.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "--format",
+        "jsonl",
+        "--overlay",
+        "{dir}/broken.fl={dir}/fixed_draft.fl",
+        "--sysroot",
+        "{sysroot}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::revamped_luna_test_outputs_clean_text_concise_json_jsonl_and_list::list",
+      "mode": "cli",
+      "files": {
+        "suite.fl": "test alpha_passes { assumes 1 + 1 == 2; }\ntest beta_fails { assumes false; }\n"
+      },
+      "c_sources": {},
+      "entry": "suite.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--list",
+        "--sysroot",
+        "{sysroot}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "(test-inventory"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Discovered 2 tests",
+          "alpha_passes",
+          "beta_fails"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::revamped_luna_test_outputs_clean_text_concise_json_jsonl_and_list::text_mixed",
+      "mode": "cli",
+      "files": {
+        "suite.fl": "test alpha_passes { assumes 1 + 1 == 2; }\ntest beta_fails { assumes false; }\n"
+      },
+      "c_sources": {},
+      "entry": "suite.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--no-ansi",
+        "--sysroot",
+        "{sysroot}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "(test-results",
+          "luna: error:"
+        ],
+        "exit_code": 1,
+        "stdout_contains": [
+          "running 2 tests",
+          "alpha_passes ... ok",
+          "beta_fails ... FAILED",
+          "failures:",
+          "test result: FAILED. 1 passed; 1 failed;"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::revamped_luna_test_outputs_clean_text_concise_json_jsonl_and_list::json_mixed",
+      "mode": "cli",
+      "files": {
+        "suite.fl": "test alpha_passes { assumes 1 + 1 == 2; }\ntest beta_fails { assumes false; }\n"
+      },
+      "c_sources": {},
+      "entry": "suite.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--format",
+        "json",
+        "--sysroot",
+        "{sysroot}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [
+          "\"test_results\"",
+          "\"passed\"",
+          "\"failed\""
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::revamped_luna_test_outputs_clean_text_concise_json_jsonl_and_list::jsonl_filtered",
+      "mode": "cli",
+      "files": {
+        "suite.fl": "test alpha_passes { assumes 1 + 1 == 2; }\ntest beta_fails { assumes false; }\n"
+      },
+      "c_sources": {},
+      "entry": "suite.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "--format",
+        "jsonl",
+        "--filter",
+        "alpha",
+        "--sysroot",
+        "{sysroot}",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "\"suite_start\"",
+          "\"suite_end\""
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::outline_query_expand_dump_item_eval_and_rename_work_end_to_end::outline_flurry",
+      "mode": "cli",
+      "files": {
+        "math.fl": "pub struct Point {\n    x: i32,\n    y: i32,\n}\n\npub fn add_points(a: i32, b: i32) -> i32 {\n    let secret_internal = a + b;\n    secret_internal\n}\n\npub fn caller() -> i32 {\n    add_points(3, 4)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "math.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "outline",
+        "--format",
+        "flurry",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "secret_internal"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [
+          "struct Point",
+          "fn add_points"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::outline_query_expand_dump_item_eval_and_rename_work_end_to_end::outline_json",
+      "mode": "cli",
+      "files": {
+        "math.fl": "pub struct Point {\n    x: i32,\n    y: i32,\n}\n\npub fn add_points(a: i32, b: i32) -> i32 {\n    let secret_internal = a + b;\n    secret_internal\n}\n\npub fn caller() -> i32 {\n    add_points(3, 4)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "math.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "outline",
+        "--format",
+        "json",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "\"items\""
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::outline_query_expand_dump_item_eval_and_rename_work_end_to_end::query_symbol",
+      "mode": "cli",
+      "files": {
+        "math.fl": "pub struct Point {\n    x: i32,\n    y: i32,\n}\n\npub fn add_points(a: i32, b: i32) -> i32 {\n    let secret_internal = a + b;\n    secret_internal\n}\n\npub fn caller() -> i32 {\n    add_points(3, 4)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "math.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "query",
+        "symbol",
+        "add_points",
+        "{dir}",
+        "--format",
+        "json"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "\"symbols\"",
+          "add_points"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::outline_query_expand_dump_item_eval_and_rename_work_end_to_end::dump_hir_item",
+      "mode": "cli",
+      "files": {
+        "math.fl": "pub struct Point {\n    x: i32,\n    y: i32,\n}\n\npub fn add_points(a: i32, b: i32) -> i32 {\n    let secret_internal = a + b;\n    secret_internal\n}\n\npub fn caller() -> i32 {\n    add_points(3, 4)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "math.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "--emit",
+        "hir",
+        "--item",
+        "add_points",
+        "--max-lines",
+        "15",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::outline_query_expand_dump_item_eval_and_rename_work_end_to_end::eval_comptime",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "eval",
+        "--comptime",
+        "--format",
+        "json",
+        "--sysroot",
+        "{sysroot}",
+        "1 + 2 * 3"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "\"ok\"",
+          "7"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::outline_query_expand_dump_item_eval_and_rename_work_end_to_end::inspect_item",
+      "mode": "cli",
+      "files": {
+        "math.fl": "pub struct Point {\n    x: i32,\n    y: i32,\n}\n\npub fn add_points(a: i32, b: i32) -> i32 {\n    let secret_internal = a + b;\n    secret_internal\n}\n\npub fn caller() -> i32 {\n    add_points(3, 4)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "math.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "inspect",
+        "item",
+        "add_points",
+        "{entry}",
+        "--format",
+        "json",
+        "--sysroot",
+        "{sysroot}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "\"add_points\""
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::outline_query_expand_dump_item_eval_and_rename_work_end_to_end::inspect_verify",
+      "mode": "cli",
+      "files": {
+        "math.fl": "pub struct Point {\n    x: i32,\n    y: i32,\n}\n\npub fn add_points(a: i32, b: i32) -> i32 {\n    let secret_internal = a + b;\n    secret_internal\n}\n\npub fn caller() -> i32 {\n    add_points(3, 4)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "math.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "inspect",
+        "verify",
+        "add_points",
+        "{entry}",
+        "--format",
+        "json",
+        "--sysroot",
+        "{sysroot}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "\"items\""
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::outline_query_expand_dump_item_eval_and_rename_work_end_to_end::refactor_rename_dry_run",
+      "mode": "cli",
+      "files": {
+        "math.fl": "pub struct Point {\n    x: i32,\n    y: i32,\n}\n\npub fn add_points(a: i32, b: i32) -> i32 {\n    let secret_internal = a + b;\n    secret_internal\n}\n\npub fn caller() -> i32 {\n    add_points(3, 4)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "math.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "refactor",
+        "rename",
+        "{entry}:6:8",
+        "sum_points",
+        "--dry-run",
+        "--format",
+        "json"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "\"dry_run\"",
+          "\"total_edits\""
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_agent_and_mcp::mcp_stdio_server_handles_lifecycle_and_tool_calls",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "pub fn answer() -> i32 { 42 }\n"
+      },
+      "c_sources": {},
+      "entry": "demo.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "mcp",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "mcp"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Interactive stdio JSON-RPC 2.0 MCP lifecycle test (initialize -> notifications/initialized -> tools/list [16 tools] -> flurry_explain E6001 -> flurry_outline -> shutdown); declarative runner verifies CLI entrypoint without stdin piping."
+    }
+  ]
+}

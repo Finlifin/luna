@@ -1,0 +1,292 @@
+{-
+    `luna_driver.timings` — Env-gated (`LUNA_TIMINGS=1`) per-stage wall-clock
+    breakdown for pinpointing compilation latency across frontend, HIR,
+    elaboration/verification, IIR, FlowIR, codegen, and hydration.
+
+    When `LUNA_TIMINGS` is unset (or `"0"` / `"false"`), the environment check
+    is cached once per process in an `AtomicU32`, and every timing hook performs
+    zero heap allocations and zero clock syscalls.
+-}
+use std.env.env_var;
+use std.fmt.eprintln;
+use std.prelude.*;
+use std.sync.atomics.{AtomicOrdering, AtomicU32, static_atomic_u32}
+use std.time.Instant;
+
+static TIMINGS_ENV_CACHE: AtomicU32 = static_atomic_u32(0u32);
+
+fn parse_env_flag(val: str) -> bool = not val.is_empty() and val != "0" and val != "false";
+
+fn is_enabled() -> bool {
+    let cached = TIMINGS_ENV_CACHE.load(AtomicOrdering.relaxed);
+    return cached == 2u32 while cached != 0u32;
+    let enabled = env_var("LUNA_TIMINGS") match {
+        val! => parse_env_flag(val.as_str()),
+        error _ => false,
+    }
+    TIMINGS_ENV_CACHE.store(if enabled { 2u32 } else { 1u32 }, AtomicOrdering.relaxed);
+    enabled
+}
+
+struct PhaseTimings {
+    enabled: bool,
+    started: ?Instant,
+    hotpatch_pre_read_us: u64,
+    project_read_us: u64,
+    resolve_lex_parse_us: u64,
+    hir_us: u64,
+    elab_verify_us: u64,
+    iir_lower_us: u64,
+    flow_lower_us: u64,
+    flow_inline_opt_us: u64,
+    codegen_user_us: u64,
+    codegen_rt_cert_us: u64,
+    hydrate_us: u64,
+    hotpatch_persist_us: u64,
+    unit_count: usize,
+    product_count: usize,
+}
+
+fn format_ms_2dp(us: u64) -> String {
+    let whole = us / 1000u64;
+    let frac = us % 1000u64 / 10u64;
+    if frac < 10u64 { std.fmt.format("{}.0{}", whole, frac) } else { std.fmt.format("{}.{}", whole, frac) }
+}
+
+fn format_pct_1dp(part_us: u64, total_us: u64) -> String {
+    if total_us == 0u64 {
+        return String.from_str("0.0");
+    }
+    let tenths = part_us.as(u128) * 1000u128 / total_us.as(u128);
+    let whole = (tenths / 10u128).as(u64);
+    let frac = (tenths % 10u128).as(u64);
+    std.fmt.format("{}.{}", whole, frac)
+}
+
+fn append_row(out: *String, label: str, us: u64, total_us: u64) {
+    let ms_txt = format_ms_2dp(us);
+    let pct_txt = format_pct_1dp(us, total_us);
+    out.push_str("  ");
+    out.push_str(label);
+    let pad = if label.len() < 22usize { 22usize - label.len() } else { 1usize }
+    for _ in 0usize..pad {
+        out.push_char(' ');
+    }
+    let ms_pad = if ms_txt.len() < 10usize { 10usize - ms_txt.len() } else { 1usize }
+    for _ in 0usize..ms_pad {
+        out.push_char(' ');
+    }
+    out.push_str(ms_txt.as_str());
+    out.push_str(" ms  (");
+    let pct_pad = if pct_txt.len() < 5usize { 5usize - pct_txt.len() } else { 0usize }
+    for _ in 0usize..pct_pad {
+        out.push_char(' ');
+    }
+    out.push_str(pct_txt.as_str());
+    out.push_str("%)\n");
+}
+
+impl PhaseTimings {
+    fn empty(enabled: bool) -> Self {
+        Self {
+            enabled: enabled,
+            started: if enabled { Instant.now() } else { null },
+            hotpatch_pre_read_us: 0u64,
+            project_read_us: 0u64,
+            resolve_lex_parse_us: 0u64,
+            hir_us: 0u64,
+            elab_verify_us: 0u64,
+            iir_lower_us: 0u64,
+            flow_lower_us: 0u64,
+            flow_inline_opt_us: 0u64,
+            codegen_user_us: 0u64,
+            codegen_rt_cert_us: 0u64,
+            hydrate_us: 0u64,
+            hotpatch_persist_us: 0u64,
+            unit_count: 0usize,
+            product_count: 0usize,
+        }
+    }
+
+    fn from_env() -> Self = Self.empty(is_enabled());
+
+    fn new_enabled() -> Self = Self.empty(true);
+
+    fn mark(*self) -> ?Instant {
+        if self.enabled.* { Instant.now() } else { null }
+    }
+
+    fn elapsed_us(t0: ?Instant) -> u64 {
+        let start? = t0 else { return 0u64; }
+        start.elapsed().as_micros().as(u64)
+    }
+
+    fn render(*self, total_us: u64) -> String {
+        var out = String.new();
+        let total_ms = format_ms_2dp(total_us);
+        std
+            .fmt
+            .format_into(
+                out.ref,
+                "\n=== LUNA_TIMINGS (total: {} ms, units: {}, products: {}) ===\n",
+                total_ms.as_str(),
+                self.unit_count.*,
+                self.product_count.*,
+            );
+        if self.hotpatch_pre_read_us.* > 0u64 {
+            append_row(out.ref, "hotpatch-pre-read", self.hotpatch_pre_read_us.*, total_us);
+        }
+        append_row(out.ref, "project-read", self.project_read_us.*, total_us);
+        append_row(out.ref, "resolve+lex+parse", self.resolve_lex_parse_us.*, total_us);
+        append_row(out.ref, "hir", self.hir_us.*, total_us);
+        append_row(out.ref, "elab+verify", self.elab_verify_us.*, total_us);
+        append_row(out.ref, "iir-lower", self.iir_lower_us.*, total_us);
+        append_row(out.ref, "flow-lower", self.flow_lower_us.*, total_us);
+        append_row(out.ref, "flow-inline+opt", self.flow_inline_opt_us.*, total_us);
+        append_row(out.ref, "codegen", self.codegen_user_us.*, total_us);
+        append_row(out.ref, "codegen-rt+cert", self.codegen_rt_cert_us.*, total_us);
+        append_row(out.ref, "hydrate", self.hydrate_us.*, total_us);
+        if self.hotpatch_persist_us.* > 0u64 {
+            append_row(out.ref, "hotpatch-persist", self.hotpatch_persist_us.*, total_us);
+        }
+        let accounted =
+            self.hotpatch_pre_read_us.*
+                + self.project_read_us.*
+                + self.resolve_lex_parse_us.*
+                + self.hir_us.*
+                + self.elab_verify_us.*
+                + self.iir_lower_us.*
+                + self.flow_lower_us.*
+                + self.flow_inline_opt_us.*
+                + self.codegen_user_us.*
+                + self.codegen_rt_cert_us.*
+                + self.hydrate_us.*
+                + self.hotpatch_persist_us.*;
+        if total_us > accounted {
+            append_row(out.ref, "other", total_us - accounted, total_us);
+        }
+        out
+    }
+
+    fn report_if_enabled(*self) {
+        return while not self.enabled.*;
+        let total_us = Self.elapsed_us(self.started.*);
+        let text = self.render(total_us);
+        eprintln("{}", text.as_str())! {
+            _ => {},
+        }
+    }
+}
+
+fn mark_opt(t: ?*PhaseTimings) -> ?Instant {
+    let prof? = t else { return null; }
+    prof.mark()
+}
+
+fn add_resolve_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.resolve_lex_parse_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_hir_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.hir_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_elab_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.elab_verify_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_iir_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.iir_lower_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_flow_lower_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.flow_lower_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_flow_inline_opt_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.flow_inline_opt_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_codegen_user_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.codegen_user_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_codegen_rt_cert_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.codegen_rt_cert_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_hydrate_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.hydrate_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_hotpatch_persist_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.hotpatch_persist_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn set_units(t: ?*PhaseTimings, count: usize) {
+    let prof? = t else { return; }
+    prof.unit_count.* = count;
+}
+
+fn set_products(t: ?*PhaseTimings, count: usize) {
+    let prof? = t else { return; }
+    prof.product_count.* = count;
+}
+
+test timings_env_flag_and_report_formatting {
+    std.panic.assert(parse_env_flag("1"));
+    std.panic.assert(parse_env_flag("true"));
+    std.panic.assert(not parse_env_flag(""));
+    std.panic.assert(not parse_env_flag("0"));
+    std.panic.assert(not parse_env_flag("false"));
+
+    var disabled = PhaseTimings.empty(false);
+    std.panic.assert(disabled.ref.mark().is_none());
+    std.panic.assert_eq(PhaseTimings.elapsed_us(null), 0u64);
+
+    var prof = PhaseTimings.new_enabled();
+    prof.project_read_us = 1_500u64;
+    prof.resolve_lex_parse_us = 12_050u64;
+    prof.hir_us = 8_000u64;
+    prof.elab_verify_us = 50_000u64;
+    prof.iir_lower_us = 10_000u64;
+    prof.flow_lower_us = 9_000u64;
+    prof.codegen_user_us = 7_000u64;
+    prof.hydrate_us = 2_450u64;
+    prof.unit_count = 1001usize;
+    prof.product_count = 1002usize;
+
+    let rendered = prof.ref.render(100_000u64);
+    let txt = rendered.as_str();
+    std.panic.assert(txt.contains("total: 100.00 ms, units: 1001, products: 1002"));
+    std.panic.assert(txt.contains("project-read"));
+    std.panic.assert(txt.contains("1.50 ms"));
+    std.panic.assert(txt.contains("resolve+lex+parse"));
+    std.panic.assert(txt.contains("12.05 ms"));
+    std.panic.assert(txt.contains("elab+verify"));
+    std.panic.assert(txt.contains("50.0%"));
+    std.panic.assert(txt.contains("iir-lower"));
+    std.panic.assert(txt.contains("flow-lower"));
+    std.panic.assert(txt.contains("codegen"));
+    std.panic.assert(txt.contains("hydrate"));
+}

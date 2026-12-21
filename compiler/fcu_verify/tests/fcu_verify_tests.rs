@@ -3240,27 +3240,46 @@ fn div_05_04_global_static_decl_id_zero_and_mutability_distinction() {
         Some(diag_code::PURE_VIOLATION)
     );
 
-    // 3. Issue 0182: Flurry's initialized non-volatile `static` storage is still writable in safe
-    //    code (`G = ...` / `G.ref.* = ...`) regardless of `StaticData.is_mut`; reading it inside
-    //    `pure fn` MUST fail with E7501 until a genuinely non-writable static form exists (`DR-0016`).
-    let bad_pure_init_static = alloc_fn_decl(
+    // 3. DR-0016 / Issue 0182: Pure initialized immutable `static` (`is_mut: false`, non-volatile,
+    //    no interior mutability) is P4/P5 pure on read, while writing to it fails with E7305.
+    let ok_pure_imm_static = alloc_fn_decl(
         &fcu,
         ModuleId(0),
-        "bad_pure_init_static",
+        "ok_pure_imm_static",
         ContractBoundary::Private,
         DeclFlags::IS_PURE,
     );
-    let mut b = new_builder(bad_pure_init_static, ContractBoundary::Private);
+    let mut b = new_builder(ok_pure_imm_static, ContractBoundary::Private);
     b.header.flags |= BodyFlags::PURE;
     let addr = b.emit_static_address(imm_static_decl, tr(i32_ptr), SPAN);
     let load = b.emit_read_ptr(addr, tr(TermId::I32), SPAN);
-    attach_body(&fcu, bad_pure_init_static, b.finish(load));
+    attach_body(&fcu, ok_pure_imm_static, b.finish(load));
 
-    let err_init = verify_unit(&mut pt, VerifyKey::Decl(bad_pure_init_static), &provider)
-        .expect_err("Issue 0182: pure fn reading writable initialized static must fail E7501");
+    let sid_imm = verify_unit(&mut pt, VerifyKey::Decl(ok_pure_imm_static), &provider)
+        .expect("DR-0016: pure fn reading immutable non-interior-mutable static must pass");
     assert_eq!(
-        fcu.diags.get(err_init).unwrap().code,
-        Some(diag_code::PURE_VIOLATION)
+        fcu.summaries.get(sid_imm).unwrap().purity_tier_enum(),
+        PurityTier::P5
+    );
+
+    let bad_write_imm_static = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "bad_write_imm_static",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(bad_write_imm_static, ContractBoundary::Private);
+    let addr = b.emit_static_address(imm_static_decl, tr(i32_ptr), SPAN);
+    let val = b.emit_lit_i64(42, tr(TermId::I32), SPAN);
+    let store = b.emit_write_ptr(addr, val, tr(TermId::VOID), SPAN);
+    attach_body(&fcu, bad_write_imm_static, b.finish(store));
+
+    let err_write = verify_unit(&mut pt, VerifyKey::Decl(bad_write_imm_static), &provider)
+        .expect_err("DR-0016: mutating immutable static must fail E7305");
+    assert_eq!(
+        fcu.diags.get(err_write).unwrap().code,
+        Some(diag_code::LOCAL_REACHABILITY_VIOLATION)
     );
 
     // 4. Reading immutable `MemoryRootKind::Constant` (rodata / `const`) in `pure fn` STILL passes (>= P4).

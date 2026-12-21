@@ -1,0 +1,30 @@
+{-
+    `luna_pipeline`: Layer 3A compilation pipeline orchestration core.
+    Atomic CGU differentiation (`CguAtomKey`), attribute-driven routing and
+    augmentation (`^attrs.pipeline.*` / `^attrs.compilation.project`),
+    strongly-typed Pass DAG scheduler with content-addressed caching, canonical
+    4 KiB `.flprod` wire PODs & `CguProduct`, `HydrationGraph` high-level IR,
+    bidirectional single-flight backend reflection (`ensure_cgu_facts` +
+    monotonic `CertifiedBound`), and Lisp S-expression `Display` adapters.
+    Zero LLVM or target-ISA dependencies.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_pipeline",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Atomic CGU planning, attribute routing/augmentation, typed Pass DAG, "
+        ++ "canonical .flprod wire PODs, HydrationGraph IR, and single-flight backend reflection",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_pool: { path: "../pool" },
+        luna_body_ir: { path: "../body_ir" },
+        luna_fcu: { path: "../fcu" },
+        luna_iir: { path: "../iir" },
+        crypto_hash: { path: "../../packages/crypto_hash" },
+        target_kit: { path: "../../packages/target_kit" },
+        soa_kit: { path: "../../packages/soa_kit" },
+        ordered_map: { path: "../../packages/ordered_map" },
+    },
+}

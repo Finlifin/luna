@@ -4,14 +4,14 @@ use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 
-pub fn nominal_head(fc: *Fcu<>, id: TermId) -> ?DeclId {
+pub fn nominal_head(fc: *Fcu, id: TermId) -> ?DeclId {
     let tag = fc.pool.tag_of(id);
     return DeclId.new(fc.pool.data_of(id)) while tag == RawTermTag.nominal_nullary;
     return null while tag != RawTermTag.nominal and tag != RawTermTag.normal_form_type;
     DeclId.new(fc.pool.extra_word(id, 0usize)?)
 }
 
-pub fn type_kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool {
+pub fn type_kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool {
     let tag = fc.pool.tag_of(t);
     let n = t.raw_u32();
     axis match {
@@ -110,7 +110,7 @@ pub fn type_qualifier(tag: RawTermTag, axis: u32) -> ?bool {
 }
 
 test numeric_type_kinds_use_the_same_integer_descriptor_at_all_widths {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let narrow = fc.ref.pool.integer_type(1u16, false).unwrap();
     let wide = fc.ref.pool.integer_type(71u16, true).unwrap();
     std.panic.assert(type_kind(fc.ref, narrow, 3u32).unwrap());

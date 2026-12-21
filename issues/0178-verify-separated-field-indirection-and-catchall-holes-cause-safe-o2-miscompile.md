@@ -1,7 +1,7 @@
 # Issue 0178: `verify_separated` has field-indirection confusion and catch-all `_ => {}` holes, letting 5 distinct 100%-safe aliasing patterns pass `requires separated(p0, p1)` and silently miscompile at `-O2`
 
 - **Severity**: **Sev-0** (100%-safe silent `-O2` miscompilation across 5 independent vectors: `O0=42 | O2=31` where all 5 vectors silently return stale values!)
-- **Status**: Open (reproduced on `luna-s1-wave15`, `sound/fixes@3cfbb86c`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `luna-s1-wave15`, `sound/fixes@3cfbb86c`)
 - **Affected Subsystem**: `compiler/fcu_verify/src/memory_effects.rs:8875-9093` (`verify_separated`)
 
 ## Authoritative `docs/` Citations

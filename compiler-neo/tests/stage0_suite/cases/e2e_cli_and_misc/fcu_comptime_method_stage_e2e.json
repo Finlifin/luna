@@ -1,0 +1,121 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_comptime_method_stage_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_comptime_method_stage_e2e::reject_runtime_inputs_during_check",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Made { value: i32 }\n\ncomptime impl Made {\n    pub comptime fn answer(input: i32) -> i32 = input;\n    pub pure comptime fn named(.input: i32 = 1i32) -> i32 = input;\n    pub comptime fn extract(self) -> i32 = self.value;\n}\n\nimpl Made {\n    pub pure comptime fn twice(input: i32) -> i32 = 2i32 * input;\n}\n\nfn runtime_number() -> i32 = 21i32;\n\nfn positional(input: i32) -> i32 { Made.answer(input) }\nfn named(input: i32) -> i32 { Made.named(.input = input) }\nfn receiver(input: Made) -> i32 { input.extract() }\nfn other_phase(input: i32) -> i32 { Made.twice(input) }\nfn nested() -> i32 { Made.answer(runtime_number()) }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [
+          "cannot call runtime function `runtime_number`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Expects 4x E2268 + 1 runtime_number error (5 errors total)."
+    },
+    {
+      "id": "fcu_comptime_method_stage_e2e::fold_constant_inputs_from_a_runtime_function",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Made { value: i32 }\n\ncomptime impl Made {\n    pub comptime fn answer(input: i32) -> i32 = input;\n    pub pure comptime fn named(.input: i32 = 1i32) -> i32 = input;\n    pub comptime fn extract(self) -> i32 = self.value;\n}\n\nimpl Made {\n    pub pure comptime fn twice(input: i32) -> i32 = 2i32 * input;\n}\n\nfn runtime_number() -> i32 = 21i32;\n\nfn main() -> i32 {\n    let plain = Made.answer(19i32);\n    let computed = Made.twice(17i32 + 4i32);\n    let named = Made.named(.input = 9i32);\n    let receiver = Made { value: 8i32 }.extract();\n    plain + computed + named + receiver - 78i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Constant positional, named, and receiver comptime methods fold in runtime fn."
+    },
+    {
+      "id": "fcu_comptime_method_stage_e2e::comptime_defaults_check_stage_before_call_site_overrides",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn bad(n: i32, comptime .k: i32 = n) -> i32 = k;\nfn unused(n: i32, comptime .k: i32 = n + 1) -> i32 = k;\nfn valid(comptime n: i32, comptime .k: i32 = n) -> i32 = k;\nfn late(n: i32, .k: i32 = n) -> i32 = k;\nfn main() -> i32 = bad(1, .k = 2) + valid(3) + late(4);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Expects 2x E2268 for comptime default expressions referencing runtime params."
+    },
+    {
+      "id": "fcu_comptime_method_stage_e2e::named_inputs_preserve_the_parameter_stage_in_runtime_functions",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn add(x: i32, implicit comptime y: i32) -> i32 = x + y;\nfn optional(x: i32, comptime .y: i32 = 2) -> i32 = x + y;\nfn runtime(x: i32, implicit y: i32) -> i32 = x + y;\nfn first(z: i32) -> i32 = add(40, .y = z);\nfn second(z: i32) -> i32 = optional(40, .y = z + 1);\nfn valid(z: i32) -> i32 = runtime(40, .y = z) + add(z, .y = 2);\nfn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Expects 2x E2268 when passing runtime args to comptime implicit/optional named params."
+    }
+  ]
+}

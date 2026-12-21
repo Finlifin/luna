@@ -1,0 +1,67 @@
+{-
+    `luna_flow_ir.errors` — 中端 FlowIR、Exo 2 Cursor、SPL-PCSP 与 MimIR 方言错误类型。
+
+    遵循 `AGENTS.md` §5：所有错误枚举严格使用 `PascalCaseErr` 与 `PascalCase` 变体。
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum FlowErr {
+    MalformedPacket,
+    InvalidNodeId,
+    InvalidRegionId,
+    InvalidValId,
+    InvalidStateChain,
+    RegionCycleDetected,
+    RegionNotClosed,
+    StateEdgeNotLinear,
+    UnsupportedIirInst,
+    InvalidSummary,
+    InlineRejected,
+    IsaFeatureMismatch,
+    FrameBoundExceeded,
+    DialectVerificationFailed,
+    UnknownDialectOp,
+    PurityMonotonicityViolation,
+    NestingInvariantViolation,
+}
+
+derive Clone, Copy, Eq, Debug for FlowErr;
+
+unsafe impl Send for FlowErr {}
+
+unsafe impl Sync for FlowErr {}
+
+pub enum CursorErr {
+    StaleCursor,
+    InvalidTargetKind,
+    PurityViolation,
+    StateAliasing,
+    EffectOrderViolation,
+    LinearityViolation,
+    BoundExceeded,
+    InvalidTileFactor,
+    NestingViolation,
+    OutOfBounds,
+}
+
+derive Clone, Copy, Eq, Debug for CursorErr;
+
+unsafe impl Send for CursorErr {}
+
+unsafe impl Sync for CursorErr {}
+
+pub enum SplErr {
+    InvalidPostOrder,
+    BreakDepthExceeded,
+    DomainTooLarge,
+    CandidateBudgetExceeded,
+    InvalidBoundaryVertex,
+    IrreducibleFallbackRequired,
+}
+
+derive Clone, Copy, Eq, Debug for SplErr;
+
+unsafe impl Send for SplErr {}
+
+unsafe impl Sync for SplErr {}

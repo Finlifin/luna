@@ -3,7 +3,7 @@ use builtin.mem.{drop as retire_value}
 use collections.vec.Vec;
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
 use mem.layout.Layout;
-use sync.atomics.{AtomicOrdering, AtomicU32, AtomicU64, static_atomic_u32, static_atomic_u64}
+use sync.atomics.{AtomicOrdering, AtomicU32, AtomicU64, AtomicUsize, fence, static_atomic_u32, static_atomic_u64}
 use sync.futex.{cpu_spin_hint, futex_wait, futex_wake_all}
 use sync.marker.{Send, Sync}
 use sync.thread;
@@ -59,11 +59,30 @@ const RW_READER_MAX: u32 = 2147483646u32;   -- 0x7FFF_FFFE
 struct TVarCellHeader {
     version: AtomicU64,
     rw_lock: AtomicU32,
+    refs: AtomicUsize,
+    cell_addr: usize,
+    cell_layout: Layout,
+    alloc_addr: usize,
+    release_cell_fn: fn(usize, Layout, usize) -> void,
 }
 
 impl TVarCellHeader {
-    fn new(initial_version: u64) -> Self {
-        TVarCellHeader { version: AtomicU64.new(initial_version), rw_lock: AtomicU32.new(0u32) }
+    fn new(
+        initial_version: u64,
+        cell_addr: usize,
+        cell_layout: Layout,
+        alloc_addr: usize,
+        release_cell_fn: fn(usize, Layout, usize) -> void,
+    ) -> Self {
+        TVarCellHeader {
+            version: AtomicU64.new(initial_version),
+            rw_lock: AtomicU32.new(0u32),
+            refs: AtomicUsize.new(1usize),
+            cell_addr: cell_addr,
+            cell_layout: cell_layout,
+            alloc_addr: alloc_addr,
+            release_cell_fn: release_cell_fn,
+        }
     }
 
     fn try_acquire_read(*self) -> bool {
@@ -137,6 +156,43 @@ impl TVarCellHeader {
     }
 }
 
+fn retain_header_ref(header_addr: usize) {
+    return while header_addr == 0usize;
+    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, header_addr) }
+    let prev = header.refs.fetch_add(1usize, AtomicOrdering.relaxed);
+    if prev == 0usize or prev >= (0usize -% 2usize) {
+        builtin.control.runtime_abort();
+    }
+}
+
+fn release_header_ref(header_addr: usize) {
+    return while header_addr == 0usize;
+    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, header_addr) }
+    let prev = header.refs.fetch_sub(1usize, AtomicOrdering.release);
+    if prev == 1usize {
+        fence(AtomicOrdering.acquire);
+        let cell_addr = header.cell_addr.*;
+        let cell_layout = header.cell_layout.*;
+        let alloc_addr = header.alloc_addr.*;
+        let release_fn = header.release_cell_fn.*;
+        release_fn(cell_addr, cell_layout, alloc_addr);
+    }
+}
+
+fn release_tvar_cell(cell_addr: usize, layout: Layout, alloc_addr: usize)
+where
+    T: Type,
+    A: Type,
+    requires A :- Allocator,
+{
+    let cell = unsafe { builtin.mem.raw_read(TVarCell<T>, cell_addr) }
+    retire_value(cell.value);
+    let alloc_ptr = unsafe { builtin.mem.raw_ptr(A, alloc_addr) }
+    unsafe {
+        alloc_ptr.as(Allocator).deallocate(RawBlock.from_raw_parts(cell_addr, layout));
+    }
+}
+
 struct TVarCell where T: Type {
     header: TVarCellHeader,
     value: T,
@@ -171,13 +227,9 @@ where
         if addr == 0usize {
             return;
         }
-        let layout = self.raw_layout.*;
+        let h_addr = self.header_addr();
         self.raw_addr.* = 0usize;
-        let cell = unsafe { builtin.mem.raw_read(TVarCell<T>, addr) }
-        retire_value(cell.value);
-        unsafe {
-            alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
-        }
+        release_header_ref(h_addr);
     }
 }
 
@@ -193,7 +245,19 @@ where
         let layout? = Layout.of(TVarCell<T>) else { return error AllocErr.InvalidLayout; }
         let block = alloc.as(Allocator).allocate(layout)!;
         let init_ver = stm_global_clock.load(AtomicOrdering.acquire);
-        let cell = TVarCell<T> { header: TVarCellHeader.new(init_ver), value: value }
+        let alloc_addr = unsafe { builtin.mem.ptr_addr(alloc) }
+        let cell = TVarCell<T> {
+            header: TVarCellHeader.new(
+                init_ver,
+                block.address(),
+                block.layout(),
+                alloc_addr,
+                |ca: usize, cl: Layout, aa: usize| {
+                    release_tvar_cell<T, A>(ca, cl, aa);
+                },
+            ),
+            value: value,
+        }
         unsafe {
             builtin.mem.raw_write(block.address(), cell);
         }
@@ -297,7 +361,13 @@ struct ReadEntry {
     version: u64,
 }
 
-derive Clone, Copy, Eq for ReadEntry;
+impl Drop for ReadEntry {
+    fn drop(*self) {
+        let h_addr = self.header_addr.*;
+        self.header_addr.* = 0usize;
+        release_header_ref(h_addr);
+    }
+}
 
 -- The log entry owns one staged allocation. Committing moves out its
 -- contents, but the entry remains responsible for releasing the slot.
@@ -325,6 +395,8 @@ where
     fn drop(*self) {
         let addr = self.staged_addr.*;
         let layout = self.staged_layout.*;
+        let h_addr = self.header_addr.*;
+        self.header_addr.* = 0usize;
         if not self.committed.* {
             let discard = self.drop_fn.*;
             discard(addr);
@@ -334,6 +406,7 @@ where
                 alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
             }
         }
+        release_header_ref(h_addr);
     }
 }
 
@@ -441,10 +514,10 @@ where
         let n = self.reads.len();
         var i: usize = 0usize;
         while i < n {
-            self.reads.get(i) match {
+            self.reads.get_ref(i) match {
                 entry? => {
-                    if entry.header_addr == header_addr {
-                        if entry.version != version {
+                    if entry.header_addr.* == header_addr {
+                        if entry.version.* != version {
                             return error StmErr.Conflict;
                         }
                         return;
@@ -454,6 +527,7 @@ where
             }
             i = i + 1usize;
         }
+        retain_header_ref(header_addr);
         self.reads.try_push(ReadEntry { header_addr: header_addr, version: version })! {
             _ => return error StmErr.Conflict,
         };
@@ -568,6 +642,7 @@ where
             builtin.mem.raw_write(staged_addr, value);
         }
 
+        retain_header_ref(h_addr);
         let entry = WriteEntry<.A = A, .allocator = alloc> {
             header_addr: h_addr,
             value_addr: tv.value_addr(),
@@ -628,9 +703,9 @@ where
         let n = child.reads.len();
         var i: usize = 0usize;
         while i < n {
-            child.reads.get(i) match {
+            child.reads.get_ref(i) match {
                 r? => {
-                    self.record_read(r.header_addr, r.version)!;
+                    self.record_read(r.header_addr.*, r.version.*)!;
                 },
                 null => {},
             }
@@ -773,15 +848,17 @@ where
         let n = self.reads.len();
         var i: usize = 0usize;
         while i < n {
-            self.reads.get(i) match {
+            self.reads.get_ref(i) match {
                 r? => {
-                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, r.header_addr) }
+                    let h_addr = r.header_addr.*;
+                    let ver = r.version.*;
+                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, h_addr) }
 
                     -- If locked by another transaction (not in our locked write-set), conflict!
-                    if not self.write_set_contains(r.header_addr) and header.is_write_locked() {
+                    if not self.write_set_contains(h_addr) and header.is_write_locked() {
                         return false;
                     }
-                    if header.version.load(AtomicOrdering.acquire) != r.version {
+                    if header.version.load(AtomicOrdering.acquire) != ver {
                         return false;
                     }
                 },
@@ -796,10 +873,10 @@ where
         let n = self.reads.len();
         var i: usize = 0usize;
         while i < n {
-            self.reads.get(i) match {
+            self.reads.get_ref(i) match {
                 r? => {
-                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, r.header_addr) }
-                    if header.version.load(AtomicOrdering.acquire) != r.version {
+                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, r.header_addr.*) }
+                    if header.version.load(AtomicOrdering.acquire) != r.version.* {
                         return true;
                     }
                 },

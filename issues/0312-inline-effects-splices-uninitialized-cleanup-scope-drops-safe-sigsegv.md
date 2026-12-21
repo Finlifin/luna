@@ -1,7 +1,7 @@
 # Issue 0312: `inline_effects` Splices Uninitialized `CleanupScope` Drops on Early `return` / `break` / `continue` / `resume`, Causing 100%-Safe `Drop` on Unconstructed Stack Memory (`SIGSEGV` at `-O0` vs UB at `-O2`)
 
 - **Severity**: Sev-0 (100%-safe memory corruption: invokes `Drop::drop` on locals declared AFTER an `inline effect` request or `resume` site that were NEVER initialized, causing immediate `SIGSEGV (139)` at `-O0` and O0-vs-O2 UB divergence)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`)
+- **Status**: Resolved (tracked initialized locals in execution order across `RewriteCtx` and `UnitCloner`, skipped `synthetic` `CleanupScope` drops during early exits, and filtered spliced `callee_drops` and `arm_drops` via `drop_inst_is_initialized`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/inline_effects.rs:302-310, 779-782` (`active_outer_drops` / `active_callee_drops` record the entire enclosing `CleanupScope.drops` list without distinguishing locals initialized before vs after the `EffectRequest` site)
   - `compiler/fcu_iir/src/inline_effects.rs:2680-2726, 2757-2840` (`UnitCloner` on `Break`, `Continue`, `Return`, and `EffectResume` unconditionally splices all drops in `callee_drops`, `outer_drops`, and `arm_drops`, dropping unconstructed later locals)

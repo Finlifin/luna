@@ -10,7 +10,7 @@ use std.prelude.*;
 use tests.{app, id, ty, witness}
 
 test unresolved_requirements_preserve_the_reason_over_a_blanket {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let t = p.try_bound(0u32, 0u32, 0u32).unwrap();
     let target = TermId.ty_u32;
@@ -92,9 +92,9 @@ test unresolved_requirements_preserve_the_reason_over_a_blanket {
         );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
     let expected =
         [
@@ -124,7 +124,7 @@ test unresolved_requirements_preserve_the_reason_over_a_blanket {
 }
 
 test trait_arguments_rank_specializations_and_survive_projection {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let iface = unit.ref.decls.add();
     let member = unit.ref.decls.add();
     let names = [member];
@@ -174,9 +174,9 @@ test trait_arguments_rank_specializations_and_survive_projection {
         );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let args = [ty(TermId.ty_u8)];
     let result =
         normalize_assoc_type(
@@ -223,7 +223,7 @@ test trait_arguments_rank_specializations_and_survive_projection {
 }
 
 test trait_arguments_contribute_runtime_delivery_classes {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let t = p.try_bound(0u32, 0u32, 2u32).unwrap();
     let iface = id(4u32);
@@ -249,10 +249,10 @@ test trait_arguments_contribute_runtime_delivery_classes {
         );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
-    var builder = BodyIrBuilder<>.new(id(8u32));
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    var builder = BodyIrBuilder.new(id(8u32));
     let local = LocalMeta {
         name: SymId.empty,
         ty: ty(target),
@@ -297,7 +297,7 @@ test trait_arguments_contribute_runtime_delivery_classes {
 }
 
 test separately_declared_comptime_track_competes_at_the_same_precision {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let runtime = id(0u32);
     let staged = id(1u32);
     let p = unit.ref.pool;
@@ -362,9 +362,9 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
         );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
     let before = overlay.checkpoint();
     overlay.register(.comptime_trait(runtime), staged);
@@ -422,7 +422,7 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
 }
 
 test later_obligations_share_the_budget_spent_on_earlier_proofs {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let iface = id(42u32);
     let target = TermId.ty_i32;
@@ -452,9 +452,9 @@ test later_obligations_share_the_budget_spent_on_earlier_proofs {
         );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
     let tight =
         select_trait_impl(
@@ -485,7 +485,7 @@ test later_obligations_share_the_budget_spent_on_earlier_proofs {
 }
 
 test an_unproved_guard_grants_no_resource_permissions_or_cleanup_exemption {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let rigid = p.alloc_term(RawTermTag.rigid_type, 1u32);
     let target = TermId.ty_u32;
@@ -503,11 +503,11 @@ test an_unproved_guard_grants_no_resource_permissions_or_cleanup_exemption {
     std.panic.assert(index.add_for(p, rule));
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let kinds = [protocols.ResourceKind.copy, .clone, .send, .sync, .drop];
     for i in 0usize..kinds.as_slice().len() {
-        var scope = ImplOverlay<>.new();
+        var scope = ImplOverlay.new();
         scope.ref.register(.resource(kinds[i].*), iface);
         let result = resources.classify_resource_traits(pt.ref, ty(target), scope.ref, inf.ref, ptc.ref);
         let expected =
@@ -526,7 +526,7 @@ test an_unproved_guard_grants_no_resource_permissions_or_cleanup_exemption {
 }
 
 test nested_resource_obligations_check_the_owner_without_proving_reach_in_ptc {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let ptr = p.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     let region = [ptr.raw_u32(), TermId.ty_reachability.raw_u32(), 0u32];
@@ -548,9 +548,9 @@ test nested_resource_obligations_check_the_owner_without_proving_reach_in_ptc {
     std.panic.assert(index.add_for(p, concrete));
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
-    var scope = ImplOverlay<>.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    var scope = ImplOverlay.new();
     let ordinary =
         select_trait_impl(
             pt.ref,
@@ -580,15 +580,15 @@ test nested_resource_obligations_check_the_owner_without_proving_reach_in_ptc {
 
 test conditional_capabilities_require_proofs_for_both_qualifier_cases {
     for count in 1u32..3u32 {
-        var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var unit = Fcu.new(TargetSpec.host_x86_64_linux());
         let p = unit.ref.pool;
         let rigid = p.alloc_term(RawTermTag.rigid_type, 1u32);
         let target = p.alloc_term(RawTermTag.optional, rigid.raw_u32());
         let iface = id(25u32);
-        var inf = InferenceArena<>.new();
-        var scope = ImplOverlay<>.new();
+        var inf = InferenceArena.new();
+        var scope = ImplOverlay.new();
         scope.ref.register(.resource(.clone), iface);
-        var ptc = PtcSolver<>.new();
+        var ptc = PtcSolver.new();
         let empty = Vec<TypeRef>.new();
 
         var index = ImplIndexBuilder.new();
@@ -628,9 +628,429 @@ test conditional_capabilities_require_proofs_for_both_qualifier_cases {
         ptc.rollback(mark);
         std.panic.assert_eq(ptc.scope_depth(), 0u32);
 
-        var cleanup = ImplOverlay<>.new();
+        var cleanup = ImplOverlay.new();
         cleanup.ref.register(.resource(.drop), iface);
         let result = resources.classify_resource_traits(pt.ref, ty(target), cleanup.ref, inf.ref, ptc.ref);
         std.panic.assert(result matches error resources.ResourceErr.Unresolved(_, _, _));
     }
+}
+
+test blanket_integer_copy_clone_classifies_generic_associated_optional_and_sized_int {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let decls = unit.ref.decls;
+    let writer_trait = decls.add();
+    let err_member = decls.add();
+    let members = [err_member];
+    std.panic.assert(decls.set_associated(writer_trait, members.as_slice()));
+    let copy_trait = decls.add();
+    let clone_trait = decls.add();
+
+    let p = unit.ref.pool;
+    let bound = p.try_bound(0u32, 0u32, 0u32).unwrap();
+    let opt_bound = p.alloc_term(RawTermTag.optional, bound.raw_u32());
+    let rigid = p.alloc_term(RawTermTag.rigid_type, 1u32);
+    let opt_rigid = p.alloc_term(RawTermTag.optional, rigid.raw_u32());
+    let assoc_words = [writer_trait.raw_u32(), err_member.raw_u32(), rigid.raw_u32(), 0u32];
+    let assoc_ty = p.intern(RawTermTag.associated_type, 0u32, assoc_words.as_slice());
+    let u7_ty = p.integer_type(7u16, false).unwrap();
+
+    var index = ImplIndexBuilder.new();
+    let is_int_req = index.requirements([ImplRequirement.test_type(bound, 19u32)].as_slice());
+    let bound_copy_req = index.requirements([ImplRequirement.satisfies(bound, copy_trait)].as_slice());
+    let bound_clone_req = index.requirements([ImplRequirement.satisfies(bound, clone_trait)].as_slice());
+
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: decls.add(),
+                        trait_decl: clone_trait,
+                        subject: bound,
+                        phase: .runtime,
+                        params: 1u32,
+                        constraints: is_int_req,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: decls.add(),
+                        trait_decl: copy_trait,
+                        subject: bound,
+                        phase: .runtime,
+                        params: 1u32,
+                        constraints: is_int_req,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: decls.add(),
+                        trait_decl: clone_trait,
+                        subject: opt_bound,
+                        phase: .runtime,
+                        params: 1u32,
+                        constraints: bound_clone_req,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: decls.add(),
+                        trait_decl: copy_trait,
+                        subject: opt_bound,
+                        phase: .runtime,
+                        params: 1u32,
+                        constraints: bound_copy_req,
+                    },
+                ),
+        );
+    unit.ref.impl_index.* = index.freeze();
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var scope = ImplOverlay.new();
+    scope.ref.register(.resource(.copy), copy_trait);
+    scope.ref.register(.resource(.clone), clone_trait);
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    let empty = Slice<TypeRef>.empty();
+
+    -- Coherence preserved: explicit Copy selection on unconstrained T stays unprovable.
+    let explicit =
+        select_trait_impl(
+            pt.ref,
+            ty(rigid),
+            copy_trait,
+            empty,
+            .runtime_phase,
+            scope.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert_eq(explicit, SelectOutcome.unresolved_requirement(.unprovable));
+
+    -- Resource classification on unconstrained T, W.as(ByteWriter).Err, and ?T succeeds conservatively.
+    let generic_flags =
+        resources.classify_resource_traits(pt.ref, ty(rigid), scope.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not generic_flags.is_copy and not generic_flags.is_clone and generic_flags.needs_drop);
+
+    let assoc_flags =
+        resources.classify_resource_traits(pt.ref, ty(assoc_ty), scope.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not assoc_flags.is_copy and not assoc_flags.is_clone and assoc_flags.needs_drop);
+
+    let opt_flags =
+        resources.classify_resource_traits(pt.ref, ty(opt_rigid), scope.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not opt_flags.is_copy and not opt_flags.is_clone and opt_flags.needs_drop);
+
+    -- Arbitrary-width SizedInt satisfies the blanket integer Copy/Clone impls.
+    let u7_flags =
+        resources.classify_resource_traits(pt.ref, ty(u7_ty), scope.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(u7_flags.is_copy and u7_flags.is_clone and not u7_flags.needs_drop);
+
+    -- PTC-proven signed integer rigid T is Copy + Clone with no spurious drop glue.
+    let mark = ptc.checkpoint();
+    std.panic.assert(ptc.assume_guard(unit.ref.pool, [ImplRequirement.test_type(rigid, 20u32)].as_slice()));
+    let int_flags =
+        resources.classify_resource_traits(pt.ref, ty(rigid), scope.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(int_flags.is_copy and int_flags.is_clone and not int_flags.needs_drop);
+    ptc.rollback(mark);
+    std.panic.assert_eq(ptc.scope_depth(), 0u32);
+    let after = ptc.checkpoint();
+    std.panic.assert_eq(after.guard_len, 0usize);
+    ptc.rollback(after);
+    std.panic.assert_eq(ptc.scope_depth(), 0u32);
+}
+
+test comptime_clone_for_integer_never_shadows_runtime_integer_clone_blanket {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let copy_trait = id(10u32);
+    let clone_trait = id(11u32);
+    let comptime_clone = id(12u32);
+    let rt_clone_impl = id(20u32);
+    let rt_copy_impl = id(21u32);
+    let ct_int_clone_impl = id(22u32);
+    let ct_type_clone_impl = id(23u32);
+
+    let p = unit.ref.pool;
+    let bound = p.try_bound(0u32, 0u32, 0u32).unwrap();
+    var index = ImplIndexBuilder.new();
+    let is_int_req = index.requirements([ImplRequirement.test_type(bound, 19u32)].as_slice());
+
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: rt_clone_impl,
+                        trait_decl: clone_trait,
+                        subject: bound,
+                        phase: .runtime,
+                        params: 1u32,
+                        constraints: is_int_req,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: rt_copy_impl,
+                        trait_decl: copy_trait,
+                        subject: bound,
+                        phase: .runtime,
+                        params: 1u32,
+                        constraints: is_int_req,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: ct_int_clone_impl,
+                        trait_decl: comptime_clone,
+                        subject: TermId.ty_integer,
+                        phase: .compile_time,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: ct_type_clone_impl,
+                        trait_decl: comptime_clone,
+                        subject: TermId.ty_type,
+                        phase: .compile_time,
+                    },
+                ),
+        );
+    unit.ref.impl_index.* = index.freeze();
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var scope = ImplOverlay.new();
+    scope.ref.register(.resource(.copy), copy_trait);
+    scope.ref.register(.resource(.clone), clone_trait);
+    scope.ref.register(.comptime_trait(clone_trait), comptime_clone);
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    let empty = Slice<TypeRef>.empty();
+
+    -- Runtime Clone selection for Integer picks runtime blanket Clone over ComptimeClone.
+    let rt_pick =
+        select_trait_impl(
+            pt.ref,
+            ty(TermId.ty_integer),
+            clone_trait,
+            empty,
+            .runtime_phase,
+            scope.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert_eq(witness(rt_pick), rt_clone_impl);
+
+    -- Comptime Clone selection for Integer still picks ComptimeClone for Integer.
+    let ct_pick =
+        select_trait_impl(
+            pt.ref,
+            ty(TermId.ty_integer),
+            clone_trait,
+            empty,
+            .comptime_phase,
+            scope.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert_eq(witness(ct_pick), ct_int_clone_impl);
+
+    -- Resource classification for Integer sees matching Copy + Clone (no InvalidCopy(.missing_clone)).
+    let int_flags =
+        resources
+            .classify_resource_traits(pt.ref, ty(TermId.ty_integer), scope.ref, inf.ref, ptc.ref)
+            .unwrap();
+    std.panic.assert(int_flags.is_copy and int_flags.is_clone and not int_flags.needs_drop);
+
+    -- Type has ONLY ComptimeClone (no runtime Clone), so runtime query still reports missing_phase.
+    let ty_miss =
+        select_trait_impl(
+            pt.ref,
+            ty(TermId.ty_type),
+            clone_trait,
+            empty,
+            .runtime_phase,
+            scope.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std
+        .panic
+        .assert_eq(
+            ty_miss,
+            SelectOutcome.missing_phase { impl_decl: ct_type_clone_impl, expected: .runtime_phase },
+        );
+    let ty_flags =
+        resources
+            .classify_resource_traits(pt.ref, ty(TermId.ty_type), scope.ref, inf.ref, ptc.ref)
+            .unwrap();
+    std.panic.assert(not ty_flags.is_copy and not ty_flags.is_clone);
+}
+
+test error_qualified_fn_pointer_classifies_copy_and_clone_without_allowing_clone_dispatch {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let p = unit.ref.pool;
+    let copy_trait = unit.ref.decls.add();
+    let clone_trait = unit.ref.decls.add();
+    let err_copy_impl = unit.ref.decls.add();
+    let err_clone_impl = unit.ref.decls.add();
+    let err_ty = unit.ref.decls.add();
+    let bound_e = p.try_bound(0u32, 0u32, 0u32).unwrap();
+    let bound_t = p.try_bound(0u32, 1u32, 0u32).unwrap();
+    let err_qual_gen =
+        p.intern(RawTermTag.error_qualified, 0u32, [bound_t.raw_u32(), 1u32, bound_e.raw_u32()].as_slice());
+
+    var index = ImplIndexBuilder.new();
+    let req_copy =
+        index
+            .requirements(
+                [
+                    ImplRequirement.satisfies(bound_t, copy_trait),
+                    ImplRequirement.satisfies(bound_e, copy_trait),
+                ]
+                    .as_slice(),
+            );
+    let req_clone =
+        index
+            .requirements(
+                [
+                    ImplRequirement.satisfies(bound_t, clone_trait),
+                    ImplRequirement.satisfies(bound_e, clone_trait),
+                ]
+                    .as_slice(),
+            );
+    let err_nom = p.alloc_term(RawTermTag.nominal_nullary, err_ty.raw_u32());
+    std.panic.assert(unit.ref.decls.set_fields(err_ty, Slice<TermId>.empty()));
+    let err_copy_conc = unit.ref.decls.add();
+    let err_clone_conc = unit.ref.decls.add();
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: err_copy_impl,
+                        trait_decl: copy_trait,
+                        subject: err_qual_gen,
+                        params: 2u32,
+                        constraints: req_copy,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: err_clone_impl,
+                        trait_decl: clone_trait,
+                        subject: err_qual_gen,
+                        params: 2u32,
+                        constraints: req_clone,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: err_copy_conc,
+                        trait_decl: copy_trait,
+                        subject: err_nom,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: err_clone_conc,
+                        trait_decl: clone_trait,
+                        subject: err_nom,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    unit.ref.impl_index.* = index.freeze();
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var scope = ImplOverlay.new();
+    scope.ref.register(.resource(.copy), copy_trait);
+    scope.ref.register(.resource(.clone), clone_trait);
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    let empty = Slice<TypeRef>.empty();
+
+    let fn_ty = p.intern(RawTermTag.function, 0u32, [TermId.ty_usize.raw_u32(), 0u32].as_slice());
+    let err_fn =
+        p.intern(RawTermTag.error_qualified, 0u32, [fn_ty.raw_u32(), 1u32, err_nom.raw_u32()].as_slice());
+
+    -- Classification sees !Err fn() -> usize as both Copy and Clone.
+    let flags =
+        resources.classify_resource_traits(pt.ref, ty(err_fn), scope.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(flags.is_copy and flags.is_clone and not flags.needs_drop);
+
+    -- Ordinary method selection for Clone on fn() -> usize still has no impl.
+    let direct =
+        select_trait_impl(
+            pt.ref,
+            ty(fn_ty),
+            clone_trait,
+            empty,
+            .runtime_phase,
+            scope.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert_eq(direct, SelectOutcome.no_matching_impl);
 }

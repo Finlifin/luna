@@ -1,6 +1,8 @@
 # Issue 0024 · 函数签名反向协变、无 thunk 裸函数指针提升与包装器强制转换绕过，导致安全代码 SIGSEGV、SIGILL、伪造指针与栈溢出
 
-**待修复 · 严重度：Critical（Safe Soundness / SIGSEGV, SIGILL, Arbitrary Pointer Forgery, Stack Buffer Overflow & Unhandled Effect Escape）。** 在纯安全代码（零 `unsafe`）中，`compiler/fcu_elab/src/exprs.rs` 存在两处相邻的类型兼容与强制转换缺陷，完全击穿 Flurry 的类型安全、效应隔离与调用约定（ABI）边界：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（Safe Soundness / SIGSEGV, SIGILL, Arbitrary Pointer Forgery, Stack Buffer Overflow & Unhandled Effect Escape）。** 在纯安全代码（零 `unsafe`）中，`compiler/fcu_elab/src/exprs.rs` 存在两处相邻的类型兼容与强制转换缺陷，完全击穿 Flurry 的类型安全、效应隔离与调用约定（ABI）边界：
 1. **函数签名逐项调用 `unify_expected`（参数方向写反 + 裸函数指针无适配器强转）**：
    - **参数型变写反（协变而非逆变）**：`fn(*i32) -> i32` 可直接赋给 `fn(?*i32) -> i32`（传入 `null` 触发 **SIGSEGV**）和 `fn(!BadErr *i32) -> i32`（传入 `error BadErr.Fake(0x1000)` 伪造任意地址解引用触发 **SIGSEGV**）；高阶函数 `fn(fn() -> i32) -> i32` 可直接赋给 `fn(fn() -> #[boom] i32) -> i32`，令未处理的代数效应逃逸到纯 `main() -> i32` 中（O0 **SIGSEGV**，O2 静默返回 `0`）；反过来合法的逆变方向 `fn(?i32) -> i32` 赋给 `fn(i32) -> i32` 却被 `E2202` 拒绝。
    - **返回位置裸函数指针无 thunk 直接重解释 ABI**：`fn() -> i32` 可直接赋给 `fn() -> ?i32`（ABI 不匹配导致 `42` 被当成 `null`，返回 **0**）和 `fn() -> !MyErr i32`（ABI 不匹配在 O0/O2 均触发 **SIGILL**）。

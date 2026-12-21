@@ -358,6 +358,7 @@ pub fn ingest_packages_into(
                         let name_str = item.ident.name.to_string();
                         let name_sym = fcu.pool.intern_sym(ThreadId::MAIN, &name_str);
                         let is_public = file_in.hir.is_public(ow);
+                        let is_private = file_in.hir.is_private(ow);
                         let is_raw_named_impl = file_in.hir.impl_name(ow).is_some()
                             || file_in.hir.derive_name(ow).is_some();
                         let mounted_target_mod = if is_raw_named_impl && !is_public {
@@ -381,12 +382,16 @@ pub fn ingest_packages_into(
                         let (kind, mut flags, boundary) = classify_hir_item(
                             item,
                             is_public,
+                            is_private,
                             is_named_impl,
                             parent_raw.is_some(),
                             parent_is_trait,
                             matches!(&item.kind, hir::ItemKind::FnDeclaration(sig)
                                 if case_groups.contains(&case_key(ow, name_str.clone(), sig.params.len()))),
                         );
+                        if file_in.hir.has_pub_newtype_repr(ow) {
+                            flags |= DeclFlags::NEWTYPE_PUB_REPR;
+                        }
                         if lexical_impls.contains(&ow.def_id.raw())
                             || owner_parent_raw
                                 .get(&ow.def_id.raw())
@@ -877,12 +882,22 @@ pub fn ingest_packages_into(
     fcu.hir = finalized_store;
 
     // Pre-populate `FrozenImplIndex` buckets + freeze `FrozenInherentIndex` SwissTable.
+    // Route negative impls (`impl not C for T`) into the dedicated negative index so positive
+    // queries across all crates can never observe a negative impl as positive evidence.
     let mut bucket_map: FxHashMap<(DeclId, TypeHeadKey), Vec<DeclId>> = FxHashMap::default();
+    let mut neg_bucket_map: FxHashMap<(DeclId, TypeHeadKey), Vec<DeclId>> = FxHashMap::default();
     for (trait_decl, head, impl_decl) in impl_heads {
-        bucket_map
-            .entry((trait_decl, head))
-            .or_default()
-            .push(impl_decl);
+        if fcu.decls.is_negative_impl(impl_decl) {
+            neg_bucket_map
+                .entry((trait_decl, head))
+                .or_default()
+                .push(impl_decl);
+        } else {
+            bucket_map
+                .entry((trait_decl, head))
+                .or_default()
+                .push(impl_decl);
+        }
     }
     for ((trait_decl, head), new_impls) in bucket_map {
         let mut impls = fcu.impl_index.lookup_bucket(trait_decl, head);
@@ -891,9 +906,25 @@ pub fn ingest_packages_into(
         impls.dedup();
         fcu.impl_index.publish_bucket(trait_decl, head, impls);
     }
+    for ((trait_decl, head), new_impls) in neg_bucket_map {
+        let mut impls = fcu.impl_index.lookup_negative_bucket(trait_decl, head);
+        impls.extend(new_impls);
+        impls.sort();
+        impls.dedup();
+        fcu.impl_index
+            .publish_negative_bucket(trait_decl, head, impls);
+    }
     let mut blanket_map: FxHashMap<DeclId, Vec<DeclId>> = FxHashMap::default();
+    let mut neg_blanket_map: FxHashMap<DeclId, Vec<DeclId>> = FxHashMap::default();
     for (trait_decl, impl_decl) in blanket_impls {
-        blanket_map.entry(trait_decl).or_default().push(impl_decl);
+        if fcu.decls.is_negative_impl(impl_decl) {
+            neg_blanket_map
+                .entry(trait_decl)
+                .or_default()
+                .push(impl_decl);
+        } else {
+            blanket_map.entry(trait_decl).or_default().push(impl_decl);
+        }
     }
     for (trait_decl, new_impls) in blanket_map {
         let mut impls = fcu.impl_index.lookup_blankets(trait_decl);
@@ -901,6 +932,13 @@ pub fn ingest_packages_into(
         impls.sort();
         impls.dedup();
         fcu.impl_index.publish_blankets(trait_decl, impls);
+    }
+    for (trait_decl, new_impls) in neg_blanket_map {
+        let mut impls = fcu.impl_index.lookup_negative_blankets(trait_decl);
+        impls.extend(new_impls);
+        impls.sort();
+        impls.dedup();
+        fcu.impl_index.publish_negative_blankets(trait_decl, impls);
     }
     fcu.impl_index.freeze();
     fcu.inherent_index.freeze();
@@ -1295,6 +1333,7 @@ fn compute_file_owner_modules<'hir>(
 fn classify_hir_item(
     item: &hir::Item<'_>,
     is_public: bool,
+    is_private: bool,
     is_named_impl: bool,
     has_parent: bool,
     parent_is_trait: bool,
@@ -1303,6 +1342,9 @@ fn classify_hir_item(
     let mut flags = DeclFlags::empty();
     if is_public {
         flags |= DeclFlags::IS_PUBLIC;
+    }
+    if is_private {
+        flags |= DeclFlags::IS_PRIVATE;
     }
     if is_named_impl {
         flags |= DeclFlags::NAMED_IMPL;
@@ -1414,6 +1456,7 @@ fn classify_hir_item(
         }
         hir::ItemKind::Impl(i) => {
             flags.set(DeclFlags::IS_UNSAFE, i.is_unsafe);
+            flags.set(DeclFlags::IS_NEGATIVE_IMPL, i.is_negative);
             if matches!(i.phase, hir::ImplementationPhase::Comptime) {
                 flags |= DeclFlags::IS_COMPTIME;
             }
@@ -1433,7 +1476,10 @@ fn classify_hir_item(
             flags |= DeclFlags::IS_COMPTIME;
             DeclKind::Const
         }
-        hir::ItemKind::Static(..) => DeclKind::Static,
+        hir::ItemKind::Static(_, _, is_mut) => {
+            flags.set(DeclFlags::IS_MUTABLE_STATIC, *is_mut);
+            DeclKind::Static
+        }
         hir::ItemKind::Mod(..) => DeclKind::Module,
         hir::ItemKind::Deriver(..) => DeclKind::CodeGenerator,
         hir::ItemKind::Derive(d) => {
@@ -1512,6 +1558,8 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "Drop", DeclKind::Trait) => fcu.protocols.drop_trait = Some(decl),
         ("builtin", "Once", DeclKind::Trait) => fcu.protocols.once_trait = Some(decl),
         ("builtin", "Linear", DeclKind::Trait) => fcu.protocols.linear_trait = Some(decl),
+        ("std", "Send", DeclKind::Trait) => fcu.protocols.send_trait = Some(decl),
+        ("std", "Sync", DeclKind::Trait) => fcu.protocols.sync_trait = Some(decl),
         ("builtin", "OptionCase", DeclKind::Trait) => fcu.protocols.option_case_trait = Some(decl),
         ("builtin", "VariadicCollector", DeclKind::Trait) => {
             fcu.protocols.variadic_collector_trait = Some(decl);
@@ -1656,6 +1704,7 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "Lt", DeclKind::Trait) => fcu.protocols.lt_trait = Some(decl),
         ("builtin", "Gt", DeclKind::Trait) => fcu.protocols.gt_trait = Some(decl),
         ("builtin", "Ord", DeclKind::Trait) => fcu.protocols.ord_trait = Some(decl),
+        ("builtin", "Eq", DeclKind::Trait) => fcu.protocols.eq_trait = Some(decl),
         ("meta", "ComptimeAdd", DeclKind::Trait) => fcu.protocols.comptime_add_trait = Some(decl),
         ("meta", "ComptimeSub", DeclKind::Trait) => fcu.protocols.comptime_sub_trait = Some(decl),
         ("meta", "ComptimeMul", DeclKind::Trait) => fcu.protocols.comptime_mul_trait = Some(decl),
@@ -1664,6 +1713,7 @@ pub(crate) fn register_protocol_if_match(
         ("meta", "ComptimeLt", DeclKind::Trait) => fcu.protocols.comptime_lt_trait = Some(decl),
         ("meta", "ComptimeGt", DeclKind::Trait) => fcu.protocols.comptime_gt_trait = Some(decl),
         ("meta", "ComptimeOrd", DeclKind::Trait) => fcu.protocols.comptime_ord_trait = Some(decl),
+        ("meta", "ComptimeEq", DeclKind::Trait) => fcu.protocols.comptime_eq_trait = Some(decl),
         ("std", "DefaultAllocator", _) => {
             fcu.protocols.default_allocator_decl = Some(decl);
         }

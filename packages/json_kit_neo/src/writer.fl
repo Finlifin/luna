@@ -101,7 +101,7 @@ where
     }
     write_byte(out, 0x22u8)!;
 
-    let base = s.ptr();
+    let base = unsafe { s.ptr() };
     var chunk_start: usize = 0usize;
     var i: usize = 0usize;
     while i < len {

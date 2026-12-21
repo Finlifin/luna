@@ -1,3 +1,6 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
 {-
     `silver_raster` — Independent 2D analytic SDF, perceptual OKLCH/HDR color,
     and reference linear-light rasterization package for Silver GUI.
@@ -9,10 +12,14 @@
     - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod color;
+pub mod monochrome;
+
+pub use monochrome.{LumaPaint, Monochrome}
+
 pub mod rasterizer;
 pub mod sdf;
 mod tests;
 
-pub use color.{ColorGamut, FillStyle, OklchColor, ToneMapping, aces_filmic_channel, tone_map_linear}
-pub use rasterizer.{RasterCanvas, RasterErr, RasterFlags}
+pub use color.{ColorGamut, FillStyle, MeshGradient, OklchColor, ToneMapping, aces_filmic_channel, tone_map_linear}
+pub use rasterizer.{BackdropFilter, RasterCanvas, RasterErr, RasterFlags}
 pub use sdf.{analytic_shadow_alpha, sd_capsule, sd_circle, sd_quad_bezier, sd_rounded_box, sd_squircle}

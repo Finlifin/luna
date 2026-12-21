@@ -1,7 +1,7 @@
 # Issue 0133: `HashMap` SwissTable `Entry` API Missing `kill(self.map.buffer())` Causes Safe Heap UAF, Stale-Slot Uninitialized `Box` Read (SIGSEGV), and Duplicate Keys
 
 - **Severity**: **Sev-0 (Critical Memory-Safety Soundness Bug — Safe SIGSEGV & Heap UAF)**
-- **Status**: `Open` on `sound/fixes@99431fc7` (`luna-s1-w5`, `--sysroot library-s1-w5`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@99431fc7` (`luna-s1-w5`, `--sysroot library-s1-w5`)
 - **Affected Subsystem**:
   - `library/std/collections/hash_map.fl`:
     - `OccupiedEntry.insert(*self, value: V)` (L880–891)

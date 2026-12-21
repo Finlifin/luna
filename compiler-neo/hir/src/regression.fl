@@ -14,7 +14,7 @@ use source_map.{FileId, SourceMap}
 use std.prelude.*;
 
 fn scan(
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
     tokenize_file<map, file>(strings)# {
         emit_diag(_) => std.panic.panic("unexpected lexical error"),
@@ -23,7 +23,7 @@ fn scan(
 
 fn parse(
     tokens: *TokenStream<map, file>,
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
     parse_file(tokens, strings)# {
         emit_diag(_) => std.panic.panic("unexpected syntax error"),
@@ -32,9 +32,9 @@ fn parse(
 
 fn resolve(
     ast: *AstTree<map, file>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     pkg: PackageId,
-) -> ResolvedPackageSet<> where quote map: *SourceMap, quote file: FileId {
+) -> ResolvedPackageSet where quote map: *SourceMap, quote file: FileId {
     let root = strings.intern("dump")! {
         _ => std.panic.panic("package"),
     }
@@ -48,8 +48,8 @@ fn resolve(
 
 fn reduce_file(
     ast: *AstTree<map, file>,
-    strings: *StringPool<>,
-) -> Tuple<FileHir<>, usize> where quote map: *SourceMap, quote file: FileId {
+    strings: *StringPool,
+) -> Tuple<FileHir, usize> where quote map: *SourceMap, quote file: FileId {
     let pkg = PackageId.new(0u16).unwrap();
     var scope = resolve(ast, strings, pkg);
     let module = scope.tree.module_for_file(file).unwrap();
@@ -62,8 +62,8 @@ fn reduce_file(
     return (hir, failures);
 }
 
-fn build(text: str, strings: *StringPool<>, .expected: usize = 0usize) -> FileHir<> {
-    var map = SourceMap<>.new();
+fn build(text: str, strings: *StringPool, .expected: usize = 0usize) -> FileHir {
+    var map = SourceMap.new();
     let file = map.add("dump.fl", text)! {
         _ => std.panic.panic("map"),
     }
@@ -76,8 +76,8 @@ fn build(text: str, strings: *StringPool<>, .expected: usize = 0usize) -> FileHi
     hir
 }
 
-fn dump(hir: *FileHir<>, strings: *StringPool<>) -> String<> {
-    var out = String<>.new();
+fn dump(hir: *FileHir, strings: *StringPool) -> String {
+    var out = String.new();
     dump_hir_sexpr(hir, strings, out.ref)! {
         _ => std.panic.panic("dump"),
     }
@@ -85,7 +85,7 @@ fn dump(hir: *FileHir<>, strings: *StringPool<>) -> String<> {
 }
 
 test single_owner {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let hir = build("pub fn inc(x: u32) -> u32 { (x + 1u32) }", strings.ref);
     std.panic.assert_eq(hir.owner_count(), 1usize);
     let owner = hir.owners_slice()[0usize].*;
@@ -100,7 +100,7 @@ test single_owner {
 
 use views.HirExprView;
 
-fn view_count(hir: *FileHir<>, kind: HirTakeViewKind) -> usize {
+fn view_count(hir: *FileHir, kind: HirTakeViewKind) -> usize {
     var seen = 0usize;
     for i in 0usize..hir.node_count() {
         let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
@@ -119,7 +119,7 @@ fn view_count(hir: *FileHir<>, kind: HirTakeViewKind) -> usize {
 }
 
 test drop_outcomes_preserves_the_operand_and_has_a_distinct_projection {
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     let source = "fn observe(value:u32) where outcomes value'drop_outcomes {}";
     let hir = build(source, pool.ref);
     std.panic.assert_eq(view_count(hir.ref, .take_drop_outcomes), 1usize);
@@ -138,7 +138,7 @@ test drop_outcomes_preserves_the_operand_and_has_a_distinct_projection {
 }
 
 test dedicated_view_kinds {
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     let source =
         "fn sample(x: T) { (x'old, x'cell, x'refcell, x'refcell(0..3), x'tuple_enumerate, x'tuple_indexed, "
         "x'attribute, x'tag_name, x'bitvec'type, x'multi_deref, x'dst_deref) }";
@@ -162,14 +162,14 @@ test dedicated_view_kinds {
     std.panic.assert_eq(view_count(hir.ref, .take_ref_cell), 2usize);
 }
 
-fn read(path: str) -> String<> {
+fn read(path: str) -> String {
     std.fs.read_to_string(path)! {
         _ => std.panic.panic("read source"),
     }
 }
 
 test sysroot_view_kinds {
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     let bindings = read("library/builtin/primitives.fl");
     let hir = build(bindings.as_str(), pool.ref);
     std.panic.assert(view_count(hir.ref, .builtin_sym) > 0usize);
@@ -191,13 +191,13 @@ test sysroot_view_kinds {
 }
 
 test invalid_views_recover {
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     let hir = build("fn f(x: T) { x'unknown; x'refcell(0, 1); x'old }", pool.ref, .expected = 2usize);
     std.panic.assert_eq(view_count(hir.ref, .take_old), 1usize);
 }
 
 fn owner_for(text: str, name: str) -> HirOwnerRecord {
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     let hir = build(text, pool.ref);
     let key = pool.lookup(name).unwrap();
     for i in 0usize..hir.owner_count() {
@@ -208,9 +208,9 @@ fn owner_for(text: str, name: str) -> HirOwnerRecord {
 }
 
 test mounted_implementation_identity_excludes_member_bodies {
-    let a = "mod m { impl:part S { pub fn f()->u32 { 1u32 } } } struct S { impl use @m.part; }";
-    let b = "mod m { impl:part S { pub fn f()->u32 { 2u32 } } } struct S { impl use @m.part; }";
-    let c = "mod m { impl:part S { pub fn f()->u32 { 1u32 } } } struct S {} impl use @m.part;";
+    let a = "mod m { impl:part S { pub fn f()->u32 { 1u32 } } } struct S { impl use m.part; }";
+    let b = "mod m { impl:part S { pub fn f()->u32 { 2u32 } } } struct S { impl use m.part; }";
+    let c = "mod m { impl:part S { pub fn f()->u32 { 1u32 } } } struct S {} impl use m.part;";
     let first = owner_for(a, "part");
     let second = owner_for(b, "part");
     std.panic.assert(first.named_impl_or_derive.is_none());
@@ -258,7 +258,7 @@ test early_cutoff {
 }
 
 test owner_metadata {
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     let hir =
         build(
             "^attrs.compilation.cold pub impl:show X { .field true, pub fn f(x: T) -> T { x } } "
@@ -283,7 +283,7 @@ test owner_metadata {
     wrapper, represented here by the file root.
 -}
 test stage_zero_owner_projection {
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     let text = read("compiler-neo/base/src/errors.fl");
     let hir = build(text.as_str(), pool.ref);
     let root = hir.root_id().unwrap();
@@ -323,7 +323,7 @@ use std.mem.{Allocator, ArenaAllocator, DecideAllocErr}
 
 fn in_arena(
     tree: *AstTree<map, file>,
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> !DecideAllocErr(
     alloc,
 ) FileHir<
@@ -344,25 +344,25 @@ where
 }
 
 test arena_and_escaping {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("dump.fl", "const MSG = \"中\\\"()\\n\";")! {
         _ => std.panic.panic("map"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
     var tree = parse(tokens.ref, strings.ref);
-    var arena = ArenaAllocator<>.new();
-    let hir = in_arena<map.ref, file, ArenaAllocator<>, arena.ref>(tree.ref, strings.ref)! {
+    var arena = ArenaAllocator.new();
+    let hir = in_arena<map.ref, file, ArenaAllocator, arena.ref>(tree.ref, strings.ref)! {
         _ => std.panic.panic("allocation"),
     }
     let body = hir.owners_slice()[0usize].body.*.unwrap();
     let .expr(id) = hir.element(body).unwrap() else { std.panic.panic("arena body"); }
-    let view = HirExprView<.hir = hir.ref, .A = ArenaAllocator<>, .allocator = arena.ref> { id: id }
+    let view = HirExprView<.hir = hir.ref, .A = ArenaAllocator, .allocator = arena.ref> { id: id }
     let .literal(payload) = view else { std.panic.panic("arena literal"); }
     std.panic.assert_eq(payload.kind, HirExprTag.lit);
-    var out = String<>.new();
+    var out = String.new();
     dump_hir_sexpr(hir.ref, strings.ref, out.ref)! {
         _ => std.panic.panic("dump"),
     }
@@ -371,7 +371,7 @@ test arena_and_escaping {
 }
 
 test lexical_scopes_and_views {
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     let source =
         "pub fn sum(x: T) -> T where T { let y = x; let x = y; "
         "for a in x { a; } if y is b? do { b; } else { x; } "
@@ -450,7 +450,7 @@ test qualified_references {
         );
     let path = owner_for("mod values { pub struct A {} } pub fn f(x: values.A) -> values.A { x }", "f");
     std.panic.assert_eq(alias.header_hash, path.header_hash);
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     let rejected =
         build("mod values { private struct A {} } pub fn f() { values.A }", pool.ref, .expected = 1usize);
     let out = dump(rejected.ref, pool.ref);
@@ -478,7 +478,7 @@ test import_order_and_target {
 }
 
 test only_adjacent_intrinsics_fuse {
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     let text = "fn f(x: T) { tag'intrinsic(x).as(T); (tag'intrinsic(x)).as(T); tag'intrinsic(x) }";
     let hir = build(text, pool.ref);
     var calls = 0usize;
@@ -534,8 +534,8 @@ test receiver_and_nested_function_boundaries {
 use luna_resolve.{PackageSources, build_package_set_base}
 
 test dependency_alias_resolves_to_the_package_root {
-    var map = SourceMap<>.new();
-    var pool = StringPool<>.new();
+    var map = SourceMap.new();
+    var pool = StringPool.new();
     let provider = PackageId.new(0u16).unwrap();
     let consumer = PackageId.new(1u16).unwrap();
     let lib = map.add("dep/lib.fl", "pub mod api { pub struct Value {} }")! {
@@ -575,7 +575,7 @@ test dependency_alias_resolves_to_the_package_root {
     }! {
         _ => std.panic.panic("resolve"),
     }
-    var resolved = ResolvedPackageSet<> { tree: base.tree, upstream_decl_end: 0u32 }
+    var resolved = ResolvedPackageSet { tree: base.tree, upstream_decl_end: 0u32 }
     let module = resolved.tree.module_for_file(file).unwrap();
     var tokens = scan<map.ref, file>(pool.ref)! {
         _ => std.panic.panic("scan"),
@@ -616,10 +616,10 @@ test local_container_bodies_keep_their_member_identity {
 }
 
 test diagnostics_recover_byte_offsets_across_postorder_item_ranges {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let prefix = "-- 文\nfn one() -> u32 { 1u32 }\n\n";
     let tail = "fn two() -> u32 { 2u32 }";
-    var source = String<>.from_str(prefix);
+    var source = String.from_str(prefix);
     source.push_str(tail);
     let hir = build(source.as_str(), strings.ref);
     let second = hir.owners_slice()[1usize].*;
@@ -633,14 +633,14 @@ test diagnostics_recover_byte_offsets_across_postorder_item_ranges {
 
 use luna_base.{CompilerDiag, diag_codes}
 
-fn record_diag(diags: *Vec<CompilerDiag<>>, diag: CompilerDiag<>) {
+fn record_diag(diags: *Vec<CompilerDiag>, diag: CompilerDiag) {
     diags.push(diag);
 }
 
-fn lower_issues(text: str, .recovered: bool = false) -> Vec<CompilerDiag<>> {
-    var map = SourceMap<>.new();
+fn lower_issues(text: str, .recovered: bool = false) -> Vec<CompilerDiag> {
+    var map = SourceMap.new();
     let file = map.add("diagnostic.fl", text);
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
@@ -656,7 +656,7 @@ fn lower_issues(text: str, .recovered: bool = false) -> Vec<CompilerDiag<>> {
     let pkg = PackageId.new(0u16).unwrap();
     var scope = resolve(ast.ref, strings.ref, pkg);
     let module = scope.tree.module_for_file(file).unwrap();
-    var issues = Vec<CompilerDiag<>>.new();
+    var issues = Vec<CompilerDiag>.new();
     let _ = lower_file_to_hir(ast.ref, scope.ref, strings.ref, pkg, module)# {
         emit_diag(diag) => record_diag(issues.ref, diag),
     }
@@ -736,7 +736,7 @@ test references_respect_visibility_and_glob_identity {
 }
 
 test unresolved_lexical_names_keep_visible_import_candidates {
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     let hir =
         build("mod values { pub fn found() {} } use values.found as choose; fn f() { chose() }", pool.ref);
     var checked = false;
@@ -747,4 +747,16 @@ test unresolved_lexical_names_keep_visible_import_candidates {
         checked = true;
     }
     std.panic.assert(checked);
+}
+
+test single_stream_hir_hash_distinguishes_tree_shape_and_token_boundaries {
+    let left_assoc = owner_for("pub fn f(a: i32, b: i32, c: i32) -> i32 { (a + b) + c }", "f");
+    let right_assoc = owner_for("pub fn f(a: i32, b: i32, c: i32) -> i32 { a + (b + c) }", "f");
+    std.panic.assert_eq(left_assoc.header_hash, right_assoc.header_hash);
+    std.panic.assert(left_assoc.body_hash != right_assoc.body_hash);
+
+    let call_a = owner_for("pub fn f(x: i32) -> i32 { g(x, h(x)) }", "f");
+    let call_b = owner_for("pub fn f(x: i32) -> i32 { g(h(x), x) }", "f");
+    std.panic.assert_eq(call_a.header_hash, call_b.header_hash);
+    std.panic.assert(call_a.body_hash != call_b.body_hash);
 }

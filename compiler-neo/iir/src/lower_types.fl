@@ -40,12 +40,13 @@ fn ptr_attrs(pointer: bool, contract: ?u32) -> PointerParamAttrs {
     }
 }
 
-fn first(pool: *SemanticPool<>, term: TermId) -> !IirVerifyErr TermId {
+fn first(pool: *SemanticPool, term: TermId) -> !IirVerifyErr TermId {
     let raw = pool.extra_word(term, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
     TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)
 }
 
 impl:types Lower {
+    ^attrs.compilation.inline_always
     fn renamed(*self, env: RuntimeEnvId) -> !IirVerifyErr RuntimeEnvId {
         return env while env.is_empty();
         let pool = self.fc.*.pool;
@@ -69,6 +70,7 @@ impl:types Lower {
         pool.intern_env(atoms.as_slice())
     }
 
+    ^attrs.compilation.inline_always
     fn specialize(*self, t: TypeRef) -> !IirVerifyErr TypeRef {
         let ready = self.resolve_type(t)!;
         ready.ty
@@ -80,20 +82,22 @@ impl:types Lower {
         let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
         var ty = body.ty_of(root).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let inputs = body.env_params_slice();
-        var atoms = Vec<RuntimeAtom>.new();
-
-        for i in 0usize..inputs.len() {
-            atoms
-                .push(
-                    RuntimeAtom {
-                        kind: .rigid_param,
-                        payload_a: body.owner.*.raw_u32(),
-                        payload_b: i.as(u32),
-                    },
-                );
+        let formal = if inputs.is_empty() {
+            RuntimeEnvId.empty
+        } else {
+            var atoms = Vec<RuntimeAtom>.with_capacity(inputs.len());
+            for i in 0usize..inputs.len() {
+                atoms
+                    .push(
+                        RuntimeAtom {
+                            kind: .rigid_param,
+                            payload_a: body.owner.*.raw_u32(),
+                            payload_b: i.as(u32),
+                        },
+                    );
+            }
+            fc.pool.intern_env(atoms.as_slice())
         }
-
-        let formal = fc.pool.intern_env(atoms.as_slice());
         let saved = fc.signature(body.owner.*)! {
             _ => return error IirVerifyErr.MalformedTypeRef,
         }

@@ -1,6 +1,6 @@
 -- Regression: contextual literal inversion waits for the deferred result.
 -- Covered by pure_bitvec and the staged-bitvec native example.
-fn ones() -> defer .BitVec'builtin<N> where N: .Integer'builtin {
+fn ones() -> defer BitVec<N> where N: Integer {
     not 0
 }
 

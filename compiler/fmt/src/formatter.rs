@@ -1104,6 +1104,7 @@ fn is_multiline_item_def(ast: &ast::Ast, node: NodeIndex) -> bool {
             | NodeKind::ImplDef
             | NodeKind::NamedImplDef
             | NodeKind::ImplTraitDef
+            | NodeKind::NegImplTraitDef
             | NodeKind::NamedImplTraitDef
             | NodeKind::ExtendDef
             | NodeKind::ExtendTraitDef
@@ -1134,6 +1135,7 @@ fn declaration_requires_semicolon_without_brace(kind: Option<NodeKind>) -> bool 
                 | NodeKind::ConstDecl
                 | NodeKind::ConstDef
                 | NodeKind::StaticDef
+                | NodeKind::StaticVarDef
                 | NodeKind::TypealiasDef
                 | NodeKind::NewtypeDef
                 | NodeKind::UseStatement
@@ -1189,6 +1191,7 @@ fn ends_in_open_expr(base_kind: Option<NodeKind>, ast: &ast::Ast, mut node: Node
             NodeKind::ExprStatement
             | NodeKind::ConstDef
             | NodeKind::StaticDef
+            | NodeKind::StaticVarDef
             | NodeKind::TypealiasDef
             | NodeKind::NewtypeDef
             | NodeKind::Assign
@@ -1260,7 +1263,7 @@ fn use_group_partition_key(parsed: &ParsedSource, mut node: NodeIndex) -> (u8, b
     (vis, is_at_use)
 }
 
-/// Lexicographical comparison for Flurry `use` paths (`@` package paths, `.` super paths, identifiers, `*`).
+/// Lexicographical comparison for Flurry `use` paths (`.` super paths, identifiers, `*`).
 pub fn compare_import_keys(a: &str, b: &str) -> Ordering {
     a.cmp(b)
 }

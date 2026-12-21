@@ -1,7 +1,7 @@
 # Issue 0075: `fcu_elab` `uninit_locals` Fails to Isolate Non-Mandatory Control Flow (`and`/`or` RHS, Closures, Error-Catch Arms, Effect Handler Arms, `let-else`, `for` Loops) — 100% Safe Uninitialized `*T` Dereference `SIGSEGV`
 
 - **Severity**: Critical (Sev-0 Memory Safety & O0/O2 UB Divergence)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs` (`elab.uninit_locals` tracking around `L1486–1488`, `L1947–1950`, `L5031–5198`, `L5681–5864`, `L20551–20554`, and missing save/restore on `And`/`Or`, `Closure`, `ErrorCatch`, `EffectHandle`, `LetElse`, `For`)
 - **Authoritative Spec Citations**:
   - `docs/resource-management/moves-and-initialization.md` (definite initialization before use along ALL control-flow paths)

@@ -1,12 +1,4 @@
 -- Repeated calls must mutate the same environment stored in the record.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 fn pack(...fields: T) -> T where T {
     fields
 }

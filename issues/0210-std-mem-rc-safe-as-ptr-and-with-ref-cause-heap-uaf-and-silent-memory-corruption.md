@@ -1,7 +1,7 @@
 # Issue 0210: `std.mem.Rc` Exposes Safe Mutable `as_ptr` & `with_ref`, Enabling 100%-Safe Heap Use-After-Free and Live Heap Corruption
 
 - **Severity**: Sev-0 (100%-safe heap use-after-free & silent corruption of unrelated live heap allocations in single-threaded code)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `fc32081f`, merged to `dev@59fa191b`) — gated `Rc.as_ptr` and `Rc.with_ref` behind `pub unsafe fn` and added safe `Rc.as_ref`/`with_view`/`clone_inner`.
 - **Affected Subsystem**:
   - `library/std/mem/rc.fl:122-130` (`pub fn as_ptr(*self) -> &self.pointee() *T`, `pub fn with_ref(*self, f: %c fn(*T) -> R)`)
 

@@ -2,14 +2,15 @@ use builtin.mem.MaybeUninit;
 use layout.{
     align_up_checked,
     align_up_validated,
-    col_read_at,
+    col_read_aligned,
+    col_write_aligned,
     copy_one_col,
     make_layout,
     move_one_col,
+    raw_base_or_dangling,
     step_checked,
     step_offset,
     swap_one_col,
-    write_one_col,
 }
 use meta;
 use std.mem.Layout;
@@ -40,11 +41,13 @@ pub derive fn by_fields for SoaRecord
 where
     requires Type.predicates.is_struct(Self),
 {
+    ^attrs.compilation.inline_always
     fn soa_field_count() -> usize {
         const count: usize = meta.reflection.struct_field_names(Self).len().as(usize);
         count
     }
 
+    ^attrs.compilation.inline_always
     fn soa_is_all_zst() -> bool {
         const fields = meta.reflection.struct_field_types(Self);
         inline for i in 0..fields.len() {
@@ -67,6 +70,7 @@ where
         make_layout(total, max_align)
     }
 
+    ^attrs.compilation.inline_always
     fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize {
         const names = meta.reflection.struct_field_names(Self);
         const fields = meta.reflection.struct_field_types(Self);
@@ -101,11 +105,13 @@ where
         }
     }
 
+    ^attrs.compilation.inline_always
     fn soa_scatter_row(base: ?*u8, cap: usize, index: usize, value: Self) {
         var wrapped = MaybeUninit<Self>.new(value);
 
         -- MaybeUninit suppresses aggregate destruction while each field moves out.
         let src_ptr = unsafe { wrapped.ref.as_ptr() }
+        let raw_base = raw_base_or_dangling(base);
         const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
         inline for i in 0..names.len() {
@@ -116,17 +122,24 @@ where
 
                 -- This field moves exactly once into its new column.
                 let value = unsafe { builtin.mem.read(fp) }
-                write_one_col(base, off, index, value);
-                off = step_offset<F>(off, cap);
+                if Type.size_of(F) == 0usize {
+                    col_write_aligned<F>(raw_base, 0usize, index, value);
+                } else {
+                    let aligned = align_up_validated(off, Type.align_of(F));
+                    col_write_aligned<F>(raw_base, aligned, index, value);
+                    off = aligned + cap * builtin.mem.stride_of(F);
+                }
             }
         }
     }
 
+    ^attrs.compilation.inline_always
     fn soa_gather_row(base: ?*u8, cap: usize, index: usize) -> Self {
         -- The destination starts uninitialized. Each reflected field
         -- receives exactly one value from the same row.
         var out = unsafe { MaybeUninit<Self>.uninit() }
         let dst_ptr = unsafe { out.ref.as_mut_ptr() }
+        let raw_base = raw_base_or_dangling(base);
         const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
         inline for i in 0..names.len() {
@@ -134,13 +147,18 @@ where
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
                 let fp = meta.structs.field_ptr(dst_ptr, sym);
-                let value = col_read_at<F>(base, off, index);
+                let value = if Type.size_of(F) == 0usize {
+                    col_read_aligned<F>(raw_base, 0usize, index)
+                } else {
+                    let aligned = align_up_validated(off, Type.align_of(F));
+                    off = aligned + cap * builtin.mem.stride_of(F);
+                    col_read_aligned<F>(raw_base, aligned, index)
+                }
 
                 -- The field was not initialized before this write.
                 unsafe {
                     builtin.mem.write(fp, value);
                 }
-                off = step_offset<F>(off, cap);
             }
         }
 
@@ -148,6 +166,7 @@ where
         unsafe { out.assume_init_read() }
     }
 
+    ^attrs.compilation.inline_always
     fn soa_move_row(base: ?*u8, cap: usize, dst_idx: usize, src_idx: usize) {
         return while dst_idx == src_idx;
         const fields = meta.reflection.struct_field_types(Self);
@@ -159,6 +178,7 @@ where
         }
     }
 
+    ^attrs.compilation.inline_always
     fn soa_swap_rows(base: ?*u8, cap: usize, a: usize, b: usize) {
         return while a == b;
         const fields = meta.reflection.struct_field_types(Self);

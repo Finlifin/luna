@@ -1,0 +1,88 @@
+{-
+    `luna_flow_ir.mem2reg` — 结构化 RVSDG 全通用 `stack_slot` -> SSA 提升公开入口。
+
+    子模块划分：
+    - `mem2reg_scan`：保守逃逸分析、位宽一致性扫描、读写收集与支配定义校验；
+    - `mem2reg_promote`：多出口 `region_out` 投影、循环携带 SSA 端口提升与死存储消除；
+    - 本模块：包裹 `Linear FlowTx` 原子提交/回滚与 `DecideAllocErr` 分配器契约。
+-}
+use errors.FlowErr;
+use graph.FlowGraph;
+use luna_base.deliver_domain_alloc;
+use mem2reg_promote.try_promote_body;
+pub use mem2reg_scan.Mem2RegReport;
+use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.prelude.*;
+use verify.verify_flow_graph;
+
+pub fn try_promote_stack_slots_to_ssa(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] Mem2RegReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    let tx = graph.begin_tx();
+    let res = try_promote_body(graph);
+    res match {
+        report! => {
+            let vres = verify_flow_graph(graph);
+            vres match {
+                _! => {
+                    tx.commit(graph);
+                    report
+                },
+                error e => {
+                    tx.rollback(graph);
+                    error e
+                },
+            }
+        },
+        error e => {
+            tx.rollback(graph);
+            error e
+        },
+    }
+}
+
+pub fn promote_stack_slots_to_ssa(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> !DecideAllocErr(alloc) !FlowErr Mem2RegReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    deliver_domain_alloc<alloc>(FlowErr, try_promote_stack_slots_to_ssa(graph))
+}

@@ -51,7 +51,7 @@ static bool viewport_init(Gpu *g) {
     }
   return ok;
 }
-static bool viewport_attachment(Gpu *g, Attachment *a, bool depth) {
+static bool make_attachment(Gpu *g, Attachment *a, bool depth, bool snapshot) {
   VkImageCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
@@ -63,6 +63,10 @@ static bool viewport_attachment(Gpu *g, Attachment *a, bool depth) {
       .usage = VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
                (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                       : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)};
+  if (snapshot) {
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  }
   CHECK(vkCreateImage(g->device, &info, NULL, &a->image));
   VkMemoryRequirements req;
   vkGetImageMemoryRequirements(g->device, a->image, &req);
@@ -93,8 +97,8 @@ static bool viewport_attachment(Gpu *g, Attachment *a, bool depth) {
 static bool viewport_targets(Gpu *g) {
   if (g->color.view && g->depth.view)
     return true;
-  if (viewport_attachment(g, &g->color, false) &&
-      viewport_attachment(g, &g->depth, true))
+  if (make_attachment(g, &g->color, false, false) &&
+      make_attachment(g, &g->depth, true, false))
     return true;
   drop_attachment(g, &g->color);
   drop_attachment(g, &g->depth);

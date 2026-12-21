@@ -1,7 +1,7 @@
 # Issue 0052: 可选包装 `.as(?*T)` 绕过 `E2263` 在安全区内伪造任意指针与指针类型双关，且 `BitVec` 窄化 `.as(...)` 静默截断
 
 - **严重度**: Critical（安全区内任意整数伪造指针、任意指针类型双关导致 SIGSEGV / 内存破坏；违反 `BitVec` 禁止隐式窄化规范）
-- **状态**: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现；该基线已合入 Issue `0036` 修复）
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现；该基线已合入 Issue `0036` 修复）
 - **影响子系统**: `compiler/fcu_elab/src/exprs.rs`（`check_as_cast` 第 19326–19344 行、`is_valid_as_cast` 第 19444–19496 行）
 - **关联议题**: [0036-as-cast-safe-transmute-newtype-enum-and-char.md](0036-as-cast-safe-transmute-newtype-enum-and-char.md)
 

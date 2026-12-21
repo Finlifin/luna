@@ -165,6 +165,7 @@ fn expr_contains_placeholder(expr: &Expr<'_>) -> bool {
         | ExprKind::TakeCell(inner)
         | ExprKind::TakeReach(inner)
         | ExprKind::TakeCallOutcomes(inner)
+        | ExprKind::TakeDropOutcomes(inner)
         | ExprKind::TakeCallView(inner)
         | ExprKind::TakeBitVec(inner)
         | ExprKind::TakeTagName(inner)
@@ -599,8 +600,9 @@ fn compute_owner_hash(
             body.tag(b"body:const");
             body.hash_expr(val);
         }
-        ItemKind::Static(ty, init) => {
+        ItemKind::Static(ty, init, is_mut) => {
             header.tag(b"kind:static");
+            header.bool(*is_mut);
             header.hash_expr(ty);
             body.tag(b"body:static");
             body.opt(*init, HashCtx::hash_expr);
@@ -1154,6 +1156,7 @@ impl<'a> HashCtx<'a> {
 
     fn hash_impl_header(&mut self, def: &ImplDef<'_>) {
         self.bool(def.is_unsafe);
+        self.bool(def.is_negative);
         self.hash_impl_phase(def.phase);
         self.bool(def.is_unsafe);
         self.hash_clause_params(def.clause_params);
@@ -1334,7 +1337,6 @@ impl<'a> HashCtx<'a> {
                     self.u8(1);
                     self.u32(n);
                 }
-                PathAnchor::Package => self.u8(2),
             }
             self.slice(path.segments, HashCtx::hash_path_segment);
         }
@@ -1530,6 +1532,11 @@ impl<'a> HashCtx<'a> {
             }
             ExprKind::ContextualExprType(bindings, result) => {
                 self.tag(b"e:ctx-expr-ty");
+                self.slice(bindings, HashCtx::hash_code_ctx_binding);
+                self.hash_expr(result);
+            }
+            ExprKind::UnsafeContextualExprType(bindings, result) => {
+                self.tag(b"e:unsafe-ctx-expr-ty");
                 self.slice(bindings, HashCtx::hash_code_ctx_binding);
                 self.hash_expr(result);
             }
@@ -1994,6 +2001,10 @@ impl<'a> HashCtx<'a> {
             }
             ExprKind::TakeCallOutcomes(e) => {
                 self.tag(b"e:take-call-outcomes");
+                self.hash_expr(e);
+            }
+            ExprKind::TakeDropOutcomes(e) => {
+                self.tag(b"e:take-drop-outcomes");
                 self.hash_expr(e);
             }
             ExprKind::TakeCallView(e) => {

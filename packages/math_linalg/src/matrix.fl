@@ -169,18 +169,17 @@ where
         for i in 0usize..n {
             piv.push(i)!;
         }
-        let values = lu.ref.as_slice();
-        let indices = piv.ref.as_slice();
         var sign = 1.0f64;
         for k in 0usize..n {
-            let pivot = pivot_row(values, n, k, pivot_tol)!;
+            let pivot = pivot_row(lu.ref.as_slice(), n, k, pivot_tol)!;
             if pivot != k {
-                indices.swap(k, pivot).unwrap();
+                piv.ref.as_slice().swap(k, pivot).unwrap();
                 for j in 0usize..n {
-                    values.swap(k * n + j, pivot * n + j).unwrap();
+                    lu.ref.as_slice().swap(k * n + j, pivot * n + j).unwrap();
                 }
                 sign = -sign;
             }
+            let values = lu.ref.as_slice();
             let upper = row(values, k, n);
             let tail = upper.subslice_from(k + 1usize).unwrap();
             for i in (k + 1usize)..n {

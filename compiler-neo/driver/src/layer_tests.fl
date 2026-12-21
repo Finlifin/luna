@@ -44,7 +44,7 @@ use std.prelude.*;
 use std.sync.{AtomicU64, Send}
 
 struct SignatureJob {
-    root: *Fcu<>,
+    root: *Fcu,
     calls: *AtomicU64,
     record: DeclId,
     member: DeclId,
@@ -53,7 +53,7 @@ struct SignatureJob {
 
 -- Workers publish to the shared declaration table before completing the
 -- unit. Every waiter reads that table while other workers may be active.
-impl Send for SignatureJob {}
+unsafe impl Send for SignatureJob {}
 
 impl Task for SignatureJob {
     fn run(self, worker: usize) -> Control {
@@ -123,7 +123,7 @@ impl Task for SignatureJob {
 }
 
 fn schedule(
-    fcu: *Fcu<>,
+    fcu: *Fcu,
     calls: *AtomicU64,
     file: FileId,
     record: DeclId,
@@ -165,7 +165,7 @@ fn schedule(
 
 -- Both producers use their first symbol for a different field. The
 -- consumer pre-interns unrelated text and mounts them in reverse order.
-fn symbol_record(fc: *Fcu<>, text: str) -> DeclId {
+fn symbol_record(fc: *Fcu, text: str) -> DeclId {
     let sym = fc.strings.intern(text).unwrap();
     let decl = fc.decls.add(.name = sym, .exported = true);
     let words = [1u32, sym.raw_u32(), TermId.ty_i32.raw_u32()];
@@ -180,7 +180,7 @@ fn symbol_record(fc: *Fcu<>, text: str) -> DeclId {
     decl
 }
 
-fn check_symbol_record(fc: *Fcu<>, lane: u8, text: str) -> !FlimgErr TermId {
+fn check_symbol_record(fc: *Fcu, lane: u8, text: str) -> !FlimgErr TermId {
     let decl = fc.image(lane).unwrap().lookup_export(0u32, text)!.unwrap();
     let sym = fc.strings.lookup(text).unwrap();
     std.panic.assert_eq(fc.metadata(decl)!.name, sym);
@@ -195,9 +195,9 @@ fn check_symbol_record(fc: *Fcu<>, lane: u8, text: str) -> !FlimgErr TermId {
     term
 }
 
-fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, Digest128, String<>> {
+fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, Digest128, String> {
     var calls = AtomicU64.new(0u64);
-    var producer = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var producer = Fcu.new(TargetSpec.host_x86_64_linux());
     let _ = symbol_record(producer.ref, "x");
     let record_name = producer.ref.strings.intern("Frame").unwrap();
     let trait_name = producer.ref.strings.intern("Pass").unwrap();
@@ -208,7 +208,7 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
     let member = producer.ref.decls.add(.name = fn_name, .exported = true);
     let hidden = producer.ref.decls.add();
     let functions = [member, hidden];
-    var sources = SourceMap<>.new();
+    var sources = SourceMap.new();
     let file = sources.add("frames.fl", "fn forward(value: Frame) -> Frame { value }")! {
         _ => std.panic.panic("sources"),
     }
@@ -217,7 +217,7 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
     let diags = producer.take_diagnostics().sorted(sources.ref);
     std.panic.assert_eq(diags.len(), functions.len());
 
-    var rendered = String<>.new();
+    var rendered = String.new();
     for i in 0usize..diags.len() {
         std.panic.assert_eq(diags[i].primary.start.*, functions[i].*.raw_u32());
         render_diag_to_writer(diags[i], sources.ref, rendered.ref, .color = .never)! {
@@ -238,14 +238,14 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
     let fields = [TermId.ty_u8, TermId.ty_u32];
     std.panic.assert(producer.ref.decls.set_fields(record, fields.as_slice()));
 
-    var layouts = PoolLayoutWorld<>.new(producer.ref.pool);
+    var layouts = PoolLayoutWorld.new(producer.ref.pool);
     layouts.register(record, .structure, fields.as_slice());
     let layout = layouts.layout_of(frame).unwrap();
     let offsets =
         [layouts.field_offset(layout, 0usize).unwrap(), layouts.field_offset(layout, 1usize).unwrap()];
     std.panic.assert(producer.ref.decls.set_layout(record, layout, offsets.as_slice()));
 
-    var ids = PoolTypeIdWorld<>.new(producer.ref.pool);
+    var ids = PoolTypeIdWorld.new(producer.ref.pool);
     ids.bind_decl(record, Digest128.hash_str("frames.Frame"));
     let stable = ids.abi_type_id(ty).unwrap();
 
@@ -264,7 +264,7 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
     std.panic.assert(index.add_for(producer.ref.pool, entry));
     producer.impl_index = index.freeze();
 
-    var builder = BodyIrBuilder<>.new(member);
+    var builder = BodyIrBuilder.new(member);
     let arg =
         builder
             .push_local(
@@ -295,7 +295,7 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
 }
 
 fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128) -> !FlimgErr void {
-    var consumer = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var consumer = Fcu.new(TargetSpec.host_x86_64_linux());
     consumer.mount_upstream_flimg(path, key)!;
     let image = consumer.image(128u8).unwrap();
     let record = image.lookup_export(0u32, "Frame")!.unwrap();
@@ -323,13 +323,13 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
     std.panic.assert_eq(consumer.ref.pool.extra_word(signature, 0usize).unwrap(), frame.raw_u32());
 
     let ty = TypeRef.pure_core(frame);
-    var ids = PoolTypeIdWorld<>.new(consumer.ref.pool);
+    var ids = PoolTypeIdWorld.new(consumer.ref.pool);
     ids.bind_decl(record, Digest128.hash_str("frames.Frame"));
     std.panic.assert_eq(ids.abi_type_id(ty).unwrap(), stable);
 
     let fields =
         [consumer.field_type(record, 0usize).unwrap(), consumer.field_type(record, 1usize).unwrap()];
-    var layouts = PoolLayoutWorld<>.new(consumer.ref.pool);
+    var layouts = PoolLayoutWorld.new(consumer.ref.pool);
     layouts.register(record, .structure, fields.as_slice());
 
     let layout = layouts.layout_of(frame).unwrap();
@@ -355,11 +355,11 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
     std.panic.assert(not image.is_verified(cold_chunk.as(usize)));
 
     let caller_decl = consumer.ref.decls.add();
-    var witness_owner = BodyIrBuilder<>.new(caller_decl);
+    var witness_owner = BodyIrBuilder.new(caller_decl);
     var pt = PerThread<consumer.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var arena = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var arena = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let args = Vec<TypeRef>.new();
     let chosen =
         select_trait_impl(
@@ -431,7 +431,7 @@ test single_flight_to_upstream_witness_and_transparent_body {
 -- A second package implements a trait imported from the first image.
 -- Its associated type and one of its fields are also in the first image.
 fn extend_package(source: str, key: Digest256, output: str) -> !FlimgErr Digest256 {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     fc.mount_upstream_flimg(source, key)!;
     let upstream = fc.image(128u8).unwrap();
     let iface = upstream.lookup_export(0u32, "Pass")!.unwrap();
@@ -469,7 +469,7 @@ fn extend_package(source: str, key: Digest256, output: str) -> !FlimgErr Digest2
     let holes = [fc.ref.pool.runtime_hole(0u16), fc.ref.pool.runtime_hole(1u16)];
     let core = fc.ref.pool.application(RawTermTag.nominal, owner, holes.as_slice());
     let ty = TypeRef.with_env(core, fc.ref.pool.intern_env(atoms.as_slice()));
-    var builder = BodyIrBuilder<>.new(owner);
+    var builder = BodyIrBuilder.new(owner);
     let param =
         builder
             .push_local(
@@ -499,12 +499,12 @@ fn check_chain(
     -- Move every original lane and declaration id by mounting a third
     -- unrelated package first. Failed imports must publish nothing.
     let unrelated = do {
-        var sibling = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var sibling = Fcu.new(TargetSpec.host_x86_64_linux());
         let _ = symbol_record(sibling.ref, "y");
         sibling.export_flimg(PackageId.new(3u16).unwrap(), prefix)!
     }
 
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let _ = fc.ref.strings.intern("unrelated").unwrap();
     fc.mount_upstream_flimg(prefix, unrelated)!;
     std.panic.assert(fc.mount_upstream_flimg(extension, child) matches error FlimgErr.MissingImport);
@@ -550,9 +550,9 @@ fn check_chain(
     std.panic.assert_eq(fc.field_type(owner, 1usize), frame);
     std.panic.assert_eq(fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32()), batch);
     var pt = PerThread<fc.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var arena = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var arena = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let args = Vec<TypeRef>.new();
     let subject = TypeRef.pure_core(batch);
     let projection =

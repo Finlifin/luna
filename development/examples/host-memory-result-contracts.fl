@@ -1,7 +1,6 @@
--- Run: python3 -B development/host_examples.py memory-result-contracts --release-driver --compare-optimization
 -- The runner explicitly supplies 1000000 total compilation steps; the default 100000 is insufficient.
 -- Returned values and written memory share an explicit postcondition.
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 struct Cell {
     value: Byte,

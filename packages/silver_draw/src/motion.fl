@@ -7,7 +7,8 @@ pub struct Pose {
     pub opacity: f32,
 }
 
-derive Clone, Copy, Debug, Eq for Pose;
+derive Clone, Copy, Debug for Pose;
+derive Eq.use(silver_layout.visual_eq) for Pose;
 
 impl Pose {
     pub pure fn new(.x: f32 = 0.0f32, .y: f32 = 0.0f32, .scale: f32 = 1.0f32, .rotation: f32 = 0.0f32, .opacity: f32 = 1.0f32) -> Self {
@@ -42,7 +43,25 @@ pub enum Transition {
     instant,
 }
 
-derive Clone, Copy, Debug, Eq for Transition;
+derive Clone, Copy, Debug for Transition;
+
+impl Eq for Transition {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .spring(a, b) => {
+                let .spring(c, d) = other.* else { return false; }
+                (a.total_cmp(c) matches .equal) and (b.total_cmp(d) matches .equal)
+            },
+            .tween(duration, ease) => {
+                let .tween(time, curve) = other.* else { return false; }
+                (duration.total_cmp(time) matches .equal) and ease == curve
+            },
+            .instant => other.* matches .instant,
+        }
+    }
+}
 
 -- Each gesture supplies a complete pose. Delay applies only to initial mount.
 pub struct Motion {
@@ -54,7 +73,8 @@ pub struct Motion {
     pub delay: f32,
 }
 
-derive Clone, Copy, Debug, Eq for Motion;
+derive Clone, Copy, Debug for Motion;
+derive Eq.use(silver_layout.visual_eq) for Motion;
 
 impl Motion {
     pub pure fn new(

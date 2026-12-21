@@ -1,7 +1,7 @@
 # Issue 0136: Unannotated `EffectHandle` with `null` Body Infers Corrupt Optional Type, Bypassing `E7306` (Local `*T` and `0095` `Continuation` Escape) and Crashing LLVM Pre-Opt Verification
 
 - **Severity**: **Sev-0 (Soundness Bypass of `E7306` & `0095` + LLVM-C Verification Crash)**
-- **Status**: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs` (`EffectHandle` result-type inference / unification when `computation` evaluates to bare `null` and a handler arm returns a concrete value `T` such as `*i32`, `builtin.Continuation`, or `Hold`)
   - `compiler/fcu_verify/src/memory_effects.rs:3140–3144` (`verify_return_deps` trusts `type_may_carry_view(ret_ty)` which returns `false` on the unresolved/corrupt optional inner type!)

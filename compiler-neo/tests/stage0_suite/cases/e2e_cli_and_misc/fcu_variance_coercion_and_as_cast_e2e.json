@@ -1,0 +1,961 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_variance_coercion_and_as_cast_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::inferred_optional_join_uses_the_payload_layout::positive",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Entry { a: i32, b: i32, c: i32 }\nfn make() -> Entry { Entry { a: 40, b: 1, c: 1 } }\nfn value(a: bool, b: bool) -> ?Entry {\n    let x = if a { null } else if b { null } else { make() }\n    x\n}\nfn read(a: bool, b: bool) -> i32 {\n    let x? = value(a, b) else { return 1; }\n    x.a + x.b + x.c\n}\nfn main() -> i32 {\n    read(false, false) + read(false, true) + read(true, false)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 44,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::inferred_optional_join_uses_the_payload_layout::wrong_optional_join",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Entry { a: i32, b: i32, c: i32 }\nfn make() -> Entry { Entry { a: 40, b: 1, c: 1 } }\nfn value(a: bool, b: bool) -> ?bool {\n    let x = if a { null } else if b { null } else { make() }\n    x\n}\nfn read(a: bool, b: bool) -> i32 {\n    let x? = value(a, b) else { return 1; }\n    x.a + x.b + x.c\n}\nfn main() -> i32 {\n    read(false, false) + read(false, true) + read(true, false)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_a1_param_optional_covariant",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn deref_ptr(p: *i32) -> i32 { p.* }\n\npub fn main() -> i32 {\n    let f: fn(?*i32) -> i32 = deref_ptr;\n    f(null)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_a2_param_error_covariant",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum BadErr { Fail }\nfn deref_ptr(p: *i32) -> i32 { p.* }\n\npub fn main() -> i32 {\n    let f: fn(!BadErr *i32) -> i32 = deref_ptr;\n    let err_val: !BadErr *i32 = BadErr.Fail;\n    f(err_val)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_a_param_optional_tag_confusion",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn id(x: i32) -> i32 { x }\n\npub fn main() -> i32 {\n    let f: fn(?i32) -> i32 = id;\n    f(42i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_a_param_error_tag_confusion",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum BadErr { Fail }\nfn id(x: i32) -> i32 { x }\n\npub fn main() -> i32 {\n    let f: fn(!BadErr i32) -> i32 = id;\n    f(42i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_b_effect_escape_higher_order",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\neffect boom() -> i32;\n\nfn run_pure(g: fn() -> i32) -> i32 { g() }\nfn do_boom() -> #[boom] i32 { boom() }\n\npub fn main() -> i32 {\n    let f: fn(fn() -> #[boom] i32) -> i32 = run_pure;\n    f(do_boom)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_b_effectful_fn_to_plain_fn",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\neffect boom() -> i32;\nfn do_boom() -> #[boom] i32 { boom() }\n\npub fn main() -> i32 {\n    let f: fn() -> i32 = do_boom;\n    f()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_c1_return_optional_no_thunk",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn ret_zero() -> i32 { 0i32 }\n\npub fn main() -> i32 {\n    let f: fn() -> ?i32 = ret_zero;\n    f() match {\n        v? => v,\n        null => 1i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_c2_return_error_no_thunk",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum MyErr { Boom }\nfn ret_zero() -> i32 { 0i32 }\n\npub fn main() -> i32 {\n    let f: fn() -> !MyErr i32 = ret_zero;\n    f()! { _ => 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_c3_return_error_row_no_thunk",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum ErrA { A }\nenum ErrB { B }\nfn ret_a() -> !ErrA i32 { 7i32 }\n\npub fn main() -> i32 {\n    let f: fn() -> ![ErrA, ErrB] i32 = ret_a;\n    f()! { _ => 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_d1_optional_arbitrary_fn_sig",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn take_two(a: *i32, b: *i32) -> i32 { a.* + b.* }\n\npub fn main() -> i32 {\n    let f: ?(fn() -> i32) = take_two;\n    f match {\n        g? => g(),\n        null => 0i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_d1_unsafe_fn_direct_to_safe_fn",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nunsafe fn dangerous(p: *i32) -> i32 { p.* }\n\npub fn main() -> i32 {\n    var x: i32 = 1i32;\n    let f: fn(*i32) -> i32 = dangerous;\n    f(x.ref)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_d1_unsafe_fn_wrapped_in_optional",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nunsafe fn dangerous(p: *i32) -> i32 { p.* }\n\npub fn main() -> i32 {\n    var x: i32 = 1i32;\n    let f: ?(fn(*i32) -> i32) = dangerous;\n    f match {\n        g? => g(x.ref),\n        null => 0i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_d2_optional_pointer_covariance",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    var x: i32 = 42i32;\n    let p: ?(*?i32) = x.ref;\n    p match {\n        q? => { q.* = null; 0i32 },\n        null => 1i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_d2_if_join_pointer_covariance",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    var x: i32 = 42i32;\n    var opt: ?i32 = null;\n    let opt_ptr: ?(*?i32) = opt.ref;\n    let p = if true { x.ref } else { opt_ptr };\n    p match {\n        q? => { q.* = null; 0i32 },\n        null => 1i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_d3_optional_trait_object_coercion",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Marker {\n    fn tag(*self) -> i32;\n}\n\npub fn main() -> i32 {\n    let m: ?(dyn Marker) = 42i32;\n    let _ = m;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_function_variance_and_wrapper_coercion_rejected::v24_d4_optional_inner_error_lifting",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum BadErr { Fail }\n\npub fn main() -> i32 {\n    let a: ?i32 = 10i32;\n    let b: ?(!BadErr i32) = a;\n    let _ = b;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0024_valid_value_coercions_and_fn_subtyping_native",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nenum AErr { A }\nenum BErr { B }\n\npure fn pure_add1(x: i32) -> i32 { x + 1i32 }\nfn read_ptr(p: *i32) -> i32 { p.* }\nfn ret_err_a(flag: bool) -> !AErr i32 {\n    if flag { 20i32 } else { error AErr.A }\n}\nfn widen_err(flag: bool) -> ![AErr, BErr] i32 {\n    ret_err_a(flag)\n}\nfn wrap_opt_err() -> !AErr ?i32 {\n    7i32\n}\n\npub fn main() -> i32 {\n    let a: ?i32 = 42;\n    let av = a match { v? => v, null => return 1i32 };\n    if av != 42i32 { return 2i32; }\n\n    let b: ??i32 = a;\n    let bv = b match { inner? => inner match { v? => v, null => return 3i32 }, null => return 4i32 };\n    if bv != 42i32 { return 5i32; }\n\n    let f_plain: fn(i32) -> i32 = pure_add1;\n    if f_plain(9i32) != 10i32 { return 6i32; }\n\n    let f_opt: ?(fn(i32) -> i32) = pure_add1;\n    let fv = f_opt match { g? => g(10i32), null => return 7i32 };\n    if fv != 11i32 { return 8i32; }\n\n    var x: i32 = 55i32;\n    let fp_opt: ?(fn(*i32) -> i32) = read_ptr;\n    let xv = fp_opt match { g? => g(x.ref), null => return 9i32 };\n    if xv != 55i32 { return 10i32; }\n\n    let fp_unsafe: unsafe fn(*i32) -> i32 = read_ptr;\n    let uv = unsafe { fp_unsafe(x.ref) };\n    if uv != 55i32 { return 11i32; }\n\n    let w_ok = widen_err(true)! { _ => return 12i32 };\n    if w_ok != 20i32 { return 13i32; }\n    let w_err = widen_err(false)! {\n        AErr.A => 99i32,\n        _ => return 14i32,\n    };\n    if w_err != 99i32 { return 15i32; }\n\n    let oe = wrap_opt_err()! { _ => return 16i32 };\n    let oev = oe match { v? => v, null => return 17i32 };\n    if oev != 7i32 { return 18i32; }\n\n    let joined = if true { 33i32 } else { null };\n    let jv = joined match { v? => v, null => return 19i32 };\n    if jv != 33i32 { return 20i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue 0024 valid value coercions and fn subtyping at -O0 and -O2."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_a1_struct_to_unrelated_newtype",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct A { x: usize }\nstruct B { p: *i32 }\nnewtype WrapB = B;\n\npub fn main() -> i32 {\n    let a = A { x: 0x1000usize };\n    let wb = a.as(WrapB);\n    let _ = wb;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_a1_newtype_to_unrelated_struct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct A { x: usize }\nstruct B { p: *i32 }\nnewtype WrapA = A;\n\npub fn main() -> i32 {\n    let wa = (A { x: 0x1000usize }).as(WrapA);\n    let b = wa.as(B);\n    let _ = b;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_a2_newtype_to_other_newtype",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nnewtype UserId = u32;\nnewtype OrderId = u32;\n\npub fn main() -> i32 {\n    let u = 42u32.as(UserId);\n    let o = u.as(OrderId);\n    let _ = o;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_a2_newtype_wrong_underlying_width",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nnewtype UserId = u32;\n\npub fn main() -> i32 {\n    let u = 42u64.as(UserId);\n    let _ = u;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_a3_usize_to_ptr_newtype",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nnewtype AnyPtr = *i32;\n\npub fn main() -> i32 {\n    let p = (0x1000usize).as(AnyPtr);\n    let _ = p;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_a3_wrong_ptr_to_ptr_newtype",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nnewtype AnyPtr = *i32;\n\npub fn main() -> i32 {\n    var f: f64 = 1.0f64;\n    let p = f.ref.as(AnyPtr);\n    let _ = p;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2263"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_a4_array_nf_to_unrelated_newtype",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nnewtype UserId = u32;\n\npub fn main() -> i32 {\n    let arr: Array<u8, 4> = [1u8, 2u8, 3u8, 4u8];\n    let u = arr.as(UserId);\n    let _ = u;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_b1_int_to_payload_enum",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Bad {\n    num(i32),\n    ptr(*i32),\n}\n\npub fn main() -> i32 {\n    let b = (1u8).as(Bad);\n    b match {\n        Bad.ptr(p) => p.*,\n        Bad.num(n) => n,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_b1_bitvec_to_payload_enum",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Bad {\n    num(i32),\n    ptr(*i32),\n}\n\npub fn main() -> i32 {\n    let b = (1u8)'bitvec.as(Bad);\n    let _ = b;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_b2_int_to_unit_enum",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Color {\n    red,\n    green,\n    blue,\n}\n\npub fn main() -> i32 {\n    let c = (99u8).as(Color);\n    c match {\n        Color.red => 1i32,\n        Color.green => 2i32,\n        Color.blue => 3i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_b2_bitvec_to_unit_enum",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Color {\n    red,\n    green,\n    blue,\n}\n\npub fn main() -> i32 {\n    let c = (3u8)'bitvec.as(Color);\n    let _ = c;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_c1_u32_surrogate_to_char",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let c = (0xD800u32).as(char);\n    let _ = c;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_c2_u32_out_of_range_to_char",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let c = (0x110000u32).as(char);\n    let _ = c;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_as_cast_soundness_rejected::a36_c3_u16_and_untyped_int_to_char",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let c1 = (65u16).as(char);\n    let c2 = (0xD800).as(char);\n    let _ = (c1, c2);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Must reject with exact diagnostic code and zero internal TermId/DeclId leaks."
+    },
+    {
+      "id": "fcu_variance_coercion_and_as_cast_e2e::issue_0036_valid_as_casts_native",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nnewtype UserId = u32;\nnewtype AnyPtr = *i32;\nnewtype Flag = bool;\nnewtype Policy = Flag;\nnewtype Boxed<T> = T;\n\nenum Color {\n    red,\n    green,\n    blue,\n}\n\npub fn main() -> i32 {\n    -- Direct single-step newtype wrap/unwrap (explicit `u32` and annotated local)\n    let u1 = 42u32.as(UserId);\n    if u1.as(u32) != 42u32 { return 1i32; }\n    let count: u32 = 42;\n    let u2 = count.as(UserId);\n    if u2.as(u32) != 42u32 { return 2i32; }\n\n    -- Safe pointer-wrapping newtype wrap/unwrap (must NOT require `unsafe`)\n    var x: i32 = 77i32;\n    let ap = x.ref.as(AnyPtr);\n    if ap.as(*i32).* != 77i32 { return 3i32; }\n\n    -- Step-by-step nested newtype conversions\n    let pol = true.as(Flag).as(Policy);\n    if not pol.as(Flag).as(bool) { return 4i32; }\n\n    -- Generic newtype wrap/unwrap\n    let b = 99i32.as(Boxed<i32>);\n    if b.as(i32) != 99i32 { return 5i32; }\n\n    -- Unit enum -> integer discriminant\n    if Color.red.as(u8) != 0u8 { return 6i32; }\n    if Color.blue.as(u8) != 2u8 { return 7i32; }\n\n    -- Total `char` casts: `u8 -> char` and `char -> u32`\n    let ch = (65u8).as(char);\n    if ch != 'A' { return 8i32; }\n    if ch.as(u32) != 65u32 { return 9i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue 0036 valid .as(...) casts at -O0 and -O2."
+    }
+  ]
+}

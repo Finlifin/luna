@@ -1,9 +1,3 @@
-trait Copy {}
-
-trait Drop {
-    fn drop(*self);
-}
-
 struct Owned {
     value: bool,
 }

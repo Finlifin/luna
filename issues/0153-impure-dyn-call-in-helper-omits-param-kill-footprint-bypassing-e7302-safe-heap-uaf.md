@@ -1,7 +1,7 @@
 # Issue 0153: Impure `DynCall` on a `dyn Trait` Parameter Never Records `FootprintKind::Kill` — Passing `dyn Trait` to Any Helper Function Bypasses `E7302`/`E7301` (`O0=88 | O2=88` Safe Heap UAF)
 
 - **Severity**: **Sev-0** (100% safe heap use-after-free bypassing both `E7302` and Wave 8's `0142` `E7301` boundary check whenever a `dyn Trait` method is invoked inside a helper function)
-- **Status**: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:4625-4702` (`ExprView::DynCall` bumps local `interior_generation`/`layout_epoch` on `nodes_to_inval`, but **never** calls `self.record_footprint_guarded(FootprintEntry { kind: FootprintKind::Kill, root_kind: FootprintRootKind::Param, ... })` for `ResourceOrigin::Param(p_slot)` nodes in `nodes_to_inval`!)
 

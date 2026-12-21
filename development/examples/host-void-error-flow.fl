@@ -1,29 +1,18 @@
--- Build with --copy-protocol Duplicate --drop-protocol Retire --build run.
 -- stop selects an early exit: 0 = none, 1 = before, 2 = ordinary arm, 3 = after.
-typealias Void = .void'builtin;
-typealias Byte = .u8'builtin;
-
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for Byte {}
+typealias Void = void;
+typealias Byte = u8;
 
 enum InputErr {
     Rejected,
 }
 
-impl Duplicate for InputErr {}
+derive Clone, Copy for InputErr;
 
 struct Lease {
     released: *bool,
 }
 
-impl Retire for Lease {
+impl Drop for Lease {
     fn drop(*self) {
         let previous = self.released.*.*;
         assumes not previous;

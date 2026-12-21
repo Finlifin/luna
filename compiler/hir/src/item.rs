@@ -101,7 +101,7 @@ pub enum ItemKind<'hir> {
     /// Canonical mounting of same-package named implementations (`impl use path;`).
     ImplUse(ImplUse<'hir>),
     Const(&'hir Expr<'hir>, &'hir Expr<'hir>),
-    Static(&'hir Expr<'hir>, Option<&'hir Expr<'hir>>),
+    Static(&'hir Expr<'hir>, Option<&'hir Expr<'hir>>, bool),
     Invalid,
 }
 
@@ -377,6 +377,7 @@ pub enum ImplementationPhase {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDef<'hir> {
     pub is_unsafe: bool,
+    pub is_negative: bool,
     /// Strategy applicability is checked against the full requested interface.
     pub generation_trait: Option<&'hir Expr<'hir>>,
     pub phase: ImplementationPhase,

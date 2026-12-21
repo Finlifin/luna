@@ -1,7 +1,7 @@
 # Issue 0254 · Closure unification strips `TermData::PureFunction` without checking purity, allowing impure and non-terminating lambdas to satisfy `pure fn` / `%c pure fn` parameters and execute inside `pure fn` (`O0=42 | O2=42`)
 
 - **Severity**: **Sev-1** (P4 runtime purity & termination contract breach — arbitrary impure lambdas mutating global atomics, performing `system()` I/O, or looping forever silently satisfy `pure fn(...)` and `%c pure fn(...)` parameters and execute inside `pure fn`)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Resolved (`swarm/fix-elab`: promoted closures with provably P4-pure bodies to `TermData::PureFunction` in `elaborate_closure_expr` and enforced `exp_is_pure => fnd_is_pure` on both plain `pure fn` and `%c pure fn` closure unification in `unify_expected_inner`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:27604-27640` (`TermData::Closure` vs `TermData::PureFunction` strips `PureFunction` without checking `exp_is_pure => fnd_is_pure`)
   - `compiler/fcu_elab/src/exprs.rs:27655-27729` (`TermData::Closure` vs `TermData::ContextualClosure { signature: PureFunction(..) }` strips `PureFunction` without checking `exp_is_pure => fnd_is_pure`)

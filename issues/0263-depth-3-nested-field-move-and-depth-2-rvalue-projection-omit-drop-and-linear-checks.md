@@ -1,7 +1,7 @@
 # Issue 0263: Depth >= 3 Local Nested Field Move (`o.a.b.c`) and Depth >= 2 Rvalue Projection (`make().a.b`) Omit Custom-`Drop`, Sibling-`Drop`, and `Linear` Cleanup Checks
 
 - **Severity**: Sev-0 (Missing `E7408` / `E7409` diagnostics causing skipped custom `Drop.drop`, leaked sibling `Drop` fields, and silently discarded `Linear` fields)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on branch `swarm/fix-verify` (both local and temporary rvalue projection chains walk all depths of `steps`, enforcing custom `Drop` (`E7408`), intermediate `Drop` siblings (`E7408`), and unconsumed `Linear` siblings (`E7409`)).
 - **Related**: Repro A overlaps `issues/0234-affine-cleanup-depth3-nested-field-move-leaks-linear-drop-and-skips-custom-drop.md`; Repro B (`affine_cleanup.rs:2046-2072`, depth >= 2 rvalue temporary projection `make_outer().mid.keep`) is net-new.
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:1957-1996` (local multi-level field projection only inspects `steps[0]` and `steps[1]`, ignoring depth >= 2 aggregates in `steps[2..]`)

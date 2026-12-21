@@ -1,15 +1,6 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
+typealias Int = Integer;
 
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Int = .Integer'builtin;
-
-comptime fn AdderType() -> .Type'builtin {
+comptime fn AdderType() -> Type {
     let offset: Int = 0;
     (|value: Int| value + offset)'type
 }
@@ -31,7 +22,7 @@ comptime fn map_value(callback: comptime fn(T) -> T, value: T) -> T where T {
 const PLUS_TWO = make_adder(2);
 const PLUS_THREE = make_adder(3);
 const WIDTH = apply_twice(PLUS_THREE, 2);
-typealias Byte = .BitVec'builtin<WIDTH>;
+typealias Byte = BitVec<WIDTH>;
 
 comptime fn run() -> Tuple<Int, Int, Int> {
     var offset: Int = 10;

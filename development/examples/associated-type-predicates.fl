@@ -1,20 +1,20 @@
 trait Source {
-    assoc Item: .Type'builtin;
+    assoc Item: Type;
 }
 
 impl Source for bool {
-    assoc Item: .Type'builtin = bool;
+    assoc Item: Type = bool;
 }
 
 impl Source for 'x''type {
-    assoc Item: .Type'builtin = 'x''type;
+    assoc Item: Type = 'x''type;
 }
 
 -- Item occurs only in the type predicate, not in the signature or body.
 comptime fn supported() -> bool
 where
     T :- Source,
-    requires (T.as(Source).Item == bool or T.as(Source).Item == 'x''type) and not (T.as(Source).Item == .u8'builtin),
+    requires (T.as(Source).Item == bool or T.as(Source).Item == 'x''type) and not (T.as(Source).Item == u8),
 {
     true
 }

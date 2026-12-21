@@ -318,7 +318,10 @@ impl<'a> Formatter<'a> {
                 self.format_impl_or_extend_inherent(inner_node, kind, inner_slot),
                 true,
             ),
-            NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef | NodeKind::ExtendTraitDef => (
+            NodeKind::ImplTraitDef
+            | NodeKind::NegImplTraitDef
+            | NodeKind::NamedImplTraitDef
+            | NodeKind::ExtendTraitDef => (
                 self.format_impl_or_extend_trait(inner_node, kind, inner_slot),
                 true,
             ),
@@ -334,7 +337,9 @@ impl<'a> Formatter<'a> {
                 self.format_typealias_or_newtype(inner_node, kind, inner_slot)
             }
             NodeKind::ConstDef => self.format_const_def(inner_node, inner_slot),
-            NodeKind::StaticDef => self.format_static_def(inner_node, inner_slot),
+            NodeKind::StaticDef | NodeKind::StaticVarDef => {
+                self.format_static_def(inner_node, inner_slot)
+            }
             NodeKind::TestDef => {
                 let ch = self.parsed.ast.get_children(inner_node);
                 let id = ch[0];
@@ -1259,10 +1264,12 @@ impl<'a> Formatter<'a> {
                     slot.first + 3,
                 )
             } else {
-                let kw = if kind == NodeKind::ImplTraitDef {
-                    "impl "
+                let (kw, start_off) = if kind == NodeKind::ImplTraitDef {
+                    ("impl ", 1)
+                } else if kind == NodeKind::NegImplTraitDef {
+                    ("impl not ", 2)
                 } else {
-                    "extend "
+                    ("extend ", 1)
                 };
                 (
                     Doc::str(kw),
@@ -1270,7 +1277,7 @@ impl<'a> Formatter<'a> {
                     ch[1],
                     self.parsed.ast.get_multi_child_slice(ch[2]).unwrap_or(&[]),
                     ch[3],
-                    slot.first + 1,
+                    slot.first + start_off,
                 )
             };
 
@@ -1684,12 +1691,15 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_static_def(&mut self, node: NodeIndex, slot: TokenSlot) -> (Doc, bool) {
+        let is_mut = self.parsed.ast.get_node_kind(node) == Some(NodeKind::StaticVarDef);
+        let prefix = if is_mut { "static var " } else { "static " };
+        let id_tok = slot.first + if is_mut { 2 } else { 1 };
         let ch = self.parsed.ast.get_children(node);
-        let id_str = self.decode_id(ch[0], slot.first + 1);
+        let id_str = self.decode_id(ch[0], id_tok);
         let ty = ch[1];
         let init = ch[2];
 
-        let mut cursor = slot.first + 2;
+        let mut cursor = id_tok + 1;
         let colon_tok = self
             .parsed
             .find_depth_zero_token(cursor, slot.last, |k| k == TokenKind::Colon, false)
@@ -1699,12 +1709,7 @@ impl<'a> Formatter<'a> {
         let ty_doc = self.format_expr(ty, ty_slot);
 
         if init == 0 {
-            let doc = Doc::concat([
-                Doc::str("static "),
-                Doc::text(id_str),
-                Doc::str(": "),
-                ty_doc,
-            ]);
+            let doc = Doc::concat([Doc::str(prefix), Doc::text(id_str), Doc::str(": "), ty_doc]);
             return (doc, false);
         }
 
@@ -1717,7 +1722,7 @@ impl<'a> Formatter<'a> {
         let tab = self.tab_spaces();
         let doc = if ends_b {
             Doc::concat([
-                Doc::str("static "),
+                Doc::str(prefix),
                 Doc::text(id_str),
                 Doc::str(": "),
                 ty_doc,
@@ -1726,7 +1731,7 @@ impl<'a> Formatter<'a> {
             ])
         } else {
             Doc::group(Doc::concat([
-                Doc::str("static "),
+                Doc::str(prefix),
                 Doc::text(id_str),
                 Doc::str(": "),
                 ty_doc,
@@ -2127,15 +2132,6 @@ impl<'a> Formatter<'a> {
                     Doc::concat([Doc::str("."), sub_doc]),
                     eb,
                     format!(".{sub_key}"),
-                )
-            }
-            NodeKind::PackagePath => {
-                let sub_slot = TokenSlot::new(slot.first + 1, slot.last);
-                let (sub_doc, eb, sub_key) = self.format_use_path(ch[0], sub_slot, reorder);
-                (
-                    Doc::concat([Doc::str("@"), sub_doc]),
-                    eb,
-                    format!("@{sub_key}"),
                 )
             }
             NodeKind::ProjectionPath => {

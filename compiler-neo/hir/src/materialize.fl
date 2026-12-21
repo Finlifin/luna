@@ -98,7 +98,6 @@ where
             let tok = TokenId.new(i.as(u32)).unwrap();
             ast.token_kind(tok) match {
                 .punct_dot? => marks.try_push_str(".")!,
-                .punct_at? => marks.try_push_str("@")!,
                 _ => break,
             }
         }

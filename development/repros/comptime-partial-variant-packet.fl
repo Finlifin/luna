@@ -6,7 +6,7 @@ struct Outer {
 
 enum Packet {
     empty,
-    pair(.Type'builtin, bool),
+    pair(Type, bool),
 }
 
 comptime fn configured(flag: bool) -> bool {

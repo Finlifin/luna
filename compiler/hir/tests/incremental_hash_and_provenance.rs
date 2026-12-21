@@ -152,7 +152,7 @@ fn build_fn_package<'hir>(
             hir_id: HirId::new(owner, ItemLocalId::new(local + local_id_offset)),
             kind: ExprKind::Path(Path {
                 anchor: if use_multi_segment_path {
-                    PathAnchor::Package
+                    PathAnchor::Super(1)
                 } else {
                     PathAnchor::Local
                 },
@@ -466,6 +466,7 @@ fn stage5_hir_hash_classifies_opaque_vs_transparent_and_isolates_impl_method_bod
         "impl",
         ItemKind::Impl(ImplDef {
             is_unsafe: false,
+            is_negative: false,
             generation_trait: None,
             phase: ImplementationPhase::Runtime,
             self_ty: unit_expr,
@@ -496,6 +497,7 @@ fn stage5_hir_hash_classifies_opaque_vs_transparent_and_isolates_impl_method_bod
         "impl_gen",
         ItemKind::Impl(ImplDef {
             is_unsafe: false,
+            is_negative: false,
             generation_trait: None,
             phase: ImplementationPhase::Runtime,
             self_ty: unit_expr,
@@ -597,7 +599,7 @@ fn impl_use_display_and_header_hash_sensitivity() {
 
         let make_use_path = |lo: u32| UsePath {
             path: Path {
-                anchor: PathAnchor::Package,
+                anchor: PathAnchor::Local,
                 segments: arena.alloc_path_segment_slice([
                     PathSegment {
                         ident: ident("sorts", lo),

@@ -1,0 +1,53 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use colors.{Accent, ColorScheme, SchemeMode, foreground, mix, readable}
+use silver_draw.{Motion, Pose, Transition}
+use std.prelude.*;
+use theme.Theme;
+
+-- Match the reader without making the other applications load Markdown.
+pub pure fn scheme(.mode: SchemeMode = .dark, .accent: Accent = .teal) -> ColorScheme {
+    let dark = mode == SchemeMode.dark;
+    var c = ColorScheme.new(mode, .accent = accent);
+    c.canvas = if dark { 0x181c1eu32 } else { 0xF2F1ECu32 }
+    c.surface = if dark { 0x202426u32 } else { 0xFCFBF7u32 }
+    c.subtle = if dark { 0x2a3032u32 } else { 0xF0F0EAu32 }
+    c.edge = if dark { 0x373e40u32 } else { 0xDFE1DBu32 }
+    c.ink = if dark { 0xe4e5dfu32 } else { 0x272F2Du32 }
+    c.muted = if dark { 0xa4afadu32 } else { 0x606B68u32 }
+    c.accent = readable(mix(c.accent, c.muted, 0.46f32), c.surface);
+    c.on_accent = foreground(c.accent);
+    c.tint = mix(c.surface, c.accent, 0.14f32);
+    c.on_tint = readable(c.accent, c.tint);
+    c.hover = mix(c.surface, c.accent, 0.08f32);
+    c.pressed = mix(c.surface, c.accent, 0.22f32);
+    c.selected = mix(c.surface, c.accent, 0.38f32);
+    c.stripe = mix(c.surface, c.subtle, 0.45f32);
+    c.positive = if dark { 0x96C6AEu32 } else { 0x346955u32 }
+    c
+}
+
+pub fn reader_theme(.mode: SchemeMode = .dark) -> Theme {
+    var t = Theme.from_colors(scheme(.mode = mode));
+    t.use_squircle = false;
+    t
+}
+
+-- Hover tint is supplied by SilverApp. Only deliberate presses move.
+pub pure fn press(.rail: bool = false) -> Motion {
+    Motion.new(.press = Pose.new(.scale = if rail { 0.985f32 } else { 0.95f32 }), .transition = Transition.spring(385.0f32, 25.0f32))
+}
+
+pub struct DragGesture {
+    pub origin: Vec2,
+    pub threshold: f32 = 6.0f32,
+}
+
+use silver_layout.Vec2;
+
+impl DragGesture {
+    pub pure fn started(self, point: Vec2) -> bool {
+        let d = point.sub(self.origin);
+        d.x * d.x + d.y * d.y >= self.threshold * self.threshold
+    }
+}

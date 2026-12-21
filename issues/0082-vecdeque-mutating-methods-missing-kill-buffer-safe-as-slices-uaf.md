@@ -1,7 +1,7 @@
 # Issue 0082: `VecDeque` and `String` Mutating Methods Omit `outcomes kill(self.buffer())` — `VecDeque.as_slices()` and `String.as_str()` Survive Reallocation for 100% Safe Heap UAF
 
 - **Severity**: Critical (Sev-0 Heap Use-After-Free)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**:
   - `library/std/collections/vec_deque.fl` (`try_reserve` `L142`, `reserve` `L182`, `try_push_back` `L186`, `push_back` `L197`, `try_push_front` `L201`, `push_front` `L214`, `pop_front` `L218`, `pop_back` `L230`, `clear` `L240`)
   - `library/std/string/string.fl` (`try_reserve` `L222`, `reserve` `L226`, `try_shrink_to_fit`, `shrink_to_fit` `L234`, `try_push_char`, `push_char` `L307`, `pop`, `truncate` `L328`)

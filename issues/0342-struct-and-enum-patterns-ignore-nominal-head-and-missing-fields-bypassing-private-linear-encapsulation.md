@@ -1,7 +1,7 @@
 # Issue 0342 · Nominal `Struct` and `Enum` patterns ignore head type identity and skip private-field visibility on omitted fields, shattering cross-module `Linear` capability encapsulation
 
 - **Severity**: Sev-0 (Nominal type-identity bypass in patterns + cross-module private-field `Linear` capability destruction in 100%-safe code)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
+- **Status**: Resolved on `swarm/fix-elab` (nominal head identity fixed in `50ae3f14`/`deec327f`; owning vs observational struct-pattern visibility and `Linear` complete-field enforcement landed per DR-0020 Option A)
 - **Affected Subsystem**: `compiler/fcu_elab/src/patterns.rs:1267-2022, 4902-5161` (`OwnedPatternKind::Struct`, `AppTuple`, `AppStruct`, `Projection`, `resolve_struct_or_variant_fields`, `extract_pat_head_name`, `extract_expr_head_name`)
 - **Authoritative Spec**:
   - `docs/resource-management/once-clone-copy.md` §Linear (L111): "合法的线性消费方式包括：按值传参、返回、移入另一线性载体、或对线性结构体做**完整字段解构**（`let Token { id } = tok;`，将其拆解为非线性字段以终结线性义务）。未消费离开作用域、条件分支仅一侧消费、用 `_` 或 `...` 丢弃、表达式语句丢弃返回值、以及覆写存活线性变量均在编译期以 `E7409` 拒绝。"

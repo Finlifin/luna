@@ -35,22 +35,22 @@ derive Clone, Copy, Eq for Product;
 struct Epoch {
     product: Product,
     index: Vec<outline.Hit>,
-    path: String<>,
-    dir: String<>,
+    path: String,
+    dir: String,
     key: Digest256,
     configuration: Digest256,
     index_keys: Vec<Digest128>,
     expanded: bool,
     root: AnalUnit,
-    world: Fcu<>,
+    world: Fcu,
     code: i32,
-    messages: Vec<CompilerDiag<>>,
+    messages: Vec<CompilerDiag>,
 }
 
 struct Hit {
-    diagnostics: Vec<CompilerDiag<>>,
+    diagnostics: Vec<CompilerDiag>,
     status: i32,
-    text: String<>,
+    text: String,
 }
 
 struct Session {
@@ -58,10 +58,10 @@ struct Session {
     stats: CheckStats,
 }
 
-fn copy_diagnostics(from: *Vec<CompilerDiag<>>, to: *Vec<CompilerDiag<>>) {
+fn copy_diagnostics(from: *Vec<CompilerDiag>, to: *Vec<CompilerDiag>) {
     for i in 0usize..from.len() {
         let d = from[i];
-        var item = CompilerDiag<>.new(d.code.*, d.severity.*, d.primary.*, d.message.as_str());
+        var item = CompilerDiag.new(d.code.*, d.severity.*, d.primary.*, d.message.as_str());
 
         for j in 0usize..d.labels.len() {
             let l = d.labels[j];
@@ -109,7 +109,7 @@ fn source(i: usize, digest: Digest128) -> Observation =
 
 fn module(i: usize) -> AnalUnit = AnalUnit.of(.module_exports, i.as(u32), .sub = 1u16);
 
-fn dependencies(key: Digest256, map: *SourceMap<>) -> Vec<Observation> {
+fn dependencies(key: Digest256, map: *SourceMap) -> Vec<Observation> {
     var observations = Vec<Observation>.new();
     observations.push(Observation.new(.build_config_key, 0u64, Digest128.from_blake3_256(key.bytes)));
     for i in 0usize..map.len() {
@@ -120,7 +120,7 @@ fn dependencies(key: Digest256, map: *SourceMap<>) -> Vec<Observation> {
 }
 
 fn publish(
-    world: *Fcu<>,
+    world: *Fcu,
     root: AnalUnit,
     inputs: Slice<Observation>,
     code: i32,
@@ -151,7 +151,7 @@ where
 }
 
 fn register(
-    world: *Fcu<>,
+    world: *Fcu,
     root: AnalUnit,
     inputs: Slice<Observation>,
     code: i32,
@@ -176,7 +176,7 @@ fn register(
     publish(world, root, outputs.as_slice(), code, Digest128.from_blake3_256(key.bytes))
 }
 
-fn adopt(epoch: Epoch, project: *Project, map: *SourceMap<>, fc: *Fcu<>, rev: *Revision) {
+fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revision) {
     return while not compatible(epoch.ref, project, fc);
     rev.collect(epoch.ref.world, map.len());
     rev.previous.* = epoch.index;
@@ -184,7 +184,7 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap<>, fc: *Fcu<>, rev: *R
     fc.* = epoch.world;
 }
 
-fn compatible(prev: *Epoch, project: *Project, fc: *Fcu<>) -> bool {
+fn compatible(prev: *Epoch, project: *Project, fc: *Fcu) -> bool {
     return false while prev.expanded.* or prev.code.* != 0i32 or not prev.messages.is_empty();
     return false while prev.configuration.* != project.configuration.*
         or prev.world.mounted_image_count() != 0usize;
@@ -198,7 +198,7 @@ fn compatible(prev: *Epoch, project: *Project, fc: *Fcu<>) -> bool {
     true
 }
 
-fn local_summary(world: *Fcu<>, primary: PackageId, name: str) -> !DriverErr ?String<> {
+fn local_summary(world: *Fcu, primary: PackageId, name: str) -> !DriverErr ?String {
     var found: ?DeclId = null;
     for i in 0usize..world.decls.len() {
         let id = DeclId.new(i.as(u32)).unwrap();
@@ -214,7 +214,7 @@ fn local_summary(world: *Fcu<>, primary: PackageId, name: str) -> !DriverErr ?St
 impl Session {
     fn new() -> Self = Self { epochs: Vec<Epoch>.new(), stats: CheckStats {} }
 
-    fn take(*self, req: SemanticRequest, project: *Project, map: *SourceMap<>, need: Product) -> ?Epoch {
+    fn take(*self, req: SemanticRequest, project: *Project, map: *SourceMap, need: Product) -> ?Epoch {
         var next = self.epochs.len();
         while next != 0usize {
             next -= 1usize;
@@ -244,7 +244,7 @@ impl Session {
         *self,
         req: SemanticRequest,
         project: *Project,
-        map: *SourceMap<>,
+        map: *SourceMap,
         need: Product,
     ) -> ?Epoch {
         var next = self.epochs.len();
@@ -269,11 +269,11 @@ impl Session {
         req: SemanticRequest,
         cmd: DriverCommand,
         project: *Project,
-        map: *SourceMap<>,
+        map: *SourceMap,
     ) -> !DriverErr ?Hit {
         let primary = project.primary.*;
         let epoch? = self.take(req, project, map, .checked) else { return null; }
-        var payload = String<>.new();
+        var payload = String.new();
 
         if cmd == .inspect_cmd(.verify_insp) {
             if epoch.code != 0i32 {
@@ -295,7 +295,7 @@ impl Session {
             }
         }
 
-        var diagnostics = Vec<CompilerDiag<>>.new();
+        var diagnostics = Vec<CompilerDiag>.new();
         copy_diagnostics(epoch.ref.messages, diagnostics.ref);
         let status = epoch.code;
         self.epochs.push(epoch);
@@ -307,10 +307,10 @@ impl Session {
         *self,
         req: SemanticRequest,
         project: *Project,
-        map: *SourceMap<>,
-        fc: Fcu<>,
+        map: *SourceMap,
+        fc: Fcu,
         code: i32,
-        diags: *Vec<CompilerDiag<>>,
+        diags: *Vec<CompilerDiag>,
         .revision: Revision = Revision {},
     ) -> !DriverErr void {
         self.remember(req, project, map, fc, code, diags, .checked, Vec<outline.Hit>.new(), revision)
@@ -320,10 +320,10 @@ impl Session {
         *self,
         req: SemanticRequest,
         project: *Project,
-        map: *SourceMap<>,
-        fc: Fcu<>,
+        map: *SourceMap,
+        fc: Fcu,
         code: i32,
-        diags: *Vec<CompilerDiag<>>,
+        diags: *Vec<CompilerDiag>,
         product: Product,
         index: Vec<outline.Hit>,
         revision: Revision,
@@ -337,7 +337,7 @@ impl Session {
         self.stats.reused_bodies.* += revision.reused_bodies;
         self.stats.reused_indices.* += revision.reused_indices;
 
-        var messages = Vec<CompilerDiag<>>.new();
+        var messages = Vec<CompilerDiag>.new();
         copy_diagnostics(diags, messages.ref);
         if self.epochs.len() >= 4usize {
             let _ = self.epochs.remove(0usize);
@@ -349,8 +349,8 @@ impl Session {
                 Epoch {
                     product: product,
                     index: index,
-                    path: String<>.from_str(req.path),
-                    dir: String<>.from_str(req.cache_dir),
+                    path: String.from_str(req.path),
+                    dir: String.from_str(req.cache_dir),
                     key: project.key.*,
                     configuration: project.configuration.*,
                     index_keys: revision.keys,

@@ -23,9 +23,9 @@ pub enum AddrParseErr {
 
 derive Clone, Copy, Eq, Debug for AddrParseErr;
 
-impl Send for AddrParseErr {}
+unsafe impl Send for AddrParseErr {}
 
-impl Sync for AddrParseErr {}
+unsafe impl Sync for AddrParseErr {}
 
 pub enum NetErr {
     Io(IoErr),
@@ -44,9 +44,9 @@ pub enum NetErr {
 
 derive Clone, Copy, Eq, Debug for NetErr;
 
-impl Send for NetErr {}
+unsafe impl Send for NetErr {}
 
-impl Sync for NetErr {}
+unsafe impl Sync for NetErr {}
 
 pub enum Shutdown {
     read,
@@ -56,9 +56,9 @@ pub enum Shutdown {
 
 derive Clone, Copy, Eq, Debug for Shutdown;
 
-impl Send for Shutdown {}
+unsafe impl Send for Shutdown {}
 
-impl Sync for Shutdown {}
+unsafe impl Sync for Shutdown {}
 
 -- ── Pure Parsing Helpers ─────────────────────────────────────────────────────
 pure fn parse_dec_u8_range(s: str, start: u64, end: u64) -> ?u8 {
@@ -307,9 +307,9 @@ impl Debug for Ipv4Addr {
     }
 }
 
-impl Send for Ipv4Addr {}
+unsafe impl Send for Ipv4Addr {}
 
-impl Sync for Ipv4Addr {}
+unsafe impl Sync for Ipv4Addr {}
 
 -- ── Ipv6Addr ─────────────────────────────────────────────────────────────────
 pub struct Ipv6Addr {
@@ -654,9 +654,9 @@ impl Debug for Ipv6Addr {
     }
 }
 
-impl Send for Ipv6Addr {}
+unsafe impl Send for Ipv6Addr {}
 
-impl Sync for Ipv6Addr {}
+unsafe impl Sync for Ipv6Addr {}
 
 -- ── IpAddr ───────────────────────────────────────────────────────────────────
 pure fn str_find_byte(s: str, target: u8) -> ?u64 {
@@ -747,9 +747,9 @@ impl Debug for IpAddr {
     }
 }
 
-impl Send for IpAddr {}
+unsafe impl Send for IpAddr {}
 
-impl Sync for IpAddr {}
+unsafe impl Sync for IpAddr {}
 
 -- ── SocketAddrV4 / SocketAddrV6 / SocketAddr ─────────────────────────────────
 pub struct SocketAddrV4 {
@@ -810,9 +810,9 @@ impl Debug for SocketAddrV4 {
     }
 }
 
-impl Send for SocketAddrV4 {}
+unsafe impl Send for SocketAddrV4 {}
 
-impl Sync for SocketAddrV4 {}
+unsafe impl Sync for SocketAddrV4 {}
 
 pub struct SocketAddrV6 {
     addr_ip: Ipv6Addr,
@@ -909,9 +909,9 @@ impl Debug for SocketAddrV6 {
     }
 }
 
-impl Send for SocketAddrV6 {}
+unsafe impl Send for SocketAddrV6 {}
 
-impl Sync for SocketAddrV6 {}
+unsafe impl Sync for SocketAddrV6 {}
 
 pub enum SocketAddr {
     v4(SocketAddrV4),
@@ -975,9 +975,9 @@ impl Debug for SocketAddr {
     }
 }
 
-impl Send for SocketAddr {}
+unsafe impl Send for SocketAddr {}
 
-impl Sync for SocketAddr {}
+unsafe impl Sync for SocketAddr {}
 
 -- ── ToSocketAddrs (Allocator-Parameterized) ──────────────────────────────────
 pub trait ToSocketAddrs {

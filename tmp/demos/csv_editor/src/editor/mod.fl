@@ -3,7 +3,8 @@ mod controller;
 mod effects;
 mod layout;
 
-use data.{Sheet, preview}
+use data.Sheet;
+use silver_widgets.EditBuffer;
 use motion.Motion;
 use std.prelude.*;
 
@@ -15,83 +16,12 @@ enum Mode {
 
 derive Clone, Copy, Eq for Mode;
 
-struct Buffer {
-    left: String,
-    right: Vec<char>,
-}
-
-impl Buffer {
-    fn new() -> Self = Buffer { left: String.new(), right: Vec<char>.new() }
-
-    fn reset(*self, value: str) {
-        self.left.clear();
-        self.right.clear();
-        self.left.push_str(value);
-    }
-
-    fn insert(*self, ch: char) {
-        self.left.push_char(ch);
-    }
-
-    fn backward(*self) {
-        let ch? = self.left.pop_char() else { return; }
-        self.right.push(ch);
-    }
-
-    fn forward(*self) {
-        let ch? = self.right.pop() else { return; }
-        self.left.push_char(ch);
-    }
-
-    -- Keep the caret on screen even when a pasted field spans many lines.
-    fn visible(*self) -> String {
-        let end = self.left.len();
-        var start = end.saturating_sub(48usize);
-        var out = String.new();
-        if start > 0usize {
-            out.push_str("…");
-        }
-        while start < end {
-            let b = self.left.as_bytes()[start].*;
-            if b >= 128u8 and b < 192u8 {
-                start += 1usize;
-                continue;
-            }
-            if self.left.as_str().slice(start.as(u64), end.as(u64)) is part? do {
-                out.push_str(part);
-                break;
-            }
-            start += 1usize;
-        }
-        out.push_str("│");
-        var i = self.right.len();
-        let stop = i.saturating_sub(24usize);
-        while i > stop {
-            i -= 1usize;
-            out.push_char(self.right[i].*);
-        }
-        if stop > 0usize {
-            out.push_str("…");
-        }
-        preview(out.as_str(), 80usize)
-    }
-
-    fn contents(*self) -> String {
-        var result = String.from_str(self.left.as_str());
-        var i = self.right.len();
-        while i > 0usize {
-            i -= 1usize;
-            result.push_char(self.right[i].*);
-        }
-        result
-    }
-}
-
 struct Editor {
+    paste_token: ?u32 = null,
     colors: silver_gui.ColorScheme,
     sheet: Sheet,
     name: String,
-    draft: Buffer,
+    draft: EditBuffer,
     mode: Mode,
     panel: bool,
     closing: bool,
@@ -105,7 +35,7 @@ impl Editor {
             colors: styles.colors(),
             sheet: sheet,
             name: name,
-            draft: Buffer.new(),
+            draft: EditBuffer.new(.multiline),
             mode: Mode.browse,
             panel: true,
             closing: false,
@@ -115,22 +45,22 @@ impl Editor {
     }
 
     fn begin(*self, keep: bool) {
-        if keep {
-            self.draft.reset(self.sheet.current());
-        } else {
-            self.draft.reset("");
+        self.draft.* = EditBuffer.new(.multiline);
+        if keep and not self.sheet.current().is_empty() and not self.draft.paste(self.sheet.current()) {
+            self.note("This cell contains unsupported control characters");
+            return;
         }
         self.mode.* = Mode.edit;
     }
 
     fn jump(*self) {
-        self.draft.reset("");
+        self.draft.* = EditBuffer.new(.digits);
         self.mode.* = Mode.jump;
     }
 
     fn finish(*self) -> bool {
         return true while self.mode.* == Mode.browse;
-        let value = self.draft.contents();
+        let value = String.from_str(self.draft.text());
         if self.mode.* == Mode.jump {
             var row = 0usize;
             for ch in value.as_str().chars() {

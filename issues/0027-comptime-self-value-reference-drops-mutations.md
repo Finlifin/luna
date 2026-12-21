@@ -1,6 +1,8 @@
 # Issue 0027 · Comptime 方法 `self` 未兑现值引用写回语义，所有通过 `self` 的字段修改被静默丢弃
 
-**待修复 · 严重度：High（Comptime Semantics / Silent Mutation Loss）。** 按 `AGENTS.md §5` 与 `docs/comptime/` 语义契约：“comptime 没有指针；comptime 方法的 `self` 使用值引用语义……修复现有库和 VM 时须实现值引用的实际行为，不能仅删掉指针语法后仍按值复制。”实测表明，在当前编译器与 `comptime_vm` 中，用户定义的固有 `comptime fn foo(self)` 与 `pure comptime trait` 方法对 `self` 字段的所有写入都只作用在临时副本上，返回调用方后**全部被静默丢弃**；且对不可变 `let` 绑定调用修改 `self` 字段的 comptime 方法也未被拒绝。
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：High（Comptime Semantics / Silent Mutation Loss）。** 按 `AGENTS.md §5` 与 `docs/comptime/` 语义契约：“comptime 没有指针；comptime 方法的 `self` 使用值引用语义……修复现有库和 VM 时须实现值引用的实际行为，不能仅删掉指针语法后仍按值复制。”实测表明，在当前编译器与 `comptime_vm` 中，用户定义的固有 `comptime fn foo(self)` 与 `pure comptime trait` 方法对 `self` 字段的所有写入都只作用在临时副本上，返回调用方后**全部被静默丢弃**；且对不可变 `let` 绑定调用修改 `self` 字段的 comptime 方法也未被拒绝。
 
 ## 最小原生复现
 

@@ -1,22 +1,9 @@
--- Build with --copy-protocol Duplicate --drop-protocol Retire --build run.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for .Symbol'builtin {}
-
-typealias Symbol = .Symbol'builtin;
-
 struct Session {
     state: Symbol,
     closed: *bool,
 }
 
-impl Retire for Session {
+impl Drop for Session {
     fn drop(*self) {
         let state = self.state.*;
         assumes state == .closed;

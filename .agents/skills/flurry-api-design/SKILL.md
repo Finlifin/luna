@@ -123,7 +123,7 @@ description: >-
       ├── <core>.fl    -- 按职责单一拆分的子模块（拒绝 `utils.fl` 大杂烩）
       └── tests.fl     -- 独立行为/契约/边界测试（含自定义分配器与拒绝/错误路径）
   ```
-- **用 `impl use` 解耦大实现并保护增量早停**：将大型 trait/固有实现写成子模块内**不带 `pub`** 的 `impl:name` / `derive:name`，在 `types.fl` 的 `struct`/`enum` 体内或定义模块挂载 `impl use @codec_impl.json_encode;`。
+- **用 `impl use` 解耦大实现并保护增量早停**：将大型 trait/固有实现写成子模块内**不带 `pub`** 的 `impl:name` / `derive:name`，在 `types.fl` 的 `struct`/`enum` 体内或定义模块挂载 `impl use codec_impl.json_encode;`（若模块名被字段遮蔽则写 `.codec_impl.json_encode;`）。
 - **最小可见性**：默认无修饰为**包内可见**（非私有），仅对外稳定契约标 `pub`，模块内部辅助标 `private`。
 - **三层生态纪律（`Tier 3 -> Tier 2 -> Tier 1` 单向无环）**：
   - **Tier 1（`library/` 6 个内置包）**：仅放与编译器耦合的原语、`builtin.math`、`meta`、`attrs`、`build`、`std` 核心基础设施与 `verification`。
@@ -153,3 +153,4 @@ description: >-
 - [references/type-allocator-memory-contracts.md](references/type-allocator-memory-contracts.md) — 分配器子句与 `DecideAllocErr` 完整模板、`AsCell` vs `spec fn` 视图与 `&r T` 规则、`outcomes` 契约、`Linear` 与 `OptionCase` 实战范式。
 - [references/traits-effects-metaprogramming.md](references/traits-effects-metaprogramming.md) — Tier 1/2 协议对照清单、两相 trait 选型、孤儿规则与 `impl use`、结构精度特化、参数化 `derive fn` + `meta.reflection`、代数效应/`direct_passing`/`HandleError`/`StackPool` 与 `template fn` 模板。
 - 编写具体实现代码、性能优化与语法核查时，阅读 [`flurry-programming`](../flurry-programming/SKILL.md)。
+- 设计高吞吐 SoA、零开销句柄、无锁分页池、零拷贝镜像与事务回滚等 DOD 架构时，阅读 [`flurry-dod-programming`](../flurry-dod-programming/SKILL.md)。

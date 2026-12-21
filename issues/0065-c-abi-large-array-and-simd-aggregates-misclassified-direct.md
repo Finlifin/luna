@@ -1,7 +1,7 @@
 # Issue 0065: `fcu_iir` `c_abi::classify_physical_aggregate` Misclassifies `> 32`-Element Arrays and `> 16`-Byte Vector Aggregates as `CAbiClass::Direct` Instead of `Indirect`
 
 - **Severity**: High (C ABI Miscompilation Across SysV AMD64, AAPCS64, Win64, and 32-bit Targets)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/c_abi.rs` (`flatten_physical_type` L294-330, `classify_physical_aggregate` L388-401)
 - **Authoritative `docs/` Citations**:

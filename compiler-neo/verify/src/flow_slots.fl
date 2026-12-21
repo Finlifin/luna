@@ -61,7 +61,7 @@ struct Program {
     locals: Vec<Lifetime>,
 }
 
-fn scope_for(body: *BodyIr<>, graph: *Cfg, id: ExprId, root: ExprId) -> ExprId {
+fn scope_for(body: *BodyIr, graph: *Cfg, id: ExprId, root: ExprId) -> ExprId {
     var p = graph.parent(id);
     while p is node? do {
         let op = body.op_of(node).unwrap();
@@ -71,7 +71,33 @@ fn scope_for(body: *BodyIr<>, graph: *Cfg, id: ExprId, root: ExprId) -> ExprId {
     root
 }
 
-fn projected(body: *BodyIr<>, graph: *Cfg, id: ExprId, local: LocalIdx, paths: *Vec<u32>) -> Event {
+fn pattern_binds_value(body: *BodyIr, pat: PatId, depth: usize) -> bool {
+    return true while depth >= 256usize;
+    let node = pattern_tree.Node.read(body, pat)! {
+        _ => return true,
+    }
+    return true while node.op matches .binding or .code_evidence;
+    for i in 0usize..node.children {
+        let child = node.child(body, i)! {
+            _ => return true,
+        }
+        return true while pattern_binds_value(body, child, depth + 1usize);
+    }
+    false
+}
+
+fn match_consumes_scrutinee(body: *BodyIr, plan: luna_body_ir.MatchPlanIdx) -> bool {
+    let p? = body.plan_of(plan) else { return true; }
+    return true while p.arms.end_usize() > body.arms_slice().len();
+    for i in p.arms.start_usize()..p.arms.end_usize() {
+        let arm = body.arms_slice()[i].*;
+        continue while not arm.reachable;
+        return true while pattern_binds_value(body, arm.pattern, 0usize);
+    }
+    false
+}
+
+fn projected(body: *BodyIr, graph: *Cfg, id: ExprId, local: LocalIdx, paths: *Vec<u32>) -> Event {
     var event = Event { local: local, action: .move }
     let start = paths.len();
     var at = id;
@@ -92,6 +118,10 @@ fn projected(body: *BodyIr<>, graph: *Cfg, id: ExprId, local: LocalIdx, paths: *
             .memory(.unary { op, value: _ }) if op == RawOp.address_of => event.action = .borrow,
             .memory(.index { value, index: _ }) if at == value => event.action = .borrow,
             .take_view(_) => event.action = .borrow,
+            .control_flow(.select_arm { scrutinee, plan, ... })
+                if scrutinee == at and not match_consumes_scrutinee(body, plan) => event.action = .borrow,
+            .arithmetic(.binary { op, ... })
+                if op matches .int_eq or .int_ne or .scalar_eq => event.action = .borrow,
             .call(.dyn_call { receiver, by_value, ... })
                 if receiver == at and not by_value => event.action = .borrow,
             .call(.simple { callee, ... }) or .call(.general { callee, ... })
@@ -105,7 +135,7 @@ fn projected(body: *BodyIr<>, graph: *Cfg, id: ExprId, local: LocalIdx, paths: *
     event
 }
 
-fn nonreturning(fc: *Fcu<>, row: EffectRowId) -> bool {
+fn nonreturning(fc: *Fcu, row: EffectRowId) -> bool {
     return false while row == EffectRowId.EMPTY;
     let pool = fc.pool;
     let n = pool.extra_slice(row.term()).len_usize();
@@ -122,7 +152,7 @@ fn nonreturning(fc: *Fcu<>, row: EffectRowId) -> bool {
     false
 }
 
-fn effectful(fc: *Fcu<>, body: *BodyIr<>, id: ExprId) -> !VerifyErr bool {
+fn effectful(fc: *Fcu, body: *BodyIr, id: ExprId) -> !VerifyErr bool {
     let view = BodyExprView<.body = body> { id: id }
     view match {
         .effect_op(.request { abi, ... }) => return abi != 1u8,
@@ -157,7 +187,7 @@ fn effectful(fc: *Fcu<>, body: *BodyIr<>, id: ExprId) -> !VerifyErr bool {
 impl Program {
     fn bindings(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         index: u32,
         limit: usize,
         life: Lifetime,
@@ -187,13 +217,13 @@ impl Program {
         event
     }
 
-    fn capture(*self, body: *BodyIr<>, slot: u32) -> !VerifyErr LocalIdx {
+    fn capture(*self, body: *BodyIr, slot: u32) -> !VerifyErr LocalIdx {
         let at = self.captures.*.start_usize() + 4usize * slot.as(usize);
         return error VerifyErr.CfgMalformed while at >= self.captures.*.end_usize();
         LocalIdx.new(body.extra_slice()[at].*).ok_or(VerifyErr.CfgMalformed)
     }
 
-    fn event(*self, fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, id: ExprId) -> !VerifyErr Event {
+    fn event(*self, fc: *Fcu, body: *BodyIr, graph: *Cfg, id: ExprId) -> !VerifyErr Event {
         let view = BodyExprView<.body = body> { id: id }
         view match {
             .local_read(local) => projected(body, graph, id, local, self.paths),
@@ -322,7 +352,7 @@ impl Program {
 
     -- Pattern inputs become live on dispatch. A branch ending in return
     -- or break can have a reachable entry with no normal exit at arm.body.
-    fn arm_bindings(*self, body: *BodyIr<>, graph: *Cfg, region: Region) -> !VerifyErr void {
+    fn arm_bindings(*self, body: *BodyIr, graph: *Cfg, region: Region) -> !VerifyErr void {
         let arms = body.arms_slice();
         return while arms.is_empty();
         var entered = Vec<bool>.new();
@@ -350,7 +380,7 @@ impl Program {
         }
     }
 
-    fn new(fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, region: Region) -> !VerifyErr Self {
+    fn new(fc: *Fcu, body: *BodyIr, graph: *Cfg, region: Region) -> !VerifyErr Self {
         let root = region.root;
         var program = Self { region: region, events: Vec<Event>.new(), locals: Vec<Lifetime>.new() }
         let table = body.locals_slice();

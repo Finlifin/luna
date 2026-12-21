@@ -80,8 +80,9 @@ impl Storage<Tag, T, A, alloc> where Tag, T, A :- Allocator, quote alloc: lift *
         -- All fallible work precedes the swap. At most three quarters of
         -- the old slots were occupied, so every probe finds a vacant slot.
         self.slots.* = blank;
-        var indices = self.rows.indices();
-        while indices.next() is id? do {
+        let row_count = self.rows.len();
+        for i in 0usize..row_count {
+            let id = Idx<Tag>.new(i).unwrap();
             let hash = self.rows.get_ref(id).unwrap().hash.*;
             let slot = self.vacant(hash);
             self.slots.get_ref(slot).unwrap().* = id;

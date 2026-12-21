@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Finlifin
+// SPDX-License-Identifier: MPL-2.0
+
 #define _GNU_SOURCE
 #include "cursor-shape-v1.h"
 #include "fractional-scale-v1.h"
@@ -6,6 +9,13 @@
 #include "viewporter.h"
 #include "xdg-decoration-unstable-v1.h"
 #include "xdg-shell.h"
+#include "xdg-foreign-unstable-v2.h"
+#include "xdg-dialog-v1.h"
+#include <libportal/portal.h>
+#include <glib.h>
+#include <pango/pangocairo.h>
+#include <pthread.h>
+#include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -44,7 +54,52 @@ typedef struct PresentationClock {
 
 #include "decoration.h"
 
+enum { TRANSFERS = 10 };
+typedef struct {
+  int fd, event;
+  size_t used, capacity;
+  char *data;
+} Transfer;
+
+typedef struct {
+  char *label;
+  int sym, mods;
+} MenuItem;
+typedef struct {
+  MenuItem items[24];
+  int count, hover, height;
+  struct wl_surface *surface;
+  struct xdg_surface *xdg;
+  struct xdg_popup *role;
+  struct wp_viewport *view;
+  Buffer buffers[3];
+  bool ready, dirty, inside;
+} Popup;
+
 typedef struct Window {
+  Popup menu;
+  uint32_t menu_release;
+  struct Picker *picker;
+  struct zxdg_exporter_v2 *exporter;
+  struct zxdg_importer_v2 *importer;
+  struct zxdg_exported_v2 *exported;
+  struct zxdg_imported_v2 *imported;
+  struct xdg_wm_dialog_v1 *dialogs;
+  struct xdg_dialog_v1 *dialog;
+  char *export_handle;
+  struct Access *accessibility;
+  GHashTable *accessible_nodes;
+  Transfer transfers[TRANSFERS];
+  int paste_token;
+  const char *pending_text, *text_type;
+  struct wl_data_offer *drag, *receiving;
+  struct wl_data_source *drag_source;
+  char *drag_payload;
+  const char *drag_type;
+  uint32_t drag_serial;
+  int drop_x, drop_y;
+  bool accept_text;
+  bool accept_files, pending_files;
   Caption caption;
   PresentationClock clock;
   SilverDmaFeed *feed;
@@ -89,7 +144,10 @@ typedef struct Window {
   struct wl_data_device *device;
   struct wl_data_source *source;
   struct wl_data_offer *offer, *pending;
-  char *copy, *paste, *commit;
+  char *copy, *paste, *commit, *preedit;
+  int preedit_start, preedit_end;
+  int ime_x, ime_y, ime_h;
+  bool ime_inside;
   uint32_t serial;
   int w, h, next_w, next_h, scale, x, y, finger, repeat_ms, repeat_delay;
   uint32_t repeat_key;
@@ -533,6 +591,7 @@ static uint32_t swap_rb(uint32_t c) {
   return (c & 0xff00) | ((c & 255) << 16) | ((c >> 16) & 255);
 }
 #include "caption.h"
+#include "popup.h"
 
 int sw_present(Window *w, const uint8_t *p, int width, int height, int native) {
   if (width != sw_width(w) || height != sw_height(w) || !p)
@@ -557,6 +616,11 @@ static void mouse(Window *w, int kind, int button) {
 static void motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x,
                    wl_fixed_t y) {
   Window *w = d;
+  if (p && w->menu.surface) {
+    if (w->menu.inside)
+      menu_hover(w, wl_fixed_to_int(x), wl_fixed_to_int(y));
+    return;
+  }
   w->x = wl_fixed_to_int(x);
   w->y = wl_fixed_to_int(y);
   bool title = p ? w->caption.inside : w->caption.touching;
@@ -646,6 +710,7 @@ static void apply_cursor(Window *w) {
 static void enter(void *d, struct wl_pointer *p, uint32_t serial,
                   struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
   Window *w = d;
+  w->menu.inside = s == w->menu.surface;
   w->caption.inside = s == w->caption.surface;
   w->pointer_inside = true;
   w->enter_serial = serial;
@@ -656,7 +721,13 @@ static void leave(void *d, struct wl_pointer *p, uint32_t serial,
                   struct wl_surface *s) {
   Window *w = d;
   w->pointer_inside = false;
+  w->drag_serial = 0;
   w->caption.edge = 0;
+  if (w->menu.inside) {
+    w->menu.inside = false;
+    menu_hover(w, -1, -1);
+    return;
+  }
   if (w->caption.inside) {
     w->caption.inside = false;
     w->caption.down = w->caption.over = 0;
@@ -684,13 +755,27 @@ static void button(void *d, struct wl_pointer *p, uint32_t serial,
   if (w->clock.trace)
     fprintf(stderr, "silver %s %llu\n", state ? "press" : "release",
             (unsigned long long)sw_now_ns());
+  if (w->menu.surface) {
+    if (state) menu_activate(w, w->menu.inside && code == 272 ? w->menu.hover : -1);
+    w->menu_release = state ? code : 0;
+    return;
+  }
+  if (!state && w->menu_release == code) {
+    w->menu_release = 0;
+    return;
+  }
+  if (state) w->menu_release = 0;
+  if (state && code == 273 && !w->caption.inside && !key_modifiers(w->keys) &&
+      menu_open(w, serial))
+    return;
   if (caption_button(w, w->caption.inside, serial, time, code, state)) return;
+  if (code == 272) w->drag_serial = state ? serial : 0;
   int id = code == 272 ? 1 : code == 273 ? 3 : 2;
   mouse(w, state ? 5 : 7, id | (key_modifiers(w->keys) << 8));
 }
 static void axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis,
                  wl_fixed_t value) {
-  if (!axis && value && !((Window *)d)->caption.inside)
+  if (!((Window *)d)->menu.surface && !axis && value && !((Window *)d)->caption.inside)
     emit(d, 8, value < 0 ? 1 : -1, 0, 0, NULL);
 }
 static const struct wl_pointer_listener pointer_listener = {.enter = enter,
@@ -776,7 +861,7 @@ static void blur(void *d, struct wl_keyboard *k, uint32_t serial,
                  struct wl_surface *s) {
   Window *w = d;
   w->repeat_at = 0;
-  emit(w, 9, 0, 0, 0, NULL);
+  if (!w->menu.surface) emit(w, 9, 0, 0, 0, NULL);
 }
 static void mods(void *d, struct wl_keyboard *k, uint32_t serial,
                  uint32_t depressed, uint32_t latched, uint32_t locked,
@@ -809,6 +894,10 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time,
       w->repeat_at = 0;
     return;
   }
+  if (w->menu.surface) {
+    if (w->keys) menu_key(w, xkb_state_key_get_one_sym(w->keys, code + 8));
+    return;
+  }
   key_event(w, code + 8);
   if (w->keys && w->repeat_ms &&
       xkb_keymap_key_repeats(xkb_state_get_keymap(w->keys), code + 8)) {
@@ -835,6 +924,7 @@ static void capabilities(void *d, struct wl_seat *s, uint32_t caps) {
     }
   } else if (w->pointer) {
     w->pointer_inside = false;
+  w->drag_serial = 0;
     if (w->shape) {
       wp_cursor_shape_device_v1_destroy(w->shape);
       w->shape = NULL;
@@ -866,13 +956,20 @@ static void seat_name(void *d, struct wl_seat *s, const char *name) {}
 static const struct wl_seat_listener seat_listener = {capabilities, seat_name};
 static void ime_enter(void *d, struct zwp_text_input_v3 *i,
                       struct wl_surface *s) {
+  Window *w = d;
+  w->ime_inside = true;
+  w->ime_h = 0;
   zwp_text_input_v3_enable(i);
   zwp_text_input_v3_commit(i);
 }
 static void ime_leave(void *d, struct zwp_text_input_v3 *i,
                       struct wl_surface *s) {
   Window *w = d;
+  w->ime_inside = false;
   w->composing = false;
+  free(w->preedit);
+  w->preedit = NULL;
+  emit(w, 10, 0, 0, 0, "");
   free(w->commit);
   w->commit = NULL;
 }
@@ -880,7 +977,10 @@ static void preedit(void *d, struct zwp_text_input_v3 *i, const char *str,
                     int32_t a, int32_t b) {
   Window *w = d;
   w->composing = str && *str;
-  emit(w, 10, a, b, 0, str ? str : "");
+  free(w->preedit);
+  w->preedit = strdup(str ? str : "");
+  w->preedit_start = a;
+  w->preedit_end = b;
 }
 static void commit(void *d, struct zwp_text_input_v3 *i, const char *str) {
   Window *w = d;
@@ -898,6 +998,45 @@ static void done(void *d, struct zwp_text_input_v3 *i, uint32_t serial) {
     free(w->commit);
     w->commit = NULL;
   }
+  if (w->preedit) {
+    emit(w, 10, w->preedit_start, w->preedit_end, 0, w->preedit);
+    free(w->preedit);
+    w->preedit = NULL;
+  }
+}
+
+void sw_caret(Window *w, int x, int y, int height) {
+  if (!w->ime_inside || !w->input || !w->scale) return;
+  x = (int)((int64_t)x * 120 / w->scale);
+  y = (int)((int64_t)y * 120 / w->scale);
+  height = (int)((int64_t)height * 120 / w->scale) + 1;
+  if (x == w->ime_x && y == w->ime_y && height == w->ime_h) return;
+  w->ime_x = x;
+  w->ime_y = y;
+  w->ime_h = height;
+  zwp_text_input_v3_set_cursor_rectangle(w->input, x, y, 1, height);
+  zwp_text_input_v3_commit(w->input);
+}
+
+// The protocol caps the surrounding text at 4000 bytes, on UTF-8 boundaries.
+void sw_surrounding(Window *w, const char *text, uint32_t cursor, uint32_t anchor, int password) {
+  if (!w->ime_inside || !w->input) return;
+  size_t len = strlen(text);
+  if (cursor > len || anchor > len) return;
+  size_t lo = cursor > 2000 ? cursor - 2000 : 0;
+  while (lo && (text[lo] & 0xc0) == 0x80) lo++;
+  size_t hi = len - lo > 4000 ? lo + 4000 : len;
+  while (hi > lo && (text[hi] & 0xc0) == 0x80) hi--;
+  if (password) lo = hi = anchor = cursor = 0;
+  if (anchor < lo || anchor > hi) anchor = cursor;
+  char buf[4001];
+  memcpy(buf, text + lo, hi - lo);
+  buf[hi - lo] = 0;
+  zwp_text_input_v3_set_content_type(w->input,
+      password ? ZWP_TEXT_INPUT_V3_CONTENT_HINT_HIDDEN_TEXT | ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA : 0,
+      password ? ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD : ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+  zwp_text_input_v3_set_surrounding_text(w->input, buf, cursor - lo, anchor - lo);
+  zwp_text_input_v3_commit(w->input);
 }
 static const struct zwp_text_input_v3_listener input_listener = {
     .enter = ime_enter,
@@ -906,97 +1045,9 @@ static const struct zwp_text_input_v3_listener input_listener = {
     .commit_string = commit,
     .delete_surrounding_text = delete_text,
     .done = done};
-static const char mime[] = "text/plain;charset=utf-8";
-static void target(void *d, struct wl_data_source *s, const char *type) {}
-static void send_copy(void *d, struct wl_data_source *s, const char *type,
-                      int fd) {
-  Window *w = d;
-  if (w->copy && w->source == s) {
-    size_t n = strlen(w->copy);
-    if (n <= 4096 && fcntl(fd, F_SETFL, O_NONBLOCK) >= 0) {
-      ssize_t written = write(fd, w->copy, n);
-      (void)written;
-    }
-  }
-  close(fd);
-}
-static void cancelled(void *d, struct wl_data_source *s) {
-  Window *w = d;
-  if (w->source == s)
-    w->source = NULL;
-  wl_data_source_destroy(s);
-}
-static const struct wl_data_source_listener source_listener = {
-    .target = target, .send = send_copy, .cancelled = cancelled};
-static void offered(void *d, struct wl_data_offer *o, const char *type) {}
-static const struct wl_data_offer_listener offer_listener = {.offer = offered};
-static void new_offer(void *d, struct wl_data_device *dev,
-                      struct wl_data_offer *o) {
-  Window *w = d;
-  if (w->pending)
-    wl_data_offer_destroy(w->pending);
-  w->pending = o;
-  wl_data_offer_add_listener(o, &offer_listener, w);
-}
-static void selection(void *d, struct wl_data_device *dev,
-                      struct wl_data_offer *o) {
-  Window *w = d;
-  if (w->offer)
-    wl_data_offer_destroy(w->offer);
-  w->offer = o;
-  if (o == w->pending)
-    w->pending = NULL;
-}
-static void drag_enter(void *d, struct wl_data_device *dev, uint32_t serial,
-                       struct wl_surface *s, wl_fixed_t x, wl_fixed_t y,
-                       struct wl_data_offer *o) {
-  if (o)
-    wl_data_offer_accept(o, serial, NULL);
-}
-static void drag_end(void *d, struct wl_data_device *dev) {}
-static void drag_motion(void *d, struct wl_data_device *dev, uint32_t time,
-                        wl_fixed_t x, wl_fixed_t y) {}
-static const struct wl_data_device_listener device_listener = {
-    new_offer, drag_enter, drag_end, drag_motion, drag_end, selection};
-int sw_copy(Window *w, const char *str) {
-  if (!w->device || !w->serial || strlen(str) > 4096)
-    return 0;
-  if (w->source)
-    wl_data_source_destroy(w->source);
-  free(w->copy);
-  w->copy = strdup(str);
-  w->source = wl_data_device_manager_create_data_source(w->manager);
-  wl_data_source_add_listener(w->source, &source_listener, w);
-  wl_data_source_offer(w->source, mime);
-  wl_data_source_offer(w->source, "text/plain");
-  wl_data_device_set_selection(w->device, w->source, w->serial);
-  wl_display_flush(w->display);
-  return 1;
-}
-const char *sw_paste(Window *w) {
-  if (w->source)
-    return w->copy;
-  if (!w->offer)
-    return NULL;
-  int f[2];
-  if (pipe2(f, O_CLOEXEC))
-    return NULL;
-  wl_data_offer_receive(w->offer, mime, f[1]);
-  close(f[1]);
-  wl_display_flush(w->display);
-  free(w->paste);
-  w->paste = calloc(65536, 1);
-  struct pollfd p = {f[0], POLLIN, 0};
-  size_t off = 0;
-  while (w->paste && off < 65535 && poll(&p, 1, 100) > 0) {
-    ssize_t n = read(f[0], w->paste + off, 65535 - off);
-    if (n <= 0)
-      break;
-    off += n;
-  }
-  close(f[0]);
-  return w->paste;
-}
+#include "transfer.h"
+#include "services.h"
+#include "accessibility.h"
 static void shm_format(void *d, struct wl_shm *shm, uint32_t format) {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
   // RGBA bytes already match XBGR on little-endian displays.
@@ -1025,6 +1076,9 @@ static void global(void *d, struct wl_registry *r, uint32_t name,
     wp_presentation_add_listener(w->timing, &time_listener, w);
     return;
   }
+  BIND(exporter, zxdg_exporter_v2, 1, 1)
+  BIND(importer, zxdg_importer_v2, 1, 1)
+  BIND(dialogs, xdg_wm_dialog_v1, 1, 1)
   BIND(compositor, wl_compositor, 4, 6)
   BIND(caption.manager, wl_subcompositor, 1, 1)
   if (!w->shm && v >= 1 && !strcmp(type, "wl_shm")) {
@@ -1038,7 +1092,7 @@ static void global(void *d, struct wl_registry *r, uint32_t name,
   BIND(decorations, zxdg_decoration_manager_v1, 1, 1)
   BIND(viewporter, wp_viewporter, 1, 1)
   BIND(scales, wp_fractional_scale_manager_v1, 1, 1)
-  BIND(manager, wl_data_device_manager, 1, 1)
+  BIND(manager, wl_data_device_manager, 1, 3)
   BIND(ime, zwp_text_input_manager_v3, 1, 1)
 }
 static void removed(void *d, struct wl_registry *r, uint32_t name) {}
@@ -1061,10 +1115,14 @@ void sw_close(Window *w) {
   }
   for (unsigned i = 0; i < w->count; i++)
     free(w->queue[(w->head + i) % 256].text);
+  menu_close(w);
+  for (int i = 0; i < w->menu.count; ++i) free(w->menu.items[i].label);
+  for (int i = 0; i < 3; ++i) discard(&w->menu.buffers[i]);
   free(w->last.text);
   free(w->paste);
   free(w->copy);
   free(w->commit);
+  free(w->preedit);
   for (int i = 0; i < 3; i++)
     discard(&w->buffers[i]);
   if (w->theme)
@@ -1074,6 +1132,15 @@ void sw_close(Window *w) {
 #define DROP(field, iface)                                                     \
   if (w->field)                                                                \
   iface##_destroy(w->field)
+  stop_picker(w);
+  close_access(w);
+  free(w->export_handle);
+  DROP(dialog, xdg_dialog_v1);
+  DROP(dialogs, xdg_wm_dialog_v1);
+  DROP(imported, zxdg_imported_v2);
+  DROP(exported, zxdg_exported_v2);
+  DROP(exporter, zxdg_exporter_v2);
+  DROP(importer, zxdg_importer_v2);
   free(w->caption.title);
   for (int i = 0; i < 3; ++i) discard(&w->caption.buffers[i]);
   DROP(caption.view, wp_viewport);
@@ -1083,6 +1150,11 @@ void sw_close(Window *w) {
   DROP(frame, wl_callback);
   DROP(input, zwp_text_input_v3);
   DROP(ime, zwp_text_input_manager_v3);
+  for (int i = 0; i < TRANSFERS; i++) transfer_close(&w->transfers[i]);
+  DROP(drag, wl_data_offer);
+  DROP(receiving, wl_data_offer);
+  DROP(drag_source, wl_data_source);
+  g_free(w->drag_payload);
   DROP(offer, wl_data_offer);
   DROP(pending, wl_data_offer);
   DROP(source, wl_data_source);
@@ -1127,6 +1199,7 @@ Window *sw_open_mode(const char *title, int width, int height, int mode) {
   Window *w = calloc(1, sizeof *w);
   if (!w)
     return NULL;
+  for (int i = 0; i < TRANSFERS; i++) w->transfers[i].fd = -1;
   w->caption.mode = mode;
   w->caption.client = true;
   w->clock.trace = getenv("SILVER_TRACE") != NULL;
@@ -1157,6 +1230,7 @@ Window *sw_open_mode(const char *title, int width, int height, int mode) {
   w->top = xdg_surface_get_toplevel(w->xdg);
   xdg_toplevel_add_listener(w->top, &top_listener, w);
   sw_title(w, title);
+  if (g_strcmp0(getenv("SILVER_ACCESSIBILITY"), "1") == 0) sw_accessibility(w, 1);
   xdg_toplevel_set_app_id(w->top, "org.flurry.silver");
   if (w->decorations) {
     w->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(w->decorations,
@@ -1188,14 +1262,16 @@ Window *sw_open_mode(const char *title, int width, int height, int mode) {
   while (!w->ready)
     if (wl_display_dispatch(w->display) < 0)
       goto fail;
-  if (!w->closed)
+  if (!w->closed) {
+    caption_default(w);
     return w;
+  }
 fail:
   sw_close(w);
   return NULL;
 }
 Window *sw_open(const char *title, int width, int height) {
-  return sw_open_mode(title, width, height, DECOR_SYSTEM);
+  return sw_open_mode(title, width, height, DECOR_CLIENT);
 }
 int sw_attach_feed(Window *w, SilverDmaFeed *feed) {
   if (!feed || feed->ready < 0 ||
@@ -1212,58 +1288,56 @@ int sw_take_feed(Window *w) {
 }
 
 int sw_wake_fd(Window *w) { return w->wake_fd; }
-void sw_wait(Window *w, int ms) {
+enum { WINDOW_FDS = 3 + TRANSFERS };
+static bool prepare_window(Window *w, struct pollfd *p, int *ms) {
   if (w->count || w->closed)
-    return;
+    return false;
   if (w->repeat_at) {
     int64_t left = (int64_t)w->repeat_at - (int64_t)sw_now();
     if (left <= 0) {
       key_event(w, w->repeat_key);
       w->repeat_at = sw_now() + w->repeat_ms;
-      return;
+      return false;
     }
-    if (ms < 0 || ms > left)
-      ms = left;
+    if (*ms < 0 || *ms > left)
+      *ms = left;
   }
-  struct pollfd p[3] = {{wl_display_get_fd(w->display), POLLIN, 0},
-                        {w->wake_fd, POLLIN, 0},
-                        {w->feed ? w->feed->ready : -1, POLLIN, 0}};
-  nfds_t count = w->feed ? 3 : 2;
-  // The WSI implementation has its own event queue on this display. It
-  // may already have read our frame callback. Dispatch before sleeping,
-  // and pair every successful prepare with exactly one read or cancel.
+  p[0] = (struct pollfd){wl_display_get_fd(w->display), POLLIN, 0};
+  p[1] = (struct pollfd){w->wake_fd, POLLIN, 0};
+  p[2] = (struct pollfd){w->feed ? w->feed->ready : -1, POLLIN, 0};
+  for (int i = 0; i < TRANSFERS; i++) {
+    Transfer *t = &w->transfers[i];
+    p[i + 3] = (struct pollfd){t->fd, t->event ? POLLIN : POLLOUT, 0};
+  }
   if (wl_display_prepare_read(w->display) < 0) {
     if (wl_display_dispatch_pending(w->display) < 0)
       w->closed = true;
-    return;
+    return false;
   }
   if (wl_display_flush(w->display) < 0) {
     if (errno != EAGAIN) {
       wl_display_cancel_read(w->display);
       w->closed = true;
-      return;
+      return false;
     }
     p[0].events |= POLLOUT;
   }
-  int rc;
-  if (w->wait_deadline && ms != 0) {
-    uint64_t now = sw_now_ns();
-    uint64_t left = w->wait_deadline > now ? w->wait_deadline - now : 0;
-    if (ms > 0 && left > (uint64_t)ms * 1000000)
-      left = (uint64_t)ms * 1000000;
-    struct timespec span = {left / 1000000000, left % 1000000000};
-    rc = ppoll(p, count, &span, NULL);
-  } else
-    rc = poll(p, count, ms);
+  return true;
+}
+
+static void finish_window(Window *w, struct pollfd *p, int rc, int err) {
   if (rc > 0 && (p[0].revents & (POLLIN | POLLERR | POLLHUP))) {
     if (wl_display_read_events(w->display) < 0 ||
         wl_display_dispatch_pending(w->display) < 0)
       w->closed = true;
   } else {
     wl_display_cancel_read(w->display);
-    if (rc < 0 && errno != EINTR)
+    if (rc < 0 && err != EINTR)
       w->closed = true;
   }
+  for (int i = 0; rc > 0 && i < TRANSFERS; i++)
+    if (p[i + 3].revents && p[i + 3].fd == w->transfers[i].fd)
+      advance_transfer(w, &w->transfers[i]);
   if (rc > 0 && (p[2].revents & POLLIN) && silver_feed_take(w->feed))
     w->feed_ready = true;
   if (rc > 0 && (p[1].revents & POLLIN)) {
@@ -1271,6 +1345,73 @@ void sw_wait(Window *w, int ms) {
     (void)read(w->wake_fd, &completed, sizeof completed);
   }
 }
+
+// Merge the default GLib context with all prepared Wayland connections.
+// Dispatch callbacks only after each read has been completed or cancelled.
+void sw_wait_many(Window **windows, size_t n, int ms) {
+  if (!n || n > INT32_MAX / WINDOW_FDS)
+    return;
+  bool services = false;
+  for (size_t i = 0; i < n; i++) {
+    caption_default(windows[i]);
+    menu_paint(windows[i]);
+    if (windows[i]->picker || windows[i]->accessibility)
+      services = true;
+    if (windows[i]->count || windows[i]->closed)
+      return;
+  }
+  GMainContext *ctx = g_main_context_default();
+  int priority = G_MAXINT, timeout = -1, extra = 0;
+  services = services && g_main_context_acquire(ctx);
+  if (services) {
+    if (g_main_context_prepare(ctx, &priority))
+      ms = 0;
+    extra = g_main_context_query(ctx, priority, &timeout, NULL, 0);
+  }
+  struct pollfd local[WINDOW_FDS + 16];
+  size_t count = n * WINDOW_FDS + extra;
+  struct pollfd *fds =
+      count <= G_N_ELEMENTS(local) ? local : g_new(struct pollfd, count);
+  GPollFD *other = (GPollFD *)(fds + n * WINDOW_FDS);
+  G_STATIC_ASSERT(sizeof(GPollFD) == sizeof(struct pollfd));
+  if (services) {
+    int needed = g_main_context_query(ctx, priority, &timeout, other, extra);
+    if (needed > extra)
+      goto out;
+    extra = needed;
+    count = n * WINDOW_FDS + extra;
+    if (timeout >= 0 && (ms < 0 || timeout < ms))
+      ms = timeout;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (!prepare_window(windows[i], fds + i * WINDOW_FDS, &ms)) {
+      for (size_t j = 0; j < i; j++)
+        wl_display_cancel_read(windows[j]->display);
+      goto out;
+    }
+  }
+  int rc;
+  if (n == 1 && windows[0]->wait_deadline && ms != 0) {
+    uint64_t now = sw_now_ns(), deadline = windows[0]->wait_deadline;
+    uint64_t left = deadline > now ? deadline - now : 0;
+    if (ms > 0 && left > (uint64_t)ms * 1000000)
+      left = (uint64_t)ms * 1000000;
+    struct timespec span = {left / 1000000000, left % 1000000000};
+    rc = ppoll(fds, count, &span, NULL);
+  } else
+    rc = poll(fds, count, ms);
+  int err = errno;
+  for (size_t i = 0; i < n; i++)
+    finish_window(windows[i], fds + i * WINDOW_FDS, rc, err);
+  if (services && rc >= 0 && g_main_context_check(ctx, priority, other, extra))
+    g_main_context_dispatch(ctx);
+out:
+  if (fds != local)
+    g_free(fds);
+  if (services)
+    g_main_context_release(ctx);
+}
+void sw_wait(Window *w, int ms) { sw_wait_many(&w, 1, ms); }
 void sw_wait_until(Window *w, uint64_t deadline) {
   w->wait_deadline = deadline;
   sw_wait(w, -1);
@@ -1315,4 +1456,13 @@ int sw_poll(Window *w, Event *out) {
   w->head = (w->head + 1) % 256;
   w->count--;
   return out->kind;
+}
+
+// Borrow the display and surface for a dedicated EGL client. The client must
+// destroy its EGL surface before sw_close and cannot mix presenters.
+struct wl_display *sw_egl_display(Window *w) { return w->display; }
+struct wl_surface *sw_egl_surface(Window *w) {
+  if (w->gpu || w->frame) return NULL;
+  gpu_configure(w);
+  return w->surface;
 }

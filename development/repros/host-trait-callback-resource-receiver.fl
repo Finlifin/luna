@@ -1,11 +1,3 @@
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 trait Select {
     fn select(self, comptime flag: bool, value: bool) -> bool;
 }
@@ -14,7 +6,7 @@ struct Host {
     enabled: bool,
 }
 
-impl Duplicate for Host {}
+derive Clone, Copy for Host;
 
 impl Select for Host {
     fn select(self, comptime flag: bool, value: bool) -> bool {

@@ -20,7 +20,7 @@ derive Clone, Copy for Shape;
 impl Shape {
     fn depth(self) -> u32 = self.variable.unwrap_or(self.concrete);
 
-    fn count(*self, pool: *SemanticPool<>, id: TermId, level: u32, binders: u32, fuel: *u32) -> bool {
+    fn count(*self, pool: *SemanticPool, id: TermId, level: u32, binders: u32, fuel: *u32) -> bool {
         return false while fuel.* == 0u32 or level >= 128u32 or not pool.contains(id);
         fuel.* -= 1u32;
         let tag = pool.tag_of(id);
@@ -56,7 +56,7 @@ impl Shape {
     }
 }
 
-pub fn structural_precision(pool: *SemanticPool<>, id: TermId, .fuel: u32 = 65536u32) -> ?u32 {
+pub fn structural_precision(pool: *SemanticPool, id: TermId, .fuel: u32 = 65536u32) -> ?u32 {
     var shape = Shape {}
     var remaining = fuel;
     return null while not shape.count(pool, id, 0u32, 0u32, remaining.ref);

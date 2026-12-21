@@ -1,0 +1,18 @@
+-- Build and run as an executable on the host and under Wine.
+use std.ffi.c.{DynamicLib, LinkErr}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let name = inline if build.target.is_windows() { "kernel32.dll" } else { "libc.so.6" }
+    let symbol = inline if build.target.is_windows() { "GetCurrentProcessId" } else { "getpid" }
+    for _ in 0usize..4usize {
+        let lib = DynamicLib.open(name)! {
+            _ => return 1i32,
+        }
+        return 2i32 while lib.symbol_addr(symbol) == null;
+        return 3i32 while lib.symbol_addr("flurry_nonexistent_symbol") != null;
+        return 4i32 while lib.symbol_addr("bad\0name") != null;
+    }
+    return 5i32 while not (DynamicLib.open("bad\0path") matches error LinkErr.LibraryLoadFailed);
+    0i32
+}

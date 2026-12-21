@@ -1,7 +1,7 @@
 # Issue 0289: `elaborate_error_handle_expr` Early Return With Trailing `catch` Skips `E2244` Exhaustiveness (`SIGILL` Trap) and Multi-Moves Affine Error Scrutinee
 
 - **Severity**: Sev-0 (Unhandled errors in `! { ...; catch pat => ... }` compile cleanly without `E2244` and crash with `SIGILL` at both `-O0` and `-O2`, plus spurious internal `E7402: use of moved affine local %1` on valid affine error handlers)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:8489-8742` (`elaborate_error_handle_expr`: early `return Ok(...)` when `before.is_some() || after.is_some()` completely bypasses error-row exhaustiveness verification and emits duplicate by-value matches over the same synthetic `scrut_loc`)
 

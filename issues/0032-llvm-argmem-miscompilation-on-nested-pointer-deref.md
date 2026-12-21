@@ -1,6 +1,8 @@
 # Issue 0032 · LLVM `memory(argmem: readwrite)` 误标于二级指针解引用、嵌套指针 `Drop` 与 `quote` 环境，导致合法安全程序在 O2 下静默删写
 
-**待修复 · 严重度：Critical（O0 vs O2 Silent Miscompilation on 100% Valid Safe Programs）。** 对完全合法、零 `unsafe` 的普通 Flurry 程序，只要函数通过**二级指针**（`pp: **i32` 执行 `pp.*.* = 42`）、**包含指针字段的值参数析构**（`fn take_one(a: Bomb)` 其 `Bomb.drop(*self)` 写 `self.log.*.*`）、**`quote` 运行时依赖环境内的嵌套指针**（`env.out.*.* = 42`）或**单次 `direct_passing` 返回带 `Drop` 结构体**写入外部存储，前端和验证器都会错误地为其发射 LLVM 函数属性 **`memory(argmem: readwrite)`**。在 LLVM LangRef 语义下，`argmem` 仅覆盖直接以指针形参为基址的内存，不包含从参数内存中加载出来的二级指针目标；因此 LLVM O2 合法地认定调用不可能修改调用方的局部 `var`，直接将整个调用或写回优化删除，导致 **O0 返回正确结果（`42` / `1`）而 O2 静默返回 `0`**。
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（O0 vs O2 Silent Miscompilation on 100% Valid Safe Programs）。** 对完全合法、零 `unsafe` 的普通 Flurry 程序，只要函数通过**二级指针**（`pp: **i32` 执行 `pp.*.* = 42`）、**包含指针字段的值参数析构**（`fn take_one(a: Bomb)` 其 `Bomb.drop(*self)` 写 `self.log.*.*`）、**`quote` 运行时依赖环境内的嵌套指针**（`env.out.*.* = 42`）或**单次 `direct_passing` 返回带 `Drop` 结构体**写入外部存储，前端和验证器都会错误地为其发射 LLVM 函数属性 **`memory(argmem: readwrite)`**。在 LLVM LangRef 语义下，`argmem` 仅覆盖直接以指针形参为基址的内存，不包含从参数内存中加载出来的二级指针目标；因此 LLVM O2 合法地认定调用不可能修改调用方的局部 `var`，直接将整个调用或写回优化删除，导致 **O0 返回正确结果（`42` / `1`）而 O2 静默返回 `0`**。
 
 ## 最小原生复现
 

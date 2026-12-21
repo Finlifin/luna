@@ -1,0 +1,220 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave2_sysroot_build_meta_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave2_sysroot_build_meta_e2e::sysroot_dag_hygiene_and_consolidated_builtin_bindings_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse builtin.mem.{ManuallyDrop, MaybeUninit};\n\n^attrs.packed.byte\nstruct Point {\n    x: u32,\n    y: u32,\n}\n\nderive Eq, Ord, Clone, Copy, Default, Hash, Debug for Point;\n\ncomptime fn check_comptime_data() -> u32 {\n    var xs: meta.List<u32> = [10u32, 20u32];\n    xs.append(30u32);\n    let obj: meta.Object = { a: 7u32, b: 9u32 };\n    let a = obj.get(.a, u32) match {\n        v? => v,\n        null => 0u32,\n    };\n    let tup_arity: usize = Tuple<u32, bool, u8>.arity();\n    if xs.len() == 3 and obj.len() == 2 and a == 7u32 and tup_arity == 3usize {\n        1u32\n    } else {\n        0u32\n    }\n}\n\nconst CT_OK: u32 = check_comptime_data();\n\nfn main() -> i32 {\n    if CT_OK != 1u32 {\n        return 10i32;\n    }\n    let p0 = Point.default();\n    let p1 = Point { x: 3u32, y: 4u32 };\n    let p2 = p1.clone();\n    if not (p1 == p2) {\n        return 11i32;\n    }\n    if not (p0 < p1) {\n        return 12i32;\n    }\n    let arr: Array<u32, 3> = [1u32, 2u32, 3u32];\n    let slot = MaybeUninit<u32>.new(arr[2].*);\n    let unwrapped = unsafe { slot.assume_init() };\n    let md = ManuallyDrop<u32>.new(unwrapped);\n    let final_v = ManuallyDrop<u32>.into_inner(md);\n    if final_v != 3u32 {\n        return 13i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_sysroot_build_meta_e2e::library_build_dag_targets_generated_util_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse build.generated.{GeneratedKind, GeneratedRegistry, emit_config_module};\nuse build.package.{DependencySpec, PackageErr, PackageGraph, PackageId, PackageKind, PackageManifest, PackageSource};\nuse build.targets.{ArtifactKind, LinkConfig, PipelineKind, TargetSpec, TargetTriple};\nuse build.tasks.{BuildDag, BuildTaskErr, CacheKey, InvalidationDep, TaskId, TaskKind, TaskResult, TaskSpec, TaskStatus};\nuse build.util.{BuildPath, ToolInvocation, ToolOutput, TrackedContext, validate_relative_path};\n\ncomptime fn verify_build_package_graph() -> i32 {\n    let id_core = PackageId.new(\"core\")! { _ => return 10i32, };\n    let id_app = PackageId.new(\"app\")! { _ => return 11i32, };\n\n    let core_pkg = PackageManifest.new(\n        id_core,\n        .core,\n        \"0.1.0\",\n        PackageKind.library_pkg,\n        PackageSource.workspace_member(\"crates/core\"),\n    );\n    var app_pkg = PackageManifest.new(\n        id_app,\n        .app,\n        \"0.1.0\",\n        PackageKind.binary_app,\n        PackageSource.workspace_member(\"crates/app\"),\n    );\n    let dep = DependencySpec.new(\"core\", id_core)! { _ => return 12i32, };\n    app_pkg.add_dependency(dep)! { _ => return 13i32, }\n\n    var g = PackageGraph.new(id_app);\n    g.add_package(app_pkg)! { _ => return 14i32, }\n    g.add_package(core_pkg)! { _ => return 15i32, }\n\n    let order = g.topological_order()! { _ => return 16i32, };\n    if order.len() != 2 {\n        return 17i32;\n    }\n    if order[0] != id_core or order[1] != id_app {\n        return 18i32;\n    }\n\n    -- Cycle detection: A -> B -> A must fail with CyclicPackageDependency.\n    let id_a = PackageId.new(\"cyc_a\")! { _ => return 19i32, };\n    let id_b = PackageId.new(\"cyc_b\")! { _ => return 20i32, };\n    var pa = PackageManifest.new(id_a, .cyc_a, \"0.1.0\", PackageKind.library_pkg, PackageSource.local_path(\"a\"));\n    var pb = PackageManifest.new(id_b, .cyc_b, \"0.1.0\", PackageKind.library_pkg, PackageSource.local_path(\"b\"));\n    let dab = DependencySpec.new(\"b\", id_b)! { _ => return 21i32, };\n    let dba = DependencySpec.new(\"a\", id_a)! { _ => return 22i32, };\n    pa.add_dependency(dab)! { _ => return 23i32, }\n    pb.add_dependency(dba)! { _ => return 24i32, }\n    var cg = PackageGraph.new(id_a);\n    cg.add_package(pa)! { _ => return 25i32, }\n    cg.add_package(pb)! { _ => return 26i32, }\n    let cycle_rejected = cg.topological_order() match {\n        _! => false,\n        error e => e matches PackageErr.CyclicPackageDependency,\n    };\n    if not cycle_rejected {\n        return 27i32;\n    }\n    0i32\n}\n\ncomptime fn verify_build_targets_and_tasks_dag() -> bool {\n    let host_triple = TargetTriple.new(.x86_64, .unknown, .linux, .gnu, .pointer_bits = 64);\n    if host_triple.canonical() != \"x86_64-unknown-linux-gnu\" or host_triple.pointer_bytes() != 8 {\n        return false;\n    }\n    var host_spec = TargetSpec.from_triple(.host_bin, host_triple, ArtifactKind.executable, .is_default_host = true);\n    host_spec.enable_feature(.avx2);\n    host_spec.disable_feature(.avx512f);\n    if not host_spec.has_feature(.avx2) or not host_spec.is_feature_disabled(.avx512f) or host_spec.is_device() {\n        return false;\n    }\n\n    let dev_triple = TargetTriple.new(.nvptx64, .nvidia, .cuda, .none, .pointer_bits = 64);\n    let dev_spec = TargetSpec.device_projection(.cuda_k, PipelineKind.cuda_device, dev_triple, ArtifactKind.ptx_kernel);\n    if not dev_spec.is_device() or dev_triple.canonical() != \"nvptx64-nvidia-cuda\" {\n        return false;\n    }\n\n    -- Build task DAG: prep_macro -> gen_src -> compile_app -> link_app, plus unrelated_doc.\n    let owner = PackageId.new(\"app\")! { _ => return false, };\n    let t_macro = TaskId.new(\"prep_macro\")! { _ => return false, };\n    let t_gen = TaskId.new(\"gen_src\")! { _ => return false, };\n    let t_compile = TaskId.new(\"compile_app\")! { _ => return false, };\n    let t_link = TaskId.new(\"link_app\")! { _ => return false, };\n    let t_doc = TaskId.new(\"unrelated_doc\")! { _ => return false, };\n\n    var dag = BuildDag.empty();\n    dag.add_task(TaskSpec.new(t_link, TaskKind.link_artifact, owner, host_spec))! { _ => return false, }\n    dag.add_task(TaskSpec.new(t_compile, TaskKind.compile_package, owner, host_spec))! { _ => return false, }\n    dag.add_task(TaskSpec.new(t_gen, TaskKind.generate_source, owner, host_spec))! { _ => return false, }\n    dag.add_task(TaskSpec.new(t_macro, TaskKind.prepare_macro, owner, host_spec))! { _ => return false, }\n    dag.add_task(TaskSpec.new(t_doc, TaskKind.custom_script(.doc), owner, host_spec))! { _ => return false, }\n\n    dag.add_edge(t_gen, t_macro)! { _ => return false, }\n    dag.add_edge(t_compile, t_gen)! { _ => return false, }\n    dag.add_edge(t_link, t_compile)! { _ => return false, }\n\n    let order = dag.topological_order()! { _ => return false, };\n    if order.len() != 5 {\n        return false;\n    }\n    -- Selective closure for `compile_app` excludes `link_app` and `unrelated_doc` and orders upstream first.\n    let closure = dag.required_closure([t_compile])! { _ => return false, };\n    if closure.len() != 3 or closure[0] != t_macro or closure[1] != t_gen or closure[2] != t_compile {\n        return false;\n    }\n\n    -- Adding a back-edge `prep_macro -> compile_app` creates a cycle that must be rejected.\n    dag.add_edge(t_macro, t_compile)! { _ => return false, }\n    let cycle_ok = dag.topological_order() match {\n        _! => false,\n        error e => e matches BuildTaskErr.CyclicDependency,\n    };\n    if not cycle_ok {\n        return false;\n    }\n\n    -- CacheKey and TaskResult smoke check.\n    var key = CacheKey.new(\"deadbeef\", \"req-1\");\n    key.add_dep(InvalidationDep.package_mode_flag { package_id: owner, mode: .debug });\n    let res = TaskResult.new(t_compile, TaskStatus.cache_hit, key);\n    res.is_ok() and key.dep_count() == 1\n}\n\ncomptime fn verify_generated_and_util_sandbox() -> bool {\n    let owner = PackageId.new(\"app\")! { _ => return false, };\n    var reg = GeneratedRegistry.new(owner);\n    let src_entry = reg.register_source(\n        [.generated, .packet],\n        \"generated/packet.fl\",\n        \"pub struct Packet {}\",\n    )! { _ => return false, };\n    if src_entry.output_path() != \"generated/packet.fl\" {\n        return false;\n    }\n    let cfg_entry = reg.emit_config(.build_cfg, \"pub const ENABLED: bool = true;\")! { _ => return false, };\n    if cfg_entry.output_path() != \"generated/build_cfg.fl\" or reg.len() != 2 {\n        return false;\n    }\n\n    -- Duplicate output path must be rejected.\n    let dup_rejected = reg.register_source([.generated, .packet], \"generated/packet.fl\", \"\") match {\n        _! => false,\n        error e => e matches BuildTaskErr.DuplicateGeneratedPath,\n    };\n    if not dup_rejected {\n        return false;\n    }\n\n    -- Path escape (`..`) and absolute path (`/etc/passwd`) must be rejected with SandboxViolation.\n    let escape_rejected = validate_relative_path(\"../../outside.fl\") match {\n        _! => false,\n        error e => e matches BuildTaskErr.SandboxViolation,\n    };\n    let abs_rejected = validate_relative_path(\"/etc/passwd\") match {\n        _! => false,\n        error e => e matches BuildTaskErr.SandboxViolation,\n    };\n    if not escape_rejected or not abs_rejected {\n        return false;\n    }\n\n    let base = BuildPath.relative(\"out/gen\")! { _ => return false, };\n    let joined = base.join(\"schema.fl\")! { _ => return false, };\n    let fname = joined.file_name() match {\n        n? => n,\n        null => \"\",\n    };\n    let ext = joined.extension() match {\n        e? => e,\n        null => \"\",\n    };\n    if joined.as_str() != \"out/gen/schema.fl\" or fname != \"schema.fl\" or ext != \"fl\" {\n        return false;\n    }\n\n    var ctx = TrackedContext.new(base, base);\n    ctx.record_file_dep(\"schema/spec.json\", \"abc123\")! { _ => return false, }\n    ctx.record_env_dep(\"CC\", \"clang\");\n    ctx.record_tool_dep(\"protoc\", \"3.21\");\n    let inv = ToolInvocation.new(.protoc, .declared_writes = [joined]);\n    inv.validate()! { _ => return false, }\n    let out = ToolOutput.new(0i32, \"ok\", \"\");\n    out.is_success() and ctx.recorded_deps().len() == 3\n}\n\nconst BUILD_PKG_CODE: i32 = verify_build_package_graph();\nconst BUILD_DAG_OK: bool = verify_build_targets_and_tasks_dag();\nconst BUILD_GEN_OK: bool = verify_generated_and_util_sandbox();\n\nfn main() -> i32 {\n    if BUILD_PKG_CODE != 0i32 {\n        return BUILD_PKG_CODE;\n    }\n    if not BUILD_DAG_OK {\n        return 2i32;\n    }\n    if not BUILD_GEN_OK {\n        return 3i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_sysroot_build_meta_e2e::iir_access_token_is_sealed_against_forgery_negative_e2e::forge_token_lit",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn forge() -> meta.compilation.IIR.AccessToken {\n    meta.compilation.IIR.AccessToken {\n        raw_func_id: 1usize,\n        raw_func_name: \"forged\",\n        raw_is_verified: true,\n    }\n}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_sysroot_build_meta_e2e::iir_access_token_is_sealed_against_forgery_negative_e2e::forge_seal",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn forge() -> meta.compilation.IIR.AccessToken {\n    meta.compilation.IIR.AccessToken {\n        raw_func_id: 1usize,\n        raw_func_name: \"forged\",\n        raw_is_verified: true,\n        seal: meta.compilation.IIR.Seal {},\n    }\n}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_sysroot_build_meta_e2e::iir_access_token_is_sealed_against_forgery_negative_e2e::forge_func_handle",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn forge() -> !meta.compilation.CompileErr meta.compilation.IIR.AccessToken {\n    let fake = meta.compilation.IIR.Func.handle(1usize, \"forged\", .is_frozen = true);\n    meta.compilation.IIR.access(fake)\n}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_sysroot_build_meta_e2e::iir_access_token_is_sealed_against_forgery_negative_e2e::forge_func_lit",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn forge() -> meta.compilation.IIR.Func {\n    meta.compilation.IIR.Func {\n        raw_id: 1usize,\n        raw_name: \"forged\",\n        raw_param_count: 0usize,\n        raw_is_frozen: true,\n    }\n}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_sysroot_build_meta_e2e::iir_access_token_is_sealed_against_forgery_negative_e2e::valid_pipeline",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\n^attrs.compilation.pipeline\npure comptime fn inspect_ir(ir: meta.compilation.IIR.Func) -> !meta.compilation.CompileErr usize {\n    let tok = meta.compilation.IIR.access(ir)!;\n    tok.func_id()\n}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_sysroot_build_meta_e2e::meta_definitions_builders_and_comptime_text_bytes_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse meta.{\n    AssocItemSpec,\n    BuildErr,\n    ComptimeTextBytes,\n    FunctionBuilder,\n    ItemHandle,\n    ModuleBuilder,\n    ParamSpec,\n    TraitBuilder,\n    TypeAliasBuilder,\n    UnionBuilder,\n    Visibility,\n};\n\ncomptime fn verify_five_builders() -> bool {\n    -- 1. UnionBuilder: validation, empty-union rejection, to_source, honest UnsupportedDeclaration on Build().\n    var ub = UnionBuilder.new(.name = .ValueUnion, .is_c_abi = true);\n    let empty_err = ub.validate() match {\n        _! => false,\n        error e => e matches BuildErr.EmptyUnion,\n    };\n    if not empty_err {\n        return false;\n    }\n    ub.set_visibility(Visibility.public);\n    ub.add_field(.as_u32, u32);\n    ub.add_field(.as_f32, f32);\n    let union_src = ub.to_source()! { _ => return false, };\n    if ub.field_count() != 2 or not union_src.as(ComptimeTextBytes).contains(\"union ValueUnion\") {\n        return false;\n    }\n    let BuiltUnion = ub.Build()! { _ => return false, };\n    if Type.size_of(BuiltUnion) != 4usize or Type.align_of(BuiltUnion) != 4usize {\n        return false;\n    }\n\n    -- 2. FunctionBuilder: FnType() real compiler synthesis, to_source(), publish() -> UnsupportedDeclaration.\n    var fb = FunctionBuilder.new(.add_pair, u32);\n    fb.set_visibility(Visibility.public);\n    fb.add_param(ParamSpec.new(.a, u32));\n    fb.add_param(ParamSpec.new(.b, u32));\n    fb.set_body_source(\"a + b\");\n    let fn_ty = fb.FnType()! { _ => return false, };\n    let fn_src = fb.to_source()! { _ => return false, };\n    if fn_ty == u32 or not fn_src.as(ComptimeTextBytes).contains(\"pub fn add_pair(\") {\n        return false;\n    }\n    let fn_handle = fb.publish()! { _ => return false, };\n    if fn_handle.full_path().len() != 1 {\n        return false;\n    }\n\n    -- 3. TraitBuilder: assoc items + method sig + to_source() + Build() -> UnsupportedDeclaration.\n    var tb = TraitBuilder.new(.Measurable, .is_pure_comptime = true);\n    tb.set_visibility(Visibility.public);\n    tb.add_assoc_item(AssocItemSpec.assoc_type(.Unit));\n    var m = FunctionBuilder.new(.measure, u64);\n    tb.add_method(m);\n    let trait_src = tb.to_source()! { _ => return false, };\n    if not trait_src.as(ComptimeTextBytes).contains(\"pure comptime trait Measurable\") {\n        return false;\n    }\n    let BuiltTrait = tb.Build()! { _ => return false, };\n    if BuiltTrait == u64 {\n        return false;\n    }\n\n    -- 4. TypeAliasBuilder: EvalType() returns real Type, to_source(), publish() -> UnsupportedDeclaration.\n    var ab = TypeAliasBuilder.new(.Word);\n    ab.set_visibility(Visibility.public);\n    ab.set_target(u64);\n    let resolved = ab.EvalType()! { _ => return false, };\n    let alias_src = ab.to_source()! { _ => return false, };\n    if resolved != u64 or not alias_src.as(ComptimeTextBytes).contains(\"pub typealias Word =\") {\n        return false;\n    }\n    let alias_handle = ab.publish()! { _ => return false, };\n    if alias_handle.full_path().len() != 1 {\n        return false;\n    }\n\n    -- 5. ModuleBuilder: duplicate path rejection, to_source(), publish() -> UnsupportedDeclaration.\n    var mb = ModuleBuilder.new(.generated_api);\n    mb.set_visibility(Visibility.public);\n    mb.add_submodule(ItemHandle.new([.generated_api, .wire], .visibility = Visibility.public));\n    let mod_src = mb.to_source()! { _ => return false, };\n    if mb.submodule_count() != 1 or not mod_src.as(ComptimeTextBytes).contains(\"pub mod wire;\") {\n        return false;\n    }\n    let mod_handle = mb.publish()! { _ => return false, };\n    mod_handle.full_path().len() == 1\n}\n\ncomptime fn verify_comptime_text_bytes_u64() -> bool {\n    let s = \"ababa\";\n    let len_u64: u64 = s.as(ComptimeTextBytes).len();\n    let blen_u64: u64 = s.as(ComptimeTextBytes).byte_length();\n    if len_u64 != 5u64 or blen_u64 != len_u64 {\n        return false;\n    }\n    let rep = \"xy\".as(ComptimeTextBytes).repeat(3u64);\n    if rep != \"xyxyxy\" {\n        return false;\n    }\n    let rep0 = \"xy\".as(ComptimeTextBytes).repeat(0u64);\n    if rep0 != \"\" {\n        return false;\n    }\n    let r2 = \"a-a-a\".as(ComptimeTextBytes).replacen(\"a\", \"Z\", 2u64);\n    if r2 != \"Z-Z-a\" {\n        return false;\n    }\n    let r0 = \"a-a\".as(ComptimeTextBytes).replacen(\"a\", \"Z\", 0u64);\n    if r0 != \"a-a\" {\n        return false;\n    }\n    let pos = s.as(ComptimeTextBytes).find(\"ba\") match {\n        p? => p,\n        null => 99u64,\n    };\n    let sliced = s.as(ComptimeTextBytes).slice(1u64, 4u64) match {\n        t? => t,\n        null => \"\",\n    };\n    pos == 1u64 and sliced == \"bab\"\n}\n\nconst BUILDERS_OK: bool = verify_five_builders();\nconst TEXT_U64_OK: bool = verify_comptime_text_bytes_u64();\n\nfn main() -> i32 {\n    if not BUILDERS_OK {\n        return 1i32;\n    }\n    if not TEXT_U64_OK {\n        return 2i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

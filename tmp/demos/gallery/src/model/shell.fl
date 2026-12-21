@@ -58,18 +58,25 @@ impl Page {
 impl Gallery {
     fn rail(*self, scope: *Scope, p: Palette) -> #[theme_ctx] UiNode {
         let page = self.page.*;
-        let backend = p.status(self.backend.*, .positive, 188.0f32)#;
+        let feedback = self.animate.*;
+        let name = self.backend.* match {
+            .vulkan_native? => "Vulkan",
+            .wgpu_native? => "WebGPU",
+            .wgpu_fallback? => "CPU",
+            null => "Auto",
+        }
+        let backend = p.status(name, .positive, 188.0f32)#;
         var rows = UiChildren.new();
         for i in 0usize..12usize {
             let item = PAGES[i].*;
             let node = p.nav_item(item.title(), page == item, 188.0f32)#;
-            rows.push(scope.on(Command.visit(item), node));
+            rows.push(scope.on(Command.visit(item), demo_controls.interactive(node, feedback, .rail = true)));
         }
         vbox {
             width: 228px,
             height: 800px,
             padding: 20.0f32,
-            gap: 16.0f32,
+            gap: 26.0f32,
             bg: linear_rgb(p.surface),
             hbox {
                 width: 188px,
@@ -89,10 +96,8 @@ impl Gallery {
                 }#,
                 p.text("Silver Gallery", 140.0f32, 36.0f32, .size = 19u16)#,
             },
-            p.divider(188.0f32),
             p.text("COMPONENTS", 188.0f32, 24.0f32, .size = 11u16, .ink = p.muted)#,
             vbox { width: 188px, height: 544px, gap: 5.0f32, rows },
-            p.divider(188.0f32),
             backend,
         }
     }
@@ -106,7 +111,7 @@ impl Gallery {
         let mode = theme.colors().mode;
         var colors = UiChildren.new();
         for i in 0usize..4usize {
-            colors.push(scope.on(Command.color(i), p.swatch(ACCENTS[i].*.resolve(mode), color == i)));
+            colors.push(scope.on(Command.color(i), p.swatch(demo_controls.scheme(.mode = mode, .accent = ACCENTS[i].*).accent, color == i)));
         }
         let amount = slider { 0.0f32, width: 236px, height: 18px, bg: linear_rgb(p.accent) }#;
         let output = p.text("", 76.0f32, 24.0f32, .align = 1.0f32, .ink = p.accent)#;
@@ -117,25 +122,20 @@ impl Gallery {
             width: 288px,
             height: 648px,
             padding: 26.0f32,
-            gap: 16.0f32,
-            radius: 18.0f32,
+            gap: 21.0f32,
+            radius: 12.0f32,
             bg: linear_rgb(p.surface),
-            border_width: 1.0f32,
-            border_color: linear_rgb(p.edge),
             p.text("Inspector", 236.0f32, 32.0f32, .size = 19u16)#,
-            p.divider(236.0f32),
             p.caption("Appearance", 236.0f32)#,
             hbox { width: 236px, height: 32px, gap: 15.0f32, colors },
             scope.on(Command.dark, p.switch_row("Dark mode", dark, 236.0f32)#),
             scope.on(Command.animate, p.switch_row("Motion", animate, 236.0f32)#),
-            p.divider(236.0f32),
             hbox { width: 236px, height: 24px, p.text("Value", 160.0f32, 24.0f32)#, scope.text(Change.amount, output, Gallery.percent) },
             scope.on(Command.amount, scope.value(Change.amount, amount, Gallery.fraction)),
             p.caption("Counter", 236.0f32)#,
             p.stepper(number.as_str(), 236.0f32, minus, plus)#,
-            p.divider(236.0f32),
             p.caption("↑  ↓    Browse components", 236.0f32)#,
-            scope.on(Command.reset, p.action("Reset examples", .outline, 236.0f32)#),
+            scope.on(Command.reset, demo_controls.interactive(p.action("Reset examples", .secondary, 236.0f32)#, animate)),
         }
     }
 
@@ -144,6 +144,7 @@ impl Gallery {
         let colors = theme.colors();
         let p = Palette.from_colors(colors);
         let page = self.page.*;
+        let feedback = self.animate.*;
         let title = std.fmt.format("{}/12", self.index() + 1usize);
         var local = scope.fresh();
         let copied = self.copied.*;
@@ -177,11 +178,9 @@ impl Gallery {
                             width: 600px,
                             height: 456px,
                             padding: 28.0f32,
-                            gap: 16.0f32,
-                            radius: 18.0f32,
+                            gap: 24.0f32,
+                            radius: 12.0f32,
                             bg: linear_rgb(p.surface),
-                            border_width: 1.0f32,
-                            border_color: linear_rgb(p.edge),
                             hbox {
                                 width: 544px,
                                 height: 32px,
@@ -189,25 +188,28 @@ impl Gallery {
                                 p.text("Playground", 460.0f32, 32.0f32, .size = 19u16)#,
                                 p.status("Live", .positive, 84.0f32)#,
                             },
-                            p.divider(544.0f32),
                             self.sample_page(local.ref, p)#,
                         },
                         vbox {
                             width: 600px,
                             height: 172px,
                             padding: 24.0f32,
-                            radius: 18.0f32,
+                            radius: 12.0f32,
                             gap: 14.0f32,
-                            bg: linear_rgb(colors.inverse),
+                            bg: linear_rgb(p.subtle),
                             hbox {
                                 width: 552px,
                                 height: 36px,
                                 align_items: AlignItems.center,
-                                p.text("FLURRY", 456.0f32, 24.0f32, .size = 12u16, .ink = colors.inverse_muted)#,
-                                local.on(Command.copy, p.action(if copied { "Copied" } else { "Copy" }, .secondary, 96.0f32)#),
+                                p.text("FLURRY", 456.0f32, 24.0f32, .size = 12u16, .ink = p.muted)#,
+                                local
+                                    .on(
+                                        Command.copy,
+                                        demo_controls.interactive(p.action(if copied { "Copied" } else { "Copy" }, .secondary, 96.0f32)#, feedback),
+                                    ),
                             },
-                            p.text(page.example(), 552.0f32, 40.0f32, .size = 16u16, .ink = colors.inverse_accent)#,
-                            p.text("silver_widgets   /   silver_gui", 552.0f32, 20.0f32, .size = 12u16, .ink = colors.inverse_muted)#,
+                            p.text(page.example(), 552.0f32, 40.0f32, .size = 16u16, .ink = p.accent)#,
+                            p.text("silver_widgets   /   silver_gui", 552.0f32, 20.0f32, .size = 12u16, .ink = p.muted)#,
                         },
                     },
                     inspector,

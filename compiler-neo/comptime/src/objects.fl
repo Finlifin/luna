@@ -147,8 +147,17 @@ impl:object_ops Vm {
                         .from_raw(self.arena.data.get(row.words + count + index).unwrap())
                         .ok_or(ComptimeErr.InvalidValue)!;
                 return ComptimeVal.from_term_id(stored) while op == .object_entry_type;
-                return ComptimeVal.null_of(option) while stored != domain;
-                self.unpack(self.arena.field(source, index)!, stored)!
+                if domain == TermId.ty_any {
+                    let item = self.unpack(self.arena.field(source, index)!, stored)!;
+                    if stored == TermId.ty_any {
+                        item
+                    } else {
+                        self.arena.aggregate(ArenaObjKind.ERASED, stored, 0u32, [item].as_slice())!
+                    }
+                } else {
+                    return ComptimeVal.null_of(option) while stored != domain;
+                    self.unpack(self.arena.field(source, index)!, stored)!
+                }
             }
 
             return self.arena.aggregate(ArenaObjKind.OPTIONAL, option, u32.MAX, [value].as_slice());

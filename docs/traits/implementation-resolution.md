@@ -11,7 +11,7 @@
 ## 语法
 
 ~~~text
-impl_trait_def -> comptime? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 impl_def -> comptime? impl expr clauses? { (definition | statement)* }
 requires_clause -> requires expr
 normal_form_head_application -> expr<argument*>
@@ -65,6 +65,13 @@ Pair<Box<T>, i32>               Pair<Box<◇>, i32>               2
 比当前适用者更精确的候选仍未决时，不能提交当前候选。同精度候选也必须全部排除或完成冲突判断。ordinary/loose 的检查责任沿用[两阶段检查](../comptime/normalization-and-instantiation.md)；允许延迟不允许最终交付留下未决选择。
 
 接口实参尚未知时，应把候选的替换分开求解。不同完整接口实例之间的推断歧义，不等于同一接口实例内部的实现冲突；不能让第一次试探永久固定接口参数，再排除其他解。
+
+### 特化可覆盖性与摘要隔离（DR-0013 B1）
+
+支持按结构精度特化时，低精度/通配实现（其主体尚未闭合、仍可能被更高精度实现覆盖）必须遵守两条健全性隔离规则：
+
+1. **关联类型保持符号化**：除非该实现或对应 `assoc` 成员显式标注 `final`（或主体本身已达最大精度/闭合不可再特化），在泛型定义端的 `ordinary` 归一化中，可覆盖实现的关联类型保持抽象符号 `T.as(Tr).Assoc`，不得提前归约为通配实现体的右端类型；仅当特化选择最终提交后才展开为选中实现的关联类型。
+2. **禁止继承可覆盖实现体的隐式摘要**：多态调用点与跨包边界只能依据 `trait` 声明本身承诺的契约（显式 `pure`、效应行、内存效果与结果保证），或依据单态化后最终确定的非可覆盖特化体计算优化/验证摘要；绝不能将低精度通配实现体碰巧满足的隐式纯度、`memory(none)` 或 `willreturn` 摘要泄漏给可能被特化覆盖的调用方。
 
 ### 名称来源
 

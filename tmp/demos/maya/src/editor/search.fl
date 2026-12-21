@@ -6,10 +6,10 @@ impl Editor {
     fn result_at(*self, row: i32) -> i32 {
         return -1 while row < 0 or row >= 6;
         return menu_item(self.menu.*, row) while self.menu.* != 11;
-        return menu_item(1, row) while self.query.len() == 0usize;
+        return menu_item(1, row) while self.query.text().len() == 0usize;
         var count = 0;
         for i in 0..38 {
-            if contains_query(action(i), self.query.as_str()) {
+            if contains_query(action(i), self.query.text()) {
                 return i while row == count;
                 count += 1;
             }

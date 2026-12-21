@@ -9,10 +9,10 @@ use std.prelude.*;
 
 fn valid(name: str) -> bool {
     return false while name.is_empty();
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("rename.fl", name);
-    var pool = StringPool<>.new();
-    var diags = Vec<CompilerDiag<>>.new();
+    var pool = StringPool.new();
+    var diags = Vec<CompilerDiag>.new();
     let tokens = frontend.scan<map.ref, file>(pool.ref, diags.ref)! {
         _ => return false,
     }
@@ -22,7 +22,7 @@ fn valid(name: str) -> bool {
     span.start_offset() == 0u64 and span.end_offset() == name.byte_length()
 }
 
-fn edits(hits: *Vec<Hit>, target: Target, pool: *StringPool<>, replacement: str) -> !DriverErr Vec<Hit> {
+fn edits(hits: *Vec<Hit>, target: Target, pool: *StringPool, replacement: str) -> !DriverErr Vec<Hit> {
     return error DriverErr.InvalidRequest while not valid(replacement);
     var out = Vec<Hit>.new();
     let next = pool.lookup(replacement);
@@ -61,8 +61,8 @@ fn edits(hits: *Vec<Hit>, target: Target, pool: *StringPool<>, replacement: str)
     out
 }
 
-fn patch(map: *SourceMap<>, changes: *Vec<Hit>, replacement: str) -> !DriverErr String<> {
-    var out = String<>.new();
+fn patch(map: *SourceMap, changes: *Vec<Hit>, replacement: str) -> !DriverErr String {
+    var out = String.new();
     for k in 0usize..map.len() {
         let file = FileId.from_raw(k.as(u32)).unwrap();
         var rows = Vec<Hit>.new();
@@ -88,7 +88,7 @@ fn patch(map: *SourceMap<>, changes: *Vec<Hit>, replacement: str) -> !DriverErr 
 
             let before =
                 map.slice_bytes(file, rec.byte_start, rec.byte_end).ok_or(DriverErr.InvalidRequest)!;
-            let mut_after = String<>.new();
+            let mut_after = String.new();
             var at = rec.byte_start;
 
             while j < rows.len() {

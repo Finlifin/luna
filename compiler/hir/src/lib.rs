@@ -140,6 +140,8 @@ pub struct Package<'hir> {
     /// DOD side table recording explicit field visibility (`pub` / `private`) keyed by
     /// `FieldDef.hir_id`. Absent entries have default [`Visibility::Package`].
     pub field_visibilities: std::collections::BTreeMap<HirId, Visibility>,
+    /// `newtype` owners whose underlying representation is explicitly transparent (`= pub T`).
+    pub newtype_pub_repr_owners: std::collections::HashSet<OwnerId>,
     /// DOD provenance table mapping each HIR item owner to its owning module ID
     /// (`0` denotes unknown/default).
     pub owner_modules: std::collections::HashMap<OwnerId, u32>,
@@ -190,6 +192,7 @@ impl<'hir> Package<'hir> {
             public_owners: std::collections::HashSet::new(),
             private_owners: std::collections::HashSet::new(),
             field_visibilities: std::collections::BTreeMap::new(),
+            newtype_pub_repr_owners: std::collections::HashSet::new(),
             owner_modules: std::collections::HashMap::new(),
             module_parents: std::collections::HashMap::new(),
             package_root_modules: std::collections::HashSet::new(),
@@ -239,6 +242,16 @@ impl<'hir> Package<'hir> {
     pub fn mark_private(&mut self, owner: OwnerId) {
         self.public_owners.remove(&owner);
         self.private_owners.insert(owner);
+    }
+
+    /// Returns `true` if `owner` is a `newtype` with an explicitly public representation (`= pub T`).
+    pub fn has_pub_newtype_repr(&self, owner: OwnerId) -> bool {
+        self.newtype_pub_repr_owners.contains(&owner)
+    }
+
+    /// Mark `owner` as a `newtype` with an explicitly public representation (`= pub T`).
+    pub fn mark_newtype_pub_repr(&mut self, owner: OwnerId) {
+        self.newtype_pub_repr_owners.insert(owner);
     }
 
     /// Return the three-tier visibility recorded for `owner`.

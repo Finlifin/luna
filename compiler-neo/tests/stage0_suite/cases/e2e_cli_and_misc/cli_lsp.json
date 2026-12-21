@@ -1,0 +1,389 @@
+{
+  "source_rs": "compiler/luna/tests/cli_lsp.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "cli_lsp::help_version_and_invalid_options_do_not_enter_the_protocol::help_subcmd",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "help",
+        "lsp"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna lsp",
+          "full FCU semantic diagnostics",
+          "--cache-dir",
+          "--jobs"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_lsp::help_version_and_invalid_options_do_not_enter_the_protocol::lsp_help_flag",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna lsp",
+          "full FCU semantic diagnostics",
+          "--cache-dir",
+          "--jobs"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_lsp::help_version_and_invalid_options_do_not_enter_the_protocol::version",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--version"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "luna lsp "
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_lsp::help_version_and_invalid_options_do_not_enter_the_protocol::reject_unknown",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--unknown"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_lsp::help_version_and_invalid_options_do_not_enter_the_protocol::reject_missing_sysroot_val",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--sysroot"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_lsp::help_version_and_invalid_options_do_not_enter_the_protocol::reject_missing_check_val",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--check"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_lsp::help_version_and_invalid_options_do_not_enter_the_protocol::reject_stdio_and_check",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--stdio",
+        "--check",
+        "file.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_lsp::help_version_and_invalid_options_do_not_enter_the_protocol::reject_packages_lsp",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "packages",
+        "lsp"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_lsp::help_version_and_invalid_options_do_not_enter_the_protocol::reject_help_packages_lsp",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "help",
+        "packages",
+        "lsp"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_lsp::stdio_preserves_framing_shutdown_and_abnormal_exit_status",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "--stdio"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original Rust test piped Content-Length framed JSON-RPC initialize + optional shutdown + exit to `luna lsp --stdio`, asserting exit 0 with shutdown vs exit 1 without shutdown and serverInfo.name=='luna'."
+    },
+    {
+      "id": "cli_lsp::batch_hir_check_reports_errors_and_keeps_sources_unchanged::valid",
+      "mode": "cli",
+      "files": {
+        "main.fl": "fn run() {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--check",
+        "{entry}",
+        "--sysroot",
+        "{sysroot}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_lsp::batch_hir_check_reports_errors_and_keeps_sources_unchanged::broken",
+      "mode": "cli",
+      "files": {
+        "main.fl": "fn broken( {"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--check",
+        "{entry}",
+        "--sysroot",
+        "{sysroot}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [
+          "error"
+        ],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_lsp::batch_hir_check_reports_errors_and_keeps_sources_unchanged::missing",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--check",
+        "{dir}/missing.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [
+          "cannot read"
+        ],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

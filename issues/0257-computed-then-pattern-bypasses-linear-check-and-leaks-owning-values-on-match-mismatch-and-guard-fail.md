@@ -1,7 +1,7 @@
 # Issue 0257: Computed `PatView::Then` (`pat and expr is subpat`) Bypasses `Linear` Obligation Checking (`E7409`) and Unconditionally Leaks Owning Values on Matched Wildcard, Mismatch, and Guard Failure
 
 - **Severity**: Sev-0 (`Linear` type soundness bypass + unconditional memory/resource leak across all owning `PatView::Then` intermediate results)
-- **Status**: Open on `luna-s1-astra1` (`dev@652734f3`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`affine_cleanup` handles `PatView::Then` in `pattern_drops_linear_payload`/`pat_binds_non_copy` and enforces `docs/control-flow/pattern-matching/index.md:326` by rejecting owning `Linear` (`E7409`) and `Drop` (`E7408`) intermediate values in `and ... is` patterns).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:3498-3545` (`pattern_drops_linear_payload` omits `PatView::Then`), `3625-3830` (`unmatched_pattern_discards_linear` omits `PatView::Then`), `4110` (`pat_binds_non_copy` ignores `next`), `4186-4190` (`bind_pattern` evaluates `value` without checking/tracking drops on `next`)
   - `compiler/fcu_iir/src/llvm_emit.rs:10441-10580` (`collect_wild_drop_targets` omits `PatView::Then`), `11737-11761` (`PatView::Then` emits `next_val` into an untracked SSA value with no wildcard or fail-path cleanup)

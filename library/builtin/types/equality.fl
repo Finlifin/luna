@@ -1,67 +1,40 @@
+use bindings.integer_to_usize;
 use comparison.Eq;
-use mem.raw;
-use primitives.{Type, bool}
-use types.tuple.Tuple;
+use primitives.{Type, bool, usize}
+use types.tuple.{Tuple, TupleElemType}
 
 {-
-    Runtime equality for native `?T`, `!E T`, and `Tuple<>` without requiring
-    `Copy`. Temporarily moves values out via `raw.read` and restores them via
-    `raw.write`, guarding against aliasing when `self` and `other` point to the
-    same address.
-
-    Arbitrary-arity `Tuple<.Es = Es>` trait impls await generic `where`
-    expansion of `Es.all(|E| E :- Eq)` (or list-length disjointness in the
-    interface solver) without per-arity unsoundness or ambiguity.
+    Runtime equality for native `?T`, `!E T`, `Tuple<>`, and arbitrary-arity
+    `Tuple<.Es = Es>` without requiring `Copy`. Borrows active payloads in
+    place via pointer pattern matching and `elem_ptr` so equality never writes
+    to `self` or `other` and propagates exact read-only `eq_effect` contracts.
 -}
 impl Eq for ?T where T :- Eq {
-    fn eq(*self, other: *Self) -> bool {
-        let la = unsafe { raw.ptr_addr(self) }
-        let ra = unsafe { raw.ptr_addr(other) }
-        if la == ra {
-            let cur = unsafe { raw.read(self) }
-            cur match {
-                val? => {
-                    let result = T.as(Eq).eq(val.ref, val.ref);
-                    unsafe { raw.write(self, val) }
-                    result
-                },
-                null => {
-                    unsafe { raw.write(self, null) }
-                    true
-                },
-            }
-        } else {
-            let lhs = unsafe { raw.read(self) }
-            let rhs = unsafe { raw.read(other) }
-            lhs match {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        read(self)
+            and read(other)
+            and self match {
                 left? =>
-                    rhs match {
-                        right? => {
-                            let result = T.as(Eq).eq(left.ref, right.ref);
-                            unsafe { raw.write(self, left) }
-                            unsafe { raw.write(other, right) }
-                            result
-                        },
-                        null => {
-                            unsafe { raw.write(self, left) }
-                            unsafe { raw.write(other, null) }
-                            false
-                        },
+                    other match {
+                        right? => T.as(Eq).eq_effect(left, right),
+                        null => empty_effect(),
                     },
-                null =>
-                    rhs match {
-                        right? => {
-                            unsafe { raw.write(self, null) }
-                            unsafe { raw.write(other, right) }
-                            false
-                        },
-                        null => {
-                            unsafe { raw.write(self, null) }
-                            unsafe { raw.write(other, null) }
-                            true
-                        },
-                    },
+                null => empty_effect(),
             }
+    }
+
+    fn eq(*self, other: *Self) -> bool {
+        self match {
+            left? =>
+                other match {
+                    right? => T.as(Eq).eq(left, right),
+                    null => false,
+                },
+            null =>
+                other match {
+                    _? => false,
+                    null => true,
+                },
         }
     }
 }
@@ -72,62 +45,85 @@ where
     E :- Eq,
     requires not Type.predicates.is_error(T),
 {
-    fn eq(*self, other: *Self) -> bool {
-        let la = unsafe { raw.ptr_addr(self) }
-        let ra = unsafe { raw.ptr_addr(other) }
-        if la == ra {
-            let cur = unsafe { raw.read(self) }
-            cur match {
-                val! => {
-                    let result = T.as(Eq).eq(val.ref, val.ref);
-                    unsafe { raw.write(self, val) }
-                    result
-                },
-                error failure => {
-                    let result = E.as(Eq).eq(failure.ref, failure.ref);
-                    unsafe { raw.write(self, error failure) }
-                    result
-                },
-            }
-        } else {
-            let lhs = unsafe { raw.read(self) }
-            let rhs = unsafe { raw.read(other) }
-            lhs match {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        read(self)
+            and read(other)
+            and self match {
                 left! =>
-                    rhs match {
-                        right! => {
-                            let result = T.as(Eq).eq(left.ref, right.ref);
-                            unsafe { raw.write(self, left) }
-                            unsafe { raw.write(other, right) }
-                            result
-                        },
-                        error right_err => {
-                            unsafe { raw.write(self, left) }
-                            unsafe { raw.write(other, error right_err) }
-                            false
-                        },
+                    other match {
+                        right! => T.as(Eq).eq_effect(left, right),
+                        error _ => empty_effect(),
                     },
                 error left_err =>
-                    rhs match {
-                        right! => {
-                            unsafe { raw.write(self, error left_err) }
-                            unsafe { raw.write(other, right) }
-                            false
-                        },
-                        error right_err => {
-                            let result = E.as(Eq).eq(left_err.ref, right_err.ref);
-                            unsafe { raw.write(self, error left_err) }
-                            unsafe { raw.write(other, error right_err) }
-                            result
-                        },
+                    other match {
+                        _! => empty_effect(),
+                        error right_err => E.as(Eq).eq_effect(left_err, right_err),
                     },
             }
+    }
+
+    fn eq(*self, other: *Self) -> bool {
+        self match {
+            left! =>
+                other match {
+                    right! => T.as(Eq).eq(left, right),
+                    error _ => false,
+                },
+            error left_err =>
+                other match {
+                    _! => false,
+                    error right_err => E.as(Eq).eq(left_err, right_err),
+                },
         }
     }
 }
 
 impl Eq for Tuple<> {
+    spec fn eq_effect(*self, _other: *Self) -> MemoryEffect {
+        empty_effect()
+    }
+
     fn eq(*self, _other: *Self) -> bool {
+        true
+    }
+}
+
+pure comptime fn tuple_non_empty(es: List<Type>) -> bool {
+    es.len() > 0
+}
+
+pure comptime fn tuple_tail_types(es: List<Type>) -> List<Type> {
+    es.slice(1, es.len()) match {
+        sliced? => sliced,
+        null => [],
+    }
+}
+
+impl Eq for Tuple<.Es = Es>
+where
+    Es: List<Type>,
+    requires tuple_non_empty(Es),
+    requires TupleElemType(Es, 0) :- Eq,
+    requires Tuple<.Es = tuple_tail_types(Es)> :- Eq,
+{
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        var acc: MemoryEffect = read(self) and read(other);
+        inline for i in 0..Es.len() {
+            const idx: usize = integer_to_usize(i);
+            const Elem: Type = TupleElemType(Es, idx);
+            acc = acc and Elem.as(Eq).eq_effect(self.elem_ptr(idx), other.elem_ptr(idx));
+        }
+        acc
+    }
+
+    fn eq(*self, other: *Self) -> bool {
+        inline for i in 0..Es.len() {
+            const idx: usize = integer_to_usize(i);
+            const Elem: Type = TupleElemType(Es, idx);
+            if not Elem.as(Eq).eq(self.elem_ptr(idx), other.elem_ptr(idx)) {
+                return false;
+            }
+        }
         true
     }
 }

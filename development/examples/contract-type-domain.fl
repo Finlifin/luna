@@ -1,5 +1,3 @@
-typealias Type = .Type'builtin;
-
 -- The contract establishes that T is itself a type before checking value: T.
 comptime fn keep(comptime kind: Type, comptime T: kind, value: T) -> T
 where

@@ -1,22 +1,11 @@
--- python3 -B development/host_examples.py pattern-pointer-cleanup --opt-level 3
 -- The first acceptable ticket is selected. Rejected alternatives retain their
 -- owners; both tickets must be destroyed exactly once after the match.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
 struct Ticket {
     accepted: *bool,
     retired: *bool,
 }
 
-impl Retire for Ticket {
+impl Drop for Ticket {
     fn drop(*self) {
         assumes not self.retired.*.*;
         self.retired.*.* = true;

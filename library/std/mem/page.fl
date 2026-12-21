@@ -281,7 +281,7 @@ pub unsafe fn page_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr 
     fresh
 }
 
-impl Allocator for PageAllocator {
+unsafe impl Allocator for PageAllocator {
     spec fn alloc_state_view(*self) -> MemoryView {
         empty_view()
     }

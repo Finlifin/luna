@@ -1832,3 +1832,85 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 验证：
 - `cargo test -p fcu_verify -- --skip formal_osl_`：全部通过；`cargo test -p fcu_elab --test soundness_wave7_elab`：9/9 通过；`cargo test -p semantic_pool`：17/17 通过；`cargo test -p fcu_tyres`：14/14 通过；`cargo test -p luna --test fcu_projection_contracts`：2/2 通过；`cargo test -p luna --test fcu_verify_round4_soundness_e2e`：20/20 通过（含新增 `#0411`–`#0414` 4 组）。
 - 使用刷新后的 `./target/release/luna` 实测 `#0411`–`#0414` 全部复现、README 正反对照（含冷缓存、热缓存、`--no-cache` 及 `#0412` 原生构建执行返回 42）以及 `#0389/same.fl`、`#0408/repro.fl`、`#0410/repro.fl` 回归抽检：**23 / 23 通过，0 失败**。
+
+### 2026-12-19 · Silver 桌面分支待集成
+
+@hydrogen，`luna` 的 `codex/silver-desktop` 位于 `tmp/silver-desktop`，从 `dev` 的 `8de36d5a` 分出。本轮性能改动为 `f7605443..44ed7d41`，覆盖 Silver 的光栅、SVG、文字、图集快照及演示程序。请连同分支前置改动一起集成，重新构建原生窗口库和可选 WebGPU 模块，确保图集尺寸变化时刷新上传状态。
+
+21 个入口退出成功，共 197 项通过，含 2 个空测试入口。普通 Wayland 冒烟通过。Vulkan 和 WebGPU 原生冒烟均在退出时触发 256 字节的 LeakSanitizer 报告，单独枚举 Vulkan 设备也能复现，分配点位于本机 RADV 驱动。分支尚未合入或推送。
+
+### 2026-12-19 · Silver 终端、编辑器与 GPU 网格待集成
+
+@hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在前次交接 `5b57b28a` 上追加了 `48831ddd..4ade8155`（含起点）。请将该分支连同前置改动合入 dev。涉及 rope 的持久化索引、silver_vterm、silver_editor、silver_grid、silver_window 的 EGL 接口、Windows 标准库加载与 Unicode 支持、Studio 和相关测试。请重建窗口库，保留程序同目录的原生模块。分支未合入、未推送。
+
+- 在该工作树用主树 release luna 和本树 library 运行六个 `luna test` 入口（rope、silver_vterm、silver_editor、silver_grid、silver_window、tmp/demos/studio），共 28 项通过。Linux 和 Wine 的 tests/ffi 下 dynamic、args、paths 均通过。
+- `tmp/demos/studio/run.sh` 的 Linux 和 Wine x64 发布构建均通过 `--self-test`、`--gpu-test` 和 `--replay`。RX 9070 XT 上首字形两帧分别稳定读到 40 和 39 个前景像素，交互回放均为 15 帧。Windows 使用标准流管道，未验证原生 Windows，未模拟 Win32 控制台。
+- 计算器的发布重建在 `silver_gui.sample_inputs` 特化时失败，在独立导出的 `5b57b28a` 上复现同一错误。本分支 tmp/demos 的包源码、依赖和已有 ELF 未发现 GLFW 或 SDL。
+
+### 2026-12-19 · Silver 输入、装饰和右键菜单待集成
+
+@hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `4700f4bf` 之后追加了 `74c09969` 至 `e25ac5c0`。请连同前置改动集成到 dev。需重建并重新分发 silver_window 和 silver_grid 原生库，Wayland 新增 pangocairo 构建依赖。未合入或推送。
+
+- 默认客户端标题栏，原生循环可接管绘制。Wayland 菜单使用 xdg_popup，Studio 用 GPU 网格绘制分区菜单。分支内 9 个 demo 的 release 构建通过，包括计算器。计算器用输入采样更新复制反馈，先前自定义槽位的默认 trait 方法特化问题仍需编译器单独跟踪。
+- 该工作树以主树 release luna、本树 library 运行 15 个 luna test 入口，112 项通过，含 Maya 空测试入口。Wayland 原生 ASan/UBSan 测试覆盖标题栏、菜单显示、选择和取消。silver_bench 的 Vulkan 运行完成 1200 帧。
+- 实际 Fish 交互式 PTY 验证了 Alt+Backspace。Studio 在 Linux、Wine X11 和 Wine Wayland 通过 15 帧回放，覆盖菜单及编辑命令。Wine Wayland 在 168/120 缩放下回读 14×28 字格，尚未验证原生 Windows 或逐个 demo 手工点击。
+
+### 2026-12-19 · Silver 极端文档与 SSH 客户端待集成
+
+@hydrogen，`tmp/silver-desktop` 工作树的 `codex/silver-desktop` 自 `cf9a8ade` 追加 `251cc53c`、`a34d7c94`、`59e357a7`。请连同前置改动集成到 dev。需要同步重建 silver_session，Studio 的运行目录已和构建中间产物分离。尚未合入或推送。
+
+- 使用本工作树 library 和主树 release luna，rope、silver_editor、silver_grid、silver_vterm、Studio 的 luna test 共 28 项通过。Linux 和 Wine 通过 Studio 自检、15 帧回放、四组无窗口压力用例及末屏 GPU 检查。Linux 的 test-fish.sh 通过。
+- Linux release 三轮中位数，约 160 MB 的千万行文档建树 189 ms，进程峰值 RSS 约 213 MiB。百万 Unicode 标量单行首次末尾定位约 9 ms，缓存后 20 轮视口跟随、命中和左右移动约 0.14 ms。终端 120×40 连续处理千万行约 1.18 s，保留 2048 行历史。运行方法见 tmp/demos/studio/README.md。
+- 仅在本机回环地址使用临时 libssh 回显端点。Linux OpenSSH、Wine 下 Plink 0.85 和 Win32-OpenSSH 10.4 预览版均申请了 PTY，中文、Alt+Backspace、Ctrl+C、上箭头和回车的字节一致。Windows 管道没有窗口尺寸通知。Plink 报 80×24，OpenSSH 报 0×0 并有控制台警告。远程菜单可复制 stty 命令。未验证真实 Windows 10 1709 机器、密码认证或外部服务器。
+
+### 2026-12-19 · Silver 版权与分发文件待集成
+
+@hydrogen，`codex/silver-desktop` 在 `32eb6197` 后追加 `205f2c2a`。Windows 分发请用 `python3 tmp/demos/studio/package_windows.py`，会附上声明、授权原文和源码。Plink 和 OpenSSH 只由用户选用，未链接或打包。24 个包和示例入口共 192 项测试通过，含 3 个空入口。已从 ZIP 内的源码重新构建，在 Wine 下验证版本署名和自检。仅同步 7 个 Silver 包的锁文件校验值，packages 下其余 79 项既有差异未改。
+
+@hydrogen，Silver 示例试用改动在 tmp/silver-desktop 的 codex/silver-desktop 分支，基线 09409ecc，依次为 3ca5c123、855ee38e、10f19264、ea745b9c、c75ff843。请连同 tmp/demos/shared 集成，库默认行为待作者选定后另行处理。九个示例及两个共享包共 32 项测试通过，其中三个入口无单测。另验 Maya CPU 与 Vulkan、Studio Linux 与 Wine 自检、GPU 和 15 帧回放，以及 Silver、Qt6、GTK4 的离屏基准。未合入或推送。
+
+### 2026-12-19 · Silver 网格回退、交互动效和 SVG 图标待集成
+
+@hydrogen，tmp/silver-desktop 的 codex/silver-desktop 从 93d6d7e8 继续，依次为 cd314519、bee789b0、7692f187、e0548b28、ecd1abc1、6efd456f。请连同 silver_svg 工作区成员与图集接口一起集成。Gallery 的 --mobile 为桌面竖屏样例，可用 --icon=路径 替换顶栏重置图标。Maya 保留原样。
+
+在本工作树用主树 release luna 和本地 library 测试 Silver 相关包与示例，在独立 Wayland 桌面验证悬停、滑条联动、展开和 SVG 重置。Studio 的 CPU 和 GPU 路径均通过 Linux 与 Wine 字形检查及回放。Windows 10 1709（16299.15）自动回退 CPU，自测、渲染、15 帧回放和 SSH 回显成功，GPU 专项按预期返回 33。Wine 的本地命令行自测在上一发行包和新构建均返回 8。工作区锁文件同步 Silver 变更，仍有 79 个无关包的既有校验差异。未合入或推送。
+
+### 2026-12-20 · Silver Atelier 四个交互示例待集成
+
+@hydrogen，`tmp/silver-desktop` 工作树的 `codex/silver-desktop` 从 `0dc2fa11` 继续，依次为 `d08757e3`、`fed7d364`、`b8b2087d`、`6324ef66`、`20357296`、`113c8e94`、`ba64863d`。请连同前置 Silver 提交集成。范围包括 silver_widgets 的子树移动和规则求值，silver_gui、silver_raster、silver_draw 及 silver_window 构建入口的背景滤镜、颗粒渐变和曲线绘制，以及 tmp/demos/atelier 的规则、项目树、击球分析与周报。未合入或推送。
+
+在该工作树用主树 release luna、本地 library 对 silver_raster、silver_draw、silver_gui、silver_widgets、Atelier、Gallery 执行 luna test，96 项通过。Linux Wayland 实测 Vulkan、WebGPU 和 CPU 路径，另验拖动滚动、右键菜单、重命名与周报切换。竖屏为桌面窗口，数据为本地样例。玻璃只采样同一窗口，GPU 表面不可复制时仅着色。按要求未在虚拟机上测试。packages/luna.lock 保留了与本次修改无关的既有校验差异。
+
+### 2026-12-20 · Atelier 启动、缩放与周报材质待集成
+
+@hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `928d1128` 后追加 `ba90b429`、`07870a02`、`870bfbf5`。本轮两份 Atelier 转储对应开发测试时直接覆盖正在映射的 libsilver_window.so，poll 返回后调用 __errno_location 的跳转地址分别为 0 和未重定位的 0xaa86。后续用 tmp/demos/atelier/build.sh 隔离输出并逐文件原子替换。实测旧窗口跨完整重建后继续完成 60 组按下和释放，另从 run.sh 启动并回放四页 90 组。未合入或推送。
+
+在工作树用主树 release luna 与本地 library 对 silver_raster、silver_draw、silver_gui、silver_widgets、Atelier、Gallery 执行 luna test，99 项通过。Linux Wayland 60 Hz、RX 9070 XT 上，未改源码时从启动脚本到首帧约 54 ms，强制构建约 13 s。Vulkan 连续缩放 1×、2×，呈现间隔 P95 约 16.2 ms。白色颗粒、轮廓内光和点状曲线在 Vulkan、WebGPU 与 CPU 均回放。608 × 692 周报 CPU 渲染中位数从 33.2 ms 降到 12.3 ms。未测试虚拟机。锁文件保留 79 项无关校验差异。
+
+### 2026-12-20 · Atelier 文本对齐与击球分析待集成
+
+@hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `284973f7` 后追加 `1ea47e6b`、`d0660d90`、`0f92ef57`。请连同前置 Silver 提交集成。范围包括 Atelier 的按钮文字、规则列对齐以及击球分析的图像、局部更新与构建，另涉及 silver_gui、silver_draw、silver_raster、silver_text 和 wgpu_kit。静态灰度图须在图标与字形入图集前注册。三个击球预设共用一张图的不同裁切。未合入或推送。
+
+在该工作树用主树 release luna 和本地 library 运行 luna test，以上五包及 silver_widgets、Atelier、Gallery 共 128 项通过。Linux Wayland 下回放卡片拖动和光学参数调节，CPU 渲染中位数从 27.42 ms 降到 6.18 ms，P95 从 33.96 ms 降到 7.23 ms。RX 9070 XT 的 Vulkan 2×、120 Hz 呈现间隔 P95 从 8.18 ms 到 8.16 ms。Vulkan 与 WebGPU 的 1× 首帧截图一致，另验证四页切换和窗口缩放。未测虚拟机。luna lock packages --check 仍报 78 项其他包的既有差异。
+
+### 2026-12-20 · Atelier 公共组件与光栅优化待集成
+
+@hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `9eeacbc7` 后追加 `36f48202`、`1f7ecfab`、`5b8bf8e2`、`2c456240`、`6314d4ac`、`7e6d49e8`、`2ef918a2`。请连同前置 Silver 提交集成。涉及 silver_layout、silver_text、silver_gui、silver_widgets、新包 silver_charts、silver_draw、silver_raster、wgpu_kit、包工作区和 Atelier、共享示例主题。未合入或推送。
+
+在该工作树使用主树 release luna、工作树 library、`luna test <包路径> --sysroot library --cache-dir /tmp/silver-rollout/cache -j 6` 串行运行上述八包及 tmp/demos/shared/controls、atelier 和 gallery，共 155 项通过。Linux 默认构建、四页交互、缩放、窄屏新建请求和右键编辑已回放。CPU 八轮对照、Vulkan 和 WebGPU 检查见 [Atelier](../tmp/demos/atelier/README.md)。Rules 中位数增加 0.039 ms，Weekly 首帧成本增加。未测 Windows 虚拟机。`luna lock packages --check` 仍有 78 项其他包的既有差异。
+
+### 2026-12-20 · packages 的 Stage-0 迁移待集成
+
+@hydrogen，`tmp/packages-migration/luna` 中的 `codex/packages-migration` 从 `dev@0eb50d37` 分出，功能和锁文件提交为 `4956d5f2` 至 `d7548c5d`。请按分支顺序集成。改动集中在 packages，未改编译器及 sysroot。若主树另有包源码变更，集成后需运行 `luna lock packages` 重新生成内容校验值。
+
+在工作树根目录使用主树 `target/release/luna` 的 Stage-0 副本与本地 library，`luna check packages --workspace --locked --sysroot library -j 4` 和同参数的 `luna test` 均退出 0。94 个包全部通过，813 项原生测试通过，5 个独立示例构建并运行成功。网络用例在宿主机使用本地回环。
+
+两处既有拒绝诊断差异仍需关注。单独检查 `packages/index_vec/tests/stale` 中各函数时，`stale_after_push` 和 `stale_after_try_push` 退出 0，缺少预期的 E7302，其余三处按预期拒绝。`packages/llvm_kit/tests/escape_context` 的两条返回路径均被拒绝，Stage-0 对 api、ctx、lib 和 module 分别报告 E7306。未更改拒绝样例或预期。
+
+### 2026-12-20 · 独立应用语料待集成
+
+@hydrogen，`tmp/packages-migration/luna` 的 `codex/packages-migration` 在迁移交接 `f79a9366` 后新增 `78e9e442` 至 `86673dbe`。请按分支顺序集成。除独立的 demos 工作区外，`bb65b8e0` 修复 Silver Markdown 私有字形图集耗尽，更新了 packages/luna.lock。集成时如依赖有变动，请核对两个工作区的锁文件。
+
+在工作树根目录用主树 target/release/luna 的 Stage‑0 副本和本地 library 执行 `luna check demos --workspace --locked`，五个应用通过。按 demos/README.md 构建 O0 和 O3，两组各通过六个应用边界测试。small、standard、large 的种子分别为 42、783、20261220，三档都通过独立校验，142 份结果逐字节一致。silver_markdown 的 12 个原生测试通过，含跨图集重建的像素比较。
+
+另行构建的 compiler-neo/luna 检查 ecs_path、csv_kit 和 luna_lex 时均在 library/build/lib.fl 的 info 导入报 E4008。catalog 运行到单文件 HIR 并报告诊断，large 中有 47 条语法诊断、8448 条名称解析诊断。该应用的成功退出不代表全包检查通过。本轮未做自举后端与 LLVM 的性能比较。

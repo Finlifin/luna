@@ -1,7 +1,7 @@
 # Issue 0318: `trait_method_effect_abi` Omits `TermData::ErrorResult` Unwrapping (and Deep `Bound` Subst) — `dyn Trait` Methods Returning `!Err #Eff T` Crash with `SIGSEGV`
 
 - **Severity**: **Sev-0** (100%-safe `SIGSEGV (139)` at `-O0` and `-O2` on every `dyn Trait` method returning `!Err #Eff T`, for both `Direct`/`DirectPassing` and `Capturing`/`Async` effects)
-- **Status**: `Open` (live-verified on `luna-s1-upstream1` built from `dev@6db02240`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `a68d3be2`. Originally: `Open` (live-verified on `luna-s1-upstream1` built from `dev@6db02240`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/unit.rs:3472-3512` (`trait_method_effect_abi`: matches only top-level `TermData::Computation`, ignoring `TermData::ErrorResult { result: TermData::Computation { .. }, .. }`; also performs shallow top-level-only `TermData::Bound` substitution before calling `type_carries_continuation`)
   - Consumers: `compiler/fcu_iir/src/llvm_emit.rs:7219-7286` (`IirInstView::DynCall`) and vtable thunk emission (`emit_vtable_thunk`)

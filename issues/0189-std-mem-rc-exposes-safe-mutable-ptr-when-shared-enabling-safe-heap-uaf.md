@@ -1,7 +1,7 @@
 # Issue 0189: `std.mem.Rc` Exposes Safe Mutable `*T` via `as_ptr` / `with_ref` While Shared (`strong_count > 1`), Enabling 6-Line 100%-Safe Heap Use-After-Free
 
 - **Severity**: Sev-0 (Critical Memory-Safety Unsoundness in `std`: 100%-safe heap use-after-free on `Rc<Box<T>>` and `Rc<Vec<T>>`)
-- **Status**: Open (verified on `sound/fixes@caae69a5`, `luna-s1-wave17`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `fc32081f`, merged to `dev@59fa191b`) — gated `Rc.as_ptr`/`with_ref` behind `pub unsafe fn` and introduced safe read-only `RcRef<T>` and unique-owner `get_mut`.
 - **Affected Subsystem**:
   - `library/std/mem/rc.fl:58-80` (`impl Clone for Rc`: missing `outcomes ... kill(self.pointee())`)
   - `library/std/mem/rc.fl:122-130` (`Rc.as_ptr(*self) -> *T` and `Rc.with_ref(*self, fn(*T) -> R)` exposing mutable `*T` in safe code even when `strong_count() > 1`)

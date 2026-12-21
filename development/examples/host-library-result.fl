@@ -1,6 +1,5 @@
 -- Native error results retain their error identity through library operations.
 use builtin.{bool, u32}
-use fallible.ErrorResultOps;
 
 fn invert(value: bool) -> bool {
     not value
@@ -15,7 +14,7 @@ struct Recovery {
     retired: *bool,
 }
 
-impl resources.Drop for Recovery {
+impl Drop for Recovery {
     fn drop(*self) {
         assumes not self.retired.*.*;
         self.retired.*.* = true;

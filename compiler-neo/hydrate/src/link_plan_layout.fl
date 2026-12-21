@@ -1,0 +1,498 @@
+{-
+    `luna_hydrate.link_plan_layout` — Phase A deterministic layout & address assignment:
+    Ext-TSP hot/normal/cold clustering, `.rodata`/`.data`/`.bss` placement, GOT slot
+    reservation, `.symtab`/`.strtab` freeze, and final ELF64 virtual address resolution.
+-}
+use elf64_emit.{Elf64ImageLayout, Elf64SymEntry, align_up, build_standard_shstrtab, compute_elf64_layout}
+use ids.{GlobalSecId, GlobalSymId}
+use ipra.AppliedIpraPatch;
+use layout_ext_tsp.layout_from_flprod_bb_summaries;
+use link_plan_collect.{CollectedLinkGraph, LinkConfig}
+use luna_base.{Blake3Hasher, Digest256, StringPool, str_as_bytes}
+use luna_pipeline.{CguProductHeader, SectionKind}
+use std.mem.AllocErr;
+use std.prelude.*;
+use symtab.{GlobalSymbolTable, RANK_WEAK}
+
+pub struct PlacedSection {
+    pub global_sec_id: GlobalSecId,
+    pub cgu_idx: usize,
+    pub local_sec_idx: u16,
+    pub kind: SectionKind,
+    pub alive: bool,
+    pub leader_sec: GlobalSecId,
+    pub vaddr: u64,
+    pub file_off: u64,
+    pub byte_len: u32,
+}
+
+derive Clone, Copy, Eq, Debug for PlacedSection;
+
+{-
+    Frozen read-only global linking plan computed strictly from Region 0 headers.
+    Identical between Path 2 (in-memory) and Path 3 (bounded-memory streaming)!
+-}
+pub struct GlobalLinkPlan {
+    pub base_vaddr: u64,
+    pub elf_layout: Elf64ImageLayout,
+    pub placed_sections: Vec<PlacedSection>,
+    pub cgu_sec_base: Vec<usize>,
+    pub symtab: GlobalSymbolTable,
+    pub sym_vaddrs: Vec<u64>,
+    pub sym_got_vaddrs: Vec<u64>,
+    pub got_base_vaddr: u64,
+    pub got_entries: Vec<Tuple<u64, u64>>,
+    pub cgu_import_sym_ids: Vec<Vec<GlobalSymId>>,
+    pub elf_syms: Vec<Elf64SymEntry>,
+    pub strtab: Vec<u8>,
+    pub shstrtab: Vec<u8>,
+    pub icf_folded_count: usize,
+    pub gc_dead_count: usize,
+    pub ipra_saved_bytes: u64,
+    pub applied_ipra_patches: Vec<AppliedIpraPatch>,
+    pub live_cgu_count: usize,
+    pub fast_debug_build_id: ?Digest256,
+}
+
+fn section_align_bytes(headers: Slice<*CguProductHeader>, p: PlacedSection, min_align: u64) -> u64 {
+    let toc = headers[p.cgu_idx].*.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
+    let clamped_log2 = if toc.align_log2 > 12u8 { 12u8 } else { toc.align_log2 }
+    builtin.math.wrapping_shl(1u64, clamped_log2.as(u32)).max(min_align)
+}
+
+fn compute_hot_text_order(
+    placed: Slice<PlacedSection>,
+    cgu_sec_base: Slice<usize>,
+    symtab: *GlobalSymbolTable,
+    cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
+    entry_gid: ?GlobalSymId,
+) -> !AllocErr Vec<usize> {
+    let total_secs = placed.len();
+    var hot_visited = Vec<bool>.try_with_capacity(total_secs)!;
+    for _ in 0usize..total_secs {
+        hot_visited.try_push(false)!;
+    }
+    var hot_order = Vec<usize>.new();
+    var hot_queue = Vec<usize>.new();
+
+    if entry_gid is eg? do {
+        let eslot = symtab.slot_ref(eg).unwrap();
+        if eslot.winner_cgu() is wc? do {
+            let root_gidx = cgu_sec_base[wc.index()].* + eslot.def_section_idx.*.as(usize);
+            if root_gidx < total_secs {
+                let leader_idx = placed[root_gidx].*.leader_sec.index();
+                let lp = placed[leader_idx].*;
+                if lp.alive and (lp.kind matches .text_hot) and not hot_visited.get(leader_idx).unwrap() {
+                    hot_visited.set(leader_idx, true);
+                    hot_queue.try_push(leader_idx)!;
+                }
+            }
+        }
+    }
+
+    var qh: usize = 0usize;
+    while qh < hot_queue.len() {
+        let cur_gidx = hot_queue.get(qh).unwrap();
+        qh += 1usize;
+        hot_order.try_push(cur_gidx)!;
+        let cur_p = placed[cur_gidx].*;
+        let imp_ids = cgu_import_sym_ids.get_ref(cur_p.cgu_idx).unwrap();
+        for im_i in 0usize..imp_ids.len() {
+            let gid = imp_ids.get(im_i).unwrap();
+            let slot = symtab.slot_ref(gid).unwrap();
+            if slot.winner_cgu() is wc? do {
+                if slot.winner_rank() >= RANK_WEAK {
+                    let tgt = cgu_sec_base[wc.index()].* + slot.def_section_idx.*.as(usize);
+                    if tgt < total_secs {
+                        let tl = placed[tgt].*.leader_sec.index();
+                        let tp = placed[tl].*;
+                        if tp.alive and (tp.kind matches .text_hot) and not hot_visited.get(tl).unwrap() {
+                            hot_visited.set(tl, true);
+                            hot_queue.try_push(tl)!;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for gidx in 0usize..total_secs {
+        let p = placed[gidx].*;
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        continue while not (p.kind matches .text_hot);
+        continue while hot_visited.get(gidx).unwrap();
+        hot_visited.set(gidx, true);
+        hot_order.try_push(gidx)!;
+    }
+    hot_order
+}
+
+struct RelativeSectionOffsets {
+    sec_rel_off: Vec<u64>,
+    text_size: u64,
+    rodata_size: u64,
+    data_size: u64,
+    bss_size: u64,
+}
+
+fn assign_relative_section_offsets(
+    headers: Slice<*CguProductHeader>,
+    placed: Slice<PlacedSection>,
+    cgu_sec_base: Slice<usize>,
+    symtab: *GlobalSymbolTable,
+    cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
+    entry_gid: ?GlobalSymId,
+    run_ext_tsp: bool,
+) -> !AllocErr RelativeSectionOffsets {
+    let total_secs = placed.len();
+    var text_cursor: u64 = 0u64;
+    var rodata_cursor: u64 = 0u64;
+    var data_cursor: u64 = 0u64;
+    var bss_cursor: u64 = 0u64;
+
+    var sec_rel_off = Vec<u64>.try_with_capacity(total_secs)!;
+    for _ in 0usize..total_secs {
+        sec_rel_off.try_push(0u64)!;
+    }
+
+    -- Pass 1: text_hot (with deterministic Ext-TSP call-affinity clustering when enabled)
+    if run_ext_tsp and total_secs > 0usize {
+        let hot_order =
+            compute_hot_text_order(placed, cgu_sec_base, symtab, cgu_import_sym_ids, entry_gid)!;
+        for hi in 0usize..hot_order.len() {
+            let gidx = hot_order.get(hi).unwrap();
+            let p = placed[gidx].*;
+            let al = section_align_bytes(headers, p, 16u64);
+            text_cursor = align_up(text_cursor, al);
+            sec_rel_off.set(gidx, text_cursor);
+            text_cursor += p.byte_len.as(u64);
+        }
+    } else {
+        for gidx in 0usize..total_secs {
+            let p = placed[gidx].*;
+            continue while not p.alive or p.leader_sec.index() != gidx;
+            continue while not (p.kind matches .text_hot);
+            let al = section_align_bytes(headers, p, 16u64);
+            text_cursor = align_up(text_cursor, al);
+            sec_rel_off.set(gidx, text_cursor);
+            text_cursor += p.byte_len.as(u64);
+        }
+    }
+
+    -- Pass 2: text_normal, Pass 3: text_cold
+    for tier in 1u8..3u8 {
+        for gidx in 0usize..total_secs {
+            let p = placed[gidx].*;
+            continue while not p.alive or p.leader_sec.index() != gidx;
+            let matches_tier = if tier == 1u8 {
+                p.kind matches .text_normal
+            } else {
+                p.kind matches .text_cold
+            }
+            continue while not matches_tier;
+            let al = section_align_bytes(headers, p, 16u64);
+            text_cursor = align_up(text_cursor, al);
+            sec_rel_off.set(gidx, text_cursor);
+            text_cursor += p.byte_len.as(u64);
+        }
+    }
+
+    -- .rodata / .data / .bss
+    for gidx in 0usize..total_secs {
+        let p = placed[gidx].*;
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        let al = section_align_bytes(headers, p, 1u64);
+        p.kind match {
+            .rodata or .eh_frame or .flurry_meta or .custom_named => {
+                rodata_cursor = align_up(rodata_cursor, al);
+                sec_rel_off.set(gidx, rodata_cursor);
+                rodata_cursor += p.byte_len.as(u64);
+            },
+            .data_rw => {
+                data_cursor = align_up(data_cursor, al);
+                sec_rel_off.set(gidx, data_cursor);
+                data_cursor += p.byte_len.as(u64);
+            },
+            .bss_zero => {
+                bss_cursor = align_up(bss_cursor, al);
+                sec_rel_off.set(gidx, bss_cursor);
+                bss_cursor += p.byte_len.as(u64);
+            },
+            _ => {},
+        }
+    }
+
+    RelativeSectionOffsets {
+        sec_rel_off: sec_rel_off,
+        text_size: text_cursor,
+        rodata_size: rodata_cursor,
+        data_size: data_cursor,
+        bss_size: bss_cursor,
+    }
+}
+
+pub fn layout_collected_link_graph(
+    headers: Slice<*CguProductHeader>,
+    strings: *StringPool,
+    config: LinkConfig,
+    collected: CollectedLinkGraph,
+) -> !AllocErr GlobalLinkPlan {
+    let cgu_count = headers.len();
+    var symtab = collected.symtab;
+    let cgu_sec_base = collected.cgu_sec_base;
+    let total_secs = collected.total_secs;
+    let cgu_import_sym_ids = collected.cgu_import_sym_ids;
+    let entry_gid = collected.entry_gid;
+    let sec_alive = collected.sec_alive;
+    let live_sym_flags = collected.live_sym_flags;
+    let icf_leaders = collected.icf_leaders;
+
+    let run_ext_tsp = config.enable_ext_tsp and not config.fast_debug_link;
+    if run_ext_tsp {
+        for cgu_i in 0usize..cgu_count {
+            let h = headers[cgu_i].*;
+            if not h.bb_layout.is_empty() {
+                let _ = layout_from_flprod_bb_summaries(h.bb_layout.as_slice(), h.bb_edges.as_slice())!;
+            }
+        }
+    }
+
+    var placed = Vec<PlacedSection>.try_with_capacity(total_secs)!;
+    var gc_dead_count: usize = 0usize;
+    for cgu_i in 0usize..cgu_count {
+        let h = headers[cgu_i].*;
+        let sec_base = cgu_sec_base.get(cgu_i).unwrap();
+        for s in 0usize..h.section_tocs.len() {
+            let gidx = sec_base + s;
+            let toc = h.section_tocs.get(s).unwrap();
+            let alive = sec_alive.get(gidx).unwrap();
+            if not alive {
+                gc_dead_count += 1usize;
+            }
+            placed
+                .try_push(
+                    PlacedSection {
+                        global_sec_id: GlobalSecId.from_index(gidx).unwrap(),
+                        cgu_idx: cgu_i,
+                        local_sec_idx: s.as(u16),
+                        kind: toc.kind,
+                        alive: alive,
+                        leader_sec: icf_leaders.get(gidx).unwrap(),
+                        vaddr: 0u64,
+                        file_off: 0u64,
+                        byte_len: toc.byte_len,
+                    },
+                )!;
+        }
+    }
+
+    let rels =
+        assign_relative_section_offsets(
+            headers,
+            placed.as_slice(),
+            cgu_sec_base.as_slice(),
+            symtab.ref,
+            cgu_import_sym_ids.ref,
+            entry_gid,
+            run_ext_tsp,
+        )!;
+    var data_cursor = rels.data_size;
+
+    -- Reserve deterministic 8B GOT slots in `.data` for globals when requested or weak/extern-C
+    var sym_got_rel_off = Vec<?u64>.try_with_capacity(symtab.len())!;
+    var got_count: u32 = 0u32;
+    for i in 0usize..symtab.len() {
+        let gid = GlobalSymId.from_index(i).unwrap();
+        let slot = symtab.slot_ref(gid).unwrap();
+        let is_live = live_sym_flags.get(i).unwrap();
+        let needs_got =
+            is_live
+                and (config.emit_got_for_globals
+                    or slot.winner_rank() == RANK_WEAK
+                    or not slot.is_flurry_cgu.*);
+        if needs_got {
+            data_cursor = align_up(data_cursor, 8u64);
+            sym_got_rel_off.try_push(data_cursor)!;
+            slot.got_slot_idx.* = got_count;
+            got_count += 1u32;
+            data_cursor += 8u64;
+        } else {
+            sym_got_rel_off.try_push(null)!;
+        }
+    }
+
+    -- Build .symtab and .strtab (deterministic order over global symbol table; pre-sized)
+    var strtab = Vec<u8>.try_with_capacity(1usize + symtab.len() * 24usize)!;
+    strtab.try_push(0u8)!;
+    var elf_syms = Vec<Elf64SymEntry>.try_with_capacity(1usize + symtab.len())!;
+    elf_syms
+        .try_push(
+            Elf64SymEntry { name_off: 0u32, info: 0u8, other: 0u8, shndx: 0u16, value: 0u64, size: 0u64 },
+        )!;
+    var sym_str_offs = Vec<u32>.try_with_capacity(symtab.len())!;
+    for i in 0usize..symtab.len() {
+        let slot = symtab.slot_ref(GlobalSymId.from_index(i).unwrap()).unwrap();
+        let name = strings.get(slot.name.*).unwrap_or("");
+        let off = strtab.len().as(u32);
+        sym_str_offs.try_push(off)!;
+        let raw = str_as_bytes(name);
+        strtab.try_extend_from_slice(raw)!;
+        strtab.try_push(0u8)!;
+    }
+
+    let shstrtab = build_standard_shstrtab()!;
+
+    var entry_offset_in_text: u64 = 0u64;
+    if entry_gid is eg? do {
+        let slot = symtab.slot_ref(eg).unwrap();
+        if slot.winner_cgu() is wc? do {
+            let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+            if gidx < total_secs {
+                let leader = placed.get(gidx).unwrap().leader_sec.index();
+                entry_offset_in_text = rels.sec_rel_off.get(leader).unwrap() + slot.def_offset.*.as(u64);
+            }
+        }
+    }
+
+    let symtab_bytes = ((1usize + symtab.len()) * 24usize).as(u64);
+    let elf_layout =
+        compute_elf64_layout(
+            config.base_vaddr,
+            rels.text_size,
+            rels.rodata_size,
+            data_cursor,
+            rels.bss_size,
+            symtab_bytes,
+            strtab.len().as(u64),
+            shstrtab.len().as(u64),
+            entry_offset_in_text,
+            config.is_pie,
+        );
+
+    -- Assign final frozen (vaddr, file_off) to every section (folded sections point to Leader!)
+    for gidx in 0usize..total_secs {
+        var p = placed.get(gidx).unwrap();
+        let leader = p.leader_sec.index();
+        let rel = rels.sec_rel_off.get(leader).unwrap();
+        let (va, fo) = p.kind match {
+            .text_hot
+            or .text_normal
+            or .text_cold => (elf_layout.text_vaddr + rel, elf_layout.text_file_off + rel),
+            .rodata
+            or .eh_frame
+            or .flurry_meta
+            or .custom_named => (elf_layout.rodata_vaddr + rel, elf_layout.rodata_file_off + rel),
+            .data_rw => (elf_layout.data_vaddr + rel, elf_layout.data_file_off + rel),
+            .bss_zero => (elf_layout.bss_vaddr + rel, elf_layout.data_file_off + elf_layout.data_size),
+        }
+        p.vaddr = va;
+        p.file_off = fo;
+        placed.set(gidx, p);
+    }
+
+    -- Freeze symbol final virtual addresses, GOT entries & populate Elf64SymEntry[]
+    var sym_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
+    var sym_got_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
+    var got_entries = Vec<Tuple<u64, u64>>.try_with_capacity(got_count.as(usize))!;
+    var got_base_vaddr: u64 = 0u64;
+    for i in 0usize..symtab.len() {
+        let gid = GlobalSymId.from_index(i).unwrap();
+        let slot = symtab.slot_ref(gid).unwrap();
+        var va: u64 = 0u64;
+        var shndx: u16 = 0u16;
+        if slot.winner_cgu() is wc? do {
+            if slot.winner_rank() >= RANK_WEAK {
+                let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+                if gidx < total_secs {
+                    let p = placed.get(gidx).unwrap();
+                    va = p.vaddr + slot.def_offset.*.as(u64);
+                    shndx = p.kind match {
+                        .text_hot or .text_normal or .text_cold => 3u16,
+                        .rodata or .eh_frame or .flurry_meta or .custom_named => 2u16,
+                        .data_rw => 4u16,
+                        .bss_zero => 5u16,
+                    }
+                }
+            }
+        }
+        slot.final_vaddr.* = va;
+        sym_vaddrs.try_push(va)!;
+        if sym_got_rel_off.get(i).unwrap() is rel_off? do {
+            let got_va = elf_layout.data_vaddr + rel_off;
+            let got_fo = elf_layout.data_file_off + rel_off;
+            if got_base_vaddr == 0u64 {
+                got_base_vaddr = got_va;
+            }
+            sym_got_vaddrs.try_push(got_va)!;
+            got_entries.try_push((got_fo, va))!;
+        } else {
+            sym_got_vaddrs.try_push(0u64)!;
+        }
+        let info = if shndx == 3u16 { 0x12u8 } else { 0x11u8 }
+        elf_syms
+            .try_push(
+                Elf64SymEntry {
+                    name_off: sym_str_offs.get(i).unwrap(),
+                    info: info,
+                    other: 0u8,
+                    shndx: shndx,
+                    value: va,
+                    size: slot.sym_size.*,
+                },
+            )!;
+    }
+
+    var live_cgu_count: usize = 0usize;
+    for cgu_i in 0usize..cgu_count {
+        let sec_base = cgu_sec_base.get(cgu_i).unwrap();
+        let h = headers[cgu_i].*;
+        var alive = false;
+        for s in 0usize..h.section_tocs.len() {
+            if placed.get(sec_base + s).unwrap().alive {
+                alive = true;
+            }
+        }
+        if alive {
+            live_cgu_count += 1usize;
+        }
+    }
+
+    -- Under `fast_debug_link`, derive a deterministic Build-ID from sorted header digests +
+    -- ELF layout in Phase A so Path 2 & Path 3 skip full-image hashing while staying 100% bit-identical.
+    let fast_debug_build_id: ?Digest256 = if config.fast_debug_link {
+        var bh = Blake3Hasher.new();
+        bh.write_str("luna.hydrate.fast-debug-build-id.v1");
+        bh.write_u64(elf_layout.entry_vaddr);
+        bh.write_u64(elf_layout.total_file_bytes);
+        bh.write_u64(cgu_count.as(u64));
+        for cgu_i in 0usize..cgu_count {
+            let dig = headers[cgu_i].*.wire.*.cgu_digest.bytes;
+            bh.write_bytes(dig.as_slice());
+        }
+        bh.finish_256()
+    } else {
+        null
+    }
+
+    GlobalLinkPlan {
+        base_vaddr: config.base_vaddr,
+        elf_layout: elf_layout,
+        placed_sections: placed,
+        cgu_sec_base: cgu_sec_base,
+        symtab: symtab,
+        sym_vaddrs: sym_vaddrs,
+        sym_got_vaddrs: sym_got_vaddrs,
+        got_base_vaddr: got_base_vaddr,
+        got_entries: got_entries,
+        cgu_import_sym_ids: cgu_import_sym_ids,
+        elf_syms: elf_syms,
+        strtab: strtab,
+        shstrtab: shstrtab,
+        icf_folded_count: collected.icf_folded_count,
+        gc_dead_count: gc_dead_count,
+        ipra_saved_bytes: collected.ipra_saved_bytes,
+        applied_ipra_patches: collected.applied_ipra_patches,
+        live_cgu_count: live_cgu_count,
+        fast_debug_build_id: fast_debug_build_id,
+    }
+}

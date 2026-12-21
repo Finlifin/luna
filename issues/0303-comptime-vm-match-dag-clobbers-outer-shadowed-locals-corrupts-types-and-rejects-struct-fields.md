@@ -1,7 +1,7 @@
 # Issue 0303: Comptime VM `eval_match_plan_dag` Clobbers Outer Shadowed Immutable Locals (Corrupting `Type` Values & Triggering Cross-Type Confusion) and Rejects All Comptime Struct Field Matches
 
 - **Severity**: **Sev-0** (Comptime soundness & type-level corruption: shadowing an outer immutable `let x` inside a comptime `match` arm silently overwrites the outer `let x` slot — silently corrupting comptime `Type` values (`i32` -> `u64`, changing `Type.size_of` from `4` to `8`), causing silent comptime-vs-runtime value divergence (`15` vs `108`), and causing cross-type runtime confusion in the comptime VM; separately, every guardless comptime `match` on a named struct field fails with spurious `E2503: unknown field`)
-- **Status**: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121` with `--sysroot library-s1-astra3`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121` with `--sysroot library-s1-astra3`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/vm.rs:8743-8809` (`eval_match_in_body`: lines 8794–8803 write `hit.named_bindings` by scanning `body.locals` for the **first** local with matching `SymId`, clobbering any outer shadowed local; lines 8751–8763 only populate `variant_names` for top-level `ValNominal`, omitting nested enums)
   - `compiler/comptime_vm/src/ops_kernel.rs:2182, 2206, 2232` (`project_dag_place` passes `None` for field-name resolution to `eval_named_field_read`, breaking every `CompactPlaceStep::RecordField` / `VariantRecordField`; `CompactSwitchView::Case` unconditionally returns `Some(on_miss)` instead of falling back)

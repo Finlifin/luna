@@ -1,7 +1,6 @@
 {- luna literal-suffix.fl --literal-into-protocol input.Convert --interpret run
 The result context selects Convert<.flag, bool> for Char. -}
-typealias Symbol = .Symbol'builtin;
-typealias Char = .char'builtin;
+typealias Char = char;
 
 trait Convert where suffix: Symbol, R {
     fn literal_into(comptime value: Self) -> R;

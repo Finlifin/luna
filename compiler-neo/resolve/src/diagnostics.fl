@@ -9,19 +9,19 @@ use scopes.{BindingTarget, ExportSlotKey, ModuleTree, Slot}
 use std.mem.{Allocator, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
-fn report(code: DiagCode, site: DiagSpan, message: str, help: str) -> CompilerDiag<> {
-    var d = CompilerDiag<>.new(code, .error_sev, site, message);
+fn report(code: DiagCode, site: DiagSpan, message: str, help: str) -> CompilerDiag {
+    var d = CompilerDiag.new(code, .error_sev, site, message);
     deliver_alloc<DefaultAllocator.default>(d.try_add_label(site, message, .is_primary = true));
     deliver_alloc<DefaultAllocator.default>(d.try_add_help(help));
     d
 }
 
-fn label(d: *CompilerDiag<>, site: ?DiagSpan, message: str) {
+fn label(d: *CompilerDiag, site: ?DiagSpan, message: str) {
     let span? = site else { return; }
     deliver_alloc<DefaultAllocator.default>(d.try_add_label(span, message));
 }
 
-fn duplicate(site: DiagSpan, old: ?Slot) -> CompilerDiag<> {
+fn duplicate(site: DiagSpan, old: ?Slot) -> CompilerDiag {
     var diag =
         report(
             diag_codes.E4007,
@@ -35,7 +35,7 @@ fn duplicate(site: DiagSpan, old: ?Slot) -> CompilerDiag<> {
     diag
 }
 
-fn inaccessible(site: DiagSpan, name: str, slot: Slot) -> CompilerDiag<> {
+fn inaccessible(site: DiagSpan, name: str, slot: Slot) -> CompilerDiag {
     let boundary = if slot.entry.decl_vis == .private_vis or slot.entry.entry_vis == .private_vis {
         "private to its declaring module and its descendants"
     } else {
@@ -117,12 +117,12 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
         span: DiagSpan,
         strings: *StringPool<.A = S, .allocator = sa>,
         .importing: bool = false,
-    ) -> CompilerDiag<> where S :- Allocator, quote sa: lift *S {
+    ) -> CompilerDiag where S :- Allocator, quote sa: lift *S {
         let query = strings.get(name).unwrap_or("");
         let code = importing.select(diag_codes.E4008, diag_codes.E4005);
         let problem = importing.select("cannot resolve import path segment", "unresolved identifier");
         let message = std.fmt.format("{} `{}`", problem, query);
-        var d = CompilerDiag<>.new(code, .error_sev, span, message.as_str());
+        var d = CompilerDiag.new(code, .error_sev, span, message.as_str());
         let ids = self.visible_names(caller, .qualified = qualified);
         var candidates = Vec<str>.new();
 
@@ -155,7 +155,7 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
         name: SymId,
         span: DiagSpan,
         text: str,
-    ) -> ?CompilerDiag<> {
+    ) -> ?CompilerDiag {
         var current = caller;
         while true {
             for i in 0usize..self.globs.len() {
@@ -178,7 +178,7 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
         span: DiagSpan,
         text: str,
         .importing: bool = false,
-    ) -> CompilerDiag<> {
+    ) -> CompilerDiag {
         var current = qualified.unwrap_or(caller);
         let code = importing.select(diag_codes.E4013, diag_codes.E4011);
         let message = std.fmt.format("ambiguous name `{}` from multiple imports", text);

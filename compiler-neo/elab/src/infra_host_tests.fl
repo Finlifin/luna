@@ -12,7 +12,7 @@ use std.prelude.*;
 use unit_elab.ElabErr;
 
 test host_uses_published_bytecode_and_infers_constant_types {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "pub pure comptime fn twice(x: u32) -> u32 { x + x } pub const answer = twice(21u32);",
@@ -35,7 +35,7 @@ test host_uses_published_bytecode_and_infers_constant_types {
 }
 
 test host_memo_is_pure_and_checks_budget {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend("struct Header {} pub pure comptime fn twice(x: u32) -> u32 { x + x }", fc.ref.strings);
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
@@ -97,7 +97,7 @@ test vm_events_use_item_offsets_and_preserve_expansion_identity {
 test type_member_calls_use_the_vm_and_the_selected_target {
     var target = TargetSpec.host_x86_64_linux();
     target.pointer_bits = 32u8;
-    var fc = Fcu<>.new(target);
+    var fc = Fcu.new(target);
     let file =
         frontend(
             "struct Data { value:u16, } const width:usize = Type.size_of(usize); const yes:bool = "
@@ -128,7 +128,7 @@ test type_member_calls_use_the_vm_and_the_selected_target {
 test exact_integer_conversions_check_the_declared_domain_and_target_width {
     var target = TargetSpec.host_x86_64_linux();
     target.pointer_bits = 32u8;
-    var fc = Fcu<>.new(target);
+    var fc = Fcu.new(target);
     let file =
         frontend(
             "const narrow: comptime fn(Integer) -> i8 = .comptime_integer_convert'builtin; "
@@ -160,7 +160,7 @@ test exact_integer_conversions_check_the_declared_domain_and_target_width {
 test checked_conversions_freeze_scalars_and_reject_invalid_ranges {
     var target = TargetSpec.host_x86_64_linux();
     target.pointer_bits = 32u8;
-    var fc = Fcu<>.new(target);
+    var fc = Fcu.new(target);
     let file =
         frontend(
             "const scalar: comptime fn(u32) -> ?char = .try_integer_convert'builtin; const signed: "
@@ -199,7 +199,7 @@ test checked_conversions_freeze_scalars_and_reject_invalid_ranges {
 test wrapping_intrinsics_use_the_observed_target_pointer_width {
     var target = TargetSpec.host_x86_64_linux();
     target.pointer_bits = 32u8;
-    var fc = Fcu<>.new(target);
+    var fc = Fcu.new(target);
     let file =
         frontend(
             "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { "
@@ -222,7 +222,7 @@ test wrapping_intrinsics_use_the_observed_target_pointer_width {
 }
 
 test centralized_field_bindings_query_nominal_shapes_through_the_vm {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Data { value:u16, } enum Tag { first, second(u64), } pure comptime fn "
@@ -255,7 +255,7 @@ test centralized_field_bindings_query_nominal_shapes_through_the_vm {
 test generic_calls_keep_distinct_arguments_on_reused_bytecode {
     var target = TargetSpec.host_x86_64_linux();
     target.pointer_bits = 32u8;
-    var fc = Fcu<>.new(target);
+    var fc = Fcu.new(target);
     let file =
         frontend(
             "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { "
@@ -295,7 +295,7 @@ test generic_calls_keep_distinct_arguments_on_reused_bytecode {
 }
 
 test field_offsets_resolve_symbols_before_reading_target_layouts {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Packet { lead:u8, payload:u64, tail:u8, } const pos:usize = "
@@ -364,7 +364,7 @@ test contract_folding_preserves_type_predicates_until_instantiation {
 }
 
 test runtime_body_folds_closed_calls_and_retains_open_layout_queries {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "fn width(comptime T:Type) -> usize { Type.align_of(T) + Type.size_of(u8) }",
@@ -381,7 +381,7 @@ test runtime_body_folds_closed_calls_and_retains_open_layout_queries {
     std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.comptime_value));
 
     -- Evaluate just the retained query, never the runtime function.
-    var unit = unit_elab.UnitElab<>.new(body.owner);
+    var unit = unit_elab.UnitElab.new(body.owner);
     var events = Vec<host.Event>.new();
     let types = [TermId.ty_u8, TermId.ty_u32];
     for k in 0usize..body.expr_count() {
@@ -416,7 +416,7 @@ test open_comptime_arguments_do_not_hide_runtime_reads {
 }
 
 test flat_wire_preserves_wide_scalar_bits_and_rejects_incompatible_domains {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir = frontend("pub const answer = 42u32;", fc.ref.strings);
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
     let bytes = [3u8, 42u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];

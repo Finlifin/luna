@@ -345,7 +345,7 @@ fn static_string_key_dispatch_ir_native_and_fallback() {
 
 const DIGIT_CHUNK_SRC: &str = r#"
 pub fn parse_u64_wrap_ptr(s: str) -> Tuple<u64, usize> {
-    let start = s.ptr();
+    let start = unsafe { s.ptr() };
     var p = start;
     let e = unsafe { start.padding_add(s.len()) };
     var acc: u64 = 0u64;
@@ -361,7 +361,7 @@ pub fn parse_u64_wrap_ptr(s: str) -> Tuple<u64, usize> {
 }
 
 pub fn parse_u64_checked_idx(s: str, limit: u64) -> Tuple<u64, bool> {
-    let base = s.ptr();
+    let base = unsafe { s.ptr() };
     let len = s.len();
     var i: usize = 0usize;
     var acc: u64 = 0u64;
@@ -381,7 +381,7 @@ pub fn parse_u64_checked_idx(s: str, limit: u64) -> Tuple<u64, bool> {
 }
 
 pub fn parse_u128_checked_idx(s: str, limit: u128) -> Tuple<u128, bool> {
-    let base = s.ptr();
+    let base = unsafe { s.ptr() };
     let len = s.len();
     var i: usize = 0usize;
     var acc: u128 = 0u128;

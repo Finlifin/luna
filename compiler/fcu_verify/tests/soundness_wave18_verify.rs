@@ -126,17 +126,35 @@ fn issue_0182_writable_static_reads_rejected_in_pure_fn_while_const_passes() {
         .pool
         .intern_term(ThreadId::MAIN, &TermKey::Pointer(TermId::I32));
 
-    // `static G: i32 = 10;` (`executor.rs:807` publishes `is_mut: false`, non-`ANY_TYPE` `init`).
+    // `static var G: i32 = 10;` (DR-0016 mutable static: `IS_MUTABLE_STATIC` + `is_mut: true`).
     let static_g = alloc_decl(
         &fcu,
         DeclKind::Static,
         "G",
         ContractBoundary::Private,
-        DeclFlags::empty(),
+        DeclFlags::IS_MUTABLE_STATIC,
     );
     let val_10 = TermId::I32;
     fcu.decls.statics.publish(
         static_g.0,
+        StaticData {
+            ty: TermId::I32,
+            init: val_10,
+            is_mut: true,
+            volatile: false,
+        },
+    );
+
+    // `static IMM: i32 = 10;` (DR-0016 pure immutable static: `!is_mut`, `!volatile`, pure `i32`).
+    let static_imm = alloc_decl(
+        &fcu,
+        DeclKind::Static,
+        "IMM",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    fcu.decls.statics.publish(
+        static_imm.0,
         StaticData {
             ty: TermId::I32,
             init: val_10,
@@ -351,4 +369,56 @@ fn issue_0182_writable_static_reads_rejected_in_pure_fn_while_const_passes() {
         "MemoryRootKind::Constant read must achieve >= P4"
     );
     assert!(diag_codes(&fcu, read_rodata).is_empty());
+
+    // ── Positive 3: `pure fn read_imm_pure() -> i32 { IMM }` (DR-0016 immutable static) -> P5 ─
+    let read_imm_pure = alloc_decl(
+        &fcu,
+        DeclKind::Function,
+        "read_imm_pure",
+        ContractBoundary::Private,
+        DeclFlags::IS_PURE,
+    );
+    publish_fn_sig(&fcu, read_imm_pure, &[], TermId::I32, DeclAttrBits::empty());
+    {
+        let mut b = new_builder(read_imm_pure, BodyBoundary::Private);
+        b.header.flags |= BodyFlags::PURE;
+        let addr = b.emit_static_address(static_imm, tr(ptr_i32), SPAN);
+        let val = b.emit_read_ptr(addr, tr(TermId::I32), SPAN);
+        publish_body(&fcu, read_imm_pure, b.finish(val));
+    }
+    let read_imm_sid = {
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        verify_unit(&mut pt, VerifyKey::Decl(read_imm_pure), &provider)
+            .expect("Positive 3 (`pure fn` reading pure immutable `static IMM`) MUST pass")
+    };
+    assert_eq!(
+        fcu.summaries.get(read_imm_sid).unwrap().purity_tier_enum(),
+        PurityTier::P5
+    );
+
+    // ── Vector 5: writing immutable `static IMM` MUST fail E7305 ──────────────
+    let write_imm = alloc_decl(
+        &fcu,
+        DeclKind::Function,
+        "write_imm",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    publish_fn_sig(&fcu, write_imm, &[], TermId::VOID, DeclAttrBits::empty());
+    {
+        let mut b = new_builder(write_imm, BodyBoundary::Private);
+        let addr = b.emit_static_address(static_imm, tr(ptr_i32), SPAN);
+        let v = b.emit_lit_i64(42, tr(TermId::I32), SPAN);
+        let st = b.emit_write_ptr(addr, v, tr(TermId::VOID), SPAN);
+        publish_body(&fcu, write_imm, b.finish(st));
+    }
+    {
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let _ = verify_unit(&mut pt, VerifyKey::Decl(write_imm), &provider);
+    }
+    assert!(
+        diag_codes(&fcu, write_imm).contains(&diag_code::LOCAL_REACHABILITY_VIOLATION),
+        "Vector 5 (mutating immutable `static IMM`) MUST fail E7305, got: {:?}",
+        diag_codes(&fcu, write_imm)
+    );
 }

@@ -1,4 +1,4 @@
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 fn changed(value: Byte) -> result: Byte
 where
@@ -207,7 +207,7 @@ where
     flag
 }
 
-comptime fn Selected(flag: bool) -> result: .Type'builtin
+comptime fn Selected(flag: bool) -> result: Type
 where
     requires flag,
     ensures flag == flag'old,

@@ -1,0 +1,123 @@
+{-
+    `luna_egraph` — 唯一中端 `FlowIR` 的双档内嵌等式饱和引擎显式导出入口（严禁 `pub use m.*;`）：
+    - `-O1` 无环仅追加 `ægraph` + 单遍 Elaborator；
+    - `max-opt` 有界 `egglog` + `Slotted E-Graphs` + OOPSLA '26 `Statewalk DP` 提取；
+    - SMT `ProofCert`（Tier 0/1/2）与规则包加载器；
+    - Lisp 风格 S-expression `Display` 适配器。
+-}
+pub use aegraph.{
+    AeElaboratedPlan,
+    AeGraph,
+    AeNodeHotRow,
+    AeSubOp,
+    DEFAULT_AE_MAX_NODES,
+    MAX_REWRITES_PER_NODE,
+    REMAT_COST_THRESHOLD,
+    bit_width_of_ty,
+    cont_low_mask_len,
+    is_signed_int_ty,
+    pow2_shift_u64,
+    small_const_mul_decomp,
+    type_all_ones_mask,
+}
+pub use display.{
+    AeGraphDisplay,
+    EGraphDisplay,
+    ProofCertDisplay,
+    dump_aegraph,
+    dump_slotted_egraph,
+    write_aegraph_sexpr,
+    write_slotted_egraph_sexpr,
+}
+pub use egglog.{
+    BitRangeFact,
+    EgglogRelDb,
+    PatternDomainFact,
+    PurityFact,
+    SaturationBudget,
+    SaturationReport,
+    SeparatedFact,
+    try_run_bounded_saturation,
+}
+pub use errors.{EGraphErr, RulePkgErr}
+pub use flow_bridge.{
+    FlowRewriteStats,
+    ae_subop_to_flow_aux,
+    apply_aegraph_to_flow,
+    apply_statewalk_extraction_to_flow,
+    flow_subop_from_aux,
+    try_apply_aegraph_to_flow,
+    try_apply_statewalk_extraction_to_flow,
+}
+pub use ids.{AeNodeId, EClassId, ENodeId, SlotId}
+pub use magic_div.{
+    MagicI32,
+    MagicI64,
+    MagicU32,
+    MagicU64,
+    compute_magic_i32,
+    compute_magic_i64,
+    compute_magic_u32,
+    compute_magic_u64,
+    eval_magic_i32,
+    eval_magic_i64,
+    eval_magic_u32,
+    eval_magic_u64,
+    mulhi_i32,
+    mulhi_i64,
+    mulhi_u32,
+    mulhi_u64,
+    verify_magic_i32_edges,
+    verify_magic_i64_edges,
+    verify_magic_u32_edges,
+    verify_magic_u64_edges,
+}
+pub use proof_cert.{ProofCert, SmtSolverKind, export_rule_smtlib2, verify_bv8_predicate_rule}
+pub use rule_loader.{
+    DeclarativeRule,
+    RulePackageDescriptor,
+    RulePool,
+    SandboxRunTelemetry,
+    features_supported,
+    verify_sandbox_telemetry,
+}
+pub use slotted.{
+    AppliedId,
+    EClassRow,
+    EGraphMark,
+    EGraphTx,
+    ENodeRow,
+    MAX_INLINE_SLOTS,
+    SLOT_UNMAPPED,
+    SlottedEGraph,
+    SmallSlotMap,
+    UfUndoEntry,
+}
+pub use statewalk_dp.{
+    EXTRACT_INF,
+    ExtractionPlan,
+    MAX_STATEWALK_WIDTH,
+    MicroArchCost,
+    StatewalkExtractorConfig,
+    default_microarch_cost,
+    try_extract_reference_fallback,
+    try_extract_statewalk_dp,
+    try_extract_statewalk_dp_multi,
+    verify_effectful_extraction,
+    verify_effectful_extraction_multi,
+}
+pub use superopt_rules.{
+    PHASE1_RULE_BMI1_ANDN,
+    PHASE1_RULE_BMI1_BEXTR,
+    PHASE1_RULE_BMI1_BLSR,
+    PHASE1_RULE_JSON_STOP_LUT,
+    PHASE1_RULE_POW2_REM_MASK,
+    PHASE1_RULE_REDUNDANT_MASK,
+    PHASE1_RULE_UTF8_ASCII_MSB,
+    PHASE1_RULE_UTF8_CONT_CMP,
+    build_phase1_certified_rule_pool,
+    phase1_rule_label,
+    try_build_phase1_certified_rule_pool,
+}
+
+use tests;

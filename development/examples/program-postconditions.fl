@@ -1,4 +1,4 @@
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 fn identity(value: Byte) -> result: Byte
 where
@@ -93,7 +93,7 @@ where
     101
 }
 
-comptime fn Selected(flag: bool) -> result: .Type'builtin
+comptime fn Selected(flag: bool) -> result: Type
 where
     requires flag,
     ensures flag,
@@ -143,7 +143,7 @@ where
     value
 }
 
-comptime fn integer() -> result: .Integer'builtin
+comptime fn integer() -> result: Integer
 where
     ensures result == 7,
 {

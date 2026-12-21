@@ -1,7 +1,7 @@
 # Issue 0155: Captured `builtin.Continuation` Silently Escapes With Dangling Stack Pointer to Outer `var` Local — Stack Use-After-Free & Stack Corruption (`O0=99 | O2=42`)
 
 - **Severity**: **Sev-0** (Safe escaping `builtin.Continuation` holds dangling pointer to dead stack frame; resuming reads clobbered stack memory and writes into caller's active stack frame!)
-- **Status**: `Open` (reproduced on `sound/fixes@32e18f04` / `luna-s1-w8`, `--sysroot library-s1-w8`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@32e18f04` / `luna-s1-w8`, `--sysroot library-s1-w8`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:1798-1805, 5920-5990` (`effect_comp_dep_sets` only records pointer/view `ViewDep`s inside a `Capturing` `EffectHandle` computation, omitting outer `var` / stack locals captured by stack pointer via direct `ExprView::Local` reads or `ExprView::Assign` mutations!)
   - `compiler/fcu_iir/src/lower.rs` (`Capturing` `EffectHandle` computation closure captures outer `var` locals by stack pointer `&local` pointing into the enclosing function's stack frame!)

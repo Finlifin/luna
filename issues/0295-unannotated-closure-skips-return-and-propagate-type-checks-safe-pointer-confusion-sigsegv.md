@@ -1,7 +1,7 @@
 # Issue 0295: Unannotated Closure Leaves `expected_return_ty = None`, Bypassing All `return`/`?`/`!` Type Checks — 100%-Safe Pointer Type Confusion `SIGSEGV` (`O0=139`, `O2=0`) & LLVM Verifier Crash
 
 - **Severity**: **Sev-0** (6-line 100%-safe arbitrary pointer `transmute<*T, *U>` causing `SIGSEGV` at `-O0` and `-O0`/`-O2` UB divergence `139` vs `0`; plus `luna check` false-accept followed by LLVM verifier ICE on `?` and `!` propagation inside unannotated closures)
-- **Status**: `Open` (reproduced on `luna-s1-astra2` / `dev@f5b1ca64`, `--sysroot library-s1-astra2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: `Open` (reproduced on `luna-s1-astra2` / `dev@f5b1ca64`, `--sysroot library-s1-astra2`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:19831-19937` (`elaborate_closure_expr` sets `elab.expected_return_ty = ret_exp` where `ret_exp` is `None` for unannotated closures, then adopts `body_ty.core` as the closure's return type without unifying with any `return`/`?`/`!` exit inside the body!)
   - `compiler/fcu_elab/src/exprs.rs:2295-2327` (`OwnedExprKind::Return` only checks `unify_expected` inside `if let Some(exp) = ret_exp`)

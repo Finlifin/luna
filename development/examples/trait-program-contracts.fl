@@ -1,4 +1,4 @@
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 trait Step {
     fn next(value: Byte) -> result: Byte
@@ -163,7 +163,7 @@ comptime fn run() -> Byte {
     Counter.as(CtStep).next(41)
 }
 
-comptime fn Selected(flag: bool) -> .Type'builtin {
+comptime fn Selected(flag: bool) -> Type {
     let value = Counter.as(CtStep).next(1);
     if value == 2 { Byte } else { bool }
 }

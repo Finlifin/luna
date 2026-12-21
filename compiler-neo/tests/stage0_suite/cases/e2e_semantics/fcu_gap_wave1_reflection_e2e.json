@@ -1,0 +1,281 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave1_reflection_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave1_reflection_e2e::type_id_generic_instantiation_and_stable_since_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse attrs.layout;\nuse attrs.version;\nuse builtin.{Type, u8, u32, u64, u128};\nuse meta;\n\npub struct Pair\nwhere\n    T: Type,\n{\n    tag: u32,\n    value: T,\n}\n\npub enum Either\nwhere\n    T: Type,\n{\n    left(u32),\n    right(T),\n}\n\n^layout.base_type(u8)\n^layout.width(8)\n^layout.discrete_tag\npub enum OpcodeA {\n    nop = 0x00,\n    halt = 0x01,\n}\n\n^layout.base_type(u8)\n^layout.width(8)\n^layout.discrete_tag\npub enum OpcodeB {\n    nop = 0x00,\n    halt = 0xFF,\n}\n\n^version.stable_since(\"1.0.0\")\npub struct Versioned {\n    x: u32,\n}\n\nconst ID_PAIR_U32: u128 = meta.type_id(Pair<u32>);\nconst ID_PAIR_U64: u128 = meta.type_id(Pair<u64>);\nconst ID_EITHER_U32: u128 = meta.type_id(Either<u32>);\nconst ID_EITHER_U64: u128 = meta.type_id(Either<u64>);\nconst ID_OP_A: u128 = meta.type_id(OpcodeA);\nconst ID_OP_B: u128 = meta.type_id(OpcodeB);\nconst ID_VER: u128 = meta.type_id(Versioned);\n\npub fn main() -> i32 {\n    if ID_PAIR_U32 == 0u128 { return 1i32; }\n    if ID_PAIR_U64 == 0u128 { return 2i32; }\n    if ID_PAIR_U32 == ID_PAIR_U64 { return 3i32; }\n    if ID_EITHER_U32 == 0u128 { return 4i32; }\n    if ID_EITHER_U64 == 0u128 { return 5i32; }\n    if ID_EITHER_U32 == ID_EITHER_U64 { return 6i32; }\n    if ID_OP_A == 0u128 or ID_OP_B == 0u128 or ID_OP_A == ID_OP_B { return 7i32; }\n    if ID_VER == 0u128 { return 8i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_reflection_e2e::type_id_invalid_stable_since_rejected_e2e",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse attrs.version;\nuse builtin.{u32, u128};\nuse meta;\n\n^version.stable_since(\"not-a-semver\")\npub struct BrokenVersion {\n    x: u32,\n}\n\nconst BAD_ID: u128 = meta.type_id(BrokenVersion);\n\npub fn main() -> i32 {\n    if BAD_ID == 0u128 { 1i32 } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "invalid-stable-since"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of(invalid-stable-since, SemVer)]"
+    },
+    {
+      "id": "fcu_gap_wave1_reflection_e2e::reflection_seven_ops_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse builtin.{Integer, Symbol, Type, bool, i32, i64, u32};\nuse meta;\n\npub struct Widget {\n    ^{ role: .primary }\n    id: u32,\n    active: bool,\n}\n\npub enum Event {\n    ping,\n    ^{ priority: 5 }\n    message(u32, bool),\n}\n\ntypealias CtFn = comptime fn(u32) -> bool;\ntypealias UnsafeFn = unsafe fn(u32) -> i32;\ntypealias PlainFn = fn(u32, bool) -> i64;\n\npure comptime fn verify_reflection() -> bool {\n    let s_spans = meta.struct_field_spans(Widget);\n    if s_spans.len() != 2 { return false; }\n\n    let s_attrs = meta.struct_field_attributes(Widget);\n    if s_attrs.len() != 2 { return false; }\n    let f0_role = s_attrs[0].get(.role, Symbol) match {\n        s? => s == .primary,\n        null => false,\n    };\n    if not f0_role { return false; }\n\n    let sample_rec = { x: 1u32, y: true };\n    let r_spans = meta.record_field_spans(sample_rec'type);\n    if r_spans.len() != 2 { return false; }\n\n    let ev_spans = meta.enum_variant_spans(Event);\n    if ev_spans.len() != 2 { return false; }\n\n    let ev_attrs = meta.enum_variant_attributes(Event);\n    if ev_attrs.len() != 2 { return false; }\n    let v1_prio = ev_attrs[1].get(.priority, Integer) match {\n        p? => p == 5,\n        null => false,\n    };\n    if not v1_prio { return false; }\n\n    let evf_spans = meta.enum_variant_field_spans(Event);\n    if evf_spans.len() != 2 { return false; }\n    if evf_spans[0].len() != 0 or evf_spans[1].len() != 2 { return false; }\n\n    let ct_ref = meta.reflect_callable(CtFn);\n    if not ct_ref.is_comptime() or ct_ref.is_unsafe() { return false; }\n\n    let u_ref = meta.reflect_callable(UnsafeFn);\n    if u_ref.is_comptime() or not u_ref.is_unsafe() { return false; }\n\n    let p_obj = meta.reflect_callable_object(PlainFn);\n    let is_call = p_obj.get(.is_callable, bool) match {\n        b? => b,\n        null => false,\n    };\n    let ret_ok = p_obj.get(.return_type, Type) match {\n        t? => t == i64,\n        null => false,\n    };\n    let abi_ok = p_obj.get(.abi, Symbol) match {\n        a? => a == .flurry,\n        null => false,\n    };\n    is_call and ret_ok and abi_ok\n}\n\nconst OK: bool = verify_reflection();\n\npub fn main() -> i32 {\n    if OK { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_reflection_e2e::cmtt_single_hole_rule_rejects_dual_branch_holes_and_accepts_single_branch_hole::cmtt_single_branch_hole_pos",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nquote fn q1() -> i32 { 40i32 }\n\npure comptime fn one_hole_if(c: < |- i32 >) -> < flag: bool |- i32 > {\n    '(if flag { ~<c> } else { 1i32 })\n}\n\npure comptime fn one_hole_match() -> < k: i32 |- i32 > {\n    '(k match {\n        0i32 => q1(),\n        _ => 2i32,\n    })\n}\n\npub fn main() -> i32 {\n    const c_if = one_hole_if('(42i32));\n    const c_match = one_hole_match();\n    let t_flag = true;\n    let f_flag = false;\n    let k0 = 0i32;\n    let k9 = 9i32;\n    let a = ~[flag = t_flag]<c_if>;\n    let b = ~[flag = f_flag]<c_if>;\n    let c = ~[k = k0]<c_match>;\n    let d = ~[k = k9]<c_match>;\n    if a == 42i32 and b == 1i32 and c == 40i32 and d == 2i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_reflection_e2e::cmtt_single_hole_rule_rejects_dual_branch_holes_and_accepts_single_branch_hole::cmtt_dual_hole_if_branches",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nquote fn q1() -> i32 { 10i32 }\nquote fn q2() -> i32 { 20i32 }\n\npure comptime fn two_branch_holes() -> < flag: bool |- i32 > {\n    '(if flag { q1() } else { q2() })\n}\n\npub fn main() -> i32 {\n    const c = two_branch_holes();\n    let flag = true;\n    ~[flag = flag]<c>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2401"
+        ],
+        "diag_substrings": [
+          "at most one"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_reflection_e2e::cmtt_single_hole_rule_rejects_dual_branch_holes_and_accepts_single_branch_hole::cmtt_dual_hole_match_arms",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nquote fn q1() -> i32 { 10i32 }\nquote fn q2() -> i32 { 20i32 }\n\npure comptime fn two_match_holes() -> < k: i32 |- i32 > {\n    '(k match {\n        0i32 => q1(),\n        _ => q2(),\n    })\n}\n\npub fn main() -> i32 {\n    const c = two_match_holes();\n    let k = 0i32;\n    ~[k = k]<c>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2401"
+        ],
+        "diag_substrings": [
+          "at most one"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_reflection_e2e::cmtt_single_hole_rule_rejects_dual_branch_holes_and_accepts_single_branch_hole::cmtt_dual_hole_mixed_branches",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nquote fn q1() -> i32 { 10i32 }\n\npure comptime fn mixed_branch_holes(x: < |- i32 >) -> < flag: bool |- i32 > {\n    '(if flag { q1() } else { ~<x> })\n}\n\npub fn main() -> i32 {\n    const c = mixed_branch_holes('(20i32));\n    let flag = false;\n    ~[flag = flag]<c>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2401"
+        ],
+        "diag_substrings": [
+          "at most one"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_reflection_e2e::type_id_cross_package_order_and_version_pinning_e2e::app_a",
+      "mode": "build_run",
+      "files": {
+        "dep_model/package.fl": "pub const PACKAGE = {\n    namespace: \"test.reflection\",\n    name: \"dep_model\",\n    version: \"1.0.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
+        "dep_model/src/lib.fl": "\nuse attrs.version;\nuse builtin.u32;\n\npub struct Unpinned {\n    value: u32,\n}\n\n^version.stable_since(\"1.0.0\")\npub struct Pinned {\n    value: u32,\n}\n",
+        "dep_extra/package.fl": "pub const PACKAGE = {\n    namespace: \"test.reflection\",\n    name: \"dep_extra\",\n    version: \"0.5.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
+        "dep_extra/src/lib.fl": "\nuse builtin.u64;\n\npub struct ExtraSpacer {\n    pad: u64,\n}\n",
+        "app_a/package.fl": "pub const PACKAGE = {\n    namespace: \"test.reflection\",\n    name: \"app_a\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n        dep_model: {\n            namespace: \"test.reflection\",\n            version: \">=1.0.0\",\n            path: \"../dep_model\",\n        },\n    },\n}\n",
+        "app_a/src/main.fl": "\nuse std.prelude.*;\nuse builtin.u128;\nuse meta;\nuse dep_model.{Pinned, Unpinned};\n\nconst ID_UNPINNED: u128 = meta.type_id(Unpinned);\nconst ID_PINNED: u128 = meta.type_id(Pinned);\n\npub fn main() -> i32 {\n    println(\"{} {}\", ID_UNPINNED, ID_PINNED)! { _ => builtin.control.runtime_abort() };\n    0i32\n}\n",
+        "app_b/package.fl": "pub const PACKAGE = {\n    namespace: \"test.reflection\",\n    name: \"app_b\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n        dep_extra: {\n            namespace: \"test.reflection\",\n            version: \">=0.5.0\",\n            path: \"../dep_extra\",\n        },\n        dep_model: {\n            namespace: \"test.reflection\",\n            version: \">=1.0.0\",\n            path: \"../dep_model\",\n        },\n    },\n}\n",
+        "app_b/src/main.fl": "\nuse std.prelude.*;\nuse builtin.u128;\nuse meta;\nuse dep_extra.ExtraSpacer;\nuse dep_model.{Pinned, Unpinned};\n\nconst ID_SPACER: u128 = meta.type_id(ExtraSpacer);\nconst ID_UNPINNED: u128 = meta.type_id(Unpinned);\nconst ID_PINNED: u128 = meta.type_id(Pinned);\n\npub fn main() -> i32 {\n    if ID_SPACER == 0u128 { return 1i32; }\n    println(\"{} {}\", ID_UNPINNED, ID_PINNED)! { _ => builtin.control.runtime_abort() };\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "app_a/src/main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Cross-package TypeId determinism (app_a) and ^version.stable_since version pinning."
+    },
+    {
+      "id": "fcu_gap_wave1_reflection_e2e::type_id_cross_package_order_and_version_pinning_e2e::app_b",
+      "mode": "build_run",
+      "files": {
+        "dep_model/package.fl": "pub const PACKAGE = {\n    namespace: \"test.reflection\",\n    name: \"dep_model\",\n    version: \"1.0.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
+        "dep_model/src/lib.fl": "\nuse attrs.version;\nuse builtin.u32;\n\npub struct Unpinned {\n    value: u32,\n}\n\n^version.stable_since(\"1.0.0\")\npub struct Pinned {\n    value: u32,\n}\n",
+        "dep_extra/package.fl": "pub const PACKAGE = {\n    namespace: \"test.reflection\",\n    name: \"dep_extra\",\n    version: \"0.5.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
+        "dep_extra/src/lib.fl": "\nuse builtin.u64;\n\npub struct ExtraSpacer {\n    pad: u64,\n}\n",
+        "app_a/package.fl": "pub const PACKAGE = {\n    namespace: \"test.reflection\",\n    name: \"app_a\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n        dep_model: {\n            namespace: \"test.reflection\",\n            version: \">=1.0.0\",\n            path: \"../dep_model\",\n        },\n    },\n}\n",
+        "app_a/src/main.fl": "\nuse std.prelude.*;\nuse builtin.u128;\nuse meta;\nuse dep_model.{Pinned, Unpinned};\n\nconst ID_UNPINNED: u128 = meta.type_id(Unpinned);\nconst ID_PINNED: u128 = meta.type_id(Pinned);\n\npub fn main() -> i32 {\n    println(\"{} {}\", ID_UNPINNED, ID_PINNED)! { _ => builtin.control.runtime_abort() };\n    0i32\n}\n",
+        "app_b/package.fl": "pub const PACKAGE = {\n    namespace: \"test.reflection\",\n    name: \"app_b\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n        dep_extra: {\n            namespace: \"test.reflection\",\n            version: \">=0.5.0\",\n            path: \"../dep_extra\",\n        },\n        dep_model: {\n            namespace: \"test.reflection\",\n            version: \">=1.0.0\",\n            path: \"../dep_model\",\n        },\n    },\n}\n",
+        "app_b/src/main.fl": "\nuse std.prelude.*;\nuse builtin.u128;\nuse meta;\nuse dep_extra.ExtraSpacer;\nuse dep_model.{Pinned, Unpinned};\n\nconst ID_SPACER: u128 = meta.type_id(ExtraSpacer);\nconst ID_UNPINNED: u128 = meta.type_id(Unpinned);\nconst ID_PINNED: u128 = meta.type_id(Pinned);\n\npub fn main() -> i32 {\n    if ID_SPACER == 0u128 { return 1i32; }\n    println(\"{} {}\", ID_UNPINNED, ID_PINNED)! { _ => builtin.control.runtime_abort() };\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "app_b/src/main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Cross-package TypeId determinism (app_b with dep_extra first) matches app_a."
+    }
+  ]
+}

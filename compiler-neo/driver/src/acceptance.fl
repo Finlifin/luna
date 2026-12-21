@@ -3,10 +3,10 @@ use requests.{DriverCommand, SemanticRequest, SessionOptions}
 use std.path.join_paths;
 use std.prelude.*;
 
-fn exercise(threads: u16, dir: str) -> String<> {
+fn exercise(threads: u16, dir: str) -> String {
     var opts = SessionOptions.default_options();
     opts.jobs = threads;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
     var req = SemanticRequest { path: "compiler-neo/driver/fixtures/semantic/dispatch.fl", cache_dir: dir }
     for _ in 0usize..2usize {
         let checked = engine.execute_semantic(.check_cmd, req).unwrap();
@@ -17,7 +17,7 @@ fn exercise(threads: u16, dir: str) -> String<> {
     let answer = engine.execute_semantic(.comptime_cmd, req).unwrap();
     std.panic.assert_eq(answer.exit_code, 0i32);
     std.panic.assert_eq(answer.payload.as_str(), "42\n");
-    var text = String<>.new();
+    var text = String.new();
     let names = ["relay", "run", "use_lambda", "answer", "check_match", "forward", "specialize", "spliced"];
     for i in 0usize..names.as_slice().len() {
         req.entry = names[i].*;
@@ -60,7 +60,7 @@ test semantic_schedule_is_reproducible_across_dispatch_and_cache {
 }
 
 test evaluate_initializer_dependencies_and_reject_cycles {
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let path = std.fmt.format("/tmp/luna-neo-initializers-{}.fl", std.process.id());
     std
         .fs
@@ -85,7 +85,7 @@ test evaluate_initializer_dependencies_and_reject_cycles {
 }
 
 test receiver_move_is_checked_before_arguments {
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let bad = engine.execute(.check_cmd, "compiler-neo/driver/fixtures/wave4/receiver_move.fl").unwrap();
     std.panic.assert_eq(bad.exit_code, 1i32);
     std.panic.assert_eq(bad.diagnostics[0usize].code.*.number, 7402u16);
@@ -96,16 +96,16 @@ test receiver_move_is_checked_before_arguments {
 
 const PIPELINE: str = "compiler-neo/driver/fixtures/wave4/pipeline.fl";
 
-fn dump_instances(threads: u16, entry: str, level: u8) -> String<> {
+fn dump_instances(threads: u16, entry: str, level: u8) -> String {
     var opts = SessionOptions.default_options();
     opts.jobs = threads;
     opts.opt_level = level;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
     let req = SemanticRequest { path: PIPELINE, entry: entry }
     let dump = engine.execute_semantic(.dump_cmd(.iir), req).unwrap();
     std.panic.assert_eq(dump.exit_code, 0i32);
     std.panic.assert(dump.diagnostics.is_empty());
-    String<>.from_str(dump.payload.as_str())
+    String.from_str(dump.payload.as_str())
 }
 
 test verified_codegen_is_demand_driven_and_stable_across_workers {
@@ -148,7 +148,7 @@ test an_immediate_request_reaches_the_iir_inliner {
     for level in 0u8..4u8 {
         var opts = SessionOptions.default_options();
         opts.opt_level = level;
-        var engine = DriverEngine<>.new(opts);
+        var engine = DriverEngine.new(opts);
         let dump =
             engine.execute(.dump_cmd(.iir), "compiler-neo/driver/fixtures/wave4/handler.fl").unwrap();
         std.panic.assert_eq(dump.exit_code, 0i32);
@@ -165,7 +165,7 @@ test mounted_certificate_matches_cold_cleanup_and_scalar_facts {
     let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
     let dir = std.fmt.format("/tmp/luna-neo-certificate-{}-{}", std.process.id(), stamp);
     let cache_request = SemanticRequest { path: PIPELINE, cache_dir: dir.as_str() }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let check = engine.execute_semantic(.check_cmd, cache_request).unwrap();
     std.panic.assert_eq(check.exit_code, 0i32);
     let cold =
@@ -201,15 +201,15 @@ test mounted_certificate_matches_cold_cleanup_and_scalar_facts {
 }
 
 fn cache_key(req: SemanticRequest) -> luna_base.Digest256 {
-    var sources = source_map.SourceMap<>.new();
-    var strings = luna_base.StringPool<>.new();
+    var sources = source_map.SourceMap.new();
+    var strings = luna_base.StringPool.new();
     let project =
         project.read_project(req, SessionOptions.default_options(), sources.ref, strings.ref).unwrap();
     project.key
 }
 
 test quote_arguments_are_partitioned_at_each_actual_call {
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let dump = engine.execute(.dump_cmd(.iir), "compiler-neo/driver/fixtures/wave4/alias.fl").unwrap();
     std.panic.assert_eq(dump.exit_code, 0i32);
     let text = dump.payload.as_str();

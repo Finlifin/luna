@@ -1,0 +1,25 @@
+{-
+    `luna_flow_ir`: The sole mid-end IR of `compiler-neo`.
+    Flat SoA RVSDG + HO-DOSL disjoint linear state chains + PLDI '26 Nesting Tree +
+    cross-CGU InlineSummary splicing + SPL-PCSP O(n) liveness & LOSPRE +
+    MimIR-style typed dialects + Exo 2 quote-bound Cursor scheduling + Lisp S-expr Display.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_flow_ir",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Sole mid-end RVSDG FlowIR, HO-DOSL state splitting, NestingTree, "
+        ++ "SPL-PCSP/LOSPRE, cross-CGU inlining, MimIR dialects, and Exo 2 Cursor API",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_pool: { path: "../pool" },
+        luna_body_ir: { path: "../body_ir" },
+        luna_fcu: { path: "../fcu" },
+        luna_iir: { path: "../iir" },
+        soa_kit: { path: "../../packages/soa_kit" },
+        index_vec: { path: "../../packages/index_vec" },
+        crypto_hash: { path: "../../packages/crypto_hash" },
+    },
+}

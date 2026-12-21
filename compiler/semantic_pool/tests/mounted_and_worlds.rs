@@ -823,3 +823,116 @@ fn inference_arena_checkpoint_rollback_and_freeze_barrier() {
 
     bump.reset();
 }
+
+#[test]
+fn issue_0207_i686_linux_scalar_and_struct_alignment() {
+    let pool = SemanticPool::new();
+    let tid = ThreadId::MAIN;
+
+    let pair_u64_decl = DeclId(900);
+    let pair_f64_decl = DeclId(901);
+    let s_tag = pool.intern_sym(tid, "tag");
+    let s_val = pool.intern_sym(tid, "val");
+    let pair_u64_ty = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: pair_u64_decl,
+            args: &[],
+        },
+    );
+    let pair_f64_ty = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: pair_f64_decl,
+            args: &[],
+        },
+    );
+
+    let make_world = |target: TargetData| MockWorld {
+        pool: &pool,
+        target: Some(target),
+        nf_roles: FxHashMap::default(),
+        nominal_kinds: FxHashMap::from_iter([
+            (pair_u64_decl, NominalKind::Struct),
+            (pair_f64_decl, NominalKind::Struct),
+        ]),
+        nominal_layouts: FxHashMap::from_iter([
+            (
+                pair_u64_ty,
+                NominalLayoutIds::Struct(smallvec::smallvec![TermId::U8, TermId::U64]),
+            ),
+            (
+                pair_f64_ty,
+                NominalLayoutIds::Struct(smallvec::smallvec![TermId::U8, TermId::F64]),
+            ),
+        ]),
+        struct_infos: FxHashMap::default(),
+        field_indices: FxHashMap::from_iter([
+            ((pair_u64_ty, s_tag), 0),
+            ((pair_u64_ty, s_val), 1),
+            ((pair_f64_ty, s_tag), 0),
+            ((pair_f64_ty, s_val), 1),
+        ]),
+        packages: FxHashMap::default(),
+        paths: FxHashMap::default(),
+        global_digests: FxHashMap::default(),
+        drop_nominals: FxHashMap::default(),
+        option_case_types: rustc_hash::FxHashSet::default(),
+    };
+
+    let mut fuel = 10_000;
+
+    // System V i386 Linux: `i64`/`u64`/`f64` have 4-byte ABI alignment; `{ u8, u64 }` and
+    // `{ u8, f64 }` have size 12, align 4, field `val` offset 4.
+    let i686_target = TargetData::for_triple("i686-unknown-linux-gnu").unwrap();
+    assert_eq!(i686_target, TargetData::i686_linux());
+    let mut w_i686 = make_world(i686_target);
+    assert_eq!(
+        compute_layout(&mut w_i686, TermId::U64, &mut fuel).unwrap(),
+        TypeLayout { size: 8, align: 4 }
+    );
+    assert_eq!(
+        compute_layout(&mut w_i686, TermId::I64, &mut fuel).unwrap(),
+        TypeLayout { size: 8, align: 4 }
+    );
+    assert_eq!(
+        compute_layout(&mut w_i686, TermId::F64, &mut fuel).unwrap(),
+        TypeLayout { size: 8, align: 4 }
+    );
+    assert_eq!(
+        compute_layout(&mut w_i686, pair_u64_ty, &mut fuel).unwrap(),
+        TypeLayout { size: 12, align: 4 }
+    );
+    assert_eq!(
+        compute_field_offset(&mut w_i686, pair_u64_ty, s_val, &mut fuel).unwrap(),
+        4
+    );
+    assert_eq!(
+        compute_layout(&mut w_i686, pair_f64_ty, &mut fuel).unwrap(),
+        TypeLayout { size: 12, align: 4 }
+    );
+    assert_eq!(
+        compute_field_offset(&mut w_i686, pair_f64_ty, s_val, &mut fuel).unwrap(),
+        4
+    );
+
+    // x86_64 Linux & Win32 MSVC keep 8-byte ABI alignment for `i64`/`u64`/`f64`.
+    for triple in ["x86_64-unknown-linux-gnu", "i686-pc-windows-msvc"] {
+        let mut w = make_world(TargetData::for_triple(triple).unwrap());
+        assert_eq!(
+            compute_layout(&mut w, pair_u64_ty, &mut fuel).unwrap(),
+            TypeLayout { size: 16, align: 8 },
+            "triple {triple}"
+        );
+        assert_eq!(
+            compute_field_offset(&mut w, pair_u64_ty, s_val, &mut fuel).unwrap(),
+            8,
+            "triple {triple}"
+        );
+        assert_eq!(
+            compute_layout(&mut w, pair_f64_ty, &mut fuel).unwrap(),
+            TypeLayout { size: 16, align: 8 },
+            "triple {triple}"
+        );
+    }
+}

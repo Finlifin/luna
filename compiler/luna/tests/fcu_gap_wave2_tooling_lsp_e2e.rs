@@ -493,7 +493,13 @@ fn build_target_drives_both_comptime_build_target_and_llvm_target_triple() {
 
     let src = "\
 pub pure comptime fn selected_os() -> Symbol {
-    build.target.os
+    if build.target.is_os(.macos) {
+        .macos
+    } else if build.target.is_os(.windows) {
+        .windows
+    } else {
+        .linux
+    }
 }
 
 pub fn pick_by_target() -> i32 {

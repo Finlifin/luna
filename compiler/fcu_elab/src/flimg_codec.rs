@@ -665,6 +665,7 @@ impl<'a> TermFlimgEncoder<'a> {
                     self.push_node(TTAG_CONTEXTUAL_CLOSURE, off)
                 }
                 TermData::CodeExpr { context, result } => {
+                    let is_unsafe = self.fcu.pool.is_code_expr_unsafe(term);
                     let r = self.encode_term(result, depth + 1);
                     let mut pairs = Vec::with_capacity(context.len() * 2);
                     for (sym, cty) in context {
@@ -673,7 +674,8 @@ impl<'a> TermFlimgEncoder<'a> {
                     }
                     let off = self.builder.term_extra.len() as u32;
                     self.builder.term_extra.push(r);
-                    self.builder.term_extra.push((pairs.len() / 2) as u32);
+                    let len_word = ((pairs.len() / 2) as u32) | if is_unsafe { 1 << 31 } else { 0 };
+                    self.builder.term_extra.push(len_word);
                     self.builder.term_extra.extend_from_slice(&pairs);
                     self.push_node(TTAG_CODE_EXPR, off)
                 }
@@ -1441,7 +1443,9 @@ fn decode_flimg_term_table(
                         .get(extra[off] as usize)
                         .copied()
                         .unwrap_or(TermId::ANY_TYPE);
-                    let len = extra[off + 1] as usize;
+                    let len_word = extra[off + 1];
+                    let is_unsafe = (len_word & (1 << 31)) != 0;
+                    let len = (len_word & !(1 << 31)) as usize;
                     let mut context = Vec::with_capacity(len);
                     for j in 0..len {
                         let base = off + 2 + j * 2;
@@ -1455,13 +1459,7 @@ fn decode_flimg_term_table(
                             .unwrap_or(TermId::ANY_TYPE);
                         context.push((sym, cty));
                     }
-                    pool.intern_term(
-                        ThreadId::MAIN,
-                        &TermKey::CodeExpr {
-                            context: &context,
-                            result,
-                        },
-                    )
+                    pool.intern_code_expr(ThreadId::MAIN, &context, result, is_unsafe)
                 } else {
                     TermId::ANY_TYPE
                 }
@@ -2046,6 +2044,7 @@ struct RawNominalRec {
     variants: Vec<(u32, u8, Vec<(u32, u32)>)>,
     is_volatile: bool,
     volatile_fields: Vec<u32>,
+    field_aligns: Vec<u32>,
     field_flags: Vec<u8>,
 }
 
@@ -2267,6 +2266,7 @@ fn decode_semantic_meta_blob(
                 variants,
                 is_volatile: r.get_u8()? != 0,
                 volatile_fields: r.get_u32_vec()?,
+                field_aligns: r.get_u32_vec()?,
                 field_flags: r.get_u8_vec()?,
             })
         } else {
@@ -2930,6 +2930,13 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
                     .copied()
                     .unwrap_or(ExtraSlice::EMPTY);
                 meta_blob.put_raw_u32_slice(&fcu.pool, vfields);
+                let faligns = fcu
+                    .decls
+                    .nominal_field_aligns
+                    .get(decl.0)
+                    .copied()
+                    .unwrap_or(ExtraSlice::EMPTY);
+                meta_blob.put_raw_u32_slice(&fcu.pool, faligns);
                 let fflags = fcu.decls.nominal_field_flags_slice(decl).unwrap_or(&[]);
                 meta_blob.put_u32(fflags.len() as u32);
                 meta_blob.buf.extend_from_slice(fflags);
@@ -3651,6 +3658,12 @@ pub fn mount_upstream_flimg(
                         .nominal_volatile_fields
                         .publish(decl_id.0, vf_slice);
                 }
+                if !n.field_aligns.is_empty() {
+                    let fa_slice = fcu.pool.alloc_extra(ThreadId::MAIN, &n.field_aligns);
+                    fcu.decls
+                        .nominal_field_aligns
+                        .publish(decl_id.0, fa_slice);
+                }
                 if !n.field_flags.is_empty() {
                     fcu.decls
                         .nominal_field_flags
@@ -4120,18 +4133,44 @@ pub fn mount_upstream_flimg(
 
     // Merge restored impl buckets and blankets into `fcu.impl_index` without overwriting earlier packages!
     for ((trait_decl, head), new_impls) in impl_buckets {
-        let mut combined = fcu.impl_index.lookup_bucket(trait_decl, head);
-        combined.extend(new_impls);
-        combined.sort();
-        combined.dedup();
-        fcu.impl_index.publish_bucket(trait_decl, head, combined);
+        let (neg_new, pos_new): (Vec<_>, Vec<_>) = new_impls
+            .into_iter()
+            .partition(|&d| fcu.decls.is_negative_impl(d));
+        if !pos_new.is_empty() {
+            let mut combined = fcu.impl_index.lookup_bucket(trait_decl, head);
+            combined.extend(pos_new);
+            combined.sort();
+            combined.dedup();
+            fcu.impl_index.publish_bucket(trait_decl, head, combined);
+        }
+        if !neg_new.is_empty() {
+            let mut combined = fcu.impl_index.lookup_negative_bucket(trait_decl, head);
+            combined.extend(neg_new);
+            combined.sort();
+            combined.dedup();
+            fcu.impl_index
+                .publish_negative_bucket(trait_decl, head, combined);
+        }
     }
     for (trait_decl, new_impls) in impl_blankets {
-        let mut combined = fcu.impl_index.lookup_blankets(trait_decl);
-        combined.extend(new_impls);
-        combined.sort();
-        combined.dedup();
-        fcu.impl_index.publish_blankets(trait_decl, combined);
+        let (neg_new, pos_new): (Vec<_>, Vec<_>) = new_impls
+            .into_iter()
+            .partition(|&d| fcu.decls.is_negative_impl(d));
+        if !pos_new.is_empty() {
+            let mut combined = fcu.impl_index.lookup_blankets(trait_decl);
+            combined.extend(pos_new);
+            combined.sort();
+            combined.dedup();
+            fcu.impl_index.publish_blankets(trait_decl, combined);
+        }
+        if !neg_new.is_empty() {
+            let mut combined = fcu.impl_index.lookup_negative_blankets(trait_decl);
+            combined.extend(neg_new);
+            combined.sort();
+            combined.dedup();
+            fcu.impl_index
+                .publish_negative_blankets(trait_decl, combined);
+        }
     }
     fcu.impl_index.freeze();
     fcu.inherent_index.freeze();

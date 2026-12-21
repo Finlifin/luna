@@ -1,0 +1,143 @@
+{-
+    `luna_flow_ir.tx` — O(1)/O(writes) 回滚 `Linear` 事务守卫（`FlowTx`）。
+
+    核心不变量（对齐 Design Spec 02 §3.4 与 #27）：
+    - `FlowTx` 实现 `impl Linear`，编译期静态强制每条路径调用 `commit` 或 `rollback` 并显式解构 `self`；
+    - 绝不回滚防死循环的燃料预算（`fuel`）；
+    - `commit` 与 `rollback` 均**单调递增** `graph.epoch.* += 1u64`（严禁写 `mark.epoch + 1u64`，
+      防止内层已提交事务后外层回滚导致 `epoch` 倒退并放行过期 `FlowCursor`）；
+    - 回滚若使懒分配列 `envs` 归零，立即重建空 `Vec` 释放缓冲区。
+-}
+use graph.{FlowGraph, FlowUndoEntry}
+use ids.FlowRegionId;
+use luna_pool.RuntimeEnvId;
+use std.mem.Allocator;
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct FlowMark {
+    pub hot_len: usize,
+    pub cold_len: usize,
+    pub region_len: usize,
+    pub extra_len: usize,
+    pub env_len: usize,
+    pub state_len: usize,
+    pub undo_len: usize,
+    pub next_val_slot: u32,
+    pub root_region: ?FlowRegionId,
+    pub epoch: u64,
+}
+
+derive Clone, Copy, Eq, Debug for FlowMark;
+
+unsafe impl Send for FlowMark {}
+
+unsafe impl Sync for FlowMark {}
+
+pub struct FlowTx {
+    mark: FlowMark,
+}
+
+impl Linear for FlowTx {}
+
+impl FlowTx {
+    pub fn mark(*self) -> FlowMark = self.mark.*;
+
+    pub fn commit(self, graph: *FlowGraph<.A = A, .allocator = alloc>)
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        outcomes
+            modify(graph) and kill(graph.undo_view(), .heap) and read(.heap) and write(.heap) and system(),
+    {
+        -- 显式解构履行 Linear 线性消费义务（E7409）
+        let FlowTx { mark } = self;
+        graph.undo_log.truncate(mark.undo_len);
+        graph.epoch.* += 1u64;
+    }
+
+    pub fn rollback(self, graph: *FlowGraph<.A = A, .allocator = alloc>)
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        outcomes
+            modify(graph)
+                and kill(
+                    graph.hot_view(),
+                    graph.cold_view(),
+                    graph.region_view(),
+                    graph.extra_view(),
+                    graph.state_view(),
+                    graph.undo_view(),
+                    .heap,
+                )
+                and read(.heap)
+                and write(.heap)
+                and system(),
+    {
+        -- 显式解构履行 Linear 线性消费义务（E7409）
+        let FlowTx { mark } = self;
+
+        -- 1. 逆序回放原地修改记录（仅恢复 checkpoint 之前的旧槽位）
+        while graph.undo_log.len() > mark.undo_len {
+            let entry = graph.undo_log.pop().unwrap();
+            entry match {
+                .hot_row { index, prev } if index < mark.hot_len => {
+                    graph.set_hot_row_unchecked(index, prev);
+                },
+                .cold_row { index, prev } if index < mark.cold_len => {
+                    graph.set_cold_row_unchecked(index, prev);
+                },
+                .region_row { index, prev } if index < mark.region_len => {
+                    graph.set_region_row_unchecked(index, prev);
+                },
+                _ => {},
+            }
+        }
+
+        -- 2. O(1) 截断全部纯追加列（保留 capacity 复用；懒列 envs 归零时立即释放缓冲）
+        graph.hot.truncate(mark.hot_len);
+        graph.cold.truncate(mark.cold_len);
+        graph.regions.truncate(mark.region_len);
+        graph.extra.truncate(mark.extra_len);
+        if mark.env_len == 0usize and graph.envs.capacity() != 0usize {
+            graph.envs.* = Vec<RuntimeEnvId, .A = A, .allocator = alloc>.new();
+        } else {
+            graph.envs.truncate(mark.env_len);
+        }
+        graph.state_chains.truncate(mark.state_len);
+        graph.next_val_slot.* = mark.next_val_slot;
+        graph.root_region.* = mark.root_region;
+
+        -- 严格单调递增 epoch，杜绝内层提交后外层回滚导致的 epoch 回退漏洞
+        graph.epoch.* += 1u64;
+    }
+}
+
+impl:tx FlowGraph<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn checkpoint(*self) -> FlowMark {
+        FlowMark {
+            hot_len: self.hot.len(),
+            cold_len: self.cold.len(),
+            region_len: self.regions.len(),
+            extra_len: self.extra.len(),
+            env_len: self.envs.len(),
+            state_len: self.state_chains.len(),
+            undo_len: self.undo_log.len(),
+            next_val_slot: self.next_val_slot.*,
+            root_region: self.root_region.*,
+            epoch: self.epoch.*,
+        }
+    }
+
+    pub fn begin_tx(*self) -> FlowTx {
+        FlowTx { mark: self.checkpoint() }
+    }
+}

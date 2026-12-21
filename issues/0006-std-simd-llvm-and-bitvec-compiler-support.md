@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-10
 - **基线提交**：`0f3a2c8a`（`dev`）
-- **状态**：Flurry 侧标准库已完成并验证（`library/builtin/numeric/bitvec.fl`、`library/builtin/protocols/deriving/bitvec_util.fl`、`library/std/simd_impl/*`、`packages/simd` 兼容层、`packages/bitset` 与 `packages/math_linalg` 范式升级）；按作者要求暂不改动 `compiler/`，由负责编译器的代理据此推进编译器侧实现。
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Flurry 侧标准库已完成并验证（`library/builtin/numeric/bitvec.fl`、`library/builtin/protocols/deriving/bitvec_util.fl`、`library/std/simd_impl/*`、`packages/simd` 兼容层、`packages/bitset` 与 `packages/math_linalg` 范式升级）；按作者要求暂不改动 `compiler/`，由负责编译器的代理据此推进编译器侧实现。
 - **相关库代码**：
   - `library/builtin/numeric/bitvec.fl`（`UnsignedInteger`、`SignedInteger`、`BitIndexIter`、`RevBitIndexIter`、`BitVecUtil`、`BitVec<1..128>`）
   - `library/builtin/protocols/deriving/bitvec_util.fl`（`derive fn by_bitvec for BitVecUtil` + 24 个内置类型派生）

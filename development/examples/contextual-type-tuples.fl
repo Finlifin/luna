@@ -1,37 +1,27 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 pure comptime fn Tagged<T: Type, value: T> -> Type {
     T
 }
 
 comptime fn UnitInput(ty: Type) -> Type {
-    Tagged<ty, .void'builtin>
+    Tagged<ty, void>
 }
 
 comptime fn TupleInput(ty: Type) -> Type {
-    Tagged<ty, Tuple<.u8'builtin, .void'builtin>>
+    Tagged<ty, Tuple<u8, void>>
 }
 
 comptime fn NestedInput(ty: Type) -> Type {
-    Tagged<ty, Tuple<Tuple<.u8'builtin, .void'builtin>, .u16'builtin>>
+    Tagged<ty, Tuple<Tuple<u8, void>, u16>>
 }
 
 comptime fn BranchInput(ty: Type, flag: bool) -> Type {
-    Tagged<ty, if flag { Tuple<.u8'builtin, .void'builtin> } else { Tuple<.u16'builtin, .void'builtin> }>
+    Tagged<ty, if flag { Tuple<u8, void> } else { Tuple<u16, void> }>
 }
 
 comptime fn Pick(index: Int) -> Type {
-    if index == 1 { .u8'builtin } else { .u16'builtin }
+    if index == 1 { u8 } else { u16 }
 }
 
 comptime fn Ordered(ty: Type) -> Type {
@@ -53,9 +43,9 @@ typealias VoidType = UnitInput(Type);
 typealias PairType = TupleInput(Type);
 
 comptime fn TupleValueInput(ty: Type) -> Type {
-    Tagged<ty, (.u8'builtin, ())>
+    Tagged<ty, (u8, ())>
 }
 
-typealias PairValue = TupleValueInput(Tuple<Type, .void'builtin>);
+typealias PairValue = TupleValueInput(Tuple<Type, void>);
 typealias NestedType = NestedInput(Type);
 typealias BranchType = BranchInput(Type, false);

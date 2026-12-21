@@ -1,6 +1,6 @@
 use silver_gui.Appearance;
 use std.prelude.*;
 
-fn colors() -> silver_gui.ColorScheme = silver_gui.ColorScheme.new(.light, .accent = .teal);
+fn colors() -> silver_gui.ColorScheme = demo_controls.scheme();
 
-fn chip(bg: u32, fg: u32) -> Appearance = Appearance.empty().fill(bg).ink(fg).rounded(8.0f32).type_size(13u16);
+fn chip(bg: u32, fg: u32) -> Appearance = Appearance.empty().fill(bg).ink(fg).rounded(demo_style.RADIUS).type_size(14u16);

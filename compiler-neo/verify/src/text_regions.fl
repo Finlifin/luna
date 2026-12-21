@@ -76,13 +76,13 @@ struct Trace {
     edges: Vec<Incoming> = Vec<Incoming>.new(),
     seen: Vec<bool> = Vec<bool>.new(),
     marks: Vec<usize> = Vec<usize>.new(),
-    pending: Worklist<>,
-    slots: Worklist<>,
+    pending: Worklist,
+    slots: Worklist,
     stamp: usize = 0usize,
     out: TextFlow = TextFlow {},
 }
 
-fn text_type(pool: *SemanticPool<>, core: TermId) -> bool {
+fn text_type(pool: *SemanticPool, core: TermId) -> bool {
     var t = core;
     for _ in 0usize..128usize {
         return true while t == TermId.ty_str;
@@ -127,7 +127,7 @@ impl Trace {
 
     fn local(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         graph: *Cfg,
         at: ExprId,
         local: LocalIdx,
@@ -172,13 +172,7 @@ impl Trace {
         }
     }
 
-    fn invoke(
-        *self,
-        pool: *SemanticPool<>,
-        body: *BodyIr<>,
-        id: ExprId,
-        callee: ExprId,
-    ) -> !VerifyErr void {
+    fn invoke(*self, pool: *SemanticPool, body: *BodyIr, id: ExprId, callee: ExprId) -> !VerifyErr void {
         let sig = Signature.decode(pool, body.ty_of(callee).unwrap().core)!;
         let site = Call.read(body, id)!.ok_or(VerifyErr.CfgMalformed)!;
         if sig.returns.is_empty() {
@@ -208,8 +202,8 @@ impl Trace {
 
     fn trace(
         *self,
-        pool: *SemanticPool<>,
-        body: *BodyIr<>,
+        pool: *SemanticPool,
+        body: *BodyIr,
         graph: *Cfg,
         id: ExprId,
         derived: bool,
@@ -305,11 +299,11 @@ impl Trace {
     }
 }
 
-pub fn verify_text_regions(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) -> !VerifyErr TextFlow {
+pub fn verify_text_regions(pool: *SemanticPool, body: *BodyIr, graph: *Cfg) -> !VerifyErr TextFlow {
     let flags = body.flags.*;
     return TextFlow {} while not flags.mentions_str;
     let n = body.expr_count();
-    var state = Trace { pending: Worklist<>.new(2usize * n), slots: Worklist<>.new(n) }
+    var state = Trace { pending: Worklist.new(2usize * n), slots: Worklist.new(n) }
 
     for i in 0usize..n {
         state.heads.push(null);
@@ -376,7 +370,7 @@ pub fn verify_text_regions(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) 
 }
 
 test text_regions_follow_reaching_definitions_and_overwrite {
-    var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+    var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
     let ty = TypeRef.pure_core(TermId.ty_str);
     let input =
         b
@@ -404,7 +398,7 @@ test text_regions_follow_reaching_definitions_and_overwrite {
     let root = b.block(statements.as_slice(), read, ty).unwrap();
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
-    let pool = SemanticPool<>.new();
+    let pool = SemanticPool.new();
     let out = verify_text_regions(pool.ref, body.ref, graph.ref).unwrap();
     std.panic.assert(out.has_provenance);
     std.panic.assert_eq(out.regions.len(), 3usize);
@@ -413,10 +407,10 @@ test text_regions_follow_reaching_definitions_and_overwrite {
 }
 
 test text_regions_distinguish_parameter_and_local_owner {
-    let pool = SemanticPool<>.new();
+    let pool = SemanticPool.new();
     for i in 0usize..3usize {
         let ty = TypeRef.pure_core(if i == 0usize { TermId.ty_u32 } else { TermId.ty_str });
-        var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+        var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
         let local =
             b
                 .push_local(
@@ -458,14 +452,14 @@ test text_regions_distinguish_parameter_and_local_owner {
 }
 
 test escaping_closure_retains_text_origin_but_not_its_body_literals {
-    let pool = SemanticPool<>.new();
+    let pool = SemanticPool.new();
     let ty = TypeRef.pure_core(TermId.ty_str);
     let sig = pool.intern(RawTermTag.function, 0u32, [ty.core.raw_u32(), 0u32].as_slice());
     let context = pool.intern(RawTermTag.closure_context_value, 0u32, [1u32, ty.core.raw_u32()].as_slice());
     let parts = [context.raw_u32(), sig.raw_u32()];
     let closure = TypeRef.pure_core(pool.intern(RawTermTag.contextual_closure, 0u32, parts.as_slice()));
     for k in 0usize..3usize {
-        var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+        var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
         let slot =
             b
                 .push_local(

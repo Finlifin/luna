@@ -1,24 +1,19 @@
--- Build with --copy-protocol Duplicate --drop-protocol Retire --build run.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for Message {}
-
-typealias Symbol = .Symbol'builtin;
-
+-- Run with: luna build development/examples/host-symbol-enum.fl --entry run --sysroot library
+^attrs.layout.base_type(Symbol)
+^attrs.layout.discrete_tag
 enum Message {
-    .base_type Symbol,
-    .discrete_tag true,
-
     ready = .wire_ready,
     waiting: .wire_waiting,
     closed = .wire_closed,
 }
+
+impl Clone for Message {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Copy for Message {}
 
 fn forward(value: Message) -> Message {
     value

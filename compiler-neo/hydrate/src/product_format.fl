@@ -1,0 +1,1121 @@
+{-
+    `luna_hydrate.product_format` — 4 KiB page-aligned 3-region `.flprod` binary codec.
+
+    Imports canonical Layer 3A wire PODs directly from `luna_pipeline` (zero duplication)
+    and provides:
+      - `encode_flprod`: serializes a `CguProduct` + `StringPool` into a 4 KiB aligned 3-region image:
+          * Region 0 `[0 .. region0_bytes)`: FlprodHeader (128B) + IpraFnSummary (16B) +
+            Region0Dir (32B) + SectionToc[] + BbLayoutEntry[] + BbEdgeSummary[] +
+            PatchPointEntry[] + WireExport[] + WireImport[] + WireContract[] + inline strtab
+          * Region 1 `[region1_offset .. +region1_bytes)` (4 KiB aligned): raw payload sections +
+            CompactReloc[] (or frozen_mach_ir / wasm_module / llvm_bitcode / ext_blob bytes)
+          * Region 2 `[region2_offset .. +region2_bytes)` (4 KiB aligned, 0 if absent): DWARF stream
+      - `decode_flprod_region0`: Phase A header-only zero-payload reader (never touches Region 1 or 2!).
+      - `decode_flprod_region1`: Phase B window-scoped payload reader.
+      - `decode_flprod_region2`: Phase C streaming debug reader.
+      - `decode_flprod_full`: Path 2 full in-memory reader.
+      - `compute_canonical_section_hash`: BLAKE3 digest over relocation-zeroed section bytes +
+        normalized relocation shape for zero-payload 1-WL Safe ICF.
+-}
+use binary_kit.Cursor;
+use errors.ProductErr;
+use luna_base.{
+    Blake3Hasher,
+    DeclId,
+    Digest128,
+    Digest256,
+    DiskHandle,
+    StringPool,
+    SymId,
+    deliver_domain_alloc,
+    str_as_bytes,
+}
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
+use luna_pipeline.{
+    AtomKind,
+    BB_FLAG_CAN_FALLTHROUGH,
+    BB_FLAG_COLD,
+    BB_FLAG_LOOP_HEADER,
+    BbEdgeSummary,
+    BbLayoutEntry,
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    DomainId,
+    EntryRole,
+    ExportedSymbol,
+    FLPROD_FLAG_HAS_DEBUG,
+    FLPROD_FLAG_HAS_FROZEN_MACH_IR,
+    FLPROD_FLAG_HAS_TLS_CFFI,
+    FLPROD_FORMAT_VERSION,
+    FLPROD_MAGIC,
+    FLPROD_PAGE_ALIGN,
+    FlprodHeader,
+    HydrateGroupId,
+    HydrationContract,
+    IPRA_FLAG_EXTERN_C,
+    IPRA_FLAG_FLURRY_FAST,
+    IPRA_FLAG_HAS_CERTIFIED_BOUND,
+    IPRA_FLAG_INDIRECT_CALL,
+    IPRA_FLAG_YMM_UPPER_DIRTY,
+    ImportedRef,
+    IpraFnSummary,
+    PatchPointEntry,
+    ProductPayload,
+    ProductPayloadKind,
+    SECTION_FLAG_ADDRESS_TAKEN,
+    SECTION_FLAG_EXECUTABLE,
+    SECTION_FLAG_ICF_ELIGIBLE,
+    SECTION_FLAG_WRITABLE,
+    SectionBlob,
+    SectionKind,
+    SectionToc,
+    SymbolVisibility,
+}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub const FLPROD_HEADER_BYTES: usize = 128usize;
+pub const FLPROD_IPRA_BYTES: usize = 16usize;
+pub const FLPROD_DIR_BYTES: usize = 88usize; -- 32B base dir + 56B full CguAtomKey metadata
+pub const FLPROD_TOC_BYTES: usize = 56usize;
+pub const FLPROD_BB_BYTES: usize = 16usize;
+pub const FLPROD_BB_EDGE_BYTES: usize = 16usize;
+pub const FLPROD_PATCH_BYTES: usize = 16usize;
+pub const FLPROD_RELOC_BYTES: usize = 16usize;
+
+-- Wire sub-records stored inside Region 0
+const WIRE_EXPORT_BYTES: usize = 24usize;
+const WIRE_IMPORT_BYTES: usize = 28usize;
+const WIRE_CONTRACT_BYTES: usize = 28usize;
+
+pub pure fn align_up_u64(val: u64, align: u64) -> ?u64 {
+    return val while align <= 1u64;
+    let rem = val % align;
+    return val while rem == 0u64;
+    val.checked_add(align - rem)
+}
+
+pub pure fn align_up_usize(val: usize, align: usize) -> ?usize {
+    return val while align <= 1usize;
+    let rem = val % align;
+    return val while rem == 0usize;
+    val.checked_add(align - rem)
+}
+
+fn push_u8(out: *Vec<u8, .A = A, .allocator = alloc>, v: u8) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    out.try_push(v)
+}
+
+fn push_u16_le(out: *Vec<u8, .A = A, .allocator = alloc>, v: u16) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let b = v.to_le_bytes();
+    for i in 0usize..2usize {
+        out.try_push(b[i].*)!;
+    }
+}
+
+fn push_u32_le(out: *Vec<u8, .A = A, .allocator = alloc>, v: u32) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let b = v.to_le_bytes();
+    for i in 0usize..4usize {
+        out.try_push(b[i].*)!;
+    }
+}
+
+fn push_i32_le(out: *Vec<u8, .A = A, .allocator = alloc>, v: i32) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    push_u32_le(out, v'bitvec.as(u32))
+}
+
+fn push_u64_le(out: *Vec<u8, .A = A, .allocator = alloc>, v: u64) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let b = v.to_le_bytes();
+    for i in 0usize..8usize {
+        out.try_push(b[i].*)!;
+    }
+}
+
+fn push_slice(out: *Vec<u8, .A = A, .allocator = alloc>, data: Slice<u8>) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    out.try_reserve(data.len())!;
+    for i in 0usize..data.len() {
+        out.try_push(data[i].*)!;
+    }
+}
+
+fn pad_to_page(out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let align = FLPROD_PAGE_ALIGN.as(usize);
+    let rem = out.len() % align;
+    return while rem == 0usize;
+    let pad = align - rem;
+    out.try_reserve(pad)!;
+    for _ in 0usize..pad {
+        out.try_push(0u8)!;
+    }
+}
+
+fn read_u8(buf: Slice<u8>, off: usize) -> !ProductErr u8 {
+    let b? = buf.get(off) else { return error ProductErr.TruncatedBuffer; }
+    b
+}
+
+fn read_u16_le(buf: Slice<u8>, off: usize) -> !ProductErr u16 {
+    var cur = Cursor.new(buf);
+    let v = cur.read_at(off, 2usize)! {
+        _ => return error ProductErr.TruncatedBuffer,
+    }
+    v.as(u16)
+}
+
+fn read_u32_le(buf: Slice<u8>, off: usize) -> !ProductErr u32 {
+    var cur = Cursor.new(buf);
+    let v = cur.read_at(off, 4usize)! {
+        _ => return error ProductErr.TruncatedBuffer,
+    }
+    v.as(u32)
+}
+
+fn read_i32_le(buf: Slice<u8>, off: usize) -> !ProductErr i32 {
+    read_u32_le(buf, off)!'bitvec.as(i32)
+}
+
+fn read_u64_le(buf: Slice<u8>, off: usize) -> !ProductErr u64 {
+    var cur = Cursor.new(buf);
+    cur.read_at(off, 8usize)! {
+        _ => return error ProductErr.TruncatedBuffer,
+    }
+}
+
+fn read_digest128(buf: Slice<u8>, off: usize) -> !ProductErr Digest128 {
+    let end? = off.checked_add(16usize) else { return error ProductErr.TruncatedBuffer; }
+    return error ProductErr.TruncatedBuffer while end > buf.len();
+    var bytes = Array<u8, 16usize>.from_repeat(0u8);
+    for i in 0usize..16usize {
+        bytes[i].* = buf[off + i].*;
+    }
+    Digest128 { bytes: bytes }
+}
+
+fn read_digest256(buf: Slice<u8>, off: usize) -> !ProductErr Digest256 {
+    let end? = off.checked_add(32usize) else { return error ProductErr.TruncatedBuffer; }
+    return error ProductErr.TruncatedBuffer while end > buf.len();
+    var bytes = Array<u8, 32usize>.from_repeat(0u8);
+    for i in 0usize..32usize {
+        bytes[i].* = buf[off + i].*;
+    }
+    Digest256 { bytes: bytes }
+}
+
+pure fn encode_vis(vis: SymbolVisibility) -> u8 {
+    vis match {
+        .local_internal => 0u8,
+        .package_hidden => 1u8,
+        .global_export => 2u8,
+        .extern_dynamic => 3u8,
+    }
+}
+
+pure fn encode_atom_kind(kind: AtomKind) -> u8 {
+    kind match {
+        .fn_unit => 0u8,
+        .data_unit => 1u8,
+        .table_unit => 2u8,
+        .synthetic_unit => 3u8,
+    }
+}
+
+pure fn decode_atom_kind(code: u8) -> !ProductErr AtomKind {
+    code match {
+        0u8 => .fn_unit,
+        1u8 => .data_unit,
+        2u8 => .table_unit,
+        3u8 => .synthetic_unit,
+        _ => error ProductErr.InvalidEnumTag,
+    }
+}
+
+pure fn encode_env_abi_kind(kind: EnvAbiKind) -> u8 {
+    kind match {
+        .zero_default_alloc => 0u8,
+        .pointer_slots => 1u8,
+        .value_slots => 2u8,
+    }
+}
+
+pure fn decode_env_abi_kind(code: u8) -> !ProductErr EnvAbiKind {
+    code match {
+        0u8 => .zero_default_alloc,
+        1u8 => .pointer_slots,
+        2u8 => .value_slots,
+        _ => error ProductErr.InvalidEnumTag,
+    }
+}
+
+pure fn decode_vis(code: u8) -> !ProductErr SymbolVisibility {
+    code match {
+        0u8 => .local_internal,
+        1u8 => .package_hidden,
+        2u8 => .global_export,
+        3u8 => .extern_dynamic,
+        _ => error ProductErr.InvalidEnumTag,
+    }
+}
+
+{-
+    Compute canonical BLAKE3 content hash for a section with relocation holes zeroed out
+    plus normalized relocation shape `(offset, kind, addend)`.
+    Produces identical digests in both Path 2 (full memory) and Path 3 (zero-payload Phase A)!
+-}
+pub fn compute_canonical_section_hash(
+    kind: SectionKind,
+    align_log2: u8,
+    icf_flags: u8,
+    raw_bytes: Slice<u8>,
+    relocs: Slice<CompactReloc>,
+) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.hydrate.icf.sec.v1");
+    let meta = [kind.code(), align_log2, icf_flags];
+    h.write_bytes(meta.as_slice());
+    h.write_u64(raw_bytes.len().as(u64));
+
+    -- Hash bytes while zeroing relocation holes (4B for PC32/PLT32/32/32S/GOT, 8B for R_X86_64_64)
+    var pos: usize = 0usize;
+    for r_idx in 0usize..relocs.len() {
+        let rel = relocs[r_idx].*;
+        let r_off = rel.offset.as(usize);
+        let hole_len: usize = if rel.kind == 1u8 or rel.kind == 6u8 or rel.kind == 7u8 or rel.kind == 8u8 {
+            8usize
+        } else {
+            4usize
+        }
+        if r_off >= pos and r_off <= raw_bytes.len() {
+            if r_off > pos {
+                let prefix = raw_bytes.slice(pos, r_off).unwrap();
+                h.write_bytes(prefix);
+            }
+            let end_hole = (r_off + hole_len).min(raw_bytes.len());
+            let zeros = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let zfull = zeros.as_slice();
+            let zslice = zfull.slice(0usize, end_hole - r_off).unwrap();
+            h.write_bytes(zslice);
+            pos = end_hole;
+        }
+    }
+    if pos < raw_bytes.len() {
+        h.write_bytes(raw_bytes.slice(pos, raw_bytes.len()).unwrap());
+    }
+
+    -- Hash normalized relocation shape (offset, kind, addend)
+    h.write_u32(relocs.len().as(u32));
+    for r_idx in 0usize..relocs.len() {
+        let rel = relocs[r_idx].*;
+        h.write_u32(rel.offset);
+        h.write_u32(rel.kind.as(u32));
+        h.write_u32(rel.addend'bitvec.as(u32));
+    }
+    h.finish_256()
+}
+
+fn append_wire_str(
+    strtab: *Vec<u8, .A = A, .allocator = alloc>,
+    strings: *StringPool,
+    sym: SymId,
+) -> !AllocErr u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let off = strtab.len().as(u32);
+    let text_len = strings.get(sym).unwrap_or("").len().as(u32);
+    push_u32_le(strtab, text_len)!;
+    let text = strings.get(sym).unwrap_or("");
+    let raw = str_as_bytes(text);
+    push_slice(strtab, raw)!;
+    off
+}
+
+fn read_wire_str(strtab: Slice<u8>, off: u32, strings: *StringPool) -> ![AllocErr, ProductErr] SymId {
+    let start = off.as(usize);
+    let len = read_u32_le(strtab, start)!.as(usize);
+    let data_start = start.checked_add(4usize).ok_or(ProductErr.TruncatedBuffer)!;
+    let data_end = data_start.checked_add(len).ok_or(ProductErr.TruncatedBuffer)!;
+    let slice? = strtab.slice(data_start, data_end) else { return error ProductErr.TruncatedBuffer; }
+    let text = std.text.from_utf8(slice.ref)! {
+        _ => return error ProductErr.InvalidUtf8String,
+    }
+    strings.try_intern(text)! {
+        luna_base.BaseErr.SymbolTableOverflow => return error ProductErr.CountOverflow,
+        luna_base.BaseErr.BufferOverflow => return error ProductErr.CountOverflow,
+        luna_base.BaseErr.InvalidUtf8Slice => return error ProductErr.InvalidUtf8String,
+    }
+}
+
+fn write_flprod_header(out: *Vec<u8, .A = A, .allocator = alloc>, hdr: FlprodHeader) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    push_u64_le(out, hdr.magic)!;
+    push_u32_le(out, hdr.format_version)!;
+    push_u32_le(out, hdr.flags)!;
+    push_u8(out, hdr.payload_kind.code())!;
+    push_u8(out, hdr.target_arch)!;
+    push_u8(out, hdr.target_os)!;
+    push_u8(out, hdr._pad0)!;
+    push_u32_le(out, hdr.region0_bytes)!;
+    push_u64_le(out, hdr.region1_offset)!;
+    push_u64_le(out, hdr.region1_bytes)!;
+    push_u64_le(out, hdr.region2_offset)!;
+    push_u64_le(out, hdr.region2_bytes)!;
+    let cgu_dig = hdr.cgu_digest.bytes;
+    let iface_dig = hdr.interface_hash.bytes;
+    push_slice(out, cgu_dig.as_slice())!;
+    push_slice(out, iface_dig.as_slice())!;
+    push_u64_le(out, hdr.target_feature_mask)!;
+    push_u16_le(out, hdr.section_count)!;
+    push_u16_le(out, hdr.export_count)!;
+    push_u16_le(out, hdr.import_count)!;
+    push_u16_le(out, hdr.contract_count)!;
+    push_u32_le(out, hdr.bb_count)!;
+    push_u32_le(out, hdr.bb_edge_count)!;
+}
+
+pub fn decode_flprod_header(buf: Slice<u8>) -> !ProductErr FlprodHeader {
+    return error ProductErr.TruncatedBuffer while buf.len() < FLPROD_HEADER_BYTES;
+    let magic = read_u64_le(buf, 0usize)!;
+    return error ProductErr.InvalidMagic while magic != FLPROD_MAGIC;
+    let version = read_u32_le(buf, 8usize)!;
+    return error ProductErr.UnsupportedVersion while version != FLPROD_FORMAT_VERSION;
+    let flags = read_u32_le(buf, 12usize)!;
+    let payload_kind? = ProductPayloadKind.from_code(read_u8(buf, 16usize)!) else {
+        return error ProductErr.InvalidEnumTag;
+    }
+    let hdr = FlprodHeader {
+        magic: magic,
+        format_version: version,
+        flags: flags,
+        payload_kind: payload_kind,
+        target_arch: read_u8(buf, 17usize)!,
+        target_os: read_u8(buf, 18usize)!,
+        _pad0: read_u8(buf, 19usize)!,
+        region0_bytes: read_u32_le(buf, 20usize)!,
+        region1_offset: read_u64_le(buf, 24usize)!,
+        region1_bytes: read_u64_le(buf, 32usize)!,
+        region2_offset: read_u64_le(buf, 40usize)!,
+        region2_bytes: read_u64_le(buf, 48usize)!,
+        cgu_digest: read_digest256(buf, 56usize)!,
+        interface_hash: read_digest128(buf, 88usize)!,
+        target_feature_mask: read_u64_le(buf, 104usize)!,
+        section_count: read_u16_le(buf, 112usize)!,
+        export_count: read_u16_le(buf, 114usize)!,
+        import_count: read_u16_le(buf, 116usize)!,
+        contract_count: read_u16_le(buf, 118usize)!,
+        bb_count: read_u32_le(buf, 120usize)!,
+        bb_edge_count: read_u32_le(buf, 124usize)!,
+    }
+    return error ProductErr.MisalignedRegion while not hdr.is_valid_alignment();
+    hdr
+}
+
+{-
+    Encode a `CguProduct` into a 4 KiB page-aligned 3-region `.flprod` byte image.
+    Region 0 is self-contained for zero-payload Phase A streaming scans;
+    Region 1 starts at a 4096B boundary; Region 2 (if non-empty) starts at a 4096B boundary.
+-}
+pub fn try_encode_flprod(
+    product: *CguProduct,
+    strings: *StringPool,
+) -> ![AllocErr, ProductErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var strtab = Vec<u8, .A = A, .allocator = allocator>.new();
+    let hdr = product.header;
+
+    -- Build Region 0 body first (everything after the 128B FlprodHeader)
+    var r0_body = Vec<u8, .A = A, .allocator = allocator>.new();
+
+    -- 1. 16B IpraFnSummary
+    let ipra = hdr.ipra.*;
+    push_u16_le(r0_body.ref, ipra.gpr_clobber_mask)!;
+    push_u16_le(r0_body.ref, ipra.vec_clobber_mask)!;
+    push_u8(r0_body.ref, ipra.kmask_clobber)!;
+    push_u8(r0_body.ref, ipra.abi_flags)!;
+    push_u16_le(r0_body.ref, ipra.callee_count)!;
+    push_u32_le(r0_body.ref, ipra.actual_frame_bytes)!;
+    push_u32_le(r0_body.ref, ipra.certified_bound_bytes)!;
+
+    -- 2. Prepare Region 1 payload & compute section offsets + reloc count
+    var r1_buf = Vec<u8, .A = A, .allocator = allocator>.new();
+    var r2_buf = Vec<u8, .A = A, .allocator = allocator>.new();
+    var reloc_count_u32: u32 = 0u32;
+    var sec_rel_offs = Vec<u32, .A = A, .allocator = allocator>.new();
+    var sec_lens = Vec<u32, .A = A, .allocator = allocator>.new();
+
+    product.payload match {
+        .native_sections { sections, relocs, debug_bytes } => {
+            reloc_count_u32 = relocs.len().as(u32);
+            for i in 0usize..sections.len() {
+                let sec = sections.get_ref(i).unwrap();
+                let rel_off = r1_buf.len().as(u32);
+                sec_rel_offs.try_push(rel_off)!;
+                if sec.toc.kind.* matches .bss_zero {
+                    -- SHT_NOBITS: preserve virtual `byte_len` in TOC, emit 0 payload bytes on disk
+                    sec_lens.try_push(sec.toc.byte_len.*)!;
+                } else {
+                    sec_lens.try_push(sec.bytes.len().as(u32))!;
+                    push_slice(r1_buf.ref, sec.bytes.as_slice())!;
+                }
+            }
+
+            -- Align reloc table to 8B inside Region 1
+            while (r1_buf.len() % 8usize) != 0usize {
+                push_u8(r1_buf.ref, 0u8)!;
+            }
+            for i in 0usize..relocs.len() {
+                let r = relocs.get(i).unwrap();
+                push_u16_le(r1_buf.ref, r.section_idx)!;
+                push_u8(r1_buf.ref, r.kind)!;
+                push_u8(r1_buf.ref, r._pad0)!;
+                push_u32_le(r1_buf.ref, r.offset)!;
+                push_u32_le(r1_buf.ref, r.target.to_u32())!;
+                push_i32_le(r1_buf.ref, r.addend)!;
+            }
+            push_slice(r2_buf.ref, debug_bytes.as_slice())!;
+        },
+        .frozen_mach_ir { bytes } => push_slice(r1_buf.ref, bytes.as_slice())!,
+        .wasm_module { bytes } => push_slice(r1_buf.ref, bytes.as_slice())!,
+        .llvm_bitcode { bytes } => push_slice(r1_buf.ref, bytes.as_slice())!,
+        .ext_blob { format: _, bytes } => push_slice(r1_buf.ref, bytes.as_slice())!,
+    }
+
+    -- 3. Region 0 directory (88B):
+    --    [0..32):  domain(2), group(2), decl(4), patch_count(4), reloc_count(4), relocs_rel_off(4), strtab_bytes(4),
+    --              atom_kind(1), role_tag(1), env_abi_kind(1), _pad(1), role_payload(4)
+    --    [32..48): augment_hash (16B)
+    --    [48..64): erased_abi_args (16B)
+    --    [64..80): dispatch_hash (16B)
+    --    [80..88): reserved (8B)
+    let relocs_rel_off: u32 = if reloc_count_u32 > 0u32 {
+        (r1_buf.len() - reloc_count_u32.as(usize) * FLPROD_RELOC_BYTES).as(u32)
+    } else {
+        0u32
+    }
+    let dir_pos = r0_body.len();
+    let atom_key = hdr.key.*;
+    let (role_tag, role_payload) = atom_key.role match {
+        .normal_fn => (0u8, 0u32),
+        .domain_entry(sym) => (1u8, append_wire_str(strtab.ref, strings, sym)!),
+        .domain_helper => (2u8, 0u32),
+        .rt_primitive => (3u8, 0u32),
+        .data_blob => (4u8, 0u32),
+        .split_child(idx) => (5u8, idx),
+    }
+    push_u16_le(r0_body.ref, atom_key.domain.raw_u16())!;
+    push_u16_le(r0_body.ref, hdr.hydrate_group.*.raw_u16())!;
+    push_u32_le(r0_body.ref, atom_key.physical.decl.raw_u32())!;
+    push_u32_le(r0_body.ref, hdr.patch_points.len().as(u32))!;
+    push_u32_le(r0_body.ref, reloc_count_u32)!;
+    push_u32_le(r0_body.ref, relocs_rel_off)!;
+    push_u32_le(r0_body.ref, 0u32)!; -- placeholder for strtab_bytes (patched below)
+    push_u8(r0_body.ref, encode_atom_kind(atom_key.kind))!;
+    push_u8(r0_body.ref, role_tag)!;
+    push_u8(r0_body.ref, encode_env_abi_kind(atom_key.physical.env_abi_kind))!;
+    push_u8(r0_body.ref, 0u8)!;
+    push_u32_le(r0_body.ref, role_payload)!;
+    let aug_arr = atom_key.augment_hash.bytes;
+    let erased_arr = atom_key.physical.erased_abi_args.bytes;
+    let disp_arr = atom_key.physical.dispatch_hash.bytes;
+    push_slice(r0_body.ref, aug_arr.as_slice())!;
+    push_slice(r0_body.ref, erased_arr.as_slice())!;
+    push_slice(r0_body.ref, disp_arr.as_slice())!;
+    push_u64_le(r0_body.ref, 0u64)!;
+
+    -- 4. SectionToc[] (56B each)
+    let sec_count = hdr.section_tocs.len();
+    for i in 0usize..sec_count {
+        let toc = hdr.section_tocs.get(i).unwrap();
+        let name_sym = if i < hdr.section_names.len() {
+            hdr.section_names.get(i).unwrap()
+        } else {
+            SymId.empty
+        }
+        let name_off = append_wire_str(strtab.ref, strings, name_sym)!;
+        let pay_off = if i < sec_rel_offs.len() {
+            sec_rel_offs.get(i).unwrap()
+        } else {
+            toc.payload_rel_off
+        }
+        let byte_len = if i < sec_lens.len() { sec_lens.get(i).unwrap() } else { toc.byte_len }
+        push_u8(r0_body.ref, toc.kind.code())!;
+        push_u8(r0_body.ref, toc.align_log2)!;
+        push_u8(r0_body.ref, toc.icf_flags)!;
+        push_u8(r0_body.ref, 0u8)!;
+        push_u32_le(r0_body.ref, name_off)!;
+        push_u32_le(r0_body.ref, pay_off)!;
+        push_u32_le(r0_body.ref, byte_len)!;
+        push_u32_le(r0_body.ref, toc.reloc_start)!;
+        push_u32_le(r0_body.ref, toc.reloc_count)!;
+        let toc_hash_arr = toc.canonical_content_hash.bytes;
+        push_slice(r0_body.ref, toc_hash_arr.as_slice())!;
+    }
+
+    -- 5. BbLayoutEntry[] (16B each)
+    for i in 0usize..hdr.bb_layout.len() {
+        let bb = hdr.bb_layout.get(i).unwrap();
+        push_u16_le(r0_body.ref, bb.section_idx)!;
+        push_u16_le(r0_body.ref, bb.flags)!;
+        push_u32_le(r0_body.ref, bb.rel_offset)!;
+        push_u32_le(r0_body.ref, bb.byte_len)!;
+        push_u32_le(r0_body.ref, bb.exec_weight)!;
+    }
+
+    -- 6. BbEdgeSummary[] (16B each)
+    for i in 0usize..hdr.bb_edges.len() {
+        let e = hdr.bb_edges.get(i).unwrap();
+        push_u32_le(r0_body.ref, e.from_bb)!;
+        push_u32_le(r0_body.ref, e.to_target.to_u32())!;
+        push_u32_le(r0_body.ref, e.weight)!;
+        push_u8(r0_body.ref, e.kind)!;
+        push_u8(r0_body.ref, 0u8)!;
+        push_u8(r0_body.ref, 0u8)!;
+        push_u8(r0_body.ref, 0u8)!;
+    }
+
+    -- 7. PatchPointEntry[] (16B each)
+    for i in 0usize..hdr.patch_points.len() {
+        let p = hdr.patch_points.get(i).unwrap();
+        push_u16_le(r0_body.ref, p.section_idx)!;
+        push_u8(r0_body.ref, p.reg_id)!;
+        push_u8(r0_body.ref, p.patch_kind)!;
+        push_u32_le(r0_body.ref, p.offset)!;
+        push_u16_le(r0_body.ref, p.byte_len)!;
+        push_u16_le(r0_body.ref, p.frame_delta_bytes)!;
+        push_u32_le(r0_body.ref, 0u32)!;
+    }
+
+    -- 8. ExportedSymbol[] (24B each)
+    for i in 0usize..hdr.exports.len() {
+        let ex = hdr.exports.get(i).unwrap();
+        let name_off = append_wire_str(strtab.ref, strings, ex.name)!;
+        push_u32_le(r0_body.ref, name_off)!;
+        push_u16_le(r0_body.ref, ex.section_idx)!;
+        push_u8(r0_body.ref, encode_vis(ex.visibility))!;
+        push_u8(r0_body.ref, 0u8)!;
+        push_u32_le(r0_body.ref, ex.offset)!;
+        push_u32_le(r0_body.ref, ex.size)!;
+        push_u32_le(r0_body.ref, ex.align)!;
+        push_u32_le(r0_body.ref, 0u32)!;
+    }
+
+    -- 9. ImportedRef[] (28B each)
+    for i in 0usize..hdr.imports.len() {
+        let im = hdr.imports.get(i).unwrap();
+        let name_off = append_wire_str(strtab.ref, strings, im.symbol)!;
+        let imp_flags: u8 =
+            builtin
+                .math
+                .bit_or(
+                    if im.expected_interface.is_some() { 1u8 } else { 0u8 },
+                    builtin
+                        .math
+                        .bit_or(
+                            if im.is_extern_c { 2u8 } else { 0u8 },
+                            if im.is_weak_extern { 4u8 } else { 0u8 },
+                        ),
+                );
+        let iface = im.expected_interface.unwrap_or(Digest128.ZERO);
+        let iface_arr = iface.bytes;
+        push_u32_le(r0_body.ref, name_off)!;
+        push_u8(r0_body.ref, imp_flags)!;
+        push_u8(r0_body.ref, 0u8)!;
+        push_u16_le(r0_body.ref, 0u16)!;
+        push_slice(r0_body.ref, iface_arr.as_slice())!;
+        push_u32_le(r0_body.ref, 0u32)!;
+    }
+
+    -- 10. HydrationContract[] (28B each)
+    let zero128_arr = Digest128.ZERO.bytes;
+    for i in 0usize..hdr.contracts.len() {
+        let c = hdr.contracts.get(i).unwrap();
+        c match {
+            .interface_match { expected } => {
+                let exp_arr = expected.bytes;
+                push_u32_le(r0_body.ref, 0u32)!;
+                push_slice(r0_body.ref, exp_arr.as_slice())!;
+                push_u64_le(r0_body.ref, 0u64)!;
+            },
+            .certified_max_frame { bound_bytes } => {
+                push_u32_le(r0_body.ref, 1u32)!;
+                push_slice(r0_body.ref, zero128_arr.as_slice())!;
+                push_u32_le(r0_body.ref, bound_bytes)!;
+                push_u32_le(r0_body.ref, 0u32)!;
+            },
+            .layout_match { type_id, bytes, align } => {
+                let tid_arr = type_id.bytes;
+                push_u32_le(r0_body.ref, 2u32)!;
+                push_slice(r0_body.ref, tid_arr.as_slice())!;
+                push_u32_le(r0_body.ref, bytes)!;
+                push_u32_le(r0_body.ref, align)!;
+            },
+            .target_feature_gate { required_mask } => {
+                push_u32_le(r0_body.ref, 3u32)!;
+                push_slice(r0_body.ref, zero128_arr.as_slice())!;
+                push_u64_le(r0_body.ref, required_mask)!;
+            },
+        }
+    }
+
+    -- Patch strtab_bytes in directory + append inline strtab
+    let strtab_len_bytes = strtab.len().as(u32).to_le_bytes();
+    for i in 0usize..4usize {
+        r0_body.set(dir_pos + 20usize + i, strtab_len_bytes[i].*);
+    }
+    push_slice(r0_body.ref, strtab.as_slice())!;
+
+    -- Finalize FlprodHeader with exact 4 KiB page-aligned region offsets
+    let r0_total = FLPROD_HEADER_BYTES + r0_body.len();
+    let r1_off = align_up_u64(r0_total.as(u64), FLPROD_PAGE_ALIGN).ok_or(ProductErr.CountOverflow)!;
+    let r1_len = r1_buf.len().as(u64);
+    let r2_len = r2_buf.len().as(u64);
+    let r2_off = if r2_len > 0u64 {
+        let r1_end = r1_off.checked_add(r1_len).ok_or(ProductErr.CountOverflow)!;
+        align_up_u64(r1_end, FLPROD_PAGE_ALIGN).ok_or(ProductErr.CountOverflow)!
+    } else {
+        0u64
+    }
+
+    var wire = hdr.wire.*;
+    wire.magic = FLPROD_MAGIC;
+    wire.format_version = FLPROD_FORMAT_VERSION;
+    if r2_len > 0u64 {
+        wire.flags = builtin.math.bit_or(wire.flags, FLPROD_FLAG_HAS_DEBUG);
+    }
+    wire.region0_bytes = r0_total.as(u32);
+    wire.region1_offset = r1_off;
+    wire.region1_bytes = r1_len;
+    wire.region2_offset = r2_off;
+    wire.region2_bytes = r2_len;
+    wire.section_count = hdr.section_tocs.len().as(u16);
+    wire.export_count = hdr.exports.len().as(u16);
+    wire.import_count = hdr.imports.len().as(u16);
+    wire.contract_count = hdr.contracts.len().as(u16);
+    wire.bb_count = hdr.bb_layout.len().as(u32);
+    wire.bb_edge_count = hdr.bb_edges.len().as(u32);
+
+    var out = Vec<u8, .A = A, .allocator = allocator>.new();
+    write_flprod_header(out.ref, wire)!;
+    push_slice(out.ref, r0_body.as_slice())!;
+    pad_to_page(out.ref)!;
+    push_slice(out.ref, r1_buf.as_slice())!;
+    if r2_len > 0u64 {
+        pad_to_page(out.ref)!;
+        push_slice(out.ref, r2_buf.as_slice())!;
+    }
+    out
+}
+
+pub fn encode_flprod(
+    product: *CguProduct,
+    strings: *StringPool,
+) -> !DecideAllocErr(allocator) !ProductErr Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<
+        allocator>(ProductErr, try_encode_flprod<.A = A, .allocator = allocator>(product, strings))
+}
+
+pub struct DecodedRegion0 {
+    pub header: CguProductHeader,
+    pub reloc_count: u32,
+    pub relocs_rel_off: u32,
+}
+
+{-
+    Phase A header-only decoder: reads ONLY `[0 .. wire.region0_bytes)` and NEVER touches
+    Region 1 (code/data) or Region 2 (DWARF)!
+-}
+pub fn decode_flprod_region0(
+    region0_buf: Slice<u8>,
+    strings: *StringPool,
+) -> ![AllocErr, ProductErr] DecodedRegion0
+where
+    outcomes
+        modify(strings)
+            and read(region0_buf, .heap)
+            and write(.heap)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
+{
+    let wire = decode_flprod_header(region0_buf)!;
+    let r0_len = wire.region0_bytes.as(usize);
+    return error ProductErr.TruncatedBuffer while region0_buf.len() < r0_len;
+    let buf = region0_buf.slice(0usize, r0_len).unwrap();
+
+    var pos = FLPROD_HEADER_BYTES;
+    return error ProductErr.TruncatedBuffer while pos + FLPROD_IPRA_BYTES + FLPROD_DIR_BYTES > buf.len();
+
+    let ipra = IpraFnSummary {
+        gpr_clobber_mask: read_u16_le(buf, pos)!,
+        vec_clobber_mask: read_u16_le(buf, pos + 2usize)!,
+        kmask_clobber: read_u8(buf, pos + 4usize)!,
+        abi_flags: read_u8(buf, pos + 5usize)!,
+        callee_count: read_u16_le(buf, pos + 6usize)!,
+        actual_frame_bytes: read_u32_le(buf, pos + 8usize)!,
+        certified_bound_bytes: read_u32_le(buf, pos + 12usize)!,
+    }
+    pos += FLPROD_IPRA_BYTES;
+
+    let domain = DomainId.new(read_u16_le(buf, pos)!).ok_or(ProductErr.InvalidEnumTag)!;
+    let group = HydrateGroupId.new(read_u16_le(buf, pos + 2usize)!).ok_or(ProductErr.InvalidEnumTag)!;
+    let decl = DeclId.new(read_u32_le(buf, pos + 4usize)!).ok_or(ProductErr.InvalidEnumTag)!;
+    let patch_count = read_u32_le(buf, pos + 8usize)!.as(usize);
+    let reloc_count = read_u32_le(buf, pos + 12usize)!;
+    let relocs_rel_off = read_u32_le(buf, pos + 16usize)!;
+    let strtab_bytes = read_u32_le(buf, pos + 20usize)!.as(usize);
+    let atom_kind = decode_atom_kind(read_u8(buf, pos + 24usize)!)!;
+    let role_tag = read_u8(buf, pos + 25usize)!;
+    let env_abi_kind = decode_env_abi_kind(read_u8(buf, pos + 26usize)!)!;
+    let role_payload = read_u32_le(buf, pos + 28usize)!;
+    let augment_hash = read_digest128(buf, pos + 32usize)!;
+    let erased_abi_args = read_digest128(buf, pos + 48usize)!;
+    let dispatch_hash = read_digest128(buf, pos + 64usize)!;
+    pos += FLPROD_DIR_BYTES;
+
+    return error ProductErr.TruncatedBuffer while strtab_bytes > buf.len();
+    let strtab = buf.slice(buf.len() - strtab_bytes, buf.len()).unwrap();
+
+    let role = role_tag match {
+        0u8 => EntryRole.normal_fn,
+        1u8 => EntryRole.domain_entry(read_wire_str(strtab, role_payload, strings)!),
+        2u8 => EntryRole.domain_helper,
+        3u8 => EntryRole.rt_primitive,
+        4u8 => EntryRole.data_blob,
+        5u8 => EntryRole.split_child(role_payload),
+        _ => return error ProductErr.InvalidEnumTag,
+    }
+
+    let key = CguAtomKey {
+        domain: domain,
+        role: role,
+        kind: atom_kind,
+        augment_hash: augment_hash,
+        physical: PhysicalCodegenKey {
+            decl: decl,
+            erased_abi_args: erased_abi_args,
+            env_abi_kind: env_abi_kind,
+            dispatch_hash: dispatch_hash,
+        },
+    }
+    var header = CguProductHeader.new(key, group, wire.payload_kind);
+    header.wire = wire;
+    header.ipra = ipra;
+
+    -- Sections
+    let sec_count = wire.section_count.as(usize);
+    for _ in 0usize..sec_count {
+        return error ProductErr.TruncatedBuffer while pos + FLPROD_TOC_BYTES > buf.len() - strtab_bytes;
+        let kind = SectionKind.from_code(read_u8(buf, pos)!).ok_or(ProductErr.InvalidEnumTag)!;
+        let align_log2 = read_u8(buf, pos + 1usize)!;
+        let icf_flags = read_u8(buf, pos + 2usize)!;
+        let name_off = read_u32_le(buf, pos + 4usize)!;
+        let pay_off = read_u32_le(buf, pos + 8usize)!;
+        let byte_len = read_u32_le(buf, pos + 12usize)!;
+        let reloc_start = read_u32_le(buf, pos + 16usize)!;
+        let sec_reloc_count = read_u32_le(buf, pos + 20usize)!;
+        let hash = read_digest256(buf, pos + 24usize)!;
+        let name_sym = read_wire_str(strtab, name_off, strings)!;
+        header
+            .section_tocs
+            .try_push(
+                SectionToc {
+                    kind: kind,
+                    align_log2: align_log2,
+                    icf_flags: icf_flags,
+                    _pad0: 0u8,
+                    name_str_off: name_off,
+                    payload_rel_off: pay_off,
+                    byte_len: byte_len,
+                    reloc_start: reloc_start,
+                    reloc_count: sec_reloc_count,
+                    canonical_content_hash: hash,
+                },
+            )!;
+        header.section_names.try_push(name_sym)!;
+        pos += FLPROD_TOC_BYTES;
+    }
+
+    -- BbLayoutEntry[]
+    for _ in 0usize..wire.bb_count.as(usize) {
+        return error ProductErr.TruncatedBuffer while pos + FLPROD_BB_BYTES > buf.len() - strtab_bytes;
+        header
+            .bb_layout
+            .try_push(
+                BbLayoutEntry {
+                    section_idx: read_u16_le(buf, pos)!,
+                    flags: read_u16_le(buf, pos + 2usize)!,
+                    rel_offset: read_u32_le(buf, pos + 4usize)!,
+                    byte_len: read_u32_le(buf, pos + 8usize)!,
+                    exec_weight: read_u32_le(buf, pos + 12usize)!,
+                },
+            )!;
+        pos += FLPROD_BB_BYTES;
+    }
+
+    -- BbEdgeSummary[]
+    for _ in 0usize..wire.bb_edge_count.as(usize) {
+        return error ProductErr.TruncatedBuffer while pos + FLPROD_BB_EDGE_BYTES > buf.len() - strtab_bytes;
+        header
+            .bb_edges
+            .try_push(
+                BbEdgeSummary {
+                    from_bb: read_u32_le(buf, pos)!,
+                    to_target: DiskHandle.from_u32(read_u32_le(buf, pos + 4usize)!),
+                    weight: read_u32_le(buf, pos + 8usize)!,
+                    kind: read_u8(buf, pos + 12usize)!,
+                    _pad: [0u8, 0u8, 0u8],
+                },
+            )!;
+        pos += FLPROD_BB_EDGE_BYTES;
+    }
+
+    -- PatchPointEntry[]
+    for _ in 0usize..patch_count {
+        return error ProductErr.TruncatedBuffer while pos + FLPROD_PATCH_BYTES > buf.len() - strtab_bytes;
+        header
+            .patch_points
+            .try_push(
+                PatchPointEntry {
+                    section_idx: read_u16_le(buf, pos)!,
+                    reg_id: read_u8(buf, pos + 2usize)!,
+                    patch_kind: read_u8(buf, pos + 3usize)!,
+                    offset: read_u32_le(buf, pos + 4usize)!,
+                    byte_len: read_u16_le(buf, pos + 8usize)!,
+                    frame_delta_bytes: read_u16_le(buf, pos + 10usize)!,
+                    _pad0: 0u32,
+                },
+            )!;
+        pos += FLPROD_PATCH_BYTES;
+    }
+
+    -- Exports
+    for _ in 0usize..wire.export_count.as(usize) {
+        return error ProductErr.TruncatedBuffer while pos + WIRE_EXPORT_BYTES > buf.len() - strtab_bytes;
+        let name_off = read_u32_le(buf, pos)!;
+        let name_sym = read_wire_str(strtab, name_off, strings)!;
+        header
+            .exports
+            .try_push(
+                ExportedSymbol {
+                    name: name_sym,
+                    section_idx: read_u16_le(buf, pos + 4usize)!,
+                    visibility: decode_vis(read_u8(buf, pos + 6usize)!)!,
+                    offset: read_u32_le(buf, pos + 8usize)!,
+                    size: read_u32_le(buf, pos + 12usize)!,
+                    align: read_u32_le(buf, pos + 16usize)!,
+                },
+            )!;
+        pos += WIRE_EXPORT_BYTES;
+    }
+
+    -- Imports
+    for _ in 0usize..wire.import_count.as(usize) {
+        return error ProductErr.TruncatedBuffer while pos + WIRE_IMPORT_BYTES > buf.len() - strtab_bytes;
+        let name_off = read_u32_le(buf, pos)!;
+        let imp_flags = read_u8(buf, pos + 4usize)!;
+        let iface = read_digest128(buf, pos + 8usize)!;
+        let name_sym = read_wire_str(strtab, name_off, strings)!;
+        let has_iface = builtin.math.bit_and(imp_flags, 1u8) != 0u8;
+        header
+            .imports
+            .try_push(
+                ImportedRef {
+                    symbol: name_sym,
+                    expected_interface: if has_iface { iface } else { null },
+                    is_extern_c: builtin.math.bit_and(imp_flags, 2u8) != 0u8,
+                    is_weak_extern: builtin.math.bit_and(imp_flags, 4u8) != 0u8,
+                },
+            )!;
+        pos += WIRE_IMPORT_BYTES;
+    }
+
+    -- Contracts
+    for _ in 0usize..wire.contract_count.as(usize) {
+        return error ProductErr.TruncatedBuffer while pos + WIRE_CONTRACT_BYTES > buf.len() - strtab_bytes;
+        let tag = read_u32_le(buf, pos)!;
+        let dig = read_digest128(buf, pos + 4usize)!;
+        let w0 = read_u32_le(buf, pos + 20usize)!;
+        let w1 = read_u32_le(buf, pos + 24usize)!;
+        let w64 = read_u64_le(buf, pos + 20usize)!;
+        let contract = tag match {
+            0u32 => HydrationContract.interface_match { expected: dig },
+            1u32 => HydrationContract.certified_max_frame { bound_bytes: w0 },
+            2u32 => HydrationContract.layout_match { type_id: dig, bytes: w0, align: w1 },
+            3u32 => HydrationContract.target_feature_gate { required_mask: w64 },
+            _ => return error ProductErr.InvalidEnumTag,
+        }
+        header.contracts.try_push(contract)!;
+        pos += WIRE_CONTRACT_BYTES;
+    }
+
+    DecodedRegion0 { header: header, reloc_count: reloc_count, relocs_rel_off: relocs_rel_off }
+}
+
+pub struct DecodedRegion1 {
+    pub sections: Vec<SectionBlob>,
+    pub relocs: Vec<CompactReloc>,
+}
+
+{-
+    Phase B payload decoder: decodes ONLY Region 1 bytes `[region1_offset .. +region1_bytes)`
+    for native sections and compact relocations.
+-}
+pub fn decode_flprod_region1(
+    region1_buf: Slice<u8>,
+    tocs: Slice<SectionToc>,
+    reloc_count: u32,
+    relocs_rel_off: u32,
+) -> ![AllocErr, ProductErr] DecodedRegion1 {
+    var sections = Vec<SectionBlob>.new();
+    for i in 0usize..tocs.len() {
+        let toc = tocs[i].*;
+        if toc.kind matches .bss_zero {
+            -- SHT_NOBITS occupies 0 bytes in Region 1; virtual allocation size lives in `toc.byte_len`
+            sections.try_push(SectionBlob { toc: toc, bytes: Vec<u8>.new() })!;
+            continue;
+        }
+        let start = toc.payload_rel_off.as(usize);
+        let end = start.checked_add(toc.byte_len.as(usize)).ok_or(ProductErr.TruncatedBuffer)!;
+        let slice? = region1_buf.slice(start, end) else { return error ProductErr.TruncatedBuffer; }
+        var bytes = Vec<u8>.try_with_capacity(slice.len())!;
+        push_slice(bytes.ref, slice)!;
+        sections.try_push(SectionBlob { toc: toc, bytes: bytes })!;
+    }
+
+    var relocs = Vec<CompactReloc>.try_with_capacity(reloc_count.as(usize))!;
+    var rpos = relocs_rel_off.as(usize);
+    for _ in 0usize..reloc_count.as(usize) {
+        return error ProductErr.TruncatedBuffer while rpos + FLPROD_RELOC_BYTES > region1_buf.len();
+        relocs
+            .try_push(
+                CompactReloc {
+                    section_idx: read_u16_le(region1_buf, rpos)!,
+                    kind: read_u8(region1_buf, rpos + 2usize)!,
+                    _pad0: read_u8(region1_buf, rpos + 3usize)!,
+                    offset: read_u32_le(region1_buf, rpos + 4usize)!,
+                    target: DiskHandle.from_u32(read_u32_le(region1_buf, rpos + 8usize)!),
+                    addend: read_i32_le(region1_buf, rpos + 12usize)!,
+                },
+            )!;
+        rpos += FLPROD_RELOC_BYTES;
+    }
+
+    DecodedRegion1 { sections: sections, relocs: relocs }
+}
+
+{-
+    Phase C debug region slice helper (zero-copy view into Region 2).
+-}
+pub fn flprod_region2_slice(full_buf: Slice<u8>, wire: FlprodHeader) -> &full_buf !ProductErr Slice<u8> {
+    return Slice<u8>.empty() while wire.region2_offset == 0u64 or wire.region2_bytes == 0u64;
+    let start = wire.region2_offset.as(usize);
+    let end = start.checked_add(wire.region2_bytes.as(usize)).ok_or(ProductErr.TruncatedBuffer)!;
+    let slice? = full_buf.slice(start, end) else { return error ProductErr.TruncatedBuffer; }
+    slice
+}
+
+{-
+    Path 2 full in-memory decoder (`Region 0 + Region 1 + Region 2`).
+-}
+pub fn decode_flprod_full(full_buf: Slice<u8>, strings: *StringPool) -> ![AllocErr, ProductErr] CguProduct
+where
+    outcomes
+        modify(strings)
+            and read(full_buf, .heap)
+            and write(.heap)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
+{
+    let r0 = decode_flprod_region0(full_buf, strings)!;
+    let wire = r0.header.wire;
+    let r1_start = wire.region1_offset.as(usize);
+    let r1_end = r1_start.checked_add(wire.region1_bytes.as(usize)).ok_or(ProductErr.TruncatedBuffer)!;
+    let r1_slice? = full_buf.slice(r1_start, r1_end) else { return error ProductErr.TruncatedBuffer; }
+    let r2_slice = flprod_region2_slice(full_buf, wire)!;
+
+    let payload = wire.payload_kind match {
+        .native_sections => {
+            let r1 =
+                decode_flprod_region1(
+                    r1_slice,
+                    r0.header.section_tocs.as_slice(),
+                    r0.reloc_count,
+                    r0.relocs_rel_off,
+                )!;
+            var dbg = Vec<u8>.try_with_capacity(r2_slice.len())!;
+            push_slice(dbg.ref, r2_slice)!;
+            ProductPayload.native_sections { sections: r1.sections, relocs: r1.relocs, debug_bytes: dbg }
+        },
+        .frozen_mach_ir => {
+            var b = Vec<u8>.try_with_capacity(r1_slice.len())!;
+            push_slice(b.ref, r1_slice)!;
+            ProductPayload.frozen_mach_ir { bytes: b }
+        },
+        .wasm_module => {
+            var b = Vec<u8>.try_with_capacity(r1_slice.len())!;
+            push_slice(b.ref, r1_slice)!;
+            ProductPayload.wasm_module { bytes: b }
+        },
+        .llvm_bitcode => {
+            var b = Vec<u8>.try_with_capacity(r1_slice.len())!;
+            push_slice(b.ref, r1_slice)!;
+            ProductPayload.llvm_bitcode { bytes: b }
+        },
+        .ext_blob => {
+            var b = Vec<u8>.try_with_capacity(r1_slice.len())!;
+            push_slice(b.ref, r1_slice)!;
+            ProductPayload.ext_blob { format: SymId.empty, bytes: b }
+        },
+    }
+    CguProduct { header: r0.header, payload: payload }
+}

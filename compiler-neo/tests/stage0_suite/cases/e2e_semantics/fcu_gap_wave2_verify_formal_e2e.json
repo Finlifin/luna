@@ -1,0 +1,3259 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave2_verify_formal_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_provable_decreases_loops_emit_willreturn_and_pass_verified_p5::w2_provable_loops_check",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn sum_countdown(n: i32) -> i32 {\n    var i: i32 = n;\n    var acc: i32 = 0i32;\n    while i > 0i32 {\n        decreases i;\n        acc = acc + i;\n        i = i - 1i32;\n    }\n    acc\n}\n\n^attrs.purity.p5\npub verified fn count_up_invariant(n: i32) -> r: i32\nwhere\n    requires n >= 0i32,\n    ensures r == n,\n{\n    var i: i32 = 0i32;\n    while i < n {\n        invariant i >= 0i32;\n        invariant i <= n;\n        decreases n - i;\n        i = i + 1i32;\n    }\n    i\n}\n\n^attrs.purity.p5\npub verified fn log2_steps(x: u32) -> i32 {\n    var n: u32 = x;\n    var steps: i32 = 0i32;\n    while n > 0u32 {\n        decreases n;\n        steps = steps + 1i32;\n        n = n / 2u32;\n    }\n    steps\n}\n\npub fn call_proven_loops() -> i32 {\n    sum_countdown(5i32) + count_up_invariant(7i32) + log2_steps(8u32)\n}\n\npub fn main() -> i32 {\n    call_proven_loops()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_provable_decreases_loops_emit_willreturn_and_pass_verified_p5::w2_provable_loops_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn sum_countdown(n: i32) -> i32 {\n    var i: i32 = n;\n    var acc: i32 = 0i32;\n    while i > 0i32 {\n        decreases i;\n        acc = acc + i;\n        i = i - 1i32;\n    }\n    acc\n}\n\n^attrs.purity.p5\npub verified fn count_up_invariant(n: i32) -> r: i32\nwhere\n    requires n >= 0i32,\n    ensures r == n,\n{\n    var i: i32 = 0i32;\n    while i < n {\n        invariant i >= 0i32;\n        invariant i <= n;\n        decreases n - i;\n        i = i + 1i32;\n    }\n    i\n}\n\n^attrs.purity.p5\npub verified fn log2_steps(x: u32) -> i32 {\n    var n: u32 = x;\n    var steps: i32 = 0i32;\n    while n > 0u32 {\n        decreases n;\n        steps = steps + 1i32;\n        n = n / 2u32;\n    }\n    steps\n}\n\npub fn call_proven_loops() -> i32 {\n    sum_countdown(5i32) + count_up_invariant(7i32) + log2_steps(8u32)\n}\n\npub fn main() -> i32 {\n    call_proven_loops()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "call_proven_loops",
+            "attr_contains": [
+              "willreturn"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_provable_decreases_loops_emit_willreturn_and_pass_verified_p5::w2_provable_loops_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn sum_countdown(n: i32) -> i32 {\n    var i: i32 = n;\n    var acc: i32 = 0i32;\n    while i > 0i32 {\n        decreases i;\n        acc = acc + i;\n        i = i - 1i32;\n    }\n    acc\n}\n\n^attrs.purity.p5\npub verified fn count_up_invariant(n: i32) -> r: i32\nwhere\n    requires n >= 0i32,\n    ensures r == n,\n{\n    var i: i32 = 0i32;\n    while i < n {\n        invariant i >= 0i32;\n        invariant i <= n;\n        decreases n - i;\n        i = i + 1i32;\n    }\n    i\n}\n\n^attrs.purity.p5\npub verified fn log2_steps(x: u32) -> i32 {\n    var n: u32 = x;\n    var steps: i32 = 0i32;\n    while n > 0u32 {\n        decreases n;\n        steps = steps + 1i32;\n        n = n / 2u32;\n    }\n    steps\n}\n\npub fn call_proven_loops() -> i32 {\n    sum_countdown(5i32) + count_up_invariant(7i32) + log2_steps(8u32)\n}\n\npub fn main() -> i32 {\n    call_proven_loops()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 26,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_provable_self_recursion_emits_willreturn_and_passes_verified_p5::w2_provable_rec_check",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn rec_sum(n: i32) -> i32\nwhere\n    decreases n,\n{\n    if n <= 0i32 {\n        0i32\n    } else {\n        n + rec_sum(n - 1i32)\n    }\n}\n\npub fn main() -> i32 {\n    rec_sum(6i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_provable_self_recursion_emits_willreturn_and_passes_verified_p5::w2_provable_rec_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn rec_sum(n: i32) -> i32\nwhere\n    decreases n,\n{\n    if n <= 0i32 {\n        0i32\n    } else {\n        n + rec_sum(n - 1i32)\n    }\n}\n\npub fn main() -> i32 {\n    rec_sum(6i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "rec_sum",
+            "attr_contains": [
+              "willreturn"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_provable_self_recursion_emits_willreturn_and_passes_verified_p5::w2_provable_rec_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn rec_sum(n: i32) -> i32\nwhere\n    decreases n,\n{\n    if n <= 0i32 {\n        0i32\n    } else {\n        n + rec_sum(n - 1i32)\n    }\n}\n\npub fn main() -> i32 {\n    rec_sum(6i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 21,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_unproven_or_overflow_unsafe_decreases_remains_rejected_without_willreturn::w2_unproven_no_willreturn",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\npub fn bad_const_dec(flag: bool) -> i32 {\n    while flag {\n        decreases 1i32;\n    }\n    0i32\n}\n\npub fn bad_overflow_step2(n: i32) -> i32 {\n    var i: i32 = 0i32;\n    while i < n {\n        decreases n - i;\n        i = i + 2i32;\n    }\n    i\n}\n\npub fn bad_conditional_dec(n: i32, cond: bool) -> i32 {\n    var i: i32 = n;\n    while i > 0i32 {\n        decreases i;\n        if cond {\n            i = i - 1i32;\n        }\n    }\n    i\n}\n\npub fn bad_rec_same(n: i32) -> i32\nwhere\n    decreases n,\n{\n    if n <= 0i32 {\n        0i32\n    } else {\n        bad_rec_same(n)\n    }\n}\n\npub fn main() -> i32 {\n    bad_const_dec(false) + bad_overflow_step2(0i32) + bad_conditional_dec(0i32, true) + bad_rec_same(0i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "bad_const_dec",
+            "attr_absent": [
+              "willreturn"
+            ]
+          },
+          {
+            "fn": "bad_overflow_step2",
+            "attr_absent": [
+              "willreturn"
+            ]
+          },
+          {
+            "fn": "bad_conditional_dec",
+            "attr_absent": [
+              "willreturn"
+            ]
+          },
+          {
+            "fn": "bad_rec_same",
+            "attr_absent": [
+              "willreturn"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_unproven_or_overflow_unsafe_decreases_remains_rejected_without_willreturn::w2_bad_verified_step2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn step2_unbounded(n: i32) -> i32 {\n    var i: i32 = 0i32;\n    while i < n {\n        decreases n - i;\n        i = i + 2i32;\n    }\n    i\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_unproven_or_overflow_unsafe_decreases_remains_rejected_without_willreturn::w2_bad_verified_cond",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn cond_dec(n: i32, flag: bool) -> i32 {\n    var i: i32 = n;\n    while i > 0i32 {\n        decreases i;\n        if flag {\n            i = i - 1i32;\n        }\n    }\n    i\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_verified_fn_linear_arithmetic_ensures_div_and_alias_soundness::w2_verified_arith_good",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nverified fn checked_increment(value: u32) -> result: u32\nwhere\n    requires value < 4294967295u32,\n    ensures result == value + 1u32,\n{\n    value + 1u32\n}\n\nverified fn abs_i32(x: i32) -> r: i32\nwhere\n    requires x > -2147483648i32,\n    ensures r >= 0i32,\n{\n    if x >= 0i32 {\n        x\n    } else {\n        -x\n    }\n}\n\nverified fn safe_div_branch(a: i32, b: i32) -> i32 {\n    if b == 0i32 or b == -1i32 {\n        return 0i32;\n    }\n    a / b\n}\n\nverified fn safe_div_u32_plus1(a: u32, b: u32) -> u32\nwhere\n    requires b < 1000u32,\n{\n    a / (b + 1u32)\n}\n\nverified fn transitive_chain(a: i32, b: i32, c: i32) -> i32\nwhere\n    requires a < b,\n    requires b < c,\n    requires a >= 0i32,\n    requires c <= 1000i32,\n{\n    asserts a < c;\n    asserts c - a >= 2i32;\n    c - a\n}\n\npub fn main() -> i32 {\n    let x = checked_increment(9u32);\n    let y = abs_i32(-7i32);\n    let d1 = safe_div_branch(20i32, 4i32);\n    let d2 = safe_div_u32_plus1(12u32, 3u32);\n    let t = transitive_chain(1i32, 2i32, 5i32);\n    x.as(i32) + y + d1 + d2.as(i32) + t\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_verified_fn_linear_arithmetic_ensures_div_and_alias_soundness::w2_verified_arith_good_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nverified fn checked_increment(value: u32) -> result: u32\nwhere\n    requires value < 4294967295u32,\n    ensures result == value + 1u32,\n{\n    value + 1u32\n}\n\nverified fn abs_i32(x: i32) -> r: i32\nwhere\n    requires x > -2147483648i32,\n    ensures r >= 0i32,\n{\n    if x >= 0i32 {\n        x\n    } else {\n        -x\n    }\n}\n\nverified fn safe_div_branch(a: i32, b: i32) -> i32 {\n    if b == 0i32 or b == -1i32 {\n        return 0i32;\n    }\n    a / b\n}\n\nverified fn safe_div_u32_plus1(a: u32, b: u32) -> u32\nwhere\n    requires b < 1000u32,\n{\n    a / (b + 1u32)\n}\n\nverified fn transitive_chain(a: i32, b: i32, c: i32) -> i32\nwhere\n    requires a < b,\n    requires b < c,\n    requires a >= 0i32,\n    requires c <= 1000i32,\n{\n    asserts a < c;\n    asserts c - a >= 2i32;\n    c - a\n}\n\npub fn main() -> i32 {\n    let x = checked_increment(9u32);\n    let y = abs_i32(-7i32);\n    let d1 = safe_div_branch(20i32, 4i32);\n    let d2 = safe_div_u32_plus1(12u32, 3u32);\n    let t = transitive_chain(1i32, 2i32, 5i32);\n    x.as(i32) + y + d1 + d2.as(i32) + t\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 29,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_verified_fn_linear_arithmetic_ensures_div_and_alias_soundness::w2_bad_alias_assert",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn aliased_mutation() -> i32 {\n    var x: i32 = 5i32;\n    let p = x.ref;\n    p.* = 0i32;\n    asserts x == 5i32;\n    x\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_verified_fn_linear_arithmetic_ensures_div_and_alias_soundness::w2_bad_u32_div",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn bad_u32_div(a: u32, b: u32) -> u32 {\n    a / b\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7503"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::w2_verified_fn_linear_arithmetic_ensures_div_and_alias_soundness::w2_bad_ensures_inc",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn bad_inc_ensures(value: u32) -> result: u32\nwhere\n    requires value < 100u32,\n    ensures result == value + 2u32,\n{\n    value + 1u32\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::float_rounding_cannot_discharge_integer_obligations::rounding_assert",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub verified fn rounded() -> i32 {\n    let x = 16777216i32;\n    let y = 16777217i32;\n    if x.as(f32) == y.as(f32) {\n        asserts false;\n    }\n    0\n}\n\npub fn main() -> i32 { rounded() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::float_rounding_cannot_discharge_integer_obligations::rounding_div",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn rounded_divisor() -> i64 {\n    let x = 9007199254740992u64;\n    let y = 9007199254740993u64;\n    let divisor = 0i64;\n    if x.as(f64) == y.as(f64) {\n        return 100i64 / divisor;\n    }\n    42i64\n}\n\npub fn main() -> i32 { rounded_divisor().as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7503"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::float_rounding_cannot_discharge_integer_obligations::rounding_loop",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\npub fn rounded_loop() -> i32 {\n    let x = 9007199254740992u64;\n    let y = 9007199254740993u64;\n    if x.as(f64) == y.as(f64) {\n        while true {\n            decreases 0i64;\n        }\n    }\n    42\n}\n\npub fn main() -> i32 { rounded_loop() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "rounded_loop",
+            "attr_absent": [
+              "willreturn"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_continue_must_establish_the_target_loops_decrease::continue_outer",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn skip_decrement(start: i64) -> i64\nwhere requires start >= 0i64\n{\n    var n = start;\n    while:outer n > 0i64 {\n        decreases n;\n        var k = 1i64;\n        while k > 0i64 {\n            decreases k;\n            k = k - 1i64;\n            continue outer;\n        }\n        n = n - 1i64;\n    }\n    n\n}\n\npub fn main() -> i32 { skip_decrement(5i64).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_continue_must_establish_the_target_loops_decrease::continue_outer_p5",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub fn skip_decrement(start: i64) -> i64\nwhere requires start >= 0i64\n{\n    var n = start;\n    while:outer n > 0i64 {\n        decreases n;\n        var k = 1i64;\n        while k > 0i64 {\n            decreases k;\n            k = k - 1i64;\n            continue outer;\n        }\n        n = n - 1i64;\n    }\n    n\n}\n\npub fn main() -> i32 { skip_decrement(5i64).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_continue_must_establish_the_target_loops_decrease::continue_outer_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n\npub fn skip_decrement(start: i64) -> i64\nwhere requires start >= 0i64\n{\n    var n = start;\n    while:outer n > 0i64 {\n        decreases n;\n        var k = 1i64;\n        while k > 0i64 {\n            decreases k;\n            k = k - 1i64;\n            continue outer;\n        }\n        n = n - 1i64;\n    }\n    n\n}\n\npub fn main() -> i32 { skip_decrement(5i64).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "skip_decrement",
+            "attr_absent": [
+              "willreturn"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_continue_checks_invariants_even_when_the_measure_decreases",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub verified fn invalidate(start: i64) -> i64\nwhere requires start >= 2i64\n{\n    var n = start;\n    var divisor = 1i64;\n    while:outer n > 0i64 {\n        invariant divisor != 0i64;\n        decreases n;\n        let _ = 100i64 / divisor;\n        n = n - 1i64;\n        var k = 1i64;\n        while k > 0i64 {\n            decreases k;\n            k = k - 1i64;\n            divisor = 0i64;\n            continue outer;\n        }\n        divisor = 1i64;\n    }\n    n\n}\n\npub fn main() -> i32 { invalidate(2i64).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504",
+          "E7503"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_continue_and_break_keep_valid_outer_proofs::continue_ok",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn countdown(start: i64, stop: bool) -> i64\nwhere requires start >= 0i64\n{\n    var n = start;\n    while:outer n > 0i64 {\n        decreases n;\n        n = n - 1i64;\n        var k = 1i64;\n        while k > 0i64 {\n            decreases k;\n            k = k - 1i64;\n            if stop { break outer; }\n            continue outer;\n        }\n    }\n    n\n}\n\npub fn main() -> i32 {\n    if countdown(4i64, true) != 3i64 { return 1; }\n    if countdown(4i64, false) != 0i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "countdown",
+            "attr_contains": [
+              "willreturn"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_continue_and_break_keep_valid_outer_proofs::continue_ok_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn countdown(start: i64, stop: bool) -> i64\nwhere requires start >= 0i64\n{\n    var n = start;\n    while:outer n > 0i64 {\n        decreases n;\n        n = n - 1i64;\n        var k = 1i64;\n        while k > 0i64 {\n            decreases k;\n            k = k - 1i64;\n            if stop { break outer; }\n            continue outer;\n        }\n    }\n    n\n}\n\npub fn main() -> i32 {\n    if countdown(4i64, true) != 3i64 { return 1; }\n    if countdown(4i64, false) != 0i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::closure_returns_belong_to_the_inner_callable::closure_return",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npub verified fn construct() -> r: i64\nwhere ensures r > 0i64\n{\n    let g = |x: i64| -> i64 {\n        if x < 0i64 { return -5i64; }\n        1i64\n    };\n    let _ = g;\n    42i64\n}\n\npub fn main() -> i32 {\n    if construct() == 42i64 { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::closure_returns_belong_to_the_inner_callable::closure_return_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npub verified fn construct() -> r: i64\nwhere ensures r > 0i64\n{\n    let g = |x: i64| -> i64 {\n        if x < 0i64 { return -5i64; }\n        1i64\n    };\n    let _ = g;\n    42i64\n}\n\npub fn main() -> i32 {\n    if construct() == 42i64 { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::closure_returns_belong_to_the_inner_callable::closure_outer_return",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub verified fn construct() -> r: i64\nwhere ensures r > 0i64\n{\n    let g = |x: i64| -> i64 {\n        if x < 0i64 { return -5i64; }\n        1i64\n    };\n    let _ = g;\n    -42i64\n}\n\npub fn main() -> i32 {\n    if construct() == -42i64 { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::closure_construction_does_not_execute_the_loop::closure_make",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn make_only() -> i64 {\n    let g = |n: i64| -> i64 {\n        while n > 0i64 { let _ = n; }\n        0i64\n    };\n    let _ = g;\n    42i64\n}\n\npub fn main() -> i32 {\n    if make_only() == 42i64 { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::closure_construction_does_not_execute_the_loop::closure_make_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn make_only() -> i64 {\n    let g = |n: i64| -> i64 {\n        while n > 0i64 { let _ = n; }\n        0i64\n    };\n    let _ = g;\n    42i64\n}\n\npub fn main() -> i32 {\n    if make_only() == 42i64 { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "make_only",
+            "attr_contains": [
+              "willreturn"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::closure_construction_does_not_execute_the_loop::closure_make_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn make_only() -> i64 {\n    let g = |n: i64| -> i64 {\n        while n > 0i64 { let _ = n; }\n        0i64\n    };\n    let _ = g;\n    42i64\n}\n\npub fn main() -> i32 {\n    if make_only() == 42i64 { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::closure_construction_does_not_execute_the_loop::closure_call",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.purity.p5\npub verified fn make_only() -> i64 {\n    let g = |n: i64| -> i64 {\n        while n > 0i64 { let _ = n; }\n        0i64\n    };\n    let _ = g(1i64);\n    42i64\n}\n\npub fn main() -> i32 {\n    if make_only() == 42i64 { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::closure_body_still_requires_local_safety_proofs::closure_div",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub verified fn construct() -> i64 {\n    let g = |x: i64| -> i64 {\n        let h = |y: i64| -> i64 { 100i64 / y };\n        let _ = h;\n        x\n    };\n    let _ = g;\n    42i64\n}\n\npub fn main() -> i32 { construct().as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7503"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::closure_body_still_requires_local_safety_proofs::closure_assert",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub verified fn construct() -> i64 {\n    let g = |x: i64| -> i64 {\n        let h = |y: i64| -> i64 { asserts false; y };\n        let _ = h;\n        x\n    };\n    let _ = g;\n    42i64\n}\n\npub fn main() -> i32 { construct().as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::drop_cycle_invalidates_public_p5_contracts::drop_public",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub struct Guard {}\n\nimpl Drop for Guard {\n    ^attrs.purity.p5\n    fn drop(*self) -> void {\n        let _ = through_guard();\n    }\n}\n\n^attrs.purity.p5\npub verified fn through_guard() -> i64 {\n    let guard = Guard {};\n    1i64\n}\n\npub fn main() -> i32 {\n    let _ = through_guard();\n    7\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "E9001"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::drop_cycle_invalidates_public_p5_contracts::nested_cleanup_cycle",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub struct Guard {}\nstruct Owner { guard: Guard }\n\nimpl Drop for Guard {\n    ^attrs.purity.p5\n    fn drop(*self) -> void {\n        let _ = through_guard();\n    }\n}\n\n^attrs.purity.p5\npub verified fn through_guard() -> i64 {\n    let owner = Owner { guard: Guard {} };\n    1i64\n}\n\npub fn main() -> i32 {\n    let _ = through_guard();\n    7\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "E9001"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::drop_cycle_invalidates_public_p5_contracts::drop_acyclic",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npub struct Guard {}\n\nimpl Drop for Guard {\n    ^attrs.purity.p5\n    fn drop(*self) -> void {\n        let _ = 1i64;\n    }\n}\n\n^attrs.purity.p5\npub verified fn through_guard() -> i64 {\n    let guard = Guard {};\n    1i64\n}\n\npub fn main() -> i32 {\n    let _ = through_guard();\n    7\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::drop_cycle_invalidates_public_p5_contracts::drop_temp",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub struct Guard {}\n\nimpl Drop for Guard {\n    ^attrs.purity.p5\n    fn drop(*self) -> void {\n        let _ = through_guard();\n    }\n}\n\n^attrs.purity.p5\npub verified fn through_guard() -> i64 {\n    let _ = Guard {};\n    1i64\n}\n\npub fn main() -> i32 {\n    let _ = through_guard();\n    7\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::drop_cycle_in_private_helpers_is_not_a_query_cycle::drop_private",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Guard { n: i64 }\n\nimpl Drop for Guard {\n    fn drop(*self) -> void {\n        if self.*.n > 0i64 { let _ = through_guard(self.*.n); }\n    }\n}\n\n^attrs.purity.p5\nfn through_guard(n: i64) -> i64 {\n    let guard = Guard { n: n };\n    n\n}\n\npub fn main() -> i32 { through_guard(0i64).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "E9001"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::drop_cycle_in_private_helpers_is_not_a_query_cycle::drop_private_safe",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Guard { n: i64 }\n\nimpl Drop for Guard {\n    fn drop(*self) -> void {\n        if self.*.n > 0i64 { let _ = through_guard(self.*.n); }\n    }\n}\n\n\nfn through_guard(n: i64) -> i64 {\n    let guard = Guard { n: n };\n    n\n}\n\npub fn main() -> i32 { through_guard(0i64).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::drop_cycle_in_private_helpers_is_not_a_query_cycle::drop_private_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nstruct Guard { n: i64 }\n\nimpl Drop for Guard {\n    fn drop(*self) -> void {\n        if self.*.n > 0i64 { let _ = through_guard(self.*.n); }\n    }\n}\n\n\nfn through_guard(n: i64) -> i64 {\n    let guard = Guard { n: n };\n    n\n}\n\npub fn main() -> i32 { through_guard(0i64).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "through_guard",
+            "attr_absent": [
+              "willreturn"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::drop_cycle_in_private_helpers_is_not_a_query_cycle::drop_private_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Guard { n: i64 }\n\nimpl Drop for Guard {\n    fn drop(*self) -> void {\n        if self.*.n > 0i64 { let _ = through_guard(self.*.n); }\n    }\n}\n\n\nfn through_guard(n: i64) -> i64 {\n    let guard = Guard { n: n };\n    n\n}\n\npub fn main() -> i32 { through_guard(0i64).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::drop_cycle_discovery_respects_moved_results",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npub struct Guard {}\n\nimpl Drop for Guard {\n    fn drop(*self) -> void {\n        let _ = make_guard();\n    }\n}\n\n^attrs.purity.p5\npub verified fn make_guard() -> Guard {\n    let guard = Guard {};\n    guard\n}\n\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::concrete_trait_recursion_cannot_claim_p5::trait_cycle",
+      "mode": "build_fail",
+      "files": {
+        "main.fl": "\npub trait Ping {\n    ^attrs.purity.p5\n    fn ping(self) -> i64;\n}\n\npub struct S {}\npub struct Other {}\n\nimpl Ping for Other {\n    ^attrs.purity.p5\n    fn ping(self) -> i64 { 7i64 }\n}\n\nimpl Ping for S {\n    ^attrs.purity.p5\n    fn ping(self) -> i64 { pong(S {}) }\n}\n\n^attrs.purity.p5\npub verified fn pong(x: T) -> i64\nwhere T, requires T :- Ping\n{\n    x.ping()\n}\n\npub fn main() -> i32 {\n    let _ = pong(S {});\n    7\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::concrete_trait_recursion_cannot_claim_p5::trait_chain",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npub trait Ping {\n    ^attrs.purity.p5\n    fn ping(self) -> i64;\n}\n\npub struct S {}\npub struct Other {}\n\nimpl Ping for Other {\n    ^attrs.purity.p5\n    fn ping(self) -> i64 { 7i64 }\n}\n\nimpl Ping for S {\n    ^attrs.purity.p5\n    fn ping(self) -> i64 { pong(Other {}) }\n}\n\n^attrs.purity.p5\npub verified fn pong(x: T) -> i64\nwhere T, requires T :- Ping\n{\n    x.ping()\n}\n\npub fn main() -> i32 {\n    let _ = pong(S {});\n    7\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 7,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::concrete_cleanup_follows_field_glue_after_the_outer_destructor",
+      "mode": "build_fail",
+      "files": {
+        "main.fl": "\npub struct Inner {}\npub struct Outer { inner: Inner }\n\nimpl Drop for Outer {\n    ^attrs.purity.p5\n    fn drop(*self) {}\n}\n\nimpl Drop for Inner {\n    ^attrs.purity.p5\n    fn drop(*self) { let _ = construct(); }\n}\n\n^attrs.purity.p5\npub verified fn construct() -> i64 {\n    let value = Outer { inner: Inner {} };\n    1i64\n}\n\npub fn main() -> i32 {\n    let _ = construct();\n    7\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_field_addresses_write_through_to_the_original_slot::nested_field_move",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Item { guard: i64, count: i64 }\nstruct Wrap { tag: i64, item: Item }\nstruct Root { wrap: Wrap }\n\n^attrs.compilation.inline_never\nfn set(p: *i64, v: i64) { p.* = v; }\n\npub fn main() -> i32 {\n    var r = Root { wrap: Wrap { tag: 5i64, item: Item { guard: 6i64, count: 7i64 } } };\n    set(r.wrap.item.count.ref, 23i64);\n    if r.wrap.item.count != 23i64 { return 1; }\n    let p = r.ref;\n    let moved = p.*.wrap;\n    if r.wrap.item.count != 29i64 { return 2; }\n    if r.wrap.tag != 5i64 or r.wrap.item.guard != 6i64 { return 3; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2225"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_field_addresses_write_through_to_the_original_slot::nested_field_address",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Item { guard: i64, count: i64 }\nstruct Wrap { tag: i64, item: Item }\nstruct Root { wrap: Wrap }\n\n^attrs.compilation.inline_never\nfn set(p: *i64, v: i64) { p.* = v; }\n\npub fn main() -> i32 {\n    var r = Root { wrap: Wrap { tag: 5i64, item: Item { guard: 6i64, count: 7i64 } } };\n    set(r.wrap.item.count.ref, 23i64);\n    if r.wrap.item.count != 23i64 { return 1; }\n    let p = r.ref;\n    set(p.*.wrap.item.count.ref, 29i64);\n    if r.wrap.item.count != 29i64 { return 2; }\n    if r.wrap.tag != 5i64 or r.wrap.item.guard != 6i64 { return 3; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_writes_reach_caller_and_llvm::drop_writes",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = self.value.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\n{\n    do {\n        let guard = Guard { target: p, value: 77i64 };\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "mutate_via_drop",
+            "header_absent": [
+              "readonly"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_writes_reach_caller_and_llvm::drop_writes_2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = self.value.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\n{\n    do {\n        let guard = Guard { target: p, value: 77i64 };\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_checks_read_only_contracts",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = self.value.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let guard = Guard { target: p, value: 77i64 };\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_old_element_views::scope",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nstruct Guard { target: *Vec<u64> }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.push(42u64); }\n}\nfn consume(guard: Guard) {}\n\npub fn main() -> i32 {\n    var v = Vec<u64>.new();\n    v.push(73u64);\n    let old? = v.get_ref(0usize) else { return 1; };\n    do { let guard = Guard { target: v.ref }; };\n    old.*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_old_element_views::parameter",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nstruct Guard { target: *Vec<u64> }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.push(42u64); }\n}\nfn consume(guard: Guard) {}\n\npub fn main() -> i32 {\n    var v = Vec<u64>.new();\n    v.push(73u64);\n    let old? = v.get_ref(0usize) else { return 1; };\n    consume(Guard { target: v.ref });\n    old.*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_old_element_views::overwrite",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nstruct Guard { target: *Vec<u64> }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.push(42u64); }\n}\nfn consume(guard: Guard) {}\n\npub fn main() -> i32 {\n    var v = Vec<u64>.new();\n    v.push(73u64);\n    let old? = v.get_ref(0usize) else { return 1; };\n    var guard = Guard { target: v.ref }; guard = Guard { target: v.ref };\n    old.*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_old_element_views::discard",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nstruct Guard { target: *Vec<u64> }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.push(42u64); }\n}\nfn consume(guard: Guard) {}\n\npub fn main() -> i32 {\n    var v = Vec<u64>.new();\n    v.push(73u64);\n    let old? = v.get_ref(0usize) else { return 1; };\n    let _ = Guard { target: v.ref };\n    old.*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_distinguishes_private_writes_from_pointee_writes",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.value.* = self.target.*.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let guard = Guard { target: p, value: 77i64 };\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_cleanup_checks_specialized_fields_after_outer_drop::nested_read",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Wrap where T { item: T }\nstruct Outer { wrap: Wrap<Guard> }\nimpl Drop for Outer { fn drop(*self) {} }\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.value.* = self.target.*.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let outer = Outer { wrap: Wrap<Guard> { item: Guard { target: p, value: 77i64 } } };\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_cleanup_checks_specialized_fields_after_outer_drop::nested_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Wrap where T { item: T }\nstruct Outer { wrap: Wrap<Guard> }\nimpl Drop for Outer { fn drop(*self) {} }\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = self.value.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let outer = Outer { wrap: Wrap<Guard> { item: Guard { target: p, value: 77i64 } } };\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_cleanup_checks_remaining_field_after_partial_move::partial_read",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Token {}\nimpl Drop for Token { fn drop(*self) {} }\nstruct Pair { token: Token, guard: Guard }\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.value.* = self.target.*.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let pair = Pair { token: Token {}, guard: Guard { target: p, value: 77i64 } };\n        let moved = pair.token;\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nested_cleanup_checks_remaining_field_after_partial_move::partial_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Token {}\nimpl Drop for Token { fn drop(*self) {} }\nstruct Pair { token: Token, guard: Guard }\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = self.value.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let pair = Pair { token: Token {}, guard: Guard { target: p, value: 77i64 } };\n        let moved = pair.token;\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_checks_owned_elements::array",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.value.* = self.target.*.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let owned: Array<Guard, 1> = [Guard { target: p, value: 77i64 }];\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_checks_owned_elements::array_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = self.value.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let owned: Array<Guard, 1> = [Guard { target: p, value: 77i64 }];\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_checks_owned_elements::tuple",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.value.* = self.target.*.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let owned: Tuple<u32, Guard> = (1u32, Guard { target: p, value: 77i64 });\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_checks_owned_elements::tuple_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = self.value.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let owned: Tuple<u32, Guard> = (1u32, Guard { target: p, value: 77i64 });\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_checks_owned_elements::nested",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.value.* = self.target.*.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let owned: Tuple<Array<Guard, 1>, u32> = ([Guard { target: p, value: 77i64 }], 1u32);\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_checks_owned_elements::nested_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = self.value.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\nwhere outcomes read(p)\n{\n    do {\n        let owned: Tuple<Array<Guard, 1>, u32> = ([Guard { target: p, value: 77i64 }], 1u32);\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_distinguishes_storage_from_initialized_elements::inactive_storage",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = 1i64; }\n}\nstruct Token {}\nimpl Drop for Token { fn drop(*self) {} }\n\npub fn retire(owned: Tuple<Token, Array<Guard, 0>>)\nwhere outcomes empty_effect()\n{}\n\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_distinguishes_storage_from_initialized_elements::inactive_storage_2",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = 1i64; }\n}\nstruct Token {}\nimpl Drop for Token { fn drop(*self) {} }\n\npub fn retire(owned: Tuple<Token, builtin.mem.ManuallyDrop<Guard>>)\nwhere outcomes empty_effect()\n{}\n\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_distinguishes_storage_from_initialized_elements::inactive_storage_3",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = 1i64; }\n}\nstruct Token {}\nimpl Drop for Token { fn drop(*self) {} }\n\npub fn retire(owned: Tuple<Token, builtin.mem.MaybeUninit<Guard>>)\nwhere outcomes empty_effect()\n{}\n\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_distinguishes_storage_from_initialized_elements::active_storage",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = 1i64; }\n}\nstruct Token {}\nimpl Drop for Token { fn drop(*self) {} }\n\npub fn retire(owned: Tuple<Token, Array<Guard, 1>>)\nwhere outcomes empty_effect()\n{}\n\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_preserves_native_writes::nested_writes",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = self.value.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\n{\n    do {\n        let owned: Tuple<Array<Guard, 1>, u32> = ([Guard { target: p, value: 77i64 }], 1u32);\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "mutate_via_drop",
+            "header_absent": [
+              "readonly"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::nf_cleanup_preserves_native_writes::nested_writes_2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Guard { target: *i64, value: i64 }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = self.value.*; }\n}\n\n^attrs.compilation.inline_never\nfn mutate_via_drop(p: *i64) -> i64\n{\n    do {\n        let owned: Tuple<Array<Guard, 1>, u32> = ([Guard { target: p, value: 77i64 }], 1u32);\n    };\n    p.*\n}\n\npub fn main() -> i32 {\n    var x = 10i64;\n    let result = mutate_via_drop(x.ref);\n    if result != 77i64 { return 1; }\n    if x != 77i64 { return 2; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_variant_layout::scope",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Guard { target: *Value, }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = Value.num(3i32); }\n}\nfn main() -> i32 {\n    var v = Value.num(2i32);\n    let old: *i32 = v match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    do { let g = Guard { target: v.ref }; };\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_variant_layout::discard",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Guard { target: *Value, }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = Value.num(3i32); }\n}\nfn main() -> i32 {\n    var v = Value.num(2i32);\n    let old: *i32 = v match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    let _ = Guard { target: v.ref };\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_variant_layout::overwrite",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Guard { target: *Value, }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = Value.num(3i32); }\n}\nfn main() -> i32 {\n    var v = Value.num(2i32);\n    let old: *i32 = v match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    var g = Guard { target: v.ref }; g = Guard { target: v.ref };\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_variant_layout::nested",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Guard { target: *Value, }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = Value.num(3i32); }\n}\nfn main() -> i32 {\n    var v = Value.num(2i32);\n    let old: *i32 = v match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    do { let pair = (Guard { target: v.ref }, 1i32); };\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_variant_layout::wrapped",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Wrap { value: Value, }\nstruct Guard { target: *Wrap, }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = Wrap { value: Value.num(3i32) }; }\n}\nfn main() -> i32 {\n    var v = Wrap { value: Value.num(2i32) };\n    let old: *i32 = v.value match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    do { let g = Guard { target: v.ref }; };\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_variant_layout::joined",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Guard { target: *Value, }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = Value.num(3i32); }\n}\nfn check(flag: bool) -> i32 {\n    var v = Value.num(2i32);\n    let old: *i32 = v match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    if flag { let g = Guard { target: v.ref }; }\n    old.*\n}\n\nfn main() -> i32 { check(false) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_variant_layout::fresh",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Guard { target: *Value, }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = Value.num(3i32); }\n}\nfn main() -> i32 {\n    var v = Value.num(2i32);\n    let old: *i32 = v match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    do { let g = Guard { target: v.ref }; };\n    v match { .num(n) => n, .flag(_) => 0i32, }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_variant_layout::disjoint_scalar",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Wrap { value: Value, count: i32, }\nstruct Guard { target: *i32, }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = 1i32; }\n}\nfn main() -> i32 {\n    var v = Wrap { value: Value.num(2i32), count: 0i32 };\n    let old: *i32 = v.value match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    do { let g = Guard { target: v.count.ref }; };\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_variant_layout::other_slot",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Guard { target: *Value, }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = Value.num(3i32); }\n}\nfn main() -> i32 {\n    var other = Value.flag(false); var v = Value.num(2i32);\n    let old: *i32 = v match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    do { let g = Guard { target: other.ref }; };\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_variant_layout::payload_only",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Guard { target: *i32, }\nimpl Drop for Guard {\n    fn drop(*self) { self.target.*.* = 3i32; }\n}\nfn main() -> i32 {\n    var v = Value.num(2i32);\n    let old: *i32 = v match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    do { let g = Guard { target: old }; };\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::stored_pointer_drop_invalidates_variant_layout::read_only",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Guard { target: *Value, }\nimpl Drop for Guard {\n    fn drop(*self) { let _ = self.target.*; }\n}\nfn main() -> i32 {\n    var v = Value.num(2i32);\n    let old: *i32 = v match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    do { let g = Guard { target: v.ref }; };\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::whole",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    replace(w.ref);\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::parent",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    replace_inner(w.inner.ref);\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::indirect",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    indirect(replace, w.ref);\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::dyn",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    let e = Editor {}; dispatch(e.ref.dyn(Change), w.ref);\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    w.inner = Inner { value: Value.num(5i32) };\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::pointer",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    let p = w.inner.ref; p.* = Inner { value: Value.num(5i32) };\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::read",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    let n = inspect(w.ref);\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::formal_field",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    change_count(w.ref);\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::actual_field",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    set_count(w.count.ref);\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::indirect_field",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    indirect_count(set_count, w.count.ref);\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::dyn_field",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    let e = Editor {}; dispatch_count(e.ref.dyn(Change), w.ref);\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::aggregate_writes_invalidate_only_overlapping_variant_views::local_field",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nenum Value { num(i32), flag(bool), }\nstruct Inner { value: Value, }\nstruct Wrap { inner: Inner, count: i32, }\n\nfn replace(w: *Wrap) {\n    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };\n}\nfn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }\nfn set_count(p: *i32) { p.* = 4i32; }\nfn change_count(w: *Wrap) { w.count.* = 4i32; }\nfn inspect(w: *Wrap) -> i32 { w.count.* }\nfn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }\nfn indirect_count(f: fn(*i32), p: *i32) { f(p); }\ntrait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }\nstruct Editor {}\nimpl Change for Editor {\n    fn change(*self, w: *Wrap) { replace(w); }\n    fn count(*self, n: *i32) { set_count(n); }\n}\nfn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }\nfn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }\n\nfn main() -> i32 {\n    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };\n    let old: *i32 = w.inner.value.ref match {\n        .num(n) => n,\n        .flag(_) => return 0i32,\n    };\n    w.count = 3i32;\n    old.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::condvar_wait_while_callback_can_update_guarded_value",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.sync.Mutex;\nuse std.sync.Condvar;\n\nfn update(value: *i32) -> bool {\n    value.* = 42i32;\n    false\n}\nfn main() -> i32 {\n    var m = Mutex<i32>.new(1i32);\n    var cv = Condvar.new();\n    let guard = cv.wait_while(m.lock(), update);\n    guard.as_ptr().* - 42i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::inline_slot_reborrow_preserves_existing_buffer_dependencies::inline_slot",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nstruct Handle where T { slot: *T, }\npub fn keep(p: *i32) -> &p Handle<i32> { Handle<i32> { slot: p } }\nfn main() -> i32 {\n    var x = 1i32; let h = keep(x.ref); x = 2i32;\n    h.slot.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::inline_slot_reborrow_preserves_existing_buffer_dependencies::buffer_slot",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nstruct Handle where T { slot: *T, }\npub fn keep(p: *i32) -> &p Handle<i32> { Handle<i32> { slot: p } }\nfn main() -> i32 {\n    \n    var v = Vec<i32>.new();\n    v.push(1i32);\n    let p? = v.get_ref(0usize) else { return 1i32; };\n    let h = keep(p);\n    v.push(2i32);\n    \n    h.slot.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0329_old_is_scoped_to_entry_data_in_postconditions",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn body_assertion() -> i32 {\n    var x: i32 = 0;\n    x = 9;\n    asserts(x == x'old);\n    x\n}\npub fn ordinary(x: i32) -> i32 { x'old }\npub fn before(x: i32) -> i32\nwhere requires x == x'old\n{\n    x\n}\npub fn bad_result(x: i32) -> result: i32\nwhere ensures result == result'old\n{\n    x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0329_entry_values_are_distinct_from_exit_and_result",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Flag { value: bool }\nimpl Flag {\n    comptime fn flip(self) -> bool\n    where ensures self.value != self'old.value and self.value != self.value'old\n    {\n        self.value = not self.value;\n        self.value\n    }\n}\n\nverified fn same(x: i32) -> result: i32\nwhere ensures result == x'old\n{\n    x\n}\n\n^attrs.compilation.inline_never\nfn select(x: i32, early: bool) -> result: i32\nwhere ensures result >= x'old\n{\n    if early { return x; }\n    42i32\n}\n\nfn main() -> i32 {\n    const flipped = comptime {\n        var f = Flag { value: false };\n        f.flip()\n    };\n    return 1i32 while not flipped;\n    return 2i32 while select(8i32, true) != 8i32;\n    select(same(9i32), false)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0329_snapshot_is_not_a_result_binding",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn wrong(x: i32) -> answer: i32\nwhere ensures answer == x'old\n{\n    42i32\n}\ntrait Keep {\n    verified fn keep(*self, x: i32) -> answer: i32\n    where ensures answer == x'old;\n}\nstruct Bad {}\nimpl Keep for Bad {\n    verified fn keep(*self, x: i32) -> i32 { 42i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0329_runtime_guard_reads_entry_value_without_named_return::old_guard",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.compilation.inline_never\nfn check_input(x: i32) -> i32\nwhere ensures x'old > 0i32\n{\n    42i32\n}\nfn main() -> i32 { check_input(0i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "call void @llvm.trap("
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0329_runtime_guard_reads_entry_value_without_named_return::old_guard_2",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\n^attrs.compilation.inline_never\nfn check_input(x: i32) -> i32\nwhere ensures x'old > 0i32\n{\n    42i32\n}\nfn main() -> i32 { check_input(0i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0329_pointer_load_occurs_before_body_writes",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct State { value: i32 }\n^attrs.compilation.inline_never\nfn replace(p: *i32) -> result: i32\nwhere ensures result == p.*'old\n{\n    let previous = p.*;\n    p.* = 30i32;\n    return previous;\n}\n^attrs.compilation.inline_never\nfn bump(s: *State) -> i32\nwhere ensures s.value.* > s.value.*'old\n{\n    s.value.* = 12i32;\n    50i32\n}\nfn main() -> i32 {\n    var x = 7i32;\n    let was = replace(x.ref);\n    var state = State { value: 3i32 };\n    let n = bump(state.ref);\n    return 1i32 while x != 30i32 or state.value != 12i32;\n    was + n\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 57,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0329_entry_load_cannot_copy_a_linear_resource",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Ticket { id: i32 }\nimpl Linear for Ticket {}\npub fn observe(p: *Ticket) -> i32\nwhere ensures p.*'old.id > 0i32\n{\n    1i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "copyable entry load"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0343_closures_cannot_target_outer_control_frames::break",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    while true {\n        let f = || -> void { break; };\n        f();\n        break;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2212"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0343_closures_cannot_target_outer_control_frames::continue",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    while true {\n        let f = || -> void { continue; };\n        f();\n        break;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2212"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0343_closures_cannot_target_outer_control_frames::outer_resume",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\neffect ask(x: i32, catch k: Continuation) -> i32;\nfn request() -> #ask i32 { ask(1i32)# }\npub fn main() -> i32 {\n    request()# {\n        ask(x, _k) => {\n            let f = || -> i32 { resume x };\n            f()\n        }\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2244"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0343_closure_local_loop_restores_outer_loop_and_handler::restore_control",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\neffect ask(x: i32, catch k: Continuation) -> i32;\nfn request() -> #ask i32 { ask(42i32)# }\npub fn main() -> i32 {\n    request()# {\n        ask(x, _k) => {\n            while true {\n                let f = || -> i32 {\n                    while true { break; }\n                    0i32\n                };\n                let _ = f();\n                break;\n            }\n            resume x\n        }\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0343_closure_local_loop_restores_outer_loop_and_handler::restore_control_2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\neffect ask(x: i32, catch k: Continuation) -> i32;\nfn request() -> #ask i32 { ask(42i32)# }\npub fn main() -> i32 {\n    request()# {\n        ask(x, _k) => {\n            while true {\n                let f = || -> i32 {\n                    while true { break; }\n                    0i32\n                };\n                let _ = f();\n                break;\n            }\n            resume x\n        }\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0351_contract_predicates_require_boolean_values::assert_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn check(x: u64) { asserts x; }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "expected `bool`, found `u64`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0351_contract_predicates_require_boolean_values::assume_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn check(x: u64) { assumes x; }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "expected `bool`, found `u64`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0351_contract_predicates_require_boolean_values::invariant_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn check(x: u64) { while false { invariant x; } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "expected `bool`, found `u64`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0351_contract_predicates_require_boolean_values::contract_types",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn check(x: u64) -> result: u64\nwhere requires x, ensures result\n{\n    x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "expected `bool`, found `u64`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0351_boolean_contracts_keep_program_point_obligations::premature_fact",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nverified fn check(x: i32) -> result: i32\nwhere requires x == 41i32, ensures result == 42i32\n{\n    var n = x;\n    asserts n == 42i32;\n    n = 42i32;\n    asserts n == 42i32;\n    n\n}\npub fn main() -> i32 {\n    assumes true;\n    check(41i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_verify_formal_e2e::issue_0351_boolean_contracts_keep_program_point_obligations::boolean_contracts",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nverified fn check(x: i32) -> result: i32\nwhere requires x == 41i32, ensures result == 42i32\n{\n    var n = x;\n    asserts n == 41i32;\n    n = 42i32;\n    asserts n == 42i32;\n    n\n}\npub fn main() -> i32 {\n    assumes true;\n    check(41i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

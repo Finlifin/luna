@@ -1,7 +1,7 @@
 # Issue 0265: `memory_effects` Loop Analysis Drops Buffer Kills and Enum Layout Invalidations on `break` and `continue` Paths
 
 - **Severity**: Sev-0 (Missing `E7302` / `E7303` memory-view invalidation checks across loop `break` / `continue` paths, resulting in dereference of invalidated enum payloads and freed `Vec` buffers at `-O0` and `-O2`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on `swarm/fix-verify` (`fcu_verify/src/memory_effects.rs`: `MemLoopFrame` `loop_stack` collects `break_states` and `continue_states` across `Loop`/`Break`/`Continue`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:3957-4025` (`ExprView::Loop`, `ExprView::Break`, and `ExprView::Continue` omit `loop_stack` / `break_states` / `continue_states`)
 

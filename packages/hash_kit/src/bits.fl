@@ -1,6 +1,10 @@
 use std.prelude.*;
 
-fn str_as_bytes(text: str) -> &text Slice<u8> {
+^attrs.compilation.inline_always
+fn str_as_bytes(text: str) -> &text Slice<u8>
+where
+    outcomes read(text) and system(),
+{
     return Slice<u8>.empty() while text.is_empty();
 
     -- The UTF-8 payload remains readable through the borrowed text view.

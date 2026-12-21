@@ -23,7 +23,7 @@ test resolve_sysroot_invariants_and_scope_niche {
     std.panic.assert(is_builtin_impl_exempt_pkg("std"));
     std.panic.assert(not is_builtin_impl_exempt_pkg("json_kit"));
 
-    let tree = ModuleTree<>.new();
+    let tree = ModuleTree.new();
     std.panic.assert_eq(tree.module_count(), 0usize);
 }
 
@@ -40,8 +40,8 @@ test decode_schema_and_public_allocator {
         _ => std.panic.panic("default package"),
     }
     std.panic.assert_eq(pkg.ref.name.as_str(), "pkg");
-    var arena = ArenaAllocator<>.new();
-    let other = Decoder<ArenaAllocator<>, arena.ref> { doc: doc.ref, root: "other" }
+    var arena = ArenaAllocator.new();
+    let other = Decoder<ArenaAllocator, arena.ref> { doc: doc.ref, root: "other" }
     let custom = other.package()! {
         _ => std.panic.panic("arena package"),
     }
@@ -83,7 +83,7 @@ use manifest.{ManifestErr, parse_package_manifest, parse_umbrella_manifest, reso
 use vfs_kit.Vfs;
 
 test manifest_real_umbrella_and_members {
-    let fs = Vfs<>.new();
+    let fs = Vfs.new();
     let entry = "compiler-neo/package.fl";
     let src = fs.read_text(entry)! {
         _ => std.panic.panic("workspace read"),
@@ -92,7 +92,7 @@ test manifest_real_umbrella_and_members {
         _ => std.panic.panic("workspace parse"),
     }
     std.panic.assert_eq(ws.ref.name.as_str(), "luna");
-    std.panic.assert_eq(ws.ref.members.len(), 17usize);
+    std.panic.assert_eq(ws.ref.members.len(), 25usize);
     for i in 0usize..ws.ref.members.len() {
         let root = std.path.join_paths("compiler-neo", ws.ref.members[i].as_str());
         let path = root.join("package.fl");
@@ -172,12 +172,12 @@ test graph_real_workspace {
     }
     let app = graph.ref.packages[graph.ref.primary_index.*];
     let paths = [app.entry_file.as_str()];
-    let fs = Vfs<>.new();
+    let fs = Vfs.new();
     let snapshot = fs.snapshot(paths.as_slice())! {
         _ => std.panic.panic("entry snapshot"),
     }
-    var sources = source_map.SourceMap<>.new();
-    var strings = luna_base.StringPool<>.new();
+    var sources = source_map.SourceMap.new();
+    var strings = luna_base.StringPool.new();
     let inputs = PackageSources.from_package(app, snapshot.ref, sources.ref, strings.ref)! {
         _ => std.panic.panic("from graph"),
     }

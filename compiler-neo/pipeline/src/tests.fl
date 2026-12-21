@@ -1,0 +1,814 @@
+{-
+    `luna_pipeline.tests` — Contract, niche-size, wire POD byte-size, attribute merge,
+    ComplianceGate, PassDag, HydrationGraph, single-flight reflection / OSDC stack bound,
+    and Lisp S-expression Display verification suite.
+-}
+use atom.{AtomKind, AtomicCguSet, CguAtomKey, EntryRole}
+use attrs_plan.{
+    AnchoredPass,
+    AugmentPlan,
+    JointRaSchedMode,
+    OptProfile,
+    PassAnchor,
+    RuleBinding,
+    ScheduleBinding,
+    validate_section_align,
+    validate_section_name,
+}
+use display.{
+    AtomicCguSetDisplay,
+    CguProductDisplay,
+    HydrationGraphDisplay,
+    HydrationManifestDisplay,
+    PassDagDisplay,
+    write_sexpr_str,
+}
+use errors.{ComplianceErr, HydrateGraphErr, PipelineErr, ReflectErr}
+use facts.{
+    CallEdgeKind,
+    CguFactsTable,
+    CguMetricCert,
+    ClosureCallEdge,
+    ClosureFnFacts,
+    StackBoundKind,
+    compute_closure_stack_bound,
+    early_cutoff_holds,
+    enforce_monotonic_bound,
+    osdc_suspend_cost,
+}
+use hydration.{
+    EmitSubOutput,
+    HydrateFormat,
+    HydrateOp,
+    HydrationGraph,
+    HydrationManifest,
+    ManifestEntry,
+    verify_product_contracts,
+}
+use ids.{CguAtomId, DialectId, DomainId, HydrateGroupId, HydrateNodeId, PassId, RulePkgId}
+use luna_base.{DeclId, Digest128, Digest256, DiskHandle, ExtraSlice, ModuleId, PackageId, StringPool, SymId}
+use luna_iir.{IirUnit, MonoKey, PhysicalCodegenKey, RawIirOp, RuntimeEnvShapeId}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use pass_dag.{PassCacheKey, PassDag, PluginSnapshotMeta, StageKind, anchor_stage, verify_plugin_response}
+use product.{
+    BbEdgeSummary,
+    BbLayoutEntry,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    FLPROD_MAGIC,
+    FLPROD_PAGE_ALIGN,
+    FlprodHeader,
+    HydrationContract,
+    IPRA_FLAG_HAS_CERTIFIED_BOUND,
+    IpraFnSummary,
+    PatchPointEntry,
+    ProductPayload,
+    ProductPayloadKind,
+    SectionKind,
+    SectionToc,
+}
+use std.prelude.*;
+use target_spec.{IsaFeatureMask, TargetLayoutSpec, run_compliance_gate}
+
+fn sample_physical(decl_raw: u32) -> PhysicalCodegenKey {
+    PhysicalCodegenKey {
+        decl: DeclId.new(decl_raw).unwrap(),
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .zero_default_alloc,
+        dispatch_hash: Digest128.ZERO,
+    }
+}
+
+fn sample_atom_key(domain: DomainId, decl_raw: u32, aug: Digest128) -> CguAtomKey {
+    CguAtomKey {
+        domain: domain,
+        role: .normal_fn,
+        kind: .fn_unit,
+        augment_hash: aug,
+        physical: sample_physical(decl_raw),
+    }
+}
+
+test discrete_tag_handles_have_zero_niche_overhead_and_reject_high_bit {
+    std.panic.assert_eq(Type.size_of(?DomainId), Type.size_of(DomainId));
+    std.panic.assert_eq(Type.size_of(?DomainId), 2usize);
+    std.panic.assert_eq(Type.size_of(CguAtomId), 4usize);
+    std.panic.assert_eq(Type.size_of(PassId), 4usize);
+    std.panic.assert_eq(Type.size_of(HydrateNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(HydrateGroupId), 2usize);
+    std.panic.assert_eq(Type.size_of(RulePkgId), 4usize);
+    std.panic.assert_eq(Type.size_of(DialectId), 2usize);
+
+    std.panic.assert(DomainId.new(0x8000u16).is_none());
+    std.panic.assert(CguAtomId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert(PassId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert(HydrateNodeId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert(HydrateGroupId.new(0xFFFFu16).is_none());
+    std.panic.assert(RulePkgId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert(DialectId.new(0xFFFFu16).is_none());
+
+    std.panic.assert(not CguAtomId.invalid.is_valid());
+    std.panic.assert(CguAtomId.at(42u32).is_valid());
+    let extracted = CguAtomId.at(42u32) match {
+        .invalid => 0u32,
+        .at(idx) => idx,
+    }
+    std.panic.assert_eq(extracted, 42u32);
+
+    std.panic.assert(HydrateGroupId.primary.is_primary());
+    std.panic.assert(not HydrateGroupId.invalid.is_valid());
+    std.panic.assert(DialectId.core.is_core());
+    std.panic.assert(not DialectId.invalid.is_valid());
+    std.panic.assert_eq(DomainId.HOST_NATIVE.raw_u16(), 0u16);
+    std.panic.assert_eq(DomainId.WASM_PLUGIN.raw_u16(), 1u16);
+    std.panic.assert_eq(DomainId.LLVM_ORACLE.raw_u16(), 2u16);
+}
+
+test flprod_canonical_wire_pods_match_exact_spec_byte_sizes {
+    std.panic.assert_eq(Type.size_of(FlprodHeader), 128usize);
+    std.panic.assert_eq(Type.size_of(SectionToc), 56usize);
+    std.panic.assert_eq(Type.size_of(BbLayoutEntry), 16usize);
+    std.panic.assert_eq(Type.size_of(BbEdgeSummary), 16usize);
+    std.panic.assert_eq(Type.size_of(IpraFnSummary), 16usize);
+    std.panic.assert_eq(Type.size_of(CompactReloc), 16usize);
+    std.panic.assert_eq(Type.size_of(PatchPointEntry), 16usize);
+
+    var hdr = FlprodHeader.empty(.native_sections);
+    std.panic.assert(hdr.is_valid_alignment());
+    hdr.region1_offset = 1024u64;
+    std.panic.assert(not hdr.is_valid_alignment());
+    hdr.region1_offset = FLPROD_PAGE_ALIGN;
+    hdr.region1_bytes = 512u64;
+    hdr.region2_offset = FLPROD_PAGE_ALIGN * 2u64;
+    std.panic.assert(hdr.is_valid_alignment());
+    std.panic.assert_eq(hdr.magic, FLPROD_MAGIC);
+}
+
+test augment_plan_merge_enforces_order_monotonic_max_frame_and_hash_determinism {
+    var strings = StringPool.new();
+    let sec_hot = strings.intern(".rodata.hot").unwrap();
+
+    var mod_plan = AugmentPlan.new();
+    mod_plan.set_route_same_scope(DomainId.HOST_NATIVE).unwrap();
+
+    -- Conflicting route on the same declaration must fail with ConflictingRoute.
+    std
+        .panic
+        .assert(
+            mod_plan.set_route_same_scope(DomainId.WASM_PLUGIN) matches error PipelineErr.ConflictingRoute,
+        );
+    mod_plan.profile = .o1;
+    mod_plan.set_max_frame(512u32).unwrap();
+    mod_plan
+        .push_rule(
+            RuleBinding {
+                rule_pkg: RulePkgId.new(1u32).unwrap(),
+                package_digest: Digest256.blake3_str("pkg_a"),
+                priority: 10u16,
+            },
+        );
+
+    -- Attempting to relax parent max_frame (512 -> 1024) must be rejected with RelaxedFrameBound.
+    var bad_item = AugmentPlan.new();
+    bad_item.set_max_frame(1024u32).unwrap();
+    std
+        .panic
+        .assert(
+            AugmentPlan.merge_child(mod_plan.ref, bad_item.ref) matches error PipelineErr.RelaxedFrameBound,
+        );
+
+    -- Tightening max_frame (512 -> 256), overriding profile, and appending rules succeeds in deterministic order.
+    var good_item = AugmentPlan.new();
+    good_item.profile = .max_opt;
+    good_item.section = sec_hot;
+    good_item.set_section_align(64usize).unwrap();
+    good_item.set_max_frame(256u32).unwrap();
+    good_item
+        .push_rule(
+            RuleBinding {
+                rule_pkg: RulePkgId.new(2u32).unwrap(),
+                package_digest: Digest256.blake3_str("pkg_b"),
+                priority: 20u16,
+            },
+        );
+
+    let merged_a = AugmentPlan.merge_child(mod_plan.ref, good_item.ref).unwrap();
+    let merged_b = AugmentPlan.merge_child(mod_plan.ref, good_item.ref).unwrap();
+    std.panic.assert_eq(merged_a.profile.unwrap(), OptProfile.max_opt);
+    std.panic.assert_eq(merged_a.max_frame_bytes.unwrap(), 256u32);
+    std.panic.assert_eq(merged_a.rules.len(), 2usize);
+    std.panic.assert_eq(merged_a.rules.get(0usize).unwrap().rule_pkg.raw_u32(), 1u32);
+    std.panic.assert_eq(merged_a.rules.get(1usize).unwrap().rule_pkg.raw_u32(), 2u32);
+    std
+        .panic
+        .assert_eq(merged_a.compute_augment_hash(strings.ref), merged_b.compute_augment_hash(strings.ref));
+
+    -- Validation rejection cases for section name and alignment.
+    std.panic.assert(validate_section_name("") matches error PipelineErr.InvalidSectionName);
+    std.panic.assert(validate_section_name(".text bad") matches error PipelineErr.InvalidSectionName);
+    std.panic.assert(validate_section_align(0usize) matches error PipelineErr.InvalidSectionAlign);
+    std.panic.assert(validate_section_align(48usize) matches error PipelineErr.InvalidSectionAlign);
+    std.panic.assert_eq(validate_section_align(64usize).unwrap(), 64u32);
+    var bad_frame = AugmentPlan.new();
+    std.panic.assert(bad_frame.set_max_frame(0u32) matches error PipelineErr.InvalidFrameBound);
+}
+
+test compliance_gate_rejects_cross_feature_inline_always_and_wasm_osdc {
+    var strings = StringPool.new();
+    let host_name = strings.intern("host.native").unwrap();
+    let wasm_name = strings.intern("wasm.plugin").unwrap();
+    let host_spec = TargetLayoutSpec.host_x86_64_linux(host_name);
+    let wasm_spec = TargetLayoutSpec.wasm32_plugin(wasm_name);
+
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let decl = DeclId.new(7u32).unwrap();
+    var unit =
+        IirUnit
+            .new(
+                MonoKey { decl: decl, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
+                sample_physical(7u32),
+                ty,
+            );
+
+    let avx2 = IsaFeatureMask.parse_feature_name("avx2").unwrap();
+    let avx512 = IsaFeatureMask.parse_feature_name("avx512").unwrap();
+    std.panic.assert(avx2.is_subset_of(avx512));
+
+    -- DR-0017: inline_always + extra AVX2 feature beyond baseline is rejected.
+    std
+        .panic
+        .assert(
+            run_compliance_gate(unit.ref, pool.ref, host_spec.ref, avx2, .inline_always = true)
+                matches error ComplianceErr.CrossFeatureInlineForbidden,
+        );
+
+    -- AVX2 without inline_always passes on host.native, but fails on wasm.plugin.
+    std.panic.assert(run_compliance_gate(unit.ref, pool.ref, host_spec.ref, avx2).is_ok());
+    std
+        .panic
+        .assert(
+            run_compliance_gate(unit.ref, pool.ref, wasm_spec.ref, avx2)
+                matches error ComplianceErr.UnsupportedTargetFeature,
+        );
+
+    -- Capturing effect is permitted on host.native, forbidden on wasm.plugin.
+    unit.behavior.has_capturing_effect = true;
+    let base = IsaFeatureMask.EMPTY;
+    std
+        .panic
+        .assert(
+            run_compliance_gate(unit.ref, pool.ref, wasm_spec.ref, base)
+                matches error ComplianceErr.ForbiddenHostOperation,
+        );
+    std.panic.assert(run_compliance_gate(unit.ref, pool.ref, host_spec.ref, base).is_ok());
+}
+
+test pass_dag_validates_stages_cycles_plugin_gates_and_sexpr_display {
+    var strings = StringPool.new();
+    let p_lower = strings.intern("iir_to_flow").unwrap();
+    let p_inline = strings.intern("flow_inline").unwrap();
+    let p_bad = strings.intern("mach_misplaced").unwrap();
+
+    var dag = PassDag.new();
+    let n0 =
+        dag.add_pass(p_lower, Digest128.hash_str("lower"), .iir, .flow, Slice<PassId>.empty()).unwrap();
+    let n1 =
+        dag
+            .add_pass(
+                p_inline,
+                Digest128.hash_str("inline"),
+                .flow,
+                .flow,
+                [n0].as_slice(),
+                .anchor = .before_inline,
+                .can_fork = true,
+            )
+            .unwrap();
+    dag.verify_dag().unwrap();
+    std.panic.assert_eq(anchor_stage(.before_inline), StageKind.flow);
+    std.panic.assert_eq(anchor_stage(.post_ra), StageKind.mach);
+
+    -- Misplaced stage on anchor must fail with StageMismatch.
+    std
+        .panic
+        .assert(
+            dag
+                .add_pass(
+                    p_bad,
+                    Digest128.hash_str("bad"),
+                    .mach,
+                    .mach,
+                    [n1].as_slice(),
+                    .anchor = .after_inline,
+                )
+                matches error PipelineErr.StageMismatch,
+        );
+
+    -- Plugin response security gates: mutated interface_hash, unauthorized Tier 2, missing ProofCert.
+    let base_meta = PluginSnapshotMeta {
+        schema_version: 1u32,
+        stage: .flow,
+        trust_tier: .tier1_wasm_sandbox,
+        input_interface_hash: Digest128.hash_str("iface"),
+        output_interface_hash: Digest128.hash_str("iface"),
+        certified_max_frame: 256u32,
+        actual_frame_after: 192u32,
+        requires_proof_cert: true,
+        has_valid_proof_cert: true,
+        tier2_authorized: false,
+    }
+    verify_plugin_response(base_meta).unwrap();
+
+    var mutated = base_meta;
+    mutated.output_interface_hash = Digest128.hash_str("tampered");
+    std.panic.assert(verify_plugin_response(mutated) matches error PipelineErr.InterfaceHashMutated);
+
+    var unauth = base_meta;
+    unauth.trust_tier = .tier2_trusted_host;
+    std.panic.assert(verify_plugin_response(unauth) matches error PipelineErr.PluginTierUnauthorized);
+
+    var uncertified = base_meta;
+    uncertified.has_valid_proof_cert = false;
+    std.panic.assert(verify_plugin_response(uncertified) matches error PipelineErr.MissingProofCert);
+
+    let sexpr = std.fmt.format("{}", PassDagDisplay { dag: dag.ref, strings: strings.ref });
+    std.panic.assert(sexpr.as_str().contains("(pass-dag"));
+    std.panic.assert(sexpr.as_str().contains("(anchor before_inline)"));
+    std.panic.assert(sexpr.as_str().contains("(can-fork true)"));
+}
+
+test hydration_graph_contracts_multi_file_manifest_and_sexpr_escaping {
+    var strings = StringPool.new();
+    let wasm_path = strings.intern("plugins/opt_rules.wasm").unwrap();
+    let app_path = strings.intern("bin/my_app").unwrap();
+    let dbg_path = strings.intern("bin/my_app.debug").unwrap();
+    let sec_label = strings.intern(".flurry.\"quoted\"\\sec").unwrap();
+
+    var g = HydrationGraph.new();
+
+    -- Empty emits must be rejected.
+    std.panic.assert(g.verify_dag() matches error HydrateGraphErr.EmptyEmitManifest);
+
+    -- Wrong domain/format combination must be rejected.
+    std
+        .panic
+        .assert(
+            g
+                .add_node(
+                    .merge,
+                    DomainId.WASM_PLUGIN,
+                    .primary,
+                    .elf_executable,
+                    Slice<HydrateNodeId>.empty(),
+                    SymId.empty,
+                )
+                matches error HydrateGraphErr.DomainFormatMismatch,
+        );
+
+    let h0 =
+        g
+            .add_node(
+                .merge,
+                DomainId.WASM_PLUGIN,
+                HydrateGroupId.new(2u16).unwrap(),
+                .wasm_binary,
+                Slice<HydrateNodeId>.empty(),
+                SymId.empty,
+            )
+            .unwrap();
+    let h1 =
+        g
+            .add_node(.sidecar, DomainId.HOST_NATIVE, .primary, .wasm_binary, [h0].as_slice(), wasm_path)
+            .unwrap();
+    let h2 =
+        g
+            .add_node(
+                .merge,
+                DomainId.HOST_NATIVE,
+                .primary,
+                .elf_executable,
+                [h1].as_slice(),
+                sec_label,
+                .separate_debug = true,
+                .streaming_budget_bytes = 536_870_912u64,
+            )
+            .unwrap();
+
+    g.add_emit(h2, .primary, app_path).unwrap();
+    g.add_emit(h2, .debug_symbols, dbg_path).unwrap();
+    g.add_emit(h0, .primary, wasm_path).unwrap();
+
+    -- Duplicate emit path must be rejected.
+    std.panic.assert(g.add_emit(h0, .primary, app_path) matches error HydrateGraphErr.DuplicateEmitPath);
+    g.verify_dag().unwrap();
+
+    let sexpr = std.fmt.format("{}", HydrationGraphDisplay { graph: g.ref, strings: strings.ref });
+    std.panic.assert(sexpr.as_str().contains("(hydration-graph"));
+    std.panic.assert(sexpr.as_str().contains("\\\"quoted\\\"\\\\sec"));
+    std.panic.assert(sexpr.as_str().contains("(mem-budget 536870912)"));
+
+    -- Product contract verification: CertifiedBound violation must fail.
+    let key = sample_atom_key(DomainId.HOST_NATIVE, 42u32, Digest128.ZERO);
+    var hdr = CguProductHeader.new(key, .primary, .native_sections);
+    var ipra = hdr.ipra;
+    ipra.actual_frame_bytes = 128u32;
+    ipra.certified_bound_bytes = 128u32;
+    ipra.abi_flags = IPRA_FLAG_HAS_CERTIFIED_BOUND;
+    hdr.ipra = ipra;
+    hdr.add_contract(.certified_max_frame { bound_bytes: 128u32 });
+    verify_product_contracts(hdr.ref, IsaFeatureMask.X86_64_MAX_PHASE1.bits()).unwrap();
+
+    var bad_ipra = hdr.ipra;
+    bad_ipra.actual_frame_bytes = 144u32;
+    hdr.ipra = bad_ipra;
+    std
+        .panic
+        .assert(
+            verify_product_contracts(hdr.ref, IsaFeatureMask.X86_64_MAX_PHASE1.bits())
+                matches error HydrateGraphErr.CertifiedBoundViolated,
+        );
+}
+
+test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
+    let key = sample_atom_key(DomainId.HOST_NATIVE, 99u32, Digest128.ZERO);
+    let a0 = CguAtomId.new(0u32).unwrap();
+
+    -- 1. Single-flight Linear guard & causal cycle detection.
+    var facts = CguFactsTable.new();
+    let guard = facts.begin_flight(a0)! {
+        _ => std.panic.panic("begin_flight failed"),
+    }
+    let cyclic = facts.begin_flight(a0) match {
+        g! => {
+            g.abort_flight(facts.ref, .CyclicReflection);
+            false
+        },
+        error .CyclicReflection => true,
+        error _ => false,
+    }
+    std.panic.assert(cyclic);
+
+    let cert = CguMetricCert.seal(key, 128u32, 320u32, 240u32, .exact_machine, true, Digest256.ZERO);
+    guard.publish(facts.ref, cert).unwrap();
+    std.panic.assert_eq(facts.certified_bound_for(a0).unwrap(), 128u32);
+
+    -- Re-publishing a larger frame (144 > 128) must be rejected by monotonic CertifiedBound!
+    let guard2 = facts.begin_flight(a0)! {
+        _ => std.panic.panic("second begin_flight failed"),
+    }
+    let bigger = CguMetricCert.seal(key, 144u32, 336u32, 240u32, .exact_machine, true, Digest256.ZERO);
+    std.panic.assert(guard2.publish(facts.ref, bigger) matches error ReflectErr.CertifiedBoundViolated);
+
+    -- Failed publish must unlock the single-flight slot while retaining the monotonic bound (128B).
+    let guard3 = facts.begin_flight(a0)! {
+        _ => std.panic.panic("third begin_flight failed after rejected publish"),
+    }
+    let tighter = CguMetricCert.seal(key, 112u32, 304u32, 224u32, .exact_machine, true, Digest256.ZERO);
+    guard3.publish(facts.ref, tighter).unwrap();
+    std.panic.assert_eq(facts.certified_bound_for(a0).unwrap(), 112u32);
+
+    -- Monotonic bound helper & Early Cutoff predicate.
+    std.panic.assert_eq(enforce_monotonic_bound(96u32, 128u32, 256u32).unwrap(), 96u32);
+    std
+        .panic
+        .assert(
+            enforce_monotonic_bound(144u32, 128u32, 256u32) matches error ReflectErr.CertifiedBoundViolated,
+        );
+    std.panic.assert(enforce_monotonic_bound(300u32, null, 256u32) matches error ReflectErr.BoundExceeded);
+    std.panic.assert(early_cutoff_holds(192u32, 256u32));
+    std.panic.assert(not early_cutoff_holds(272u32, 256u32));
+
+    -- 2. Proposal 0004 closure stack bound:
+    --    node 0 (worker, 128B) -> direct call node 1 (flurry_rt helper, 64B)
+    --                          -> osdc_suspend_trunc (args=16B => cost=align16(64+16+32)=112B)
+    --                          -> osdc_drop_on_s0 node 2 (heavy Drop thunk, 4096B on S0 => 0B on S!)
+    let nodes =
+        [
+            ClosureFnFacts {
+                frame_bytes: 128u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 0usize,
+                edge_len: 3usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 64u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 3usize,
+                edge_len: 0usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 4096u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 3usize,
+                edge_len: 0usize,
+            },
+        ];
+    let edges =
+        [
+            ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 0u32, kind: .osdc_suspend_trunc, suspend_args_ret_bytes: 16u32 },
+            ClosureCallEdge { callee_idx: 2u32, kind: .osdc_drop_on_s0, suspend_args_ret_bytes: 0u32 },
+        ];
+    let res = compute_closure_stack_bound(0usize, nodes.as_slice(), edges.as_slice());
+    std.panic.assert_eq(osdc_suspend_cost(16u32), 112u32);
+
+    -- 128 + max(64, 112) = 240B (4096B Drop-on-S0 excluded!)
+    std.panic.assert_eq(res.bounded_stack_bytes.unwrap(), 240u32);
+    std.panic.assert_eq(res.bound_kind, StackBoundKind.exact_machine);
+
+    -- 3. Direct recursion cycle yields unbounded_recursion.
+    let rec_nodes =
+        [
+            ClosureFnFacts {
+                frame_bytes: 64u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 0usize,
+                edge_len: 1usize,
+            },
+        ];
+    let rec_edges =
+        [ClosureCallEdge { callee_idx: 0u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 }];
+    let rec_res = compute_closure_stack_bound(0usize, rec_nodes.as_slice(), rec_edges.as_slice());
+    std.panic.assert(rec_res.bounded_stack_bytes.is_none());
+    std.panic.assert_eq(rec_res.bound_kind, StackBoundKind.unbounded_recursion);
+
+    -- 4. Checked addition overflow degrades safely to unbounded_dynamic instead of trapping.
+    let ovf_nodes =
+        [
+            ClosureFnFacts {
+                frame_bytes: 0xFFFF_FFFFu32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 0usize,
+                edge_len: 1usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 64u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 1usize,
+                edge_len: 0usize,
+            },
+        ];
+    let ovf_edges =
+        [ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 }];
+    let ovf_res = compute_closure_stack_bound(0usize, ovf_nodes.as_slice(), ovf_edges.as_slice());
+    std.panic.assert(ovf_res.bounded_stack_bytes.is_none());
+    std.panic.assert_eq(ovf_res.bound_kind, StackBoundKind.unbounded_dynamic);
+}
+
+test atomic_cgu_set_differentiates_domains_canonicalizes_and_formats_sexpr {
+    var strings = StringPool.new();
+    let sym_a = strings.intern("shared_helper").unwrap();
+    let sym_b = strings.intern("entry_main").unwrap();
+    let pkg = PackageId.new(0u16).unwrap();
+    let module = ModuleId.new(0u32).unwrap();
+
+    let k_wasm = sample_atom_key(DomainId.WASM_PLUGIN, 10u32, Digest128.ZERO);
+    let k_host = sample_atom_key(DomainId.HOST_NATIVE, 10u32, Digest128.ZERO);
+    let k_main = sample_atom_key(DomainId.HOST_NATIVE, 2u32, Digest128.ZERO);
+
+    var set = AtomicCguSet.new();
+    let id1 =
+        set
+            .intern_atom(
+                k_wasm,
+                pkg,
+                module,
+                sym_a,
+                .primary,
+                Digest128.ZERO,
+                Digest256.ZERO,
+                Digest128.ZERO,
+            );
+    let id2 =
+        set
+            .intern_atom(
+                k_host,
+                pkg,
+                module,
+                sym_a,
+                .primary,
+                Digest128.ZERO,
+                Digest256.ZERO,
+                Digest128.ZERO,
+            );
+
+    -- Same key returns the existing atom ID instead of duplicating.
+    let id2_dup =
+        set
+            .intern_atom(
+                k_host,
+                pkg,
+                module,
+                sym_a,
+                .primary,
+                Digest128.ZERO,
+                Digest256.ZERO,
+                Digest128.ZERO,
+            );
+    let _id3 =
+        set
+            .intern_atom(
+                k_main,
+                pkg,
+                module,
+                sym_b,
+                .primary,
+                Digest128.ZERO,
+                Digest256.ZERO,
+                Digest128.ZERO,
+                .is_entry = true,
+            );
+    std.panic.assert(id1 != id2);
+    std.panic.assert_eq(id2, id2_dup);
+    std.panic.assert_eq(set.len(), 3usize);
+
+    set.canonicalize();
+
+    -- After canonicalize: HOST_NATIVE decl 2 < HOST_NATIVE decl 10 < WASM_PLUGIN decl 10.
+    let rows = set.slice();
+    std.panic.assert_eq(rows[0usize].*.key.domain, DomainId.HOST_NATIVE);
+    std.panic.assert_eq(rows[0usize].*.key.physical.decl.raw_u32(), 2u32);
+    std.panic.assert_eq(rows[1usize].*.key.domain, DomainId.HOST_NATIVE);
+    std.panic.assert_eq(rows[1usize].*.key.physical.decl.raw_u32(), 10u32);
+    std.panic.assert_eq(rows[2usize].*.key.domain, DomainId.WASM_PLUGIN);
+
+    let sexpr = std.fmt.format("{}", AtomicCguSetDisplay { set: set.ref, strings: strings.ref });
+    std.panic.assert(sexpr.as_str().contains("(atomic-cgu-set"));
+    std.panic.assert(sexpr.as_str().contains("\"shared_helper\""));
+
+    -- PassCacheKey changes when inline_deps_digest or certified_bound_bytes changes.
+    let ck1 =
+        PassCacheKey
+            .seal(
+                k_host,
+                Digest128.hash_str("p"),
+                Digest256.ZERO,
+                Digest128.ZERO,
+                Digest128.hash_str("dep_v1"),
+                Digest128.ZERO,
+                128u32,
+            );
+    let ck2 =
+        PassCacheKey
+            .seal(
+                k_host,
+                Digest128.hash_str("p"),
+                Digest256.ZERO,
+                Digest128.ZERO,
+                Digest128.hash_str("dep_v2"),
+                Digest128.ZERO,
+                128u32,
+            );
+    std.panic.assert(ck1.key_digest != ck2.key_digest);
+
+    -- HydrationManifest sealing and Lisp S-expression formatting.
+    var manifest = HydrationManifest.new();
+    let app_path = strings.intern("bin/app").unwrap();
+    manifest
+        .push_entry(
+            ManifestEntry {
+                rel_path: app_path,
+                format: .elf_executable,
+                sha256: Digest256.sha256_str("elf"),
+                byte_len: 4096u64,
+                source_node: HydrateNodeId.new(0u32).unwrap(),
+            },
+        );
+    let digest = manifest.seal(strings.ref);
+    std.panic.assert(digest != Digest256.ZERO);
+    let m_sexpr =
+        std.fmt.format("{}", HydrationManifestDisplay { manifest: manifest.ref, strings: strings.ref });
+    std.panic.assert(m_sexpr.as_str().contains("(hydration-manifest"));
+    std.panic.assert(m_sexpr.as_str().contains("\"bin/app\""));
+}
+
+struct FailingAllocator {}
+
+unsafe impl std.mem.Allocator for FailingAllocator {
+    fn allocate(*self, _layout: std.mem.Layout) -> !std.mem.AllocErr std.mem.RawBlock
+    where
+        outcomes
+            modify(Self.alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
+    {
+        error std.mem.AllocErr.OutOfMemory
+    }
+
+    fn allocate_zeroed(*self, _layout: std.mem.Layout) -> !std.mem.AllocErr std.mem.RawBlock
+    where
+        outcomes
+            modify(Self.alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
+    {
+        error std.mem.AllocErr.OutOfMemory
+    }
+
+    unsafe fn deallocate(*self, _block: std.mem.RawBlock)
+    where
+        outcomes
+            modify(Self.alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
+    {}
+
+    unsafe fn reallocate(
+        *self,
+        _block: std.mem.RawBlock,
+        _new_layout: std.mem.Layout,
+    ) -> !std.mem.AllocErr std.mem.RawBlock
+    where
+        outcomes
+            modify(Self.alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
+    {
+        error std.mem.AllocErr.OutOfMemory
+    }
+}
+
+test hydration_graph_propagates_oom_on_custom_allocator_without_desync {
+    let oom_alloc = FailingAllocator {}
+    var g = HydrationGraph<.A = FailingAllocator, .allocator = oom_alloc.ref>.new();
+    let res =
+        g
+            .add_node(
+                .merge,
+                DomainId.HOST_NATIVE,
+                .primary,
+                .elf_executable,
+                Slice<HydrateNodeId>.empty(),
+                SymId.empty,
+            );
+    std.panic.assert(res matches error std.mem.AllocErr.OutOfMemory);
+    std.panic.assert_eq(g.node_count(), 0usize);
+}
+
+pure comptime fn verify_official_attr_constructors() -> bool {
+    let a_proj = attrs.compilation.project(.host_native);
+    let a_rules = attrs.pipeline.with_rules(.utf8_opt_x86);
+    let a_pass = attrs.pipeline.with_pass(.after_inline, .json_scan_lift);
+    let a_sched = attrs.pipeline.schedule(.json_hot_schedule);
+    let a_prof = attrs.pipeline.profile(.max_opt);
+    let a_ra = attrs.pipeline.joint_ra_sched(.bounded_unison);
+    let a_mv = attrs.pipeline.multiversion([.avx512, .avx2, .scalar]);
+    let a_grp = attrs.pipeline.hydrate_group(.core_runtime);
+    let a_sec = attrs.pipeline.section(".rodata.hot");
+    let a_aln = attrs.pipeline.align_section(64usize);
+    let a_frame = attrs.codegen.max_frame(512usize);
+    let a_naked = attrs.codegen.naked;
+
+    let ok_proj = a_proj.get(.__flurry_pipeline_projection, Symbol) == .host_native;
+    let ok_rules = a_rules.get(.__flurry_pipeline_with_rules, Symbol) == .utf8_opt_x86;
+    let ok_pass = a_pass.get(.__flurry_pipeline_with_pass, meta.Object).is_some();
+    let ok_sched = a_sched.get(.__flurry_pipeline_schedule, Symbol) == .json_hot_schedule;
+    let ok_prof = a_prof.get(.__flurry_pipeline_profile, Symbol) == .max_opt;
+    let ok_ra = a_ra.get(.__flurry_pipeline_joint_ra_sched, Symbol) == .bounded_unison;
+    let ok_mv = a_mv.get(.__flurry_pipeline_multiversion, meta.List<Symbol>).is_some();
+    let ok_grp = a_grp.get(.__flurry_pipeline_hydrate_group, Symbol) == .core_runtime;
+    let ok_sec = a_sec.get(.__flurry_pipeline_section, str) == ".rodata.hot";
+    let ok_aln = a_aln.get(.__flurry_pipeline_align_section, usize) == 64usize;
+    let ok_frame = a_frame.get(.__flurry_codegen_max_frame, usize) == 512usize;
+    let ok_naked = a_naked.__flurry_naked == true;
+
+    ok_proj
+        and ok_rules
+        and ok_pass
+        and ok_sched
+        and ok_prof
+        and ok_ra
+        and ok_mv
+        and ok_grp
+        and ok_sec
+        and ok_aln
+        and ok_frame
+        and ok_naked
+}
+
+test official_pipeline_and_codegen_attrs_evaluate_through_sysroot {
+    let all_ok = comptime { verify_official_attr_constructors() }
+    std.panic.assert(all_ok);
+}

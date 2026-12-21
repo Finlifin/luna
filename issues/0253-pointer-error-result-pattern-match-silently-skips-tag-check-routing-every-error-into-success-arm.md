@@ -1,7 +1,7 @@
 # Issue 0253 · Pattern matching on `*(!E T)` (`res.ref match { p! => ..., error _ => ... }` / `let p! = res.ref else { ... }`) omits pointer unwrapping and tag check, unconditionally routing every `error` into the success (`p!`) arm (`O0=11 | O2=11`, expected `42`)
 
 - **Severity**: **Sev-0** (Silent control-flow miscompilation — EVERY `error` value matched through `*(!E T)` skips the `error` arm / `else` branch and unconditionally executes the success (`p!`) arm, plus mistypes `p` as `*(!E T)` and `error e` as `_` / `ANY_TYPE`)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `c0a96286`. Originally: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:441-545` (`OwnedPatternKind::ErrorOk` and `OwnedPatternKind::ErrorErr` fail to unwrap `TermData::Pointer`)
   - `compiler/fcu_iir/src/llvm_emit.rs:11128-11235` (`PatView::ErrorResult` falls into the `_ =>` "collapsed non-error value" branch for `TermData::Pointer(TermData::ErrorResult { .. })`)

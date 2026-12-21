@@ -217,7 +217,43 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         return error ComptimeErr.InvalidBody while self.body.*.op_of(child) != RawOp.trait_method;
         let method = lower.lower(self.body.*, child)!;
         record.kind match {
-            .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => i.x = method.instruction.x,
+            .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => {
+                let body = self.body.*;
+                let view = luna_body_ir.BodyExprView<.body = body> { id: child }
+                var method_args = luna_base.ExtraSlice.EMPTY;
+                if view is .call(.method { method_arguments: ma?, ... }) do {
+                    method_args = ma;
+                }
+                if record.impl_subst.is_empty() and method_args.is_empty() {
+                    i.x = method.instruction.x;
+                } else {
+                    return error ComptimeErr.InvalidBody while child.raw_u32() >= inst.dst
+                        or record.impl_subst.len_usize() % 2usize != 0usize
+                        or method_args.len_usize() % 2usize != 0usize;
+                    var tail = Vec<u32>.new();
+                    for j in 0usize..record.impl_subst.len_usize() / 2usize {
+                        let pos = record.impl_subst.start_usize() + 2usize * j;
+                        return error ComptimeErr.EscapingReference while self.extra(pos + 1usize)! != 0u32;
+                        tail.push(self.extra(pos)!);
+                    }
+                    for j in 0usize..method_args.len_usize() / 2usize {
+                        let pos = method_args.start_usize() + 2usize * j;
+                        return error ComptimeErr.EscapingReference while self.extra(pos + 1usize)! != 0u32;
+                        tail.push(self.extra(pos)!);
+                    }
+                    let child_ty = self.body.*.ty_of(child).ok_or(ComptimeErr.InvalidBody)!.core;
+                    let build = Inst {
+                        op: RawOp.function_instance.code(),
+                        dst: child.raw_u32(),
+                        x: method.instruction.x,
+                        ty: child_ty,
+                    }
+                    self.issue(build, tail.as_slice())#!;
+                    i.op = if indexed { RawOp.call.code() } else { RawOp.call_simple.code() }
+                    i.x = child.raw_u32();
+                    i.y = 0u32;
+                }
+            },
             .dependent_member(member) => {
                 return error ComptimeErr.PhaseMismatch while record.phase != .comptime_phase
                     or record.subject.has_runtime_env();
@@ -228,6 +264,27 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
 
                 -- A callable projection is resolved before evaluating arguments.
                 -- The ordinary call machinery still owns receiver loans.
+                var callee = method.instruction;
+                callee.op = RawOp.associated_value.code();
+                self.operands(callee, method.inputs, method.other)#!;
+                i.op = if indexed { RawOp.call.code() } else { RawOp.call_simple.code() }
+                i.x = child.raw_u32();
+                i.y = 0u32;
+            },
+            .caller_assumption(_) => {
+                return error ComptimeErr.PhaseMismatch while record.phase != .comptime_phase
+                    or record.subject.has_runtime_env();
+                return error ComptimeErr.InvalidBody while child.raw_u32() >= inst.dst
+                    or method.instruction.y != record.trait_decl.raw_u32()
+                    or method.other != record.subject.core.raw_u32();
+                let body = self.body.*;
+                let view = luna_body_ir.BodyExprView<.body = body> { id: child }
+                if view is .call(.method { method_arguments: ma?, ... }) do {
+                    return error ComptimeErr.UnsupportedOp while not ma.is_empty();
+                }
+
+                -- A generic comptime caller assumption resolves its concrete
+                -- trait method against the active VM instance at call time.
                 var callee = method.instruction;
                 callee.op = RawOp.associated_value.code();
                 self.operands(callee, method.inputs, method.other)#!;
@@ -451,7 +508,7 @@ fn exercise_loan(mutable: bool) {
     let root = b.block(stmts.as_slice(), read, t).unwrap();
     let body = b.finish(root).unwrap();
 
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
 
     for j in 0usize..2usize {
         let budget = engine.VmBudget.default_budget();
@@ -463,4 +520,110 @@ fn exercise_loan(mutable: bool) {
             std.panic.assert(result matches error ComptimeErr.BorrowConflict);
         }
     }
+}
+
+test caller_assumption_witness_resolves_comptime_method_in_both_tiers {
+    let method = execution_tests.projected_method();
+    let t = execution_tests.ty(TermId.ty_u32);
+    let unit = execution_tests.ty(TermId.ty_unit);
+    var b = execution_tests.builder();
+    let iface = luna_base.DeclId.new(4u32).unwrap();
+
+    let slot =
+        b
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .caller_assumption(0u32),
+                    phase: .comptime_phase,
+                    trait_decl: iface,
+                    subject: t,
+                    impl_subst: luna_base.ExtraSlice.EMPTY,
+                    env_deliveries: luna_base.ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+
+    let local =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let forty = b.push_expr(RawOp.lit_u64, 40u64, t);
+    let init = b.push_expr(RawOp.let_op, luna_body_ir.pack2(local.raw_u32(), forty.raw_u32()), unit);
+    let read = b.local_read(local).unwrap();
+    let words = [luna_body_ir.BodyOperand.decl(iface), .word(0u32), .word(0u32), .ty(t)];
+    let fun =
+        b
+            .packet_expr(
+                RawOp.trait_method,
+                .decl(method.owner),
+                words.as_slice(),
+                execution_tests.ty(TermId.ty_any),
+            )
+            .unwrap();
+    let args =
+        [
+            luna_body_ir.BodyOperand.absent,
+            .word(1u32),
+            .word(0u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .expr(fun),
+            .word(1u32),
+            .expr(read),
+        ];
+    let call = b.packet_expr(RawOp.call_trait_witness, .witness(slot), args.as_slice(), unit).unwrap();
+    let stmts = [init, call, call];
+    let root = b.block(stmts.as_slice(), read, t).unwrap();
+    let body = b.finish(root).unwrap();
+
+    var pool = luna_pool.SemanticPool.new();
+    let target_term = pool.alloc_term(luna_pool.RawTermTag.val_fn_nullary, method.owner.raw_u32());
+    let input = Slice<TermId>.empty();
+    let compiled = engine.compile_body_to_bc(body.ref).unwrap();
+
+    var budget0 = engine.VmBudget.default_budget();
+    let direct = engine.eval_tier0(pool.ref, body.ref, input, budget0.ref)# {
+        engine.comptime_host_observe(req, k) => {
+            let reply = req match {
+                .associated_value(
+                    _,
+                ) => engine.HostObserveReply.ready(val.ComptimeVal.from_term_id(target_term)),
+                .ensure_body(id) => {
+                    std.panic.assert_eq(id, method.owner);
+                    engine.HostObserveReply.bytecode(engine.compile_body_to_bc(method.ref).unwrap())
+                },
+                _ => std.panic.panic("unexpected host observe"),
+            }
+            resume reply;
+        },
+        engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+    std.panic.assert_eq(pool.data_of(direct.unwrap()), 42u32);
+
+    var budget1 = engine.VmBudget.default_budget();
+    let bc_out = engine.eval_bytecode(pool.ref, compiled.ref, input, budget1.ref)# {
+        engine.comptime_host_observe(req, k) => {
+            let reply = req match {
+                .associated_value(
+                    _,
+                ) => engine.HostObserveReply.ready(val.ComptimeVal.from_term_id(target_term)),
+                .ensure_body(id) => {
+                    std.panic.assert_eq(id, method.owner);
+                    engine.HostObserveReply.bytecode(engine.compile_body_to_bc(method.ref).unwrap())
+                },
+                _ => std.panic.panic("unexpected host observe"),
+            }
+            resume reply;
+        },
+        engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+    std.panic.assert_eq(pool.data_of(bc_out.unwrap()), 42u32);
 }

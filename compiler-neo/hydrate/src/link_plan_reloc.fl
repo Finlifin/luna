@@ -1,0 +1,257 @@
+{-
+    `luna_hydrate.link_plan_reloc` — Shared Phase B relocation application, GOT
+    population, Intel-SDM canonical multi-byte NOP elision for bottom-up IPRA
+    patch points, and per-CGU section emission.
+
+    Reused verbatim by Path 2 (parallel in-memory) and Path 3 (file/pack streaming)
+    to guarantee 100% bit-for-bit identical output images!
+-}
+use elf64_emit.{
+    R_X86_64_64,
+    R_X86_64_GOTPCRELX,
+    R_X86_64_NONE,
+    R_X86_64_REX_GOTPCRELX,
+    apply_x86_64_reloc_with_got_base,
+    verify_zero_flurry_tls,
+    write_u64_le_at,
+}
+use errors.{HydrateErr, elf_to_hydrate}
+use link_plan_layout.GlobalLinkPlan;
+use luna_pipeline.CompactReloc;
+use std.prelude.*;
+
+{-
+    Populate allocated 8-byte GOT entries inside `.data` with resolved symbol virtual addresses.
+    Shared by Path 2 and Path 3 to preserve bit-for-bit determinism.
+-}
+pub fn write_got_entries(out_image: Slice<u8>, plan: *GlobalLinkPlan) -> !HydrateErr void {
+    for i in 0usize..plan.got_entries.len() {
+        let (file_off, sym_va) = plan.got_entries.get(i).unwrap();
+        write_u64_le_at(out_image, file_off.as(usize), sym_va).use(elf_to_hydrate)!;
+    }
+}
+
+{-
+    Write Intel-SDM canonical multi-byte x86-64 NOP padding across `buf[off .. off + len)`.
+    Used by IPRA `PatchPointEntry` elision (identical across Path 2 and Path 3!).
+-}
+pub fn fill_x86_64_canonical_nops(buf: Slice<u8>, off: usize, len: usize) -> !HydrateErr void {
+    let end? = off.checked_add(len) else { return error HydrateErr.RelocationOverflow; }
+    return error HydrateErr.RelocationOverflow while end > buf.len();
+    var pos = off;
+    var rem = len;
+    while rem > 0usize {
+        when {
+            rem >= 9usize => {
+                let n9 = [0x66u8, 0x0Fu8, 0x1Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+                for i in 0usize..9usize {
+                    buf[pos + i].* = n9[i].*;
+                }
+                pos += 9usize;
+                rem -= 9usize;
+            },
+            rem == 8usize => {
+                let n8 = [0x0Fu8, 0x1Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+                for i in 0usize..8usize {
+                    buf[pos + i].* = n8[i].*;
+                }
+                pos += 8usize;
+                rem = 0usize;
+            },
+            rem == 7usize => {
+                let n7 = [0x0Fu8, 0x1Fu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+                for i in 0usize..7usize {
+                    buf[pos + i].* = n7[i].*;
+                }
+                pos += 7usize;
+                rem = 0usize;
+            },
+            rem == 6usize => {
+                let n6 = [0x66u8, 0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8];
+                for i in 0usize..6usize {
+                    buf[pos + i].* = n6[i].*;
+                }
+                pos += 6usize;
+                rem = 0usize;
+            },
+            rem == 5usize => {
+                let n5 = [0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8];
+                for i in 0usize..5usize {
+                    buf[pos + i].* = n5[i].*;
+                }
+                pos += 5usize;
+                rem = 0usize;
+            },
+            rem == 4usize => {
+                let n4 = [0x0Fu8, 0x1Fu8, 0x40u8, 0x00u8];
+                for i in 0usize..4usize {
+                    buf[pos + i].* = n4[i].*;
+                }
+                pos += 4usize;
+                rem = 0usize;
+            },
+            rem == 3usize => {
+                buf[pos].* = 0x0Fu8;
+                buf[pos + 1usize].* = 0x1Fu8;
+                buf[pos + 2usize].* = 0x00u8;
+                pos += 3usize;
+                rem = 0usize;
+            },
+            rem == 2usize => {
+                buf[pos].* = 0x66u8;
+                buf[pos + 1usize].* = 0x90u8;
+                pos += 2usize;
+                rem = 0usize;
+            },
+            else => {
+                buf[pos].* = 0x90u8;
+                pos += 1usize;
+                rem = 0usize;
+            },
+        }
+    }
+}
+
+{-
+    Relocate and apply approved IPRA `PatchPointEntry` NOP shrinks onto a single section
+    buffer (`sec_buf`, length `p.byte_len`) at base offset `0` — shared by BOTH Path 2
+    and Path 3 file-backed streaming (`link_path_streaming_to_file` / `from_packs`)!
+-}
+pub fn relocate_section_slice_in_place(
+    sec_buf: Slice<u8>,
+    plan: *GlobalLinkPlan,
+    cgu_idx: usize,
+    local_sec_idx: u16,
+    is_flurry_cgu: bool,
+    relocs: Slice<CompactReloc>,
+) -> !HydrateErr void {
+    let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
+    let gidx = sec_base + local_sec_idx.as(usize);
+    return while gidx >= plan.placed_sections.len();
+    let p = plan.placed_sections.get(gidx).unwrap();
+    return while not p.alive or p.leader_sec.index() != gidx;
+
+    let imp_ids = plan.cgu_import_sym_ids.get_ref(cgu_idx).unwrap();
+    for r_i in 0usize..relocs.len() {
+        let rel = relocs[r_i].*;
+        continue while rel.section_idx != local_sec_idx;
+        verify_zero_flurry_tls(is_flurry_cgu, "", rel.kind)!;
+
+        let (target_vaddr, got_vaddr) = rel.target match {
+            .local { index } => {
+                let tgt_gidx = sec_base + index.as(usize);
+                if tgt_gidx < plan.placed_sections.len() {
+                    (plan.placed_sections.get(tgt_gidx).unwrap().vaddr, 0u64)
+                } else {
+                    (0u64, 0u64)
+                }
+            },
+            .imported { index } => {
+                let imp_idx = index.as(usize);
+                if imp_idx < imp_ids.len() {
+                    let gid = imp_ids.get(imp_idx).unwrap();
+                    (
+                        plan.sym_vaddrs.get(gid.index()).unwrap(),
+                        plan.sym_got_vaddrs.get(gid.index()).unwrap(),
+                    )
+                } else {
+                    (0u64, 0u64)
+                }
+            },
+        }
+
+        let patch_off = rel.offset.as(usize);
+        let place_vaddr = p.vaddr + rel.offset.as(u64);
+        apply_x86_64_reloc_with_got_base(
+            sec_buf,
+            patch_off,
+            rel.kind,
+            target_vaddr,
+            rel.addend.as(i64),
+            place_vaddr,
+            got_vaddr,
+            plan.got_base_vaddr.*,
+            0u64,
+            true,
+        )
+            .use(elf_to_hydrate)!;
+    }
+
+    -- Apply approved bottom-up IPRA `PatchPointEntry` NOP shrinks on this section,
+    -- rejecting any patch range that overlaps an applied relocation byte span.
+    for pi in 0usize..plan.applied_ipra_patches.len() {
+        let ap = plan.applied_ipra_patches.get(pi).unwrap();
+        continue while ap.cgu_idx != cgu_idx or ap.section_idx != local_sec_idx;
+        let ap_start = ap.offset.as(usize);
+        let ap_len = ap.byte_len.as(usize);
+        let ap_end? = ap_start.checked_add(ap_len) else { return error HydrateErr.RelocationOverflow; }
+        for r_i in 0usize..relocs.len() {
+            let rel = relocs[r_i].*;
+            continue while rel.section_idx != local_sec_idx or rel.kind == R_X86_64_NONE;
+            let raw_start = rel.offset.as(usize);
+            let rel_start = if
+                (rel.kind == R_X86_64_GOTPCRELX or rel.kind == R_X86_64_REX_GOTPCRELX)
+                    and raw_start >= 2usize
+            {
+                raw_start - 2usize
+            } else {
+                raw_start
+            }
+            let rel_width = if rel.kind == R_X86_64_64 { 8usize } else { 4usize }
+            let rel_end? = raw_start.checked_add(rel_width) else {
+                return error HydrateErr.RelocationOverflow;
+            }
+            return error HydrateErr.RelocationOverflow while ap_start < rel_end and rel_start < ap_end;
+        }
+        fill_x86_64_canonical_nops(sec_buf, ap_start, ap_len)!;
+    }
+}
+
+{-
+    Helper: emit and relocate one CGU's native sections into disjoint slices of `out_image`.
+    Shared between Path 2 and Path 3 to guarantee 100% identical bytes at every offset!
+-}
+pub fn emit_cgu_sections_and_relocs(
+    out_image: Slice<u8>,
+    plan: *GlobalLinkPlan,
+    cgu_idx: usize,
+    is_flurry_cgu: bool,
+    sections: Slice<*Vec<u8>>,
+    relocs: Slice<CompactReloc>,
+) -> !HydrateErr void {
+    let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
+    let img_base = unsafe { out_image.ptr().addr() }
+    let img_len = out_image.len();
+
+    for s in 0usize..sections.len() {
+        let gidx = sec_base + s;
+        let p = plan.placed_sections.get(gidx).unwrap();
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        continue while p.kind matches .bss_zero;
+        let src = sections[s].*.as_slice();
+        let copy_len = src.len();
+        return error HydrateErr.CorruptProductFormat while copy_len > p.byte_len.as(usize);
+        let dst_off = p.file_off.as(usize);
+        let dst_end? = dst_off.checked_add(copy_len) else { return error HydrateErr.RelocationOverflow; }
+        return error HydrateErr.RelocationOverflow while dst_end > img_len;
+        if copy_len > 0usize {
+            unsafe {
+                builtin
+                    .mem
+                    .copy_bytes_nonoverlapping(
+                        builtin.math.wrapping_add(img_base, dst_off),
+                        src.ptr().addr(),
+                        copy_len,
+                    );
+            }
+        }
+        let sec_slice? = out_image.slice(dst_off, dst_end) else {
+            return error HydrateErr.RelocationOverflow;
+        }
+        relocate_section_slice_in_place(sec_slice, plan, cgu_idx, s.as(u16), is_flurry_cgu, relocs)!;
+    }
+
+    for r_i in 0usize..relocs.len() {
+        verify_zero_flurry_tls(is_flurry_cgu, "", relocs[r_i].*.kind)!;
+    }
+}

@@ -6,14 +6,16 @@
 //! - Fuel exhaustion returns `CapabilityOutcome::BudgetExhausted` — NEVER `Unsatisfied`.
 //! - `dyn Trait<args>` inherently satisfies `Trait<args>`.
 
-use fcu::{DeclId, DeclKind, PerThread, TermId, TypeRef, UnitExecutor};
-use semantic_pool::{BumpArena, InferenceArena, MetaId, Primitive, TermData, subst_term};
+use fcu::{DeclId, DeclKind, Dependee, PackageId, PerThread, RuntimeEnvId, TermId, TypeRef, UnitExecutor};
+use semantic_pool::{BumpArena, InferTermId, InferenceArena, MetaId, Primitive, TermData, subst_term};
 use smallvec::SmallVec;
 
-use crate::codec::{ClauseItem, decode_clauses};
+use crate::codec::{ClauseItem, decode_clauses, decode_impl_clauses, decode_param_decls};
 use crate::error::{Budget, QueryPhase};
 use crate::impl_select::{ImplQueryContext, ImplSelection, select_impl_with_caps};
+use crate::matching::type_head_key_of_term;
 use crate::ptc_bridge::{PtcDecision, PtcOracle};
+use crate::unify::{UnifyOptions, freeze_type_ref, unify_with_ptc};
 
 /// A concrete or parametric capability goal `subject :- trait_id<trait_args>` in `phase`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -253,6 +255,11 @@ pub enum CapabilityWitness {
     ClosureStructural {
         sub_witnesses: Vec<CapabilityWitness>,
     },
+    /// Structural `Copy` propagation for built-in compound types (`Tuple`, `Record`,
+    /// `ErrorResult`, `Closure`, `Array`, pointers, function pointers, and scalar primitives).
+    StructuralCopy {
+        sub_witnesses: Vec<CapabilityWitness>,
+    },
     /// Proved by `PtcOracle` from lexical type propositions.
     PtcProved,
 }
@@ -386,7 +393,9 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
         if pt.fcu.protocols.linear_trait == Some(goal.trait_id) {
             return CapabilityOutcome::Satisfied(CapabilityWitness::LinearTransfer);
         }
-        if pt.fcu.protocols.once_trait == Some(goal.trait_id) {
+        if pt.fcu.protocols.once_trait == Some(goal.trait_id)
+            || pt.fcu.protocols.copy_trait == Some(goal.trait_id)
+        {
             let exact = CapabilityEnv::exact_inputs(pt, &expanded);
             if pt.fcu.requires_exact_use(goal.subject.core, &exact) {
                 return CapabilityOutcome::Unsatisfied;
@@ -394,9 +403,11 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
         }
     }
 
-    // 3. `dyn Trait<args>` inherently satisfies `Trait<args>`.
+    // 3. `dyn Trait<args>` inherently satisfies `Trait<args>` (except `Copy`, since unsized
+    //    trait objects cannot be copied by value).
     if let TermData::TraitObject { interface, args } = pt.fcu.pool.view(goal.subject.core) {
         if interface == goal.trait_id
+            && pt.fcu.protocols.copy_trait != Some(interface)
             && args.len() == goal.trait_args.len()
             && args.iter().zip(goal.trait_args.iter()).all(|(a, b)| a == b)
         {
@@ -451,6 +462,24 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
         }
     }
 
+    // 4.6. Structural `Copy` satisfaction for built-in structural type constructors
+    //      (primitives except `Continuation`/`Object`, pointers, function pointers,
+    //      optionals, error rows, tuples, records, closures, and builtin `Array`).
+    if goal.trait_args.is_empty() && pt.fcu.protocols.copy_trait == Some(goal.trait_id) {
+        if let Some(structural_outcome) = discharge_structural_copy_goal(
+            pt,
+            exec,
+            qctx,
+            caps,
+            goal,
+            active_goals,
+            ptc,
+            budget,
+        ) {
+            return structural_outcome;
+        }
+    }
+
     // 5. Select a matching implementation from `Fcu::impl_index` + overlays, guarding recursion.
     active_goals.push(goal.clone());
     let bump = BumpArena::new();
@@ -500,6 +529,321 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
     }
 }
 
+/// Result of open-world negative trait bound discharge (`requires not (T :- C)`, DR-0013 A1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NegativeBoundOutcome {
+    /// Proven `not (T :- C)` via PTC premise, explicit `impl not`, built-in exclusion,
+    /// or closed local orphan pair (`caller_pkg` owns both `T` and `C`).
+    Proved,
+    /// Violated: positive `T :- C` holds (or is ambiguous/cyclic).
+    Violated,
+    /// Cannot prove `not (T :- C)` in open world (no positive impl found, but no valid
+    /// negative proof either — closed-world NAF is forbidden on cross-package/open pairs).
+    Unproved,
+    /// Blocked on unresolved inference metavariables.
+    Pending(SmallVec<[MetaId; 4]>),
+    /// Solver budget exhausted.
+    BudgetExhausted,
+}
+
+fn subject_owned_by_pkg(fcu: &fcu::Fcu, subject: TermId, pkg: PackageId) -> bool {
+    match fcu.pool.view(subject) {
+        TermData::Nominal { decl, .. } => fcu.decls.meta(decl).is_some_and(|m| m.pkg == pkg),
+        TermData::NormalForm { head, .. } => fcu.decls.meta(head).is_some_and(|m| m.pkg == pkg),
+        _ => false,
+    }
+}
+
+/// Authoritative DR-0013 A1 negative trait bound discharge (`docs/traits/coherence.md:52`).
+///
+/// Proves `not (subject :- trait_id<trait_args>)` iff positive `subject :- trait_id<trait_args>`
+/// does not hold AND at least one open-world-stable negative proof applies:
+/// 1. PTC / lexical negative premise (`requires not (T :- C)`),
+/// 2. Explicit negative impl (`impl not C for ... where ...`) whose head unifies and whose
+///    clauses are discharged,
+/// 3. Built-in mutual exclusion (`Linear` vs `Copy`/`Clone`/`Once`/`Drop`, `Copy` vs `Drop`),
+/// 4. Closed local orphan pair: concrete `subject` and `trait_args` with BOTH `trait_id` and
+///    `subject` owned by `qctx.caller_pkg`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_negative_trait_bound<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    subject: TypeRef,
+    trait_id: DeclId,
+    trait_args: &[TermId],
+    phase: QueryPhase,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> NegativeBoundOutcome {
+    let mut active_goals = Vec::new();
+    prove_negative_trait_bound_inner(
+        pt,
+        exec,
+        qctx,
+        caps,
+        subject,
+        trait_id,
+        trait_args,
+        phase,
+        &mut active_goals,
+        ptc,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_negative_trait_bound_inner<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    subject: TypeRef,
+    trait_id: DeclId,
+    trait_args: &[TermId],
+    phase: QueryPhase,
+    active_goals: &mut Vec<TraitGoal>,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> NegativeBoundOutcome {
+    if budget.charge(1).is_err() {
+        return NegativeBoundOutcome::BudgetExhausted;
+    }
+
+    let inst_subj = subject.core;
+    let sub_goal = TraitGoal {
+        subject,
+        trait_id,
+        trait_args: trait_args.iter().copied().collect(),
+        phase,
+    };
+
+    // Step 0: Positive satisfaction immediately violates `not (T :- C)`.
+    match discharge_trait_goal_inner(
+        pt,
+        exec,
+        qctx,
+        caps,
+        &sub_goal,
+        active_goals,
+        ptc,
+        budget,
+    ) {
+        CapabilityOutcome::Satisfied(_)
+        | CapabilityOutcome::Ambiguous { .. }
+        | CapabilityOutcome::Cycle => return NegativeBoundOutcome::Violated,
+        CapabilityOutcome::Pending(metas) => return NegativeBoundOutcome::Pending(metas),
+        CapabilityOutcome::BudgetExhausted => return NegativeBoundOutcome::BudgetExhausted,
+        CapabilityOutcome::Unsatisfied => {}
+    }
+
+    // Rule 1: PTC / lexical negative hypothesis.
+    match ptc.prove_not_trait_bound(inst_subj, trait_id, trait_args, budget) {
+        PtcDecision::Valid => return NegativeBoundOutcome::Proved,
+        PtcDecision::BudgetExhausted => return NegativeBoundOutcome::BudgetExhausted,
+        PtcDecision::Refuted | PtcDecision::Unknown => {}
+    }
+
+    // Rule 2: Explicit negative trait implementation (`impl not C for T where ...`).
+    if !active_goals.contains(&sub_goal) {
+        let head = type_head_key_of_term(&pt.fcu.pool, inst_subj);
+        pt.record_dep(Dependee::ImplSet { trait_id, head });
+        pt.record_dep(Dependee::BlanketImplSet(trait_id));
+        let mut neg_candidates: SmallVec<[DeclId; 8]> = SmallVec::new();
+        for d in qctx.local_overlay.candidates(trait_id, head) {
+            if pt.fcu.decls.is_negative_impl(d) && !neg_candidates.contains(&d) {
+                neg_candidates.push(d);
+            }
+        }
+        for d in pt.fcu.impl_index.lookup_negative_bucket(trait_id, head) {
+            if !neg_candidates.contains(&d) {
+                neg_candidates.push(d);
+            }
+        }
+        for d in pt.fcu.impl_index.lookup_negative_blankets(trait_id) {
+            if !neg_candidates.contains(&d) {
+                neg_candidates.push(d);
+            }
+        }
+
+        for neg_decl in neg_candidates {
+            let hdr = match pt.fcu.decls.impls.get(neg_decl.0).copied() {
+                Some(h) => h,
+                None => match exec {
+                    Some(ex) => match pt.ensure_impl_header(neg_decl, ex) {
+                        Ok(h) => *h,
+                        Err(_) => continue,
+                    },
+                    None => continue,
+                },
+            };
+            if hdr.trait_decl != trait_id || !phase.satisfied_by(hdr.phase) {
+                continue;
+            }
+            let params = decode_param_decls(&pt.fcu.pool, hdr.type_params);
+            let impl_clauses = decode_impl_clauses(&pt.fcu.pool, hdr.clauses);
+            if impl_clauses.trait_args.len() != trait_args.len() {
+                continue;
+            }
+            let matched_subst: Option<SmallVec<[TypeRef; 4]>> = {
+                let bump = BumpArena::new();
+                let mut arena = InferenceArena::new(&bump);
+                let mut metas: SmallVec<[InferTermId; 4]> = SmallVec::with_capacity(params.len());
+                for p in &params {
+                    let m = arena.fresh_meta(p.sort, false);
+                    metas.push(arena.meta_term(m));
+                }
+                let inst_impl_subj = if metas.is_empty() {
+                    arena.frozen(TypeRef::from_closed(hdr.subject))
+                } else {
+                    arena.instantiate(hdr.subject, RuntimeEnvId::EMPTY, &metas)
+                };
+                let query_subj_inf = arena.frozen(subject);
+                let mut ok = unify_with_ptc(
+                    &mut arena,
+                    &pt.fcu.pool,
+                    pt.tid,
+                    inst_impl_subj,
+                    query_subj_inf,
+                    ptc,
+                    UnifyOptions::default(),
+                    budget,
+                )
+                .is_ok();
+                if ok {
+                    for (&pa, &qa) in impl_clauses.trait_args.iter().zip(trait_args.iter()) {
+                        let inst_pa = if metas.is_empty() {
+                            arena.frozen(TypeRef::from_closed(pa))
+                        } else {
+                            arena.instantiate(pa, RuntimeEnvId::EMPTY, &metas)
+                        };
+                        let q_inf = arena.frozen(TypeRef::new(qa, subject.env));
+                        if unify_with_ptc(
+                            &mut arena,
+                            &pt.fcu.pool,
+                            pt.tid,
+                            inst_pa,
+                            q_inf,
+                            ptc,
+                            UnifyOptions::default(),
+                            budget,
+                        )
+                        .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    let mut frozen: SmallVec<[TypeRef; 4]> = SmallVec::with_capacity(metas.len());
+                    let mut all_frozen = true;
+                    for &m in &metas {
+                        match freeze_type_ref(&arena, &pt.fcu.pool, pt.tid, m) {
+                            Ok(tr) => frozen.push(tr),
+                            Err(_) => {
+                                all_frozen = false;
+                                break;
+                            }
+                        }
+                    }
+                    all_frozen.then_some(frozen)
+                } else {
+                    None
+                }
+            };
+            let Some(subst_args) = matched_subst else {
+                continue;
+            };
+            if impl_clauses.requirements.is_empty() {
+                return NegativeBoundOutcome::Proved;
+            }
+            active_goals.push(sub_goal.clone());
+            let req_res = discharge_clauses(
+                pt,
+                exec,
+                qctx,
+                caps,
+                &impl_clauses.requirements,
+                &subst_args,
+                phase,
+                active_goals,
+                ptc,
+                budget,
+            );
+            active_goals.pop();
+            match req_res {
+                Ok(_) => return NegativeBoundOutcome::Proved,
+                Err(CapabilityOutcome::BudgetExhausted) => {
+                    return NegativeBoundOutcome::BudgetExhausted;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Rule 3: Built-in mutual exclusions (`Linear` vs `Copy`/`Clone`/`Once`/`Drop`, `Copy` vs `Drop`).
+    let expanded = caps.expand_super_traits(pt);
+    let exact = CapabilityEnv::exact_inputs(pt, &expanded);
+    let is_subj_exact = pt.fcu.requires_exact_use(inst_subj, &exact);
+    let copy_trait = pt.fcu.protocols.copy_trait;
+    let clone_trait = pt.fcu.protocols.clone_trait;
+    let once_trait = pt.fcu.protocols.once_trait;
+    let drop_trait = pt.fcu.protocols.drop_trait;
+    let linear_trait = pt.fcu.protocols.linear_trait;
+    let check_positive = |pt: &mut PerThread<'_>,
+                          active_goals: &mut Vec<TraitGoal>,
+                          ptc: &mut dyn PtcOracle,
+                          budget: &mut Budget,
+                          opt_tr: Option<DeclId>| {
+        opt_tr.is_some_and(|tr| {
+            let g = TraitGoal::new(subject, tr, SmallVec::new(), phase);
+            matches!(
+                discharge_trait_goal_inner(pt, exec, qctx, caps, &g, active_goals, ptc, budget),
+                CapabilityOutcome::Satisfied(_)
+            )
+        })
+    };
+    let mutually_excluded = (is_subj_exact
+        && (copy_trait == Some(trait_id)
+            || clone_trait == Some(trait_id)
+            || once_trait == Some(trait_id)
+            || drop_trait == Some(trait_id)))
+        || (drop_trait == Some(trait_id)
+            && check_positive(pt, active_goals, ptc, budget, copy_trait))
+        || (copy_trait == Some(trait_id)
+            && check_positive(pt, active_goals, ptc, budget, drop_trait))
+        || (linear_trait == Some(trait_id)
+            && (check_positive(pt, active_goals, ptc, budget, copy_trait)
+                || check_positive(pt, active_goals, ptc, budget, clone_trait)
+                || check_positive(pt, active_goals, ptc, budget, drop_trait)));
+    if mutually_excluded {
+        return NegativeBoundOutcome::Proved;
+    }
+
+    // Rule 4: Closed local orphan pair (`docs/traits/coherence.md:52`).
+    // ONLY when `caller_pkg` owns BOTH `trait_id` and concrete `inst_subj` (no symbolic params)
+    // is local absence of a positive impl open-world stable.
+    let is_symbolic = crate::contains_symbolic_param(&pt.fcu.pool, inst_subj)
+        || trait_args
+            .iter()
+            .any(|&a| crate::contains_symbolic_param(&pt.fcu.pool, a));
+    if !is_symbolic
+        && let Some(caller_pkg) = qctx.caller_pkg
+        && pt
+            .fcu
+            .decls
+            .meta(trait_id)
+            .is_some_and(|m| m.pkg == caller_pkg)
+        && subject_owned_by_pkg(pt.fcu, inst_subj, caller_pkg)
+    {
+        return NegativeBoundOutcome::Proved;
+    }
+
+    NegativeBoundOutcome::Unproved
+}
+
 /// Discharge a list of instantiated `requires` [`ClauseItem`]s (from an `impl` or generic fn).
 #[allow(clippy::too_many_arguments)]
 pub fn discharge_clauses<E: UnitExecutor>(
@@ -530,7 +874,55 @@ pub fn discharge_clauses<E: UnitExecutor>(
     let mut witnesses = Vec::new();
     for clause in clauses {
         match clause {
-            ClauseItem::TraitArg(_) | ClauseItem::NotTraitBound { .. } => {}
+            ClauseItem::TraitArg(_) => {}
+            ClauseItem::NotTraitBound {
+                subject,
+                trait_id,
+                trait_args,
+            } => {
+                let raw_subj = if core_args.is_empty() {
+                    *subject
+                } else {
+                    subst_term(&pt.fcu.pool, pt.tid, *subject, 0, &core_args)
+                };
+                let inst_subj = normalize(pt, raw_subj);
+                let mut inst_args: SmallVec<[TermId; 4]> =
+                    SmallVec::with_capacity(trait_args.len());
+                for &a in trait_args {
+                    let raw_a = if core_args.is_empty() {
+                        a
+                    } else {
+                        subst_term(&pt.fcu.pool, pt.tid, a, 0, &core_args)
+                    };
+                    inst_args.push(normalize(pt, raw_a));
+                }
+                match prove_negative_trait_bound_inner(
+                    pt,
+                    exec,
+                    qctx,
+                    caps,
+                    TypeRef::new(inst_subj, default_env),
+                    *trait_id,
+                    &inst_args,
+                    phase,
+                    active_goals,
+                    ptc,
+                    budget,
+                ) {
+                    NegativeBoundOutcome::Proved => {
+                        witnesses.push(CapabilityWitness::PtcProved);
+                    }
+                    NegativeBoundOutcome::Pending(metas) => {
+                        return Err(CapabilityOutcome::Pending(metas));
+                    }
+                    NegativeBoundOutcome::BudgetExhausted => {
+                        return Err(CapabilityOutcome::BudgetExhausted);
+                    }
+                    NegativeBoundOutcome::Violated | NegativeBoundOutcome::Unproved => {
+                        return Err(CapabilityOutcome::Unsatisfied);
+                    }
+                }
+            }
             ClauseItem::TraitBound {
                 subject,
                 trait_id,
@@ -663,6 +1055,17 @@ pub fn discharge_clauses<E: UnitExecutor>(
                     if actual != *expected {
                         return Err(CapabilityOutcome::Unsatisfied);
                     }
+                    witnesses.push(CapabilityWitness::PtcProved);
+                } else {
+                    match ptc.prove_comptime_pred(e, *expected, budget) {
+                        PtcDecision::Valid => witnesses.push(CapabilityWitness::PtcProved),
+                        PtcDecision::BudgetExhausted => {
+                            return Err(CapabilityOutcome::BudgetExhausted);
+                        }
+                        PtcDecision::Refuted | PtcDecision::Unknown => {
+                            return Err(CapabilityOutcome::Unsatisfied);
+                        }
+                    }
                 }
             }
             ClauseItem::TypePred {
@@ -745,9 +1148,190 @@ fn extract_concrete_closure_captures(
         TermData::Closure { environment, .. } => Some(environment),
         TermData::ContextualClosure { context, .. } => match pool.view(context) {
             TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => Some(elems),
-            TermData::Primitive(Primitive::Unit | Primitive::Void) => Some(SmallVec::new()),
+            TermData::ValRecord(fields) | TermData::Record(fields) => {
+                Some(fields.into_iter().map(|(_, ty)| ty).collect())
+            }
+            TermData::Primitive(Primitive::Unit | Primitive::Void) | TermData::ValUnit => {
+                Some(SmallVec::new())
+            }
             _ => None,
         },
         _ => None,
     }
+}
+
+fn flatten_tuple_list_terms(
+    pool: &semantic_pool::SemanticPool,
+    term: TermId,
+    out: &mut SmallVec<[TermId; 8]>,
+    depth: u32,
+) {
+    if depth > 16 {
+        out.push(term);
+        return;
+    }
+    match pool.view(term) {
+        TermData::ValUnit => {}
+        TermData::ValListConcat { parts, .. } => {
+            for p in parts {
+                flatten_tuple_list_terms(pool, p, out, depth + 1);
+            }
+        }
+        TermData::ValNominal { fields, .. } => {
+            for f in fields {
+                flatten_tuple_list_terms(pool, f, out, depth + 1);
+            }
+        }
+        TermData::ValTuple(xs) | TermData::Tuple(xs) => {
+            for x in xs {
+                out.push(x);
+            }
+        }
+        _ => out.push(term),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discharge_structural_copy_goal<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    goal: &TraitGoal,
+    active_goals: &mut Vec<TraitGoal>,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> Option<CapabilityOutcome> {
+    let subj = goal.subject.core;
+    if subj == TermId::CONTINUATION {
+        return Some(CapabilityOutcome::Unsatisfied);
+    }
+    let mut sub_terms: SmallVec<[TermId; 8]> = SmallVec::new();
+    match pt.fcu.pool.view(subj) {
+        TermData::TraitObject { .. }
+        | TermData::Primitive(Primitive::Continuation | Primitive::Object) => {
+            return Some(CapabilityOutcome::Unsatisfied);
+        }
+        TermData::Primitive(_)
+        | TermData::Pointer(_)
+        | TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::AbiFunction { .. }
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. } => {
+            return Some(CapabilityOutcome::Satisfied(
+                CapabilityWitness::StructuralCopy {
+                    sub_witnesses: Vec::new(),
+                },
+            ));
+        }
+        TermData::Lift(inner)
+        | TermData::Optional(inner)
+        | TermData::RefinedCallback { base: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => {
+            sub_terms.push(inner);
+        }
+        TermData::Tuple(items) => {
+            sub_terms.extend(items);
+        }
+        TermData::Record(fields) => {
+            sub_terms.extend(fields.into_iter().map(|(_, ty)| ty));
+        }
+        TermData::ErrorResult { errors, result } => {
+            sub_terms.push(result);
+            sub_terms.extend(errors);
+        }
+        TermData::Closure { environment, .. } => {
+            sub_terms.extend(environment);
+        }
+        TermData::ContextualClosure { context, signature } => {
+            if matches!(pt.fcu.pool.view(signature), TermData::TraitObject { .. }) {
+                return Some(CapabilityOutcome::Unsatisfied);
+            }
+            if context == TermId::VAL_EMPTY_CLOSURE_CTX {
+                return Some(CapabilityOutcome::Satisfied(
+                    CapabilityWitness::StructuralCopy {
+                        sub_witnesses: Vec::new(),
+                    },
+                ));
+            }
+            match pt.fcu.pool.view(context) {
+                TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => {
+                    sub_terms.extend(elems);
+                }
+                TermData::ValRecord(fields) | TermData::Record(fields) => {
+                    sub_terms.extend(fields.into_iter().map(|(_, ty)| ty));
+                }
+                TermData::Primitive(Primitive::Unit | Primitive::Void) | TermData::ValUnit => {
+                    return Some(CapabilityOutcome::Satisfied(
+                        CapabilityWitness::StructuralCopy {
+                            sub_witnesses: Vec::new(),
+                        },
+                    ));
+                }
+                _ => return None,
+            }
+        }
+        TermData::NormalForm { head, args, .. } => {
+            let meta = pt.fcu.decls.meta(head)?;
+            if !pt
+                .fcu
+                .protocols
+                .builtin_implementation_packages
+                .contains(&meta.pkg)
+            {
+                return None;
+            }
+            match pt.fcu.pool.sym_str(meta.name) {
+                "Tuple" => {
+                    if args.len() == 1 {
+                        flatten_tuple_list_terms(&pt.fcu.pool, args[0], &mut sub_terms, 0);
+                    } else {
+                        sub_terms.extend(args);
+                    }
+                }
+                "Array" => {
+                    if let Some(&elem_ty) = args.first() {
+                        sub_terms.push(elem_ty);
+                    } else {
+                        return Some(CapabilityOutcome::Unsatisfied);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    }
+
+    active_goals.push(goal.clone());
+    let mut sub_witnesses = Vec::with_capacity(sub_terms.len());
+    for sub_ty in sub_terms {
+        let sub_goal = TraitGoal {
+            subject: TypeRef::new(sub_ty, goal.subject.env),
+            trait_id: goal.trait_id,
+            trait_args: SmallVec::new(),
+            phase: goal.phase,
+        };
+        match discharge_trait_goal_inner(
+            pt,
+            exec,
+            qctx,
+            caps,
+            &sub_goal,
+            active_goals,
+            ptc,
+            budget,
+        ) {
+            CapabilityOutcome::Satisfied(w) => sub_witnesses.push(w),
+            other => {
+                active_goals.pop();
+                return Some(other);
+            }
+        }
+    }
+    active_goals.pop();
+    Some(CapabilityOutcome::Satisfied(
+        CapabilityWitness::StructuralCopy { sub_witnesses },
+    ))
 }

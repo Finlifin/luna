@@ -76,3 +76,19 @@ fn list(rows: Slice<Row>) -> #[theme_ctx] UiNode {
 - 已有组件切片用 components，按序号生成带主题节点用 repeat，无主题构造可用 UiChildren.from_fn。
 - 流式或条件生成时用 UiChildren.new()、push 和 append。片段可以和普通节点、show_if 产生的可选节点混排，按声明顺序展开，不增加布局层。
 - 数据改变后重新构造视图并调用 render_tree。使用 render_if_dirty 时先标记脏位。数量或结构改变触发整树重建。相同拓扑沿用原有位置更新逻辑，tag 供命中和查询使用。状态应按业务标识保留在模型中。
+
+## SVG 图标
+
+在应用初始化时调用 SilverApp.load_svg_icon(path, .size = 20u16) 或
+SilverApp.svg_icon(source, .size = 20u16)。两者返回当前应用持有的 SvgIcon，
+错误经 GuiErr 交付。不要在视图刷新时重复读文件。
+
+在主题作用域中使用 svg_button { icon, "Reset", tag: 8u32 }#。
+第二个参数是无障碍名称。按钮沿用普通按钮的焦点、动作和键盘路径。
+需要图标加文字的组合行时，用 svg_image(icon) 和 label 放在同一个 hbox 中，
+在外层绑定动作和名称。
+
+图标按逻辑像素指定正方形视口，保留 SVG 自身颜色和透明度。每个应用按源文和尺寸去重，
+显示比例改变后重新栅格化，CPU 与 GPU 共用 RGBA 图集。当前图标和其他彩色字形共享
+256 × 256 的固定页，含一像素间隔，空间不足时报告 FontErr.AtlasFull。
+支持范围同 silver_svg。大型插图使用画布，图标接口仅面向小型 UI 资源。

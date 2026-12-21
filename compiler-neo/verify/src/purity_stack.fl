@@ -77,7 +77,7 @@ fn align(n: u64, a: u32) -> ?u64 {
     n.checked_add((width - n % width) % width)
 }
 
-fn layout(fc: *Fcu<>, world: *PoolLayoutWorld<>, t: TermId) -> ?TypeLayout {
+fn layout(fc: *Fcu, world: *PoolLayoutWorld, t: TermId) -> ?TypeLayout {
     if fc.pool.tag_of(t) == RawTermTag.nominal_nullary {
         let decl = DeclId.new(fc.pool.data_of(t))?;
         let registered = fc.layout(decl)! {
@@ -92,9 +92,9 @@ fn layout(fc: *Fcu<>, world: *PoolLayoutWorld<>, t: TermId) -> ?TypeLayout {
     }
 }
 
-fn frame_bytes(fc: *Fcu<>, body: *BodyIr<>) -> ?u32 {
+fn frame_bytes(fc: *Fcu, body: *BodyIr) -> ?u32 {
     let word = fc.target.pointer_bits.*.as(u32) / 8u32;
-    var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = word);
+    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = word);
     let locals = body.locals_slice();
     var total = 0u64;
     var max_alignment = word;
@@ -112,6 +112,26 @@ fn frame_bytes(fc: *Fcu<>, body: *BodyIr<>) -> ?u32 {
 
 -- The checked operation is the resolved intrinsic identity. The
 -- declaration-local variant ordinal has no cross-enum meaning.
+fn non_sync_memory_intrinsic(code: ?u32, count: usize) -> bool {
+    let raw? = code else { return false; }
+    let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
+    return false while op.arity() != count;
+    op match {
+        .mem_raw_ptr
+        or .mem_ptr_addr
+        or .mem_borrow_str
+        or .mem_raw_read
+        or .mem_ptr_read
+        or .mem_read_unaligned
+        or .mem_compare_bytes
+        or .mem_zeroed
+        or .mem_uninit
+        or .mem_manually_drop_wrap
+        or .mem_manually_drop_unwrap => true,
+        _ => false,
+    }
+}
+
 fn value_operation(code: ?u32, count: usize, .variant: u32 = 0u32) -> bool {
     let raw? = code else { return false; }
     let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
@@ -149,13 +169,15 @@ test register_intrinsic_effects_exclude_memory_and_wrong_arities {
     std.panic.assert(not value_operation(null, 2usize));
 }
 
-fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior) -> !VerifyErr void {
+fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior) -> !VerifyErr void {
     var flags = behavior.flags.*;
-    for i in 0usize..body.expr_count() {
+    let ops = body.ops_slice();
+    let words = body.extra_slice();
+    for i in 0usize..ops.len() {
         let id = ExprId.new(i.as(u32)).unwrap();
         continue while not graph.reachable(id);
 
-        let op = body.op_of(id).unwrap();
+        let op = ops[i].*;
         if
             (op.code() >= RawOp.int_neg.code() and op.code() <= RawOp.int_rem_trunc.code())
                 or (op matches .bit_index or .bit_window or .index)
@@ -165,77 +187,109 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
             }
         }
 
-        let v = BodyExprView<.body = body> { id: id }
-        v match {
-            .control_flow(.cycle { label: _, body: _ }) => flags.terminates = false,
-            .effect_op(.handle { handlers, ... }) => {
-                var at = handlers.start_usize();
+        op match {
+            .loop_op => flags.terminates = false,
+            .dyn_call => flags.has_dynamic_call = true,
+            .effect_using => {
+                behavior.purity.* = 0u8;
+                flags.has_non_direct_effect = true;
+                flags.no_sync = false;
+                flags.no_free = false;
+                flags.no_trap_or_unwind = false;
+            },
+            .async_effect or .effect_resume => {
+                behavior.purity.* = 0u8;
+                flags.has_non_direct_effect = true;
+                flags.terminates = false;
+                flags.no_trap_or_unwind = false;
+            },
+            .effect_handle or .effect_request or .intrinsic_op => {
+                let v = BodyExprView<.body = body> { id: id }
+                v match {
+                    .effect_op(.handle { handlers, ... }) => {
+                        var at = handlers.start_usize();
 
-                while at < handlers.end_usize() {
-                    return error VerifyErr.CfgMalformed while at + 7usize > handlers.end_usize();
-                    let words = body.extra_slice();
+                        while at < handlers.end_usize() {
+                            return error VerifyErr.CfgMalformed while at + 7usize > handlers.end_usize();
 
-                    if words[at + 2usize].* >= 2u32 {
-                        flags.has_non_direct_effect = true;
+                            if words[at + 2usize].* >= 2u32 {
+                                flags.has_non_direct_effect = true;
+                                behavior.purity.* = 0u8;
+                            }
+
+                            at += 7usize + words[at + 6usize].*.as(usize) * 3usize;
+                        }
+                    },
+
+                    .effect_op(.request { abi, ... }) => {
                         behavior.purity.* = 0u8;
-                    }
+                        if abi != 1u8 {
+                            flags.has_non_direct_effect = true;
+                            flags.terminates = false;
+                            flags.no_trap_or_unwind = false;
+                        }
+                    },
 
-                    at += 7usize + words[at + 6usize].*.as(usize) * 3usize;
+                    -- Register operations compute values. An implementation
+                    -- may use a math library, so this grants neither a stack bound
+                    -- nor a proof that the call cannot trap.
+                    .call(.intrinsic { checked_op, variant, inputs, ... })
+                        if value_operation(checked_op, inputs.len_usize(), .variant = variant) => {
+                        flags.no_trap_or_unwind = false;
+                        behavior.stack.* = null;
+                    },
+
+                    -- Memory analysis has recorded the read and checked its shape.
+                    -- The unsafe context obligation is independent of purity.
+                    .call(.intrinsic { checked_op, ... })
+                        if checked_op == luna_body_ir.IntrinsicOperation.mem_representation_byte.code() => {
+                        flags.no_trap_or_unwind = false;
+                    },
+
+                    -- Non-synchronizing, non-deallocating raw memory intrinsics and
+                    -- process abort. These do not certify P4 purity or foreign stack
+                    -- bounds, but preserve no_sync/no_free for read-only/empty outcomes.
+                    .call(.intrinsic { checked_op, inputs, ... })
+                        if non_sync_memory_intrinsic(checked_op, inputs.len_usize()) => {
+                        flags.no_trap_or_unwind = false;
+                        behavior.purity.* = 0u8;
+                        behavior.stack.* = null;
+                    },
+                    .call(.intrinsic { checked_op, inputs, ... })
+                        if checked_op == luna_body_ir.IntrinsicOperation.abort.code()
+                            and inputs.len_usize() == luna_body_ir.IntrinsicOperation.abort.arity() => {
+                        flags.no_trap_or_unwind = false;
+                        flags.terminates = false;
+                        behavior.purity.* = 0u8;
+                        behavior.stack.* = null;
+                    },
+                    .call(.intrinsic { variant, checked_op, inputs, ... }) => {
+                        continue while safe_intrinsic_binding(checked_op, variant, inputs.len_usize());
+                        if checked_op is raw? do {
+                            if luna_body_ir.IntrinsicOperation.from_code(raw) is iop? do {
+                                if
+                                    iop
+                                        matches .cont_resume_raw
+                                        or .cont_abort_raw
+                                        or .cont_ev_swap_ancestor
+                                {
+                                    flags.has_non_direct_effect = true;
+                                }
+                            }
+                        }
+                        flags.no_sync = false;
+                        flags.no_free = false;
+                        flags.no_trap_or_unwind = false;
+                        flags.terminates = false;
+                        flags.may_abort_oom = true;
+                        behavior.purity.* = 0u8;
+                        behavior.stack.* = null;
+                    },
+
+                    .invalid or .other(_) => return error VerifyErr.CfgMalformed,
+                    _ => {},
                 }
             },
-
-            .effect_op(.request { abi, ... }) => {
-                behavior.purity.* = 0u8;
-                if abi != 1u8 {
-                    flags.has_non_direct_effect = true;
-                    flags.terminates = false;
-                    flags.no_trap_or_unwind = false;
-                }
-            },
-
-            .effect_op(.using_pool { ... }) => {
-                behavior.purity.* = 0u8;
-                flags.has_non_direct_effect = true;
-                flags.no_sync = false;
-                flags.no_free = false;
-                flags.no_trap_or_unwind = false;
-            },
-
-            .effect_op(.async_op(_)) or .effect_op(.resume_with(_)) => {
-                behavior.purity.* = 0u8;
-                flags.has_non_direct_effect = true;
-                flags.terminates = false;
-                flags.no_trap_or_unwind = false;
-            },
-
-            -- Register operations compute values. An implementation
-            -- may use a math library, so this grants neither a stack bound
-            -- nor a proof that the call cannot trap.
-            .call(.intrinsic { checked_op, variant, inputs, ... })
-                if value_operation(checked_op, inputs.len_usize(), .variant = variant) => {
-                flags.no_trap_or_unwind = false;
-                behavior.stack.* = null;
-            },
-
-            -- Memory analysis has recorded the read and checked its shape.
-            -- The unsafe context obligation is independent of purity.
-            .call(.intrinsic { checked_op, ... })
-                if checked_op == luna_body_ir.IntrinsicOperation.mem_representation_byte.code() => {
-                flags.no_trap_or_unwind = false;
-            },
-            .call(.dyn_call { ... }) => flags.has_dynamic_call = true,
-            .call(.intrinsic { variant, checked_op, inputs, ... }) => {
-                continue while safe_intrinsic_binding(checked_op, variant, inputs.len_usize());
-                flags.no_sync = false;
-                flags.no_free = false;
-                flags.no_trap_or_unwind = false;
-                flags.terminates = false;
-                flags.may_abort_oom = true;
-                behavior.purity.* = 0u8;
-                behavior.stack.* = null;
-            },
-
-            .invalid or .other(_) => return error VerifyErr.CfgMalformed,
             _ => {},
         }
     }
@@ -260,7 +314,7 @@ fn classify(memory: *MemoryEffects, behavior: *Behavior) {
     for i in 0usize..memory.resources.facts.len() {
         let item = memory.resources.facts.get(i).unwrap();
         item.action match {
-            .system_event or .drop_outcomes => {
+            .system_event or .drop_outcomes or .trait_effect => {
                 f.no_free = false;
                 f.no_sync = false;
                 f.no_trap_or_unwind = false;
@@ -293,8 +347,8 @@ fn classify(memory: *MemoryEffects, behavior: *Behavior) {
 }
 
 fn certify(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     graph: *Cfg,
     scalar: *ScalarFlow,
     memory: *MemoryEffects,
@@ -304,7 +358,9 @@ fn certify(
     let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
     var behavior = memory.calls.*;
     classify(memory, behavior.ref);
-    controls(body, graph, scalar, behavior.ref)!;
+    var body_controls = Behavior.identity();
+    controls(body, graph, scalar, body_controls.ref)!;
+    behavior.absorb(body_controls);
 
     if recursive {
         behavior.recurse();
@@ -332,11 +388,20 @@ fn certify(
     }
 
     flags.is_pure = behavior.purity >= 4u8;
+    let violates_read_only =
+        memory.resources.forbids_sync_and_free() and (not flags.no_sync or not flags.no_free);
+    let violates_delegated =
+        memory.resources.has_trait_effect()
+            and (not memory.non_delegated_no_sync.*
+                or not memory.non_delegated_no_free.*
+                or not body_controls.flags.no_sync
+                or not body_controls.flags.no_free);
     return error VerifyErr
         .PurityViolation(
             impure_site(body, graph, memory, root),
         ) while (not sig.comptime_phase.* and sig.pure_call.* and not flags.is_pure)
-        or (flags.is_spec and behavior.purity < 3u8);
+        or (flags.is_spec and behavior.purity < 3u8)
+        or (not sig.comptime_phase.* and (violates_read_only or violates_delegated));
     var bytes: ?u32 = null;
 
     if behavior.stack is callee? do {
@@ -360,8 +425,8 @@ fn certify(
 }
 
 pub fn verify_purity_and_stack(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     graph: *Cfg,
     scalar: *ScalarFlow,
     memory: *MemoryEffects,
@@ -389,8 +454,10 @@ fn staged_binding(sig: *Signature, code: ?u32, variant: u32, inputs: usize) -> b
 
 -- Raw intrinsic calls and unsafe callees require lexical authorization.
 -- An outer unsafe block does not grant permission inside a new closure.
-fn safety(fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, sig: *Signature) -> !VerifyErr void {
-    for i in 0usize..body.expr_count() {
+fn safety(fc: *Fcu, body: *BodyIr, graph: *Cfg, sig: *Signature) -> !VerifyErr void {
+    let ops = body.ops_slice();
+    for i in 0usize..ops.len() {
+        continue while not (ops[i].* matches .intrinsic_op or .call_simple or .call or .dyn_call);
         let id = ExprId.new(i.as(u32)).unwrap();
         continue while not graph.reachable_including_closures(id);
 
@@ -433,7 +500,7 @@ fn safety(fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, sig: *Signature) -> !VerifyE
     }
 }
 
-fn impure_site(body: *BodyIr<>, graph: *Cfg, memory: *MemoryEffects, root: ExprId) -> ExprId {
+fn impure_site(body: *BodyIr, graph: *Cfg, memory: *MemoryEffects, root: ExprId) -> ExprId {
     for i in 0usize..memory.resources.facts.len() {
         let fact = memory.resources.facts.get(i).unwrap();
         continue while fact.action matches .returned or .separated or .sub_view or .capability or .empty;
@@ -477,4 +544,38 @@ test portable_simd_purity_requires_a_registered_register_signature {
         let op = memory[i].*;
         std.panic.assert(not value_operation(op.code(), op.arity()));
     }
+}
+
+test non_sync_memory_intrinsics_exclude_writes_atomics_and_wrong_arity {
+    let allowed =
+        [
+            luna_body_ir.IntrinsicOperation.mem_raw_ptr,
+            .mem_ptr_addr,
+            .mem_borrow_str,
+            .mem_raw_read,
+            .mem_ptr_read,
+            .mem_read_unaligned,
+            .mem_compare_bytes,
+            .mem_zeroed,
+            .mem_uninit,
+        ];
+    for i in 0usize..allowed.len() {
+        let op = allowed[i].*;
+        std.panic.assert(non_sync_memory_intrinsic(op.code(), op.arity()));
+        std.panic.assert(not non_sync_memory_intrinsic(op.code(), op.arity() + 1usize));
+    }
+
+    let rejected =
+        [
+            luna_body_ir.IntrinsicOperation.mem_raw_write,
+            .mem_ptr_write,
+            .mem_volatile_read,
+            .mem_volatile_write,
+            .abort,
+        ];
+    for i in 0usize..rejected.len() {
+        let op = rejected[i].*;
+        std.panic.assert(not non_sync_memory_intrinsic(op.code(), op.arity()));
+    }
+    std.panic.assert(not non_sync_memory_intrinsic(null, 1usize));
 }

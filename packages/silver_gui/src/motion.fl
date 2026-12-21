@@ -77,3 +77,114 @@ impl InteractionSprings {
         self.running()
     }
 }
+
+-- The current sample is the start of a reversed or interrupted transition.
+pub struct Tween {
+    pub value: f32,
+    start: f32,
+    goal: f32,
+    time: f32 = 0.0f32,
+    duration: f32,
+}
+
+derive Clone, Copy for Tween;
+
+impl Tween {
+    pub pure fn at(value: f32, .duration: f32 = 0.16f32) -> Self {
+        Tween { value: value, start: value, goal: value, duration: duration }
+    }
+
+    pub fn retarget(*self, goal: f32) {
+        return while goal == self.goal.*;
+        self.start.* = self.value.*;
+        self.goal.* = goal;
+        self.time.* = 0.0f32;
+    }
+
+    pub pure fn active(self) -> bool = self.value != self.goal;
+
+    pub fn advance(*self, dt: f32, .reduced: bool = false) -> bool {
+        return false while not self.*.active();
+        self.time.* += dt.max(0.0f32);
+        if reduced or self.time.* >= self.duration.* {
+            self.value.* = self.goal.*;
+        } else {
+            let t = self.time.* / self.duration.*;
+            self.value.* = self.start.* + (self.goal.* - self.start.*) * t * t * (3.0f32 - 2.0f32 * t);
+        }
+        true
+    }
+}
+
+struct Track {
+    key: usize,
+    offset: Tween,
+}
+
+derive Clone, Copy for Track;
+
+-- Keep geometry for the visible window only. The two buffers swap after
+-- reconciliation so both insertion and removal retain surviving identities.
+pub struct Reflow {
+    current: Vec<Track>,
+    next: Vec<Track>,
+    ready: bool = false,
+}
+
+impl Reflow {
+    pub fn new() -> Self = Reflow { current: Vec<Track>.new(), next: Vec<Track>.new() }
+
+    pub fn place(*self, key: usize, goal: f32, .entry: f32 = 0.0f32) -> f32
+    where
+        outcomes modify(self) and kill(self.next.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        var t = Tween.at(if self.ready.* { goal + entry } else { goal });
+        for i in 0usize..self.current.len() {
+            if self.current[i].key.* == key {
+                t = self.current[i].offset.*;
+                break;
+            }
+        }
+        t.retarget(goal);
+        self.next.push(Track { key: key, offset: t });
+        t.value
+    }
+
+    pub fn finish(*self)
+    where
+        outcomes
+            modify(self) and kill(self.current.buffer()) and kill(self.next.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        -- Disjoint, initialized fields of the same owner.
+        unsafe { std.mem.swap(self.current, self.next) }
+        self.next.clear();
+        self.ready.* = true;
+    }
+
+    pub fn running(*self) -> bool {
+        for i in 0usize..self.current.len() {
+            return true while self.current[i].offset.*.active();
+        }
+        false
+    }
+
+    pub fn advance(*self, dt: f32, .reduced: bool = false) -> bool {
+        var changed = false;
+        for i in 0usize..self.current.len() {
+            changed = self.current[i].offset.advance(dt, .reduced = reduced) or changed;
+        }
+        changed
+    }
+}
+
+test reflow_reverses_from_the_current_position {
+    var rows = Reflow.new();
+    assert(rows.place(1usize, 0.0f32) == 0.0f32);
+    rows.finish();
+    assert(rows.place(1usize, 42.0f32) == 0.0f32);
+    rows.finish();
+    assert(rows.advance(0.08f32));
+    assert(rows.place(1usize, 0.0f32) == 21.0f32);
+    rows.finish();
+    assert(rows.advance(0.01f32, .reduced = true) and not rows.running());
+}

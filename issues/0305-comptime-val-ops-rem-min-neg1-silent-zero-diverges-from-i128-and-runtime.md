@@ -1,7 +1,7 @@
 # Issue 0305: Comptime `val_ops` `width <= 64` Fast Path Silently Evaluates Signed `INT_MIN % -1` to `0`, Diverging from `i128` Comptime and Runtime Trap
 
 - **Severity**: Sev-1 (Silent comptime-vs-runtime and `i8`/`i16`/`i32`/`i64`-vs-`i128` semantic contradiction on signed `RemainderTrunc` overflow)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `luna-s1-upstream1` (`dev@6db02240`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/val_ops.rs:346-383` (`eval_int_binary_val` `width <= 64` signed fast path evaluates `IntegerOp::RemainderTrunc` via `i128::checked_rem`, returning `Some(0)` for `i8`/`i16`/`i32`/`i64` `MIN % -1`)
   - Contrast with `compiler/comptime_vm/src/val_ops.rs:427-443` (`width == 128` path delegates to `MachineInteger::div_rem_trunc`, which rejects `i128::MIN % -1i128` with `VmError::IntegerOverflow`)

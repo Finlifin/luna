@@ -1,0 +1,24 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
+{-
+    OpenGL and EGL are Khronos APIs. The Linux outline backend uses
+    FreeType and Fontconfig. The Windows backend uses Win32 GDI and WGL.
+    See THIRD_PARTY_NOTICES.md for sources and credits.
+-}
+
+mod surface;
+mod menu;
+
+pub use menu.GridMenu;
+
+mod keyboard;
+
+pub use keyboard.terminal_key;
+
+pub use silver_window.native.{DesktopEvent, DesktopKey, KeyMod}
+pub use surface.{Cell, GridErr, Surface}
+
+mod views;
+
+pub use views.{EditorView, TerminalView}

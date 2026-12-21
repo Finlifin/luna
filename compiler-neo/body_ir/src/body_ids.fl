@@ -14,21 +14,23 @@ use std.sync.{Send, Sync}
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
-enum DenseU31 {
-    at: 0b0 (index: BitVec<31>),
+enum DenseU32 {
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
-derive Clone, Copy for DenseU31;
+derive Clone, Copy for DenseU32;
 
-impl DenseU31 {
+impl DenseU32 {
+    ^attrs.compilation.inline_always
     pure fn word(self) -> u32 = self'bitvec.as(u32);
 }
 
-impl Eq for DenseU31 {
+impl Eq for DenseU32 {
     fn eq(*self, other: *Self) -> bool = self.*.word() == other.*.word();
 }
 
-impl Ord for DenseU31 {
+impl Ord for DenseU32 {
     fn cmp(*self, other: *Self) -> Order {
         let a = self.*.word();
         let b = other.*.word();
@@ -36,16 +38,16 @@ impl Ord for DenseU31 {
     }
 }
 
-impl Hash for DenseU31 {
+impl Hash for DenseU32 {
     fn hash(*self, state: *H) where H :- Hasher {
         state.write_u32(self.*.word());
     }
 }
 
--- Tag separates index domains without occupying a field. The high bit
--- remains available to the optional layout through this single field.
+-- Tag separates index domains without occupying a field. The max value
+-- `0xFFFF_FFFF` serves as the inline `invalid()` sentinel.
 pub struct Id where Tag {
-    raw: DenseU31,
+    raw: DenseU32,
 }
 
 derive Clone, Copy, Eq, Ord, Hash for Id<Tag> where Tag;
@@ -69,25 +71,36 @@ impl Debug for Id<Tag> where Tag {
     }
 }
 
-impl Send for Id<Tag> where Tag {}
+unsafe impl Send for Id<Tag> where Tag {}
 
-impl Sync for Id<Tag> where Tag {}
+unsafe impl Sync for Id<Tag> where Tag {}
 
 impl Id<Tag> where Tag {
+    ^attrs.compilation.inline_always
+    pub pure fn invalid() -> Self = Self { raw: DenseU32.invalid }
+
+    ^attrs.compilation.inline_always
+    pub pure fn is_valid(self) -> bool = not (self.raw matches .invalid);
+
+    ^attrs.compilation.inline_always
     pub pure fn new(raw: u32) -> ?Self {
-        let value? = DenseU31.try_from(raw) else { return null; }
-        Self { raw: value }
+        return null while raw == 0xFFFF_FFFFu32;
+        Self { raw: DenseU32.at(raw) }
     }
 
+    ^attrs.compilation.inline_always
     pub pure fn try_from(raw: u32) -> ?Self = Self.new(raw);
 
+    ^attrs.compilation.inline_always
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u32.MAX.as(usize);
-        Self.new(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self { raw: DenseU32.at(i.as(u32)) }
     }
 
+    ^attrs.compilation.inline_always
     pub pure fn raw_u32(self) -> u32 = self.raw.word();
 
+    ^attrs.compilation.inline_always
     pub pure fn index(self) -> usize = self.raw_u32().as(usize);
 }
 
@@ -397,11 +410,20 @@ impl Debug for RawPatOp {
 }
 
 impl RawOp {
+    ^attrs.compilation.inline_always
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
 
     -- Reflection field selectors are operands, not opcodes.
     pub const TYPE_ATTRIBUTES: u32 = 26u32;
     pub const DECL_ATTRIBUTES: u32 = 27u32;
+
+    -- Comptime callable reflection, ABI function construction, and impl synthesis.
+    pub const REFLECT_CALLABLE: u8 = 245u8;
+    pub const ABI_FN_TYPE: u8 = 246u8;
+    pub const BUILD_IMPL: u8 = 247u8;
+
+    -- Static call-closure stack certification query.
+    pub const BOUNDED_STACK_BYTES: u8 = 248u8;
 
     -- These selectors read the active implicit argument invocation.
     pub const IMPLICIT_FILE: u8 = 249u8;
@@ -619,6 +641,7 @@ impl RawOp {
 }
 
 impl RawPatOp {
+    ^attrs.compilation.inline_always
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
 
     pub pure fn name(self) -> str {

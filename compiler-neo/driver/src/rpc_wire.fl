@@ -10,7 +10,7 @@ const MAX_BODY: usize = 16777216usize;
 const MAX_HEADERS: usize = 8192usize;
 
 enum Input {
-    message(String<>),
+    message(String),
     malformed,
     truncated,
     eof,
@@ -27,7 +27,7 @@ fn line(stream: *BufReader<Stdin>, remaining: usize) -> !IoErr Input {
         return .truncated while raw.len() == remaining;
         raw.push(b);
     }
-    let text = String<>.from_utf8_vec(raw)! {
+    let text = String.from_utf8_vec(raw)! {
         _ => return .malformed,
     }
     Input.message(text)
@@ -95,13 +95,13 @@ fn read(stream: *BufReader<Stdin>, lsp: bool) -> !IoErr Input {
     }
 
     return .malformed while invalid;
-    let text = String<>.from_utf8_vec(raw)! {
+    let text = String.from_utf8_vec(raw)! {
         _ => return .malformed,
     }
     Input.message(text)
 }
 
-fn send(body: *String<>, lsp: bool) -> !IoErr void {
+fn send(body: *String, lsp: bool) -> !IoErr void {
     return while body.is_empty();
     let stdout = std.io.stdout();
     if lsp {
@@ -110,7 +110,7 @@ fn send(body: *String<>, lsp: bool) -> !IoErr void {
     }
     stdout.write_string(body)!;
     if not lsp {
-        stdout.write_string(String<>.from_str("\n").ref)!;
+        stdout.write_string(String.from_str("\n").ref)!;
     }
 }
 

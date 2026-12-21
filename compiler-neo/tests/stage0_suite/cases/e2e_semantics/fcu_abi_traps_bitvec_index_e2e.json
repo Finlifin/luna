@@ -1,0 +1,1055 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_abi_traps_bitvec_index_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::value_receiver_observes_each_call_and_checks_representation_bounds::value_receiver",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Observe {\n    ^attrs.purity.value_receiver\n    pure fn observe(*self) -> u32;\n}\nstruct Cell { value: u32 }\nimpl Observe for Cell {\n    pure fn observe(*self) -> u32 { self.value.* }\n}\n\nstruct Key { low: u32, high: u32 }\nunsafe derive OptionCase for Key;\n\npub fn main() -> i32 {\n    var obj = Cell { value: 1u32 };\n    let p = obj.ref;\n    let before = p.observe();\n    p.value.* = 17u32;\n    if before != 1u32 or p.observe() != 17u32 { return 1i32; }\n    let missing: ?Key = null;\n    let present: ?Key = Key { low: 0u32, high: 0x80000000u32 };\n    if missing != null { return 2i32; }\n    if present matches null { return 3i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::value_receiver_observes_each_call_and_checks_representation_bounds::representation_byte_bounds",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nuse builtin.mem.target;\npub fn main() -> i32 {\n    let value = 1u32;\n    let i = Type.size_of(u32);\n    let b = unsafe { target.Memory.representation_byte'intrinsic(value.ref, i) };\n    b.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::checked_assumes_guard_the_success_path_at_every_optimization_level::checked_assumes_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn guarded(x: i32) -> i32 {\n    assumes x == 7i32;\n    assumes x == 7i32;\n    0i32\n}\npub fn main() -> i32 { guarded(7i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::checked_assumes_guard_the_success_path_at_every_optimization_level::checked_assumes",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nfn guarded(x: i32) -> i32 {\n    assumes x == 7i32;\n    assumes x == 7i32;\n    0i32\n}\npub fn main() -> i32 { guarded(9i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::checked_assumes_guard_the_success_path_at_every_optimization_level::checked_assumes_2",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nfn guarded(x: i32) -> i32 {\n    assumes x == 7i32;\n    assumes x == 7i32;\n    0i32\n}\npub fn main() -> i32 { guarded(9i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e::0037_shift_ovf",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    1i32 << 33u32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e::0037_shift_ovf_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    1i32 << 33u32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "@llvm.trap"
+        ],
+        "ir_absent": [
+          "ret i32 0"
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e::0037_const_div_zero_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { 10i32 / 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e::0037_sdiv_zero",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nfn div_i32(a: i32, b: i32) -> i32 { a / b }\npub fn main() -> i32 {\n    div_i32(10i32, 0i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e::0037_sdiv_zero_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nfn div_i32(a: i32, b: i32) -> i32 { a / b }\npub fn main() -> i32 {\n    div_i32(10i32, 0i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "@llvm.trap"
+        ],
+        "ir_absent": [
+          "ret i32 poison"
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e::0037_sdiv_min_neg1",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nfn div_i32(a: i32, b: i32) -> i32 { a / b }\npub fn main() -> i32 {\n    let min_v: i32 = -2147483647i32 - 1i32;\n    div_i32(min_v, -1i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e::0037_srem_min_neg1",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nfn rem_i32(a: i32, b: i32) -> i32 { a % b }\npub fn main() -> i32 {\n    let min_v: i32 = -2147483647i32 - 1i32;\n    rem_i32(min_v, -1i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e::0037_udiv_zero",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "fn udiv(a: u32, b: u32) -> u32 { a / b }\npub fn main() -> i32 { udiv(10u32, 0u32).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e::0037_urem_zero",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "fn urem(a: u32, b: u32) -> u32 { a % b }\npub fn main() -> i32 { urem(10u32, 0u32).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e::0037_wdiv_zero",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "fn wdiv(a: i32, b: i32) -> i32 { a /% b }\npub fn main() -> i32 { wdiv(10i32, 0i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e::0037_positive_controls",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let min_v: i32 = -2147483647i32 - 1i32;\n    if 10i32 / 2i32 != 5i32 { return 1i32; }\n    if 10i32 % 3i32 != 1i32 { return 2i32; }\n    if (10u32 / 3u32) != 3u32 { return 3i32; }\n    if (10u32 % 3u32) != 1u32 { return 4i32; }\n    if (min_v /% -1i32) != min_v { return 5i32; }\n    if (1i32 << 3u32) != 8i32 { return 6i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0038_and_0040_index_and_nested_place_assign_e2e::0038_0040_place_assign_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct PlainInner { x: i32 }\nstruct PlainOuter { inner: PlainInner }\n\nstruct Leaf { x: i32 }\nstruct Mid { inner: Leaf, arr: Array<Leaf, 2> }\nstruct Outer { mid: Mid }\nstruct Top { outer: Outer }\n\nfn check_non_copy_nested_assign() -> i32 {\n    var o = PlainOuter { inner: PlainInner { x: 10i32 } };\n    o.inner.x = 42i32;\n    o.inner.x\n}\n\nfn write_via_ptr(p: *Outer) {\n    p.mid.inner.x = 66i32;\n}\n\nfn bump_and_ptr(x: *i32, cnt: *i32) -> *i32 {\n    cnt.* = cnt.* + 1i32;\n    x\n}\n\nfn bump_idx(cnt: *i32) -> usize {\n    cnt.* = cnt.* + 1i32;\n    1usize\n}\n\npub fn main() -> i32 {\n    var a = [10i32, 20i32, 30i32];\n    a[0] = 99i32;\n    if a[0].* != 99i32 { return 1i32; }\n\n    var i: usize = 0usize;\n    while i < 3usize {\n        a[i] += 1i32;\n        i += 1usize;\n    }\n    if a[0].* != 100i32 or a[1].* != 21i32 or a[2].* != 31i32 { return 2i32; }\n\n    -- Issue 0045: compound += evaluates side-effecting LHS pointer/index EXACTLY ONCE!\n    var x: i32 = 10i32;\n    var cnt: i32 = 0i32;\n    bump_and_ptr(x.ref, cnt.ref).* += 32i32;\n    if x != 42i32 or cnt != 1i32 { return 8i32; }\n    a[bump_idx(cnt.ref)] += 9i32;\n    if a[1].* != 30i32 or cnt != 2i32 { return 9i32; }\n\n    var mat = [[1i32, 2i32], [3i32, 4i32]];\n    mat[1][0] = 77i32;\n    if mat[1][0].* != 77i32 or mat[0][1].* != 2i32 { return 3i32; }\n\n    var o = Outer {\n        mid: Mid {\n            inner: Leaf { x: 10i32 },\n            arr: [Leaf { x: 1i32 }, Leaf { x: 2i32 }],\n        },\n    };\n    o.mid.inner.x = 42i32;\n    if o.ref.mid.inner.x.* != 42i32 { return 4i32; }\n\n    o.mid.arr[1].x = 55i32;\n    if o.mid.arr[1].x.* != 55i32 or o.mid.arr[0].x.* != 1i32 { return 5i32; }\n\n    write_via_ptr(o.ref);\n    if o.mid.inner.x != 66i32 { return 6i32; }\n\n    var top = Top {\n        outer: Outer {\n            mid: Mid {\n                inner: Leaf { x: 1i32 },\n                arr: [Leaf { x: 2i32 }, Leaf { x: 3i32 }],\n            },\n        },\n    };\n    top.outer.mid.inner.x = 88i32;\n    top.outer.mid.arr[0].x = 77i32;\n    if top.ref.outer.mid.inner.x.* != 88i32 or top.outer.mid.arr[0].x.* != 77i32 { return 7i32; }\n\n    if check_non_copy_nested_assign() != 42i32 { return 10i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0038_and_0040_index_and_nested_place_assign_e2e::0038_oob_index_assign",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    var a = [10i32, 20i32];\n    a[1000000usize] = 99i32;\n    a[0].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0038_and_0040_index_and_nested_place_assign_e2e::0038_reject_immutable_array_assign",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let a = [10i32, 20i32];\n    a[0] = 99i32;\n    a[0].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0038_and_0040_index_and_nested_place_assign_e2e::0040_reject_immutable_nested_struct_assign",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Inner { x: i32 }\nstruct Outer { inner: Inner }\npub fn main() -> i32 {\n    let o = Outer { inner: Inner { x: 10i32 } };\n    o.inner.x = 42i32;\n    o.inner.x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0038_and_0040_index_and_nested_place_assign_e2e::0038_reject_index_assign_type_mismatch",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    var a = [10i32, 20i32];\n    a[0] = true;\n    a[0].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_reject_static_oob_index_9",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { let b: BitVec<4> = 0b1010; if b[9] { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_reject_static_oob_index_4",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { let b: BitVec<4> = 0b1010; if b[4] { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_reject_static_neg_index",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { let b: BitVec<4> = 0b1010; if b[-1] == 1 { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_reject_bitvec_zero_index",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { let b: BitVec<0> = 0; if b[0] == 1 { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_reject_static_oob_slice",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { let b: BitVec<4> = 0b1010; let s = b[2..8]; if s == 0 { 0i32 } else { 1i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_reject_inverted_slice",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { let b: BitVec<4> = 0b1010; let s = b[3..1]; if s == 0 { 0i32 } else { 1i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_reject_inclusive_oob_slice",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { let b: BitVec<4> = 0b1010; let s = b[0..=4]; if s == 0 { 0i32 } else { 1i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_reject_literal_overflow",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { let b: BitVec<4> = 0b10000; if b == 0 { 0i32 } else { 1i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_dyn_oob_bit_index_9",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nfn read_bit(b: BitVec<4>, idx: u32) -> BitVec<1> { b[idx] }\npub fn main() -> i32 {\n    let b: BitVec<4> = 0b1010;\n    if read_bit(b, 9u32) == 1 { 1i32 } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_dyn_oob_bit_index_16_no_trunc_wrap",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nfn read_bit(b: BitVec<4>, idx: u32) -> BitVec<1> { b[idx] }\npub fn main() -> i32 {\n    let b: BitVec<4> = 0b1010;\n    if read_bit(b, 16u32) == 1 { 1i32 } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_dyn_oob_bit_index_neg",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nfn read_bit(b: BitVec<4>, idx: i32) -> BitVec<1> { b[idx] }\npub fn main() -> i32 {\n    let b: BitVec<4> = 0b1010;\n    if read_bit(b, -1i32) == 1 { 1i32 } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_dyn_oob_bit_window",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nfn slice_bits(b: BitVec<4>, lo: u32, hi: u32) -> BitVec<2> { b[lo..hi] }\npub fn main() -> i32 {\n    let b: BitVec<4> = 0b1010;\n    if slice_bits(b, 2u32, 8u32) == 0b10 { 1i32 } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0031_bitvec_oob_and_comptime_index_e2e::0031_comptime_and_runtime_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nconst BIT1_OK: bool = do {\n    let b: BitVec<4> = 0b1010;\n    b[1] == 1\n};\nconst BIT0_OK: bool = do {\n    let b: BitVec<4> = 0b1010;\n    b[0] == 0\n};\nconst SLICE_OK: bool = do {\n    let b: BitVec<4> = 0b1010;\n    b[1..3] == 0b01\n};\nconst EMPTY_SLICE_OK: bool = do {\n    let b: BitVec<4> = 0b1010;\n    b[4..4] == 0\n};\nconst CAT_OK: bool = do {\n    let hi: BitVec<2> = 0b10;\n    let lo: BitVec<2> = 0b11;\n    (hi ++ lo) == 0b1011\n};\nconst NOT_OK: bool = do {\n    let b: BitVec<4> = 0b1010;\n    (not b) == 0b0101\n};\n\nfn read_bit(b: BitVec<4>, idx: u32) -> BitVec<1> { b[idx] }\n\npub fn main() -> i32 {\n    if not BIT1_OK { return 1i32; }\n    if not BIT0_OK { return 2i32; }\n    if not SLICE_OK { return 3i32; }\n    if not EMPTY_SLICE_OK { return 4i32; }\n    if not CAT_OK { return 5i32; }\n    if not NOT_OK { return 6i32; }\n\n    let b: BitVec<4> = 0b1010;\n    if read_bit(b, 1u32) != 1 or read_bit(b, 0u32) != 0 { return 7i32; }\n    if b[1..3] != 0b01 { return 8i32; }\n    if b[4..4] != 0 { return 9i32; }\n\n    var mut_b: BitVec<4> = 0b0000;\n    mut_b[1] = 1;\n    mut_b[2..4] = 0b10;\n    if mut_b != 0b1010 { return 10i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0317_dynamic_width_must_match_context::bit_window_width",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\n^attrs.compilation.inline_never\nfn read(bits: BitVec<16>, lo: usize, hi: usize) -> BitVec<4> { bits[lo..hi] }\nfn main() -> i32 {\n    if read(0xFFFFu16'bitvec, 3usize, 5usize) == 0b1111 { 1i32 } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0317_dynamic_width_must_match_context::bit_write_width",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\n^attrs.compilation.inline_never\nfn patch(p: *BitVec<16>, lo: usize, hi: usize) { p.*[lo..hi] = 0x12u8'bitvec; }\nfn main() -> i32 {\n    var bits = 0u16'bitvec;\n    patch(bits.ref, 1usize, 5usize);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_traps_bitvec_index_e2e::issue_0317_dynamic_width_must_match_context::bit_empty_oob",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\n^attrs.compilation.inline_never\nfn patch(p: *BitVec<16>, i: usize) { p.*[i..i] = 0u8'bitvec[0..0]; }\nfn main() -> i32 {\n    var bits = 0u16'bitvec;\n    patch(bits.ref, 17usize);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

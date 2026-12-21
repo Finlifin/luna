@@ -1,7 +1,7 @@
 # Issue 0260: Error Handler (`! { ... }`) Exhaustiveness Checker Ignores Variant and Record Payload Subpatterns (Missing `E2244`)
 
 - **Severity**: Sev-0 (Missing `E2244` non-exhaustive error handler diagnostic resulting in unhandled runtime error trap)
-- **Status**: Open on `luna-s1-astra1` (`dev@652734f3`)
+- **Status**: Resolved (fixed in `dev@e3b8851c` via `is_irrefutable_body_pat` payload checks on `PatView::Variant` and `PatView::Record` in `record_pat_coverage`; verified with E2E regression test `issue_0260_error_handle_exhaustiveness_checks_variant_and_record_payloads`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:9193-9281` (`record_pat_coverage` in `check_error_handle_exhaustiveness` ignores payload subpatterns of `PatView::Variant` and field subpatterns of `PatView::Record`)
 

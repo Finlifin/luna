@@ -67,7 +67,7 @@ impl MaybeUninit<T> where T {
         var buf = VariadicArrayBuffer<MaybeUninit<T>, N>.uninit();
         var i: usize = 0;
         while i < N {
-            buf.write_slot(i, MaybeUninit<T>.uninit());
+            buf.push(MaybeUninit<T>.uninit());
             i = i + 1;
         }
         buf.into_array()
@@ -81,7 +81,7 @@ impl MaybeUninit<T> where T {
         while i < N {
             let slot = ptr_add(src_base, i);
             let val = slot.assume_init_read();
-            out.write_slot(i, val);
+            out.push(val);
             i = i + 1;
         }
         out.into_array()

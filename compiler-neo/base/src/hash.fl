@@ -12,7 +12,7 @@
     - 严禁使用进程随机种子或哈希指针/内存地址；同输入跨进程、跨线程、跨平台产出比特一致的哈希。
 -}
 use crypto_hash.{Blake3, Sha256, blake3, blake3_str, sha256, sha256_str}
-use hash_kit.{XxHash64, xxh64, xxh64_str}
+use hash_kit.{XxHash64, Xxh3_128, xxh3_128, xxh3_128_str, xxh64, xxh64_str}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use strings.str_as_bytes;
@@ -26,9 +26,9 @@ pub struct Digest128 {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for Digest128;
 
-impl Send for Digest128 {}
+unsafe impl Send for Digest128 {}
 
-impl Sync for Digest128 {}
+unsafe impl Sync for Digest128 {}
 
 impl Digest128 {
     pub const ZERO: Self = Self {
@@ -50,6 +50,16 @@ impl Digest128 {
     pub fn hash_str(text: str) -> Self {
         Self.from_blake3_256(blake3_str(text))
     }
+
+    ^attrs.compilation.inline_always
+    pub fn fast_hash_bytes(data: Slice<u8>) -> Self {
+        Self { bytes: xxh3_128(data).to_be_bytes() }
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn fast_hash_str(text: str) -> Self {
+        Self { bytes: xxh3_128_str(text).to_be_bytes() }
+    }
 }
 
 ^attrs.packed.byte
@@ -59,9 +69,9 @@ pub struct Digest256 {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for Digest256;
 
-impl Send for Digest256 {}
+unsafe impl Send for Digest256 {}
 
-impl Sync for Digest256 {}
+unsafe impl Sync for Digest256 {}
 
 impl Digest256 {
     pub const ZERO: Self = Self {
@@ -162,6 +172,70 @@ impl StableHasher {
     }
 }
 
+pub struct FastHasher128 {
+    inner: Xxh3_128,
+}
+
+impl FastHasher128 {
+    ^attrs.compilation.inline_always
+    pub fn new() -> Self {
+        Self { inner: Xxh3_128.new() }
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn reset(*self) {
+        self.inner.reset();
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn write_u8(*self, v: u8)
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap) and system(),
+    {
+        self.inner.write_u8(v);
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn write_u32(*self, v: u32)
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap) and system(),
+    {
+        self.inner.write_u32_le(v);
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn write_u64(*self, v: u64)
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap) and system(),
+    {
+        self.inner.write_u64_le(v);
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn write_bytes(*self, data: Slice<u8>)
+    where
+        outcomes modify(self) and read(data, .heap, .external) and write(.heap) and system(),
+    {
+        self.inner.update(data);
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn write_str(*self, text: str)
+    where
+        outcomes modify(self) and read(text, .heap, .external) and write(.heap) and system(),
+    {
+        self.inner.update_str(text);
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn finish_128(*self) -> Digest128
+    where
+        outcomes read(self, .heap, .external) and write(.heap) and system(),
+    {
+        Digest128 { bytes: self.inner.finalize_bytes() }
+    }
+}
+
 pub struct Blake3Hasher {
     inner: Blake3,
 }
@@ -171,20 +245,36 @@ impl Blake3Hasher {
         Self { inner: Blake3.new() }
     }
 
-    pub fn write_bytes(*self, data: Slice<u8>) {
+    pub spec fn state_view(*self) -> verification.MemoryView = self.inner'cell;
+
+    pub fn write_bytes(*self, data: Slice<u8>)
+    where
+        outcomes
+            modify(self) and read(data, .heap) and write(.heap) and kill(self.state_view()) and system(),
+    {
         self.inner.update(data);
     }
 
-    pub fn write_str(*self, text: str) {
+    pub fn write_str(*self, text: str)
+    where
+        outcomes
+            modify(self) and read(text, .heap) and write(.heap) and kill(self.state_view()) and system(),
+    {
         self.inner.update_str(text);
     }
 
-    pub fn write_u32(*self, v: u32) {
+    pub fn write_u32(*self, v: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.state_view()) and system(),
+    {
         var buf = v.to_le_bytes();
         self.inner.update(buf.as_slice());
     }
 
-    pub fn write_u64(*self, v: u64) {
+    pub fn write_u64(*self, v: u64)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.state_view()) and system(),
+    {
         var buf = v.to_le_bytes();
         self.inner.update(buf.as_slice());
     }

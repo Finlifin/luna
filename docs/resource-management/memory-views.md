@@ -55,8 +55,8 @@ impl AsCell for Slice<T> where T {
 - `spec fn` 属于规格层，不产生 runtime 执行，也不受仿射资源消耗限制。
 - 在明确目标类型为 `verification.MemoryView` 的规格上下文中（例如 `read(e)`、`write(e)`、`&e T`），编译器按[接收者适配与隐式转换](../type/receiver-adaptation.md#ascell-目标引导适配)执行单步最浅层 `AsCell` 适配。
 - **未实现 `AsCell` 的类型不默认退化为 `'cell`**，必须显式写作 `e'cell` 或调用具名 `spec fn` 视图。
-  - 例如 `static counter: u32` 的类型 `u32` 未实现 `AsCell`，不能写 `write(counter)`，必须显式写 `write(counter'cell)`。
-  - `static global_ptr: *i32` 的类型 `*i32` 实现了 `AsCell`，因此 `write(global_ptr)` 指写入目标 `i32`（`global_ptr'refcell`）；若要修改该静态指针变量槽位本身，必须显式写 `write(global_ptr'cell)`。
+  - 例如 `static var counter: u32 = 0` 的类型 `u32` 未实现 `AsCell`，不能写 `write(counter)`，必须显式写 `write(counter'cell)`（且对 `static var` 的实际读写须在 `unsafe` 中完成）。
+  - `static var global_ptr: *i32` 的类型 `*i32` 实现了 `AsCell`，因此 `write(global_ptr)` 指写入目标 `i32`（`global_ptr'refcell`）；若要修改该静态指针变量槽位本身，必须显式写 `write(global_ptr'cell)`。
   - `Vec<T>`、`String` 等同时包含描述符与独立堆分配的拥有型容器刻意不实现 `AsCell`，从而防止将描述符槽位与堆缓冲区混淆；而在 `*Vec<T>` 方法上，`self` 命中 `*T` 的 `AsCell` 自然指向描述符本身（`self'refcell`），堆缓冲区则通过 `self.buffer()` 等具名 `spec fn` 显式指代。
 
 ### 目标身份与两层表示
@@ -134,16 +134,16 @@ fn preserve_left(counters: *Counters) -> i32 {
 ### 指针槽位与容器视图的精确区分
 
 ~~~flurry
-static total: i32 = 0;
-static target_ptr: *i32 = total.ref;
+static var total: i32 = 0;
+static var target_ptr: *i32 = total.ref;
 
-pub fn bump_total()
+pub unsafe fn bump_total()
 where outcomes read(total'cell) and write(total'cell)
 {
     total += 1;
 }
 
-pub fn write_through_global()
+pub unsafe fn write_through_global()
 where outcomes read(target_ptr'cell) and write(target_ptr)
 {
     target_ptr.* = 9;

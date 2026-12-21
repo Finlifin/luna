@@ -1,12 +1,11 @@
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 pure comptime fn Identity<T: Type> -> Type {
     T
 }
 
 pure comptime fn Bits<N: Int> -> Type {
-    .BitVec'builtin<N>
+    BitVec<N>
 }
 
 pure comptime fn Same<A: Type, B: Type> -> Type

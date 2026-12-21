@@ -1,7 +1,7 @@
 # Issue 0250 · `std.string.String` implements `AsRef<Vec<u8>>` returning a direct writable `*Vec<u8>` to `self.bytes`, destroying `String`/`str` UTF-8 safety invariants in 100%-safe code
 
 - **Severity**: **Sev-1** (100%-safe violation of `std.string.String` and `builtin.str`'s foundational UTF-8 validity invariant via public stdlib trait impl, breaking every downstream UTF-8 assumption in `String.as_str()`, `Utf8CodePoints`, and `ConcatPatternView`)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `e4a1cde1`, merged to `dev@59fa191b`) — removed `impl AsRef<Vec<u8>> for String` and exposed `pub unsafe fn String.as_mut_vec`.
 - **Affected Subsystem**:
   - `library/std/string/string.fl:630-637` (`impl AsRef<Vec<u8, .A = A, .allocator = a>> for String<.A = A, .allocator = a>`)
   - `library/std/string/string.fl:195-203` (`String.as_bytes` / `String.as_str` relying on `-- Invariant: self.bytes always contains valid UTF-8 bytes`)

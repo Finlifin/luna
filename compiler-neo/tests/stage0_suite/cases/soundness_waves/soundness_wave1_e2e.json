@@ -1,0 +1,200 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave1_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave1_e2e::issue_0060_dyn_trait_direct_passing_effect_o0_and_o2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "^attrs.effects.direct_passing\neffect get_bias() -> i32;\n\ntrait Worker {\n    fn work(*self, v: i32) -> #get_bias i32;\n}\n\nstruct Adder {\n    k: i32,\n}\n\nimpl Worker for Adder {\n    fn work(*self, v: i32) -> #get_bias i32 {\n        get_bias()# + self.k.* + v\n    }\n}\n\nstruct Scaler {\n    factor: i32,\n}\n\nimpl Worker for Scaler {\n    fn work(*self, v: i32) -> #get_bias i32 {\n        get_bias()# + self.factor.* * v\n    }\n}\n\nstruct PureWorker {\n    fixed: i32,\n}\n\nimpl Worker for PureWorker {\n    fn work(*self, v: i32) -> #get_bias i32 {\n        self.fixed.* + v\n    }\n}\n\nfn call_dyn(w: *dyn Worker, v: i32) -> #get_bias i32 {\n    w.work(v)#\n}\n\nfn run_step(sel: i32, a: *Adder, s: *Scaler, p: *PureWorker, v: i32) -> #get_bias i32 {\n    if sel == 0i32 {\n        call_dyn(a.dyn(Worker), v)#\n    } else if sel == 1i32 {\n        call_dyn(s.dyn(Worker), v)#\n    } else {\n        call_dyn(p.dyn(Worker), v)#\n    }\n}\n\npub fn main() -> i32 {\n    let a = Adder { k: 10i32 };\n    let s = Scaler { factor: 3i32 };\n    let p = PureWorker { fixed: 100i32 };\n    let r = do {\n        var acc: i32 = 0i32;\n        var i: i32 = 0i32;\n        while i < 3i32 {\n            acc = acc + run_step(i, a.ref, s.ref, p.ref, 5i32)#;\n            i = i + 1i32;\n        }\n        acc\n    }# {\n        get_bias() => 27i32,\n    };\n    -- step 0: 27 + 10 + 5 = 42\n    -- step 1: 27 + 3 * 5  = 42\n    -- step 2: 100 + 5     = 105\n    -- total = 189\n    if r == 189i32 { 0i32 } else { r }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0060: dyn Trait vtable thunks thread direct_passing evidence pointers at -O0 and -O2."
+    },
+    {
+      "id": "soundness_wave1_e2e::issue_0060_dyn_trait_resumable_osdc_effect_o0_and_o2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "effect add_bias(x: i32) -> i32;\n\ntrait Worker {\n    fn work(*self, v: i32) -> #add_bias i32;\n}\n\nstruct Adder {\n    k: i32,\n}\n\nimpl Worker for Adder {\n    fn work(*self, v: i32) -> #add_bias i32 {\n        add_bias(self.k.* + v)#\n    }\n}\n\nstruct Doubler {\n    k: i32,\n}\n\nimpl Worker for Doubler {\n    fn work(*self, v: i32) -> #add_bias i32 {\n        let first = add_bias(self.k.*)#;\n        add_bias(first + v)#\n    }\n}\n\nfn call_dyn(w: *dyn Worker, v: i32) -> #add_bias i32 {\n    w.work(v)#\n}\n\nfn dispatch(flag: i32, a: *Adder, d: *Doubler, v: i32) -> #add_bias i32 {\n    if flag == 0i32 {\n        call_dyn(a.dyn(Worker), v)#\n    } else {\n        call_dyn(d.dyn(Worker), v)#\n    }\n}\n\npub fn main() -> i32 {\n    let a = Adder { k: 10i32 };\n    let d = Doubler { k: 4i32 };\n    let r = do {\n        let r1 = dispatch(0i32, a.ref, d.ref, 5i32)#;\n        let r2 = dispatch(1i32, a.ref, d.ref, 6i32)#;\n        r1 + r2\n    }# {\n        add_bias(x) => resume(x + 27i32),\n    };\n    -- r1 = (10 + 5) + 27 = 42\n    -- r2 = ((4 + 27) + 6) + 27 = 64\n    -- total = 106\n    if r == 106i32 { 0i32 } else { r }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0060: dyn Trait resumable OSDCU effect threading at -O0 and -O2."
+    },
+    {
+      "id": "soundness_wave1_e2e::issue_0060_contextual_dyn_trait_with_effects_o0_and_o2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "^attrs.effects.direct_passing\neffect dp_bias() -> i32;\n\neffect osdc_bias(x: i32) -> i32;\n\ntrait CtxWorker {\n    fn run_dp(*self, v: i32) -> #dp_bias i32;\n    fn run_osdc(*self, v: i32) -> #osdc_bias i32;\n}\n\nstruct Cal {\n    offset: i32,\n}\n\nstruct Sensor\nwhere quote cal: lift *Cal\n{\n    base: i32,\n}\n\nimpl CtxWorker for Sensor<cal>\nwhere quote cal: lift *Cal\n{\n    fn run_dp(*self, v: i32) -> #dp_bias i32 {\n        dp_bias()# + self.base.* + cal.offset.* + v\n    }\n\n    fn run_osdc(*self, v: i32) -> #osdc_bias i32 {\n        osdc_bias(self.base.* + cal.offset.* + v)#\n    }\n}\n\nfn call_ctx_dp(w: %c *dyn CtxWorker, v: i32) -> #dp_bias i32\nwhere c: Type.vars.Closure\n{\n    w.run_dp(v)#\n}\n\nfn call_ctx_osdc(w: %c *dyn CtxWorker, v: i32) -> #osdc_bias i32\nwhere c: Type.vars.Closure\n{\n    w.run_osdc(v)#\n}\n\npub fn main() -> i32 {\n    let c = Cal { offset: 8i32 };\n    let s = Sensor<c.ref> { base: 10i32 };\n    let a = do {\n        call_ctx_dp(s.ref.dyn(CtxWorker), 4i32)#\n    }# {\n        dp_bias() => 20i32,\n    };\n    let b = do {\n        call_ctx_osdc(s.ref.dyn(CtxWorker), 5i32)#\n    }# {\n        osdc_bias(x) => resume(x + 19i32),\n    };\n    -- a = 20 + 10 + 8 + 4 = 42\n    -- b = (10 + 8 + 5) + 19 = 42\n    if a == 42i32 and b == 42i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0060: contextual %c *dyn Trait with both direct_passing and OSDCU effects."
+    },
+    {
+      "id": "soundness_wave1_e2e::issue_0061_dyn_trait_owned_vs_borrowed_drop_semantics_o0_and_o2::borrowed_drop",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "struct Counter {\n    drops: i32,\n}\n\nstruct Tracked {\n    c: *Counter,\n    id: i32,\n}\n\nimpl Drop for Tracked {\n    fn drop(*self) -> () {\n        self.c.*.drops.* = self.c.*.drops.* + 1i32;\n    }\n}\n\ntrait Ping {\n    fn id(*self) -> i32;\n}\n\nimpl Ping for Tracked {\n    fn id(*self) -> i32 = self.id.*;\n}\n\nfn take_dyn(p: *dyn Ping) -> i32 {\n    p.id()\n}\n\npub fn main() -> i32 {\n    -- Case 1: borrowed `t.ref.dyn(Ping)` must NOT be dropped by `take_dyn`\n    -- (0 drops inside callee, 1 drop at caller scope exit).\n    var c2 = Counter { drops: 0i32 };\n    var mid_drops: i32 = -1i32;\n    do {\n        let t = Tracked { c: c2.ref, id: 9i32 };\n        let r = take_dyn(t.ref.dyn(Ping));\n        mid_drops = c2.drops;\n        if r != 9i32 {\n            return 20i32;\n        }\n    };\n    if mid_drops != 0i32 or c2.drops != 1i32 {\n        return 30i32 + c2.drops;\n    }\n\n    -- Case 2: local `let d: *dyn Ping = t.ref.dyn(Ping)` supports repeated `*self` calls\n    -- and drops the underlying owner exactly once at scope exit.\n    var c4 = Counter { drops: 0i32 };\n    var v4: i32 = 0i32;\n    do {\n        let t = Tracked { c: c4.ref, id: 11i32 };\n        let d: *dyn Ping = t.ref.dyn(Ping);\n        v4 = d.id() + d.id();\n    };\n    if v4 != 22i32 or c4.drops != 1i32 {\n        return 60i32 + c4.drops;\n    }\n\n    -- Case 3: rvalue temporary `t.ref.dyn(Ping).id()` drops 0 in call, 1 at scope exit.\n    var c5 = Counter { drops: 0i32 };\n    var c5_mid: i32 = -1i32;\n    var x5: i32 = 0i32;\n    do {\n        let a = Tracked { c: c5.ref, id: 3i32 };\n        x5 = a.ref.dyn(Ping).id();\n        c5_mid = c5.drops;\n    };\n    if x5 != 3i32 or c5_mid != 0i32 or c5.drops != 1i32 {\n        return 80i32 + c5.drops;\n    }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0061: borrowed *dyn Trait drops 0 times in callee and 1 time at owner exit."
+    },
+    {
+      "id": "soundness_wave1_e2e::issue_0061_dyn_trait_owned_vs_borrowed_drop_semantics_o0_and_o2::owned_dyn_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Ping { fn id(*self) -> i32; }\nstruct S { x: i32 }\nimpl Ping for S { fn id(*self) -> i32 = self.x.*; }\npub fn main() -> i32 {\n    let s = S { x: 1i32 };\n    let d = s.dyn(Ping);\n    d.id()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0061 / DR-0005: owned s.dyn(Ping) rejected at compile time."
+    },
+    {
+      "id": "soundness_wave1_e2e::issue_0063_slice_is_neither_send_nor_sync::send_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\nuse std.collections.Slice;\nuse std.sync.thread;\n\nfn spawn_race() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(1i32);\n    v.push(2i32);\n    let s: Slice<i32> = v.as_slice();\n    let s2: Slice<i32> = s;\n    let h = thread.spawn(|| -> i32 {\n        s.fill(42i32);\n        0i32\n    })! {\n        _ => return 1i32,\n    };\n    s2.fill(77i32);\n    let _ = h.join();\n    0i32\n}\n\npub fn main() -> i32 {\n    spawn_race()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0063: Slice<i32> must not satisfy Send."
+    },
+    {
+      "id": "soundness_wave1_e2e::issue_0063_slice_is_neither_send_nor_sync::sync_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\nuse std.collections.Slice;\nuse std.sync.Sync;\n\nfn require_sync(x: T) -> i32\nwhere T :- Sync\n{\n    let _ = x;\n    0i32\n}\n\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(1i32);\n    require_sync(v.as_slice())\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0063: Slice<i32> must not satisfy Sync."
+    }
+  ]
+}

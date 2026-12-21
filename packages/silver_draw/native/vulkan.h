@@ -4,6 +4,9 @@
 #include "dmabuf.h"
 #include <stdio.h>
 #include <vulkan/vulkan.h>
+static const uint32_t glass_code[] =
+#include "silver.glass.inc"
+    ;
 static const uint32_t video_code[] =
 #include "silver.video.inc"
     ;
@@ -35,6 +38,7 @@ typedef struct {
   Upload data[4];
   DmaImage dma;
   uint64_t commit, overlay;
+  bool glass;
   AtlasCursor atlas;
 } Flight;
 typedef struct {
@@ -64,7 +68,9 @@ typedef struct {
   VkPipelineLayout layout;
   VkPipeline pipeline, video;
   VkPipeline viewport[5];
-  Attachment color, depth;
+  Attachment color, depth, scene;
+  VkPipeline glass;
+  bool can_copy;
   VkSampler sampler;
   SilverDmaSource *source;
   PFN_vkGetMemoryFdPropertiesKHR fd_props;
@@ -111,6 +117,7 @@ static void drop_attachment(Gpu *g, Attachment *a) {
   *a = (Attachment){0};
 }
 static void drop_swap(Gpu *g) {
+  drop_attachment(g, &g->scene);
   drop_attachment(g, &g->color);
   drop_attachment(g, &g->depth);
   for (uint32_t i = 0; i < g->n; i++) {
@@ -145,6 +152,7 @@ static void gpu_drop(Gpu *g) {
     vkDestroyCommandPool(g->device, g->pool, NULL);
     vkDestroyPipeline(g->device, g->pipeline, NULL);
     vkDestroyPipeline(g->device, g->video, NULL);
+    vkDestroyPipeline(g->device, g->glass, NULL);
     for (unsigned i = 0; i < 5; i++)
       vkDestroyPipeline(g->device, g->viewport[i], NULL);
     vkDestroySampler(g->device, g->sampler, NULL);
@@ -351,28 +359,30 @@ static bool gpu_init(Gpu *g, struct wl_display *display,
   if (dma)
     g->fd_props = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(
         g->device, "vkGetMemoryFdPropertiesKHR");
-  VkDescriptorSetLayoutBinding binds[6];
+  VkDescriptorSetLayoutBinding binds[7];
   for (int i = 0; i < 4; i++)
     binds[i] = (VkDescriptorSetLayoutBinding){
         i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
-  for (int i = 4; i < 6; i++)
+  for (int i = 4; i < 7; i++)
     binds[i] = (VkDescriptorSetLayoutBinding){
         i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
         VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+  if (!dma)
+    binds[4] = binds[6];
   VkDescriptorSetLayoutCreateInfo descriptor = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .bindingCount = dma ? 6 : 4,
+      .bindingCount = dma ? 7 : 5,
       .pBindings = binds};
   CHECK(
       vkCreateDescriptorSetLayout(g->device, &descriptor, NULL, &g->bindings));
   VkDescriptorPoolSize capacity[] = {
       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8},
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}};
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6}};
   VkDescriptorPoolCreateInfo dp = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .maxSets = 2,
-      .poolSizeCount = dma ? 2 : 1,
+      .poolSizeCount = 2,
       .pPoolSizes = capacity};
   CHECK(vkCreateDescriptorPool(g->device, &dp, NULL, &g->descriptors));
   VkPushConstantRange range = {
@@ -417,7 +427,7 @@ static bool gpu_init(Gpu *g, struct wl_display *display,
   }
   if (!make_pipeline(g, stages, -1, &g->pipeline))
     return false;
-  if (dma) {
+  {
     VkSamplerCreateInfo sampler = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
         .magFilter = VK_FILTER_LINEAR,
@@ -425,6 +435,17 @@ static bool gpu_init(Gpu *g, struct wl_display *display,
         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
     CHECK(vkCreateSampler(g->device, &sampler, NULL, &g->sampler));
+    VkShaderModuleCreateInfo m = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof glass_code,
+        .pCode = glass_code};
+    CHECK(vkCreateShaderModule(g->device, &m, NULL, &stages[1].module));
+    bool ok = make_pipeline(g, stages, -1, &g->glass);
+    vkDestroyShaderModule(g->device, stages[1].module, NULL);
+    if (!ok)
+      return false;
+  }
+  if (dma) {
     VkShaderModuleCreateInfo module = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = sizeof video_code,
@@ -452,6 +473,8 @@ static bool create_swap(Gpu *g, uint32_t w, uint32_t h) {
   if (w < caps.minImageExtent.width || h < caps.minImageExtent.height ||
       w > caps.maxImageExtent.width || h > caps.maxImageExtent.height)
     return false;
+  g->can_copy =
+      (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
   g->size = (VkExtent2D){w, h};
   VkSwapchainCreateInfoKHR ci = {
       .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -461,7 +484,8 @@ static bool create_swap(Gpu *g, uint32_t w, uint32_t h) {
       .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
       .imageExtent = g->size,
       .imageArrayLayers = 1,
-      .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    (g->can_copy ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
       .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
       .preTransform = caps.currentTransform,
       .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
@@ -560,6 +584,8 @@ static void barrier(VkCommandBuffer cmd, VkImage image, bool present) {
 }
 
 #include "viewport.h"
+// Uses the shared attachment allocator above.
+#include "glass.h"
 // The slot fence has signalled and these mappings are host coherent.
 static bool upload_atlas(Gpu *g, Flight *f, const GpuFrame *frame) {
   if (!atlas_continues(f->atlas, frame)) {
@@ -619,8 +645,19 @@ static int draw_frame(Gpu *g, const GpuFrame *frame,
     if (!frame->commit || f->commit != frame->commit) {
       if (!upload(g, f, 0, frame->instances, (size_t)frame->count * 144))
         return 0;
+      f->glass = false;
+      if (g->can_copy) {
+        for (uint32_t i = 0; i < frame->count; ++i) {
+          if (glass_at(frame, i)) {
+            f->glass = true;
+            break;
+          }
+        }
+      }
       f->commit = frame->commit;
     }
+    if (f->glass && !glass_bind(g, f))
+      return 0;
     if (!upload(g, f, 3, frame->layers, (size_t)frame->layer_count * 48))
       return 0;
     if (!upload_atlas(g, f, frame))
@@ -705,15 +742,25 @@ static int draw_frame(Gpu *g, const GpuFrame *frame,
                          VK_SHADER_STAGE_VERTEX_BIT |
                              VK_SHADER_STAGE_FRAGMENT_BIT,
                          16, sizeof params, params);
+    }
+    if (video || f->glass) {
       for (uint32_t i = 0; i < frame->count; i++) {
         uint32_t kind;
         memcpy(&kind, (const char *)frame->instances + 144ull * i + 128,
                sizeof kind);
-        if (kind != 5)
+        bool glass = f->glass && glass_at(frame, i);
+        if (!glass && (!video || kind != 5))
           continue;
         if (i > first)
           vkCmdDraw(cmd, 6, i - first, 0, first);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->video);
+        if (glass) {
+          vkCmdEndRendering(cmd);
+          glass_snapshot(g, cmd, t->image);
+          att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+          vkCmdBeginRendering(cmd, &rendering);
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          glass ? g->glass : g->video);
         vkCmdDraw(cmd, 6, 1, 0, i);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipeline);
         first = i + 1;

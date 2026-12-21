@@ -1,7 +1,7 @@
 # Issue 0122: `std.sync.locks` Soundness Failures — `OnceLock.take` Safe Heap UAF, `MutexGuard`/`RwLockGuard.as_ptr` Escape Past Unlock, Safe `Mutex.unlock_raw`, and Shared `get_mut` Lock Bypass
 
 - **Severity**: Sev-0 (100% Safe Heap UAF + Lock-Free Data Race / Mutual-Exclusion Violation)
-- **Status**: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34` + `library-s1-w34`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34` + `library-s1-w34`)
 - **Affected Subsystem**:
   - `library/std/sync/locks.fl:600-635` (`OnceLock<T>.take(*self)` omits `outcomes kill(self.value)` and takes shared `*self` on a `Sync` type!)
   - `library/std/sync/locks.fl:137-149, 321-355` (`MutexGuard.as_ptr`, `RwLockReadGuard.as_ptr`, `RwLockWriteGuard.as_ptr` return `&self.lock.* *T` instead of `&self *T`; `with_ref` omits `&self` reachability)

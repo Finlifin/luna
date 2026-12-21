@@ -1,7 +1,7 @@
 # Issue 0066: `fcu_elab` Occurrence Typing Never Invalidates Narrowed Locals (`bump_write_version` Dead Code) — Safe Null Dereference & `Any` Arbitrary Pointer Forgery
 
 - **Severity**: Critical (Type Soundness & Memory Safety — Guaranteed `SIGSEGV` Null Dereference and Arbitrary Pointer Forgery in 100% Safe Flurry at Both `-O0` and `-O2`)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/unit_elab.rs` (`bump_write_version` L511-534, `occurrence_facts` L536-565)
   - `compiler/fcu_elab/src/locals.rs` (`bump_write_version` L204-215)

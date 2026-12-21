@@ -1047,7 +1047,7 @@ impl Fcu {
                 .meta(decl)
                 .is_some_and(|m| m.kind == DeclKind::Trait)),
             "is_primitive" => matches!(view, TermData::Primitive(_)),
-            "is_integer" => matches!(
+            "is_integer" | "is_int" => matches!(
                 view,
                 TermData::Primitive(
                     Primitive::I8
@@ -1062,10 +1062,11 @@ impl Fcu {
                         | Primitive::U64
                         | Primitive::U128
                         | Primitive::Usize
+                        | Primitive::SizedInt { .. }
                         | Primitive::Integer
                 )
             ),
-            "is_signed_integer" => matches!(
+            "is_signed_integer" | "is_signed_int" | "is_signed" => matches!(
                 view,
                 TermData::Primitive(
                     Primitive::I8
@@ -1074,9 +1075,10 @@ impl Fcu {
                         | Primitive::I64
                         | Primitive::I128
                         | Primitive::Isize
+                        | Primitive::SizedInt { signed: true, .. }
                 )
             ),
-            "is_unsigned_integer" => matches!(
+            "is_unsigned_integer" | "is_unsigned_int" | "is_unsigned" => matches!(
                 view,
                 TermData::Primitive(
                     Primitive::U8
@@ -1085,6 +1087,7 @@ impl Fcu {
                         | Primitive::U64
                         | Primitive::U128
                         | Primitive::Usize
+                        | Primitive::SizedInt { signed: false, .. }
                 )
             ),
             "is_float" => matches!(
@@ -1227,6 +1230,31 @@ impl Fcu {
         res
     }
 
+    /// Resolve a matching trait implementation for concrete type `ty` with explicit positional
+    /// `trait_args` (e.g. `Index<usize>` for `Array<T, N>`).
+    pub fn find_matching_trait_impl_with_args(
+        &self,
+        trait_decl: DeclId,
+        ty: TermId,
+        trait_args: &[TermId],
+        proven_copy_rigids: &[TermId],
+        proven_linear_rigids: &[TermId],
+    ) -> Option<DeclId> {
+        let arg_bindings: smallvec::SmallVec<[EnvBinding<'_>; 4]> =
+            trait_args.iter().copied().map(EnvBinding::Closed).collect();
+        let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
+        self.resolve_trait_impl_rec(
+            trait_decl,
+            EnvBinding::Closed(ty),
+            &arg_bindings,
+            proven_copy_rigids,
+            proven_linear_rigids,
+            0,
+            &mut visited,
+        )
+        .map(|(decl, _)| decl)
+    }
+
     /// Resolve a matching trait `impl` for closed concrete/generic type `ty` and return
     /// both the matched `impl` declaration and its positional parameter bindings from
     /// matching `hdr.subject` against `ty`.
@@ -1342,11 +1370,26 @@ impl Fcu {
         if term_has_symbolic_binder_shallow(&self.pool, ty, 0) {
             return None;
         }
-        self.structural_pattern_enum_niche_in_env(EnvBinding::Closed(ty), 0)
+        self.structural_pattern_enum_niche_in_env(None, EnvBinding::Closed(ty), 0)
+    }
+
+    /// Like [`Self::structural_pattern_enum_niche`], additionally materializing concrete
+    /// substituted `field_types` and `leaf_ty` in `self.pool` using `tid` so callers emitting
+    /// typed IIR projections (e.g., drop glue) never see unsubstituted `TermData::Bound` types.
+    pub fn structural_pattern_enum_niche_for_tid(
+        &self,
+        tid: ThreadId,
+        ty: TermId,
+    ) -> Option<StructuralNiche> {
+        if term_has_symbolic_binder_shallow(&self.pool, ty, 0) {
+            return None;
+        }
+        self.structural_pattern_enum_niche_in_env(Some(tid), EnvBinding::Closed(ty), 0)
     }
 
     fn structural_pattern_enum_niche_in_env(
         &self,
+        tid: Option<ThreadId>,
         raw_target: EnvBinding<'_>,
         depth: usize,
     ) -> Option<StructuralNiche> {
@@ -1359,10 +1402,14 @@ impl Fcu {
             return None;
         };
         if let Some((bit_width, sentinel)) = self.pattern_enum_niche_for_decl(decl) {
+            let leaf_ty = match tid {
+                Some(t) => materialize_env_binding(&self.pool, t, resolved, 0),
+                None => resolved.term(),
+            };
             return Some(StructuralNiche {
                 field_path: smallvec::SmallVec::new(),
                 field_types: smallvec::SmallVec::new(),
-                leaf_ty: resolved.term(),
+                leaf_ty,
                 bit_width,
                 sentinel,
             });
@@ -1386,10 +1433,10 @@ impl Fcu {
             }
         };
         let resolve_concrete_field = |field_ty: TermId| -> TermId {
-            let b = resolve_env_binding(&self.pool, child_binding(field_ty));
-            match b {
-                EnvBinding::Closed(t) => t,
-                EnvBinding::InEnv(t, _) => t,
+            let binding = child_binding(field_ty);
+            match tid {
+                Some(t) => materialize_env_binding(&self.pool, t, binding, 0),
+                None => resolve_env_binding(&self.pool, binding).term(),
             }
         };
         match hdr.kind {
@@ -1397,6 +1444,7 @@ impl Fcu {
                 let words = self.pool.extra_slice(hdr.fields);
                 let first_field = words.chunks_exact(2).next()?;
                 self.structural_pattern_enum_niche_in_env(
+                    tid,
                     child_binding(TermId(first_field[1])),
                     depth + 1,
                 )
@@ -1411,9 +1459,11 @@ impl Fcu {
                         continue;
                     }
                     let raw_fty = TermId(chunk[1]);
-                    if let Some(mut inner) =
-                        self.structural_pattern_enum_niche_in_env(child_binding(raw_fty), depth + 1)
-                    {
+                    if let Some(mut inner) = self.structural_pattern_enum_niche_in_env(
+                        tid,
+                        child_binding(raw_fty),
+                        depth + 1,
+                    ) {
                         inner.field_path.insert(0, fi as u32);
                         inner.field_types.insert(0, resolve_concrete_field(raw_fty));
                         return Some(inner);
@@ -1439,7 +1489,7 @@ impl Fcu {
             return false;
         }
         if self
-            .structural_pattern_enum_niche_in_env(target, 0)
+            .structural_pattern_enum_niche_in_env(None, target, 0)
             .is_some()
         {
             return true;
@@ -1726,7 +1776,8 @@ impl Fcu {
         }
 
         for impl_decl in candidates {
-            if visited.contains(&(trait_decl, impl_decl)) {
+            if visited.contains(&(trait_decl, impl_decl)) || self.decls.is_negative_impl(impl_decl)
+            {
                 continue;
             }
             let Some(hdr) = self.decls.impls.get(impl_decl.0) else {
@@ -2154,6 +2205,28 @@ fn resolve_env_binding<'a>(pool: &SemanticPool, mut b: EnvBinding<'a>) -> EnvBin
         }
     }
     b
+}
+
+fn materialize_env_binding(
+    pool: &SemanticPool,
+    tid: ThreadId,
+    raw: EnvBinding<'_>,
+    depth: usize,
+) -> TermId {
+    if depth > 16 {
+        return raw.term();
+    }
+    let b = resolve_env_binding(pool, raw);
+    match b {
+        EnvBinding::Closed(t) => t,
+        EnvBinding::InEnv(t, env) => {
+            let concrete_args: smallvec::SmallVec<[TermId; 8]> = env
+                .iter()
+                .map(|&arg| materialize_env_binding(pool, tid, arg, depth + 1))
+                .collect();
+            semantic_pool::subst_term(pool, tid, t, 0, &concrete_args)
+        }
+    }
 }
 
 fn ground_env_bindings(

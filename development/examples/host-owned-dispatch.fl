@@ -1,5 +1,4 @@
 -- Ordinary functions carry distinct checked cleanup plans across invocations.
-use resources.{Clone, Copy, Drop, Once}
 
 struct Watch {
     dropped: *bool,

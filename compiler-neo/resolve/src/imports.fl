@@ -41,7 +41,7 @@ fn path_anchor(
     node: AstId,
 ) -> !ResolveErr PathAnchor where quote map: *SourceMap, quote file: FileId {
     let start? = ast.first_token(node) else { return error ResolveErr.InvalidPath; }
-    return PathAnchor.package_anchor while ast.token_kind(start) == TokenKind.punct_at;
+    return error ResolveErr.InvalidPath while ast.token_kind(start) == TokenKind.punct_at;
     var count = 0u16;
     var token = start;
     while ast.token_kind(token) == TokenKind.punct_dot {
@@ -94,7 +94,8 @@ fn collect_import(
         let mut_first? = ast.first_token(node) else { return error ResolveErr.InvalidPath; }
         var first = mut_first;
 
-        while ast.token_kind(first) matches .punct_dot? or .punct_at? {
+        return error ResolveErr.InvalidPath while ast.token_kind(first) == TokenKind.punct_at;
+        while ast.token_kind(first) == TokenKind.punct_dot {
             first = TokenId.new(first.raw_u32() + 1u32).ok_or(ResolveErr.InvalidPath)!;
         }
 
@@ -169,10 +170,9 @@ fn collect_import(
 
 impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     fn anchor_scope(*self, module: ModuleId, anchor: PathAnchor) -> !ResolveErr ModuleId {
-        let meta? = self.get(module) else { return error ResolveErr.UnknownModule; }
+        let _ = self.get(module).ok_or(ResolveErr.UnknownModule)!;
         anchor match {
             .local_anchor => module,
-            .package_anchor => self.package_root(meta.pkg).ok_or(ResolveErr.UnknownModule),
             .super_anchor(count) => {
                 var current = module;
                 for _ in 0usize..count.as(usize) {
@@ -256,7 +256,7 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
     }
 }
 
-fn report_import(tree: *ModuleTree<>, diag: CompilerDiag<>) -> #emit_diag void {
+fn report_import(tree: *ModuleTree, diag: CompilerDiag) -> #emit_diag void {
     macro_diagnostics.forward(diag, tree.expansions.as_slice())#
 }
 
@@ -265,7 +265,7 @@ impl Import {
         ExportSlotKey { module: self.scope.*, name: self.alias.*.unwrap_or(self.names.last().unwrap()) }
     }
 
-    fn install_mount(*self, tree: *ModuleTree<>, slot: Slot) -> #emit_diag !ResolveErr void {
+    fn install_mount(*self, tree: *ModuleTree, slot: Slot) -> #emit_diag !ResolveErr void {
         let target = slot.entry.target match {
             .named_impl(id) or .named_derive(id) => id,
             _ => {
@@ -315,8 +315,8 @@ impl Import {
     -- A partially linked import is retried after the next successful round.
     fn apply(
         *self,
-        tree: *ModuleTree<>,
-        strings: *StringPool<>,
+        tree: *ModuleTree,
+        strings: *StringPool,
         standalone: bool,
     ) -> #emit_diag !ResolveErr ?Missing {
         let caller = self.scope.*;
@@ -475,8 +475,8 @@ struct ImportSite {
 derive Clone, Copy, Eq, Hash for ImportSite;
 
 fn unresolved(
-    tree: *ModuleTree<>,
-    strings: *StringPool<>,
+    tree: *ModuleTree,
+    strings: *StringPool,
     pending: *Vec<Import>,
     work: Slice<usize>,
     missing: Slice<Missing>,
@@ -553,8 +553,8 @@ fn unresolved(
 }
 
 fn link_imports(
-    tree: *ModuleTree<>,
-    strings: *StringPool<>,
+    tree: *ModuleTree,
+    strings: *StringPool,
     pending: Vec<Import>,
     .standalone: bool = false,
 ) -> #emit_diag !ResolveErr void {

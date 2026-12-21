@@ -9,7 +9,7 @@ retain the allocator parameters and error rows of `slot_map`.
   generation within that population only. Keep columns paired with their
   owner. Check `entities.contains(id)` before attaching external IDs.
 - `join(entities.ref, column.ref, system_fn)` scans the dense component
-  column once. The callback receives the live ID and pointers to both
+  column once. The repeatable callback receives the live ID and pointers to both
   payloads. It may update them in place. Keep pointers local to the call
   and defer insertions and removals until the pass finishes.
 - `entities.remove(id)` hides that generation from joins immediately.
@@ -29,5 +29,6 @@ in the desired order within each tick and apply deferred changes afterward.
 `ecs_grid.Grid.new(width, height, levels)` rejects empty and overflowing
 volumes. Indices vary fastest along X, then Y, then Z. `neighbors` visits
 valid faces in −X, +X, −Y, +Y, −Z, +Z order and ignores invalid origins.
+`faces(cell)` yields the same cells as a step iterator.
 `Cell.toward` takes one axis-aligned step on open terrain or stays at the
 goal. The application decides which faces are traversable.

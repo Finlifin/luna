@@ -1,6 +1,7 @@
 use data.{Sheet, sample}
 use editor.Editor;
 use editor.layout.{CELL, INSPECT, mount}
+use silver_gui.EditableModel;
 use std.prelude.*;
 
 test ledger_layout {
@@ -76,18 +77,29 @@ test cursor_and_jump {
     let sheet? = Sheet.open(text.as_str()) else { builtin.control.runtime_abort(); }
     var model = Editor.new(sheet, String.from_str("test"));
     model.jump();
-    model.draft.reset("101");
+    assert(not model.draft.paste("5a"));
+    assert(model.draft.paste("101"));
     assert(not model.finish());
-    model.draft.reset("100");
+    assert(model.draft.apply(.select_all));
+    assert(model.draft.paste("100"));
     assert(model.finish());
     assert(model.sheet.viewport.top() == 84usize);
     model.begin(false);
-    model.draft.reset("甲乙");
-    model.draft.backward();
-    model.draft.insert('丙');
-    model.draft.forward();
+    assert(model.draft.paste("甲乙"));
+    assert(model.draft.apply(.left));
+    assert(model.draft.apply(.insert('丙')));
+    assert(model.draft.apply(.right));
     assert(model.finish());
     assert(String.from_str(model.sheet.current()).equals_str("甲丙乙"));
+    model.begin(true);
+    assert(model.draft.apply(.left, .selecting = true));
+    assert(model.draft.paste("文\n末"));
+    assert(String.from_str(model.draft.text()).equals_str("甲丙文\n末"));
+    assert(model.draft.apply(.undo));
+    assert(String.from_str(model.draft.text()).equals_str("甲丙乙"));
+    assert(model.draft.apply(.redo));
+    assert(model.finish());
+    assert(String.from_str(model.sheet.current()).equals_str("甲丙文\n末"));
     assert(model.request_close());
     assert(not model.request_close());
 }
@@ -120,14 +132,45 @@ test wide_and_long {
     assert(model.address().equals_str("H1"));
     assert(model.sheet.viewport.left() == 2usize);
     model.begin(false);
-    model.draft.reset("甲乙丙丁甲乙丙丁甲乙丙丁甲乙丙丁甲乙丙丁x");
-    let view = model.draft.visible();
-    assert(view.equals_str("…乙丙丁甲乙丙丁甲乙丙丁甲乙丙丁x│"));
+    let long = "甲乙丙丁甲乙丙丁甲乙丙丁甲乙丙丁甲乙丙丁x";
+    assert(model.draft.paste(long));
+    assert(model.draft.cursor() == long.len());
+    assert(model.draft.apply(.left, .selecting = true));
+    assert(model.draft.selected().equals_str("x"));
+    assert(model.draft.apply(.insert('水')) and model.draft.apply(.undo));
+    assert(model.draft.text() == long and model.draft.apply(.end));
     model.move_by(1i32, 0i32);
     assert(model.address().equals_str("B2"));
     assert(model.sheet.viewport.left() == 1usize);
     model.history(false);
     assert(model.address().equals_str("H1"));
+}
+
+test mounted_formula_selection_and_composition {
+    let sheet? = Sheet.open("abc,123\nxyz,456") else { builtin.control.runtime_abort(); }
+    var mounted = editor.bindings.Mounted.new(Editor.new(sheet, String.from_str("Formula")));
+    var app = mount();
+    let _ = app.render_component(mounted.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let rect? = app.rect_of_tag(editor.layout.FIELD) else { builtin.control.runtime_abort(); }
+    mounted.model.begin(true);
+    assert(mounted.model.draft.apply(.left, .selecting = true));
+    mounted.model.draft.set_preedit("文", 3);
+    mounted.scope.publish(editor.bindings.Change.formula);
+    mounted.flush(app.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.animate(mounted.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(app.hit_test_tag(rect.center()).contains(editor.layout.FIELD));
+    assert(mounted.model.sheet.current() == "abc");
+    mounted.model.draft.set_preedit("", 0);
+    assert(mounted.model.draft.paste("文"));
+    assert(mounted.model.finish());
+    assert(mounted.model.sheet.current() == "ab文");
+    assert(mounted.model.sheet.revert(false) and mounted.model.sheet.current() == "abc");
 }
 
 test mounted_grid_updates_only_subscribed_coordinates {
@@ -167,4 +210,17 @@ test mounted_grid_updates_only_subscribed_coordinates {
     }
     assert(mounted.scope.cell_updates() == 1u64 + (data.ROWS * data.COLS).as(u64));
     assert(app.layout_passes() == layouts and app.allocated_slots() == slots);
+}
+
+test projected_csv_edit_and_selection {
+    var sheet = data.Sheet.open("z,1\na,2\nb,3\n").unwrap();
+    var order = silver_gui.RowMap.flat(sheet.ref, .sort = silver_gui.SortColumn { index: 0usize }).unwrap();
+    var selection = silver_gui.SelectionModel.new();
+    assert(selection.select(order.ref, 0usize, .replace));
+    let row = order.row(0usize).unwrap();
+    assert(row.source == 1usize);
+    assert(sheet.set_cell(row.source, 0usize, "new"));
+    assert(order.stale(sheet.ref) and selection.contains(row.key));
+    assert(sheet.revert(false) and sheet.current() == "a");
+    assert(not order.stale(sheet.ref));
 }

@@ -80,6 +80,7 @@ struct Orbit {
     calc: Calc,
     input: Interaction,
     motion: Motion,
+    copied_remaining: f32 = 0.0f32,
     keys: Array<KeySpec, KEY_COUNT>,
     palette: Palette,
     sheet: KeyStyles,
@@ -115,7 +116,7 @@ impl Orbit {
 
     fn key_view(*self, i: usize) -> #[theme_ctx] UiNode {
         let key = self.keys[i].*;
-        let style = key.appearance(self.sheet, self.input.*, self.calc.op.*);
+        let style = key.appearance(self.sheet, self.calc.op.*);
         var control = KeyButton { key: key, style: style, fx: self.key_effect(i, style), degrees: self.calc.degrees.* }
         control.view()#
     }
@@ -134,7 +135,7 @@ impl Orbit {
         let p = self.palette.*;
         let value = number(self.calc.history[i].*);
         let over = self.input.hovered(Target.history(i));
-        let style = Appearance.empty().rounded(14.0f32).fill(if over { p.raised } else { p.panel });
+        let style = Appearance.empty().rounded(demo_style.RADIUS).fill(if over { p.raised } else { p.panel });
         hbox {
             width: 144px,
             height: 38px,

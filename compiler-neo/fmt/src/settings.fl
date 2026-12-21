@@ -101,11 +101,11 @@ impl FormatSettings<.A = A, .allocator = alloc> where A :- Allocator, quote allo
 
 struct Parsed {
     style: FormatConfig,
-    patterns: Vec<String<>>,
+    patterns: Vec<String>,
 }
 
 fn scan(
-    strings: *StringPool<>,
+    strings: *StringPool,
     errors: *bool,
 ) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
     tokenize_file<map, file>(strings)# {
@@ -117,7 +117,7 @@ fn scan(
 
 fn parse(
     tokens: *TokenStream<map, file>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     errors: *bool,
 ) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
     parse_file(tokens, strings)# {
@@ -128,12 +128,12 @@ fn parse(
 }
 
 fn decode(source: str) -> !FormatErr Parsed {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("flurryfmt.fl", source)! {
         _ => return error FormatErr.ConfigInvalid,
     }
 
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     var failed = false;
     var tokens = scan<map.ref, file>(pool.ref, failed.ref)! {
         _ => return error FormatErr.ConfigInvalid,
@@ -141,7 +141,7 @@ fn decode(source: str) -> !FormatErr Parsed {
 
     var tree = parse(tokens.ref, pool.ref, failed.ref);
     return error FormatErr.ConfigInvalid while failed;
-    var parsed = Parsed { style: FormatConfig.default_config(), patterns: Vec<String<>>.new() }
+    var parsed = Parsed { style: FormatConfig.default_config(), patterns: Vec<String>.new() }
     let items = tree.top_levels();
 
     for i in 0usize..items.len() {
@@ -169,9 +169,9 @@ fn decode(source: str) -> !FormatErr Parsed {
 fn read_patterns(
     tree: *AstTree<map, file>,
     list: AstId,
-) -> !FormatErr Vec<String<>> where quote map: *SourceMap, quote file: FileId {
+) -> !FormatErr Vec<String> where quote map: *SourceMap, quote file: FileId {
     return error FormatErr.ConfigInvalid while tree.tag(list) != AstTag.expr_list;
-    var patterns = Vec<String<>>.new();
+    var patterns = Vec<String>.new();
     for i in 0usize..tree.child_count(list) {
         let node = tree.child(list, i).unwrap();
         let tok = tree.first_token(node).unwrap();
@@ -186,7 +186,7 @@ fn read_patterns(
 }
 
 test file_settings_and_ignore_rules {
-    let config = FormatSettings<>
+    let config = FormatSettings
         .parse(
             "-- defaults\n.max_width 150, .use_small_heuristics .max, .ignore [\"*.gen.fl\", "
             "\"build/tmp/\", \"deps/**/mod.fl\"],",
@@ -198,7 +198,7 @@ test file_settings_and_ignore_rules {
     std.panic.assert(config.is_ignored("build/tmp/one.fl"));
     std.panic.assert(config.is_ignored("deps/lib/mod.fl"));
     std.panic.assert(not config.is_ignored("src/one.fl"));
-    std.panic.assert(FormatSettings<>.parse(".bogus true,") matches error FormatErr.ConfigInvalid);
-    std.panic.assert(FormatSettings<>.parse(".ignore [123],") matches error FormatErr.ConfigInvalid);
-    std.panic.assert(FormatSettings<>.parse("const WIDTH = 80;") matches error FormatErr.ConfigInvalid);
+    std.panic.assert(FormatSettings.parse(".bogus true,") matches error FormatErr.ConfigInvalid);
+    std.panic.assert(FormatSettings.parse(".ignore [123],") matches error FormatErr.ConfigInvalid);
+    std.panic.assert(FormatSettings.parse("const WIDTH = 80;") matches error FormatErr.ConfigInvalid);
 }

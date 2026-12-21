@@ -1,0 +1,90 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_tier1_concurrency_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_tier1_concurrency_e2e::real_os_threads_and_available_parallelism_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.os.linux;\nuse std.sync.atomics.{AtomicOrdering, AtomicU64};\nuse std.sync.thread;\n\nfn abort() -> NoReturn {\n    builtin.control.runtime_abort()\n}\n\npub fn main() -> i32 {\n    -- 1. Verify available_parallelism() >= 1 via Linux sched_getaffinity.\n    let cpus = thread.available_parallelism()! { _ => abort() };\n    if cpus < 1usize {\n        return 1;\n    }\n\n    -- 2. Verify real OS threads have distinct kernel TIDs and execute in parallel.\n    let main_tid = linux.gettid();\n    var shared = AtomicU64.new(0u64);\n    let shared_ptr = shared.ref;\n\n    -- SAFETY: `shared` is an `AtomicU64` outliving both joined worker threads.\n    let h1 = unsafe {\n        thread.spawn_unchecked(|| -> i64 {\n            let _ = shared_ptr.fetch_add(10u64, AtomicOrdering.acq_rel);\n            linux.gettid()\n        })\n    }! { _ => abort() };\n\n    let h2 = unsafe {\n        thread.spawn_unchecked(|| -> i64 {\n            let _ = shared_ptr.fetch_add(20u64, AtomicOrdering.acq_rel);\n            linux.gettid()\n        })\n    }! { _ => abort() };\n\n    let tid1 = h1.join()! { _ => abort() };\n    let tid2 = h2.join()! { _ => abort() };\n    if tid1 <= 0 or tid2 <= 0 or tid1 == main_tid or tid2 == main_tid {\n        return 2;\n    }\n    if shared.load(AtomicOrdering.acquire) != 30u64 {\n        return 3;\n    }\n\n    -- 3. Verify ThreadScope auto-joins unjoined child threads before scope exit.\n    var scoped_sum = AtomicU64.new(0u64);\n    let scoped_ptr = scoped_sum.ref;\n    thread.scope(|s: *thread.ThreadScope| -> void {\n        -- SAFETY: `scoped_sum` is an `AtomicU64` outliving `thread.scope`.\n        let joined = unsafe {\n            s.spawn_unchecked(|| -> u64 {\n                let _ = scoped_ptr.fetch_add(100u64, AtomicOrdering.acq_rel);\n                7u64\n            })\n        }! { _ => abort() };\n        let _unjoined = unsafe {\n            s.spawn_unchecked(|| -> u64 {\n                let _ = scoped_ptr.fetch_add(200u64, AtomicOrdering.acq_rel);\n                9u64\n            })\n        }! { _ => abort() };\n        let v = joined.join()! { _ => abort() };\n        if v != 7u64 {\n            abort();\n        }\n    });\n    if scoped_sum.load(AtomicOrdering.acquire) != 300u64 {\n        return 4;\n    }\n\n    -- 4. Verify 64-bit struct field assignment regression (`s.field = 0`) + inline if match.\n    struct Wide {\n        val: usize,\n    }\n    var w = Wide { val: 1311768467463790320usize };\n    w.val = 0;\n    if w.val != 0usize {\n        return 5;\n    }\n\n    var opt_box: ?usize = 42usize;\n    let opt_ptr = opt_box.ref;\n    inline if build.target.is_linux() {\n        let extracted = opt_ptr.* match {\n            x? => x,\n            null => 0usize,\n        };\n        if extracted != 42usize {\n            return 6;\n        }\n    }\n\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Proposal 0005 Phase 1 OS threads, ThreadScope, available_parallelism, struct field=0, inline if match."
+    },
+    {
+      "id": "fcu_tier1_concurrency_e2e::linux_epoll_eventfd_and_io_uring_probe_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.os.linux;\n\npub fn main() -> i32 {\n    let epfd_i64 = linux.epoll_create1(linux.EPOLL_CLOEXEC);\n    if linux.is_syscall_err(epfd_i64) {\n        return 1;\n    }\n    let epfd = epfd_i64'bitvec[0..32].as(i32);\n\n    let efd_i64 = linux.eventfd2(0u32, linux.EFD_NONBLOCK + linux.EFD_CLOEXEC);\n    if linux.is_syscall_err(efd_i64) {\n        let _ = unsafe { linux.close(epfd) };\n        return 2;\n    }\n    let efd = efd_i64'bitvec[0..32].as(i32);\n\n    let magic: u64 = 1311768467463790320u64; -- 0x123456789abcdef0\n    var reg_ev = linux.EpollEvent.new(linux.EPOLLIN, magic);\n    let reg_rc = unsafe {\n        linux.epoll_ctl(epfd, linux.EPOLL_CTL_ADD, efd, builtin.mem.ptr_addr(reg_ev.ref))\n    };\n    if linux.is_syscall_err(reg_rc) {\n        let _ = unsafe { linux.close(efd) };\n        let _ = unsafe { linux.close(epfd) };\n        return 3;\n    }\n\n    var sig_val: u64 = 1u64;\n    let wr = unsafe { linux.write_raw(efd, builtin.mem.ptr_addr(sig_val.ref), 8u64) };\n    if wr != 8 {\n        let _ = unsafe { linux.close(efd) };\n        let _ = unsafe { linux.close(epfd) };\n        return 4;\n    }\n\n    var out_ev = linux.EpollEvent.zeroed();\n    let n = unsafe {\n        linux.epoll_pwait(epfd, builtin.mem.ptr_addr(out_ev.ref), 1, 1000, 0usize, 0usize)\n    };\n    if n != 1 {\n        let _ = unsafe { linux.close(efd) };\n        let _ = unsafe { linux.close(epfd) };\n        return 5;\n    }\n    if out_ev.data() != magic {\n        let _ = unsafe { linux.close(efd) };\n        let _ = unsafe { linux.close(epfd) };\n        return 6;\n    }\n    if builtin.math.bit_and(out_ev.events(), linux.EPOLLIN) == 0u32 {\n        let _ = unsafe { linux.close(efd) };\n        let _ = unsafe { linux.close(epfd) };\n        return 7;\n    }\n\n    let _ = unsafe { linux.close(efd) };\n    let _ = unsafe { linux.close(epfd) };\n\n    -- Probe io_uring_setup(8, zeroed 120-byte io_uring_params):\n    -- Either succeeds with fd >= 0 (which we close) or returns -EPERM/-ENOSYS in restricted sandboxes.\n    var params = unsafe { builtin.mem.zeroed(Array<u8, 120>) };\n    let ring_fd = unsafe { linux.io_uring_setup(8u32, builtin.mem.ptr_addr(params.ref)) };\n    if ring_fd >= 0 {\n        let _ = unsafe { linux.close(ring_fd'bitvec[0..32].as(i32)) };\n    } else if ring_fd != -1 and ring_fd != -38 and ring_fd != -13 {\n        -- Unexpected errno (not EPERM=-1, ENOSYS=-38, EACCES=-13)\n        return 8;\n    }\n\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Linux epoll_create1/epoll_ctl/epoll_pwait/eventfd2/io_uring_setup syscall E2E."
+    },
+    {
+      "id": "fcu_tier1_concurrency_e2e::tcp_reuseport_nonblocking_and_guarded_pool_multithread_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.collections.Slice;\nuse std.net.{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};\nuse std.runtime.{BoundedStackPool, GuardedStackPool};\nuse std.sync.thread;\n\nfn abort() -> NoReturn {\n    builtin.control.runtime_abort()\n}\n\neffect yield_val(v: u32, catch k: builtin.Continuation) -> u32;\n\nfn coro_worker(seed: u32) -> #[yield_val] u32 {\n    let a = yield_val(seed)#;\n    let b = yield_val(a + 1u32)#;\n    a + b\n}\n\npub fn main() -> i32 {\n    -- 1. SO_REUSEPORT: bind two listeners to the exact same loopback port!\n    let bind_addr = SocketAddr.new(IpAddr.v4(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8)), 0u16);\n    var l1 = TcpListener.bind_reuseport(bind_addr, 128)! { _ => abort() };\n    let actual_addr = l1.local_addr()! { _ => abort() };\n    var l2 = TcpListener.bind_reuseport(actual_addr, 128)! { _ => abort() };\n\n    l1.set_nonblocking(true)! { _ => abort() };\n    l2.set_nonblocking(true)! { _ => abort() };\n\n    -- Non-blocking accept with no pending peer must return null (EAGAIN).\n    l1.accept_nonblocking()! { _ => abort() } match {\n        _? => return 1,\n        null => {},\n    };\n\n    -- Spawn client thread to connect & send 4 bytes; accept on whichever reuseport listener wins.\n    let client_h = thread.spawn_with(actual_addr, |target_addr: SocketAddr| -> i32 {\n        var stream = TcpStream.connect(target_addr)! { _ => abort() };\n        stream.set_nodelay(true)! { _ => abort() };\n        var msg = [70u8, 76u8, 85u8, 82u8];\n        let s = unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(msg.ref), 4usize) };\n        stream.write_all_slice(s)! { _ => abort() };\n        0\n    })! { _ => abort() };\n\n    var accepted_ok = false;\n    var spins: u32 = 0u32;\n    while not accepted_ok and spins < 100000u32 {\n        l1.accept_nonblocking()! { _ => abort() } match {\n            pair? => {\n                let (conn, _) = pair;\n                var s_conn = conn;\n                s_conn.set_nonblocking(false)! { _ => abort() };\n                var buf = [0u8, 0u8, 0u8, 0u8];\n                let s = unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(buf.ref), 4usize) };\n                let n = s_conn.read(s)! { _ => abort() };\n                if n == 4usize and buf[0].* == 70u8 and buf[3].* == 82u8 {\n                    accepted_ok = true;\n                }\n            },\n            null => {},\n        };\n        if not accepted_ok {\n            l2.accept_nonblocking()! { _ => abort() } match {\n                pair? => {\n                    let (conn, _) = pair;\n                    var s_conn = conn;\n                    s_conn.set_nonblocking(false)! { _ => abort() };\n                    var buf = [0u8, 0u8, 0u8, 0u8];\n                    let s = unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(buf.ref), 4usize) };\n                    let n = s_conn.read(s)! { _ => abort() };\n                    if n == 4usize and buf[0].* == 70u8 and buf[3].* == 82u8 {\n                        accepted_ok = true;\n                    }\n                },\n                null => {},\n            };\n        }\n        if not accepted_ok {\n            thread.yield_now();\n            spins = spins + 1u32;\n        }\n    }\n    let client_rc = client_h.join()! { _ => abort() };\n    if client_rc != 0 or not accepted_ok {\n        return 2;\n    }\n\n    -- 2. Multi-threaded GuardedStackPool (mmap+mprotect+MADV_DONTNEED) & BoundedStackPool.new_default_slab!\n    let t1 = thread.spawn(|| -> u32 {\n        var gpool = GuardedStackPool.new(16384usize)! { _ => abort() };\n        let res = (coro_worker(10u32)# {\n            yield_val(v, _k) => { resume (v * 2u32); },\n        }).use(gpool.ref);\n        if gpool.active_slots() != 0usize {\n            abort();\n        }\n        res\n    })! { _ => abort() };\n\n    let t2 = thread.spawn(|| -> u32 {\n        var bpool = unsafe { BoundedStackPool<1024usize>.new_default_slab() }! { _ => abort() };\n        let res = (coro_worker(5u32)# {\n            yield_val(v, _k) => { resume (v * 2u32); },\n        }).use(bpool.ref);\n        if bpool.active_slots() != 0usize {\n            abort();\n        }\n        res\n    })! { _ => abort() };\n\n    let r1 = t1.join()! { _ => abort() };\n    let r2 = t2.join()! { _ => abort() };\n    -- coro_worker(10): a=20, b=42 => 62; coro_worker(5): a=10, b=22 => 32\n    if r1 != 62u32 or r2 != 32u32 {\n        return 3;\n    }\n\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "SO_REUSEPORT nonblocking TcpListener + multi-threaded GuardedStackPool & BoundedStackPool."
+    }
+  ]
+}

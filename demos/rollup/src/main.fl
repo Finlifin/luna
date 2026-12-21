@@ -1,0 +1,224 @@
+use builtin.StepIterator;
+use csv_kit.{CsvTable, CsvWriter, parse_csv}
+use std.collections.HashMap;
+use std.prelude.*;
+
+enum Comparison {
+    eq,
+    lt,
+    le,
+    gt,
+    ge,
+}
+
+derive Copy, Clone for Comparison;
+
+struct Predicate {
+    column: usize,
+    op: Comparison,
+    bound: i128,
+}
+
+derive Copy, Clone for Predicate;
+
+fn integer(text: str) -> ?i128 {
+    builtin.text.parse_i128_radix(text, 10u32)! {
+        _ => return null,
+    }
+}
+
+impl Predicate {
+    fn accepts(self, value: i128) -> bool {
+        self.op match {
+            .eq => value == self.bound,
+            .lt => value < self.bound,
+            .le => value <= self.bound,
+            .gt => value > self.bound,
+            .ge => value >= self.bound,
+        }
+    }
+}
+
+enum Ranking {
+    total,
+    count,
+}
+
+derive Copy, Clone for Ranking;
+
+-- Bind names once, before scanning either input. The left side supplies
+-- measures and predicates, the right side supplies grouping labels.
+struct Plan {
+    left_key: usize,
+    right_key: usize,
+    filters: Vec<Predicate>,
+    label: usize,
+    measure: usize,
+    rank: Ranking,
+    descending: bool,
+}
+
+impl Plan {
+    fn bind(query: str, left: *CsvTable, right: *CsvTable) -> ?Self {
+        var words = query.split_whitespace();
+        return null while words.next()? != "join";
+        let left_key = left.column_index(words.next()?)?;
+        let right_key = right.column_index(words.next()?)?;
+        var filters = Vec<Predicate>.new();
+        var clause = words.next()?;
+        while clause == "where" {
+            let column = left.column_index(words.next()?)?;
+            let op: Comparison = words.next()? match {
+                "=" => .eq,
+                "<" => .lt,
+                "<=" => .le,
+                ">" => .gt,
+                ">=" => .ge,
+                _ => return null,
+            }
+            let bound = integer(words.next()?)?;
+            filters.push(Predicate { column: column, op: op, bound: bound });
+            clause = words.next()?;
+        }
+        return null while clause != "group" or words.next()? != "by";
+        let label = right.column_index(words.next()?)?;
+        return null while words.next()? != "sum";
+        let measure = left.column_index(words.next()?)?;
+        return null while words.next()? != "order" or words.next()? != "by";
+        let rank: Ranking = words.next()? match {
+            "sum" => .total,
+            "count" => .count,
+            _ => return null,
+        }
+        let descending = words.next()? match {
+            "asc" => false,
+            "desc" => true,
+            _ => return null,
+        }
+        return null while words.next() matches _?;
+        Self { left_key: left_key, right_key: right_key, filters: filters, label: label, measure: measure, rank: rank, descending: descending }
+    }
+
+    fn select(*self, table: *CsvTable, row: usize) -> ?bool {
+        for i in 0usize..self.filters.len() {
+            let filter = self.filters[i].*;
+            let value = integer(table.get(row, filter.column)?)?;
+            return false while not filter.accepts(value);
+        }
+        true
+    }
+}
+
+struct Group {
+    name: String,
+    count: usize,
+    total: i128,
+}
+
+impl Group {
+    fn compare(*self, other: *Group, rank: Ranking, descending: bool) -> Order {
+        let a = if descending { other } else { self }
+        let b = if descending { self } else { other }
+        let order = rank match {
+            .total => a.total.cmp(b.total),
+            .count => a.count.cmp(b.count),
+        }
+        if order == .equal { self.name.cmp_ref(other.name) } else { order }
+    }
+}
+
+fn export_csv(groups: *Vec<Group>) -> ?String {
+    var output = String.from_str("key,count,sum\n");
+    var writer = CsvWriter.new();
+    for i in 0usize..groups.len() {
+        let g = groups[i];
+        writer.write_field(g.name.as_str(), output.ref)! {
+            _ => return null,
+        }
+        writer.write_field(std.fmt.format("{}", g.count.*).as_str(), output.ref)! {
+            _ => return null,
+        }
+        writer.write_field(std.fmt.format("{}", g.total.*).as_str(), output.ref)! {
+            _ => return null,
+        }
+        writer.end_record(output.ref)! {
+            _ => return null,
+        }
+    }
+    output
+}
+
+-- Store duplicate join matches as row links. No intermediate joined rows
+-- are materialized, and index keys borrow the immutable CSV slabs.
+fn execute(plan: *Plan, left: *CsvTable, right: *CsvTable) -> ?String {
+    var heads = HashMap<str, usize>.new();
+    var links = Vec<?usize>.new();
+    for i in 0usize..right.row_count() {
+        let key = right.get(i, plan.right_key.*)?;
+        links.push(heads.insert(key, i));
+    }
+    var ids = HashMap<str, usize>.new();
+    var groups = Vec<Group>.new();
+    for i in 0usize..left.row_count() {
+        if (not plan.select(left, i)?) {
+            continue;
+        }
+        let key = left.get(i, plan.left_key.*)?;
+        var cursor = heads.get(key);
+        if cursor matches null {
+            continue;
+        }
+        let value = integer(left.get(i, plan.measure.*)?)?;
+        while cursor is row? do {
+            let name = right.get(row, plan.label.*)?;
+            let id = ids.get(name) match {
+                found? => found,
+                null => {
+                    let fresh = groups.len();
+                    let _ = ids.insert(name, fresh);
+                    groups.push(Group { name: String.from_str(name), count: 0usize, total: 0i128 });
+                    fresh
+                },
+            }
+            let group = groups[id];
+            group.count.* += 1usize;
+            group.total.* = group.total.*.checked_add(value)?;
+            cursor = links[row].*;
+        }
+    }
+    let rank = plan.rank.*;
+    let descending = plan.descending.*;
+    groups.as_slice().sort_by(|a, b| a.compare(b, rank, descending));
+    export_csv(groups.ref)
+}
+
+fn load_table(path: str) -> ?CsvTable {
+    let source = std.fs.read_to_string(path)! {
+        _ => return null,
+    }
+    let table = parse_csv(source.as_str())! {
+        _ => return null,
+    }
+    for row in 0usize..table.row_count() {
+        return null while table.row_len(row)? != table.header_count();
+    }
+    table
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 1i32,
+    }
+    return 2i32 while args.len() != 5usize;
+    let left? = load_table(args[1].as_str()) else { return 3i32; }
+    let right? = load_table(args[2].as_str()) else { return 3i32; }
+    let source = std.fs.read_to_string(args[3].as_str())! {
+        _ => return 3i32,
+    }
+    let plan? = Plan.bind(source.as_str(), left.ref, right.ref) else { return 4i32; }
+    let csv? = execute(plan.ref, left.ref, right.ref) else { return 5i32; }
+    std.fs.write_str(args[4].as_str(), csv.as_str())! {
+        _ => return 6i32,
+    }
+    0i32
+}

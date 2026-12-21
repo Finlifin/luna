@@ -1,7 +1,7 @@
 # Issue 0132: `Rc.as_ptr`/`Rc.with_ref` Safe Shared-Mutable-Pointer Heap UAF and `Arc.get_mut` + `Arc.clone` Cross-Thread Data Race & UAF
 
 - **Severity**: **Sev-0 (Critical Memory-Safety / Data-Race Soundness Bug)**
-- **Status**: `Open` on `sound/fixes@99431fc7` (`luna-s1-w5`, `--sysroot library-s1-w5`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@99431fc7` (`luna-s1-w5`, `--sysroot library-s1-w5`)
 - **Affected Subsystem**:
   - `library/std/mem/rc.fl` (`Rc.as_ptr` L122–125, `Rc.with_ref` L127–130, `Rc.clone` L65–79)
   - `library/std/mem/arc.fl` (`Arc.clone` L152–165, `Arc.get_mut` L240–250)

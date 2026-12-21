@@ -574,9 +574,9 @@ pub fn ftruncate(fd: i32, length: i64) -> i64 {
     }
 }
 
-pub fn fcntl(fd: i32, cmd: i32, arg: u64) -> i64 {
+pub unsafe fn fcntl(fd: i32, cmd: i32, arg: u64) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        unsafe { X86.syscall3'intrinsic(SYS_FCNTL, i32_arg(fd), i32_arg(cmd), arg).as(i64) }
+        X86.syscall3'intrinsic(SYS_FCNTL, i32_arg(fd), i32_arg(cmd), arg).as(i64)
     } else {
         ENOSYS_ERR
     }
@@ -833,12 +833,12 @@ pub fn open(flags: i32, mode: u32) -> i64 where path: str {
     open_str(path, flags, mode)
 }
 
-pub fn close(fd: i32) -> i64 {
+pub unsafe fn close(fd: i32) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let res = unsafe { X86.syscall1'intrinsic(SYS_CLOSE, i32_arg(fd)).as(i64) }
+        let res = X86.syscall1'intrinsic(SYS_CLOSE, i32_arg(fd)).as(i64);
         if res < 0 { res } else { 0 }
     } else {
-        unsafe { target.System.close'intrinsic(fd).as(i64) }
+        target.System.close'intrinsic(fd).as(i64)
     }
 }
 

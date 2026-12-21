@@ -46,7 +46,7 @@ fn parse_hunk_header(line: str) -> !DiffErr ParsedHunkHeader {
     if not line.starts_with("@@ -") {
         return error DiffErr.InvalidHunkHeader;
     }
-    let ptr = line.ptr();
+    let ptr = unsafe { line.ptr() };
     let len = line.len();
     let (old_start, pos1) = parse_uint_from(ptr, len, 4)!;
     var old_count: usize = 1;

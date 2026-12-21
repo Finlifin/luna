@@ -122,7 +122,7 @@ pub fn encode_hex_into(input: Slice<u8>, out: *W, .uppercase: bool = false) -> !
     return while len == 0usize;
 
     let pair_lut = if uppercase { hex_upper_pair_lut() } else { hex_lower_pair_lut() }
-    let src_base = input.ref.as_ptr();
+    let src_base = unsafe { input.ref.as_ptr() };
     var scratch = Array<u8, 256>.from_repeat(0u8);
     let scratch_ptr = unsafe { scratch.as_mut_ptr() }
 
@@ -146,7 +146,7 @@ pub fn decode_hex_into(input: str, out: *W) -> ![CodecErr, W.Err] void where W :
     }
 
     let dec_lut = hex_dec_lut();
-    let src_base = input.ptr();
+    let src_base = unsafe { input.ptr() };
     var scratch = Array<u8, 128>.from_repeat(0u8);
     let scratch_ptr = unsafe { scratch.as_mut_ptr() }
 

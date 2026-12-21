@@ -1,0 +1,204 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave3_pipeline_proj_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave3_pipeline_proj_e2e::target_feature_attribute_emits_llvm_target_features_e2e::target_feature",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.compilation.target_feature(\"+avx2,+fma\")\n^attrs.abi(.c)\npub fn hot_vector_step(a: f32, b: f32, c: f32) -> f32 {\n    a * b + c\n}\n\n^attrs.compilation.target_feature(\"sse4.2\")\n^attrs.abi(.c)\npub fn crc_step(x: u32) -> u32 {\n    x + 1u32\n}\n\n^attrs.abi(.c)\npub fn plain_scalar(x: i32) -> i32 {\n    x + 2i32\n}\n\npub fn main() -> i32 {\n    let r = unsafe { hot_vector_step(2.0f32, 3.0f32, 4.0f32) };\n    let c = unsafe { crc_step(1u32) };\n    let p = plain_scalar(3i32);\n    if r > 9.5f32 and c == 2u32 and p == 5i32 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "+avx2,+fma",
+          "+sse4.2",
+          "\"target-features\"="
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_pipeline_proj_e2e::target_feature_attribute_emits_llvm_target_features_e2e::target_feature_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.compilation.target_feature(\"+avx2,+fma\")\n^attrs.abi(.c)\npub fn hot_vector_step(a: f32, b: f32, c: f32) -> f32 {\n    a * b + c\n}\n\n^attrs.compilation.target_feature(\"sse4.2\")\n^attrs.abi(.c)\npub fn crc_step(x: u32) -> u32 {\n    x + 1u32\n}\n\n^attrs.abi(.c)\npub fn plain_scalar(x: i32) -> i32 {\n    x + 2i32\n}\n\npub fn main() -> i32 {\n    let r = unsafe { hot_vector_step(2.0f32, 3.0f32, 4.0f32) };\n    let c = unsafe { crc_step(1u32) };\n    let p = plain_scalar(3i32);\n    if r > 9.5f32 and c == 2u32 and p == 5i32 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_pipeline_proj_e2e::pipeline_projection_read_only_iir_access_and_artifact_emission_e2e",
+      "mode": "build_run",
+      "files": {
+        "positive.fl": "\nuse meta.ComptimeTextBytes;\nuse meta.compilation.{CompileErr, IIR};\nuse meta.runtime;\n\n-- Ordinary runtime Flurry backend function invoked across `meta.runtime.invoke` Tier-1 sandbox.\nstruct BackendIrPacket {\n    name: str,\n    symbol: str,\n    param_count: usize,\n    return_type: str,\n    op_count: usize,\n    block_count: usize,\n    body_sexpr: str,\n}\n\nfn compile_custom_backend(snap: BackendIrPacket) -> str {\n    snap.body_sexpr\n}\n\n^attrs.compilation.pipeline\npub comptime fn emit_custom_ir(ir: IIR.Func) -> !CompileErr void {\n    let tok = IIR.access(ir)!;\n    let sym = tok.symbol()!;\n    let pnames = tok.param_names()!;\n    let ptypes = tok.param_types()!;\n    let ret_ty = tok.return_type()!;\n    let ops = tok.op_count()!;\n    let blocks = tok.block_count()!;\n    let sexpr = tok.body_sexpr()!;\n\n    if tok.func_name() != \"vector_step\" or pnames.len() != 2 or ptypes.len() != 2 {\n        meta.compilation.err(\"unexpected projected function signature\");\n    }\n    if ops == 0usize or blocks == 0usize {\n        meta.compilation.err(\"projected IIR unit must contain blocks and operations\");\n    }\n    if not sexpr.as(ComptimeTextBytes).contains(\"vector_step\") {\n        meta.compilation.err(\"IIR body S-expr missing projected symbol\");\n    }\n    if sym == \"\" or ret_ty == \"\" {\n        meta.compilation.err(\"empty symbol or return type\");\n    }\n\n    let backend_out = runtime.invoke(compile_custom_backend, tok)! {\n        _ => return error CompileErr.Failed,\n    };\n    tok.emit_artifact(\"custom-ir\", \"vector_step.cir\", backend_out.stdout())!;\n}\n\nconst custom_target = { __flurry_pipeline_projection: emit_custom_ir };\n\n^custom_target\nfn vector_step(lhs: f32, rhs: f32) -> f32 {\n    lhs + rhs\n}\n\npub fn main() -> i32 {\n    let v = vector_step(1.5f32, 2.5f32);\n    if v > 3.5f32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "positive.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_pipeline_proj_e2e::pipeline_projection_read_only_iir_access_and_artifact_emission_e2e::sub2",
+      "mode": "check_reject",
+      "files": {
+        "forge.fl": "\ncomptime fn forge_handle() -> meta.compilation.IIR.Func {\n    meta.compilation.IIR.Func {\n        raw_id: 1usize,\n        raw_name: \"forged\",\n        raw_param_count: 0usize,\n        raw_is_frozen: true,\n    }\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "forge.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_pipeline_proj_e2e::meta_definitions_five_builders_vm_intrinsics_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse meta.{\n    AssocItemSpec,\n    BuildErr,\n    FunctionBuilder,\n    ItemHandle,\n    ModuleBuilder,\n    ParamSpec,\n    TraitBuilder,\n    TypeAliasBuilder,\n    UnionBuilder,\n    Visibility,\n};\n\ncomptime fn test_all_five_builders() -> i32 {\n    -- 1. UnionBuilder.Build(): real union layout (max size rounded to max align)\n    var u1 = UnionBuilder.new(.name = .ScalarOrWide, .is_c_abi = true);\n    u1.add_field(.tag, u8);\n    u1.add_field(.wide, f64);\n    let WideUnion = u1.Build()! { _ => return 1i32, };\n    if Type.size_of(WideUnion) != 8usize or Type.align_of(WideUnion) != 8usize {\n        return 2i32;\n    }\n\n    var u2 = UnionBuilder.new(.name = .OddUnion, .is_c_abi = true);\n    u2.add_field(.half, u16);\n    u2.add_field(.tri, Array<u8, 3>);\n    let OddUnion = u2.Build()! { _ => return 3i32, };\n    if Type.size_of(OddUnion) != 4usize or Type.align_of(OddUnion) != 2usize {\n        return 4i32;\n    }\n\n    -- 2. TraitBuilder.Build(): real trait type synthesis with assoc items & methods\n    var tb = TraitBuilder.new(.CustomCodec, .is_pure_comptime = false);\n    tb.set_visibility(Visibility.public);\n    tb.add_assoc_item(AssocItemSpec.assoc_type(.Output));\n    var encode_m = FunctionBuilder.new(.encode, usize);\n    tb.add_method(encode_m);\n    let BuiltTrait = tb.Build()! { _ => return 5i32, };\n    if BuiltTrait == usize {\n        return 6i32;\n    }\n\n    -- 3. FunctionBuilder.publish(): publishes handle & rejects duplicate name\n    var fb = FunctionBuilder.new(.synth_helper, i32);\n    fb.set_visibility(Visibility.public);\n    fb.add_param(ParamSpec.new(.x, i32));\n    fb.set_body_source(\"x + 1i32\");\n    let h_fn = fb.publish()! { _ => return 7i32, };\n    if h_fn.full_path().len() != 1 {\n        return 8i32;\n    }\n    let fn_dup = fb.publish() match {\n        _! => false,\n        error BuildErr.AlreadyPublished => true,\n        error _ => false,\n    };\n    if not fn_dup {\n        return 9i32;\n    }\n\n    -- 4. TypeAliasBuilder.publish(): publishes handle & rejects duplicate name\n    var ab = TypeAliasBuilder.new(.SynthWord);\n    ab.set_visibility(Visibility.public);\n    ab.set_target(u64);\n    let h_alias = ab.publish()! { _ => return 10i32, };\n    if h_alias.full_path().len() != 1 {\n        return 11i32;\n    }\n    let alias_dup = ab.publish() match {\n        _! => false,\n        error BuildErr.AlreadyPublished => true,\n        error _ => false,\n    };\n    if not alias_dup {\n        return 12i32;\n    }\n\n    -- 5. ModuleBuilder.publish(): publishes handle & rejects duplicate name\n    var mb = ModuleBuilder.new(.synth_mod);\n    mb.set_visibility(Visibility.public);\n    mb.add_item(h_fn);\n    mb.add_submodule(ItemHandle.new([.synth_mod, .inner], .visibility = Visibility.public));\n    let h_mod = mb.publish()! { _ => return 13i32, };\n    if h_mod.full_path().len() != 1 {\n        return 14i32;\n    }\n    let mod_dup = mb.publish() match {\n        _! => false,\n        error BuildErr.AlreadyPublished => true,\n        error _ => false,\n    };\n    if not mod_dup {\n        return 15i32;\n    }\n\n    0i32\n}\n\nconst RESULT_CODE: i32 = test_all_five_builders();\n\npub fn main() -> i32 {\n    RESULT_CODE\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_pipeline_proj_e2e::meta_runtime_invoke_sandbox_policy_and_pipeline_tool_e2e::default_deny",
+      "mode": "build_fail",
+      "files": {
+        "main.fl": "\nuse meta.compilation.{CompileErr, IIR};\nuse meta.runtime.{HostCapability, HostInvokeErr, HostInvocationPolicy, invoke_pipeline_tool};\n\n^attrs.compilation.pipeline\npub comptime fn tool_pipeline(ir: IIR.Func) -> !CompileErr void {\n    let tok = IIR.access(ir)!;\n\n    -- 1. Default-deny policy must fail with CapabilityDenied.\n    let deny = HostInvocationPolicy.deny_all();\n    let denied = invoke_pipeline_tool(tok, \"cat\", [], deny) match {\n        _! => false,\n        error HostInvokeErr.CapabilityDenied => true,\n        error _ => false,\n    };\n    if not denied {\n        meta.compilation.err(\"default-deny policy failed to block pipeline tool\");\n    }\n\n    -- 2. Explicit Process policy invokes `cat` receiving frozen IIR S-expr on stdin.\n    let allow = HostInvocationPolicy.deny_all().allow(HostCapability.process);\n    let out = invoke_pipeline_tool(tok, \"cat\", [], allow)! {\n        HostInvokeErr.CapabilityDenied => return error CompileErr.PipelineUnavailable,\n        _ => return error CompileErr.Failed,\n    };\n    tok.emit_artifact(\"tool-out\", \"piped.sexpr\", out.stdout())!;\n}\n\n^{ __flurry_pipeline_projection: tool_pipeline }\nfn sample_kernel(x: i32) -> i32 { x * 2i32 }\n\npub fn main() -> i32 { sample_kernel(21i32) - 42i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Default-deny HostSandboxConfig blocks Tier-2 pipeline tool invocation during `luna build`."
+    },
+    {
+      "id": "fcu_gap_wave3_pipeline_proj_e2e::meta_runtime_invoke_sandbox_policy_and_pipeline_tool_e2e::typecheck_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse meta.compilation.{CompileErr, IIR};\nuse meta.runtime.{HostCapability, HostInvokeErr, HostInvocationPolicy, invoke_pipeline_tool};\n\n^attrs.compilation.pipeline\npub comptime fn tool_pipeline(ir: IIR.Func) -> !CompileErr void {\n    let tok = IIR.access(ir)!;\n\n    -- 1. Default-deny policy must fail with CapabilityDenied.\n    let deny = HostInvocationPolicy.deny_all();\n    let denied = invoke_pipeline_tool(tok, \"cat\", [], deny) match {\n        _! => false,\n        error HostInvokeErr.CapabilityDenied => true,\n        error _ => false,\n    };\n    if not denied {\n        meta.compilation.err(\"default-deny policy failed to block pipeline tool\");\n    }\n\n    -- 2. Explicit Process policy invokes `cat` receiving frozen IIR S-expr on stdin.\n    let allow = HostInvocationPolicy.deny_all().allow(HostCapability.process);\n    let out = invoke_pipeline_tool(tok, \"cat\", [], allow)! {\n        HostInvokeErr.CapabilityDenied => return error CompileErr.PipelineUnavailable,\n        _ => return error CompileErr.Failed,\n    };\n    tok.emit_artifact(\"tool-out\", \"piped.sexpr\", out.stdout())!;\n}\n\n^{ __flurry_pipeline_projection: tool_pipeline }\nfn sample_kernel(x: i32) -> i32 { x * 2i32 }\n\npub fn main() -> i32 { sample_kernel(21i32) - 42i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Flurry-level check_ok of pipeline callback using HostInvocationPolicy.deny_all() and HostCapability.process (no nonexistent CLI flag); Rust-API HostSandboxConfig::allow_only(['cat']) execution is tracked in crate-level driver tests."
+    }
+  ]
+}

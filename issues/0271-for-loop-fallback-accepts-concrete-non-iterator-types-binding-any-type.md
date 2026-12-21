@@ -1,7 +1,7 @@
 # Issue 0271: `elaborate_for_expr` Fallback Accepts Arbitrary Concrete Non-`IntoIterator` Types Without `E2237`, Binding `TermId::ANY_TYPE` Inside a Synthetic `Loop`
 
 - **Severity**: Sev-1 (Type-checking soundness bug: missing `E2237` trait bound check on `for` loops over concrete non-iterator types such as `u64` or arbitrary structs)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:26969-27010` (`elaborate_for_expr` "Fallback when iterator type is unresolved/parametric")
 

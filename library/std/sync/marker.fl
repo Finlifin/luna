@@ -12,267 +12,254 @@ use mem.allocator.{AllocErr, Allocator, RawBlock, SystemAllocator}
 use mem.arena.{ArenaAllocator, FixedBufferAllocator}
 use mem.boxed.Box;
 use mem.layout.Layout;
+use mem.rc.{Rc, RcRef}
 use process.command.{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio}
 use process.process.ExitCode;
+use runtime.continuation.TypedContinuation;
 use string.string.{String, Utf8Err}
+use sync.locks.{MutexGuard, RwLockReadGuard, RwLockWriteGuard}
 use sync.stm.{StmErr, TVar}
 use sync.thread.{CallerLocation, PanicInfo, PanicStrategy}
 use time.duration.Duration;
 
 {-
-    Thread-safety marker traits:
+    Thread-safety marker traits (DR-0014):
     - `Send`: ownership can be transferred safely across thread boundaries.
     - `Sync`: shared access via `*T` is safe across threads.
 
-    Note: Compiler auto-derivation of `Send`/`Sync` for user structs/enums
-    is not yet landed in `HEAD`, so core primitives and standard library types
-    provide explicit implementations here. `builtin.Continuation`,
-    `TypedContinuation`, lock guards, raw pointers `*T`, and `builtin.Slice<T>`
-    (which is `Copy` and safely mutable, like `*T`) intentionally do NOT
-    implement `Send` or `Sync`.
+    User structs and enums can obtain compiler-verified structural
+    `derive Send, Sync`; hand-written implementations require `unsafe impl`.
+    Non-thread-safe primitives and wrappers (`*T`, `Slice<T>`, `Rc<T>`,
+    `RcRef<T>`, lock guards, `builtin.Continuation`, `TypedContinuation`)
+    declare explicit negative implementations (`impl not Send` / `impl not
+    Sync`) so coherence rejects downstream `unsafe impl` forgery.
 -}
-pub trait Send {}
+pub unsafe trait Send {}
 
-pub trait Sync {}
+pub unsafe trait Sync {}
 
 -- ── Primitive Scalars & Builtin Types ────────────────────────────────────────
-impl Send for bool {}
+unsafe impl Send for bool {}
 
-impl Sync for bool {}
+unsafe impl Sync for bool {}
 
-impl Send for u8 {}
+unsafe impl Send for u8 {}
 
-impl Sync for u8 {}
+unsafe impl Sync for u8 {}
 
-impl Send for u16 {}
+unsafe impl Send for u16 {}
 
-impl Sync for u16 {}
+unsafe impl Sync for u16 {}
 
-impl Send for u32 {}
+unsafe impl Send for u32 {}
 
-impl Sync for u32 {}
+unsafe impl Sync for u32 {}
 
-impl Send for u64 {}
+unsafe impl Send for u64 {}
 
-impl Sync for u64 {}
+unsafe impl Sync for u64 {}
 
-impl Send for u128 {}
+unsafe impl Send for u128 {}
 
-impl Sync for u128 {}
+unsafe impl Sync for u128 {}
 
-impl Send for usize {}
+unsafe impl Send for usize {}
 
-impl Sync for usize {}
+unsafe impl Sync for usize {}
 
-impl Send for i8 {}
+unsafe impl Send for i8 {}
 
-impl Sync for i8 {}
+unsafe impl Sync for i8 {}
 
-impl Send for i16 {}
+unsafe impl Send for i16 {}
 
-impl Sync for i16 {}
+unsafe impl Sync for i16 {}
 
-impl Send for i32 {}
+unsafe impl Send for i32 {}
 
-impl Sync for i32 {}
+unsafe impl Sync for i32 {}
 
-impl Send for i64 {}
+unsafe impl Send for i64 {}
 
-impl Sync for i64 {}
+unsafe impl Sync for i64 {}
 
-impl Send for i128 {}
+unsafe impl Send for i128 {}
 
-impl Sync for i128 {}
+unsafe impl Sync for i128 {}
 
-impl Send for isize {}
+unsafe impl Send for isize {}
 
-impl Sync for isize {}
+unsafe impl Sync for isize {}
 
-impl Send for f16 {}
+unsafe impl Send for f16 {}
 
-impl Sync for f16 {}
+unsafe impl Sync for f16 {}
 
-impl Send for bf16 {}
+unsafe impl Send for bf16 {}
 
-impl Sync for bf16 {}
+unsafe impl Sync for bf16 {}
 
-impl Send for f32 {}
+unsafe impl Send for f32 {}
 
-impl Sync for f32 {}
+unsafe impl Sync for f32 {}
 
-impl Send for f64 {}
+unsafe impl Send for f64 {}
 
-impl Sync for f64 {}
+unsafe impl Sync for f64 {}
 
-impl Send for char {}
+unsafe impl Send for char {}
 
-impl Sync for char {}
+unsafe impl Sync for char {}
 
-impl Send for str {}
+unsafe impl Send for str {}
 
-impl Sync for str {}
+unsafe impl Sync for str {}
 
-impl Send for Symbol {}
+unsafe impl Send for Symbol {}
 
-impl Sync for Symbol {}
+unsafe impl Sync for Symbol {}
 
-impl Send for void {}
+unsafe impl Send for void {}
 
-impl Sync for void {}
+unsafe impl Sync for void {}
 
-impl Send for NoReturn {}
+unsafe impl Send for NoReturn {}
 
-impl Sync for NoReturn {}
+unsafe impl Sync for NoReturn {}
 
 -- ── Generic Builtin Wrappers ─────────────────────────────────────────────────
-impl Send for ?T where T :- Send {}
+unsafe impl Send for ?T where T :- Send {}
 
-impl Sync for ?T where T :- Sync {}
+unsafe impl Sync for ?T where T :- Sync {}
 
-impl Send for !E T
+unsafe impl Send for !E T
 where
     E :- Send,
     T :- Send,
     requires not Type.predicates.is_error(T),
 {}
 
-impl Sync for !E T
+unsafe impl Sync for !E T
 where
     E :- Sync,
     T :- Sync,
     requires not Type.predicates.is_error(T),
 {}
 
-impl Send for fn() -> T where T {}
+unsafe impl Send for fn() -> T where T {}
 
-impl Sync for fn() -> T where T {}
+unsafe impl Sync for fn() -> T where T {}
 
-impl Send for fn(A) -> T where A, T {}
+unsafe impl Send for fn(A) -> T where A, T {}
 
-impl Sync for fn(A) -> T where A, T {}
+unsafe impl Sync for fn(A) -> T where A, T {}
 
 -- ── Standard Library Core Types ──────────────────────────────────────────────
-impl Send for SystemAllocator {}
+unsafe impl Send for SystemAllocator {}
 
-impl Sync for SystemAllocator {}
+unsafe impl Sync for SystemAllocator {}
 
-impl Send for FixedBufferAllocator {}
+unsafe impl Send for FixedBufferAllocator {}
 
-impl Send for ArenaAllocator<.Backing = Backing, .backing = backing>
+unsafe impl Send for ArenaAllocator<.Backing = Backing, .backing = backing>
 where
     Backing: Type,
     requires Backing :- Allocator + Sync,
     quote backing: lift *Backing,
 {}
 
-impl Send for AllocErr {}
+unsafe impl Send for AllocErr {}
 
-impl Sync for AllocErr {}
+unsafe impl Sync for AllocErr {}
 
-impl Send for RawBlock {}
+unsafe impl Send for RawBlock {}
 
-impl Send for Layout {}
+unsafe impl Send for Layout {}
 
-impl Sync for Layout {}
+unsafe impl Sync for Layout {}
 
-impl Send for IoErr {}
+unsafe impl Send for IoErr {}
 
-impl Sync for IoErr {}
+unsafe impl Sync for IoErr {}
 
-impl Send for Utf8Err {}
+unsafe impl Send for Utf8Err {}
 
-impl Sync for Utf8Err {}
+unsafe impl Sync for Utf8Err {}
 
-impl Send for Duration {}
+unsafe impl Send for Duration {}
 
-impl Sync for Duration {}
+unsafe impl Sync for Duration {}
 
-impl Send for ExitCode {}
+unsafe impl Send for ExitCode {}
 
-impl Sync for ExitCode {}
+unsafe impl Sync for ExitCode {}
 
-impl Send for ExitStatus {}
+unsafe impl Send for ExitStatus {}
 
-impl Sync for ExitStatus {}
+unsafe impl Sync for ExitStatus {}
 
-impl Send for Stdio {}
+unsafe impl Send for Stdio {}
 
-impl Sync for Stdio {}
+unsafe impl Sync for Stdio {}
 
-impl Send for ChildStdin {}
+unsafe impl Send for ChildStdin {}
 
-impl Send for ChildStdout {}
+unsafe impl Send for ChildStdout {}
 
-impl Send for ChildStderr {}
+unsafe impl Send for ChildStderr {}
 
-impl Send for Child {}
+unsafe impl Send for Child {}
 
-impl Send for Output<.A = A, .allocator = alloc>
+unsafe impl Send for Output<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
-impl Sync for Output<.A = A, .allocator = alloc>
+unsafe impl Sync for Output<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
-impl Send for Command<.A = A, .allocator = alloc>
+unsafe impl Send for Command<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
-impl Send for CallerLocation {}
+unsafe impl Send for CallerLocation {}
 
-impl Sync for CallerLocation {}
+unsafe impl Sync for CallerLocation {}
 
-impl Send for PanicStrategy {}
+unsafe impl Send for PanicStrategy {}
 
-impl Sync for PanicStrategy {}
+unsafe impl Sync for PanicStrategy {}
 
-impl Send for PanicInfo {}
+unsafe impl Send for PanicInfo {}
 
-impl Sync for PanicInfo {}
+unsafe impl Sync for PanicInfo {}
 
-impl Send for File {}
+unsafe impl Send for File {}
 
-impl Send for Stdin {}
+unsafe impl Send for Stdin {}
 
-impl Sync for Stdin {}
+unsafe impl Sync for Stdin {}
 
-impl Send for Writer {}
+unsafe impl Send for Writer {}
 
-impl Sync for Writer {}
+unsafe impl Sync for Writer {}
 
-impl Send for DefaultHasher {}
+unsafe impl Send for DefaultHasher {}
 
-impl Send for RandomState {}
+unsafe impl Send for RandomState {}
 
-impl Sync for RandomState {}
+unsafe impl Sync for RandomState {}
 
-impl Send for Box<T, .A = A, .allocator = alloc>
-where
-    T :- Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
-{}
-
-impl Sync for Box<T, .A = A, .allocator = alloc>
-where
-    T :- Sync,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
-{}
-
-impl Send for Vec<T, .A = A, .allocator = alloc>
+unsafe impl Send for Box<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -280,7 +267,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for Vec<T, .A = A, .allocator = alloc>
+unsafe impl Sync for Box<T, .A = A, .allocator = alloc>
 where
     T :- Sync,
     A: Type,
@@ -288,7 +275,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Send for VecDeque<T, .A = A, .allocator = alloc>
+unsafe impl Send for Vec<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -296,7 +283,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for VecDeque<T, .A = A, .allocator = alloc>
+unsafe impl Sync for Vec<T, .A = A, .allocator = alloc>
 where
     T :- Sync,
     A: Type,
@@ -304,7 +291,23 @@ where
     quote alloc: lift *A,
 {}
 
-impl Send for HashMap<K, V, .S = S, .A = A, .allocator = alloc>
+unsafe impl Send for VecDeque<T, .A = A, .allocator = alloc>
+where
+    T :- Send,
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
+unsafe impl Sync for VecDeque<T, .A = A, .allocator = alloc>
+where
+    T :- Sync,
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
+unsafe impl Send for HashMap<K, V, .S = S, .A = A, .allocator = alloc>
 where
     K :- Send,
     V :- Send,
@@ -315,7 +318,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for HashMap<K, V, .S = S, .A = A, .allocator = alloc>
+unsafe impl Sync for HashMap<K, V, .S = S, .A = A, .allocator = alloc>
 where
     K :- Sync,
     V :- Sync,
@@ -326,7 +329,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Send for HashSet<T, .S = S, .A = A, .allocator = alloc>
+unsafe impl Send for HashSet<T, .S = S, .A = A, .allocator = alloc>
 where
     T :- Send,
     S: Type,
@@ -336,7 +339,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for HashSet<T, .S = S, .A = A, .allocator = alloc>
+unsafe impl Sync for HashSet<T, .S = S, .A = A, .allocator = alloc>
 where
     T :- Sync,
     S: Type,
@@ -346,28 +349,28 @@ where
     quote alloc: lift *A,
 {}
 
-impl Send for String<.A = A, .allocator = alloc>
+unsafe impl Send for String<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
-impl Sync for String<.A = A, .allocator = alloc>
+unsafe impl Sync for String<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
-impl Send for Cursor<.A = A, .allocator = alloc>
+unsafe impl Send for Cursor<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
-impl Send for BufReader<R, .A = A, .allocator = alloc>
+unsafe impl Send for BufReader<R, .A = A, .allocator = alloc>
 where
     R: Type,
     requires R :- Reader + Send,
@@ -376,7 +379,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Send for BufWriter<W, .A = A, .allocator = alloc>
+unsafe impl Send for BufWriter<W, .A = A, .allocator = alloc>
 where
     W: Type,
     requires W :- Write + Send,
@@ -385,11 +388,11 @@ where
     quote alloc: lift *A,
 {}
 
-impl Send for StmErr {}
+unsafe impl Send for StmErr {}
 
-impl Sync for StmErr {}
+unsafe impl Sync for StmErr {}
 
-impl Send for TVar<T, .A = A, .allocator = alloc>
+unsafe impl Send for TVar<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Clone + Send + Sync,
@@ -398,11 +401,84 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for TVar<T, .A = A, .allocator = alloc>
+unsafe impl Sync for TVar<T, .A = A, .allocator = alloc>
 where
     T: Type,
     requires T :- Clone + Send + Sync,
     A: Type,
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
+{}
+
+-- ── Explicit Negative Implementations (DR-0014) ─────────────────────────────
+impl not Send for *T where T {}
+
+impl not Sync for *T where T {}
+
+impl not Send for Slice<T> where T {}
+
+impl not Sync for Slice<T> where T {}
+
+impl not Send for builtin.Continuation {}
+
+impl not Sync for builtin.Continuation {}
+
+impl not Send for TypedContinuation<Y, B> where Y: Type, B: Type {}
+
+impl not Sync for TypedContinuation<Y, B> where Y: Type, B: Type {}
+
+impl not Send for Rc<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{}
+
+impl not Sync for Rc<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{}
+
+impl not Send for RcRef<T> where T {}
+
+impl not Sync for RcRef<T> where T {}
+
+impl not Send for MutexGuard<T>
+where
+    T: Type,
+    requires T :- Send,
+{}
+
+impl not Sync for MutexGuard<T>
+where
+    T: Type,
+    requires T :- Send,
+{}
+
+impl not Send for RwLockReadGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{}
+
+impl not Sync for RwLockReadGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{}
+
+impl not Send for RwLockWriteGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{}
+
+impl not Sync for RwLockWriteGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
 {}

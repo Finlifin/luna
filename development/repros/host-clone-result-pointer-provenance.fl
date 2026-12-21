@@ -1,10 +1,8 @@
 -- Regression: returned field provenance after a Clone that mutates a pointee.
 -- Supply library/builtin/protocols/resources.fl as package resources.
--- --test-native --copy-protocol resources.Copy --drop-protocol resources.Drop
-use resources.{Clone, Copy, Drop, Once}
 
 test clone_scalar {
-    let original: .u32'builtin = 41;
+    let original: u32 = 41;
     let cloned = original.as(Clone).clone();
     assumes original == 41 and cloned == original;
 }

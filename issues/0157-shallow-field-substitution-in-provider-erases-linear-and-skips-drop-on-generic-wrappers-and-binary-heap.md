@@ -1,7 +1,7 @@
 # Issue 0157: Shallow `resolve_field_ty` in `default_is_linear_rec` & `default_needs_drop_rec` Silently Erases `Linear` (`E7409`) and Skips 100% of `Drop` Glue on Compound-Field Generic Structs/Enums (Including `std.collections.BinaryHeap` and `HoldOpt<MutexGuard>`!)
 
 - **Severity**: **Sev-0** (Complete erasure of `Linear` resource checking `E7409` AND silent omission of ALL `Drop` glue — leaking 100% of heap buffers/destructors in `std.collections.BinaryHeap`, allocator-parametric `Vec`/`Box` wrappers, generic `?T`/`Tuple`/`Enum` wrappers, and causing permanent `Mutex` deadlocks!)
-- **Status**: `Open` (reproduced on `sound/fixes@32e18f04` / `luna-s1-w8`, `--sysroot library-s1-w8`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@32e18f04` / `luna-s1-w8`, `--sysroot library-s1-w8`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/provider.rs:1063-1110` (`default_is_linear_rec` — `resolve_field_ty` only substitutes top-level `TermData::Bound`, NEVER recursing into `?T`, `Tuple<T, U>`, `Vec<T, .A = A, .allocator = allocator>`, `Box<T, ...>`, `Array<T, N>`, `Record`, `ErrorResult`, or nested `Nominal` field types!)
   - `compiler/fcu_verify/src/provider.rs:1184-1231` (`default_needs_drop_rec` — identical shallow `resolve_field_ty` bug!)

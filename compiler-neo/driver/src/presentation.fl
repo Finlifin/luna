@@ -65,7 +65,7 @@ static BASIC_NAMES: Array<str, 47> =
         "\"\"",
     ];
 
-fn wide(fc: *Fcu<>, value: TermId, out: *String<>) {
+fn wide(fc: *Fcu, value: TermId, out: *String) {
     let header = fc.pool.extra_word(value, 0usize).unwrap();
     let count = header'bitvec[0..31].as(u32).as(usize);
     if header >= 0x80000000u32 {
@@ -94,7 +94,7 @@ fn wide(fc: *Fcu<>, value: TermId, out: *String<>) {
     }
 }
 
-fn render(fc: *Fcu<>, value: TermId, out: *String<>, depth: usize) -> !DriverErr void {
+fn render(fc: *Fcu, value: TermId, out: *String, depth: usize) -> !DriverErr void {
     return error DriverErr.CompilationFailed while depth > 256usize;
     let index = value.raw_u32().as(usize);
     if index < BASIC_NAMES.len().as(usize) {
@@ -153,7 +153,7 @@ fn render(fc: *Fcu<>, value: TermId, out: *String<>, depth: usize) -> !DriverErr
     }
 }
 
-fn invoke(fc: *Fcu<>, id: DeclId, fuel: u64) -> !DriverErr TermId {
+fn invoke(fc: *Fcu, id: DeclId, fuel: u64) -> !DriverErr TermId {
     if
         fc.const_value(id)! {
             _ => return error DriverErr.CacheCorrupted,
@@ -168,7 +168,7 @@ fn invoke(fc: *Fcu<>, id: DeclId, fuel: u64) -> !DriverErr TermId {
     var budget = VmBudget.default_budget();
     budget.max_steps = fuel;
     var pt = PerThread<fc>.new(0u8);
-    var diags = Vec<luna_base.CompilerDiag<>>.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
     let attempt = luna_elab.eval_frozen(pt.ref, body.view(), args.as_slice(), budget.ref)# {
         emit_diag(d) => frontend.record(diags.ref, d),
     }
@@ -180,8 +180,8 @@ fn invoke(fc: *Fcu<>, id: DeclId, fuel: u64) -> !DriverErr TermId {
     }
 }
 
-fn present(fc: *Fcu<>, cmd: DriverCommand, req: SemanticRequest, id: DeclId) -> !DriverErr String<> {
-    var out = String<>.new();
+fn present(fc: *Fcu, cmd: DriverCommand, req: SemanticRequest, id: DeclId) -> !DriverErr String {
+    var out = String.new();
     cmd match {
         .inspect_cmd(.item_insp) => {
             out.push_str(std.fmt.format("(item {} (signature ", req.entry).as_str());

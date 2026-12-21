@@ -1,7 +1,7 @@
 # Issue 0327: Effect Handler Arms Returning `void` Skip `unify_expected` for Non-`void` Result Types (100%-Safe Null-Pointer `SIGSEGV`, Uninitialized `Linear` Forgery, O0-vs-O2 UB, and LLVM Verifier ICE)
 
 - **Severity**: Sev-0 (Critical Type-System & Memory-Safety Soundness Breach)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs:8210-8219` (Direct effect arm typing) and `compiler/fcu_elab/src/exprs.rs:8286-8295` (Capturing effect arm typing)
 
 ## Authoritative `docs/` Citations

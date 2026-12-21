@@ -31,22 +31,22 @@ struct Strategy {
 
 derive Clone, Copy for Strategy;
 
-fn tag(file: *FileHir<>, id: HirNodeId) -> ?HirExprTag {
+fn tag(file: *FileHir, id: HirNodeId) -> ?HirExprTag {
     let .expr(e) = file.element(id)? else { return null; }
     file.expr_tag(e)
 }
 
-fn target(file: *FileHir<>, id: HirNodeId) -> ?DeclId {
+fn target(file: *FileHir, id: HirNodeId) -> ?DeclId {
     let .expr(e) = file.element(id)? else { return null; }
     return null while file.expr_tag(e) != .resolved_def;
     DeclId.new(file.expr_raw_data(e)?.as(u32))
 }
 
-fn interface_id(file: *FileHir<>, id: HirNodeId) -> ?DeclId {
+fn interface_id(file: *FileHir, id: HirNodeId) -> ?DeclId {
     if tag(file, id) == .nf_call { target(file, file.child(id, 0usize)?) } else { target(file, id) }
 }
 
-fn same_head(a: *FileHir<>, x: HirNodeId, b: *FileHir<>, y: HirNodeId, depth: u32) -> bool {
+fn same_head(a: *FileHir, x: HirNodeId, b: *FileHir, y: HirNodeId, depth: u32) -> bool {
     return false while depth > 128u32;
     let k = tag(a, x);
     return false while k != tag(b, y);
@@ -69,7 +69,7 @@ fn same_head(a: *FileHir<>, x: HirNodeId, b: *FileHir<>, y: HirNodeId, depth: u3
     true
 }
 
-fn marker(fc: *Fcu<>, file: *FileHir<>, obj: HirNodeId) -> bool {
+fn marker(fc: *Fcu, file: *FileHir, obj: HirNodeId) -> bool {
     return false while tag(file, obj) != .object_expr;
     for i in 0usize..file.node(obj).unwrap().children.len_usize() {
         let field = file.child(obj, i).unwrap();
@@ -82,7 +82,7 @@ fn marker(fc: *Fcu<>, file: *FileHir<>, obj: HirNodeId) -> bool {
     false
 }
 
-fn marked(fc: *Fcu<>, files: Slice<FileHir<>>, file: *FileHir<>, owner: HirOwnerRecord) -> bool {
+fn marked(fc: *Fcu, files: Slice<FileHir>, file: *FileHir, owner: HirOwnerRecord) -> bool {
     for i in 0usize..owner.attrs.len_usize() {
         let attr = file.edge(owner.attrs, i).unwrap();
         let expr? = file.child(attr, 0usize) else { continue; }
@@ -101,14 +101,14 @@ fn marked(fc: *Fcu<>, files: Slice<FileHir<>>, file: *FileHir<>, owner: HirOwner
     false
 }
 
-fn problem(diags: *Vec<CompilerDiag<>>, file: *FileHir<>, node: HirNodeId, text: str) {
-    diags.push(CompilerDiag<>.new(diag_codes.E2902, .error_sev, file.diag_span(node).unwrap(), text));
+fn problem(diags: *Vec<CompilerDiag>, file: *FileHir, node: HirNodeId, text: str) {
+    diags.push(CompilerDiag.new(diag_codes.E2902, .error_sev, file.diag_span(node).unwrap(), text));
 }
 
 fn select(
-    files: Slice<FileHir<>>,
+    files: Slice<FileHir>,
     candidates: Slice<Strategy>,
-    file: *FileHir<>,
+    file: *FileHir,
     expr: HirNodeId,
     head: HirNodeId,
 ) -> ?Strategy {
@@ -137,7 +137,7 @@ fn select(
     found
 }
 
-fn heads(file: *FileHir<>, owner: HirOwnerRecord) -> Vec<HirNodeId> {
+fn heads(file: *FileHir, owner: HirOwnerRecord) -> Vec<HirNodeId> {
     var result = Vec<HirNodeId>.new();
     for i in 0usize..file.node(owner.node).unwrap().children.len_usize() {
         let child = file.child(owner.node, i).unwrap();
@@ -148,7 +148,7 @@ fn heads(file: *FileHir<>, owner: HirOwnerRecord) -> Vec<HirNodeId> {
     result
 }
 
-fn expand(fc: *Fcu<>, files: Slice<FileHir<>>, diags: *Vec<CompilerDiag<>>) -> !DriverErr Vec<FileHir<>> {
+fn expand(fc: *Fcu, files: Slice<FileHir>, diags: *Vec<CompilerDiag>) -> !DriverErr Vec<FileHir> {
     var strategies = Vec<Strategy>.new();
     var next = 0u32;
     for i in 0usize..files.len() {
@@ -177,7 +177,7 @@ fn expand(fc: *Fcu<>, files: Slice<FileHir<>>, diags: *Vec<CompilerDiag<>>) -> !
         }
     }
 
-    var additions = Vec<FileHir<>>.new();
+    var additions = Vec<FileHir>.new();
     for i in 0usize..files.len() {
         let file = files[i];
 

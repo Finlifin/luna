@@ -1,6 +1,8 @@
 # Issue 0028 · `dyn Trait` 前端误收异构 `Self` 混用、非空 `quote` 环境擦除与泛型方法，并在 LLVM 发射阶段崩溃
 
-**待修复 · 严重度：High（Dynamic Interface Soundness & Frontend/Backend Mismatch）。** 按[动态接口与环境](../docs/traits/dynamic-interfaces.md)，`dyn Trait` 必须静态拒绝三类非法操作并正确支持 `Self` 返回再封闭：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：High（Dynamic Interface Soundness & Frontend/Backend Mismatch）。** 按[动态接口与环境](../docs/traits/dynamic-interfaces.md)，`dyn Trait` 必须静态拒绝三类非法操作并正确支持 `Self` 返回再封闭：
 1. **不同隐藏 `Self` 参数混用（D28-A，安全隐患）**：将基于 `struct A` 构造的 `da: dyn Same` 传给基于 `struct B` 构造的 `db.same(da.ref)`（或按值 `db.same(da)`），前端未报拒绝错误，反而把 `other: *Self` 替换成了 `*dyn Same` 并接受了 `check`，随后在 LLVM 发射阶段崩溃。
 2. **裸 `dyn Trait` 静默擦除非空 `quote` 环境（D28-B，安全隐患）**：将依赖运行时环境 `quote cal: lift *Cal` 的 `Sensor<c.ref>.ref.dyn(Reading)` 传给裸 `fn show(r: dyn Reading)`，前端未推导出 `%c dyn Reading` 也未拒绝向裸 `dyn Reading` 擦除环境，`check` 零报错通过，随后在 LLVM 发射阶段崩溃。
 3. **含泛型子句方法在 `dyn Trait` 上调用（D28-C）**：在 `dyn Gen` 上调用 `fn id(*self, x: T) -> T where T`，前端未拒绝不可动态分派的泛型方法，随后在 LLVM 发射阶段崩溃。

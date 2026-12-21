@@ -1,7 +1,7 @@
 -- Reduced constant-only call-chain budget probe: currently passes.
 -- The mixed constant/range-contract chain still exhausts analysis budgets.
 -- Bind ctpop=input.Ops.ctpop; no change to the proof obligation is intended.
-typealias U = .u16'builtin;
+typealias U = u16;
 
 ^{ __flurry_intrinsic_enum: true }
 enum Ops {

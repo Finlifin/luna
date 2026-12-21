@@ -1,5 +1,6 @@
 # Issue 0045: Temporary Rvalue Projection & `'tag_name` Leak `Drop` and Erase `Linear`, `defer` Drops `Linear`, and Compound Assignment Evaluates LHS Twice
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
 - **Severity**: Critical (Silent Resource Leaks on Every Temporary Rvalue Field/Tag Access, Safe `Linear` Destruction via Projection & `defer`, and Wrong Side-Effect Double Evaluation in `+=`)
 - **Category**: Resource Cleanup (`affine_cleanup`) / Temporary Lifetimes / `defer` Parameter Verification / Compound Assignment (`AssignOp`)
 - **Baseline Binary**: `/home/fin/luna/tmp/formals/row-layout-consistency/temp/luna`

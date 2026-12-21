@@ -1,7 +1,7 @@
 # Issue 0168: System V AMD64 C ABI Classification Ignores Remaining GP/SSE Register Budget, Splitting 2-Eightbyte Aggregates Across Registers and Stack — Live C FFI Data Corruption
 
 - **Severity**: **Sev-0 (Live C FFI ABI Corruption & Uninitialized Register Reads When Interoperating with GCC/Clang)**
-- **Status**: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` linked against `/usr/bin/clang`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` linked against `/usr/bin/clang`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/c_abi.rs`: `classify_physical_aggregate` (`L467–545`) & `classify_c_abi_type` (`L656`) — classifies each parameter in isolation without tracking remaining GP (`6`, or `5` when `sret` consumes `%rdi`) and SSE (`8`) registers!
   - `compiler/fcu_iir/src/llvm_emit.rs`: function signature emission (`L2114–2188`) and call-site lowering (`L3920–3990`) — unconditionally expands every `CAbiClass::Coerced` parameter into 2 separate scalar LLVM parameters!

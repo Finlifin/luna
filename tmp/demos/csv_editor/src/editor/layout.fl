@@ -9,8 +9,6 @@ use silver_gui.{
     Dimension,
     GuiErr,
     LogicalInsets,
-    Motion,
-    Pose,
     SilverApp,
     Theme,
     UiNode,
@@ -56,14 +54,7 @@ fn line(value: str, width: f32, height: f32, size: u16, color: u32) -> #[theme_c
 impl Editor {
     fn tool(*self, title: str, id: u32, width: f32, order: usize) -> #[theme_ctx] UiNode {
         let colors = theme_ctx()#.colors();
-        let light = id == BACK or id == NEXT or id == EDIT;
-        let style = if id == SAVE {
-            chip(colors.inverse_accent, colors.inverse)
-        } else if light {
-            chip(colors.surface, colors.accent)
-        } else {
-            chip(colors.inverse_hover, colors.on_inverse)
-        }
+        let style = if id == SAVE { chip(colors.accent, colors.on_accent) } else { chip(colors.subtle, colors.ink) }
         button {
             title,
             tag: id,
@@ -75,15 +66,7 @@ impl Editor {
             single_line: true,
             text_align: 0.5f32,
         }#
-            .motion(
-                Motion
-                    .new(
-                        .initial = Pose.new(.y = 6.0f32, .opacity = 0.0f32),
-                        .hover = Pose.new(.y = -1.5f32, .scale = 1.025f32),
-                        .press = Pose.new(.scale = 0.95f32),
-                    )
-                    .stagger(order, 0.028f32),
-            )
+            .motion(demo_controls.enter(order))
     }
 
     fn toolbar(*self, index: usize) -> #[theme_ctx] UiNode {
@@ -100,20 +83,20 @@ impl Editor {
             height: 68px,
             width: 1120px,
             padding: LogicalInsets.symmetric(20.0f32, 17.0f32),
-            bg: linear_rgb(colors.inverse),
+            bg: linear_rgb(colors.canvas),
             gap: 8.0f32,
             label {
                 "▦",
                 width: 34px,
                 height: 34px,
-                appearance: chip(colors.inverse_accent, colors.inverse),
+                appearance: chip(colors.accent, colors.on_accent),
                 font_px: 20u16,
                 single_line: true,
                 text_align: 0.5f32,
             }#,
-            label { "Ledger", width: 88px, height: 34px, color: linear_rgb(colors.surface), font_px: 23u16, single_line: true }#,
-            label { name.as_str(), width: 224px, height: 34px, color: linear_rgb(colors.inverse_muted), font_px: 14u16, single_line: true }#,
-            line(state, 92.0f32, 34.0f32, 12u16, colors.inverse_accent)#,
+            label { "Ledger", width: 88px, height: 34px, color: linear_rgb(colors.ink), font_px: 23u16, single_line: true }#,
+            label { name.as_str(), width: 224px, height: 34px, color: linear_rgb(colors.muted), font_px: 14u16, single_line: true }#,
+            line(state, 92.0f32, 34.0f32, 12u16, colors.accent)#,
             hbox { width: 0px, flex_grow: 1.0f32 },
             self.tool("↶  Undo", UNDO, 86.0f32, 0usize)#,
             self.tool("↷  Redo", REDO, 86.0f32, 1usize)#,
@@ -132,7 +115,26 @@ impl Editor {
         let colors = theme_ctx()#.colors();
         let coord = if self.mode.* == Mode.jump { String.from_str("Go to row") } else { self.address() }
         let browsing = self.mode.* == Mode.browse;
-        let value = if browsing { preview(self.sheet.current(), 92usize) } else { self.draft.visible() }
+        let field = if browsing {
+            let value = preview(self.sheet.current(), 92usize);
+            label {
+                value.as_str(),
+                tag: FIELD,
+                motion_slot: FIELD,
+                visual: self.sample(FIELD),
+                width: 882px,
+                height: 34px,
+                single_line: true,
+                text_align: 0.02f32,
+                appearance: chip(colors.subtle, colors.ink),
+            }#
+        } else {
+            let hint = if self.mode.* == Mode.jump { "Row number" } else { "Cell value" }
+            self
+                .draft
+                .field(silver_widgets.Palette.from_colors(colors), hint, true, 882.0f32, .height = 34.0f32)#
+                .action(silver_gui.Action { id: FIELD })
+        }
         hbox {
             width: 1080px,
             height: 64px,
@@ -142,22 +144,11 @@ impl Editor {
                 coord.as_str(),
                 width: 90px,
                 height: 34px,
-                appearance: chip(colors.inverse, colors.on_inverse),
+                appearance: chip(colors.tint, colors.on_tint),
                 single_line: true,
                 text_align: 0.5f32,
             }#,
-            label {
-                value.as_str(),
-                tag: FIELD,
-                motion_slot: FIELD,
-                visual: self.sample(FIELD),
-                width: 882px,
-                height: 34px,
-                appearance: chip(colors.surface, colors.ink),
-                font_px: 15u16,
-                single_line: true,
-                text_align: 0.02f32,
-            }#,
+            field,
             self.tool(if browsing { "Edit   F2" } else { "Apply" }, EDIT, 92.0f32, 0usize)#,
         }
     }
@@ -179,7 +170,7 @@ impl Editor {
 
     fn cell_text(*self, slot: usize) -> String {
         let cell = self.sheet.viewport.cell(slot).unwrap();
-        preview(self.sheet.table.get(cell.row, cell.column).unwrap_or(""), 18usize)
+        preview(silver_gui.RowMap.cell(self.sheet, self.sheet.viewport, cell).unwrap_or(""), 18usize)
     }
 
     fn cell_effect(*self, slot: usize) -> CellEffect {

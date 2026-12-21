@@ -1,7 +1,7 @@
 # Issue 0343 · `elaborate_closure_expr` fails to isolate enclosing `elab.control` and `elab.effects`, accepting `break`/`continue`/`resume` inside closures during `luna check` and crashing `fcu_iir`
 
 - **Severity**: Sev-1 (Elaborator false accept + `fcu_iir` backend ICE on both `-O0` and `-O2`)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs:20227-20237` (`elaborate_closure_expr`)
 - **Authoritative Spec**:
   - `docs/control-flow/basic.md` & `docs/algebraic-effect-and-delimited-continuation/index.md`: `break` / `continue` target only lexically enclosing loops within the same function/closure body, and `resume` is valid only directly inside the body of an algebraic effect handler arm (not across a deferred closure boundary).

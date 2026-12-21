@@ -1,0 +1,141 @@
+{
+  "source_rs": "compiler/luna/tests/operator_postfix_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "operator_postfix_e2e::operator_postfix_saturating_wrapping_shifts_rotates_concat_and_custom_e2e",
+      "mode": "test_ok",
+      "files": {
+        "op_postfix.fl": "\nuse std.string.String;\nuse std.prelude.assert;\n\nfn id_u8(x: u8) -> u8 { x }\nfn id_i8(x: i8) -> i8 { x }\nfn id_u32(x: u32) -> u32 { x }\nfn id_i32(x: i32) -> i32 { x }\n\n-- ── Comptime evaluation of postfix operators ──────────────────────────────\n\nconst CT_SAT_U8_ADD: u8 = 250u8 +| 20u8;\nconst CT_SAT_U8_SUB: u8 = 10u8 -| 25u8;\nconst CT_SAT_U8_MUL: u8 = 20u8 *| 20u8;\nconst CT_SAT_U8_DIV: u8 = 250u8 /| 10u8;\n\nconst CT_SAT_I8_ADD: i8 = 120i8 +| 20i8;\nconst CT_SAT_I8_SUB: i8 = -120i8 -| 20i8;\nconst CT_SAT_I8_MUL_POS: i8 = 100i8 *| 2i8;\nconst CT_SAT_I8_MUL_NEG: i8 = -100i8 *| 2i8;\nconst CT_SAT_I8_DIV_OVF: i8 = -128i8 /| -1i8;\n\nconst CT_SHL_U32: u32 = 1u32 << 10;\nconst CT_LSHR_U8: u8 = 0x80u8 >> 4;\nconst CT_ASHR_I8: i8 = -16i8 >> 2;\nconst CT_ROTL_U8: u8 = 0x81u8 <<< 1;\nconst CT_ROTR_U8: u8 = 0x81u8 >>> 1;\n\nconst CT_STR_CONCAT: str = \"hello \" ++ \"flurry\";\n\ncomptime fn ct_list_concat_len() -> usize {\n    let a: meta.List<i32> = [1, 2];\n    let b: meta.List<i32> = [3, 4, 5];\n    let c = a ++ b;\n    c.len()\n}\n\nconst CT_LIST_LEN: usize = ct_list_concat_len();\n\n-- ── Generic postfix trait bounds & associated Output projection ───────────\n\nfn generic_sat_add(a: T, b: T) -> T.as(Add<.postfix = \"|\">).Output\nwhere\n    T :- Add<.postfix = \"|\">,\n{\n    a +| b\n}\n\nfn generic_wrap_add(a: T, b: T) -> T.as(Add<.postfix = \"%\">).Output\nwhere\n    T :- Add<.postfix = \"%\">,\n{\n    a +% b\n}\n\nfn generic_cross(a: T, b: T) -> T.as(Mul<.postfix = \"^\">).Output\nwhere T :- Mul<.postfix = \"^\">\n{\n    a *^ b\n}\n\nfn generic_shl(a: T, n: u32) -> T.as(Lt<.Rhs = u32, .postfix = \"<\">).Output\nwhere\n    T :- Lt<.Rhs = u32, .postfix = \"<\">,\n{\n    a << n\n}\n\n-- ── User-defined custom postfixes (broadcast `.`, cross `*^`, custom `<>`) ─\n\nstruct Vec2 {\n    x: f64,\n    y: f64,\n}\n\nimpl Copy for Vec2 {}\nimpl Clone for Vec2 {\n    fn clone(*self) -> Self { self.* }\n}\n\nimpl Add for Vec2 {\n    assoc Output: Type = Vec2;\n    fn add(self, rhs: Vec2) -> Vec2 {\n        Vec2 { x: self.x + rhs.x, y: self.y + rhs.y }\n    }\n}\n\nimpl Add<.Rhs = f64, .postfix = \".\"> for Vec2 {\n    assoc Output: Type = Vec2;\n    fn add(self, rhs: f64) -> Vec2 {\n        Vec2 { x: self.x + rhs, y: self.y + rhs }\n    }\n}\n\nimpl Mul<.Rhs = f64, .postfix = \".\"> for Vec2 {\n    assoc Output: Type = Vec2;\n    fn mul(self, rhs: f64) -> Vec2 {\n        Vec2 { x: self.x * rhs, y: self.y * rhs }\n    }\n}\n\nimpl Mul<.postfix = \"^\"> for Vec2 {\n    assoc Output: Type = f64;\n    fn mul(self, rhs: Vec2) -> f64 {\n        self.x * rhs.y - self.y * rhs.x\n    }\n}\n\nimpl Lt<.postfix = \">\"> for Vec2 {\n    assoc Output: Type = f64;\n    fn lt(self, rhs: Vec2) -> f64 {\n        self.x * rhs.x + self.y * rhs.y\n    }\n}\n\ntest saturating_comptime_and_runtime {\n    assert(CT_SAT_U8_ADD == 255u8);\n    assert(CT_SAT_U8_SUB == 0u8);\n    assert(CT_SAT_U8_MUL == 255u8);\n    assert(CT_SAT_U8_DIV == 25u8);\n    assert(CT_SAT_I8_ADD == 127i8);\n    assert(CT_SAT_I8_SUB == -128i8);\n    assert(CT_SAT_I8_MUL_POS == 127i8);\n    assert(CT_SAT_I8_MUL_NEG == -128i8);\n    assert(CT_SAT_I8_DIV_OVF == 127i8);\n\n    assert(id_u8(250u8) +| id_u8(20u8) == 255u8);\n    assert(id_u8(10u8) -| id_u8(25u8) == 0u8);\n    assert(id_u8(20u8) *| id_u8(20u8) == 255u8);\n    assert(id_u8(250u8) /| id_u8(10u8) == 25u8);\n    -- Precedence: *| (70) binds tighter than +| (60)\n    assert(id_u8(10u8) +| id_u8(20u8) *| id_u8(20u8) == 255u8);\n\n    assert(id_i8(120i8) +| id_i8(20i8) == 127i8);\n    assert(id_i8(-120i8) -| id_i8(20i8) == -128i8);\n    assert(id_i8(100i8) *| id_i8(2i8) == 127i8);\n    assert(id_i8(-100i8) *| id_i8(2i8) == -128i8);\n    assert(id_i8(-128i8) /| id_i8(-1i8) == 127i8);\n}\n\ntest shifts_and_rotates_comptime_and_runtime {\n    assert(CT_SHL_U32 == 1024u32);\n    assert(CT_LSHR_U8 == 8u8);\n    assert(CT_ASHR_I8 == -4i8);\n    assert(CT_ROTL_U8 == 3u8);\n    assert(CT_ROTR_U8 == 192u8);\n\n    assert(id_u8(1u8) << 4 == 16u8);\n    assert(id_u8(0x80u8) >> 4 == 8u8);\n    assert(id_u8(0x81u8) <<< 1 == 3u8);\n    assert(id_u8(0x81u8) >>> 1 == 192u8);\n\n    -- Signed arithmetic right shift preserves sign bit\n    assert(id_i8(-8i8) >> 1 == -4i8);\n    assert(id_i32(-32i32) >> 3 == -4i32);\n    assert(id_i32(1i32) << 5 == 32i32);\n\n    -- Precedence: level 55 sits between == (40) and + (60)\n    assert(16u32 == id_u32(1u32) << 4);\n    assert(id_u32(1u32) + 2u32 << 2 == 12u32);\n\n    -- BitVec logical shifts & rotates\n    let bv: BitVec<8> = 0x81u8'bitvec;\n    assert((bv << 1).as(u8) == 0x02u8);\n    assert((bv >> 1).as(u8) == 0x40u8);\n    assert((bv <<< 1).as(u8) == 0x03u8);\n    assert((bv >>> 1).as(u8) == 0xC0u8);\n}\n\ntest concat_and_patterns {\n    assert(CT_STR_CONCAT == \"hello flurry\");\n    assert(CT_LIST_LEN == 5usize);\n\n    -- BitVec concat via ++\n    let hi: BitVec<4> = 0xAu8'bitvec[0..4];\n    let lo: BitVec<4> = 0x5u8'bitvec[0..4];\n    assert((hi ++ lo).as(u8) == 0xA5u8);\n\n    -- Runtime String ++ str via Add<.Rhs = str, .postfix = \"+\">\n    let s = (String.new() ++ \"hello\") ++ \" world\";\n    assert(s.as_str() == \"hello world\");\n\n    -- Pattern concat ++\n    let tail = \"prefix:ok\" match {\n        \"prefix:\" ++ rest => rest,\n        _ => \"bad\",\n    };\n    assert(tail == \"ok\");\n}\n\ntest generic_bounds_and_custom_postfixes {\n    assert(generic_sat_add(250u8, 20u8) == 255u8);\n    assert(generic_sat_add(120i8, 20i8) == 127i8);\n    assert(generic_wrap_add(250u8, 20u8) == 14u8);\n    assert(generic_shl(1u32, 6) == 64u32);\n\n    -- Explicit trait disambiguation with named postfix\n    assert(id_u8(250u8).as(Add<.postfix = \"|\">).add(20u8) == 255u8);\n    assert(id_u8(250u8).as(Add<.postfix = \"%\">).add(20u8) == 14u8);\n\n    -- Custom Vec2 postfixes\n    let a = Vec2 { x: 1.0, y: 2.0 };\n    let b = Vec2 { x: 3.0, y: 4.0 };\n    let sum = a + b;\n    assert(sum.x == 4.0 and sum.y == 6.0);\n\n    let shifted = a +. 10.0;\n    assert(shifted.x == 11.0 and shifted.y == 12.0);\n\n    -- Precedence: *. (70) before +. (60)\n    let scaled_shifted = a +. 2.0 + (b *. 3.0);\n    assert(scaled_shifted.x == 12.0 and scaled_shifted.y == 16.0);\n\n    -- Cross product via *^\n    assert(a *^ b == -2.0);\n    -- Mul<.Rhs = f64, .postfix = \".\"> yields Vec2, but this projection yields f64.\n    let cross: f64 = generic_cross(a, b);\n    assert(cross == -2.0);\n    -- Dot product via <> (Lt<.postfix = \">\">)\n    assert(a <> b == 11.0);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "op_postfix.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "saturating_comptime_and_runtime",
+          "shifts_and_rotates_comptime_and_runtime",
+          "concat_and_patterns",
+          "generic_bounds_and_custom_postfixes"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "4 passing native tests covering saturating, wrapping, shifts/rotates, concat, custom postfixes."
+    },
+    {
+      "id": "operator_postfix_e2e::unimplemented_postfix_and_missing_bound_are_rejected::unknown_postfix_on_u8",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> u8 { 1u8 +^ 2u8 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "operator_postfix_e2e::unimplemented_postfix_and_missing_bound_are_rejected::wrapping_on_float",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> f64 { 1.0f64 +% 2.0f64 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "operator_postfix_e2e::unimplemented_postfix_and_missing_bound_are_rejected::shift_on_float",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> f64 { 1.0f64 << 2u32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "operator_postfix_e2e::unimplemented_postfix_and_missing_bound_are_rejected::generic_missing_postfix_bound",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn bad(a: T, b: T) -> T.as(Add).Output where T :- Add {\n    a +| b\n}\nfn main() -> u8 { bad(1u8, 2u8) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

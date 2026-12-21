@@ -1,7 +1,7 @@
 # Issue 0166: Non-Local `break`, `continue`, and Capturing-Handler `return`/`!` in Outlined Effect Handler Thunks Cause Silent No-Op `Box` Heap UAF/Double-Free, Continuation Pointer Type Confusion (`SIGILL`), and LLVM Pre-Opt ICEs
 
 - **Severity**: **Sev-0 (100% Safe Heap Use-After-Free / Double-Free, Continuation-Runtime Pointer Type Confusion `SIGILL`, Silent Control-Flow Miscompilation, and LLVM Pre-Opt ICE)**
-- **Status**: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` with `--sysroot library-s1-wave12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` with `--sysroot library-s1-wave12`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs`:
     - `IirInstView::Break` (`L5286–5293`) & `IirInstView::Continue` (`L5294–5301`) — silent no-op when `ctx.loop_targets.get(&label)` is `None`!

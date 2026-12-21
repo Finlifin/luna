@@ -1,7 +1,7 @@
 # Issue 0121: `std.sync.atomics.AtomicPtr<T>` and `std.ffi.with_cstr` Erase Pointer Provenance via `raw_ptr` — Safe Stack/Heap UAF and Unconditional `Send`/`Sync` Data-Race Bypass
 
 - **Severity**: Sev-0 (100% Safe Stack & Heap Use-After-Free + Cross-Thread `Send`/`Sync` Bypass on `!Send`/`!Sync` Types)
-- **Status**: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34` + `library-s1-w34`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34` + `library-s1-w34`)
 - **Affected Subsystem**:
   - `library/std/sync/atomics.fl:369-435` (`AtomicPtr<T>`: safe `new`, `load`, `store`, `swap`, `compare_exchange`, `compare_exchange_weak` erase provenance via `ptr_addr`/`raw_ptr` and unconditionally implement `Send`/`Sync` for all `T`)
   - `library/std/ffi/c_str.fl:218-243` (`with_cstr`: converts local `stack_buf.as_mut_ptr()` via `ptr_addr` → `raw_ptr`, severing reachability from `stack_buf` even after `0103`!)

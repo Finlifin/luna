@@ -1,7 +1,7 @@
 # Issue 0205: `std.ffi.CStr` / `CString` Safe Mutable `as_ptr` & `to_bytes_with_nul` Break NUL-Termination and Immutable `str` UTF-8 Invariants
 
 - **Severity**: Sev-1 (100%-safe FFI NUL-termination invariant violation & immutable `str` UTF-8 corruption)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Partial — `CStr.as_ptr`/`CString.as_ptr` gated behind `unsafe fn` and safe read-only `byte_at` added (`8c985efe`); remaining: `CStr.to_bytes`/`to_bytes_with_nul` and `CString.as_bytes` still return writable `Slice<u8>` until DR-0009 read-only slice views land. Originally: Open on `dev@ba924ba9` (`luna-s1-wave18`)
 - **Affected Subsystem**:
   - `library/std/ffi/c_str.fl:100-102` (`CStr.as_ptr(self) -> &self *u8`)
   - `library/std/ffi/c_str.fl:108-123` (`CStr.to_bytes`, `CStr.to_bytes_with_nul`, `CStr.to_str`)

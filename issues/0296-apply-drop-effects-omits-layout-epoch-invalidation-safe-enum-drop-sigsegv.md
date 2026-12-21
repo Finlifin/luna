@@ -1,7 +1,7 @@
 # Issue 0296: `apply_drop_effects` (`1a1c6701`) Omits `layout_epoch` Invalidation on `INDIRECT_WRITE` — Implicit `Drop` Overwriting `*Enum` Causes 100%-Safe `SIGSEGV` (`O0=139`, `O2=0`)
 
 - **Severity**: **Sev-0** (Second-order bypass of `1a1c6701` / `#0239`: 100%-safe enum discriminant confusion & NULL-pointer dereference `SIGSEGV` at `-O0` and `-O0`/`-O2` UB divergence `139` vs `0`)
-- **Status**: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121`, `--sysroot library-s1-astra3`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121`, `--sysroot library-s1-astra3`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:1969-2007` (`apply_drop_effects`, added in `1a1c6701`)
 

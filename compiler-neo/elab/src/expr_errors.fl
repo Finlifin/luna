@@ -8,7 +8,7 @@
 use closures.Propagation;
 use exprs.{Expressions, ty}
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, RawOp, pack2, pack_sub}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, RawOp, RawPatOp, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -30,13 +30,37 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.accepts_member(row, ty(t))
     }
 
+    fn error_target(*self, target: ?TypeRef) -> ?TypeRef {
+        var current = self.value_operand(target?)?;
+        for _ in 0usize..128usize {
+            return current while fc.pool.tag_of(current.core) != RawTermTag.effect_qualified;
+            let inner = TermId.from_raw(fc.pool.extra_word(current.core, 0usize)?)?;
+            current = self.value_operand(self.component(current, inner))?;
+        }
+        null
+    }
+
     fn accepts_member(*self, row: ?TypeRef, member: TypeRef) -> bool {
-        let target? = row else { return false; }
-        let result? = self.value_operand(target) else { return false; }
-        return false while fc.pool.tag_of(result.core) != RawTermTag.error_qualified;
-        for i in 2usize..fc.pool.extra_slice(result.core).len_usize() {
-            let candidate = TermId.from_raw(fc.pool.extra_word(result.core, i).unwrap()).unwrap();
-            return true while self.component(result, candidate) == member;
+        var current? = self.error_target(row) else { return false; }
+        for _ in 0usize..128usize {
+            fc.pool.tag_of(current.core) match {
+                .error_qualified => {
+                    for i in 2usize..fc.pool.extra_slice(current.core).len_usize() {
+                        let candidate =
+                            TermId.from_raw(fc.pool.extra_word(current.core, i).unwrap()).unwrap();
+                        return true while self.component(current, candidate) == member;
+                    }
+                    let raw? = fc.pool.extra_word(current.core, 0usize) else { return false; }
+                    let inner? = TermId.from_raw(raw) else { return false; }
+                    current = self.component(current, inner);
+                },
+                .deferred_error_result => {
+                    let raw? = fc.pool.extra_word(current.core, 1usize) else { return false; }
+                    let inner? = TermId.from_raw(raw) else { return false; }
+                    current = self.component(current, inner);
+                },
+                _ => return false,
+            }
         }
         false
     }
@@ -45,7 +69,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- Identical applications can be forwarded unchanged. To widen one
     -- into a concrete row we must cover every possible returned member.
     fn forwards_recipe(*self, target: ?TypeRef, recipe: TypeRef) -> !ElabErr bool {
-        var row = self.value_operand(target.ok_or(ElabErr.TypeMismatch)!).ok_or(ElabErr.InvalidType)!;
+        var row = self.error_target(target).ok_or(ElabErr.TypeMismatch)!;
         for _ in 0usize..128usize {
             fc.pool.tag_of(row.core) match {
                 .error_qualified => row = self.component(row, self.signature_term(row.core, 0usize)!),
@@ -141,7 +165,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- reachable alternative must supply the member. Keep this dual to
     -- cover_recipe, which checks all possible errors of a source.
     fn guarantees_member(*self, target: ?TypeRef, member: TypeRef) -> !ElabErr bool {
-        var row = self.value_operand(target.ok_or(ElabErr.TypeMismatch)!).ok_or(ElabErr.InvalidType)!;
+        var row = self.error_target(target).ok_or(ElabErr.TypeMismatch)!;
         for _ in 0usize..128usize {
             fc.pool.tag_of(row.core) match {
                 .error_qualified => row = self.component(row, self.signature_term(row.core, 0usize)!),
@@ -506,10 +530,67 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.error_propagate, value.raw_u32().as(u64), self.operand_type(row).unwrap())
     }
 
-    fn constructor(*self, n: HirNode, t: TypeRef, name: SymId, args: ?HirNode) -> !ElabErr ExprId {
-        let target = self.value_operand(t).ok_or(ElabErr.InvalidType)!;
-        let (id, index, entry, _) = self.variant(target, name)! {
+    fn const_unsigned_expr(*self, id: ExprId) -> ?u128 {
+        let body = self.unit.*.body.body;
+        let idx = id.index();
+        let op = body.ops_slice().get(idx)?;
+        let data = body.data_slice().get(idx)?;
+        if op == RawOp.lit_u64 {
+            return data.as(u128);
+        }
+        return null while op != RawOp.lit_term;
+        let term = TermId.from_raw(data.as(u32))?;
+        if fc.pool.tag_of(term) == RawTermTag.val_bitvec {
+            let width = fc.pool.extra_word(term, 0usize)?;
+            return null while width == 0u32 or width > 128u32;
+            let limbs = (width.as(usize) + 31usize) / 32usize;
+            var raw = 0u128;
+            for i in 0usize..limbs {
+                raw += fc.pool.extra_word(term, 1usize + i)?.as(u128).wrapping_shl(i.as(u32) * 32u32);
+            }
+            return raw;
+        }
+        let n = flat_numbers.read(fc.pool, term)?;
+        return null while n.negative;
+        n.magnitude
+    }
+
+    fn constructor(
+        *self,
+        n: HirNode,
+        t: TypeRef,
+        name: SymId,
+        args: ?HirNode,
+        .target: ?HirNodeId = null,
+    ) -> !ElabErr ExprId {
+        let receiver = self.value_operand(t).ok_or(ElabErr.InvalidType)!;
+        let (id, index, entry, _) = self.variant(receiver, name, .target = target)! {
             .InvalidPattern => {
+                if target.is_none() {
+                    if self.nominal(receiver.core) is decl? do {
+                        if self.input.*.for_decl(decl) is file? do {
+                            if file.owner(decl) is owner? do {
+                                if owner.item_tag == .enum_def {
+                                    let single = [name];
+                                    let found =
+                                        infra_headers
+                                            .resolve_variant_path(file, owner.node, single.as_slice())!;
+                                    if found is matched? do {
+                                        if matched is .group(_) do {
+                                            return error self
+                                                .reject(
+                                                    .InvalidExpression,
+                                                    luna_base.diag_codes.E2202,
+                                                    "cannot construct an enum variant group as a value",
+                                                    .hint = "select a leaf variant inside this group",
+                                                );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let _ = self.missing_member(self.site.*, t, name, "variant");
 
                 return error ElabErr.InvalidPattern;
@@ -531,6 +612,12 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 values.push(null);
             }
 
+            let encoding_repr: ?luna_pool.EnumRepr = fc.metadata(id) match {
+                m! => m.encoding,
+                error _ => null,
+            }
+            let encoding_leaf = infra_headers.variant_encoding_leaf(fc, id, index.as(usize));
+
             for i in 0usize..count {
                 var source = self.child(call, i + 1usize)!;
                 var at = i;
@@ -542,10 +629,61 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
 
                 return error ElabErr.InvalidCall while values.get(at).unwrap().is_some();
-                let kind = self.payload_field(target, id, entry.ref, at)!;
+                let kind = self.payload_field(receiver, id, entry.ref, at)!;
                 var value = self.check(source, kind)!;
+                var materialized = false;
 
-                if entry.named {
+                if count == 1usize {
+                    if encoding_leaf is (leaf, width)? do {
+                        if leaf.is_range or leaf.captures == 0u128 {
+                            if self.const_unsigned_expr(value) is raw? do {
+                                return error ElabErr.InvalidCall while not leaf.accepts(raw);
+                            } else if encoding_repr is repr? do {
+                                let max_val = if width == 128u32 {
+                                    u128.MAX
+                                } else {
+                                    1u128.wrapping_shl(width) - 1u128
+                                }
+                                let full_domain =
+                                    (leaf.is_range and leaf.range_lo == 0u128 and leaf.range_hi == max_val)
+                                        or (not leaf.is_range and leaf.mask == 0u128);
+                                if not full_domain {
+                                    let once = self.materialize(n, value)!;
+                                    steps.push(once.binding);
+                                    value = once.value;
+                                    materialized = true;
+                                    let domain = self.bit_domain(repr.width);
+                                    let bits = if domain.core == repr.base {
+                                        value
+                                    } else {
+                                        self.emit(n, RawOp.take_view, value.raw_u32().as(u64), domain)
+                                    }
+                                    let accepted =
+                                        self
+                                            .encoding_matches(
+                                                n,
+                                                repr,
+                                                bits,
+                                                index.as(usize),
+                                                index.as(usize) + 1usize,
+                                            )!;
+                                    let role = luna_body_ir.PredicateRole.assumption.code();
+                                    let guard =
+                                        self
+                                            .emit(
+                                                n,
+                                                RawOp.predicate_op,
+                                                luna_body_ir.pack_sub(role, accepted.raw_u32()),
+                                                ty(TermId.ty_void),
+                                            );
+                                    steps.push(guard);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if entry.named and not materialized {
                     value = self.materialize(n, value)!.append(steps.ref);
                 }
 
@@ -600,7 +738,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             required = self.returns.*;
         }
 
-        let result? = required else { return error ElabErr.TypeMismatch; }
+        let result? = self.error_target(required) else { return error ElabErr.TypeMismatch; }
 
         -- A constructed error and a propagated label require the same
         -- membership proof. An open recipe alone cannot grant a label.
@@ -619,7 +757,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return self.error_head(self.child(n, 0usize)!, row);
         }
         return null while kind != .projection;
-        let path = self.child(n, 0usize)!;
+        var segs = Vec<SymId>.new();
+        let path? = self.pattern_variant_path(id, segs.ref)! else { return null; }
         let owner = self.node(path);
         let .pattern(head) = owner.element else { return error ElabErr.InvalidPattern; }
         if self.input.hir.*.pat_tag(head) == .binding {
@@ -734,7 +873,274 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         error ElabErr.BudgetExhausted
     }
 
-    fn error_handler(*self, n: HirNode) -> !ElabErr ExprId {
+    fn expr_may_produce_error(*self, id: HirNodeId, depth: u32) -> bool {
+        return false while depth >= 8u32;
+        let node = self.node(id);
+        let .expr(e) = node.element else { return false; }
+        let tag? = self.input.hir.*.expr_tag(e) else { return false; }
+        tag match {
+            .error_new => true,
+            .block_expr or .unsafe_block => {
+                return false while node.flags != 0u16 or node.children.is_empty();
+                let tail? = self.input.hir.*.child(id, node.children.len_usize() - 1usize) else {
+                    return false;
+                }
+                self.expr_may_produce_error(tail, depth + 1u32)
+            },
+            .if_expr => {
+                for i in 1usize..node.children.len_usize() {
+                    let arm? = self.input.hir.*.child(id, i) else { continue; }
+                    return true while self.expr_may_produce_error(arm, depth + 1u32);
+                }
+                false
+            },
+            .match_expr => {
+                for i in 1usize..node.children.len_usize() {
+                    let arm_id? = self.input.hir.*.child(id, i) else { continue; }
+                    let arm = self.node(arm_id);
+                    continue while arm.children.len_usize() < 2usize;
+                    let body? = self.input.hir.*.child(arm_id, 1usize) else { continue; }
+                    return true while self.expr_may_produce_error(body, depth + 1u32);
+                }
+                false
+            },
+            .when_expr => {
+                for i in 0usize..node.children.len_usize() {
+                    let arm_id? = self.input.hir.*.child(id, i) else { continue; }
+                    let arm = self.node(arm_id);
+                    continue while arm.children.is_empty();
+                    let body? = self.input.hir.*.child(arm_id, arm.children.len_usize() - 1usize) else {
+                        continue;
+                    }
+                    return true while self.expr_may_produce_error(body, depth + 1u32);
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
+    fn error_handler_target(*self, target: ?TypeRef, out: TypeRef) -> ?TypeRef {
+        let candidate = self.error_target(target)?;
+        return null while not (fc.pool.tag_of(candidate.core)
+            matches .error_qualified or .deferred_error_result);
+        var inner = candidate;
+        for _ in 0usize..128usize {
+            let tag = fc.pool.tag_of(inner.core);
+            if tag == RawTermTag.error_qualified {
+                let raw = fc.pool.extra_word(inner.core, 0usize)?;
+                inner = self.component(inner, TermId.from_raw(raw)?);
+            } else if tag == RawTermTag.deferred_error_result {
+                let raw = fc.pool.extra_word(inner.core, 1usize)?;
+                inner = self.component(inner, TermId.from_raw(raw)?);
+            } else {
+                break;
+            }
+        }
+        let expected_ok = self.value_operand(inner)?;
+        let actual_ok = self.value_operand(out)?;
+        return candidate while expected_ok == actual_ok or actual_ok.core == TermId.ty_noreturn;
+        null
+    }
+
+    fn error_handler_returning_error(
+        *self,
+        n: HirNode,
+        value: ExprId,
+        source: TypeRef,
+        row: TypeRef,
+        out: TypeRef,
+        result_ty: TypeRef,
+        before: ?HirNodeId,
+        post: ?HirNodeId,
+        indices: Slice<HirNodeId>,
+    ) -> !ElabErr ExprId {
+        var bindings = Vec<?patterns.Alternatives>.new();
+        for _ in 0usize..indices.len() {
+            bindings.push(null);
+        }
+        var exports = Vec<LocalIdx>.new();
+        var steps = Vec<ExprId>.new();
+        var scrutinee = value;
+        if before is pre_id? do {
+            let pre_slot =
+                self.declare(SymId.empty, self.value_type(value), false, self.phase() == .comptime_phase)!;
+            let _ = self.unit.*.slots.pop();
+            steps
+                .push(
+                    self
+                        .emit(
+                            n,
+                            RawOp.let_op,
+                            pack2(pre_slot.raw_u32(), value.raw_u32()),
+                            ty(TermId.ty_void),
+                        ),
+                );
+            let pre_scrut = self.emit(n, RawOp.local, pre_slot.raw_u32().as(u64), self.value_type(value));
+            scrutinee = self.emit(n, RawOp.local, pre_slot.raw_u32().as(u64), self.value_type(value));
+
+            let pre_mark = self.unit.*.slots.len();
+            let pre_arm = self.node(pre_id);
+            var pre_domains = PatternDomains {}
+            let pre_pat = self.pattern(self.child(pre_arm, 0usize)!, source, pre_domains.ref)!;
+            let pre_raw = self.check(self.child(pre_arm, 1usize)!, null)!;
+            self.unit.*.slots.truncate(pre_mark);
+            let pre_ty = self.value_type(pre_raw);
+            let pre_body = if pre_ty.core matches .ty_void or .ty_noreturn {
+                pre_raw
+            } else {
+                let unit = self.emit(pre_arm, RawOp.unit, 0u64, ty(TermId.ty_void));
+                self.finish_steps(pre_arm, [pre_raw].as_slice(), unit)!
+            }
+            let skip_pat = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = pre_arm.span);
+            let skip_body = self.emit(pre_arm, RawOp.unit, 0u64, ty(TermId.ty_void));
+            let pre_arms =
+                [
+                    MatchArm { pattern: pre_pat, body: pre_body },
+                    MatchArm { pattern: skip_pat, body: skip_body },
+                ];
+            let pre_match =
+                self
+                    .finish_match(
+                        pre_arm,
+                        pre_scrut,
+                        pre_arms.as_slice(),
+                        pre_domains.variants.as_slice(),
+                        ty(TermId.ty_void),
+                        false,
+                        .contract_shape = row,
+                        .error_domains = pre_domains.errors.view(),
+                    )!;
+            steps.push(pre_match);
+        }
+
+        var domains = PatternDomains {}
+        var arms = Vec<MatchArm>.new();
+
+        -- Arm 0: wrap the unwrapped success payload into the target error result.
+        let ok_slot = self.declare(SymId.empty, out, false, self.phase() == .comptime_phase)!;
+        let _ = self.unit.*.slots.pop();
+        let ok_wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+        let ok_bind = self.unit.*.body.bind_pattern(ok_slot, ok_wild, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let ok_pat = self.result_pattern(n, row.core, ok_bind, u32.MAX, domains.ref);
+        let ok_read = self.emit(n, RawOp.local, ok_slot.raw_u32().as(u64), out);
+        let ok_body = self.coerce(n, ok_read, result_ty)!;
+        arms.push(MatchArm { pattern: ok_pat, body: ok_body });
+
+        let count = fc.pool.extra_slice(row.core).len_usize();
+        for i in 2usize..count {
+            let error_type = self.signature_term(row.core, i)!;
+            let member = self.component(row, error_type);
+            let mark = self.unit.*.slots.len();
+            var member_domains = PatternDomains {}
+            var member_branches = Vec<MatchArm>.new();
+
+            let selected = ErrorCase { row: row, key: error_type }
+            for j in 0usize..indices.len() {
+                let arm = self.node(indices[j].*);
+                let root = self.child(arm, 0usize)!;
+                continue while not self.accepts_pattern(root, selected, 0u32)!;
+                let p = if bindings.get(j).unwrap() is range? do {
+                    for k in range.start..range.end {
+                        self.unit.*.slots.push(exports.get(k).unwrap());
+                    }
+                    self.shared_handler_pattern(root, selected, member_domains.ref, mark)!
+                } else {
+                    let checked = self.pattern(root, member, member_domains.ref, .selected = selected)!;
+                    let start = exports.len();
+                    for k in mark..self.unit.*.slots.len() {
+                        exports.push(self.unit.*.slots.get(k).unwrap());
+                    }
+                    bindings[j].* = patterns.Alternatives { start: start, end: exports.len() }
+                    checked
+                }
+                let body = self.check(self.child(arm, 1usize)!, result_ty)!;
+                member_branches.push(MatchArm { pattern: p, body: body });
+                let wrapped = self.result_pattern(arm, row.core, p, error_type.raw_u32(), domains.ref);
+                arms.push(MatchArm { pattern: wrapped, body: body });
+                self.unit.*.slots.truncate(mark);
+            }
+
+            for vi in 0usize..member_domains.variants.len() {
+                let vd = member_domains.variants.get(vi).unwrap();
+                var seen = false;
+                for ei in 0usize..domains.variants.len() {
+                    if domains.variants.get(ei).unwrap().decl == vd.decl {
+                        seen = true;
+                        break;
+                    }
+                }
+                if not seen {
+                    domains.variants.push(vd);
+                }
+            }
+
+            var total = false;
+            if not member_branches.is_empty() {
+                let plan = self
+                    .unit
+                    .*
+                    .body
+                    .compile_match(
+                        member,
+                        member_branches.as_slice(),
+                        .domains = member_domains.variants.as_slice(),
+                        .error_domains = member_domains.errors.view(),
+                    )! {
+                    _ => return error ElabErr.InvalidPattern,
+                }
+                total = self.unit.*.body.body.plan_of(plan).unwrap().is_exhaustive;
+            }
+
+            continue while total or post.is_some();
+            if not self.accepts_member(self.returns.*, member) {
+                return error ElabErr.NotExhaustive while self.accepts_member(source, member);
+                let pending = self.deferred_tail(source).unwrap_or(source);
+                self.accepts_row(self.returns.*, pending)!;
+            }
+            let ret_target? = self.error_target(self.returns.*) else { return error ElabErr.NotExhaustive; }
+            let err_slot = self.declare(SymId.empty, member, false, self.phase() == .comptime_phase)!;
+            let _ = self.unit.*.slots.pop();
+            let err_wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+            let err_bind = self.unit.*.body.bind_pattern(err_slot, err_wild, .span = n.span)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+            let err_pat = self.result_pattern(n, row.core, err_bind, error_type.raw_u32(), domains.ref);
+            let err_read = self.emit(n, RawOp.local, err_slot.raw_u32().as(u64), member);
+            let wrapped_err =
+                self.emit(n, RawOp.error_convert, pack_sub(1u8, err_read.raw_u32()), ret_target);
+            let ret_expr =
+                self.emit(n, RawOp.return_op, wrapped_err.raw_u32().as(u64), ty(TermId.ty_noreturn));
+            arms.push(MatchArm { pattern: err_pat, body: ret_expr });
+        }
+
+        if post is post_id? do {
+            let post_mark = self.unit.*.slots.len();
+            let post_arm = self.node(post_id);
+            let post_pat = self.pattern(self.child(post_arm, 0usize)!, source, domains.ref)!;
+            let post_body = self.check(self.child(post_arm, 1usize)!, result_ty)!;
+            self.unit.*.slots.truncate(post_mark);
+            arms.push(MatchArm { pattern: post_pat, body: post_body });
+        }
+
+        let matched =
+            self
+                .finish_match(
+                    n,
+                    scrutinee,
+                    arms.as_slice(),
+                    domains.variants.as_slice(),
+                    result_ty,
+                    false,
+                    .contract_shape = row,
+                    .error_domains = domains.errors.view(),
+                )!;
+        self.finish_steps(n, steps.as_slice(), matched)
+    }
+
+    fn error_handler(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         -- A directly handled operation has a singleton effect row, even
         -- when the enclosing function does not declare that operation.
         let value = self.handled_computation(self.child(n, 0usize)!)!;
@@ -751,12 +1157,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 );
         }
 
-        return error self
-            .reject(
-                .InvalidType,
-                luna_base.diag_codes.E6002,
-                "an error handler requires an error-qualified value",
-            ) while fc.pool.tag_of(row.core) != RawTermTag.error_qualified;
+        -- An error row simplified to empty (`![] T == T`, e.g. under
+        -- `DecideAllocErr(DefaultAllocator.default)`) has no error payload;
+        -- pass the evaluated value straight through.
+        return value while fc.pool.tag_of(row.core) != RawTermTag.error_qualified;
         let out = self.operand_type(row).unwrap();
         let end = n.children.len_usize();
         var before: ?HirNodeId = null;
@@ -781,6 +1185,41 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             indices.push(arm_id);
             bindings.push(null);
+        }
+
+        var produces_error = false;
+        for i in 0usize..indices.len() {
+            let arm = self.node(indices.get(i).unwrap());
+            if self.expr_may_produce_error(self.child(arm, 1usize)!, 0u32) {
+                produces_error = true;
+                break;
+            }
+        }
+        if not produces_error {
+            if post is post_id? do {
+                let arm = self.node(post_id);
+                produces_error = self.expr_may_produce_error(self.child(arm, 1usize)!, 0u32);
+            }
+        }
+        if produces_error {
+            var target = self.error_handler_target(want, out);
+            if target.is_none() {
+                target = self.error_handler_target(self.returns.*, out);
+            }
+            if target is result_ty? do {
+                return self
+                    .error_handler_returning_error(
+                        n,
+                        value,
+                        source,
+                        row,
+                        out,
+                        result_ty,
+                        before,
+                        post,
+                        indices.as_slice(),
+                    );
+            }
         }
 
         var packet = Vec<BodyOperand>.new();
@@ -1336,6 +1775,107 @@ test deferred_handlers_check_every_possible_member {
         .panic
         .assert(
             expr_tests.program(some.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test stacked_effects_and_errors_allow_propagation_and_all_operations {
+    var code = 0u16;
+    let source =
+        "enum CsvErr { Bad } "
+        "inline effect on_row(x: u32); "
+        "inline effect on_field(x: u32); "
+        "fn step() -> !CsvErr u32 { 1u32 } "
+        "fn stream() -> #on_row #on_field !CsvErr void { let v = step()!; on_row(v)#; on_field(v)#; }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_propagate));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.effect_request));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.effect_computation));
+}
+
+test error_handler_passes_through_collapsed_empty_error_row {
+    var code = 0u16;
+    let source =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "static def: u32 = 0u32; "
+        "struct Key where quote t: lift Type.vars.Any {} "
+        "pure comptime fn decide(quote t: lift Type.vars.Any) -> Group<Type> { "
+        "if Key<t> == Key<def.ref> { [] } else { [] } } "
+        "fn push() -> !decide(t) u32 where quote t: lift *u32 { 42u32 } "
+        "fn run() -> u32 { push<def.ref>()! { _ => 0u32 } }";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.error_elim));
+}
+
+test error_handler_arm_maps_error_into_deferred_and_concrete_return_rows {
+    var code = 0u16;
+    let common =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "enum AllocErr { OutOfMemory } "
+        "enum CsvErr { BadRow } "
+        "enum DeserializeErr { InvalidFormat } "
+        "impl CsvErr { fn to_deserialize(self) -> DeserializeErr { DeserializeErr.InvalidFormat } } "
+        "pure comptime fn decide(quote t: lift Type.vars.Any) -> Group<Type> { "
+        "    if true { [] } else { [AllocErr] } "
+        "} "
+        "fn parse_csv() -> !CsvErr u32 { 1u32 } ";
+
+    -- Positive: arm returns `error e.to_deserialize()` into `!decide(t) !DeserializeErr u32`.
+    let deferred =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> !decide(t) !DeserializeErr u32 where quote t: lift *u32 {{ "
+                "parse_csv()! {{ e => error e.to_deserialize(), }} }}",
+                common,
+            );
+    let deferred_body = expr_tests.program(deferred.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("deferred error-mapping failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(deferred_body.ref, RawOp.error_convert));
+    std.panic.assert(expr_tests.contains(deferred_body.ref, RawOp.match_op));
+
+    -- Positive: concrete return row and partial handling propagating sibling errors.
+    let partial =
+        std
+            .fmt
+            .format(
+                "{}enum IoErr {{ Eof }} "
+                "fn read_csv() -> ![CsvErr, IoErr] u32 {{ 1u32 }} "
+                "fn run() -> ![DeserializeErr, IoErr] u32 {{ "
+                "read_csv()! {{ CsvErr.BadRow => error DeserializeErr.InvalidFormat, }} }}",
+                common,
+            );
+    let partial_body = expr_tests.program(partial.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("partial error-mapping failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(partial_body.ref, RawOp.return_op));
+    std.panic.assert(expr_tests.contains(partial_body.ref, RawOp.match_op));
+
+    -- Negative: mapped error type not in target row must still be rejected.
+    let wrong_err =
+        std
+            .fmt
+            .format(
+                "{}enum OtherErr {{ Nope }} "
+                "fn run() -> !decide(t) !DeserializeErr u32 where quote t: lift *u32 {{ "
+                "parse_csv()! {{ _ => error OtherErr.Nope, }} }}",
+                common,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(wrong_err.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Negative: mapping to `error` inside a non-error return context must be rejected.
+    let non_err_ctx =
+        std.fmt.format("{}fn run() -> u32 {{ parse_csv()! {{ e => error e.to_deserialize(), }} }}", common);
+    std
+        .panic
+        .assert(
+            expr_tests.program(non_err_ctx.as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
 }

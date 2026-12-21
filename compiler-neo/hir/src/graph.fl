@@ -136,8 +136,10 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
             )
     }
 
+    ^attrs.compilation.inline_always
     pub fn element(*self, id: HirNodeId) -> ?HirElement = self.nodes.col_get(.element, id.index());
 
+    ^attrs.compilation.inline_always
     pub fn node(*self, id: HirNodeId) -> ?HirNode {
         let link = self.nodes.get(id.index())?;
         var view: ?HirTakeView = null;
@@ -162,6 +164,7 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
         }
     }
 
+    ^attrs.compilation.inline_always
     pub fn owner(*self, id: HirItemId) -> ?HirOwnerRecord = self.owners.get(id.index());
 
     pub fn pat_count(*self) -> usize = self.pats.len();
@@ -176,6 +179,7 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
         self.edge(self.nodes.col_get(.children, id.index())?, index)
     }
 
+    ^attrs.compilation.inline_always
     pub fn edge(*self, range: ExtraSlice, index: usize) -> ?HirNodeId {
         return null while index >= range.len_usize();
         HirNodeId.new(self.extra.get(range.start_usize() + index)?.as(usize))

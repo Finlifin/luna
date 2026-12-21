@@ -886,22 +886,36 @@ fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<(), FlimgError> {
     Ok(())
 }
 
-// ── Safe Read-Only `libc::mmap` Region ──────────────────────────────────────
+// ── Safe Read-Only `libc::mmap` / Small-Image Heap Region ───────────────────
 
-struct MmapRegion {
-    ptr: *mut libc::c_void,
-    len: usize,
+/// `.flimg` files smaller than `16 KiB` are loaded into a 64-byte-aligned heap buffer instead of
+/// pinning a persistent `MAP_PRIVATE` file VMA per tiny package image.
+const SMALL_FLIMG_HEAP_THRESHOLD: usize = 16 * 1024;
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Align64Block([u8; 64]);
+
+enum MmapRegion {
+    Mmap {
+        ptr: *mut libc::c_void,
+        len: usize,
+    },
+    Heap {
+        blocks: Box<[Align64Block]>,
+        len: usize,
+    },
 }
 
-// SAFETY: `MmapRegion` maps an immutable read-only (`PROT_READ | MAP_PRIVATE`) file whose
-// inode is published via atomic rename and never mutated or truncated in place.
+// SAFETY: `MmapRegion` holds either an immutable read-only (`PROT_READ | MAP_PRIVATE`) file whose
+// inode is published via atomic rename and never mutated in place, or an owned immutable heap copy.
 unsafe impl Send for MmapRegion {}
 
 unsafe impl Sync for MmapRegion {}
 
 impl MmapRegion {
     fn map_readonly(path: &Path) -> Result<Self, FlimgError> {
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let meta = file.metadata()?;
         let len = meta.len() as usize;
         if len < FLIMG_PAGE_SIZE {
@@ -910,7 +924,16 @@ impl MmapRegion {
                 expected_min: FLIMG_PAGE_SIZE,
             });
         }
-        // SAFETY: Valid open fd, `len >= 4096`, `PROT_READ | MAP_PRIVATE`, offset 0.
+        if len < SMALL_FLIMG_HEAP_THRESHOLD {
+            let block_count = len.div_ceil(64);
+            let mut blocks = vec![Align64Block([0u8; 64]); block_count].into_boxed_slice();
+            // SAFETY: `blocks` holds `block_count * 64 >= len` contiguous initialized bytes.
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<u8>(), len) };
+            std::io::Read::read_exact(&mut file, dst)?;
+            return Ok(Self::Heap { blocks, len });
+        }
+        // SAFETY: Valid open fd, `len >= 16 KiB`, `PROT_READ | MAP_PRIVATE`, offset 0.
         let ptr = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -924,22 +947,45 @@ impl MmapRegion {
         if ptr == libc::MAP_FAILED {
             return Err(FlimgError::MmapFailed(std::io::Error::last_os_error()));
         }
-        Ok(Self { ptr, len })
+        Ok(Self::Mmap { ptr, len })
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Mmap { len, .. } | Self::Heap { len, .. } => *len,
+        }
+    }
+
+    #[inline(always)]
+    fn is_mmap(&self) -> bool {
+        matches!(self, Self::Mmap { .. })
     }
 
     #[inline(always)]
     fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `ptr` is valid for `len` bytes until `Drop`.
-        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+        match self {
+            // SAFETY: `ptr` is valid for `len` bytes until `Drop`.
+            Self::Mmap { ptr, len } => unsafe {
+                std::slice::from_raw_parts((*ptr) as *const u8, *len)
+            },
+            // SAFETY: `blocks` holds `>= len` contiguous initialized bytes.
+            Self::Heap { blocks, len } => unsafe {
+                std::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), *len)
+            },
+        }
     }
 }
 
 impl Drop for MmapRegion {
     fn drop(&mut self) {
-        if !self.ptr.is_null() && self.ptr != libc::MAP_FAILED {
+        if let Self::Mmap { ptr, len } = *self
+            && !ptr.is_null()
+            && ptr != libc::MAP_FAILED
+        {
             // SAFETY: Matches `libc::mmap` call in `map_readonly`.
             unsafe {
-                libc::munmap(self.ptr, self.len);
+                libc::munmap(ptr, len);
             }
         }
     }
@@ -965,7 +1011,8 @@ pub struct MappedFlimg {
 impl fmt::Debug for MappedFlimg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MappedFlimg")
-            .field("file_len", &self.mmap.len)
+            .field("file_len", &self.mmap.len())
+            .field("uses_mmap", &self.mmap.is_mmap())
             .field("package_identity", &self.header.package_identity)
             .field("chunk_count", &self.header.chunk_count)
             .field("verified_chunks", &self.verified_chunk_count())
@@ -1103,7 +1150,12 @@ impl MappedFlimg {
 
     #[inline]
     pub fn file_len(&self) -> usize {
-        self.mmap.len
+        self.mmap.len()
+    }
+
+    #[inline]
+    pub fn uses_mmap(&self) -> bool {
+        self.mmap.is_mmap()
     }
 
     #[inline]
@@ -1563,3 +1615,40 @@ const _: () = {
     assert!(std::mem::size_of::<ImplSlotPod>() == 40);
     assert!(std::mem::size_of::<BodySlicePod>() == 24);
 };
+
+#[cfg(test)]
+mod vma_tests {
+    use super::*;
+
+    #[test]
+    fn small_flimg_uses_aligned_heap_and_large_uses_mmap() {
+        let pid = std::process::id();
+        let small_path = std::env::temp_dir().join(format!("luna_small_flimg_vma_{pid}.bin"));
+        let large_path = std::env::temp_dir().join(format!("luna_large_flimg_vma_{pid}.bin"));
+
+        let small_bytes: Vec<u8> = (0..(FLIMG_PAGE_SIZE * 2))
+            .map(|i| (i & 0xFF) as u8)
+            .collect();
+        let large_bytes: Vec<u8> = (0..SMALL_FLIMG_HEAP_THRESHOLD)
+            .map(|i| ((i.wrapping_mul(3)) & 0xFF) as u8)
+            .collect();
+        fs::write(&small_path, &small_bytes).unwrap();
+        fs::write(&large_path, &large_bytes).unwrap();
+
+        let small_reg = MmapRegion::map_readonly(&small_path).unwrap();
+        assert!(!small_reg.is_mmap(), "< 16 KiB image must use heap backing");
+        assert_eq!(small_reg.len(), small_bytes.len());
+        assert_eq!(small_reg.as_bytes().as_ptr() as usize % 64, 0);
+        assert_eq!(small_reg.as_bytes(), small_bytes.as_slice());
+
+        let large_reg = MmapRegion::map_readonly(&large_path).unwrap();
+        assert!(large_reg.is_mmap(), ">= 16 KiB image must use mmap backing");
+        assert_eq!(large_reg.len(), large_bytes.len());
+        assert_eq!(large_reg.as_bytes(), large_bytes.as_slice());
+
+        drop(small_reg);
+        drop(large_reg);
+        let _ = fs::remove_file(&small_path);
+        let _ = fs::remove_file(&large_path);
+    }
+}

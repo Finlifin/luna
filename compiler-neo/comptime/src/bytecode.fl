@@ -56,8 +56,8 @@ fn word(bits: u32) -> BcInst =
 
 fn raw(w: BcInst) -> u32 = (w.op'bitvec ++ w.mode'bitvec ++ w.payload'bitvec).as(u32);
 
-fn create(owner: DeclId) -> ComptimeBc<> {
-    ComptimeBc<> {
+fn create(owner: DeclId) -> ComptimeBc {
+    ComptimeBc {
         owner: owner,
         num_regs: 0u8,
         spill_slots: 0u16,
@@ -67,7 +67,7 @@ fn create(owner: DeclId) -> ComptimeBc<> {
     }
 }
 
-fn emit(bc: *ComptimeBc<>, op: Inst, tail: Slice<u32>) -> !ComptimeErr void {
+fn emit(bc: *ComptimeBc, op: Inst, tail: Slice<u32>) -> !ComptimeErr void {
     return error ComptimeErr.InvalidBody while op.dst >= 4194304u32
         or bc.code.len() + tail.len() + 5usize >= u32.MAX.as(usize);
     bc.code.push(BcInst { op: op.op, mode: 0u2, payload: op.dst.as(u22) });
@@ -80,7 +80,7 @@ fn emit(bc: *ComptimeBc<>, op: Inst, tail: Slice<u32>) -> !ComptimeErr void {
     }
 }
 
-fn take(bc: *ComptimeBc<>, pc: *usize) -> !ComptimeErr u32 {
+fn take(bc: *ComptimeBc, pc: *usize) -> !ComptimeErr u32 {
     let value? = bc.code.get(pc.*) else { return error ComptimeErr.InvalidBody; }
     pc.* += 1usize;
     raw(value)

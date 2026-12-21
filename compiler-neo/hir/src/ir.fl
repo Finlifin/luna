@@ -56,17 +56,17 @@ derive Clone, Copy, Eq, Ord, Hash, Debug for HirPatId;
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirItemId;
 
-impl Send for HirExprId {}
+unsafe impl Send for HirExprId {}
 
-impl Sync for HirExprId {}
+unsafe impl Sync for HirExprId {}
 
-impl Send for HirPatId {}
+unsafe impl Send for HirPatId {}
 
-impl Sync for HirPatId {}
+unsafe impl Sync for HirPatId {}
 
-impl Send for HirItemId {}
+unsafe impl Send for HirItemId {}
 
-impl Sync for HirItemId {}
+unsafe impl Sync for HirItemId {}
 
 impl HirExprId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
@@ -356,7 +356,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    impl use @graph.node_access;
+    impl use graph.node_access;
 
     pub pkg: PackageId,
     pub file: FileId,
@@ -367,6 +367,7 @@ where
     -- cold column for line-sensitive call metadata, including CRLF.
     source_name: ?SymId = null,
     generated_at: ?Tuple<SymId, u32> = null,
+    pub strategy_pkg: ?PackageId = null,
     line_starts: Vec<u32, .A = A, .allocator = allocator>,
 
     -- Candidate spellings are cold metadata for unresolved references.
@@ -423,7 +424,7 @@ where
         }
     }
 
-    pub fn closest_name(*self, node: HirNodeId, pool: *luna_base.StringPool<>) -> ?SymId {
+    pub fn closest_name(*self, node: HirNodeId, pool: *luna_base.StringPool) -> ?SymId {
         let name = self.node(node)?.name?;
         let query = pool.get(name)?;
         var scope = self.module.*;

@@ -1,0 +1,522 @@
+{-
+    `luna_mach_ir.ra_verify` — Independent linear-time `regalloc2`-style
+    symbolic-execution post-RA verifier. Treats every VReg as an unforgeable
+    symbolic token and checks all uses, fixed/early/tied constraints, clobbers,
+    allocator edits, and CFG block-parameter edge transitions.
+-}
+use errors.VerifyAllocErr;
+use ids.{MachBlockId, PReg, PhysLoc, VReg}
+use ir.{EditMove, MachFunc, OperandRole, RegTargetConfig}
+use std.mem.Allocator;
+use std.prelude.*;
+
+-- Height-2 abstract lattice per physical location:
+-- unvisited -> holds(VReg) / remat_const(u32) / callee_saved_init(u8) -> unknown.
+enum SymVal {
+    unvisited,
+    holds(VReg),
+    remat_const(u32),
+    callee_saved_init(u8),
+    unknown,
+}
+
+derive Clone, Copy, Eq, Debug for SymVal;
+
+impl SymVal {
+    pure fn meet(self, incoming: Self) -> Self {
+        self match {
+            .unvisited => incoming,
+            .unknown => .unknown,
+            .holds(a) => {
+                incoming match {
+                    .unvisited => .holds(a),
+                    .holds(b) if a == b => .holds(a),
+                    _ => .unknown,
+                }
+            },
+            .remat_const(a) => {
+                incoming match {
+                    .unvisited => .remat_const(a),
+                    .remat_const(b) if a == b => .remat_const(a),
+                    _ => .unknown,
+                }
+            },
+            .callee_saved_init(a) => {
+                incoming match {
+                    .unvisited => .callee_saved_init(a),
+                    .callee_saved_init(b) if a == b => .callee_saved_init(a),
+                    _ => .unknown,
+                }
+            },
+        }
+    }
+}
+
+fn loc_index(loc: PhysLoc, slot_count: usize) -> ?usize {
+    loc match {
+        .reg { preg, pad: _ } => {
+            let p = PReg.from_raw(preg.as(u8))?;
+            p.flat_index()
+        },
+        .stack { slot } => {
+            let s = slot.as(usize);
+            return null while s >= slot_count;
+            PReg.FLAT_COUNT + s
+        },
+        .remat { const_id: _ } => null,
+    }
+}
+
+fn apply_edit(state: *Vec<SymVal>, ed: EditMove, slot_count: usize) {
+    let dst_i? = loc_index(ed.dst, slot_count) else { return; }
+    ed.src match {
+        .remat { const_id } => {
+            -- Rematerialization overwrites `dst` with an unforgeable constant token.
+            state.set(dst_i, .remat_const(const_id.as(u32)));
+            return;
+        },
+        _ => {},
+    }
+    let src_i? = loc_index(ed.src, slot_count) else {
+        state.set(dst_i, .unknown);
+        return;
+    }
+    let val = state.get(src_i).unwrap();
+    state.set(dst_i, val);
+}
+
+fn apply_edits_at(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    state: *Vec<SymVal>,
+    block: MachBlockId,
+    pos: u32,
+    before_inst: bool,
+    slot_count: usize,
+) where A :- Allocator, quote alloc: lift *A {
+    for i in 0usize..func.edits.len() {
+        let ed = func.edits.get(i).unwrap();
+        if ed.block == block and ed.pos_in_block == pos and ed.before_inst == before_inst {
+            apply_edit(state, ed, slot_count);
+        }
+    }
+}
+
+-- Independent linear-time symbolic verifier for any Tier A / Tier B / Tier C allocation.
+-- When `.check_callee_saved = true` (or when explicit `.callee_save` slots exist in the frame),
+-- also verifies that every callee-saved PReg holds its entry value at every return block.
+pub fn verify_allocation(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+    .check_callee_saved: bool = false,
+) -> !VerifyAllocErr void where A :- Allocator, quote alloc: lift *A {
+    let n_blocks = func.block_count();
+    return while n_blocks == 0usize;
+
+    let slot_count = func.spill_slot_count();
+    let total_locs = PReg.FLAT_COUNT + slot_count;
+
+    var has_explicit_callee_save = false;
+    for si in 0usize..slot_count {
+        if func.spill_slots.get(si).unwrap().kind == .callee_save {
+            has_explicit_callee_save = true;
+            break;
+        }
+    }
+    let enforce_callee_saved = check_callee_saved or has_explicit_callee_save;
+
+    -- Every referenced VReg (block params, edge args, and live block instructions) must have an assigned PhysLoc.
+    let vcount = func.vreg_count();
+    var vreg_referenced = Vec<bool>.new();
+    for _ in 0usize..vcount {
+        vreg_referenced.push(false);
+    }
+    for bi in 0usize..n_blocks {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let b_params = func.block_param_slice(bid);
+        for pi in 0usize..b_params.len() {
+            let vi = b_params[pi].*.index();
+            if vi < vcount {
+                vreg_referenced.set(vi, true);
+            }
+        }
+        let b_insts = func.block_inst_slice(bid);
+        for ii in 0usize..b_insts.len() {
+            let b_ops = func.inst_operands(b_insts[ii].*);
+            for oi in 0usize..b_ops.len() {
+                if b_ops[oi].*.as_vreg() is rv? do {
+                    let vi = rv.index();
+                    if vi < vcount {
+                        vreg_referenced.set(vi, true);
+                    }
+                }
+            }
+        }
+        let b_succs = func.block_succ_slice(bid);
+        for si in 0usize..b_succs.len() {
+            let b_args = func.block_edge_args_for_succ(bid, si);
+            for ai in 0usize..b_args.len() {
+                let vi = b_args[ai].*.index();
+                if vi < vcount {
+                    vreg_referenced.set(vi, true);
+                }
+            }
+        }
+    }
+    for v_i in 0usize..vcount {
+        if vreg_referenced.get(v_i).unwrap() {
+            let v = VReg.from_index(v_i).unwrap();
+            if func.assigned_loc(v).is_none() {
+                return error VerifyAllocErr.UnassignedVReg { vreg: v.raw_u32() }
+            }
+        }
+    }
+
+    -- Flat [n_blocks * total_locs] block-entry abstract state table.
+    var entry_states = Vec<SymVal>.new();
+    for _ in 0usize..(n_blocks * total_locs) {
+        entry_states.push(.unvisited);
+    }
+
+    -- Seed block 0 entry sentinels for callee-saved PRegs before binding entry params.
+    for hw in 0u8..32u8 {
+        let bit = 1u32.wrapping_shl(hw.as(u32));
+        if builtin.math.bit_and(target.gpr_callee_saved_mask, bit) != 0u32 {
+            if PReg.gp(hw) is p? do {
+                entry_states.set(p.flat_index(), .callee_saved_init(p.raw_u8()));
+            }
+        }
+        if builtin.math.bit_and(target.vec_callee_saved_mask, bit) != 0u32 {
+            if PReg.vec_reg(hw) is p? do {
+                entry_states.set(p.flat_index(), .callee_saved_init(p.raw_u8()));
+            }
+        }
+    }
+
+    -- Seed block 0 entry params.
+    let b0 = MachBlockId.from_index(0usize).unwrap();
+    let b0_params = func.block_param_slice(b0);
+    for pi in 0usize..b0_params.len() {
+        let v = b0_params[pi].*;
+        let loc = func.assigned_loc(v).unwrap();
+        if loc_index(loc, slot_count) is li? do {
+            entry_states.set(li, .holds(func.canonical_vreg(v)));
+        }
+    }
+
+    var worklist = Vec<usize>.new();
+    var in_queue = Vec<bool>.new();
+    for bi in 0usize..n_blocks {
+        in_queue.push(bi == 0usize);
+    }
+    worklist.push(0usize);
+
+    var cur_state = Vec<SymVal>.new();
+    var edge_state = Vec<SymVal>.new();
+    for _ in 0usize..total_locs {
+        cur_state.push(.unvisited);
+        edge_state.push(.unvisited);
+    }
+    var renamed_locs = Vec<Tuple<usize, VReg>>.new();
+
+    var head = 0usize;
+    while head < worklist.len() {
+        let bi = worklist.get(head).unwrap();
+        head += 1usize;
+        in_queue.set(bi, false);
+
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let base = bi * total_locs;
+        for li in 0usize..total_locs {
+            cur_state.set(li, entry_states.get(base + li).unwrap());
+        }
+
+        let insts = func.block_inst_slice(bid);
+        for ii in 0usize..insts.len() {
+            let iid = insts[ii].*;
+            let ops = func.inst_operands(iid);
+
+            -- Step 1: apply pre-instruction allocator edits (reloads, split copies, parmovs).
+            apply_edits_at(func, cur_state.ref, bid, ii.as(u32), true, slot_count);
+
+            -- Step 2: check all use operands, fixed constraints, tied constraints, and early-def non-overlap.
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.is_use() {
+                    let v = op.as_vreg().unwrap();
+                    let loc = func.assigned_loc(v).unwrap();
+                    if op.role == .fixed_use {
+                        let req = op.as_fixed_preg().unwrap();
+                        let got? = loc.as_reg() else {
+                            return error VerifyAllocErr.FixedConstraintViolated {
+                                block: bi.as(u32),
+                                inst: iid.raw_u32(),
+                            }
+                        }
+                        if got != req {
+                            return error VerifyAllocErr.FixedConstraintViolated {
+                                block: bi.as(u32),
+                                inst: iid.raw_u32(),
+                            }
+                        }
+                    }
+                    if op.role == .tied_use_vreg {
+                        let def_idx = op.aux_u8.as(usize);
+                        if def_idx >= ops.len() {
+                            return error VerifyAllocErr.TiedOperandDiverged {
+                                block: bi.as(u32),
+                                inst: iid.raw_u32(),
+                            }
+                        }
+                        let def_op = ops[def_idx].*;
+                        if not def_op.is_def() {
+                            return error VerifyAllocErr.TiedOperandDiverged {
+                                block: bi.as(u32),
+                                inst: iid.raw_u32(),
+                            }
+                        }
+                        let def_v? = def_op.as_vreg() else {
+                            return error VerifyAllocErr.TiedOperandDiverged {
+                                block: bi.as(u32),
+                                inst: iid.raw_u32(),
+                            }
+                        }
+                        let def_loc? = func.assigned_loc(def_v) else {
+                            return error VerifyAllocErr.TiedOperandDiverged {
+                                block: bi.as(u32),
+                                inst: iid.raw_u32(),
+                            }
+                        }
+                        if def_loc != loc {
+                            return error VerifyAllocErr.TiedOperandDiverged {
+                                block: bi.as(u32),
+                                inst: iid.raw_u32(),
+                            }
+                        }
+                    }
+                    if not loc.is_remat() {
+                        let li? = loc_index(loc, slot_count) else {
+                            return error VerifyAllocErr.UseValueMismatch {
+                                block: bi.as(u32),
+                                inst: iid.raw_u32(),
+                                expected_vreg: v.raw_u32(),
+                            }
+                        }
+                        let observed = cur_state.get(li).unwrap();
+                        let canon_v = func.canonical_vreg(v);
+                        let remat_ok = if func.vreg_remat_const.get(v.index()).unwrap_or(null) is cid? do {
+                            observed == .remat_const(cid)
+                        } else {
+                            false
+                        }
+                        if observed != .holds(canon_v) and not remat_ok {
+                            return error VerifyAllocErr.UseValueMismatch {
+                                block: bi.as(u32),
+                                inst: iid.raw_u32(),
+                                expected_vreg: v.raw_u32(),
+                            }
+                        }
+                    }
+                }
+            }
+
+            -- Step 3: early-clobber defs must not collide with any input location.
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role == .early_def_vreg {
+                    let dv = op.as_vreg().unwrap();
+                    let dloc = func.assigned_loc(dv).unwrap();
+                    for uj in 0usize..ops.len() {
+                        let uop = ops[uj].*;
+                        if uop.is_use() {
+                            let uv = uop.as_vreg().unwrap();
+                            let uloc = func.assigned_loc(uv).unwrap();
+                            if uloc == dloc {
+                                return error VerifyAllocErr.EarlyClobberOverlap {
+                                    block: bi.as(u32),
+                                    inst: iid.raw_u32(),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            -- Step 4: apply clobbers (invalidate caller-saved on calls + explicit clobber PRegs).
+            let row = func.inst_row(iid).unwrap();
+            if row.flags.is_call {
+                for hw in 0u8..32u8 {
+                    let bit = 1u32.wrapping_shl(hw.as(u32));
+                    if builtin.math.bit_and(target.gpr_caller_saved_mask, bit) != 0u32 {
+                        if PReg.gp(hw) is p? do {
+                            cur_state.set(p.flat_index(), .unknown);
+                        }
+                    }
+                    if builtin.math.bit_and(target.vec_caller_saved_mask, bit) != 0u32 {
+                        if PReg.vec_reg(hw) is p? do {
+                            cur_state.set(p.flat_index(), .unknown);
+                        }
+                    }
+                }
+                for hw in 0u8..8u8 {
+                    if PReg.kmask_reg(hw) is p? do {
+                        cur_state.set(p.flat_index(), .unknown);
+                    }
+                }
+            }
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role == .clobber_preg {
+                    if op.as_fixed_preg() is cp? do {
+                        cur_state.set(cp.flat_index(), .unknown);
+                    }
+                }
+            }
+
+            -- Step 5: apply defs and check fixed_def constraints.
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.is_def() {
+                    let dv = op.as_vreg().unwrap();
+                    let dloc = func.assigned_loc(dv).unwrap();
+                    if op.role == .fixed_def {
+                        let req = op.as_fixed_preg().unwrap();
+                        let got? = dloc.as_reg() else {
+                            return error VerifyAllocErr.FixedConstraintViolated {
+                                block: bi.as(u32),
+                                inst: iid.raw_u32(),
+                            }
+                        }
+                        if got != req {
+                            return error VerifyAllocErr.FixedConstraintViolated {
+                                block: bi.as(u32),
+                                inst: iid.raw_u32(),
+                            }
+                        }
+                    }
+                    if loc_index(dloc, slot_count) is li? do {
+                        cur_state.set(li, .holds(func.canonical_vreg(dv)));
+                    }
+                }
+            }
+
+            -- Step 6: apply post-instruction allocator edits (spills).
+            apply_edits_at(func, cur_state.ref, bid, ii.as(u32), false, slot_count);
+        }
+
+        -- Step 7: transition across each outgoing CFG edge, executing EdgeCopy moves and phi bindings.
+        let succs = func.block_succ_slice(bid);
+        for si in 0usize..succs.len() {
+            let succ_id = succs[si].*;
+            let succ_i = succ_id.index();
+
+            for li in 0usize..total_locs {
+                edge_state.set(li, cur_state.get(li).unwrap());
+            }
+
+            -- Execute explicit parallel copy sequence recorded for this edge.
+            for eci in 0usize..func.edge_copies.len() {
+                let ec = func.edge_copies.get(eci).unwrap();
+                if ec.from_block == bid and ec.to_block == succ_id {
+                    let ed = EditMove {
+                        block: bid,
+                        pos_in_block: 0u32,
+                        before_inst: false,
+                        src: ec.src,
+                        dst: ec.dst,
+                        reg_class: ec.reg_class,
+                    }
+                    apply_edit(edge_state.ref, ed, slot_count);
+                }
+            }
+
+            -- Verify every successor block parameter received the exact edge argument VReg.
+            let succ_params = func.block_param_slice(succ_id);
+            let args = func.block_edge_args_for_succ(bid, si);
+            if args.len() < succ_params.len() {
+                let missing_v = succ_params[args.len()].*;
+                return error VerifyAllocErr.PhiEdgeMismatch {
+                    from_block: bi.as(u32),
+                    to_block: succ_i.as(u32),
+                    expected_vreg: missing_v.raw_u32(),
+                }
+            }
+            renamed_locs.clear();
+            for pi in 0usize..succ_params.len() {
+                let param_v = succ_params[pi].*;
+                let arg_v = args[pi].*;
+                let canon_param = func.canonical_vreg(param_v);
+                let canon_arg = func.canonical_vreg(arg_v);
+                let ploc = func.assigned_loc(param_v).unwrap();
+                let arg_loc = func.assigned_loc(arg_v).unwrap();
+                if not ploc.is_remat() {
+                    let li? = loc_index(ploc, slot_count) else {
+                        return error VerifyAllocErr.PhiEdgeMismatch {
+                            from_block: bi.as(u32),
+                            to_block: succ_i.as(u32),
+                            expected_vreg: arg_v.raw_u32(),
+                        }
+                    }
+                    var satisfied_by_remat = false;
+                    if arg_loc.is_remat() {
+                        for eci in 0usize..func.edge_copies.len() {
+                            let ec = func.edge_copies.get(eci).unwrap();
+                            if ec.from_block == bid and ec.to_block == succ_id and ec.dst == ploc {
+                                satisfied_by_remat = ec.src == arg_loc;
+                            }
+                        }
+                    }
+                    let obs = edge_state.get(li).unwrap();
+                    if not satisfied_by_remat and obs != .holds(canon_arg) {
+                        return error VerifyAllocErr.PhiEdgeMismatch {
+                            from_block: bi.as(u32),
+                            to_block: succ_i.as(u32),
+                            expected_vreg: arg_v.raw_u32(),
+                        }
+                    }
+                    renamed_locs.push((li, canon_param));
+                }
+            }
+            for ri in 0usize..renamed_locs.len() {
+                let (li, pv) = renamed_locs.get(ri).unwrap();
+                edge_state.set(li, .holds(pv));
+            }
+
+            -- Meet into successor entry state; requeue only if lattice strictly descends.
+            let succ_base = succ_i * total_locs;
+            var changed = false;
+            for li in 0usize..total_locs {
+                let old = entry_states.get(succ_base + li).unwrap();
+                let next = old.meet(edge_state.get(li).unwrap());
+                if next != old {
+                    entry_states.set(succ_base + li, next);
+                    changed = true;
+                }
+            }
+            if changed and not in_queue.get(succ_i).unwrap() {
+                in_queue.set(succ_i, true);
+                worklist.push(succ_i);
+            }
+        }
+
+        -- Step 8: on return / exit blocks (no CFG successors), check callee-saved restoration.
+        if succs.is_empty() and enforce_callee_saved {
+            for hw in 0u8..32u8 {
+                let bit = 1u32.wrapping_shl(hw.as(u32));
+                if builtin.math.bit_and(target.gpr_callee_saved_mask, bit) != 0u32 {
+                    if PReg.gp(hw) is p? do {
+                        if cur_state.get(p.flat_index()).unwrap() != .callee_saved_init(p.raw_u8()) {
+                            return error VerifyAllocErr.CalleeSavedNotRestored { preg_raw: p.raw_u8() }
+                        }
+                    }
+                }
+                if builtin.math.bit_and(target.vec_callee_saved_mask, bit) != 0u32 {
+                    if PReg.vec_reg(hw) is p? do {
+                        if cur_state.get(p.flat_index()).unwrap() != .callee_saved_init(p.raw_u8()) {
+                            return error VerifyAllocErr.CalleeSavedNotRestored { preg_raw: p.raw_u8() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

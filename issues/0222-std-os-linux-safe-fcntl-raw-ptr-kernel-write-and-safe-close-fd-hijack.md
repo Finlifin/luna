@@ -1,7 +1,7 @@
 # Issue 0222: `std.os.linux.fcntl` Allows 100%-Safe Kernel-Assisted Raw Memory Writes (`F_GETLK`) and Safe `close(fd)` Enables Owned `File` FD Hijacking / Double-Close
 
 - **Severity**: Sev-0 (100%-safe arbitrary kernel-assisted memory overwrite / heap buffer overflow via `std.os.linux.fcntl`, plus 100%-safe I/O-safety / owned-fd hijacking via `std.os.linux.close` & `std.os.unix.close`)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `7c229ef1`, merged to `dev@59fa191b`) — gated `std.os.linux.{fcntl, close}` and `std.os.unix.close` behind `pub unsafe fn` and migrated internal/package/test call sites.
 - **Affected Subsystem**:
   - `library/std/platform/linux.fl`:
     - line 622 (`pub fn fcntl(fd: i32, cmd: i32, arg: u64) -> i64` — NOT `unsafe`!)

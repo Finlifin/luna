@@ -79,7 +79,10 @@ impl DenseEntry<V> where V {
 
     pub fn key(*self) -> SlotKey = self.key.*;
 
-    pub fn value_ptr(*self) -> &self.value *V = self.value;
+    pub fn value_ptr(*self) -> &self.value *V
+    where
+        outcomes read(self) =
+        self.value;
 
     pub fn into_value(self) -> V = self.value;
 }

@@ -22,7 +22,7 @@ use silver_gui.{
 use silver_widgets.{Date, Edit, EditBuffer, FieldKind, Mark, Month, Palette, Viewport}
 use std.prelude.*;
 
-const ACCENTS: Array<Accent, 4> = [Accent.violet, Accent.teal, Accent.rose, Accent.blue];
+const ACCENTS: Array<Accent, 4> = [Accent.teal, Accent.blue, Accent.violet, Accent.rose];
 
 enum Page {
     selection,
@@ -56,6 +56,7 @@ enum Command {
     activate,
     mark,
     pick(usize),
+    history(bool),
     rate(usize),
     step(i32),
     toggle,
@@ -97,6 +98,8 @@ struct Gallery {
     enabled: bool,
     mark: Mark,
     expanded: bool,
+    pages: silver_gui.PageStack,
+    split: silver_gui.Splitter,
     pick: usize,
     rating: usize,
     count: i32,
@@ -106,23 +109,26 @@ struct Gallery {
     name: EditBuffer,
     secret: EditBuffer,
     digits: EditBuffer,
+    notes: EditBuffer,
     focused: ?usize,
     copied: bool,
-    backend: str,
+    backend: ?BackendKind,
 }
 
 impl Gallery {
-    fn new(backend: str) -> &backend Self {
+    fn new(backend: ?BackendKind) -> Self {
         let month = Month.new(2026u32, 12u32).unwrap();
         Gallery {
             page: Page.selection,
-            dark: false,
+            dark: true,
             color: 0usize,
             animate: true,
             amount: 0.68f32,
             enabled: true,
             mark: Mark.on,
             expanded: false,
+            pages: silver_gui.PageStack.new(),
+            split: silver_gui.Splitter.new(.horizontal, .minimum = 120.0f32),
             pick: 0usize,
             rating: 4usize,
             count: 3i32,
@@ -132,6 +138,7 @@ impl Gallery {
             name: EditBuffer.new(.text),
             secret: EditBuffer.new(.password),
             digits: EditBuffer.new(.digits, .limit = 6usize),
+            notes: EditBuffer.new(.multiline),
             focused: null,
             copied: false,
             backend: backend,
@@ -140,7 +147,7 @@ impl Gallery {
 
     fn scheme(*self) -> ColorScheme {
         let mode = if self.dark.* { SchemeMode.dark } else { SchemeMode.light }
-        ColorScheme.new(mode, .accent = ACCENTS[self.color.*].*)
+        demo_controls.scheme(.mode = mode, .accent = ACCENTS[self.color.*].*)
     }
 
     fn fraction(*self) -> f32 = self.amount.*;
@@ -151,7 +158,8 @@ impl Gallery {
         n match {
             0 => self.name,
             1 => self.secret,
-            _ => self.digits,
+            2usize => self.digits,
+            _ => self.notes,
         }
     }
 
@@ -169,7 +177,10 @@ impl Gallery {
             .visit(page) => self.visit(page),
             .dark => self.dark.* = not self.dark.*,
             .color(index) => self.color.* = index,
-            .animate => self.animate.* = not self.animate.*,
+            .animate => {
+                self.animate.* = not self.animate.*;
+                scope.set_reduced_motion(not self.animate.*);
+            },
             .copy => self.copied.* = win.set_clipboard(self.page.*.example()),
             .reset => {
                 let page = self.page.*;
@@ -178,6 +189,7 @@ impl Gallery {
                 self.* = Gallery.new(name);
                 self.dark.* = dark;
                 self.visit(page);
+                scope.set_reduced_motion(not self.animate.*);
             },
             .toggle => self.enabled.* = not self.enabled.*,
             .mark => {
@@ -189,7 +201,17 @@ impl Gallery {
                 scope.publish(Change.mark);
                 return;
             },
-            .pick(i) => self.pick.* = i,
+            .pick(i) => {
+                if self.page.* == .navigation {
+                    self.pages.show(i);
+                }
+                self.pick.* = i;
+            },
+            .history(forward) => {
+                if self.pages.navigate(forward) {
+                    self.pick.* = self.pages.index.*;
+                }
+            },
             .rate(n) => self.rating.* = n,
             .activate => self.count.* = self.count.*.saturating_add(1i32),
             .step(n) => self.count.* = self.count.*.saturating_add(n).max(0i32),
@@ -228,8 +250,29 @@ impl MountableView<Change, Command> for Gallery {
     fn tick(*self, dt: f32) -> bool = false;
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
+        if self.page.* == .navigation {
+            if self.split.input(490u32, silver_gui.Size.new(520.0f32, 120.0f32), event) {
+                scope.refresh();
+                return true;
+            }
+        }
+        if event is .focus_changed(target) do {
+            if self.focused.* is old? do {
+                self.field(old).set_preedit("", 0i32);
+            }
+            win.surrounding("", 0usize, 0usize);
+            self.focused.* = null;
+            if target is tag? do {
+                if scope.message(tag) is .focus(index)? do {
+                    self.focused.* = index;
+                }
+            }
+            scope.refresh();
+            return true;
+        }
         if self.focused.* is index? do {
             if self.field(index).input(event, win) {
+                self.field(index).sync_context(win);
                 scope.refresh();
                 return true;
             }
@@ -271,16 +314,6 @@ impl MountableView<Change, Command> for Gallery {
                         self.focused.* = null;
                         scope.refresh();
                     },
-                    .tab => {
-                        let next = if mods.shift { 2usize } else { 1usize }
-                        if self.page.* == Page.forms {
-                            self.focused.* = self.focused.* match {
-                                i? => (i + next) % 3usize,
-                                null => if mods.shift { 2usize } else { 0usize },
-                            }
-                            scope.refresh();
-                        }
-                    },
                     .up or .down => {
                         let delta = if key == .up { 11usize } else { 1usize }
                         for i in 0usize..12usize {
@@ -299,16 +332,46 @@ impl MountableView<Change, Command> for Gallery {
     }
 }
 
+fn bench() -> i32 {
+    let cfg = window_config { title: "Gallery", width: 1200u32, height: 800u32 }
+    let theme = demo_controls.theme();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => return 1i32,
+    }
+    var gallery = Gallery.new(.wgpu_fallback);
+    for i in 0usize..132usize {
+        let start = std.time.Instant.now();
+        gallery.visit(PAGES[i % 12usize].*);
+        var scope = Scope.new();
+        let view = gallery.shell(scope.ref)# {
+            theme_ctx() => theme,
+        }
+        let root = scope.mount(gallery.ref, view)# {
+            theme_ctx() => theme,
+        }
+        let _ = app.render_tree(root, null)! {
+            _ => return 2i32,
+        }
+        let us = start.elapsed().as_micros().as(u64);
+        if i >= 12usize {
+            std.fmt.println("frame {} {}", i % 12usize, us)! {
+                _ => return 3i32,
+            }
+        }
+    }
+    0i32
+}
+
 test every_page_mounts_and_routes_navigation {
     let cfg = window_config { title: "Gallery", width: 1200u32, height: 800u32 }
-    let theme = Theme.silver_light();
+    let theme = demo_controls.theme();
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => builtin.control.runtime_abort(),
     }
 
     -- No DesktopSession has attached a hardware queue to this offscreen view.
     assert(app.backend_kind() == BackendKind.wgpu_fallback);
-    var gallery = Gallery.new("CPU");
+    var gallery = Gallery.new(.wgpu_fallback);
     for i in 0usize..12usize {
         gallery.visit(PAGES[i].*);
         assert(gallery.index() == i);

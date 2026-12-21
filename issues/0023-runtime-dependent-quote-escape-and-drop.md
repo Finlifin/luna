@@ -1,6 +1,8 @@
 # Issue 0023 · 运行时依赖类型（`quote`/`lift`）跳过逃逸与调用点存活检查导致安全代码 UAD，且省略 `<env>` 的 `Drop` 实现被静默编译为空函数
 
-**待修复 · 严重度：Critical（Safe Soundness / Use-After-Drop & Silent Drop Omission）。** 对携带 `where quote dep: lift *T` 运行时依赖参数的类型，验证器存在两项直接违反正式规范的缺陷（均可在纯 `let`、零 `var` 重绑、零 `unsafe` 代码中复现）：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（Safe Soundness / Use-After-Drop & Silent Drop Omission）。** 对携带 `where quote dep: lift *T` 运行时依赖参数的类型，验证器存在两项直接违反正式规范的缺陷（均可在纯 `let`、零 `var` 重绑、零 `unsafe` 代码中复现）：
 1. **运行时依赖类型逃逸作用域后产生确定性 Use-After-Drop**：将 `Sensor<c.ref>`（或持有 `Sensor<c.ref>` 的闭包、`impl Drop for Res<env>`）从声明 `c` 的 `do` 块返回，在 `c` 已被析构之后继续调用 `escaped.measure()` 或触发 `Res<e.ref>.drop()`，前端零报错通过，O0 与 O2 均确定性读取已析构对象（返回 `109` / `99`）。
 2. **`impl Drop for Res where quote env: lift *Env`（省略 `<env>`）静默丢弃析构体**：编译器既未拒绝该声明，又为其生成了空的 `ret void` drop 函数体，导致用户 `Drop` 逻辑完全不执行且无任何诊断。
 

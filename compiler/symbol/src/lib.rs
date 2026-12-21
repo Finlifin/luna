@@ -235,7 +235,6 @@ impl fmt::Display for OpPostfix {
 /// Flurry path syntax:
 /// - `a.b.c`   → starts from the current scope (`Local`)
 /// - `.a.b.c`  → starts one scope up; each leading `.` adds one level (`Super(n)`)
-/// - `@a.b.c`  → starts from the package root (`Package`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathAnchor {
     /// `a.b.c` — resolves from the current scope (no prefix).
@@ -245,8 +244,6 @@ pub enum PathAnchor {
     /// Each leading `.` corresponds to one level: `.foo` = `Super(1)`,
     /// `..foo` = `Super(2)`, etc.
     Super(u32),
-    /// `@a.b.c` — resolves from the package root.
-    Package,
 }
 
 /// A definition ID — uniquely identifies a name-binding site within a package.

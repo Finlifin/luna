@@ -263,11 +263,11 @@ impl MappedFont {
         return null while fd < 0i64;
         let size = linux.lseek(fd.as(i32), 0i64, linux.SEEK_END);
         if size <= 0i64 {
-            let _ = linux.close(fd.as(i32));
+            let _ = unsafe { linux.close(fd.as(i32)) };
             return null;
         }
         let address = unsafe { linux.mmap(0usize, size.as(usize), linux.PROT_READ, linux.MAP_PRIVATE, fd.as(i32), 0i64) }
-        let _ = linux.close(fd.as(i32));
+        let _ = unsafe { linux.close(fd.as(i32)) };
         return null while address < 0i64;
         MappedFont { address: address.as(usize), size: size.as(usize) }
     }

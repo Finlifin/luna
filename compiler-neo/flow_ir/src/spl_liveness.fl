@@ -1,0 +1,406 @@
+{-
+    `luna_flow_ir.spl_liveness` — SPL-PCSP 两遍 $O(n)$ 非迭代活跃分析（无不动点位向量迭代）。
+
+    核心不变量（对齐 `midend-spl-pcsp-lospre.md` §2 & Design Spec 02 §5.1）：
+    - Pass 1（自底向上合成）：一次后序扫描算出 `L_in(H)`、`T_use(H)` 与退出边界 `B`/`C`/`R`；
+    - Pass 2（自顶向下传播）：一次前序扫描沿循环回边与串并联边传播活跃集，算出精确 GPR/VEC 峰值压力；
+    - 骨架数据表示、位集与 `FlowGraph -> SPL` 投影已拆分至 `spl_skeleton`。
+-}
+use builtin.math.{bit_and, bit_or, bit_xor}
+use errors.SplErr;
+use graph.FlowGraph;
+use ids.SplNodeId;
+use luna_base.deliver_domain_alloc;
+pub use spl_skeleton.{
+    AtomGenDef,
+    MAX_LABELED_BREAK_DEPTH,
+    PressurePoint,
+    RegClass,
+    SlabBitset,
+    SplBoundaryRow,
+    SplFlowProjection,
+    SplHotRow,
+    SplNodeFlags,
+    SplNodeKind,
+    SplSkeleton,
+    SplSkeletonDisplay,
+    static_freq_q8,
+    try_project_flow_to_spl,
+    try_project_flow_to_spl_with_defs,
+}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub struct LivenessResult
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub live_in: SlabBitset<.A = A, .allocator = allocator>,
+    pub live_out: SlabBitset<.A = A, .allocator = allocator>,
+    pub vertex_live: SlabBitset<.A = A, .allocator = allocator>,
+    pub pressure: Vec<PressurePoint, .A = A, .allocator = allocator>,
+    pub peak_gpr: u16,
+    pub peak_vec: u16,
+}
+
+fn count_pressure_u64(mask: u64, var_classes: Slice<RegClass>) -> PressurePoint {
+    var gpr: u16 = 0u16;
+    var vec: u16 = 0u16;
+    let limit = if var_classes.len() < 64usize { var_classes.len() } else { 64usize }
+    for b in 0usize..limit {
+        continue while bit_and(mask, 1u64.wrapping_shl(b.as(u32))) == 0u64;
+        var_classes[b].* match {
+            .gpr => {
+                gpr += 1u16;
+            },
+            .vec => {
+                vec += 1u16;
+            },
+            .ignored_zst_or_state => {},
+        }
+    }
+    PressurePoint { gpr_live: gpr, vec_live: vec }
+}
+
+-- 精确两遍 O(n) 非迭代 SPL 活跃分析（快速 64-var 寄存器字路径，零不动点循环！）
+pub fn try_run_spl_liveness(
+    skel: *SplSkeleton<.A = A, .allocator = alloc>,
+    gen_def: Slice<AtomGenDef>,
+    var_classes: Slice<RegClass>,
+) -> ![AllocErr, SplErr] LivenessResult<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = skel.node_count();
+    let vcount = skel.vertex_count.*.as(usize);
+    let n_vars = if var_classes.len() > 64usize { 64usize } else { var_classes.len() }
+
+    var live_in = SlabBitset<.A = A, .allocator = alloc>.try_new(n, n_vars)!;
+    var live_out = SlabBitset<.A = A, .allocator = alloc>.try_new(n, n_vars)!;
+    var vertex_live = SlabBitset<.A = A, .allocator = alloc>.try_new(vcount, n_vars)!;
+    var pressure = Vec<PressurePoint, .A = A, .allocator = alloc>.try_with_capacity(vcount)!;
+    for _ in 0usize..vcount {
+        pressure.try_push(PressurePoint { gpr_live: 0u16, vec_live: 0u16 })!;
+    }
+
+    -- 精确四元组线性传递函数 (UE, PassT, PassB, PassC)：
+    --   LiveIn(G; O_T, O_B, O_C) = UE(G) ∪ (PassT(G) ∩ O_T) ∪ (PassB(G) ∩ O_B) ∪ (PassC(G) ∩ O_C)
+    var ue = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var pass_t = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var pass_b = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var pass_c = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        ue.try_push(0u64)!;
+        pass_t.try_push(0u64)!;
+        pass_b.try_push(0u64)!;
+        pass_c.try_push(0u64)!;
+    }
+
+    -- Pass 1 (后序自底向上): 精确聚合每个 SPL 子树的 (UE, PassT, PassB, PassC)
+    for i in 0usize..n {
+        let id = SplNodeId.from_index(i).unwrap();
+        let hot = skel.hot_row(id).unwrap();
+        let gd = gen_def.get(i).unwrap_or(AtomGenDef.EMPTY);
+        let not_def = bit_xor(u64.MAX, gd.def_mask);
+        hot.kind match {
+            .atom_eps => {
+                ue.set(i, gd.gen_mask);
+                pass_t.set(i, not_def);
+                pass_b.set(i, 0u64);
+                pass_c.set(i, 0u64);
+            },
+            .atom_break => {
+                ue.set(i, gd.gen_mask);
+                pass_t.set(i, 0u64);
+                pass_b.set(i, not_def);
+                pass_c.set(i, 0u64);
+            },
+            .atom_continue => {
+                ue.set(i, gd.gen_mask);
+                pass_t.set(i, 0u64);
+                pass_b.set(i, 0u64);
+                pass_c.set(i, not_def);
+            },
+            .atom_return => {
+                ue.set(i, bit_or(gd.gen_mask, gd.ret_use_mask));
+                pass_t.set(i, 0u64);
+                pass_b.set(i, 0u64);
+                pass_c.set(i, 0u64);
+            },
+            .series => {
+                let l = hot.lhs.unwrap().index();
+                let r = hot.rhs.unwrap().index();
+                let u_l = ue.get(l).unwrap();
+                let pt_l = pass_t.get(l).unwrap();
+                let pb_l = pass_b.get(l).unwrap();
+                let pc_l = pass_c.get(l).unwrap();
+                let u_r = ue.get(r).unwrap();
+                let pt_r = pass_t.get(r).unwrap();
+                let pb_r = pass_b.get(r).unwrap();
+                let pc_r = pass_c.get(r).unwrap();
+                ue.set(i, bit_or(u_l, bit_and(pt_l, u_r)));
+                pass_t.set(i, bit_and(pt_l, pt_r));
+                pass_b.set(i, bit_or(pb_l, bit_and(pt_l, pb_r)));
+                pass_c.set(i, bit_or(pc_l, bit_and(pt_l, pc_r)));
+            },
+            .parallel => {
+                let l = hot.lhs.unwrap().index();
+                let r = hot.rhs.unwrap().index();
+                ue.set(i, bit_or(gd.cond_use_mask, bit_or(ue.get(l).unwrap(), ue.get(r).unwrap())));
+                pass_t.set(i, bit_or(pass_t.get(l).unwrap(), pass_t.get(r).unwrap()));
+                pass_b.set(i, bit_or(pass_b.get(l).unwrap(), pass_b.get(r).unwrap()));
+                pass_c.set(i, bit_or(pass_c.get(l).unwrap(), pass_c.get(r).unwrap()));
+            },
+            .loop_while => {
+                let b = hot.lhs.unwrap().index();
+                ue.set(i, bit_or(gd.cond_use_mask, ue.get(b).unwrap()));
+
+                -- while 存在 0 次跳过边 S -> T，所有变量可无定义穿透至 T
+                pass_t.set(i, u64.MAX);
+                pass_b.set(i, 0u64);
+                pass_c.set(i, 0u64);
+            },
+            .loop_theta => {
+                let b = hot.lhs.unwrap().index();
+                let u_b = ue.get(b).unwrap();
+                let pt_b = pass_t.get(b).unwrap();
+                let pb_b = pass_b.get(b).unwrap();
+
+                -- theta 至少执行 1 次并在尾部求值条件；可经 T1 或 B1 退出至外层 T
+                ue.set(i, bit_or(u_b, bit_and(pt_b, gd.cond_use_mask)));
+                pass_t.set(i, bit_or(pt_b, pb_b));
+                pass_b.set(i, 0u64);
+                pass_c.set(i, 0u64);
+            },
+        }
+    }
+
+    -- Pass 2 (前序自顶向下): 一次性下推 (OutT, OutB, OutC)，在 Loop 节点一步精确闭合全部回边！
+    var out_t = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var out_b = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var out_c = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        out_t.try_push(0u64)!;
+        out_b.try_push(0u64)!;
+        out_c.try_push(0u64)!;
+    }
+
+    var idx_rev = n;
+    while idx_rev > 0usize {
+        idx_rev -= 1usize;
+        let i = idx_rev;
+        let id = SplNodeId.from_index(i).unwrap();
+        let hot = skel.hot_row(id).unwrap();
+        let bnd = skel.bounds_row(id).unwrap();
+        let gd = gen_def.get(i).unwrap_or(AtomGenDef.EMPTY);
+        let ot = out_t.get(i).unwrap();
+        let ob = out_b.get(i).unwrap();
+        let oc = out_c.get(i).unwrap();
+        let not_def = bit_xor(u64.MAX, gd.def_mask);
+
+        hot.kind match {
+            .atom_eps => {
+                let lin = bit_or(bit_and(ot, not_def), gd.gen_mask);
+                live_out.set_word(i, 0usize, ot);
+                live_in.set_word(i, 0usize, lin);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, lin);
+                vertex_live.set_word(bnd.v_t.as(usize), 0usize, ot);
+            },
+            .atom_break => {
+                let lin = bit_or(bit_and(ob, not_def), gd.gen_mask);
+                live_out.set_word(i, 0usize, ob);
+                live_in.set_word(i, 0usize, lin);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, lin);
+                vertex_live.set_word(bnd.v_b.as(usize), 0usize, ob);
+            },
+            .atom_continue => {
+                let lin = bit_or(bit_and(oc, not_def), gd.gen_mask);
+                live_out.set_word(i, 0usize, oc);
+                live_in.set_word(i, 0usize, lin);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, lin);
+                vertex_live.set_word(bnd.v_c.as(usize), 0usize, oc);
+            },
+            .atom_return => {
+                -- 早退 return / !E: 出口活跃集恒为空（仅消费 ret_use_mask）
+                let lin = bit_or(gd.gen_mask, gd.ret_use_mask);
+                live_out.set_word(i, 0usize, 0u64);
+                live_in.set_word(i, 0usize, lin);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, lin);
+                vertex_live.set_word(bnd.v_t.as(usize), 0usize, 0u64);
+            },
+            .series => {
+                let l = hot.lhs.unwrap().index();
+                let r = hot.rhs.unwrap().index();
+                out_t.set(r, ot);
+                out_b.set(r, ob);
+                out_c.set(r, oc);
+
+                -- 右子树精确 LiveIn(S2) = UE(R) ∪ (PassT(R) ∩ ot) ∪ (PassB(R) ∩ ob) ∪ (PassC(R) ∩ oc)
+                let r_in =
+                    bit_or(
+                        ue.get(r).unwrap(),
+                        bit_or(
+                            bit_and(pass_t.get(r).unwrap(), ot),
+                            bit_or(
+                                bit_and(pass_b.get(r).unwrap(), ob),
+                                bit_and(pass_c.get(r).unwrap(), oc),
+                            ),
+                        ),
+                    );
+                out_t.set(l, r_in);
+                out_b.set(l, ob);
+                out_c.set(l, oc);
+                let l_in =
+                    bit_or(
+                        ue.get(l).unwrap(),
+                        bit_or(
+                            bit_and(pass_t.get(l).unwrap(), r_in),
+                            bit_or(
+                                bit_and(pass_b.get(l).unwrap(), ob),
+                                bit_and(pass_c.get(l).unwrap(), oc),
+                            ),
+                        ),
+                    );
+                live_out.set_word(i, 0usize, ot);
+                live_in.set_word(i, 0usize, l_in);
+                vertex_live.set_word(bnd.v_mid.as(usize), 0usize, r_in);
+            },
+            .parallel => {
+                let l = hot.lhs.unwrap().index();
+                let r = hot.rhs.unwrap().index();
+                out_t.set(l, ot);
+                out_b.set(l, ob);
+                out_c.set(l, oc);
+                out_t.set(r, ot);
+                out_b.set(r, ob);
+                out_c.set(r, oc);
+                let l_in =
+                    bit_or(
+                        ue.get(l).unwrap(),
+                        bit_or(
+                            bit_and(pass_t.get(l).unwrap(), ot),
+                            bit_or(
+                                bit_and(pass_b.get(l).unwrap(), ob),
+                                bit_and(pass_c.get(l).unwrap(), oc),
+                            ),
+                        ),
+                    );
+                let r_in =
+                    bit_or(
+                        ue.get(r).unwrap(),
+                        bit_or(
+                            bit_and(pass_t.get(r).unwrap(), ot),
+                            bit_or(
+                                bit_and(pass_b.get(r).unwrap(), ob),
+                                bit_and(pass_c.get(r).unwrap(), oc),
+                            ),
+                        ),
+                    );
+                let p_in = bit_or(gd.cond_use_mask, bit_or(l_in, r_in));
+                live_out.set_word(i, 0usize, ot);
+                live_in.set_word(i, 0usize, p_in);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, p_in);
+                vertex_live.set_word(bnd.v_t.as(usize), 0usize, ot);
+            },
+            .loop_while => {
+                let b = hot.lhs.unwrap().index();
+
+                -- 单步回边闭合：while 循环头活跃集 = 条件使用 ∪ 出口活变量 ∪ 循环体向上暴露使用
+                let header_live = bit_or(gd.cond_use_mask, bit_or(ot, ue.get(b).unwrap()));
+                out_t.set(b, header_live);
+                out_c.set(b, header_live);
+                out_b.set(b, ot);
+                live_out.set_word(i, 0usize, ot);
+                live_in.set_word(i, 0usize, header_live);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, header_live);
+                vertex_live.set_word(bnd.v_t.as(usize), 0usize, ot);
+            },
+            .loop_theta => {
+                let b = hot.lhs.unwrap().index();
+
+                -- 单步回边闭合：theta 尾部求值条件，最小不动点 H = UE(b) ∪ (PassT(b)∩(ot|cond)) ∪ (PassB(b)∩ot)
+                let tail_exit = bit_or(ot, gd.cond_use_mask);
+                let header_live =
+                    bit_or(
+                        ue.get(b).unwrap(),
+                        bit_or(
+                            bit_and(pass_t.get(b).unwrap(), tail_exit),
+                            bit_and(pass_b.get(b).unwrap(), ot),
+                        ),
+                    );
+                out_t.set(b, bit_or(tail_exit, header_live));
+                out_c.set(b, header_live);
+                out_b.set(b, ot);
+                live_out.set_word(i, 0usize, ot);
+                live_in.set_word(i, 0usize, header_live);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, header_live);
+                vertex_live.set_word(bnd.v_t.as(usize), 0usize, ot);
+            },
+        }
+    }
+
+    -- 计算每顶点精确寄存器压力与全函数峰值
+    var peak_gpr: u16 = 0u16;
+    var peak_vec: u16 = 0u16;
+    for v in 0usize..vcount {
+        let m = vertex_live.get_word(v, 0usize);
+        let p = count_pressure_u64(m, var_classes);
+        pressure.set(v, p);
+        if p.gpr_live > peak_gpr {
+            peak_gpr = p.gpr_live;
+        }
+        if p.vec_live > peak_vec {
+            peak_vec = p.vec_live;
+        }
+    }
+
+    LivenessResult<.A = A, .allocator = alloc> {
+        live_in: live_in,
+        live_out: live_out,
+        vertex_live: vertex_live,
+        pressure: pressure,
+        peak_gpr: peak_gpr,
+        peak_vec: peak_vec,
+    }
+}
+
+pub fn run_spl_liveness(
+    skel: *SplSkeleton<.A = A, .allocator = alloc>,
+    gen_def: Slice<AtomGenDef>,
+    var_classes: Slice<RegClass>,
+) -> !DecideAllocErr(alloc) !SplErr LivenessResult<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    deliver_domain_alloc<alloc>(SplErr, try_run_spl_liveness(skel, gen_def, var_classes))
+}
+
+-- 一步从 FlowGraph 完成真实 SPL 投影 + 两遍 O(n) 活跃分析，直接输出精确 peak_gpr / peak_vec 供 LOSPRE 使用
+pub fn try_analyze_flow_liveness(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> ![AllocErr, SplErr] LivenessResult<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let proj = try_project_flow_to_spl_with_defs(graph)!;
+    try_run_spl_liveness(proj.skel.ref, proj.gen_def.as_slice(), proj.var_classes.as_slice())
+}
+
+pub fn analyze_flow_liveness(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> !DecideAllocErr(alloc) !SplErr LivenessResult<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    deliver_domain_alloc<alloc>(SplErr, try_analyze_flow_liveness(graph))
+}

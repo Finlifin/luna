@@ -1,6 +1,8 @@
 # Issue 0018 · Type 布局查询接受普通值，却在常量求值时拒绝具体 Tuple
 
-**待修复 · 参数域、检查阶段与布局解析三个问题可独立复现。** [反射文档](../docs/type/reflection-and-layout.md#L17)将 `Type.size_of(T)` 定义为类型查询，观察普通值的类型使用 `value'type`。在当前版本，直接传入整数字面量可以生成可执行程序，改成本地变量则拖到 IIR 才报错。反过来，完整的 `Tuple<u8, u64>` 在常量位置又被报成未解析类型。
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 参数域、检查阶段与布局解析三个问题可独立复现。** [反射文档](../docs/type/reflection-and-layout.md#L17)将 `Type.size_of(T)` 定义为类型查询，观察普通值的类型使用 `value'type`。在当前版本，直接传入整数字面量可以生成可执行程序，改成本地变量则拖到 IIR 才报错。反过来，完整的 `Tuple<u8, u64>` 在常量位置又被报成未解析类型。
 
 ## Q1 · 传入值时，字面量、本地变量与普通调用的检查结果不一致
 

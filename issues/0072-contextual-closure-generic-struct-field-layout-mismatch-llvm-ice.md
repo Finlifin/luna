@@ -1,7 +1,7 @@
 # Issue 0072: `lower_term_with_subst` Fails to Substitute `cur_env` Into `ContextualClosure` Fields, Causing LLVM Verification ICE on Generic Closure Structs and `std.sync.LazyLock`
 
 - **Severity**: High
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**: `compiler/fcu_iir/src/llvm_emit.rs` (`lower_term_with_subst`, `L1521–1543`)
 - **Authoritative Spec Citations**:
   - `docs/type/qualified-types/closure-type.md` (contextual closure `%c fn(...) -> ...` instantiated with concrete capture environment `c` must carry its captured environment in its physical layout)

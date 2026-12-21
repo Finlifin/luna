@@ -1,0 +1,404 @@
+{-
+    `luna_pipeline.hydration` — High-level `HydrationGraph` DOD SoA IR covering
+    the 5 canonical Hydration primitives (`merge`, `embed`, `sidecar`, `extract_meta`,
+    `bridge`), unified single/multi-file `HydrationManifest`, and hard hydration-time
+    contract gates (`interface_match`, `certified_max_frame`, `layout_match`,
+    `target_feature_gate`).
+-}
+use errors.HydrateGraphErr;
+use ids.{DomainId, HydrateGroupId, HydrateNodeId}
+use luna_base.{Blake3Hasher, Digest128, Digest256, ExtraSlice, SymId, deliver_domain_alloc}
+use product.{CguProductHeader, HydrationContract}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum HydrateFormat {
+    elf_executable,
+    elf_shared_lib,
+    static_archive,
+    wasm_binary,
+    debug_sidecar,
+    meta_json_blob,
+    llvm_linked_object,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for HydrateFormat;
+
+unsafe impl Send for HydrateFormat {}
+
+unsafe impl Sync for HydrateFormat {}
+
+-- Five canonical HydrationGraph primitives (ordinary enum variants in snake_case).
+pub enum HydrateOp {
+    merge,
+    embed,
+    sidecar,
+    extract_meta,
+    bridge,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for HydrateOp;
+
+unsafe impl Send for HydrateOp {}
+
+unsafe impl Sync for HydrateOp {}
+
+pub enum EmitSubOutput {
+    primary,
+    debug_symbols,
+    metadata_table,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for EmitSubOutput;
+
+unsafe impl Send for EmitSubOutput {}
+
+unsafe impl Sync for EmitSubOutput {}
+
+pub struct HydrateNodeRow {
+    pub op: HydrateOp,
+    pub domain: DomainId,
+    pub group: HydrateGroupId,
+    pub format: HydrateFormat,
+    pub inputs: ExtraSlice,
+    pub label: SymId,
+    pub separate_debug: bool,
+    pub streaming_budget_bytes: u64,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for HydrateNodeRow;
+
+pub struct EmitSlot {
+    pub node: HydrateNodeId,
+    pub sub_output: EmitSubOutput,
+    pub rel_path: SymId,
+}
+
+derive Clone, Copy, Eq, Debug for EmitSlot;
+
+unsafe impl Send for EmitSlot {}
+
+unsafe impl Sync for EmitSlot {}
+
+pub pure fn domain_accepts_format(domain: DomainId, format: HydrateFormat) -> bool {
+    when {
+        domain == DomainId.WASM_PLUGIN => format == .wasm_binary or format == .meta_json_blob,
+        domain
+            == DomainId.LLVM_ORACLE =>
+            format == .llvm_linked_object
+                or format == .elf_executable
+                or format == .elf_shared_lib
+                or format == .static_archive
+                or format == .debug_sidecar,
+        else => format != .llvm_linked_object,
+    }
+}
+
+pub struct HydrationGraph
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: SoaVec<HydrateNodeRow, .A = A, .allocator = allocator>,
+    extra: Vec<u32, .A = A, .allocator = allocator>,
+    emits: Vec<EmitSlot, .A = A, .allocator = allocator>,
+}
+
+impl HydrationGraph<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
+
+    pub spec fn extra_view(*self) -> MemoryView = self.extra.buffer();
+
+    pub spec fn emits_view(*self) -> MemoryView = self.emits.buffer();
+
+    pub fn new() -> Self {
+        Self {
+            nodes: SoaVec<HydrateNodeRow, .A = A, .allocator = alloc>.new(),
+            extra: Vec<u32, .A = A, .allocator = alloc>.new(),
+            emits: Vec<EmitSlot, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn node_count(*self) -> usize = self.nodes.len();
+
+    pub fn emit_count(*self) -> usize = self.emits.len();
+
+    pub fn row_at(*self, index: usize) -> ?HydrateNodeRow = self.nodes.get(index);
+
+    pub fn emits_slice(*self) -> &self.emits_view() Slice<EmitSlot> = self.emits.as_slice();
+
+    pub fn input_at(*self, inputs: ExtraSlice, index: usize) -> ?HydrateNodeId {
+        return null while index >= inputs.len_usize();
+        HydrateNodeId.new(self.extra.get(inputs.start_usize() + index)?)
+    }
+
+    pub fn try_add_node(
+        *self,
+        op: HydrateOp,
+        domain: DomainId,
+        group: HydrateGroupId,
+        format: HydrateFormat,
+        inputs: Slice<HydrateNodeId>,
+        label: SymId,
+        .separate_debug: bool = false,
+        .streaming_budget_bytes: u64 = 0u64,
+    ) -> ![AllocErr, HydrateGraphErr] HydrateNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(inputs, .heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.extra_view(), .heap)
+                and system(),
+    {
+        if op == .merge and not domain_accepts_format(domain, format) {
+            return error HydrateGraphErr.DomainFormatMismatch;
+        }
+        let idx = self.nodes.len();
+        let new_id = HydrateNodeId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
+        for i in 0usize..inputs.len() {
+            return error HydrateGraphErr.CyclicHydrationGraph while inputs[i].*.index() >= idx;
+        }
+        let start = self.extra.len();
+        self.nodes.try_reserve(1usize)!;
+        self.extra.try_reserve(inputs.len())!;
+        for i in 0usize..inputs.len() {
+            self.extra.try_push(inputs[i].*.raw_u32())!;
+        }
+        let slice = ExtraSlice.new(start.as(u32), inputs.len().as(u32)).ok_or(AllocErr.InvalidLayout)!;
+        self
+            .nodes
+            .try_push(
+                HydrateNodeRow {
+                    op: op,
+                    domain: domain,
+                    group: group,
+                    format: format,
+                    inputs: slice,
+                    label: label,
+                    separate_debug: separate_debug,
+                    streaming_budget_bytes: streaming_budget_bytes,
+                },
+            )!;
+        new_id
+    }
+
+    pub fn add_node(
+        *self,
+        op: HydrateOp,
+        domain: DomainId,
+        group: HydrateGroupId,
+        format: HydrateFormat,
+        inputs: Slice<HydrateNodeId>,
+        label: SymId,
+        .separate_debug: bool = false,
+        .streaming_budget_bytes: u64 = 0u64,
+    ) -> !DecideAllocErr(alloc) !HydrateGraphErr HydrateNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(inputs, .heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.extra_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(
+            HydrateGraphErr,
+            self
+                .try_add_node(
+                    op,
+                    domain,
+                    group,
+                    format,
+                    inputs,
+                    label,
+                    .separate_debug = separate_debug,
+                    .streaming_budget_bytes = streaming_budget_bytes,
+                ),
+        )
+    }
+
+    pub fn try_add_emit(
+        *self,
+        node: HydrateNodeId,
+        sub_output: EmitSubOutput,
+        rel_path: SymId,
+    ) -> ![AllocErr, HydrateGraphErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.emits_view(), .heap)
+                and system(),
+    {
+        return error HydrateGraphErr.InvalidNodeHandle while node.index() >= self.nodes.len();
+        for i in 0usize..self.emits.len() {
+            let prev = self.emits.get(i).unwrap();
+            return error HydrateGraphErr.DuplicateEmitPath while prev.rel_path == rel_path;
+        }
+        self.emits.try_push(EmitSlot { node: node, sub_output: sub_output, rel_path: rel_path })!
+    }
+
+    pub fn add_emit(
+        *self,
+        node: HydrateNodeId,
+        sub_output: EmitSubOutput,
+        rel_path: SymId,
+    ) -> !DecideAllocErr(alloc) !HydrateGraphErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.emits_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(HydrateGraphErr, self.try_add_emit(node, sub_output, rel_path))
+    }
+
+    pub fn verify_dag(*self) -> !HydrateGraphErr void {
+        return error HydrateGraphErr.EmptyEmitManifest while self.emits.is_empty();
+        for i in 0usize..self.nodes.len() {
+            let row = self.nodes.get(i).unwrap();
+            if row.op == .merge and not domain_accepts_format(row.domain, row.format) {
+                return error HydrateGraphErr.DomainFormatMismatch;
+            }
+            for j in 0usize..row.inputs.len_usize() {
+                let dep_raw = self.extra.get(row.inputs.start_usize() + j).unwrap();
+                let dep? = HydrateNodeId.new(dep_raw) else {
+                    return error HydrateGraphErr.InvalidNodeHandle;
+                }
+                return error HydrateGraphErr.CyclicHydrationGraph while dep.index() >= i;
+            }
+        }
+        for i in 0usize..self.emits.len() {
+            let slot = self.emits.get(i).unwrap();
+            return error HydrateGraphErr.InvalidNodeHandle while slot.node.index() >= self.nodes.len();
+            for j in (i + 1usize)..self.emits.len() {
+                return error HydrateGraphErr.DuplicateEmitPath while self.emits.get(j).unwrap().rel_path
+                    == slot.rel_path;
+            }
+        }
+    }
+}
+
+pub struct ManifestEntry {
+    pub rel_path: SymId,
+    pub format: HydrateFormat,
+    pub sha256: Digest256,
+    pub byte_len: u64,
+    pub source_node: HydrateNodeId,
+}
+
+derive Clone, Copy, Eq, Debug for ManifestEntry;
+
+unsafe impl Send for ManifestEntry {}
+
+unsafe impl Sync for ManifestEntry {}
+
+pub struct HydrationManifest
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub manifest_digest: Digest256,
+    pub entries: Vec<ManifestEntry, .A = A, .allocator = allocator>,
+}
+
+impl HydrationManifest<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self {
+            manifest_digest: Digest256.ZERO,
+            entries: Vec<ManifestEntry, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn try_push_entry(*self, entry: ManifestEntry) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.entries.buffer(), .heap)
+                and system(),
+    {
+        self.entries.try_push(entry)
+    }
+
+    pub fn push_entry(*self, entry: ManifestEntry) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.entries.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push_entry(entry))
+    }
+
+    pub fn seal(*self, strings: *luna_base.StringPool) -> Digest256 {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.pipeline.hydration-manifest.v1");
+        h.write_u64(self.entries.len().as(u64));
+        for i in 0usize..self.entries.len() {
+            let e = self.entries.get(i).unwrap();
+            h.write_str(strings.get(e.rel_path).unwrap_or(""));
+            h.write_str(e.format'tag_name);
+            let sum = e.sha256.bytes;
+            h.write_bytes(sum.as_slice());
+            h.write_u64(e.byte_len);
+        }
+        let digest = h.finish_256();
+        self.manifest_digest.* = digest;
+        digest
+    }
+}
+
+-- Verify all contracts carried by a CguProductHeader against target capabilities
+-- and observed final machine frame / interface fingerprint.
+pub fn verify_product_contracts(
+    header: *CguProductHeader,
+    target_feature_superset: u64,
+) -> !HydrateGraphErr void {
+    let wire = header.wire.*;
+    let ipra = header.ipra.*;
+    return error HydrateGraphErr.CertifiedBoundViolated while not ipra.satisfies_bound();
+
+    for i in 0usize..header.contracts.len() {
+        header.contracts.get(i).unwrap() match {
+            .interface_match { expected } => {
+                return error HydrateGraphErr.InterfaceContractMismatch while wire.interface_hash
+                    != expected;
+            },
+            .certified_max_frame { bound_bytes } => {
+                return error HydrateGraphErr.CertifiedBoundViolated while ipra.actual_frame_bytes
+                    > bound_bytes;
+            },
+            .layout_match { type_id: _, bytes, align } => {
+                return error HydrateGraphErr.LayoutContractMismatch while align == 0u32
+                    or (align'bitvec and (align - 1u32)'bitvec).as(u32) != 0u32
+                    or (bytes % align) != 0u32;
+            },
+            .target_feature_gate { required_mask } => {
+                let missing = (required_mask'bitvec and (not target_feature_superset'bitvec)).as(u64);
+                return error HydrateGraphErr.TargetFeatureGateFailed while missing != 0u64;
+            },
+        }
+    }
+}

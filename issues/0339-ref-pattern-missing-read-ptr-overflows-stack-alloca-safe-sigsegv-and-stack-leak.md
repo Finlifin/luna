@@ -1,7 +1,7 @@
 # Issue 0339: `ref` Pattern (`OwnedPatternKind::Ref`) Peels `*T -> T` Without Emitting `ReadPtr` Dereference — 5-Line Valid Safe Code Overflows 4-Byte Stack Alloca with 8-Byte Pointer Store (`SIGSEGV` / Stack-Address Leak)
 
 - **Severity**: Sev-0 (Catastrophic stack-buffer overflow and memory corruption on **100% valid, idiomatic safe Flurry code** — `store ptr %load_1, ptr %local_2 (alloca i32), align 8` writes 8 bytes into a 4-byte stack slot, smashing adjacent stack memory -> `SIGSEGV` at `-O0` and UB / ASLR stack-address leak at `-O2`!)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:2990-3013` (`OwnedPatternKind::Ref(inner_id)` unwraps `TermData::Pointer(inner) -> pointee`, checks `Copy`, and returns `elaborate_pattern(..., inner_id, pointee)` directly WITHOUT emitting a pointer dereference node in `BodyIr`!)
 

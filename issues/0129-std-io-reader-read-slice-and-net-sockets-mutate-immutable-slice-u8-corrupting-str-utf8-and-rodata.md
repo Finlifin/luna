@@ -1,7 +1,7 @@
 # Issue 0129: `std.io.Reader.read_slice` & `std.net` Sockets Mutate Immutable `Slice<u8>` (Corrupting `String` UTF-8 & `CString` NUL Invariants in Safe Code), and `BufReader` Mutators Omit `outcomes kill(self.buffer())`
 
 - **Severity**: Sev-0 (100% Safe Memory/Invariant Corruption of `String` UTF-8 & `CString` NUL via Immutable `Slice<u8>` + `BufReader` Dangling Slice UAF)
-- **Status**: Open (reproduced on `sound/fixes@99431fc7` / `luna-s1-w5` + `library-s1-w5`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@99431fc7` / `luna-s1-w5` + `library-s1-w5`)
 - **Affected Subsystem**:
   - `library/std/io/reader/mod.fl:18-23` (`Reader.read_slice(*self, buf: Slice<u8>)` writes raw bytes to `buf.as_addr()` via `unsafe { self.read_raw(buf.as_addr(), buf.len()) }`!)
   - `library/std/net/socket.fl:446, 464, 641, 958` (`TcpStream.{peek, read_slice}`, `UdpSocket.recv`, `UnixStream.read_slice` all accept immutable `Slice<u8>` and write raw bytes into `buf.as_addr()`!)

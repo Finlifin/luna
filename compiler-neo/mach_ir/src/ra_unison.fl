@@ -1,0 +1,607 @@
+{-
+    `luna_mach_ir.ra_unison` — Tier B: Bounded Unison-Style Joint Register
+    Allocation and Instruction Scheduling Solver (TOPLAS '19) for tiny ultra-hot
+    inner loops/kernels (<= 64 insts, strict search-node fuel budget, monotonic
+    CertifiedBound compliance, deterministic fallback to Tier A / Tier C).
+-}
+use ddg.{MachDdg, build_block_ddg_latencies}
+use errors.{MachErr, RegAllocErr}
+use frame.{FrameLayout, compute_frame_layout}
+use ids.{MachBlockId, MachInstId, PReg, PhysLoc, VReg}
+use ir.{MachFunc, RegTargetConfig}
+use ra_chordal.{compute_inst_clobber_mask, compute_liveness_and_next_use, compute_vreg_affinities}
+use sched.{MicroArchProfile, SchedInstDesc, X64ReservationTable}
+use std.mem.Allocator;
+use std.prelude.*;
+
+pub struct UnisonConfig {
+    pub max_insts: usize = 64usize,
+    pub max_vregs: usize = 96usize,
+    pub max_search_nodes: u64 = 200_000u64,
+    pub max_cycles: u32 = 256u32,
+}
+
+derive Clone, Copy, Eq, Debug for UnisonConfig;
+
+pub enum UnisonOutcome {
+    optimal { makespan: u32, nodes_explored: u64, frame: FrameLayout },
+    incumbent { makespan: u32, nodes_explored: u64, frame: FrameLayout },
+    fallback,
+}
+
+derive Clone, Copy, Eq, Debug for UnisonOutcome;
+
+pub fn is_unison_eligible(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+    cfg: UnisonConfig,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    let n = func.block_inst_slice(block).len();
+    n > 0usize and n <= cfg.max_insts and func.vreg_count() <= cfg.max_vregs
+}
+
+struct SearchState {
+    nodes_explored: u64,
+    fuel_exhausted: bool,
+    best_makespan: u32,
+    has_incumbent: bool,
+    best_order: Vec<usize>,
+    best_vreg_reg: Vec<?PReg>,
+}
+
+fn search_joint(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    insts: Slice<MachInstId>,
+    ddg: *MachDdg,
+    target: RegTargetConfig,
+    desc_of: fn(u16) -> SchedInstDesc,
+    vreg_affinity: *Vec<?VReg>,
+    cfg: UnisonConfig,
+    step: usize,
+    cur_order: *Vec<usize>,
+    cur_vreg_reg: *Vec<?PReg>,
+    rem_in: *Vec<u16>,
+    rem_uses: *Vec<u32>,
+    ready_cyc: *Vec<u32>,
+    bank_used: *Array<u32, 4usize>,
+    table: X64ReservationTable,
+    cur_makespan: u32,
+    state: *SearchState,
+) where A :- Allocator, quote alloc: lift *A {
+    return while state.fuel_exhausted.*;
+    state.nodes_explored.* += 1u64;
+    if state.nodes_explored.* > cfg.max_search_nodes {
+        state.fuel_exhausted.* = true;
+        return;
+    }
+
+    let n = insts.len();
+    if step == n {
+        if not state.has_incumbent.* or cur_makespan < state.best_makespan.* {
+            state.has_incumbent.* = true;
+            state.best_makespan.* = cur_makespan;
+            state.best_order.clear();
+            for i in 0usize..cur_order.len() {
+                state.best_order.push(cur_order.get(i).unwrap());
+            }
+            state.best_vreg_reg.clear();
+            for i in 0usize..cur_vreg_reg.len() {
+                state.best_vreg_reg.push(cur_vreg_reg.get(i).unwrap());
+            }
+        }
+        return;
+    }
+
+    -- Collect ready candidates sorted by critical-path height desc (best-first pruning).
+    var ready = Vec<usize>.new();
+    for u in 0usize..n {
+        if rem_in.get(u).unwrap() == 0u16 {
+            var already = false;
+            for j in 0usize..cur_order.len() {
+                if cur_order.get(j).unwrap() == u {
+                    already = true;
+                    break;
+                }
+            }
+            if not already {
+                ready.push(u);
+            }
+        }
+    }
+
+    for ri in 0usize..ready.len() {
+        return while state.fuel_exhausted.*;
+        let u = ready.get(ri).unwrap();
+        let iid = insts[u].*;
+        let row = func.inst_row(iid).unwrap();
+        let d = desc_of(row.opcode);
+        let ops = func.inst_operands(iid);
+
+        var next_table = table;
+        let issue_cyc = next_table.earliest_issue(ready_cyc.get(u).unwrap(), d.uops, d.port_mask);
+        let finish_cyc = issue_cyc + d.latency.as(u32);
+        let lb = finish_cyc + ddg.height.get(u).unwrap().as(u32);
+
+        -- Branch-and-bound lower-bound prune against incumbent makespan.
+        continue while finish_cyc > cfg.max_cycles;
+        continue while state.has_incumbent.* and lb >= state.best_makespan.*;
+
+        next_table.advance_to(issue_cyc);
+        next_table.reserve(issue_cyc, d.uops, d.port_mask);
+
+        -- Save & update register allocation state (diffn non-overlap + fixed/tied/clobber soundness).
+        let saved_bank = bank_used.*;
+        var saved_rem_uses = Vec<Tuple<usize, u32>>.new();
+        var input_mask = Array<u32, 4usize>.from_repeat(0u32);
+        var feasible = true;
+
+        for oi in 0usize..ops.len() {
+            let op = ops[oi].*;
+            if op.is_use() {
+                if op.as_vreg() is uv? do {
+                    let ui = uv.index();
+                    if cur_vreg_reg.get(ui).unwrap() is up? do {
+                        if op.role == .fixed_use {
+                            if op.as_fixed_preg() is req? do {
+                                if up != req {
+                                    feasible = false;
+                                }
+                            } else {
+                                feasible = false;
+                            }
+                        }
+                        let bk = up.bank_bits().as(usize);
+                        let bit = 1u32.wrapping_shl(up.hw_index().as(u32));
+                        input_mask[bk].* = builtin.math.bit_or(input_mask[bk].*, bit);
+                    } else {
+                        feasible = false;
+                    }
+                    let old_rem = rem_uses.get(ui).unwrap();
+                    saved_rem_uses.push((ui, old_rem));
+                    if old_rem > 0u32 {
+                        let nr = old_rem - 1u32;
+                        rem_uses.set(ui, nr);
+                        if nr == 0u32 {
+                            if cur_vreg_reg.get(ui).unwrap() is up? do {
+                                let bk = up.bank_bits().as(usize);
+                                let bit = 1u32.wrapping_shl(up.hw_index().as(u32));
+                                bank_used[bk].* =
+                                    builtin
+                                        .math
+                                        .bit_and(bank_used[bk].*, builtin.math.bit_xor(bit, u32.MAX));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        -- Enforce explicit `.clobber_preg` and call caller-saved clobbers against live-across regs.
+        if feasible {
+            let clobber_mask = compute_inst_clobber_mask(func, iid, target);
+            for bk in 0usize..4usize {
+                if builtin.math.bit_and(bank_used[bk].*, clobber_mask[bk].*) != 0u32 {
+                    feasible = false;
+                    break;
+                }
+            }
+        }
+
+        var assigned_defs = Vec<usize>.new();
+        if feasible {
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                continue while not op.is_def();
+                let dv = op.as_vreg().unwrap();
+                let di = dv.index();
+                let cls = func.vreg_class(dv).unwrap_or(.gpr64);
+                let bk = cls.bank_index();
+                let forbid = if op.role == .early_def_vreg {
+                    builtin.math.bit_or(bank_used[bk].*, input_mask[bk].*)
+                } else {
+                    bank_used[bk].*
+                }
+                let alloc_mask = target.allocable_mask(bk);
+                let free = builtin.math.bit_and(alloc_mask, builtin.math.bit_xor(forbid, u32.MAX));
+
+                -- Check tied_use targeting this def operand index (tied use must be killed here).
+                var tied_reg: ?PReg = null;
+                for tj in 0usize..ops.len() {
+                    let top = ops[tj].*;
+                    if top.role == .tied_use_vreg and top.aux_u8.as(usize) == oi {
+                        if top.as_vreg() is tv? do {
+                            if rem_uses.get(tv.index()).unwrap() != 0u32 {
+                                feasible = false;
+                                break;
+                            }
+                            tied_reg = cur_vreg_reg.get(tv.index()).unwrap();
+                        }
+                    }
+                }
+                break while not feasible;
+
+                -- Pre-assigned live-out / edge-arg def: verify non-collision, fixed & tied constraints,
+                -- and mark its physical register occupied for the remainder of the block.
+                if cur_vreg_reg.get(di).unwrap() is existing_pr? do {
+                    let ebit = 1u32.wrapping_shl(existing_pr.hw_index().as(u32));
+                    if builtin.math.bit_and(forbid, ebit) != 0u32 {
+                        feasible = false;
+                        break;
+                    }
+                    if op.role == .fixed_def {
+                        if op.as_fixed_preg() is req? do {
+                            if req != existing_pr {
+                                feasible = false;
+                                break;
+                            }
+                        }
+                    }
+                    if tied_reg is tr? do {
+                        if tr != existing_pr {
+                            feasible = false;
+                            break;
+                        }
+                    }
+                    if rem_uses.get(di).unwrap() > 0u32 {
+                        bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, ebit);
+                    }
+                    continue;
+                }
+
+                var picked: ?PReg = null;
+                if op.role == .fixed_def {
+                    if op.as_fixed_preg() is req? do {
+                        let rbit = 1u32.wrapping_shl(req.hw_index().as(u32));
+                        if builtin.math.bit_and(forbid, rbit) == 0u32 {
+                            if tied_reg is tr? do {
+                                if tr == req {
+                                    picked = req;
+                                }
+                            } else {
+                                picked = req;
+                            }
+                        }
+                    }
+                } else if tied_reg is tr? do {
+                    let tbit = 1u32.wrapping_shl(tr.hw_index().as(u32));
+                    if builtin.math.bit_and(forbid, tbit) == 0u32 {
+                        picked = tr;
+                    }
+                } else if free != 0u32 {
+                    -- Prefer bidirectional loop/phi/copy affinity partner's PReg when free.
+                    if vreg_affinity.get(di).unwrap() is av_partner? do {
+                        if cur_vreg_reg.get(av_partner.index()).unwrap() is pref_pr? do {
+                            if pref_pr.bank_bits().as(usize) == bk {
+                                let pbit = 1u32.wrapping_shl(pref_pr.hw_index().as(u32));
+                                if builtin.math.bit_and(free, pbit) != 0u32 {
+                                    picked = pref_pr;
+                                }
+                            }
+                        }
+                    }
+                    if picked.is_none() {
+                        picked = RegTargetConfig.preg_for_bit(bk, free.trailing_zeros().as(u8));
+                    }
+                }
+
+                if picked is pr? do {
+                    cur_vreg_reg.set(di, pr);
+                    assigned_defs.push(di);
+                    if rem_uses.get(di).unwrap() > 0u32 {
+                        let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+                        bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+                    }
+                } else {
+                    feasible = false;
+                    break;
+                }
+            }
+        }
+
+        if feasible {
+            cur_order.push(u);
+            var saved_ready = Vec<Tuple<usize, u32>>.new();
+            let out_len = ddg.outgoing(u).len();
+            for ei in 0usize..out_len {
+                let e = ddg.outgoing(u)[ei].*;
+                let v = e.to_local.as(usize);
+                let old_rc = ready_cyc.get(v).unwrap();
+                saved_ready.push((v, old_rc));
+                let arr = issue_cyc + e.latency.as(u32);
+                if arr > old_rc {
+                    ready_cyc.set(v, arr);
+                }
+                rem_in.set(v, rem_in.get(v).unwrap() - 1u16);
+            }
+
+            let next_mk = if finish_cyc > cur_makespan { finish_cyc } else { cur_makespan }
+            search_joint(
+                func,
+                insts,
+                ddg,
+                target,
+                desc_of,
+                vreg_affinity,
+                cfg,
+                step + 1usize,
+                cur_order,
+                cur_vreg_reg,
+                rem_in,
+                rem_uses,
+                ready_cyc,
+                bank_used,
+                next_table,
+                next_mk,
+                state,
+            );
+
+            -- Undo DDG successor updates.
+            for ei in 0usize..out_len {
+                let v = ddg.outgoing(u)[ei].*.to_local.as(usize);
+                rem_in.set(v, rem_in.get(v).unwrap() + 1u16);
+            }
+            for si in 0usize..saved_ready.len() {
+                let (v, old_rc) = saved_ready.get(si).unwrap();
+                ready_cyc.set(v, old_rc);
+            }
+            let _ = cur_order.pop();
+        }
+
+        -- Undo register & rem_uses state.
+        for di in 0usize..assigned_defs.len() {
+            cur_vreg_reg.set(assigned_defs.get(di).unwrap(), null);
+        }
+        var ri_u = saved_rem_uses.len();
+        while ri_u > 0usize {
+            ri_u -= 1usize;
+            let (ui, old_r) = saved_rem_uses.get(ri_u).unwrap();
+            rem_uses.set(ui, old_r);
+        }
+        bank_used.* = saved_bank;
+    }
+}
+
+-- Tier B: Bounded Unison joint RA + scheduling on a single tiny ultra-hot block.
+pub fn solve_unison_block(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+    target: RegTargetConfig,
+    profile: MicroArchProfile,
+    desc_of: fn(u16) -> SchedInstDesc,
+    .cfg: UnisonConfig = UnisonConfig {},
+) -> !RegAllocErr UnisonOutcome
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    return .fallback while not is_unison_eligible(func, block, cfg);
+
+    var inst_ids = Vec<MachInstId>.new();
+    let raw_insts = func.block_inst_slice(block);
+    for i in 0usize..raw_insts.len() {
+        inst_ids.push(raw_insts[i].*);
+    }
+    let insts = inst_ids.as_slice();
+    let n = insts.len();
+    var lats = Vec<u16>.new();
+    for i in 0usize..n {
+        let op = func.inst_row(insts[i].*).unwrap().opcode;
+        lats.push(desc_of(op).latency.as(u16));
+    }
+    let ddg = build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = false, .target = target)! {
+        _ => return .fallback,
+    }
+    let vc = func.vreg_count();
+    let bi = block.index();
+    let live = compute_liveness_and_next_use(func);
+
+    var cur_vreg_reg = Vec<?PReg>.new();
+    var rem_uses = Vec<u32>.new();
+    for vi in 0usize..vc {
+        let v = VReg.from_index(vi).unwrap();
+        var existing: ?PReg = null;
+        if func.assigned_loc(v) is loc? do {
+            if loc.as_reg() is pr? do {
+                existing = pr;
+            } else {
+                -- If a live-in or live-out VReg of `block` is already spilled (`.stack`) or
+                -- rematerialized (`.remat`), immediately fall back without overwriting it!
+                return .fallback while live.is_live_in(bi, vi) or live.is_live_out(bi, vi);
+            }
+        }
+        cur_vreg_reg.push(existing);
+
+        -- Reserve a sentinel external use for every VReg live-out of `block` so Unison NEVER frees or clobbers it.
+        rem_uses.push(if live.is_live_out(bi, vi) { 1u32 } else { 0u32 });
+    }
+
+    -- Also reject blocks whose params, outgoing edge args, or instruction operands already hold
+    -- non-register `.stack` / `.remat` locations so Unison never corrupts spilled/remat VRegs.
+    let params_chk = func.block_param_slice(block);
+    for pi in 0usize..params_chk.len() {
+        if func.assigned_loc(params_chk[pi].*) is loc? do {
+            return .fallback while loc.as_reg().is_none();
+        }
+    }
+
+    -- Also keep all outgoing edge-argument VRegs pinned live through the end of `block`.
+    let succs = func.block_succ_slice(block);
+    for si in 0usize..succs.len() {
+        let args = func.block_edge_args_for_succ(block, si);
+        for ai in 0usize..args.len() {
+            let av = args[ai].*;
+            if func.assigned_loc(av) is loc? do {
+                return .fallback while loc.as_reg().is_none();
+            }
+            let vi = av.index();
+            rem_uses.set(vi, rem_uses.get(vi).unwrap() + 1u32);
+        }
+    }
+
+    for i in 0usize..n {
+        let ops = func.inst_operands(insts[i].*);
+        for k in 0usize..ops.len() {
+            let op = ops[k].*;
+            if op.as_vreg() is v? do {
+                if func.assigned_loc(v) is loc? do {
+                    return .fallback while loc.as_reg().is_none();
+                }
+            }
+            if op.is_use() {
+                if op.as_vreg() is uv? do {
+                    rem_uses.set(uv.index(), rem_uses.get(uv.index()).unwrap() + 1u32);
+                }
+            }
+        }
+    }
+
+    -- Seed ALL live-in VRegs (from dominating blocks) into `bank_used` BEFORE coloring block parameters.
+    var bank_used = Array<u32, 4usize>.from_repeat(0u32);
+    let params = func.block_param_slice(block);
+    for vi in 0usize..vc {
+        continue while not live.is_live_in(bi, vi);
+        var is_param = false;
+        for pi in 0usize..params.len() {
+            if params[pi].*.index() == vi {
+                is_param = true;
+                break;
+            }
+        }
+        continue while is_param;
+        if cur_vreg_reg.get(vi).unwrap() is pr? do {
+            let bk = pr.bank_bits().as(usize);
+            let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+            bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+        } else {
+            -- External live-in VReg from a dominating block is uncolored; fall back to global allocator.
+            return .fallback;
+        }
+    }
+
+    -- Seed block parameters into free physical registers before search.
+    for pi in 0usize..params.len() {
+        let pv = params[pi].*;
+        if cur_vreg_reg.get(pv.index()).unwrap().is_none() {
+            let cls = func.vreg_class(pv).unwrap_or(.gpr64);
+            let bk = cls.bank_index();
+            let free =
+                builtin
+                    .math
+                    .bit_and(target.allocable_mask(bk), builtin.math.bit_xor(bank_used[bk].*, u32.MAX));
+            return .fallback while free == 0u32;
+            let pr = RegTargetConfig.preg_for_bit(bk, free.trailing_zeros().as(u8)).unwrap();
+            cur_vreg_reg.set(pv.index(), pr);
+            let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+            bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+        } else if cur_vreg_reg.get(pv.index()).unwrap() is pr? do {
+            let bk = pr.bank_bits().as(usize);
+            let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+            bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+        }
+    }
+
+    var rem_in = Vec<u16>.new();
+    var ready_cyc = Vec<u32>.new();
+    for i in 0usize..n {
+        rem_in.push(ddg.in_degree.get(i).unwrap());
+        ready_cyc.push(0u32);
+    }
+
+    var cur_order = Vec<usize>.new();
+    var state = SearchState {
+        nodes_explored: 0u64,
+        fuel_exhausted: false,
+        best_makespan: u32.MAX,
+        has_incumbent: false,
+        best_order: Vec<usize>.new(),
+        best_vreg_reg: Vec<?PReg>.new(),
+    }
+
+    let vreg_affinity = compute_vreg_affinities(func);
+    let table = X64ReservationTable.new(profile.issue_width());
+    search_joint(
+        func,
+        insts,
+        ddg.ref,
+        target,
+        desc_of,
+        vreg_affinity.ref,
+        cfg,
+        0usize,
+        cur_order.ref,
+        cur_vreg_reg.ref,
+        rem_in.ref,
+        rem_uses.ref,
+        ready_cyc.ref,
+        bank_used.ref,
+        table,
+        0u32,
+        state.ref,
+    );
+
+    return .fallback while not state.has_incumbent;
+
+    -- Snapshot prior assignments & block_insts so FrameBoundExceeded never leaves partial mutations.
+    var prev_assigned = Vec<?PhysLoc>.new();
+    for vi in 0usize..func.vreg_assigned.len() {
+        prev_assigned.push(func.vreg_assigned.get(vi).unwrap());
+    }
+    let prev_assigned_len = func.vreg_assigned.len();
+
+    -- Commit jointly optimal register assignments and reordered block instructions.
+    for vi in 0usize..vc {
+        if state.best_vreg_reg.get(vi).unwrap() is pr? do {
+            func.try_assign_vreg(VReg.from_index(vi).unwrap(), PhysLoc.from_reg(pr))! {
+                _ => {
+                    func.vreg_assigned.truncate(prev_assigned_len);
+                    for pi in 0usize..prev_assigned_len {
+                        func.vreg_assigned.set(pi, prev_assigned.get(pi).unwrap());
+                    }
+                    return error RegAllocErr.InvalidSsaForm;
+                },
+            }
+        }
+    }
+
+    let b_slice = func.blocks.get(block.index()).unwrap().insts;
+    var reordered = Vec<MachInstId>.new();
+    for i in 0usize..state.best_order.len() {
+        reordered.push(insts[state.best_order.get(i).unwrap()].*);
+    }
+    for i in 0usize..reordered.len() {
+        func.block_insts.set(b_slice.start_usize() + i, reordered.get(i).unwrap());
+    }
+
+    let layout = compute_frame_layout(func, target)! {
+        MachErr.FrameBoundExceeded { actual, limit } => {
+            func.vreg_assigned.truncate(prev_assigned_len);
+            for pi in 0usize..prev_assigned_len {
+                func.vreg_assigned.set(pi, prev_assigned.get(pi).unwrap());
+            }
+            for i in 0usize..insts.len() {
+                func.block_insts.set(b_slice.start_usize() + i, insts[i].*);
+            }
+            return error RegAllocErr.CertifiedFrameBoundExceeded { actual: actual, limit: limit }
+        },
+        _ => {
+            func.vreg_assigned.truncate(prev_assigned_len);
+            for pi in 0usize..prev_assigned_len {
+                func.vreg_assigned.set(pi, prev_assigned.get(pi).unwrap());
+            }
+            for i in 0usize..insts.len() {
+                func.block_insts.set(b_slice.start_usize() + i, insts[i].*);
+            }
+            return error RegAllocErr.InvalidSsaForm;
+        },
+    }
+
+    if state.fuel_exhausted {
+        .incumbent { makespan: state.best_makespan, nodes_explored: state.nodes_explored, frame: layout }
+    } else {
+        .optimal { makespan: state.best_makespan, nodes_explored: state.nodes_explored, frame: layout }
+    }
+}

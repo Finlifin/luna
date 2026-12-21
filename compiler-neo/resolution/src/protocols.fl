@@ -62,7 +62,7 @@ pub fn observe_pattern_view(
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .args: ?Slice<TypeRef> = null,
-    .builder: ?*BodyIrBuilder<> = null,
+    .builder: ?*BodyIrBuilder = null,
     .delivery: ?Slice<RuntimeDelivery> = null,
 ) -> PatternOutcome
 where
@@ -114,7 +114,7 @@ pub fn resolve_pattern_view(
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .args: ?Slice<TypeRef> = null,
-    .builder: ?*BodyIrBuilder<> = null,
+    .builder: ?*BodyIrBuilder = null,
     .delivery: ?Slice<RuntimeDelivery> = null,
 ) -> ?PatternViewWitness
 where
@@ -152,7 +152,7 @@ pub fn resolve_capability(
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .args: ?Slice<TypeRef> = null,
-    .builder: ?*BodyIrBuilder<> = null,
+    .builder: ?*BodyIrBuilder = null,
     .delivery: ?Slice<RuntimeDelivery> = null,
 ) -> SelectOutcome
 where

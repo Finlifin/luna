@@ -758,7 +758,7 @@ fn issue_0076_affine_scrutinee_pattern_binding_guard_move_vs_borrow() {
         &fcu,
         "peek_and_fail",
         ContractBoundary::Public,
-        DeclFlags::IS_PUBLIC,
+        DeclFlags::IS_PUBLIC | DeclFlags::IS_PURE,
     );
     publish_fn_sig(
         &fcu,
@@ -766,7 +766,7 @@ fn issue_0076_affine_scrutinee_pattern_binding_guard_move_vs_borrow() {
         &[ptr_owned_ty],
         TermId::BOOL,
         SafetyLevel::Safe,
-        DeclAttrBits::empty(),
+        DeclAttrBits::PURITY_P4,
     );
     let peek_and_fail_sig = fcu.decls.sigs.get(peek_and_fail.0).unwrap().sig;
 

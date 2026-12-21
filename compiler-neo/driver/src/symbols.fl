@@ -49,7 +49,7 @@ impl Cursor {
         n
     }
 
-    fn identifier(*self, out: *String<>) -> bool {
+    fn identifier(*self, out: *String) -> bool {
         let escaped = self.eat(120u8);
         let n? = self.number(true) else { return false; }
         return false while n > self.bytes.*.len() - self.at.*;
@@ -73,7 +73,7 @@ impl Cursor {
         }
 
         return false while escaped == plain;
-        let text = String<>.from_utf8(data.as_slice())! {
+        let text = String.from_utf8(data.as_slice())! {
             _ => return false,
         }
 
@@ -81,7 +81,7 @@ impl Cursor {
         true
     }
 
-    fn path(*self, out: *String<>) -> bool {
+    fn path(*self, out: *String) -> bool {
         return false while not self.eat(80u8) or not self.identifier(out);
         while not self.eat(78u8) {
             let kind? = self.take() else { return false; }
@@ -93,7 +93,7 @@ impl Cursor {
         self.identifier(out)
     }
 
-    fn args(*self, out: *String<>, depth: usize) -> bool {
+    fn args(*self, out: *String, depth: usize) -> bool {
         return false while depth > 64usize or not self.eat(71u8);
         let n? = self.number(false) else { return false; }
         return false while n > self.bytes.*.len() - self.at.*;
@@ -155,7 +155,7 @@ impl Cursor {
         true
     }
 
-    fn read_view(*self, out: *String<>) -> bool {
+    fn read_view(*self, out: *String) -> bool {
         if self.eat(90u8) {
             out.push_str("‹…›");
             if self.eat(78u8) {
@@ -175,9 +175,9 @@ impl Cursor {
 }
 
 struct Symbol {
-    display: String<>,
+    display: String,
     kind: str,
-    digest: String<>,
+    digest: String,
 }
 
 fn decode(name: str) -> ?Symbol {
@@ -205,16 +205,16 @@ fn decode(name: str) -> ?Symbol {
     }
 
     var cursor = Cursor { bytes: bytes.slice(5usize, end)? }
-    var display = String<>.new();
+    var display = String.new();
     return null while not cursor.read_view(display.ref) or cursor.at != end - 5usize;
     Symbol {
         display: display,
         kind: kind,
-        digest: String<>.from_str(name.slice((end + 1usize).as(u64), bytes.len().as(u64))?),
+        digest: String.from_str(name.slice((end + 1usize).as(u64), bytes.len().as(u64))?),
     }
 }
 
-fn demangle(name: str, verbose: bool, format: OutputFormat) -> String<> {
+fn demangle(name: str, verbose: bool, format: OutputFormat) -> String {
     let fallback = when {
         name.starts_with("_FL3") => "Malformed",
         name.starts_with("_FL") => "UnknownVersion",
@@ -223,8 +223,8 @@ fn demangle(name: str, verbose: bool, format: OutputFormat) -> String<> {
 
     let symbol =
         decode(name)
-            .unwrap_or(Symbol { display: String<>.from_str(name), kind: fallback, digest: String<>.new() });
-    var out = String<>.new();
+            .unwrap_or(Symbol { display: String.from_str(name), kind: fallback, digest: String.new() });
+    var out = String.new();
 
     if format matches .json or .jsonl {
         out.push_str("{\"symbol\":");

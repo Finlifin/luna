@@ -112,7 +112,10 @@ impl<'a> AstScanner<'a> {
                 NodeKind::TypealiasDef | NodeKind::NewtypeDef => {
                     self.scan_named_type(parent_scope, inner, vis)?
                 }
-                NodeKind::ConstDef | NodeKind::ConstDecl | NodeKind::StaticDef => {
+                NodeKind::ConstDef
+                | NodeKind::ConstDecl
+                | NodeKind::StaticDef
+                | NodeKind::StaticVarDef => {
                     let name = self.extract_name(self.ast.get_children(inner)[0])?;
                     let def_id = self.def_gen.next();
                     self.define_in_scope(
@@ -144,7 +147,7 @@ impl<'a> AstScanner<'a> {
                     let name = self.extract_named_impl_symbol(inner)?;
                     self.scan_impl_def(parent_scope, inner, ImplKind::Inherent, Some(name), vis)?;
                 }
-                NodeKind::ImplTraitDef => {
+                NodeKind::ImplTraitDef | NodeKind::NegImplTraitDef => {
                     self.scan_impl_def(parent_scope, inner, ImplKind::TraitImpl, None, vis)?;
                 }
                 NodeKind::NamedImplTraitDef => {
@@ -955,11 +958,10 @@ impl<'a> AstScanner<'a> {
         Ok(())
     }
 
-    /// Strip leading `SuperPath` / `PackagePath` nodes and return the anchor
-    /// plus the innermost path node.
+    /// Strip leading `SuperPath` nodes and return the anchor plus the
+    /// innermost path node.
     ///
     /// `..a.b` → `(Super(2), projection_path(a, b))`
-    /// `@a.b`  → `(Package,  projection_path(a, b))`
     /// `a.b`   → `(Local,    projection_path(a, b))`
     fn extract_path_anchor(&self, node: NodeIndex) -> ResolveResult<(PathAnchor, NodeIndex)> {
         let Some((kind, _span, children)) = self.ast.get_node(node) else {
@@ -972,16 +974,9 @@ impl<'a> AstScanner<'a> {
                 let depth = match inner_anchor {
                     PathAnchor::Local => 1,
                     PathAnchor::Super(n) => n + 1,
-                    PathAnchor::Package => {
-                        return Err(ResolveError::InvalidNodeType {
-                            message: "Cannot nest `@` inside `.` path prefix".into(),
-                            span: self.ast.get_span(node).unwrap_or_default(),
-                        });
-                    }
                 };
                 Ok((PathAnchor::Super(depth), inner_node))
             }
-            NodeKind::PackagePath => Ok((PathAnchor::Package, children[0])),
             _ => Ok((PathAnchor::Local, node)),
         }
     }

@@ -1,7 +1,7 @@
 -- The default method keeps an abstract Element in its definition.
 -- Each call checks the Element selected by its own implementation.
 trait Source {
-    assoc Element: .Type'builtin = bool;
+    assoc Element: Type = bool;
 
     fn keep(value: Self.as(Source).Element) -> Self.as(Source).Element {
         value
@@ -19,7 +19,7 @@ struct Letters {}
 impl Source for Flags {}
 
 impl Source for Letters {
-    assoc Element: .Type'builtin = 'x''type;
+    assoc Element: Type = 'x''type;
 
     fn keep(value: Self.as(Source).Element) -> Self.as(Source).Element {
         value

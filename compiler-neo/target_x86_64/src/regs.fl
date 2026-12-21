@@ -1,0 +1,399 @@
+{-
+    Zero-niche `discrete_tag` x86-64 register, scale, condition-code, and
+    memory-addressing types (`Type.size_of(?Id) == 1usize`).
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use std.prelude.*;
+
+{- 4-bit physical general-purpose register encoding (0..15); 16..255 form ?Gpr64 niche. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Gpr64 {
+    rax = 0,
+    rcx = 1,
+    rdx = 2,
+    rbx = 3,
+    rsp = 4,
+    rbp = 5,
+    rsi = 6,
+    rdi = 7,
+    r8 = 8,
+    r9 = 9,
+    r10 = 10,
+    r11 = 11,
+    r12 = 12,
+    r13 = 13,
+    r14 = 14,
+    r15 = 15,
+}
+
+derive Clone, Copy, Eq, Debug for Gpr64;
+
+impl Gpr64 {
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn low3(self) -> BitVec<3> = self'bitvec[0..3];
+
+    pub pure fn hi1(self) -> BitVec<1> = self'bitvec[3..4];
+
+    pub pure fn needs_rex_ext(self) -> bool = self.hi1() != 0;
+
+    -- `rsp` (4) and `r12` (12) share low3 == 0b100, requiring a mandatory SIB byte.
+    pub pure fn is_rsp_or_r12(self) -> bool = self.low3() == 0b100;
+
+    -- `rbp` (5) and `r13` (13) share low3 == 0b101, promoting disp0 to disp8 = 0.
+    pub pure fn is_rbp_or_r13(self) -> bool = self.low3() == 0b101;
+
+    -- `rsp`, `rbp`, `rsi`, `rdi` require an explicit empty REX prefix (0x40) for 8-bit `spl/bpl/sil/dil`.
+    pub pure fn needs_rex_for_byte_reg(self) -> bool {
+        let code = self.raw_u8();
+        code >= 4u8 and code <= 7u8
+    }
+
+    pub pure fn bit_mask(self) -> BitVec<16> =
+        builtin.math.wrapping_shl(1u16, self.raw_u8().as(u32))'bitvec;
+
+    pub pure fn name(self) -> str {
+        self match {
+            .rax => "rax",
+            .rcx => "rcx",
+            .rdx => "rdx",
+            .rbx => "rbx",
+            .rsp => "rsp",
+            .rbp => "rbp",
+            .rsi => "rsi",
+            .rdi => "rdi",
+            .r8 => "r8",
+            .r9 => "r9",
+            .r10 => "r10",
+            .r11 => "r11",
+            .r12 => "r12",
+            .r13 => "r13",
+            .r14 => "r14",
+            .r15 => "r15",
+        }
+    }
+}
+
+impl Display for Gpr64 {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+{- 1B SSE2/SSSE3/AVX 128-bit XMM register encoding (`at: 0..16`); 16..255 form `?XmmReg` niche. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum XmmReg {
+    at: 0..16,
+}
+
+impl Clone for XmmReg {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for XmmReg {}
+
+impl Eq for XmmReg {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl Debug for XmmReg {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("xmm")!;
+        let idx = self.*.raw_u8();
+        idx.as(Debug).write_debug(output)
+    }
+}
+
+impl XmmReg {
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn low3(self) -> BitVec<3> = self'bitvec[0..3];
+
+    pub pure fn bit3(self) -> BitVec<1> = self'bitvec[3..4];
+
+    pub pure fn low4(self) -> BitVec<4> = self'bitvec[0..4];
+
+    pub pure fn bit_mask(self) -> BitVec<16> =
+        builtin.math.wrapping_shl(1u16, self.raw_u8().as(u32))'bitvec;
+
+    pub pure fn as_ymm(self) -> YmmReg = .at(self.raw_u8());
+
+    pub pure fn as_zmm(self) -> ZmmReg = .at(self.raw_u8());
+}
+
+{- 1B AVX/AVX2 256-bit YMM register encoding (`at: 0..16`); 16..255 form `?YmmReg` niche. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum YmmReg {
+    at: 0..16,
+}
+
+impl Clone for YmmReg {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for YmmReg {}
+
+impl Eq for YmmReg {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl Debug for YmmReg {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("ymm")!;
+        let idx = self.*.raw_u8();
+        idx.as(Debug).write_debug(output)
+    }
+}
+
+impl YmmReg {
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn low3(self) -> BitVec<3> = self'bitvec[0..3];
+
+    pub pure fn bit3(self) -> BitVec<1> = self'bitvec[3..4];
+
+    pub pure fn low4(self) -> BitVec<4> = self'bitvec[0..4];
+
+    pub pure fn as_xmm(self) -> XmmReg = .at(self.raw_u8());
+
+    pub pure fn as_zmm(self) -> ZmmReg = .at(self.raw_u8());
+}
+
+{- 1B AVX-512 512-bit ZMM register encoding (`at: 0..32`); 32..255 form `?ZmmReg` niche. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum ZmmReg {
+    at: 0..32,
+}
+
+impl Clone for ZmmReg {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for ZmmReg {}
+
+impl Eq for ZmmReg {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl Debug for ZmmReg {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("zmm")!;
+        let idx = self.*.raw_u8();
+        idx.as(Debug).write_debug(output)
+    }
+}
+
+impl ZmmReg {
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn low3(self) -> BitVec<3> = self'bitvec[0..3];
+
+    pub pure fn bit3(self) -> BitVec<1> = self'bitvec[3..4];
+
+    pub pure fn bit4(self) -> BitVec<1> = self'bitvec[4..5];
+
+    pub pure fn low4(self) -> BitVec<4> = self'bitvec[0..4];
+
+    pub pure fn bit_mask(self) -> BitVec<32> =
+        builtin.math.wrapping_shl(1u32, self.raw_u8().as(u32))'bitvec;
+}
+
+{- 3-bit AVX-512 opmask register encoding (k0..k7); 8..255 form ?KMaskReg niche. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum KMaskReg {
+    k0 = 0,
+    k1 = 1,
+    k2 = 2,
+    k3 = 3,
+    k4 = 4,
+    k5 = 5,
+    k6 = 6,
+    k7 = 7,
+}
+
+derive Clone, Copy, Eq, Debug for KMaskReg;
+
+impl KMaskReg {
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn low3(self) -> BitVec<3> = self'bitvec[0..3];
+
+    pub pure fn name(self) -> str {
+        self match {
+            .k0 => "k0",
+            .k1 => "k1",
+            .k2 => "k2",
+            .k3 => "k3",
+            .k4 => "k4",
+            .k5 => "k5",
+            .k6 => "k6",
+            .k7 => "k7",
+        }
+    }
+}
+
+pub enum RegWidth {
+    w8,
+    w16,
+    w32,
+    w64,
+}
+
+derive Clone, Copy, Eq, Debug for RegWidth;
+
+{- 2-bit SIB scale factor encoding (0=1x, 1=2x, 2=4x, 3=8x). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Scale {
+    x1 = 0,
+    x2 = 1,
+    x4 = 2,
+    x8 = 3,
+}
+
+derive Clone, Copy, Eq, Debug for Scale;
+
+impl Scale {
+    pub pure fn bits(self) -> BitVec<2> = self'bitvec[0..2];
+
+    pub pure fn factor(self) -> u8 {
+        self match {
+            .x1 => 1u8,
+            .x2 => 2u8,
+            .x4 => 4u8,
+            .x8 => 8u8,
+        }
+    }
+
+    pub pure fn from_factor(f: u8) -> ?Self {
+        f match {
+            1u8 => Scale.x1,
+            2u8 => Scale.x2,
+            4u8 => Scale.x4,
+            8u8 => Scale.x8,
+            _ => null,
+        }
+    }
+}
+
+{- Exact Intel SDM Vol.2 4-bit condition codes (`tttn`, 0x0..0xF). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum CondCode {
+    o = 0,
+    no = 1,
+    b = 2,
+    ae = 3,
+    e = 4,
+    ne = 5,
+    be = 6,
+    a = 7,
+    s = 8,
+    ns = 9,
+    p = 10,
+    np = 11,
+    l = 12,
+    ge = 13,
+    le = 14,
+    g = 15,
+}
+
+derive Clone, Copy, Eq, Debug for CondCode;
+
+impl CondCode {
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    -- Inverting bit 0 yields the logical negation of every x86 condition code.
+    pub pure fn invert(self) -> Self {
+        self match {
+            .o => .no,
+            .no => .o,
+            .b => .ae,
+            .ae => .b,
+            .e => .ne,
+            .ne => .e,
+            .be => .a,
+            .a => .be,
+            .s => .ns,
+            .ns => .s,
+            .p => .np,
+            .np => .p,
+            .l => .ge,
+            .ge => .l,
+            .le => .g,
+            .g => .le,
+        }
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .o => "o",
+            .no => "no",
+            .b => "b",
+            .ae => "ae",
+            .e => "e",
+            .ne => "ne",
+            .be => "be",
+            .a => "a",
+            .s => "s",
+            .ns => "ns",
+            .p => "p",
+            .np => "np",
+            .l => "l",
+            .ge => "ge",
+            .le => "le",
+            .g => "g",
+        }
+    }
+}
+
+impl Display for CondCode {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+{- Structured x86-64 memory operand representation. -}
+pub enum MemAddr {
+    base_disp { base: Gpr64, disp: i32 },
+    base_index { base: Gpr64, index: Gpr64, scale: Scale, disp: i32 },
+    rip_rel { disp: i32 },
+}
+
+derive Clone, Copy, Eq, Debug for MemAddr;
+
+impl MemAddr {
+    pub pure fn base(reg: Gpr64) -> Self = MemAddr.base_disp { base: reg, disp: 0i32 }
+
+    pub pure fn disp(reg: Gpr64, offset: i32) -> Self = MemAddr.base_disp { base: reg, disp: offset }
+
+    pub pure fn indexed(base: Gpr64, index: Gpr64, scale: Scale, disp: i32) -> Self {
+        MemAddr.base_index { base: base, index: index, scale: scale, disp: disp }
+    }
+
+    pub pure fn rip(offset: i32) -> Self = MemAddr.rip_rel { disp: offset }
+}

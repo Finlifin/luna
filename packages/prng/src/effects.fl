@@ -78,7 +78,11 @@ pub fn random_exponential(rate: f64) -> #Random !PrngErr f64 {
     -math.log(1.0 - random_f64()) / rate
 }
 
-pub fn random_shuffle(slice: Slice<T>) -> #Random void where T {
+pub fn random_shuffle(slice: Slice<T>) -> #Random void
+where
+    T,
+    outcomes modify(slice) and read(.heap) and write(.heap) and kill(slice) and system(),
+{
     var remaining = slice.len();
     while remaining > 1usize {
         let j = random_bounded_u64(remaining.as(u64))! {

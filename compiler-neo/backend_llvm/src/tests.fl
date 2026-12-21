@@ -35,11 +35,11 @@ fn config(opt: u8, artifact: ArtifactKind) -> CodegenConfig {
     }
 }
 
-fn plan(pool: *SemanticPool<>, cfg: CodegenConfig) -> CguPlan {
+fn plan(pool: *SemanticPool, cfg: CodegenConfig) -> CguPlan {
     let owner = cfg.entry.unwrap();
     let ty = TypeId.from_term(pool, TermId.ty_u32).unwrap();
     var unit =
-        IirUnit<>
+        IirUnit
             .new(
                 MonoKey { decl: owner, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
                 PhysicalCodegenKey {
@@ -61,7 +61,7 @@ fn plan(pool: *SemanticPool<>, cfg: CodegenConfig) -> CguPlan {
             );
     unit.root = id;
     unit.refresh_hash(pool);
-    var units = Vec<IirUnit<>>.new();
+    var units = Vec<IirUnit>.new();
     units.push(unit);
     CguPlan.build(units, cfg, pool)
 }
@@ -73,7 +73,7 @@ fn run(object: Slice<u8>, .runtime: Slice<u8> = Slice<u8>.empty()) -> i32 {
     let exe = std.fmt.format("{}/exe", path.as_str());
     std.fs.write_slice(obj.as_str(), object).unwrap();
 
-    var cc = Command<>.new("cc");
+    var cc = Command.new("cc");
     let _ = cc.arg(obj.as_str());
     let support = std.fmt.format("{}/rt.o", path.as_str());
     if not runtime.is_empty() {
@@ -85,7 +85,7 @@ fn run(object: Slice<u8>, .runtime: Slice<u8> = Slice<u8>.empty()) -> i32 {
     let _ = cc.arg("-o");
     let _ = cc.arg(exe.as_str());
     std.panic.assert(cc.status().unwrap().success());
-    var invoke = Command<>.new(exe.as_str());
+    var invoke = Command.new(exe.as_str());
     let status = invoke.status().unwrap();
     std.fs.remove_file(exe.as_str()).unwrap();
     std.fs.remove_file(obj.as_str()).unwrap();
@@ -98,7 +98,7 @@ fn run(object: Slice<u8>, .runtime: Slice<u8> = Slice<u8>.empty()) -> i32 {
 }
 
 test compile_link_and_execute_cgu {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let backend = LlvmBackend.open().unwrap();
     for i in 0u8..2u8 {
         let cfg = config(2u8 * i, .native_object);
@@ -109,18 +109,18 @@ test compile_link_and_execute_cgu {
 }
 
 test passbuilder_and_artifact_kinds {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let backend = LlvmBackend.open().unwrap();
     var cfg = config(2u8, .llvm_ir_text);
     let module = plan(pool.ref, cfg);
     let cgu = module.groups[0usize];
     for size in 0u8..3u8 {
         cfg.opt_size = size;
-        let ir = String<>.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
+        let ir = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
         std.panic.assert(ir.as_str().contains("define") and ir.as_str().contains("@main("));
     }
     cfg.artifact = .target_asm;
-    let text = String<>.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
+    let text = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
     std.panic.assert(text.as_str().contains("main:"));
     cfg.lto = .thin_lto;
     cfg.artifact = .thinlto_bitcode;
@@ -130,13 +130,13 @@ test passbuilder_and_artifact_kinds {
 
 test debug_metadata_and_cross_target_selection {
     let backend = LlvmBackend.open().unwrap();
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var cfg = config(0u8, .llvm_ir_text);
     let module = plan(pool.ref, cfg);
     let cgu = module.groups[0usize];
     for mode in 0usize..2usize {
         cfg.debug = if mode == 0usize { .lines } else { .full }
-        let text = String<>.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
+        let text = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
         std
             .panic
             .assert(text.as_str().contains("!DICompileUnit") and text.as_str().contains("!DISubprogram"));
@@ -162,12 +162,12 @@ test debug_metadata_and_cross_target_selection {
 fn companion_symbol(
     ctx: *llvm_kit.Context,
     ir: *llvm_kit.Module,
-    cgu: *luna_iir.CguUnit<>,
-    pool: *SemanticPool<>,
+    cgu: *luna_iir.CguUnit,
+    pool: *SemanticPool,
     cfg: *CodegenConfig,
     key: PhysicalCodegenKey,
-) -> String<> {
-    var world = luna_pool.PoolLayoutWorld<>.new(pool);
+) -> String {
+    var world = luna_pool.PoolLayoutWorld.new(pool);
     let program = emit.Program { ctx: ctx, ir: ir, cgu: cgu, pool: pool, cfg: cfg, world: world.ref }
     program.symbol(key)
 }
@@ -175,7 +175,7 @@ fn companion_symbol(
 -- LLVM lowers trap to ud2 on the Linux x86-64 target used by this harness.
 -- An unchecked idiv would instead deliver SIGFPE, or turn into poison at O2.
 fn signed_operation(op: luna_body_ir.RawOp, x: i64, y: i64, expected: i32) {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var u = emit_data.test_unit(pool.ref);
     u.return_ty = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
     u.behavior.terminates = true;

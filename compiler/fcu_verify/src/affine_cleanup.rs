@@ -158,6 +158,9 @@ struct LocalTrackExtra {
     /// Field indices for which per-field dynamic drop flags have been emitted.
     field_drop_flags_emitted: SmallVec<[u32; 4]>,
     borrowed_fields: SmallVec<[u32; 4]>,
+    /// Outer locals pinned by this local's runtime-dependent `TypeRef.env` (`HAS_LOCAL`,
+    /// e.g. custom allocator `a.ref` in `Box<T, .allocator = a.ref>`; Issue 0190).
+    env_borrows: SmallVec<[LocalIdx; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,6 +266,9 @@ impl LocalTrack {
 #[derive(Clone, Debug)]
 struct ScopeFrame {
     locals: SmallVec<[LocalIdx; 8]>,
+    /// Non-owning `PatView::Observe` locals registered solely so their `env_borrows`
+    /// are released on scope exit / guard-false / return without running drop or linear checks.
+    observe_locals: SmallVec<[LocalIdx; 4]>,
 }
 
 #[derive(Clone, Debug)]
@@ -284,6 +290,7 @@ impl FlowState {
             prep_scopes: SmallVec::new(),
             scopes: vec![ScopeFrame {
                 locals: SmallVec::new(),
+                observe_locals: SmallVec::new(),
             }],
             dp_slots: SmallVec::new(),
             diverged: false,
@@ -322,7 +329,16 @@ impl FlowState {
     fn push_scope(&mut self) {
         self.scopes.push(ScopeFrame {
             locals: SmallVec::new(),
+            observe_locals: SmallVec::new(),
         });
+    }
+
+    fn declare_observe_in_scope(&mut self, local: LocalIdx) {
+        if let Some(top) = self.scopes.last_mut()
+            && !top.observe_locals.contains(&local)
+        {
+            top.observe_locals.push(local);
+        }
     }
 
     fn declare_in_scope(&mut self, local: LocalIdx) {
@@ -382,6 +398,22 @@ impl FlowState {
         }
     }
 
+    fn release_env_borrows_held_by(&mut self, holder: LocalIdx) {
+        let envs: SmallVec<[LocalIdx; 2]> = self
+            .locals
+            .get_mut(holder.index())
+            .and_then(|t| t.extra.as_deref_mut())
+            .map(|e| std::mem::take(&mut e.env_borrows))
+            .unwrap_or_default();
+        for owner in envs {
+            self.release_borrow_target(BorrowTarget {
+                owner,
+                is_mut: false,
+                field: None,
+            });
+        }
+    }
+
     fn release_borrow_held_by(&mut self, holder: LocalIdx) {
         let held = self
             .locals
@@ -390,6 +422,7 @@ impl FlowState {
         if let Some(target) = held {
             self.release_borrow_target(target);
         }
+        self.release_env_borrows_held_by(holder);
     }
 }
 
@@ -406,6 +439,17 @@ struct LoopFrame {
     break_states: Vec<FlowState>,
     /// States observed on `Continue(label)`.
     continue_states: Vec<FlowState>,
+}
+
+#[derive(Clone, Debug)]
+struct ClosureCaptureFrame {
+    /// Non-Copy captures belonging to this closure frame.
+    non_copy_captures: SmallVec<[LocalIdx; 4]>,
+    /// Set whenever any capture in `non_copy_captures` is moved (whole or partial) on any
+    /// reachable execution path inside the closure body, including diverging branches.
+    moved_any_capture: bool,
+    /// Callable captures invoked on any reachable path inside the closure body.
+    invoked_captures: SmallVec<[LocalIdx; 4]>,
 }
 
 /// Evaluates an expression and returns an optional `BorrowTarget` if the expression directly
@@ -433,10 +477,12 @@ struct AffineChecker<'a, 'fcu> {
     /// Outer enclosing scopes are unwound and dropped by the `EffectHandle` site after
     /// the handled computation unwinds, so handler-arm `return` must only drop arm-local scopes.
     effect_handler_min_scope_depth: Vec<usize>,
-    /// Active capturing handler arm frames: `(min_scope_depth, pre_arm_locals, already_reported_outer_moves)`.
-    /// Used at `ExprView::EffectResume` to emit tail-resume arm-scope cleanup sites (Issue 0043A)
-    /// and enforce multi-shot outer local move checks (Issue 0048).
-    capturing_handler_frames: Vec<(usize, Vec<LocalTrack>, SmallVec<[LocalIdx; 4]>)>,
+    /// Active repeatable (non-`DirectPassing`) handler arm frames:
+    /// `(min_scope_depth, pre_arm_locals, already_reported_outer_moves, is_capturing)`.
+    /// `verify_handler_arm_moves` runs at `ExprView::EffectResume` for all repeatable
+    /// handler arms (Issue 0048 & Issue 0259); arm-scope stack-switch cleanup runs when
+    /// `is_capturing` is true (Issue 0043A).
+    capturing_handler_frames: Vec<(usize, Vec<LocalTrack>, SmallVec<[LocalIdx; 4]>, bool)>,
     /// Function-entry `Linear` `DirectPassing` ops declared on this function's own effect row
     /// (`(op_decl, site_expr)`), checked at function exit / `return` / early error exit (Issue 0034).
     entry_linear_dp_ops: SmallVec<[(fcu::DeclId, ExprId); 2]>,
@@ -449,6 +495,11 @@ struct AffineChecker<'a, 'fcu> {
     )>,
     /// Nesting depth of `ExprView::UnsafeScope` (Issue 0040 Defect A).
     unsafe_depth: u32,
+    /// When `true`, suppress diagnostics, cleanup site emission, and drop-root recording
+    /// while probing whether a closure body moves any non-Copy capture on any reachable path.
+    probe_mode: bool,
+    /// Stack of active closure frames tracking capture moves and invocations across all paths.
+    closure_capture_frames: Vec<ClosureCaptureFrame>,
     last_expr_is_oneshot_closure: bool,
     last_expr_is_proven_repeatable: bool,
     last_expr_is_linear_closure: bool,
@@ -468,6 +519,22 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         format!("local #{}", local.0)
     }
 
+    fn note_local_moved(&mut self, local: LocalIdx) {
+        for frame in &mut self.closure_capture_frames {
+            if frame.non_copy_captures.contains(&local) {
+                frame.moved_any_capture = true;
+            }
+        }
+    }
+
+    fn note_callable_invoked(&mut self, local: LocalIdx) {
+        for frame in &mut self.closure_capture_frames {
+            if !frame.invoked_captures.contains(&local) {
+                frame.invoked_captures.push(local);
+            }
+        }
+    }
+
     fn emit_move_error(
         &mut self,
         expr: ExprId,
@@ -476,6 +543,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         message: impl Into<String>,
         secondary_label: impl Into<String>,
     ) -> DiagId {
+        if self.probe_mode {
+            return DiagId(u32::MAX - 1);
+        }
         let span = self.expr_span(expr);
         let id = if self.oracle.suppress_diagnostics() {
             DiagId(u32::MAX - 1)
@@ -505,6 +575,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     }
 
     fn emit_error(&mut self, expr: ExprId, code: u32, message: impl Into<String>) -> DiagId {
+        if self.probe_mode {
+            return DiagId(u32::MAX - 1);
+        }
         let span = self.expr_span(expr);
         let id = if self.oracle.suppress_diagnostics() {
             DiagId(u32::MAX - 1)
@@ -581,6 +654,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     }
 
     fn record_drop_root(&mut self, ty: TermId) {
+        if self.probe_mode {
+            return;
+        }
         self.full_roots.insert(ty);
         if !self.drop_glue_roots.contains(&ty) {
             self.drop_glue_roots.push(ty);
@@ -605,6 +681,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         local: LocalIdx,
         ty: TermId,
     ) {
+        if self.probe_mode {
+            return;
+        }
         self.cleanup_sites.push(CleanupSite {
             expr_id: expr_id.0,
             action,
@@ -936,6 +1015,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.callable_invocations = 0;
                     track.callable_origin_param = origin_param;
                 }
+                self.acquire_env_borrows(state, binding, expr);
                 None
             }
 
@@ -1078,14 +1158,37 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 }
                 self.last_expr_is_owned_dyn = false;
-                if !kept_drop_parent_live {
-                    self.check_expr(state, value);
-                }
+                // Issue 0256: when `let pat = local else { ... }` has an `else` branch and matches
+                // an affine local directly, keep `src_local` live on `otherwise_state` (the
+                // unmatched / guard-false path) while moving it on the matched path, so unmatched
+                // locals are properly dropped in `else` instead of leaked.
+                let deferred_affine_scrut = if otherwise.is_some()
+                    && !kept_drop_parent_live
+                    && let ExprView::Local(src_local) = self.body.expr_view(value)
+                    && !self
+                        .local_is_copy
+                        .get(src_local.index())
+                        .copied()
+                        .unwrap_or(true)
+                {
+                    self.check_local_readable(state, src_local, None, value);
+                    Some(src_local)
+                } else {
+                    if !kept_drop_parent_live {
+                        self.check_expr(state, value);
+                    }
+                    None
+                };
                 let val_is_owned_dyn = std::mem::take(&mut self.last_expr_is_owned_dyn);
                 if state.diverged {
                     return None;
                 }
                 let mut otherwise_state = state.clone();
+                if let Some(src_local) = deferred_affine_scrut {
+                    if pattern_consumes_scrutinee(self, pattern) {
+                        self.use_local_value(state, src_local, expr);
+                    }
+                }
                 let vty = self.body.ty(value).core;
                 if matches!(self.body.pat_view(pattern), PatView::Wild) {
                     if self
@@ -1122,7 +1225,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         kept_drop_parent_live,
                     );
                 }
+                let pat_locals_before = state.scopes.last().map_or(0, |f| f.locals.len());
+                let pat_observe_before = state.scopes.last().map_or(0, |f| f.observe_locals.len());
                 self.bind_pattern(state, pattern, expr);
+                let pat_locals_after = state.scopes.last().map_or(0, |f| f.locals.len());
+                let pat_observe_after = state.scopes.last().map_or(0, |f| f.observe_locals.len());
                 if val_is_owned_dyn
                     && let PatView::Binding { local, inner } = self.body.pat_view(pattern)
                     && inner.is_none()
@@ -1134,7 +1241,80 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.emit_cleanup_site(expr, CleanupAction::ScopeExitDrop, drop_loc, drop_ty);
                 }
                 if guard.is_some() {
+                    let guard_scrut_borrow = deferred_affine_scrut.and_then(|sl| {
+                        if state
+                            .locals
+                            .get(sl.index())
+                            .is_some_and(|t| matches!(t.state, InitState::Live))
+                        {
+                            state.acquire_borrow(sl, false, None, guard);
+                            Some(BorrowTarget {
+                                owner: sl,
+                                is_mut: false,
+                                field: None,
+                            })
+                        } else {
+                            None
+                        }
+                    });
                     self.check_expr(state, guard);
+                    if let Some(bt) = guard_scrut_borrow {
+                        state.release_borrow_target(bt);
+                    }
+                    // Issue 0256: moving a non-Copy pattern binding inside a `let ... if guard`
+                    // leaves the scrutinee / `else` branch inconsistent; reject with `E7401`.
+                    if let Some(pat_frame) = state.scopes.last() {
+                        let end = pat_locals_after.min(pat_frame.locals.len());
+                        let start = pat_locals_before.min(end);
+                        let pat_slice: SmallVec<[LocalIdx; 4]> =
+                            pat_frame.locals[start..end].iter().copied().collect();
+                        for pat_local in pat_slice {
+                            let idx = pat_local.index();
+                            if idx < self.local_is_copy.len()
+                                && !self.local_is_copy[idx]
+                                && !matches!(state.locals[idx].state, InitState::Live)
+                            {
+                                let name = self.local_label(pat_local);
+                                self.emit_error(
+                                    guard,
+                                    diag_code::USE_AFTER_MOVE,
+                                    format!(
+                                        "cannot move non-Copy pattern binding {name} inside a `let` guard"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    // Issue 0256: propagate outer-local moves performed by `guard` into
+                    // `otherwise_state` (the guard-false path) while restoring the tentative
+                    // pattern bindings and deferred scrutinee back to `otherwise_state`.
+                    if otherwise.is_some() && !state.diverged {
+                        let mut guard_fail = state.clone();
+                        if let Some(pat_frame) = state.scopes.last() {
+                            let end = pat_locals_after.min(pat_frame.locals.len());
+                            let start = pat_locals_before.min(end);
+                            for &pat_local in &pat_frame.locals[start..end] {
+                                guard_fail.release_borrow_held_by(pat_local);
+                                if let Some(orig) = otherwise_state.locals.get(pat_local.index()) {
+                                    guard_fail.locals[pat_local.index()] = orig.clone();
+                                }
+                            }
+                            let obs_end = pat_observe_after.min(pat_frame.observe_locals.len());
+                            let obs_start = pat_observe_before.min(obs_end);
+                            for &obs_local in &pat_frame.observe_locals[obs_start..obs_end] {
+                                guard_fail.release_borrow_held_by(obs_local);
+                                if let Some(orig) = otherwise_state.locals.get(obs_local.index()) {
+                                    guard_fail.locals[obs_local.index()] = orig.clone();
+                                }
+                            }
+                        }
+                        if let Some(sl) = deferred_affine_scrut
+                            && let Some(orig) = otherwise_state.locals.get(sl.index())
+                        {
+                            guard_fail.locals[sl.index()] = orig.clone();
+                        }
+                        self.join_flow_states(&mut otherwise_state, &guard_fail, guard);
+                    }
                 }
                 if otherwise.is_some() {
                     // Issue 0113: when `let pat = expr else { ... }` fails to match `pat`,
@@ -1148,8 +1328,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         );
                     }
                     self.check_expr(&mut otherwise_state, otherwise);
-                    // Only join if `otherwise` does not diverge (usually it returns/breaks).
+                    // Issue 0256: per `docs/control-flow/pattern-matching/index.md:62-64`, the
+                    // `else` block of `let pat = expr else { ... }` must diverge so control never
+                    // falls through with uninitialized pattern bindings.
                     if !otherwise_state.diverged {
+                        self.emit_error(
+                            otherwise,
+                            diag_code::USE_BEFORE_INIT,
+                            "`let ... else` block must diverge; falling through leaves pattern bindings uninitialized",
+                        );
                         self.join_flow_states(state, &otherwise_state, expr);
                     }
                 }
@@ -1337,6 +1524,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         );
                     }
                 }
+                self.acquire_env_borrows(state, root, expr);
                 None
             }
 
@@ -1348,30 +1536,98 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 let root = place.root;
                 let first_field = place.fields().next().map(|f| f.index);
-                let field_status = state
-                    .locals
-                    .get(root.index())
-                    .map(|track| match (first_field, &track.state) {
-                        (Some(_), InitState::Live) => 2u8, // unconditionally live
-                        (
-                            Some(fidx),
-                            InitState::PartialMoved {
-                                moved_fields,
-                                maybe_moved_fields,
-                                ..
-                            },
-                        ) => {
-                            if moved_fields.contains(&fidx) {
-                                0u8 // moved
-                            } else if maybe_moved_fields.iter().any(|&(mf, _)| mf == fidx) {
-                                1u8 // conditionally live
-                            } else {
-                                2u8 // live
-                            }
+                // Issue 0235 / 0262: assigning to a field of a moved/maybe-moved/uninitialized
+                // root, or assigning to a nested subfield (depth >= 2) whose parent field is
+                // moved or conditionally moved, would either emit an unconditional drop on an
+                // already-moved parent or silently leak/discard the newly written `Drop`/`Linear`
+                // value. Require a live root (or live parent field for depth >= 2).
+                let root_state = state.locals.get(root.index()).map(|t| t.state.clone());
+                let field_status = match (first_field, &root_state) {
+                    (Some(_), Some(InitState::Live)) => 2u8,
+                    (
+                        Some(fidx),
+                        Some(InitState::PartialMoved {
+                            moved_fields,
+                            maybe_moved_fields,
+                            ..
+                        }),
+                    ) => {
+                        if moved_fields.contains(&fidx) {
+                            0u8
+                        } else if maybe_moved_fields.iter().any(|&(mf, _)| mf == fidx) {
+                            1u8
+                        } else {
+                            2u8
                         }
-                        _ => 0u8,
-                    })
-                    .unwrap_or(0u8);
+                    }
+                    _ => 0u8,
+                };
+                if place.field_count() >= 1 {
+                    match &root_state {
+                        Some(InitState::Moved { move_expr }) => {
+                            let name = self.local_label(root);
+                            self.emit_move_error(
+                                expr,
+                                *move_expr,
+                                diag_code::USE_AFTER_MOVE,
+                                format!("cannot assign to field of moved local {name}"),
+                                "value moved here",
+                            );
+                            return None;
+                        }
+                        Some(InitState::MaybeMoved { move_expr }) => {
+                            let name = self.local_label(root);
+                            self.emit_move_error(
+                                expr,
+                                *move_expr,
+                                diag_code::USE_AFTER_MOVE,
+                                format!(
+                                    "cannot assign to field of conditionally moved local {name}"
+                                ),
+                                "value may have been moved here",
+                            );
+                            return None;
+                        }
+                        Some(InitState::Uninitialized) => {
+                            let name = self.local_label(root);
+                            self.emit_error(
+                                expr,
+                                diag_code::USE_BEFORE_INIT,
+                                format!("cannot assign to field of uninitialized local {name}"),
+                            );
+                            return None;
+                        }
+                        Some(InitState::PartialMoved { first_move, .. })
+                            if place.field_count() >= 2 && field_status < 2 =>
+                        {
+                            let name = self.local_label(root);
+                            let (code, msg) = if field_status == 0 {
+                                (
+                                    diag_code::USE_AFTER_MOVE,
+                                    format!(
+                                        "cannot assign to nested field of moved parent field in {name}"
+                                    ),
+                                )
+                            } else {
+                                (
+                                    diag_code::USE_AFTER_MOVE,
+                                    format!(
+                                        "cannot assign to nested field of conditionally moved parent field in {name}"
+                                    ),
+                                )
+                            };
+                            self.emit_move_error(
+                                expr,
+                                *first_move,
+                                code,
+                                msg,
+                                "parent field moved here",
+                            );
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
                 if field_status > 0 && place.field_count() >= 1 {
                     let field_ty = self.body.ty(value).core;
                     if self
@@ -1680,7 +1936,29 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.bind_pattern(&mut arm_state, arm.pattern, expr);
                     let pat_binding_count = arm_state.scopes.last().map_or(0, |f| f.locals.len());
                     if arm.guard.is_some() {
+                        // Issue 0192: pin `direct_affine_local` with a temporary borrow during
+                        // match guard evaluation so wildcard/non-consuming arms cannot overwrite
+                        // or move the matched scrutinee (`e = ...`) before subsequent arms run.
+                        let guard_scrut_borrow = direct_affine_local.and_then(|sl| {
+                            if arm_state
+                                .locals
+                                .get(sl.index())
+                                .is_some_and(|t| matches!(t.state, InitState::Live))
+                            {
+                                arm_state.acquire_borrow(sl, false, None, arm.guard);
+                                Some(BorrowTarget {
+                                    owner: sl,
+                                    is_mut: false,
+                                    field: None,
+                                })
+                            } else {
+                                None
+                            }
+                        });
                         self.check_expr(&mut arm_state, arm.guard);
+                        if let Some(bt) = guard_scrut_borrow {
+                            arm_state.release_borrow_target(bt);
+                        }
                     }
                     if has_guard {
                         let guard_site = if arm.guard.is_some() { arm.guard } else { expr };
@@ -1716,6 +1994,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         if !arm_state.diverged {
                             let mut guard_false_state = arm_state.clone();
                             if let Some(popped) = guard_false_state.scopes.pop() {
+                                for obs in popped.observe_locals.into_iter().rev() {
+                                    guard_false_state.release_borrow_held_by(obs);
+                                }
                                 for loc in popped.locals.into_iter().rev() {
                                     guard_false_state.release_borrow_held_by(loc);
                                 }
@@ -1745,6 +2026,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         && matches!(track.state, InitState::Live)
                     {
                         track.state = InitState::Moved { move_expr: value };
+                        self.note_local_moved(scrut_local);
                     }
                     self.last_expr_is_owned_dyn = false;
                     let arm_borrow = self.check_expr(&mut arm_state, arm.body);
@@ -1776,9 +2058,191 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
             // ── Loop + Break + Continue (Loop Move Rule E7406) ──────────────
             ExprView::Loop { identity, body } => {
-                let entry_locals = state.locals.clone();
-                let entry_dp_slots = state.dp_slots.clone();
-                let entry_scope_depth = state.scopes.len();
+                // Issue 0194: if an outer non-Copy local enters the loop in `Moved`,
+                // `Uninitialized`, or `PartialMoved` and becomes (partially) reinitialized on
+                // any back-edge (fallthrough or `Continue`), widen the loop header state so
+                // top-of-loop `Break` and subsequent-iteration overwrites see `MaybeMoved`
+                // and emit conditional drops / `E7409` checks accurately.
+                let mut header_state = state.clone();
+                let entry_scope_depth = header_state.scopes.len();
+                if !self.probe_mode {
+                    let prev_probe = self.probe_mode;
+                    self.probe_mode = true;
+                    self.loop_stack.push(LoopFrame {
+                        label: identity,
+                        entry_locals: header_state.locals.clone(),
+                        entry_dp_slots: header_state.dp_slots.clone(),
+                        entry_scope_depth,
+                        break_states: Vec::new(),
+                        continue_states: Vec::new(),
+                    });
+                    let mut probe_state = header_state.clone();
+                    probe_state.push_scope();
+                    self.check_expr(&mut probe_state, body);
+                    self.exit_top_scope(&mut probe_state, body);
+                    let probe_frame = self.loop_stack.pop();
+                    self.probe_mode = prev_probe;
+
+                    let mut back_edges: Vec<Vec<LocalTrack>> = Vec::new();
+                    if !probe_state.diverged {
+                        back_edges.push(probe_state.locals);
+                    }
+                    if let Some(pf) = probe_frame {
+                        for cont in pf.continue_states {
+                            back_edges.push(cont.locals);
+                        }
+                    }
+                    if !back_edges.is_empty() {
+                        let local_count = header_state.locals.len();
+                        for i in 0..local_count {
+                            if self.local_is_copy[i] && !header_state.locals[i].is_oneshot_closure {
+                                continue;
+                            }
+                            let local = LocalIdx::new(i as u32);
+                            let needs_drop = self.local_needs_drop[i];
+                            let local_ty = self.body.locals[i].ty.core;
+                            match header_state.locals[i].state.clone() {
+                                InitState::Moved { move_expr } => {
+                                    let reinitialized = back_edges.iter().any(|bl| {
+                                        bl.get(i).is_some_and(|t| {
+                                            matches!(
+                                                t.state,
+                                                InitState::Live
+                                                    | InitState::MaybeMoved { .. }
+                                                    | InitState::PartialMoved { .. }
+                                            )
+                                        })
+                                    });
+                                    if reinitialized {
+                                        if needs_drop && !header_state.locals[i].drop_flag_emitted {
+                                            if let Some(init_e) = header_state.locals[i].init_expr {
+                                                self.emit_cleanup_site(
+                                                    init_e,
+                                                    CleanupAction::SetDropFlag,
+                                                    local,
+                                                    local_ty,
+                                                );
+                                            }
+                                            let mut clear_sites: SmallVec<[ExprId; 2]> =
+                                                SmallVec::new();
+                                            clear_sites.push(move_expr);
+                                            for &s in header_state.locals[i].pending_moves_slice() {
+                                                if !clear_sites.contains(&s) {
+                                                    clear_sites.push(s);
+                                                }
+                                            }
+                                            for s in clear_sites {
+                                                self.emit_cleanup_site(
+                                                    s,
+                                                    CleanupAction::ClearDropFlag,
+                                                    local,
+                                                    local_ty,
+                                                );
+                                            }
+                                            header_state.locals[i].clear_pending_moves();
+                                            header_state.locals[i].drop_flag_emitted = true;
+                                        }
+                                        header_state.locals[i].state =
+                                            InitState::MaybeMoved { move_expr };
+                                    }
+                                }
+                                InitState::Uninitialized => {
+                                    let reinitialized = back_edges.iter().any(|bl| {
+                                        bl.get(i).is_some_and(|t| {
+                                            matches!(
+                                                t.state,
+                                                InitState::Live
+                                                    | InitState::MaybeMoved { .. }
+                                                    | InitState::PartialMoved { .. }
+                                            )
+                                        })
+                                    });
+                                    if reinitialized {
+                                        if needs_drop {
+                                            header_state.locals[i].drop_flag_emitted = true;
+                                        }
+                                        header_state.locals[i].state =
+                                            InitState::MaybeMoved { move_expr: expr };
+                                    }
+                                }
+                                InitState::PartialMoved {
+                                    mut moved_fields,
+                                    mut maybe_moved_fields,
+                                    first_move,
+                                } => {
+                                    let mut promoted: SmallVec<[u32; 4]> = SmallVec::new();
+                                    for &fi in &moved_fields {
+                                        let field_reinit = back_edges.iter().any(|bl| {
+                                            bl.get(i).is_some_and(|t| match &t.state {
+                                                InitState::Live | InitState::MaybeMoved { .. } => {
+                                                    true
+                                                }
+                                                InitState::PartialMoved {
+                                                    moved_fields: bm,
+                                                    ..
+                                                } => !bm.contains(&fi),
+                                                _ => false,
+                                            })
+                                        });
+                                        if field_reinit {
+                                            promoted.push(fi);
+                                        }
+                                    }
+                                    if !promoted.is_empty() {
+                                        let init_e = header_state.locals[i].init_expr;
+                                        for fi in &promoted {
+                                            moved_fields.retain(|m| m != fi);
+                                            if !maybe_moved_fields.iter().any(|&(mf, _)| mf == *fi)
+                                            {
+                                                let mexpr = header_state.locals[i]
+                                                    .field_move_exprs_slice()
+                                                    .iter()
+                                                    .find(|&&(f, _)| f == *fi)
+                                                    .map_or(first_move, |&(_, e)| e);
+                                                maybe_moved_fields.push((*fi, mexpr));
+                                                if needs_drop
+                                                    && !header_state.locals[i]
+                                                        .field_drop_flags_slice()
+                                                        .contains(fi)
+                                                {
+                                                    if let Some(ie) = init_e {
+                                                        self.emit_cleanup_site_field(
+                                                            ie,
+                                                            CleanupAction::SetDropFlag,
+                                                            Some(*fi),
+                                                            local,
+                                                            local_ty,
+                                                        );
+                                                    }
+                                                    self.emit_cleanup_site_field(
+                                                        mexpr,
+                                                        CleanupAction::ClearDropFlag,
+                                                        Some(*fi),
+                                                        local,
+                                                        local_ty,
+                                                    );
+                                                    header_state.locals[i]
+                                                        .extra_mut()
+                                                        .field_drop_flags_emitted
+                                                        .push(*fi);
+                                                }
+                                            }
+                                        }
+                                        header_state.locals[i].state = InitState::PartialMoved {
+                                            moved_fields,
+                                            maybe_moved_fields,
+                                            first_move,
+                                        };
+                                    }
+                                }
+                                InitState::Live | InitState::MaybeMoved { .. } => {}
+                            }
+                        }
+                    }
+                }
+
+                let entry_locals = header_state.locals.clone();
+                let entry_dp_slots = header_state.dp_slots.clone();
                 self.loop_stack.push(LoopFrame {
                     label: identity,
                     entry_locals: entry_locals.clone(),
@@ -1788,7 +2252,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     continue_states: Vec::new(),
                 });
 
-                let mut loop_state = state.clone();
+                let mut loop_state = header_state;
                 loop_state.push_scope();
                 self.check_expr(&mut loop_state, body);
                 self.exit_top_scope(&mut loop_state, body);
@@ -2135,31 +2599,57 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             return None;
                         }
                     } else if let Some(fidx) = first_field {
-                        // Multi-level non-Copy field move: check if intermediate aggregate has
-                        // explicit `Drop` or other droppable/linear sibling fields that cannot be
-                        // tracked by a single top-level `PartialMoved` index.
+                        // Issue 0234 / 0263: walk the entire projection chain `steps` across
+                        // arbitrary nesting depth. A single top-level `PartialMoved` index cannot
+                        // track deeper siblings, so reject if ANY aggregate along `steps` has
+                        // custom `Drop` or ANY unmoved sibling at depth >= 1 requires `Drop` or
+                        // `Linear` consumption.
                         let local_ty = self
                             .body
                             .locals
                             .get(local.index())
                             .map_or(TermId::VOID, |m| m.ty.core);
-                        let (top_fields, top_has_drop) = self.extract_aggregate_field_tys(local_ty);
-                        let inter_ty = top_fields
-                            .get(fidx as usize)
-                            .map_or(TermId::VOID, |&(_, ft)| ft);
-                        let (inter_fields, inter_has_drop) =
-                            self.extract_aggregate_field_tys(inter_ty);
-                        let second_field = steps.get(1).copied().flatten();
-                        let sibling_needs_cleanup =
-                            inter_fields.iter().enumerate().any(|(i, &(_, ft))| {
-                                second_field != Some(i as u32)
-                                    && (self.provider.needs_drop_type(self.pt, ft)
-                                        || self
+                        let mut cur_ty = local_ty;
+                        let mut has_custom_drop = false;
+                        let mut has_linear_sibling = false;
+                        let mut has_drop_sibling = false;
+                        for (depth, step_opt) in steps.iter().enumerate() {
+                            let (fields, agg_has_drop) = self.extract_aggregate_field_tys(cur_ty);
+                            if agg_has_drop {
+                                has_custom_drop = true;
+                            }
+                            let step_fidx = *step_opt;
+                            if depth >= 1 {
+                                for (i, &(_, ft)) in fields.iter().enumerate() {
+                                    if step_fidx != Some(i as u32) {
+                                        if self
                                             .pt
                                             .fcu
-                                            .requires_exact_use(ft, &self.proven_linear_rigids))
-                            });
-                        if top_has_drop || inter_has_drop || sibling_needs_cleanup {
+                                            .requires_exact_use(ft, &self.proven_linear_rigids)
+                                        {
+                                            has_linear_sibling = true;
+                                        }
+                                        if self.provider.needs_drop_type(self.pt, ft) {
+                                            has_drop_sibling = true;
+                                        }
+                                    }
+                                }
+                            }
+                            cur_ty = step_fidx
+                                .and_then(|fi| fields.get(fi as usize).map(|&(_, ft)| ft))
+                                .unwrap_or(TermId::VOID);
+                        }
+                        if has_linear_sibling {
+                            self.emit_error(
+                                expr,
+                                diag_code::LINEAR_NOT_CONSUMED,
+                                format!(
+                                    "cannot move nested field out of local %{} while sibling `Linear` field would remain unconsumed",
+                                    local.0
+                                ),
+                            );
+                        }
+                        if has_custom_drop || has_drop_sibling {
                             self.emit_error(
                                 expr,
                                 diag_code::PARTIAL_MOVE_USE,
@@ -2201,26 +2691,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 self.record_drop_root(root_ty);
                             }
                         } else {
-                            let first_field = steps.first().copied().flatten();
-                            let unmoved_linear = match first_field {
-                                Some(fidx) if steps.len() == 1 => {
-                                    self.has_unmoved_linear_field(root_ty, &[fidx])
-                                }
-                                _ => self
-                                    .pt
-                                    .fcu
-                                    .requires_exact_use(root_ty, &self.proven_linear_rigids),
-                            };
-                            if unmoved_linear {
-                                self.emit_error(
-                                    expr,
-                                    diag_code::LINEAR_NOT_CONSUMED,
-                                    "temporary `Linear` value has unconsumed linear field(s) after projection",
-                                );
-                            }
-                            if self.provider.needs_drop_type(self.pt, root_ty) {
+                            // Issue 0263: walk every level of `steps` on temporary rvalue
+                            // projections so intermediate custom `Drop`, `Linear` siblings, and
+                            // intermediate `Drop` siblings at depth >= 1 are never skipped.
+                            let mut unmoved_linear = false;
+                            let mut cur_ty = root_ty;
+                            for (depth, step_opt) in steps.iter().enumerate() {
                                 let (agg_fields, has_custom_drop) =
-                                    self.extract_aggregate_field_tys(root_ty);
+                                    self.extract_aggregate_field_tys(cur_ty);
                                 if has_custom_drop {
                                     self.emit_error(
                                         expr,
@@ -2228,9 +2706,27 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                         "cannot move non-Copy field out of temporary value that implements `Drop`",
                                     );
                                 }
-                                for (fi, (_, ft)) in agg_fields.into_iter().enumerate() {
-                                    if first_field == Some(fi as u32) {
+                                if agg_fields.is_empty() {
+                                    if self
+                                        .pt
+                                        .fcu
+                                        .requires_exact_use(cur_ty, &self.proven_linear_rigids)
+                                    {
+                                        unmoved_linear = true;
+                                    }
+                                    break;
+                                }
+                                let step_fidx = *step_opt;
+                                for (fi, &(_, ft)) in agg_fields.iter().enumerate() {
+                                    if step_fidx == Some(fi as u32) {
                                         continue;
+                                    }
+                                    if self
+                                        .pt
+                                        .fcu
+                                        .requires_exact_use(ft, &self.proven_linear_rigids)
+                                    {
+                                        unmoved_linear = true;
                                     }
                                     if !is_copy_with_proven_rigids(
                                         self.pt,
@@ -2240,10 +2736,28 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                         0,
                                     ) && self.provider.needs_drop_type(self.pt, ft)
                                     {
-                                        self.has_implicit_drop = true;
-                                        self.record_drop_root(ft);
+                                        if depth >= 1 {
+                                            self.emit_error(
+                                                expr,
+                                                diag_code::PARTIAL_MOVE_USE,
+                                                "cannot move nested non-Copy field out of temporary value while intermediate sibling requires `Drop`",
+                                            );
+                                        } else {
+                                            self.has_implicit_drop = true;
+                                            self.record_drop_root(ft);
+                                        }
                                     }
                                 }
+                                cur_ty = step_fidx
+                                    .and_then(|fi| agg_fields.get(fi as usize).map(|&(_, ft)| ft))
+                                    .unwrap_or(TermId::VOID);
+                            }
+                            if unmoved_linear {
+                                self.emit_error(
+                                    expr,
+                                    diag_code::LINEAR_NOT_CONSUMED,
+                                    "temporary `Linear` value has unconsumed linear field(s) after projection",
+                                );
                             }
                         }
                     }
@@ -2276,8 +2790,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             }
                             if track.is_oneshot_closure && matches!(track.state, InitState::Live) {
                                 track.state = InitState::Moved { move_expr: expr };
+                                self.note_local_moved(local);
                             }
                         }
+                        self.note_callable_invoked(local);
                     }
                 } else if let Some(bt) = self.check_expr(state, callee) {
                     state.release_borrow_target(bt);
@@ -2395,6 +2911,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     expr,
                     callee,
                     callee_contract.as_ref().map(|c| c.effect_row),
+                    callee_contract
+                        .as_ref()
+                        .is_some_and(|c| c.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT)),
                 );
                 let call_may_unwind = callee_contract.as_ref().is_none_or(|c| {
                     !c.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND)
@@ -2446,8 +2965,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             }
                             if track.is_oneshot_closure && matches!(track.state, InitState::Live) {
                                 track.state = InitState::Moved { move_expr: expr };
+                                self.note_local_moved(local);
                             }
                         }
+                        self.note_callable_invoked(local);
                     }
                 } else if let Some(bt) = self.check_expr(state, callee) {
                     state.release_borrow_target(bt);
@@ -2560,6 +3081,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     expr,
                     callee,
                     callee_contract.as_ref().map(|c| c.effect_row),
+                    callee_contract
+                        .as_ref()
+                        .is_some_and(|c| c.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT)),
                 );
                 let call_may_unwind = callee_contract.as_ref().is_none_or(|c| {
                     !c.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND)
@@ -2802,6 +3326,16 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     state.release_borrow_target(bt);
                 }
                 self.last_expr_is_owned_dyn = false;
+                // Issue 0193: enforce `Linear` consumption across `dyn Trait` calls whose
+                // trait method signature declares non-`DirectPassing` (capturing/abortable) effects.
+                let member_row = self
+                    .pt
+                    .fcu
+                    .decls
+                    .sigs
+                    .get(member.0)
+                    .map(|s| crate::provider::inspect_fn_signature(self.pt.fcu, s.sig).2);
+                self.check_call_effects(state, expr, ExprId::NONE, member_row, false);
                 self.mark_live_drops_across_unwind(state);
                 if self.body.ty(expr).core == TermId::NEVER {
                     state.diverged = true;
@@ -2848,11 +3382,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                     self.use_local_value(state, k_local, expr);
                 }
-                // Issue 0043 Defect A & Issue 0048: tail `resume` in a capturing handler arm
-                // must verify no outer non-Copy local was moved without reinitialization (since
-                // resuming can re-enter the handler!) AND emit arm-scope cleanup sites (plus
-                // `Linear` consumption checks) for arm-local variables before switching stacks.
-                if let Some((min_depth, pre_arm_locals, already_reported)) =
+                // Issue 0043 Defect A, Issue 0048 & Issue 0259: `resume(...)` in ANY repeatable
+                // (non-`DirectPassing`) handler arm re-enters the handled computation (which may
+                // invoke the handler arm again), so verify no outer non-Copy local was moved
+                // without reinitialization BEFORE resuming (even if a diverging tail follows).
+                // For `Capturing` handlers, also emit arm-scope cleanup sites (plus `Linear`
+                // consumption checks) before switching stacks.
+                if let Some((min_depth, pre_arm_locals, already_reported, is_capturing)) =
                     self.capturing_handler_frames.last().cloned()
                 {
                     let newly_reported = self.verify_handler_arm_moves(
@@ -2864,90 +3400,102 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     if let Some(frame) = self.capturing_handler_frames.last_mut() {
                         frame.2.extend(newly_reported);
                     }
-                    let start = min_depth.min(state.scopes.len());
-                    let arm_scopes: Vec<ScopeFrame> = state.scopes[start..].to_vec();
-                    for frame in arm_scopes.iter().rev() {
-                        for &local in frame.locals.iter().rev() {
-                            if Some(local) == active_k {
-                                continue;
+                    if is_capturing {
+                        let start = min_depth.min(state.scopes.len());
+                        let arm_scopes: Vec<ScopeFrame> = state.scopes[start..].to_vec();
+                        for frame in arm_scopes.iter().rev() {
+                            for &obs in frame.observe_locals.iter().rev() {
+                                state.release_borrow_held_by(obs);
                             }
-                            state.release_borrow_held_by(local);
-                            let idx = local.index();
-                            if idx >= state.locals.len() {
-                                continue;
-                            }
-                            let ty = self.body.locals[idx].ty.core;
-                            let is_lin =
-                                self.local_is_linear[idx] || state.locals[idx].is_linear_closure;
-                            if is_lin {
-                                let st_clone = state.locals[idx].state.clone();
-                                self.check_linear_local_consumed(
-                                    local,
-                                    ty,
-                                    &st_clone,
-                                    expr,
-                                    "before resuming continuation",
-                                );
-                            }
-                            if self.body.locals[idx]
-                                .flags
-                                .contains(LocalFlags::STACK_POOL_GUARD)
-                            {
-                                if matches!(state.locals[idx].state, InitState::Live) {
-                                    self.emit_cleanup_site(
-                                        expr,
-                                        CleanupAction::RestoreStackPool,
+                            for &local in frame.locals.iter().rev() {
+                                if Some(local) == active_k {
+                                    continue;
+                                }
+                                state.release_borrow_held_by(local);
+                                let idx = local.index();
+                                if idx >= state.locals.len() {
+                                    continue;
+                                }
+                                let ty = self.body.locals[idx].ty.core;
+                                let is_lin = self.local_is_linear[idx]
+                                    || state.locals[idx].is_linear_closure;
+                                if is_lin {
+                                    let st_clone = state.locals[idx].state.clone();
+                                    self.check_linear_local_consumed(
                                         local,
                                         ty,
-                                    );
-                                    state.locals[idx].state = InitState::Moved { move_expr: expr };
-                                }
-                                continue;
-                            }
-                            if !self.local_needs_drop[idx] {
-                                continue;
-                            }
-                            match state.locals[idx].state.clone() {
-                                InitState::Live => {
-                                    self.emit_cleanup_site(
+                                        &st_clone,
                                         expr,
-                                        CleanupAction::ScopeExitDrop,
-                                        local,
-                                        ty,
+                                        "before resuming continuation",
                                     );
-                                    state.locals[idx].state = InitState::Moved { move_expr: expr };
                                 }
-                                InitState::MaybeMoved { .. } => {
-                                    self.emit_cleanup_site(
-                                        expr,
-                                        CleanupAction::DropConditional,
-                                        local,
-                                        ty,
-                                    );
-                                    state.locals[idx].state = InitState::Moved { move_expr: expr };
-                                }
-                                InitState::PartialMoved {
-                                    moved_fields,
-                                    maybe_moved_fields,
-                                    ..
-                                } => {
-                                    let mut all_moved: SmallVec<[u32; 4]> = moved_fields.clone();
-                                    for &(mf, _) in &maybe_moved_fields {
-                                        if !all_moved.contains(&mf) {
-                                            all_moved.push(mf);
-                                        }
+                                if self.body.locals[idx]
+                                    .flags
+                                    .contains(LocalFlags::STACK_POOL_GUARD)
+                                {
+                                    if matches!(state.locals[idx].state, InitState::Live) {
+                                        self.emit_cleanup_site(
+                                            expr,
+                                            CleanupAction::RestoreStackPool,
+                                            local,
+                                            ty,
+                                        );
+                                        state.locals[idx].state =
+                                            InitState::Moved { move_expr: expr };
                                     }
-                                    self.check_partial_move_user_drop(local, ty, &all_moved, expr);
-                                    self.emit_partial_field_drops(
-                                        expr,
-                                        local,
-                                        ty,
-                                        &moved_fields,
-                                        &maybe_moved_fields,
-                                    );
-                                    state.locals[idx].state = InitState::Moved { move_expr: expr };
+                                    continue;
                                 }
-                                InitState::Moved { .. } | InitState::Uninitialized => {}
+                                if !self.local_needs_drop[idx] {
+                                    continue;
+                                }
+                                match state.locals[idx].state.clone() {
+                                    InitState::Live => {
+                                        self.emit_cleanup_site(
+                                            expr,
+                                            CleanupAction::ScopeExitDrop,
+                                            local,
+                                            ty,
+                                        );
+                                        state.locals[idx].state =
+                                            InitState::Moved { move_expr: expr };
+                                    }
+                                    InitState::MaybeMoved { .. } => {
+                                        self.emit_cleanup_site(
+                                            expr,
+                                            CleanupAction::DropConditional,
+                                            local,
+                                            ty,
+                                        );
+                                        state.locals[idx].state =
+                                            InitState::Moved { move_expr: expr };
+                                    }
+                                    InitState::PartialMoved {
+                                        moved_fields,
+                                        maybe_moved_fields,
+                                        ..
+                                    } => {
+                                        let mut all_moved: SmallVec<[u32; 4]> =
+                                            moved_fields.clone();
+                                        for &(mf, _) in &maybe_moved_fields {
+                                            if !all_moved.contains(&mf) {
+                                                all_moved.push(mf);
+                                            }
+                                        }
+                                        self.check_partial_move_user_drop(
+                                            local, ty, &all_moved, expr,
+                                        );
+                                        self.emit_partial_field_drops(
+                                            expr,
+                                            local,
+                                            ty,
+                                            &moved_fields,
+                                            &maybe_moved_fields,
+                                        );
+                                        state.locals[idx].state =
+                                            InitState::Moved { move_expr: expr };
+                                    }
+                                    InitState::Moved { .. } | InitState::Uninitialized => {}
+                                }
                             }
                         }
                     }
@@ -3138,21 +3686,22 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     if h.abi == body_ir::EffectAbi::DirectPassing {
                         continue;
                     }
+                    let mut running_base = base_state.clone();
                     for arm in h.arms() {
-                        let mut arm_state = base_state.clone();
+                        let mut arm_state = running_base.clone();
                         arm_state.diverged = false;
                         let pre_arm_locals = arm_state.locals.clone();
                         let arm_min_depth = arm_state.scopes.len();
                         let is_capturing_arm = h.abi == body_ir::EffectAbi::Capturing;
-                        if is_capturing_arm {
-                            self.capturing_handler_frames.push((
-                                arm_min_depth,
-                                pre_arm_locals.clone(),
-                                SmallVec::new(),
-                            ));
-                        }
+                        self.capturing_handler_frames.push((
+                            arm_min_depth,
+                            pre_arm_locals.clone(),
+                            SmallVec::new(),
+                            is_capturing_arm,
+                        ));
                         arm_state.push_scope();
                         let scope_before = arm_state.scopes.last().map_or(0, |f| f.locals.len());
+                        self.check_handler_arm_pattern(arm.pattern, h.signature.core, expr);
                         self.bind_pattern(&mut arm_state, arm.pattern, expr);
                         let k_local_opt = if h.abi == body_ir::EffectAbi::Capturing {
                             arm_state.scopes.last().and_then(|f| {
@@ -3179,19 +3728,51 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                         if arm.guard.is_some() {
                             self.check_expr(&mut arm_state, arm.guard);
+                            // Issue 0259: a handler guard can evaluate to `false` and fall
+                            // through to subsequent arms or post-handle flow regardless of
+                            // whether `arm.body` diverges. Verify outer-local moves after the
+                            // guard immediately and join guard-false outer-local state into
+                            // `running_base` and `joined_exit`.
+                            if !arm_state.diverged {
+                                let already_rep = self
+                                    .capturing_handler_frames
+                                    .last()
+                                    .map(|f| f.2.clone())
+                                    .unwrap_or_default();
+                                let newly_reported = self.verify_handler_arm_moves(
+                                    &pre_arm_locals,
+                                    &arm_state.locals,
+                                    &already_rep,
+                                    arm.guard,
+                                );
+                                if let Some(frame) = self.capturing_handler_frames.last_mut() {
+                                    frame.2.extend(newly_reported);
+                                }
+                                let mut guard_outer = arm_state.clone();
+                                for frame in &arm_state.scopes[arm_min_depth..] {
+                                    for &loc in &frame.locals {
+                                        if let Some(base_track) =
+                                            running_base.locals.get(loc.index())
+                                        {
+                                            guard_outer.locals[loc.index()] = base_track.clone();
+                                        }
+                                    }
+                                }
+                                self.join_flow_states(&mut running_base, &guard_outer, arm.guard);
+                                if let Some(ref mut acc) = joined_exit {
+                                    self.join_flow_states(acc, &guard_outer, arm.guard);
+                                }
+                            }
                         }
                         self.check_expr(&mut arm_state, arm.body);
                         if k_local_opt.is_some() {
                             self.active_handler_continuations.pop();
                         }
-                        let already_reported = if is_capturing_arm {
-                            self.capturing_handler_frames
-                                .pop()
-                                .map(|(_, _, rep)| rep)
-                                .unwrap_or_default()
-                        } else {
-                            SmallVec::new()
-                        };
+                        let already_reported = self
+                            .capturing_handler_frames
+                            .pop()
+                            .map(|(_, _, rep, _)| rep)
+                            .unwrap_or_default();
                         let arm_diverged = arm_state.diverged;
                         if !arm_diverged {
                             self.verify_handler_arm_moves(
@@ -3282,51 +3863,109 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 for cap in captures.iter() {
                     self.check_expr(state, cap.initializer);
                 }
-                // Verify closure body in a nested frame where params & captures are live.
-                // Clear outer function scopes so `return` inside the closure only drops
-                // locals belonging to the closure's own frame, never outer locals.
-                let mut closure_state = state.clone();
-                closure_state.scopes.clear();
-                closure_state.diverged = false;
-                closure_state.push_scope();
-                for p in parameters.iter() {
-                    closure_state.declare_in_scope(p);
-                    if let Some(t) = closure_state.locals.get_mut(p.index()) {
-                        t.state = InitState::Live;
-                        t.init_expr = Some(expr);
-                    }
-                }
-                for cap in captures.iter() {
-                    if let Some(t) = closure_state.locals.get_mut(cap.binding.index()) {
-                        t.state = InitState::Live;
-                        t.init_expr = Some(expr);
-                    }
-                }
-                self.effect_handler_min_scope_depth.push(0);
-                self.check_expr(&mut closure_state, body);
-                self.effect_handler_min_scope_depth.pop();
                 let captures_linear = captures.iter().any(|cap| {
                     let cidx = cap.binding.index();
                     self.local_is_linear.get(cidx).copied().unwrap_or(false)
                         || state.locals.get(cidx).is_some_and(|t| t.is_linear_closure)
                 });
-                let consumes_affine_capture = captures_linear
-                    || captures.iter().any(|cap| {
+                let non_copy_captures: SmallVec<[LocalIdx; 4]> = captures
+                    .iter()
+                    .filter_map(|cap| {
                         let cidx = cap.binding.index();
                         let is_copy = self.local_is_copy.get(cidx).copied().unwrap_or(false);
-                        !is_copy
-                            && closure_state
-                                .locals
-                                .get(cidx)
-                                .is_some_and(|t| !matches!(t.state, InitState::Live))
-                    });
-                if consumes_affine_capture {
-                    // One-shot closure owns its captures during the single invocation: drop any
-                    // remaining unmoved/conditionally-moved captures on body exit, and mark the
-                    // closure expression so codegen nulls slot 0 (`fn_ptr`) before running the body.
-                    for cap in captures.iter() {
-                        closure_state.declare_in_scope(cap.binding);
+                        (!is_copy).then_some(cap.binding)
+                    })
+                    .collect();
+
+                let make_closure_state = |declare_captures_in_scope: bool| -> FlowState {
+                    let mut cs = state.clone();
+                    cs.scopes.clear();
+                    cs.diverged = false;
+                    cs.push_scope();
+                    if declare_captures_in_scope {
+                        for cap in captures.iter() {
+                            cs.declare_in_scope(cap.binding);
+                        }
                     }
+                    for p in parameters.iter() {
+                        cs.declare_in_scope(p);
+                        if let Some(t) = cs.locals.get_mut(p.index()) {
+                            t.state = InitState::Live;
+                            t.init_expr = Some(expr);
+                        }
+                    }
+                    for cap in captures.iter() {
+                        if let Some(t) = cs.locals.get_mut(cap.binding.index()) {
+                            t.state = InitState::Live;
+                            t.init_expr = Some(expr);
+                        }
+                    }
+                    cs
+                };
+
+                // Determine whether this closure consumes any non-Copy capture on ANY reachable
+                // path (including diverging `return` branches) BEFORE running the real body check,
+                // so one-shot closures declare `cap.binding` in `scopes[0]` before early returns
+                // are checked and dropped (Issues 0280 & 0281).
+                let consumes_affine_capture = if captures_linear {
+                    true
+                } else if non_copy_captures.is_empty() {
+                    false
+                } else {
+                    let prev_probe = self.probe_mode;
+                    let prev_param_disps = self.param_dispositions.clone();
+                    let prev_param_multi = self.param_callable_multi.clone();
+                    let prev_implicit_drop = self.has_implicit_drop;
+                    let prev_unwind_drop = self.has_drop_across_unwind_point;
+                    let prev_oneshot = self.last_expr_is_oneshot_closure;
+                    let prev_repeatable = self.last_expr_is_proven_repeatable;
+                    let prev_linear = self.last_expr_is_linear_closure;
+                    let prev_owned_dyn = self.last_expr_is_owned_dyn;
+                    self.probe_mode = true;
+                    let mut probe_state = make_closure_state(false);
+                    self.closure_capture_frames.push(ClosureCaptureFrame {
+                        non_copy_captures: non_copy_captures.clone(),
+                        moved_any_capture: false,
+                        invoked_captures: SmallVec::new(),
+                    });
+                    self.effect_handler_min_scope_depth.push(0);
+                    self.check_expr(&mut probe_state, body);
+                    self.effect_handler_min_scope_depth.pop();
+                    let probe_frame = self.closure_capture_frames.pop();
+                    self.probe_mode = prev_probe;
+                    self.param_dispositions = prev_param_disps;
+                    self.param_callable_multi = prev_param_multi;
+                    self.has_implicit_drop = prev_implicit_drop;
+                    self.has_drop_across_unwind_point = prev_unwind_drop;
+                    self.last_expr_is_oneshot_closure = prev_oneshot;
+                    self.last_expr_is_proven_repeatable = prev_repeatable;
+                    self.last_expr_is_linear_closure = prev_linear;
+                    self.last_expr_is_owned_dyn = prev_owned_dyn;
+                    probe_frame.is_some_and(|f| f.moved_any_capture)
+                        || non_copy_captures.iter().any(|&cap_loc| {
+                            probe_state
+                                .locals
+                                .get(cap_loc.index())
+                                .is_some_and(|t| !matches!(t.state, InitState::Live))
+                        })
+                };
+
+                // Verify closure body in a nested frame where params & captures are live.
+                // Clear outer function scopes so `return` inside the closure only drops
+                // locals belonging to the closure's own frame, never outer locals.
+                let mut closure_state = make_closure_state(consumes_affine_capture);
+                self.closure_capture_frames.push(ClosureCaptureFrame {
+                    non_copy_captures,
+                    moved_any_capture: false,
+                    invoked_captures: SmallVec::new(),
+                });
+                self.effect_handler_min_scope_depth.push(0);
+                self.check_expr(&mut closure_state, body);
+                self.effect_handler_min_scope_depth.pop();
+                let real_frame = self.closure_capture_frames.pop();
+                if consumes_affine_capture {
+                    // One-shot closure owns its captures during the single invocation: mark the
+                    // closure expression so codegen nulls slot 0 (`fn_ptr`) before running the body.
                     self.emit_cleanup_site(
                         expr,
                         CleanupAction::ConsumeClosureEnv,
@@ -3361,12 +4000,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             .locals
                             .get(cidx)
                             .is_some_and(|t| t.is_proven_repeatable_closure);
-                        cap_is_closure
-                            && !cap_proven
-                            && closure_state
-                                .locals
-                                .get(cidx)
-                                .is_some_and(|t| t.callable_invocations > 0)
+                        let invoked = closure_state
+                            .locals
+                            .get(cidx)
+                            .is_some_and(|t| t.callable_invocations > 0)
+                            || real_frame
+                                .as_ref()
+                                .is_some_and(|f| f.invoked_captures.contains(&cap.binding));
+                        cap_is_closure && !cap_proven && invoked
                     });
                     if !invokes_unproven_callable_cap {
                         self.last_expr_is_proven_repeatable = true;
@@ -3414,15 +4055,34 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 None
             }
 
-            ExprView::IntBinary { left, right, .. }
-            | ExprView::FloatBinary { left, right, .. }
+            ExprView::IntBinary {
+                op:
+                    body_ir::IntegerOp::Equal
+                    | body_ir::IntegerOp::NotEqual
+                    | body_ir::IntegerOp::Less
+                    | body_ir::IntegerOp::LessEqual
+                    | body_ir::IntegerOp::Greater
+                    | body_ir::IntegerOp::GreaterEqual,
+                left,
+                right,
+            }
             | ExprView::ScalarEq(left, right)
             | ExprView::TemplateEq(left, right)
             | ExprView::ScalarLe(left, right)
             | ExprView::ScalarLt(left, right)
             | ExprView::ScalarGt(left, right)
             | ExprView::ScalarGe(left, right)
-            | ExprView::BitEq(left, right)
+            | ExprView::BitEq(left, right) => {
+                // Issue 0185: equality and comparison expressions inspect/borrow local operands
+                // (`check_local_readable`) rather than moving affine/`Linear` ownership; non-local
+                // temporaries are evaluated and checked for discarded `Linear` / `Drop` values.
+                self.check_borrowed_cmp_operand(state, left, expr);
+                self.check_borrowed_cmp_operand(state, right, expr);
+                None
+            }
+
+            ExprView::IntBinary { left, right, .. }
+            | ExprView::FloatBinary { left, right, .. }
             | ExprView::BitConcat(left, right)
             | ExprView::TypeEqual(left, right)
             | ExprView::ListConcat(left, right)
@@ -3701,6 +4361,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
         state.locals[idx].state = InitState::Moved { move_expr: expr };
         state.locals[idx].clear_pending_moves();
+        self.note_local_moved(local);
         self.record_param_use(local, AffineParamDisposition::Move);
 
         if needs_drop
@@ -3716,7 +4377,106 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             self.emit_cleanup_site(expr, CleanupAction::ClearDropFlag, local, local_ty);
         }
 
+        state.release_env_borrows_held_by(local);
         state.locals[idx].holds_borrow.take()
+    }
+
+    /// Issue 0190: pin outer locals referenced by `binding`'s runtime-dependent `TypeRef.env`
+    /// (`HAS_LOCAL`, e.g. custom allocator `a.ref` in `Box<T, .allocator = a.ref>`) with a shared
+    /// borrow for as long as `binding` remains live, rejecting moving/overwriting the allocator
+    /// before `binding` is moved or dropped (`E7403`).
+    fn acquire_env_borrows(&mut self, state: &mut FlowState, binding: LocalIdx, site: ExprId) {
+        let Some(meta) = self.body.locals.get(binding.index()) else {
+            return;
+        };
+        let env_id = meta.ty.env;
+        if env_id == semantic_pool::RuntimeEnvId::EMPTY
+            || !self
+                .pt
+                .fcu
+                .pool
+                .env_flags(env_id)
+                .contains(semantic_pool::RuntimeEnvFlags::HAS_LOCAL)
+        {
+            return;
+        }
+        let atoms: SmallVec<[semantic_pool::RuntimeAtom; 4]> =
+            self.pt.fcu.pool.env_atoms(env_id).iter().copied().collect();
+        let mut pinned: SmallVec<[LocalIdx; 2]> = SmallVec::new();
+        for atom in atoms {
+            if let semantic_pool::RuntimeAtomKind::Local { slot, .. } = atom.as_entry() {
+                let env_loc = LocalIdx(slot);
+                if env_loc != binding && env_loc.index() < state.locals.len() {
+                    if !pinned.contains(&env_loc) {
+                        pinned.push(env_loc);
+                    }
+                    if let Some(bt) = state.locals[env_loc.index()].holds_borrow
+                        && bt.owner != binding
+                        && bt.owner.index() < state.locals.len()
+                        && !pinned.contains(&bt.owner)
+                    {
+                        pinned.push(bt.owner);
+                    }
+                }
+            }
+        }
+        if pinned.is_empty() {
+            return;
+        }
+        for &env_loc in &pinned {
+            state.acquire_borrow(env_loc, false, None, site);
+        }
+        if let Some(track) = state.locals.get_mut(binding.index()) {
+            let dst = &mut track.extra_mut().env_borrows;
+            for env_loc in pinned {
+                dst.push(env_loc);
+            }
+        }
+    }
+
+    fn check_borrowed_cmp_operand(&mut self, state: &mut FlowState, operand: ExprId, site: ExprId) {
+        if let Some((local, field)) = self.resolve_root_local(operand) {
+            let is_copy = self
+                .local_is_copy
+                .get(local.index())
+                .copied()
+                .unwrap_or(true)
+                && !state
+                    .locals
+                    .get(local.index())
+                    .is_some_and(|t| t.is_oneshot_closure);
+            if !is_copy {
+                self.check_local_readable(state, local, field, operand);
+                return;
+            }
+        }
+        if let Some(bt) = self.check_expr(state, operand) {
+            state.release_borrow_target(bt);
+        }
+        if operand.is_some() && operand.index() < self.body.node_count() {
+            let oty = self.body.ty(operand).core;
+            if self
+                .pt
+                .fcu
+                .requires_exact_use(oty, &self.proven_linear_rigids)
+            {
+                self.emit_error(
+                    site,
+                    diag_code::LINEAR_NOT_CONSUMED,
+                    "cannot discard temporary `Linear` value in comparison; linear values must be consumed exactly once",
+                );
+            } else if !is_copy_with_proven_rigids(
+                self.pt,
+                oty,
+                self.provider,
+                &self.proven_copy_rigids,
+                0,
+            ) && self.provider.needs_drop_type(self.pt, oty)
+            {
+                self.has_implicit_drop = true;
+                self.record_drop_root(oty);
+            }
+        }
     }
 
     fn resolve_field_chain(&self, mut expr: ExprId) -> (ExprId, SmallVec<[Option<u32>; 4]>) {
@@ -3773,6 +4533,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             PatView::Or(alts) => alts
                 .iter()
                 .any(|a| self.pattern_drops_linear_payload(a, scrut_ty)),
+            PatView::Then { first, value, next } => {
+                self.pattern_drops_linear_payload(first, scrut_ty)
+                    || (value.is_some()
+                        && value.index() < self.body.node_count()
+                        && self.pattern_drops_linear_payload(next, self.body.ty(value).core))
+            }
             PatView::OptionalPresent(inner) => match fcu.pool.view(scrut_ty) {
                 semantic_pool::TermData::Optional(inner_ty) => {
                     self.pattern_drops_linear_payload(inner, inner_ty)
@@ -3780,6 +4546,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 _ => false,
             },
             PatView::ErrorResult { label, inner } => {
+                if matches!(fcu.pool.view(scrut_ty), semantic_pool::TermData::Pointer(_)) {
+                    return false;
+                }
                 if let Some(err_ty) = label.get() {
                     if err_ty == TermId::ANY_TYPE {
                         match fcu.pool.view(scrut_ty) {
@@ -4112,9 +4881,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         expr: ExprId,
         callee: ExprId,
         contract_row: Option<TermId>,
+        force_may_abort: bool,
     ) {
         use semantic_pool::TermData;
         let mut row = contract_row.unwrap_or_else(|| {
+            if callee.is_none() || callee.index() >= self.body.node_count() {
+                return TermId::EMPTY_ROW;
+            }
             let mut sig = self.pt.fcu.pool.callback_base(self.body.ty(callee).core);
             if let TermData::Closure { signature, .. }
             | TermData::ContextualClosure { signature, .. } = self.pt.fcu.pool.view(sig)
@@ -4123,7 +4896,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             }
             crate::provider::inspect_fn_signature(self.pt.fcu, sig).2
         });
-        let mut may_abort = false;
+        let mut may_abort = force_may_abort;
         while row != TermId::EMPTY_ROW {
             let TermData::Computation { effects, result } = self.pt.fcu.pool.view(row) else {
                 may_abort = true;
@@ -4317,6 +5090,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     maybe_moved_fields: SmallVec::new(),
                     first_move: expr,
                 };
+                self.note_local_moved(local);
             }
             InitState::PartialMoved {
                 moved_fields,
@@ -4327,6 +5101,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if !moved_fields.contains(&field_index) {
                     moved_fields.push(field_index);
                 }
+                self.note_local_moved(local);
             }
             _ => {}
         }
@@ -4360,7 +5135,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             }
             | PatView::Or(fields) => fields.iter().any(|f| self.pat_binds_non_copy(f)),
             PatView::AnonRecord(fields) => fields.iter().any(|(_, p)| self.pat_binds_non_copy(p)),
-            PatView::Then { first, .. } => self.pat_binds_non_copy(first),
+            PatView::Then { first, next, .. } => {
+                self.pat_binds_non_copy(first) || self.pat_binds_non_copy(next)
+            }
             _ => false,
         }
     }
@@ -4393,18 +5170,22 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.state = InitState::Live;
                     track.init_expr = Some(site);
                 }
+                self.acquire_env_borrows(state, local, site);
                 if inner.is_some() {
                     self.bind_pattern(state, inner, site);
                 }
             }
             PatView::Observe { local, inner } => {
                 // `Observe` is a non-owning alias of the scrutinee: mark it live for
-                // reads/borrows inside pattern guards/`Then` expressions, but do NOT
-                // register it in scope cleanup (the scrutinee retains ownership and drop).
+                // reads/borrows inside pattern guards/`Then` expressions and register it
+                // in `observe_locals` so its `env_borrows` release cleanly on scope exit,
+                // guard-false, and return without emitting drop or linear consumption checks.
+                state.declare_observe_in_scope(local);
                 if let Some(track) = state.locals.get_mut(local.index()) {
                     track.state = InitState::Live;
                     track.init_expr = Some(site);
                 }
+                self.acquire_env_borrows(state, local, site);
                 if inner.is_some() {
                     self.bind_pattern(state, inner, site);
                 }
@@ -4439,6 +5220,38 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             PatView::Then { first, value, next } => {
                 self.bind_pattern(state, first, site);
                 self.check_expr(state, value);
+                // Issue 0257 (per `docs/control-flow/pattern-matching/index.md:326`):
+                // computed `and ... is` intermediate results currently support Copy values;
+                // owning `Linear` or `Drop` intermediate results lack fail-path/wildcard drop
+                // glue and must be rejected rather than silently discarding linear values or
+                // leaking resources.
+                if value.is_some() && value.index() < self.body.node_count() {
+                    let vty = self.body.ty(value).core;
+                    if self
+                        .pt
+                        .fcu
+                        .requires_exact_use(vty, &self.proven_linear_rigids)
+                    {
+                        self.emit_error(
+                            value,
+                            diag_code::LINEAR_NOT_CONSUMED,
+                            "computed `and ... is` pattern does not support owning `Linear` intermediate values",
+                        );
+                    } else if !is_copy_with_proven_rigids(
+                        self.pt,
+                        vty,
+                        self.provider,
+                        &self.proven_copy_rigids,
+                        0,
+                    ) && self.provider.needs_drop_type(self.pt, vty)
+                    {
+                        self.emit_error(
+                            value,
+                            diag_code::PARTIAL_MOVE_USE,
+                            "computed `and ... is` pattern does not support owning `Drop` intermediate values",
+                        );
+                    }
+                }
                 self.bind_pattern(state, next, site);
             }
             PatView::CodeEvidence(outputs) => {
@@ -4750,6 +5563,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                     }
                 }
+                if !o_extra.env_borrows.is_empty() {
+                    let dst = &mut acc.locals[i].extra_mut().env_borrows;
+                    for &env_loc in &o_extra.env_borrows {
+                        if !dst.contains(&env_loc) {
+                            dst.push(env_loc);
+                        }
+                    }
+                }
             }
             acc.locals[i].live_across_unwind |= other.locals[i].live_across_unwind;
             acc.locals[i].is_owned_dyn &= other.locals[i].is_owned_dyn;
@@ -4935,8 +5756,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             if self.local_is_copy[i] && !entry.is_oneshot_closure {
                 continue;
             }
-            if matches!(entry.state, InitState::Live) {
-                match &back.state {
+            match &entry.state {
+                InitState::Live => match &back.state {
                     InitState::Moved { move_expr }
                     | InitState::MaybeMoved { move_expr }
                     | InitState::PartialMoved {
@@ -4955,7 +5776,61 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         );
                     }
                     InitState::Live | InitState::Uninitialized => {}
-                }
+                },
+                // Issue 0194: a `PartialMoved` local at loop entry still has live fields;
+                // moving any previously-live field (or the whole local) without reinitializing
+                // it before the back-edge would move and drop the same field on every iteration.
+                InitState::PartialMoved {
+                    moved_fields: entry_moved,
+                    maybe_moved_fields: entry_maybe,
+                    ..
+                } => match &back.state {
+                    InitState::Moved { move_expr } | InitState::MaybeMoved { move_expr } => {
+                        let name = self.local_label(LocalIdx(i as u32));
+                        self.emit_move_error(
+                            *move_expr,
+                            loop_expr,
+                            diag_code::LOOP_MOVE_VIOLATION,
+                            format!(
+                                "affine local {name} moved inside loop without reinitialization before next iteration"
+                            ),
+                            "inside this loop",
+                        );
+                    }
+                    InitState::PartialMoved {
+                        moved_fields: back_moved,
+                        maybe_moved_fields: back_maybe,
+                        first_move,
+                    } => {
+                        let newly_moved = back_moved.iter().any(|fi| !entry_moved.contains(fi))
+                            || back_maybe.iter().any(|&(fi, _)| {
+                                !entry_moved.contains(&fi)
+                                    && !entry_maybe.iter().any(|&(ef, _)| ef == fi)
+                            });
+                        if newly_moved {
+                            let move_expr = back
+                                .field_move_exprs_slice()
+                                .iter()
+                                .rev()
+                                .find(|&&(fi, _)| !entry_moved.contains(&fi))
+                                .map_or(*first_move, |&(_, e)| e);
+                            let name = self.local_label(LocalIdx(i as u32));
+                            self.emit_move_error(
+                                move_expr,
+                                loop_expr,
+                                diag_code::LOOP_MOVE_VIOLATION,
+                                format!(
+                                    "field of affine local {name} moved inside loop without reinitialization before next iteration"
+                                ),
+                                "inside this loop",
+                            );
+                        }
+                    }
+                    InitState::Live | InitState::Uninitialized => {}
+                },
+                InitState::Moved { .. }
+                | InitState::MaybeMoved { .. }
+                | InitState::Uninitialized => {}
             }
         }
         for (op_decl, entry_st) in entry_dp_slots {
@@ -4988,6 +5863,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         let Some(frame) = state.scopes.pop() else {
             return;
         };
+        // Release non-owning `PatView::Observe` borrows first, then LIFO owned cleanup.
+        for &obs in frame.observe_locals.iter().rev() {
+            state.release_borrow_held_by(obs);
+        }
         // LIFO reverse-order cleanup per Flurry resource specification.
         for &local in frame.locals.iter().rev() {
             state.release_borrow_held_by(local);
@@ -5227,6 +6106,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             }
         }
         for frame in scopes[start..].iter().rev() {
+            for &obs in frame.observe_locals.iter().rev() {
+                state.release_borrow_held_by(obs);
+            }
             for &local in frame.locals.iter().rev() {
                 state.release_borrow_held_by(local);
                 let idx = local.index();
@@ -5604,6 +6486,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
             }
             PatView::ErrorResult { label, inner } => {
+                if matches!(
+                    self.pt.fcu.pool.view(scrut_ty),
+                    semantic_pool::TermData::Pointer(_)
+                ) {
+                    return;
+                }
                 if let Some(err_ty) = label.get() {
                     if err_ty == TermId::ANY_TYPE {
                         if let semantic_pool::TermData::ErrorResult { errors, .. } =
@@ -5696,24 +6584,24 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             moved_fields.push(fi as u32);
                         }
                     }
-                    let prev_err = self.first_error;
-                    let prev_count = self.pt.fcu.diags.sorted_diagnostics().len();
                     if !moved_fields.is_empty() {
+                        let prev_err = self.first_error;
+                        let prev_count = self.pt.fcu.diags.sorted_diagnostics().len();
                         self.check_partial_move_user_drop(
                             LocalIdx(0),
                             scrut_ty,
                             &moved_fields,
                             site_expr,
                         );
-                    }
-                    let emitted = self.first_error != prev_err
-                        || self.pt.fcu.diags.sorted_diagnostics().len() > prev_count;
-                    if !emitted {
-                        self.emit_error(
-                            site_expr,
-                            diag_code::PARTIAL_MOVE_USE,
-                            "cannot destructure nested or temporary struct implementing custom `Drop`; bind it to a local variable first so `Drop.drop(*self)` is not skipped",
-                        );
+                        let emitted = self.first_error != prev_err
+                            || self.pt.fcu.diags.sorted_diagnostics().len() > prev_count;
+                        if !emitted {
+                            self.emit_error(
+                                site_expr,
+                                diag_code::PARTIAL_MOVE_USE,
+                                "cannot destructure nested or temporary struct implementing custom `Drop`; bind it to a local variable first so `Drop.drop(*self)` is not skipped",
+                            );
+                        }
                     }
                 }
                 for (fi, &(_, ft)) in agg_fields.iter().enumerate() {
@@ -5741,29 +6629,72 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             moved_fields.push(fi as u32);
                         }
                     }
-                    let prev_err = self.first_error;
-                    let prev_count = self.pt.fcu.diags.sorted_diagnostics().len();
                     if !moved_fields.is_empty() {
+                        let prev_err = self.first_error;
+                        let prev_count = self.pt.fcu.diags.sorted_diagnostics().len();
                         self.check_partial_move_user_drop(
                             LocalIdx(0),
                             scrut_ty,
                             &moved_fields,
                             site_expr,
                         );
-                    }
-                    let emitted = self.first_error != prev_err
-                        || self.pt.fcu.diags.sorted_diagnostics().len() > prev_count;
-                    if !emitted {
-                        self.emit_error(
-                            site_expr,
-                            diag_code::PARTIAL_MOVE_USE,
-                            "cannot destructure nested or temporary struct implementing custom `Drop`; bind it to a local variable first so `Drop.drop(*self)` is not skipped",
-                        );
+                        let emitted = self.first_error != prev_err
+                            || self.pt.fcu.diags.sorted_diagnostics().len() > prev_count;
+                        if !emitted {
+                            self.emit_error(
+                                site_expr,
+                                diag_code::PARTIAL_MOVE_USE,
+                                "cannot destructure nested or temporary struct implementing custom `Drop`; bind it to a local variable first so `Drop.drop(*self)` is not skipped",
+                            );
+                        }
                     }
                 }
                 for &(fsym, ft) in &agg_fields {
                     if let Some(&(_, sp)) = named_pats.iter().find(|&&(s, _)| Some(s) == fsym) {
                         self.check_nested_custom_drop_pattern(sp, ft, site_expr, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_handler_arm_pattern(&mut self, pat: PatId, op_sig: TermId, site_expr: ExprId) {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return;
+        }
+        let (op_param_tys, _, _, _, _) = crate::provider::inspect_fn_signature(self.pt.fcu, op_sig);
+        if op_param_tys.is_empty() {
+            return;
+        }
+        if op_param_tys.len() == 1 {
+            let pty = op_param_tys[0];
+            self.check_pattern_wild_discards_linear(pat, pty, site_expr);
+            self.check_nested_custom_drop_pattern(pat, pty, site_expr, false);
+            if !self.pat_binds_non_copy(pat) && self.provider.needs_drop_type(self.pt, pty) {
+                self.has_implicit_drop = true;
+                self.record_drop_root(pty);
+            }
+            return;
+        }
+        match self.body.pat_view(pat) {
+            PatView::Tuple(sub_pats) => {
+                let pats: SmallVec<[PatId; 8]> = sub_pats.iter().collect();
+                for (sp, &pty) in pats.into_iter().zip(op_param_tys.iter()) {
+                    self.check_pattern_wild_discards_linear(sp, pty, site_expr);
+                    self.check_nested_custom_drop_pattern(sp, pty, site_expr, false);
+                    if !self.pat_binds_non_copy(sp) && self.provider.needs_drop_type(self.pt, pty) {
+                        self.has_implicit_drop = true;
+                        self.record_drop_root(pty);
+                    }
+                }
+            }
+            PatView::Wild => {
+                for &pty in &op_param_tys {
+                    self.check_pattern_wild_discards_linear(pat, pty, site_expr);
+                    if self.provider.needs_drop_type(self.pt, pty) {
+                        self.has_implicit_drop = true;
+                        self.record_drop_root(pty);
                     }
                 }
             }
@@ -5815,6 +6746,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
             }
             PatView::ErrorResult { label, inner } => {
+                if matches!(fcu.pool.view(scrut_ty), semantic_pool::TermData::Pointer(_)) {
+                    return;
+                }
                 if let Some(err_ty) = label.get() {
                     if err_ty == TermId::ANY_TYPE {
                         if let semantic_pool::TermData::ErrorResult { errors, .. } =
@@ -5996,6 +6930,20 @@ pub fn verify_affine_and_cleanup(
         for (_, goal, _) in env.expand_super_traits(pt) {
             if pt.fcu.protocols.copy_trait == Some(goal.trait_id)
                 && let Some(ty) = resolve(goal.subject.core)
+                && !proven_copy_rigids.contains(&ty)
+            {
+                proven_copy_rigids.push(ty);
+            }
+        }
+        for clause in fcu_tyres::decode_clauses(&pt.fcu.pool, sig.capabilities) {
+            if let fcu_tyres::ClauseItem::TypePred {
+                pred,
+                subject,
+                expected: true,
+            } = clause
+                && type_pred_implies_copy(pt.fcu.pool.sym_str(pred))
+                && let Some(ty) = resolve(subject)
+                && !proven_copy_rigids.contains(&ty)
             {
                 proven_copy_rigids.push(ty);
             }
@@ -6122,6 +7070,8 @@ pub fn verify_affine_and_cleanup(
         entry_linear_dp_ops,
         active_dp_handler_frames: Vec::new(),
         unsafe_depth: 0,
+        probe_mode: false,
+        closure_capture_frames: Vec::new(),
         last_expr_is_oneshot_closure: false,
         last_expr_is_proven_repeatable: false,
         last_expr_is_linear_closure: false,
@@ -6810,6 +7760,35 @@ fn is_linear_with_proven_rigids(
     fcu.requires_exact_use(ty, proven)
 }
 
+fn type_pred_implies_copy(pred: &str) -> bool {
+    // Only builtin type predicates whose matching types are unconditionally `Copy` and
+    // drop-free in `provider::default_is_copy_rec` / `default_needs_drop_rec`.
+    // Excludes `is_primitive` (which includes affine `Continuation`) and `is_function`/`is_closure`.
+    matches!(
+        pred,
+        "is_integer"
+            | "is_int"
+            | "is_signed_integer"
+            | "is_signed_int"
+            | "is_signed"
+            | "is_unsigned_integer"
+            | "is_unsigned_int"
+            | "is_unsigned"
+            | "is_float"
+            | "is_bool"
+            | "is_char"
+            | "is_str"
+            | "is_bitvec"
+            | "is_void"
+            | "is_unit"
+            | "is_never"
+            | "is_type"
+            | "is_pointer"
+            | "is_code_expr"
+            | "is_code_pattern"
+    )
+}
+
 pub(crate) fn is_copy_with_proven_rigids(
     pt: &mut PerThread<'_>,
     ty: TermId,
@@ -6871,72 +7850,85 @@ fn collect_copy_rigids_from_precondition(
     provider: &dyn VerifyBodyProvider,
     out: &mut SmallVec<[TermId; 4]>,
 ) {
-    // Flatten `a or b or c` disjunctions; if EVERY disjunct is `Rigid(R) == CopyTy` for the
-    // SAME rigid `R`, then `R` is guaranteed `Copy` along every valid execution path!
-    let mut disjuncts: SmallVec<[ExprId; 8]> = SmallVec::new();
-    let mut stack: SmallVec<[ExprId; 8]> = SmallVec::new();
-    stack.push(expr);
-    while let Some(cur) = stack.pop() {
-        if cur.is_none() || cur.index() >= body.node_count() {
-            continue;
-        }
-        match body.expr_view(cur) {
-            ExprView::Or(l, r) => {
-                stack.push(r);
-                stack.push(l);
-            }
-            ExprView::And(l, r) => {
-                collect_copy_rigids_from_precondition(pt, body, l, provider, out);
-                collect_copy_rigids_from_precondition(pt, body, r, provider, out);
-                return;
-            }
-            _ => disjuncts.push(cur),
-        }
-    }
-    if disjuncts.is_empty() {
-        return;
-    }
-    let mut target_rigid: Option<TermId> = None;
-    for d in disjuncts {
-        let pair = match body.expr_view(d) {
-            ExprView::TypeEqual(l, r) | ExprView::ScalarEq(l, r) | ExprView::TemplateEq(l, r) => {
-                Some((l, r))
-            }
-            ExprView::IntBinary {
-                op: body_ir::IntegerOp::Equal,
-                left,
-                right,
-            } => Some((left, right)),
-            _ => None,
-        };
-        let Some((l, r)) = pair else {
-            return;
-        };
-        let (lt, rt) = match (body.expr_view(l), body.expr_view(r)) {
-            (ExprView::TypeValue(a), ExprView::TypeValue(b)) => (a.core, b.core),
-            _ => return,
-        };
-        let (rigid, concrete) =
-            if matches!(pt.fcu.pool.view(lt), semantic_pool::TermData::Rigid { .. }) {
-                (lt, rt)
-            } else if matches!(pt.fcu.pool.view(rt), semantic_pool::TermData::Rigid { .. }) {
-                (rt, lt)
-            } else {
-                return;
-            };
-        if !provider.is_copy_type(pt, concrete) {
-            return;
-        }
-        match target_rigid {
-            None => target_rigid = Some(rigid),
-            Some(prev) if prev == rigid => {}
-            Some(_) => return,
-        }
-    }
-    if let Some(r) = target_rigid {
+    for r in collect_copy_rigids_from_precondition_inner(pt, body, expr, provider, 0) {
         if !out.contains(&r) {
             out.push(r);
         }
+    }
+}
+
+fn collect_copy_rigids_from_precondition_inner(
+    pt: &mut PerThread<'_>,
+    body: BodyIrRef<'_>,
+    expr: ExprId,
+    provider: &dyn VerifyBodyProvider,
+    depth: u32,
+) -> SmallVec<[TermId; 4]> {
+    if depth > 64 || expr.is_none() || expr.index() >= body.node_count() {
+        return SmallVec::new();
+    }
+    match body.expr_view(expr) {
+        // Conjunction: `l and r` proves every rigid proven by `l` OR proven by `r` (union).
+        ExprView::And(l, r) => {
+            let mut res =
+                collect_copy_rigids_from_precondition_inner(pt, body, l, provider, depth + 1);
+            for t in collect_copy_rigids_from_precondition_inner(pt, body, r, provider, depth + 1) {
+                if !res.contains(&t) {
+                    res.push(t);
+                }
+            }
+            res
+        }
+        // Disjunction: `l or r` proves a rigid `R` ONLY when BOTH branches prove `R` (intersection).
+        ExprView::Or(l, r) => {
+            let left =
+                collect_copy_rigids_from_precondition_inner(pt, body, l, provider, depth + 1);
+            if left.is_empty() {
+                return left;
+            }
+            let right =
+                collect_copy_rigids_from_precondition_inner(pt, body, r, provider, depth + 1);
+            left.into_iter().filter(|t| right.contains(t)).collect()
+        }
+        ExprView::Block { statements, result } if statements.is_empty() => {
+            collect_copy_rigids_from_precondition_inner(pt, body, result, provider, depth + 1)
+        }
+        ExprView::TypeEqual(l, r)
+        | ExprView::ScalarEq(l, r)
+        | ExprView::TemplateEq(l, r)
+        | ExprView::IntBinary {
+            op: body_ir::IntegerOp::Equal,
+            left: l,
+            right: r,
+        } => {
+            if l.is_none()
+                || l.index() >= body.node_count()
+                || r.is_none()
+                || r.index() >= body.node_count()
+            {
+                return SmallVec::new();
+            }
+            let (lt, rt) = match (body.expr_view(l), body.expr_view(r)) {
+                (ExprView::TypeValue(a), ExprView::TypeValue(b)) => (a.core, b.core),
+                _ => return SmallVec::new(),
+            };
+            let (rigid, concrete) =
+                if matches!(pt.fcu.pool.view(lt), semantic_pool::TermData::Rigid { .. }) {
+                    (lt, rt)
+                } else if matches!(pt.fcu.pool.view(rt), semantic_pool::TermData::Rigid { .. }) {
+                    (rt, lt)
+                } else {
+                    return SmallVec::new();
+                };
+            if provider.is_copy_type(pt, concrete) {
+                let mut res = SmallVec::new();
+                res.push(rigid);
+                res
+            } else {
+                SmallVec::new()
+            }
+        }
+        _ => SmallVec::new(),
     }
 }
 

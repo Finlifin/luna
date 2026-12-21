@@ -1,8 +1,7 @@
 -- The library_protocols native test loads this with the actual Tuple, meta,
 -- resources module in the resource trait's owning package.
-use tuples.Tuple;
 
-fn forward(value: T) -> T where T :- resources.Once {
+fn forward(value: T) -> T where T :- Once {
     value
 }
 
@@ -10,7 +9,7 @@ struct Tracked {
     retired: *bool,
 }
 
-impl resources.Drop for Tracked {
+impl Drop for Tracked {
     fn drop(*self) {
         assumes not self.retired.*.*;
         self.retired.*.* = true;

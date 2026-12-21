@@ -3,6 +3,7 @@
     argument can be phantom, and a pointer in the result is a fresh
     borrowing obligation rather than the element stored behind it.
 -}
+use luna_base.DeclId;
 use luna_body_ir.ExprId;
 use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
@@ -12,12 +13,12 @@ use places.Place;
 use signatures.term;
 use std.prelude.*;
 
-fn open_parameter(pool: *SemanticPool<>, item: TermId) -> bool {
+fn open_parameter(pool: *SemanticPool, item: TermId) -> bool {
     return false while not (pool.tag_of(item) matches .bound or .bound_large);
     pool.sort(item) == .ty
 }
 
-fn scalar(pool: *SemanticPool<>, result: TermId) -> bool {
+fn scalar(pool: *SemanticPool, result: TermId) -> bool {
     var item = result;
     for _ in 0usize..128usize {
         pool.tag_of(item) match {
@@ -36,7 +37,7 @@ fn scalar(pool: *SemanticPool<>, result: TermId) -> bool {
 -- Prove emptiness from the closed representation. Never infer it from
 -- missing graph edges or an unresolved normal form. Visit each kind of
 -- array element once and bound the work for recursive or shared layouts.
-fn dependency_free(fc: *Fcu<>, ty: TypeRef, .transported: bool = false) -> bool {
+fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
     return false while not ty.env.is_empty();
     return true while scalar(fc.pool, ty.core);
 
@@ -52,7 +53,7 @@ fn dependency_free(fc: *Fcu<>, ty: TypeRef, .transported: bool = false) -> bool 
         -- A plain function has no captured environment.
         continue while fc.pool.tag_of(core) == .function;
         let tag = fc.pool.tag_of(core);
-        if tag matches .optional or .lift_op or .record {
+        if tag matches .optional or .lift_op or .record or .error_qualified {
             let children = fields(fc, core)! {
                 _ => return false,
             }
@@ -69,6 +70,25 @@ fn dependency_free(fc: *Fcu<>, ty: TypeRef, .transported: bool = false) -> bool 
             or .contextual_closure
             or .closure_qualified
             or .closure_context_value);
+
+        -- An abstract contextual closure (even `%c pure fn`) can capture
+        -- read-only pointers and therefore cannot be proven non-carrying.
+        if tag == .contextual_closure {
+            let ctx_raw? = fc.pool.extra_word(core, 0usize) else { return false; }
+            let ctx? = TermId.from_raw(ctx_raw) else { return false; }
+            return false while ctx != TermId.val_empty_closure_ctx
+                and fc.pool.tag_of(ctx) != RawTermTag.closure_context_value;
+        }
+
+        -- A nominal carrying `quote` runtime parameters can bind a global
+        -- singleton (empty local `env`) while still referencing storage.
+        if tag matches .nominal or .nominal_nullary {
+            let decl? = luna_resolution.nominal_head(fc, core) else { return false; }
+            let meta = fc.metadata(decl)! {
+                _ => return false,
+            }
+            return false while meta.has_quote_params;
+        }
 
         -- A generic result can be an owning descriptor with no pointer
         -- fields. Its elements may still be stored out of line, as in
@@ -94,7 +114,7 @@ fn dependency_free(fc: *Fcu<>, ty: TypeRef, .transported: bool = false) -> bool 
     true
 }
 
-fn fields(fc: *Fcu<>, t: TermId) -> !VerifyErr Vec<TermId> {
+fn fields(fc: *Fcu, t: TermId) -> !VerifyErr Vec<TermId> {
     var items = Vec<TermId>.new();
     let pool = fc.pool;
     pool.tag_of(t) match {
@@ -117,8 +137,30 @@ fn fields(fc: *Fcu<>, t: TermId) -> !VerifyErr Vec<TermId> {
                 items.push(term(pool, t, 2usize + 2usize * i)!);
             }
         },
-        .nominal or .normal_form_type => {
+        .nominal => {
             let stored = luna_resolution.resource_fields(fc, TypeRef.pure_core(t), .all_layouts = true)! {
+                _ => return items,
+            }
+            for i in 0usize..stored.len() {
+                items.push(stored.get(i).unwrap().core);
+            }
+        },
+        .normal_form_type => {
+            let stored = luna_resolution
+                .resource_fields(fc, TypeRef.pure_core(t), .all_layouts = true, .require_resolved = true)! {
+                .MissingLayout => {
+                    let raw? = pool.extra_word(t, 0usize) else { return items; }
+                    let decl? = DeclId.new(raw) else { return items; }
+                    let meta = fc.metadata(decl)! {
+                        _ => return items,
+                    }
+                    return items while meta.kind != .vector;
+                    let elem = term(pool, t, 2usize)!;
+                    if pool.sort(elem) == .ty {
+                        items.push(elem);
+                    }
+                    return items;
+                },
                 _ => return items,
             }
             for i in 0usize..stored.len() {
@@ -130,7 +172,7 @@ fn fields(fc: *Fcu<>, t: TermId) -> !VerifyErr Vec<TermId> {
     items
 }
 
-fn parameters(fc: *Fcu<>, result: TermId, .proof: ?*PtcSolver<> = null) -> !VerifyErr Vec<TermId> {
+fn parameters(fc: *Fcu, result: TermId, .proof: ?*PtcSolver = null) -> !VerifyErr Vec<TermId> {
     var out = Vec<TermId>.new();
     var pending = Vec<TermId>.new();
     var seen = Vec<TermId>.new();
@@ -167,6 +209,7 @@ fn parameters(fc: *Fcu<>, result: TermId, .proof: ?*PtcSolver<> = null) -> !Veri
 struct Input {
     ty: TermId,
     path: Place,
+    indirect: bool = false,
 }
 
 derive Clone, Copy for Input;
@@ -175,12 +218,7 @@ derive Clone, Copy for Input;
 -- does not appear among its layout fields. An element can itself be
 -- a record containing the returned parameter. Follow only actual value
 -- fields inside that element, never pointers or phantom type arguments.
-fn carries_element(
-    fc: *Fcu<>,
-    input: TermId,
-    keys: Slice<TermId>,
-    proof: ?*PtcSolver<>,
-) -> !VerifyErr bool {
+fn carries_element(fc: *Fcu, input: TermId, keys: Slice<TermId>, proof: ?*PtcSolver) -> !VerifyErr bool {
     let pool = fc.pool;
     return false while not (pool.tag_of(input) matches .nominal or .normal_form_type);
     let n = pool.extra_slice(input).len_usize();
@@ -198,10 +236,10 @@ fn carries_element(
 }
 
 fn transport(
-    fc: *Fcu<>,
+    fc: *Fcu,
     result: TermId,
     function: TermId,
-    .proof: ?*PtcSolver<> = null,
+    .proof: ?*PtcSolver = null,
 ) -> !VerifyErr Vec<Place> {
     var roots = Vec<Place>.new();
     let keys = parameters(fc, result, .proof = proof)!;
@@ -220,14 +258,16 @@ fn transport(
             formal
         }
         let p = Place { root: .param, ordinal: i.as(u32) }
-        paths.push(Input { ty: input, path: p });
+        var seen_ptrs = Vec<TermId>.new();
+        seen_ptrs.push(input);
+        paths.push(Input { ty: input, path: p, indirect: indirect });
         while paths.pop() is current? do {
             return error VerifyErr.MemoryBudgetExceeded(site) while fuel == 0usize;
             fuel -= 1usize;
             let t = current.ty;
             let exact = keys.as_slice().contains(t.ref);
             if exact or (carries_element(fc, t, keys.as_slice(), proof)!) {
-                let origin = if indirect { current.path.pointee(site)! } else { current.path }
+                let origin = if current.indirect { current.path.pointee(site)! } else { current.path }
                 if not roots.as_slice().contains(origin.ref) {
                     roots.push(origin);
                 }
@@ -243,14 +283,37 @@ fn transport(
                         if pool.tag_of(concrete) == RawTermTag.pointer {
                             let child =
                                 TermId.from_raw(pool.data_of(concrete)).ok_or(VerifyErr.CfgMalformed)!;
-                            paths.push(Input { ty: child, path: current.path.pointee(site)! });
+                            paths
+                                .push(
+                                    Input {
+                                        ty: child,
+                                        path: current.path.pointee(site)!,
+                                        indirect: current.indirect,
+                                    },
+                                );
                         } else if concrete != t and not open_parameter(pool, concrete) {
-                            paths.push(Input { ty: concrete, path: current.path });
+                            paths
+                                .push(
+                                    Input { ty: concrete, path: current.path, indirect: current.indirect },
+                                );
                         }
                     }
                 }
             }
             let tag = pool.tag_of(t);
+            if tag == RawTermTag.pointer {
+                let child = TermId.from_raw(pool.data_of(t)).ok_or(VerifyErr.CfgMalformed)!;
+                if not seen_ptrs.as_slice().contains(child.ref) and current.path.depth < Place.MAX_DEPTH {
+                    seen_ptrs.push(child);
+                    let next_path = if current.indirect {
+                        current.path.pointee(site)!
+                    } else {
+                        current.path
+                    }
+                    paths.push(Input { ty: child, path: next_path, indirect: true });
+                }
+                continue;
+            }
             let field = tag matches .nominal or .normal_form_type or .record;
             let children = fields(fc, t)!;
             for j in 0usize..children.len() {
@@ -268,7 +331,7 @@ fn transport(
                     continue;
                 }
                 let next = if field { current.path.project(j.as(u32), site)! } else { current.path }
-                paths.push(Input { ty: child, path: next });
+                paths.push(Input { ty: child, path: next, indirect: current.indirect });
             }
         }
     }
@@ -278,7 +341,7 @@ fn transport(
 -- An abstract receiver can carry a T even when a second input is
 -- already known to have type T. This is a caller-side upper bound
 -- only. A concrete implementation must prove its actual field paths.
-fn abstract_inputs(fc: *Fcu<>, function: TermId) -> !VerifyErr Vec<Place> {
+fn abstract_inputs(fc: *Fcu, function: TermId) -> !VerifyErr Vec<Place> {
     let pool = fc.pool;
     var roots = Vec<Place>.new();
     let count = pool.extra_word(function, 1usize).ok_or(VerifyErr.CfgMalformed)!;

@@ -55,8 +55,8 @@ where
     out.write_str(if s.closed.* { " [closed]" } else { " [active]" })!;
 
     for i in 0usize..s.fields.len() {
-        let field? = s.fields.get_ref(i) else { return error AllocErr.InvalidLayout; }
         out.write_byte(32u8)!;
+        let field? = s.fields.get_ref(i) else { return error AllocErr.InvalidLayout; }
         write_owned_field_logfmt(field, out)!;
     }
     out.write_byte(10u8)

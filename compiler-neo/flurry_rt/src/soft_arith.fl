@@ -1,0 +1,537 @@
+{-
+    `flurry_rt.soft_arith` — Pure-Flurry soft arithmetic primitives replacing `libcompiler_rt.a`:
+      - 128-bit unsigned/signed division & remainder (`flurry_udivmodti4`, `flurry_udivti3`,
+        `flurry_umodti3`, `flurry_sdivti3`, `flurry_smodti3`) with 64-bit fast path,
+        power-of-two shift fast path, and exact restoring binary long division.
+      - 128-bit signed/unsigned widening multiply with exact overflow detection
+        (`flurry_umuloti4`, `flurry_muloti4`).
+      - IEEE-754 binary16 (`f16`) and bfloat16 (`bf16`) round-to-nearest-even conversions
+        and arithmetic helpers.
+      - Wide multi-word `BitVec` (`Slice<u64>`) shift, slice-copy, popcnt, clz, and ctz.
+-}
+use abi_types.RtErr;
+use std.prelude.*;
+
+pub struct U128Parts {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+derive Clone, Copy, Eq, Debug for U128Parts;
+
+impl U128Parts {
+    pub pure fn from_u128(v: u128) -> Self {
+        let lo = v'bitvec[0..64].as(u64);
+        let hi = v'bitvec[64..128].as(u64);
+        Self { lo: lo, hi: hi }
+    }
+
+    pub pure fn to_u128(self) -> u128 {
+        (self.hi'bitvec ++ self.lo'bitvec).as(u128)
+    }
+}
+
+-- Full 64x64 -> 128 widening unsigned multiply using 32-bit half-products (no u128 mul dependency).
+pub pure fn mul_u64_wide(a: u64, b: u64) -> U128Parts {
+    let a_lo = builtin.math.bit_and(a, 0xFFFF_FFFFu64);
+    let a_hi = builtin.math.wrapping_shr(a, 32u32);
+    let b_lo = builtin.math.bit_and(b, 0xFFFF_FFFFu64);
+    let b_hi = builtin.math.wrapping_shr(b, 32u32);
+
+    let p0 = a_lo *% b_lo;
+    let p1 = a_lo *% b_hi;
+    let p2 = a_hi *% b_lo;
+    let p3 = a_hi *% b_hi;
+
+    let mid1 = builtin.math.wrapping_shr(p0, 32u32) +% builtin.math.bit_and(p1, 0xFFFF_FFFFu64);
+    let mid2 = mid1 +% builtin.math.bit_and(p2, 0xFFFF_FFFFu64);
+
+    let lo =
+        builtin
+            .math
+            .bit_or(
+                builtin.math.bit_and(p0, 0xFFFF_FFFFu64),
+                builtin.math.wrapping_shl(builtin.math.bit_and(mid2, 0xFFFF_FFFFu64), 32u32),
+            );
+    let hi =
+        p3
+            +% builtin.math.wrapping_shr(p1, 32u32)
+            +% builtin.math.wrapping_shr(p2, 32u32)
+            +% builtin.math.wrapping_shr(mid2, 32u32);
+    U128Parts { lo: lo, hi: hi }
+}
+
+pure fn add_u128_carry(a: U128Parts, b: U128Parts) -> Tuple<U128Parts, bool> {
+    let lo = a.lo +% b.lo;
+    let carry_lo = if lo < a.lo { 1u64 } else { 0u64 }
+    let hi_sum = a.hi +% b.hi;
+    let c1 = hi_sum < a.hi;
+    let hi = hi_sum +% carry_lo;
+    let c2 = hi < hi_sum;
+    (U128Parts { lo: lo, hi: hi }, c1 or c2)
+}
+
+pure fn cmp_u128_parts(a: U128Parts, b: U128Parts) -> Order {
+    when {
+        a.hi < b.hi => Order.less,
+        a.hi > b.hi => Order.greater,
+        a.lo < b.lo => Order.less,
+        a.lo > b.lo => Order.greater,
+        else => Order.equal,
+    }
+}
+
+pure fn sub_u128_parts(a: U128Parts, b: U128Parts) -> U128Parts {
+    let borrow = if a.lo < b.lo { 1u64 } else { 0u64 }
+    U128Parts { lo: a.lo -% b.lo, hi: a.hi -% b.hi -% borrow }
+}
+
+pure fn shl1_u128(v: U128Parts, bit_in: u64) -> U128Parts {
+    let top_lo = builtin.math.wrapping_shr(v.lo, 63u32);
+    let lo = builtin.math.bit_or(builtin.math.wrapping_shl(v.lo, 1u32), builtin.math.bit_and(bit_in, 1u64));
+    let hi = builtin.math.bit_or(builtin.math.wrapping_shl(v.hi, 1u32), top_lo);
+    U128Parts { lo: lo, hi: hi }
+}
+
+pure fn shl_u128_parts(v: U128Parts, shift: u32) -> U128Parts {
+    let s = builtin.math.bit_and(shift, 127u32);
+    when {
+        s == 0u32 => v,
+        s >= 64u32 => U128Parts { lo: 0u64, hi: builtin.math.wrapping_shl(v.lo, s - 64u32) },
+        else =>
+            U128Parts {
+                lo: builtin.math.wrapping_shl(v.lo, s),
+                hi: builtin
+                    .math
+                    .bit_or(builtin.math.wrapping_shl(v.hi, s), builtin.math.wrapping_shr(v.lo, 64u32 - s)),
+            },
+    }
+}
+
+pure fn shr_u128_parts(v: U128Parts, shift: u32) -> U128Parts {
+    let s = builtin.math.bit_and(shift, 127u32);
+    when {
+        s == 0u32 => v,
+        s >= 64u32 => U128Parts { lo: builtin.math.wrapping_shr(v.hi, s - 64u32), hi: 0u64 },
+        else =>
+            U128Parts {
+                lo: builtin
+                    .math
+                    .bit_or(builtin.math.wrapping_shr(v.lo, s), builtin.math.wrapping_shl(v.hi, 64u32 - s)),
+                hi: builtin.math.wrapping_shr(v.hi, s),
+            },
+    }
+}
+
+pure fn clz_u128_parts(v: U128Parts) -> u32 {
+    if v.hi != 0u64 {
+        v.hi.leading_zeros()
+    } else if v.lo != 0u64 {
+        64u32 + v.lo.leading_zeros()
+    } else {
+        128u32
+    }
+}
+
+pure fn ctz_u128_parts(v: U128Parts) -> u32 {
+    if v.lo != 0u64 {
+        v.lo.trailing_zeros()
+    } else if v.hi != 0u64 {
+        64u32 + v.hi.trailing_zeros()
+    } else {
+        128u32
+    }
+}
+
+{-
+    Exact unsigned 128-bit division and remainder (`flurry_udivmodti4`).
+    Uses hardware 64-bit `div` fast path, power-of-two shift fast path, and bit-aligned
+    long division for arbitrary 128-bit operands (including `u128.MAX`).
+-}
+pub pure fn flurry_udivmodti4(n_raw: u128, d_raw: u128) -> !RtErr Tuple<u128, u128> {
+    let n = U128Parts.from_u128(n_raw);
+    let d = U128Parts.from_u128(d_raw);
+    return error RtErr.DivisionByZero while d.lo == 0u64 and d.hi == 0u64;
+
+    -- Fast path 1: n < d => q = 0, r = n
+    if cmp_u128_parts(n, d) matches .less {
+        return (0u128, n_raw);
+    }
+
+    -- Fast path 2: both fit in u64 => single hardware 64-bit div
+    if n.hi == 0u64 and d.hi == 0u64 {
+        let q = n.lo / d.lo;
+        let r = n.lo % d.lo;
+        return (q.as(u128), r.as(u128));
+    }
+
+    -- Fast path 3: d is a power of two => pure shifts & mask
+    let d_minus_1 = sub_u128_parts(d, U128Parts { lo: 1u64, hi: 0u64 });
+    if
+        builtin.math.bit_and(d.lo, d_minus_1.lo) == 0u64
+            and builtin.math.bit_and(d.hi, d_minus_1.hi) == 0u64
+    {
+        let shift = ctz_u128_parts(d);
+        let q = shr_u128_parts(n, shift);
+        let r = U128Parts {
+            lo: builtin.math.bit_and(n.lo, d_minus_1.lo),
+            hi: builtin.math.bit_and(n.hi, d_minus_1.hi),
+        }
+        return (q.to_u128(), r.to_u128());
+    }
+
+    -- General 128-bit path: bit-aligned restoring division (only `clz(d) - clz(n) + 1` steps).
+    let sr = clz_u128_parts(d) - clz_u128_parts(n);
+    var rem = U128Parts { lo: 0u64, hi: 0u64 }
+    var quot = U128Parts { lo: 0u64, hi: 0u64 }
+    let start_bit = 127u32 - clz_u128_parts(n);
+    let total_steps = sr + 1u32;
+
+    -- Preload top bits of `n` above `sr` into `rem`.
+    if start_bit > sr {
+        rem = shr_u128_parts(n, sr + 1u32);
+    }
+
+    var step: u32 = 0u32;
+    while step < total_steps {
+        let bit_pos = sr - step;
+        let bit_val = if bit_pos >= 64u32 {
+            builtin.math.bit_and(builtin.math.wrapping_shr(n.hi, bit_pos - 64u32), 1u64)
+        } else {
+            builtin.math.bit_and(builtin.math.wrapping_shr(n.lo, bit_pos), 1u64)
+        }
+        rem = shl1_u128(rem, bit_val);
+        if not (cmp_u128_parts(rem, d) matches .less) {
+            rem = sub_u128_parts(rem, d);
+            quot = shl1_u128(quot, 1u64);
+        } else {
+            quot = shl1_u128(quot, 0u64);
+        }
+        step += 1u32;
+    }
+    (quot.to_u128(), rem.to_u128())
+}
+
+pub pure fn flurry_udivti3(n: u128, d: u128) -> !RtErr u128 {
+    let (q, _) = flurry_udivmodti4(n, d)!;
+    q
+}
+
+pub pure fn flurry_umodti3(n: u128, d: u128) -> !RtErr u128 {
+    let (_, r) = flurry_udivmodti4(n, d)!;
+    r
+}
+
+pure fn abs_i128_to_u128(v: i128) -> Tuple<u128, bool> {
+    let raw = v'bitvec.as(u128);
+    let neg = v < 0i128;
+    if not neg {
+        return (raw, false);
+    }
+    let parts = U128Parts.from_u128(raw);
+    let inv = U128Parts { lo: (not parts.lo'bitvec).as(u64), hi: (not parts.hi'bitvec).as(u64) }
+    let (mag, _) = add_u128_carry(inv, U128Parts { lo: 1u64, hi: 0u64 });
+    (mag.to_u128(), true)
+}
+
+pure fn neg_u128_to_i128(mag: u128, negate: bool) -> i128 {
+    if not negate {
+        return mag'bitvec.as(i128);
+    }
+    let parts = U128Parts.from_u128(mag);
+    let inv = U128Parts { lo: (not parts.lo'bitvec).as(u64), hi: (not parts.hi'bitvec).as(u64) }
+    let (res, _) = add_u128_carry(inv, U128Parts { lo: 1u64, hi: 0u64 });
+    res.to_u128()'bitvec.as(i128)
+}
+
+{-
+    Exact signed 128-bit truncating division (`flurry_sdivti3`), rejecting `i128.MIN / -1`.
+-}
+pub pure fn flurry_sdivti3(n: i128, d: i128) -> !RtErr i128 {
+    return error RtErr.DivisionByZero while d == 0i128;
+    return error RtErr.SignedDivisionOverflow while n == i128.MIN and d == -1i128;
+    let (an, n_neg) = abs_i128_to_u128(n);
+    let (ad, d_neg) = abs_i128_to_u128(d);
+    let (q, _) = flurry_udivmodti4(an, ad)!;
+    neg_u128_to_i128(q, n_neg != d_neg)
+}
+
+{-
+    Exact signed 128-bit remainder (`flurry_smodti3`, sign matches dividend `n`).
+-}
+pub pure fn flurry_smodti3(n: i128, d: i128) -> !RtErr i128 {
+    return error RtErr.DivisionByZero while d == 0i128;
+    return error RtErr.SignedDivisionOverflow while n == i128.MIN and d == -1i128;
+    let (an, n_neg) = abs_i128_to_u128(n);
+    let (ad, _) = abs_i128_to_u128(d);
+    let (_, r) = flurry_udivmodti4(an, ad)!;
+    neg_u128_to_i128(r, n_neg)
+}
+
+{-
+    Unsigned 128-bit multiply with exact overflow flag (`flurry_umuloti4`).
+-}
+pub pure fn flurry_umuloti4(a_raw: u128, b_raw: u128) -> Tuple<u128, bool> {
+    let a = U128Parts.from_u128(a_raw);
+    let b = U128Parts.from_u128(b_raw);
+    let p_lo = mul_u64_wide(a.lo, b.lo);
+    let p_m1 = mul_u64_wide(a.lo, b.hi);
+    let p_m2 = mul_u64_wide(a.hi, b.lo);
+    let p_hi_nonzero = a.hi != 0u64 and b.hi != 0u64;
+
+    let hi1 = p_lo.hi +% p_m1.lo;
+    let c1 = hi1 < p_lo.hi;
+    let hi2 = hi1 +% p_m2.lo;
+    let c2 = hi2 < hi1;
+
+    let overflow = p_hi_nonzero or p_m1.hi != 0u64 or p_m2.hi != 0u64 or c1 or c2;
+    (U128Parts { lo: p_lo.lo, hi: hi2 }.to_u128(), overflow)
+}
+
+{-
+    Signed 128-bit multiply with exact overflow flag (`flurry_muloti4`).
+-}
+pub pure fn flurry_muloti4(a: i128, b: i128) -> Tuple<i128, bool> {
+    let (ua, a_neg) = abs_i128_to_u128(a);
+    let (ub, b_neg) = abs_i128_to_u128(b);
+    let (umag, u_ovf) = flurry_umuloti4(ua, ub);
+    let result_neg = (a_neg != b_neg) and umag != 0u128;
+    let mag_parts = U128Parts.from_u128(umag);
+    let sign_ovf = if result_neg {
+        -- Magnitude <= 2^127 (i.e. hi < 0x8000_0000_0000_0000 or (hi == 0x8000_0000_0000_0000 and lo == 0))
+        mag_parts.hi > 0x8000_0000_0000_0000u64
+            or (mag_parts.hi == 0x8000_0000_0000_0000u64 and mag_parts.lo != 0u64)
+    } else {
+        mag_parts.hi >= 0x8000_0000_0000_0000u64
+    }
+    let signed_val = neg_u128_to_i128(umag, result_neg);
+    (signed_val, u_ovf or sign_ovf)
+}
+
+-- ── IEEE-754 binary16 (f16) & bfloat16 (bf16) Soft Conversions & Ops ─────────
+
+{-
+    Convert IEEE-754 `f32` to `binary16` (`u16`) with exact round-to-nearest-even,
+    subnormal rounding, overflow to signed infinity, and NaN payload preservation.
+-}
+pub pure fn flurry_f32_to_f16(x: f32) -> u16 {
+    let bits = x'bitvec.as(u32);
+    let sign = builtin.math.wrapping_shr(bits, 16u32);
+    let sign16 = builtin.math.bit_and(sign, 0x8000u32).as(u16);
+    let exp = builtin.math.bit_and(builtin.math.wrapping_shr(bits, 23u32), 0xFFu32);
+    let frac = builtin.math.bit_and(bits, 0x7FFFFFu32);
+
+    -- Infinity or NaN
+    if exp == 0xFFu32 {
+        if frac == 0u32 {
+            return builtin.math.bit_or(sign16, 0x7C00u16);
+        }
+        let qnan_payload = builtin.math.bit_or(builtin.math.wrapping_shr(frac, 13u32), 0x0200u32).as(u16);
+        return builtin.math.bit_or(sign16, builtin.math.bit_or(0x7C00u16, qnan_payload));
+    }
+
+    let unbiased = exp.as(i32) - 127i32;
+
+    -- Overflow to infinity (f16 max normal exponent is +15)
+    if unbiased > 15i32 {
+        return builtin.math.bit_or(sign16, 0x7C00u16);
+    }
+
+    -- Subnormal or underflow to zero (f16 min normal exponent is -14)
+    if unbiased < -14i32 {
+        if unbiased < -25i32 {
+            return sign16;
+        }
+        let mant = builtin.math.bit_or(frac, 0x800000u32);
+        let shift = (-14i32 - unbiased + 13i32).as(u32); -- 14..=24
+        let shifted = builtin.math.wrapping_shr(mant, shift);
+        let low_mask = builtin.math.wrapping_shl(1u32, shift) - 1u32;
+        let rem = builtin.math.bit_and(mant, low_mask);
+        let half = builtin.math.wrapping_shl(1u32, shift - 1u32);
+        let round_up = rem > half or (rem == half and builtin.math.bit_and(shifted, 1u32) != 0u32);
+        let rounded = shifted + if round_up { 1u32 } else { 0u32 }
+        return builtin.math.bit_or(sign16, rounded.as(u16));
+    }
+
+    -- Normal f16 number with round-to-nearest-even
+    let h_exp = (unbiased + 15i32).as(u32);
+    let h_frac = builtin.math.wrapping_shr(frac, 13u32);
+    let rem = builtin.math.bit_and(frac, 0x1FFFu32);
+    let round_up = rem > 0x1000u32 or (rem == 0x1000u32 and builtin.math.bit_and(h_frac, 1u32) != 0u32);
+    let combined = builtin.math.bit_or(builtin.math.wrapping_shl(h_exp, 10u32), h_frac)
+        + if round_up { 1u32 } else { 0u32 }
+    builtin.math.bit_or(sign16, combined.as(u16))
+}
+
+{-
+    Convert IEEE-754 `binary16` (`u16`) to `f32` (exact, lossless for all values).
+-}
+pub pure fn flurry_f16_to_f32(bits: u16) -> f32 {
+    let sign32 = builtin.math.wrapping_shl(builtin.math.bit_and(bits, 0x8000u16).as(u32), 16u32);
+    let exp = builtin.math.bit_and(builtin.math.wrapping_shr(bits, 10u32), 0x1Fu16).as(u32);
+    let frac = builtin.math.bit_and(bits, 0x03FFu16).as(u32);
+
+    let out_bits = when {
+        exp == 0u32 => {
+            if frac == 0u32 {
+                sign32
+            } else {
+                -- Normalize subnormal f16 mantissa
+                var m = frac;
+                var e: u32 = 127u32 - 14u32;
+                while builtin.math.bit_and(m, 0x0400u32) == 0u32 {
+                    m = builtin.math.wrapping_shl(m, 1u32);
+                    e -= 1u32;
+                }
+                let norm_frac = builtin.math.wrapping_shl(builtin.math.bit_and(m, 0x03FFu32), 13u32);
+                builtin
+                    .math
+                    .bit_or(sign32, builtin.math.bit_or(builtin.math.wrapping_shl(e, 23u32), norm_frac))
+            }
+        },
+        exp == 0x1Fu32 => {
+            if frac == 0u32 {
+                builtin.math.bit_or(sign32, 0x7F80_0000u32)
+            } else {
+                builtin
+                    .math
+                    .bit_or(
+                        sign32,
+                        builtin.math.bit_or(0x7FC0_0000u32, builtin.math.wrapping_shl(frac, 13u32)),
+                    )
+            }
+        },
+        else => {
+            let e32 = exp + (127u32 - 15u32);
+            builtin
+                .math
+                .bit_or(
+                    sign32,
+                    builtin
+                        .math
+                        .bit_or(
+                            builtin.math.wrapping_shl(e32, 23u32),
+                            builtin.math.wrapping_shl(frac, 13u32),
+                        ),
+                )
+        },
+    }
+    out_bits'bitvec.as(f32)
+}
+
+{-
+    Convert IEEE-754 `f32` to `bfloat16` (`u16`) with round-to-nearest-even and NaN quieting.
+-}
+pub pure fn flurry_f32_to_bf16(x: f32) -> u16 {
+    let bits = x'bitvec.as(u32);
+    let abs_bits = builtin.math.bit_and(bits, 0x7FFF_FFFFu32);
+    if abs_bits > 0x7F80_0000u32 {
+        -- NaN: preserve sign, quiet bit, and upper payload
+        return builtin.math.bit_or(builtin.math.wrapping_shr(bits, 16u32), 0x0040u32).as(u16);
+    }
+    let lsb = builtin.math.bit_and(builtin.math.wrapping_shr(bits, 16u32), 1u32);
+    let rounding_bias = 0x7FFFu32 +% lsb;
+    builtin.math.wrapping_shr(bits +% rounding_bias, 16u32).as(u16)
+}
+
+{-
+    Convert `bfloat16` (`u16`) to `f32` (exact upper-16-bit promotion).
+-}
+pub pure fn flurry_bf16_to_f32(bits: u16) -> f32 {
+    builtin.math.wrapping_shl(bits.as(u32), 16u32)'bitvec.as(f32)
+}
+
+pub pure fn flurry_f16_add(a: u16, b: u16) -> u16 =
+    flurry_f32_to_f16(flurry_f16_to_f32(a) + flurry_f16_to_f32(b));
+
+pub pure fn flurry_f16_sub(a: u16, b: u16) -> u16 =
+    flurry_f32_to_f16(flurry_f16_to_f32(a) - flurry_f16_to_f32(b));
+
+pub pure fn flurry_f16_mul(a: u16, b: u16) -> u16 =
+    flurry_f32_to_f16(flurry_f16_to_f32(a) * flurry_f16_to_f32(b));
+
+pub pure fn flurry_f16_div(a: u16, b: u16) -> u16 =
+    flurry_f32_to_f16(flurry_f16_to_f32(a) / flurry_f16_to_f32(b));
+
+pub pure fn flurry_bf16_add(a: u16, b: u16) -> u16 =
+    flurry_f32_to_bf16(flurry_bf16_to_f32(a) + flurry_bf16_to_f32(b));
+
+pub pure fn flurry_bf16_mul(a: u16, b: u16) -> u16 =
+    flurry_f32_to_bf16(flurry_bf16_to_f32(a) * flurry_bf16_to_f32(b));
+
+-- ── Wide BitVec<N> (Multi-Word Little-Endian u64 Slice) Helpers ──────────────
+pub fn flurry_wide_popcnt(words: Slice<u64>) -> u64 {
+    var total: u64 = 0u64;
+    for i in 0usize..words.len() {
+        total += words[i].*.count_ones().as(u64);
+    }
+    total
+}
+
+pub fn flurry_wide_clz(words: Slice<u64>) -> u64 {
+    var total: u64 = 0u64;
+    var i = words.len();
+    while i > 0usize {
+        i -= 1usize;
+        let w = words[i].*;
+        if w != 0u64 {
+            return total + w.leading_zeros().as(u64);
+        }
+        total += 64u64;
+    }
+    total
+}
+
+pub fn flurry_wide_ctz(words: Slice<u64>) -> u64 {
+    var total: u64 = 0u64;
+    for i in 0usize..words.len() {
+        let w = words[i].*;
+        if w != 0u64 {
+            return total + w.trailing_zeros().as(u64);
+        }
+        total += 64u64;
+    }
+    total
+}
+
+pub fn flurry_wide_shl(dst: Slice<u64>, src: Slice<u64>, shift_bits: usize) {
+    let n = dst.len();
+    let word_shift = shift_bits / 64usize;
+    let bit_shift = (shift_bits % 64usize).as(u32);
+    for i in 0usize..n {
+        if i < word_shift {
+            dst[i].* = 0u64;
+        } else {
+            let src_idx = i - word_shift;
+            let cur = if src_idx < src.len() { src[src_idx].* } else { 0u64 }
+            let low = builtin.math.wrapping_shl(cur, bit_shift);
+            let carry = if bit_shift != 0u32 and src_idx > 0usize and src_idx - 1usize < src.len() {
+                builtin.math.wrapping_shr(src[src_idx - 1usize].*, 64u32 - bit_shift)
+            } else {
+                0u64
+            }
+            dst[i].* = builtin.math.bit_or(low, carry);
+        }
+    }
+}
+
+pub fn flurry_wide_shr(dst: Slice<u64>, src: Slice<u64>, shift_bits: usize) {
+    let n = dst.len();
+    let word_shift = shift_bits / 64usize;
+    let bit_shift = (shift_bits % 64usize).as(u32);
+    for i in 0usize..n {
+        let src_idx = i + word_shift;
+        if src_idx >= src.len() {
+            dst[i].* = 0u64;
+        } else {
+            let cur = src[src_idx].*;
+            let high = builtin.math.wrapping_shr(cur, bit_shift);
+            let carry = if bit_shift != 0u32 and src_idx + 1usize < src.len() {
+                builtin.math.wrapping_shl(src[src_idx + 1usize].*, 64u32 - bit_shift)
+            } else {
+                0u64
+            }
+            dst[i].* = builtin.math.bit_or(high, carry);
+        }
+    }
+}

@@ -42,7 +42,7 @@ fn skip_bracket_prefix(ptr: *u8, len: usize, start: usize) -> usize {
 
 fn find_first_outer_brace(s: str) -> !GlobErr ?BraceSpan {
     let len = s.len();
-    let ptr = s.ptr();
+    let ptr = unsafe { s.ptr() };
 
     -- SIMD fast-path: if there are no '{', '}', or '\\', return null immediately.
     let has_open = find_byte_from_simd(ptr, len, 0, 123u8) < len;
@@ -118,7 +118,7 @@ where
     quote alloc: lift *A,
 {
     var alts = Vec<AltSpan, .A = A, .allocator = alloc>.new();
-    let ptr = s.ptr();
+    let ptr = unsafe { s.ptr() };
     var seg_start = inner_start;
     var i = inner_start;
     var depth: usize = 0;

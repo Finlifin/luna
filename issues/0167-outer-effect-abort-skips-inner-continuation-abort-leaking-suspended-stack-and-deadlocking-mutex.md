@@ -1,7 +1,7 @@
 # Issue 0167: Outer Effect Abort (Capturing or Direct-Passing) Skips Aborting Live Inner `builtin.Continuation`, Permanently Leaking Suspended Stack Frames, Heap `Box`es, and Deadlocking `Mutex`es
 
 - **Severity**: **Sev-0 (Permanent `Mutex` Deadlock, Unbounded Continuation-Stack Memory Leak, and Heap `Box`/Custom-Allocator Leak in 100% Safe Flurry)**
-- **Status**: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` with `--sysroot library-s1-wave12`)
+- **Status**: `Resolved` — capturing handler arms register `unconsumed_k_slot` in their OSDCU `DropFrame` and abort it on outer capturing/direct aborts, and thread `enclosing_unconsumed_ks` through nested lifted effect handlers/bodies (`compiler/fcu_iir/src/llvm_emit.rs`) so nested `DropCall`/`Local` moves of `k` atomically clear `*unconsumed_k_slot` and never double-abort `k`; verified at O0 & O2 by `soundness_wave14_e2e::wave14_0167_outer_effect_abort_aborts_inner_continuation`.
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs`:
     - `PendingCapturingHandler` (`L3075–3080`, `L3274–3305`) — `unconsumed_k_slot` is only aborted on normal arm exit (`if !hdl_ctx.terminated`), never registered in the handler's OSDCU `DropFrame` and never checked in `emit_abort_unwind` (`L11354–11378`)!

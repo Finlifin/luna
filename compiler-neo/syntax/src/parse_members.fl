@@ -5,7 +5,7 @@
 -}
 use ast.{AstTag, Header}
 use cursor.Cursor;
-use luna_base.Visibility;
+use luna_base.{Visibility, diag_codes}
 use luna_lex.TokenKind;
 use parser.ParseCheckpoint;
 use source_map.{FileId, SourceMap}
@@ -142,7 +142,14 @@ where
         let entered = self.enter()!;
         return while not entered;
         let cp = self.mark();
-        self.eat(.punct_at);
+        if self.peek() == TokenKind.punct_at {
+            self
+                .complain(
+                    "package path '@' is not valid; '@' is reserved for macros",
+                    .code = diag_codes.E2001,
+                )!;
+            self.bump();
+        }
         while self.eat(.punct_dot) {}
         let root = self.name()!;
         while (self.path_separator()!) {

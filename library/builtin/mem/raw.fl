@@ -4,8 +4,8 @@ use mem.maybe_uninit.MaybeUninitStorage;
 use numeric.math_ext;
 use numeric.math_intrinsics;
 use primitives.{Type, bool, i32, isize, str, u128, u32, u8, usize, void}
-use verification.{read as mem_read_eff, system as mem_system_eff, write as mem_write_eff}
 use types.tuple.Tuple;
+use verification.{read as mem_read_eff, system as mem_system_eff, write as mem_write_eff}
 
 {-
     Low-level raw host memory intrinsics and target-portable checked usize
@@ -223,11 +223,19 @@ pub unsafe fn zeroed_storage(comptime T: Type) -> MaybeUninitStorage<T> {
     target.Memory.zeroed'intrinsic().as(MaybeUninitStorage<T>)
 }
 
-pub fn wrap_manually_drop(value: T) -> ManuallyDropStorage<T> where T {
+pub fn wrap_manually_drop(value: T) -> ManuallyDropStorage<T>
+where
+    T,
+    outcomes empty_effect(),
+{
     unsafe { target.Memory.manually_drop_wrap'intrinsic(value).as(ManuallyDropStorage<T>) }
 }
 
-pub unsafe fn unwrap_manually_drop(storage: ManuallyDropStorage<T>) -> T where T {
+pub unsafe fn unwrap_manually_drop(storage: ManuallyDropStorage<T>) -> T
+where
+    T,
+    outcomes empty_effect(),
+{
     target.Memory.manually_drop_unwrap'intrinsic(storage).as(T)
 }
 
@@ -492,7 +500,10 @@ impl *T where T: Type {
     }
 
     ^attrs.compilation.inline_always
-    pub unsafe fn byte_diff(self, start: *T) -> usize {
+    pub unsafe fn byte_diff(self, start: *T) -> usize
+    where
+        outcomes empty_effect(),
+    {
         math_ext.wrapping_sub(target.Memory.ptr_addr'intrinsic(self).as(usize), target.Memory.ptr_addr'intrinsic(start).as(usize))
     }
 
@@ -515,17 +526,26 @@ impl *T where T: Type {
     }
 
     ^attrs.compilation.inline_always
-    pub unsafe fn padding_sub(self, byte_offset: usize) -> &self *T {
+    pub unsafe fn padding_sub(self, byte_offset: usize) -> &self *T
+    where
+        outcomes empty_effect(),
+    {
         raw_ptr(T, math_ext.wrapping_sub(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset))
     }
 
     ^attrs.compilation.inline_always
-    pub unsafe fn padding_offset(self, byte_offset: isize) -> &self *T {
+    pub unsafe fn padding_offset(self, byte_offset: isize) -> &self *T
+    where
+        outcomes empty_effect(),
+    {
         raw_ptr(T, math_ext.wrapping_add(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset.as(usize)))
     }
 
     ^attrs.compilation.inline_always
-    pub unsafe fn read_ptr(self, comptime .aligned: bool = true) -> T {
+    pub unsafe fn read_ptr(self, comptime .aligned: bool = true) -> T
+    where
+        outcomes mem_read_eff(self'refcell),
+    {
         inline if aligned {
             target.Memory.ptr_read'intrinsic(self).as(T)
         } else {

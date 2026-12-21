@@ -4,13 +4,16 @@
     A physical key erases pointer representation only in code that does
     not observe its pointee. Logical checking always visits every instance.
 -}
+use hash.term_content_hash;
 use keys.{EnvAbiKind, MethodReceiver, MonoKey, PhysicalCodegenKey, RuntimeEnvShapeId}
-use luna_base.{Blake3Hasher, DeclId, Digest128, ExtraSlice}
+use luna_base.{DeclId, Digest128, ExtraSlice, FastHasher128}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, InstanceArgs, RawOp}
 use luna_fcu.Fcu;
-use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeRef, data_is_term}
 use std.collections.HashMap;
 use std.prelude.*;
+
+pub const MAX_MONO_TYPE_DEPTH: usize = 48usize;
 
 pub enum MonoErr {
     InvalidArgument,
@@ -18,6 +21,7 @@ pub enum MonoErr {
     InvalidWitness,
     DanglingEnvironment,
     InstanceBudgetExceeded,
+    RecursionLimitExceeded,
 }
 
 derive Clone, Copy, Eq, Debug for MonoErr;
@@ -30,8 +34,46 @@ impl MonoErr {
             .InvalidWitness => "the selected implementation could not be resolved",
             .DanglingEnvironment => "a runtime dependency has no value in this instance",
             .InstanceBudgetExceeded => "the function instance limit was exceeded",
+            .RecursionLimitExceeded => "monomorphization type-argument nesting depth exceeded limit",
         }
     }
+}
+
+{-
+    Iterative nesting-depth bound over all semantic pool term constructors
+    (Stage-0 parity `#215`: catches infinite polymorphic recursion across unary
+    pointers/optionals and all compound nominals/records/functions/closures/tuples
+    without risking host stack overflow).
+-}
+pub fn term_nesting_depth(pool: *SemanticPool, root: TermId, max_depth: usize) -> usize {
+    var stack = Vec<Tuple<TermId, usize>>.new();
+    stack.push((root, 0usize));
+    var max_seen = 0usize;
+
+    while stack.pop() is frame? do {
+        let (cur, d) = frame;
+        if d > max_seen {
+            max_seen = d;
+            return max_depth while max_seen >= max_depth;
+        }
+        continue while not pool.contains(cur);
+        let tag = pool.tag_of(cur);
+        if data_is_term(tag) {
+            if TermId.from_raw(pool.data_of(cur)) is child? do {
+                stack.push((child, d + 1usize));
+            }
+        }
+        let span = pool.extra_slice(cur);
+        for i in 0usize..span.len_usize() {
+            continue while not pool.extra_is_term(cur, i);
+            if pool.extra_word(cur, i) is raw? do {
+                if TermId.from_raw(raw) is child? do {
+                    stack.push((child, d + 1usize));
+                }
+            }
+        }
+    }
+    max_seen
 }
 
 pub struct Instance {
@@ -99,9 +141,15 @@ impl Shape {
     }
 }
 
-fn env_hash(hash: *Blake3Hasher, pool: *SemanticPool<>, env: RuntimeEnvId) {
-    hash.write_u64(pool.env_len(env).as(u64));
-    for i in 0usize..pool.env_len(env) {
+^attrs.compilation.inline_always
+fn env_hash(hash: *FastHasher128, pool: *SemanticPool, env: RuntimeEnvId) {
+    if env.is_empty() {
+        hash.write_u64(0u64);
+        return;
+    }
+    let n = pool.env_len(env);
+    hash.write_u64(n.as(u64));
+    for i in 0usize..n {
         let a = pool.env_atom(env, i).unwrap();
         hash.write_str(a.kind'tag_name);
         hash.write_u32(a.payload_a);
@@ -109,16 +157,17 @@ fn env_hash(hash: *Blake3Hasher, pool: *SemanticPool<>, env: RuntimeEnvId) {
     }
 }
 
-fn abi_term(hash: *Blake3Hasher, pool: *SemanticPool<>, t: TermId, erase: bool) {
+^attrs.compilation.inline_always
+fn abi_term(hash: *FastHasher128, pool: *SemanticPool, t: TermId, erase: bool) {
     if erase and pool.is_thin_pointer(t) {
         hash.write_str("pointer");
     } else {
         hash.write_str("term");
-        hash.write_u64(pool.content_hash(t));
+        hash.write_u64(term_content_hash(pool, t));
     }
 }
 
-fn erases_pointers(body: *BodyIr<>) -> bool {
+fn erases_pointers(body: *BodyIr) -> bool {
     return false while not body.witnesses_slice().is_empty();
     for i in 0usize..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
@@ -135,15 +184,15 @@ fn erases_pointers(body: *BodyIr<>) -> bool {
 }
 
 fn physical(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     shape: *Shape,
     args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
     receiver: ?MethodReceiver,
 ) -> PhysicalCodegenKey {
     let erase = erases_pointers(body);
-    var abi = Blake3Hasher.new();
+    var abi = FastHasher128.new();
     abi.write_str("mono.abi.v1");
     abi.write_u32(fc.target.pointer_bits.*.as(u32));
     abi.write_u64(args.len().as(u64));
@@ -159,7 +208,7 @@ fn physical(
     }
 
     env_hash(abi.ref, fc.pool, runtime);
-    var dispatch = Blake3Hasher.new();
+    var dispatch = FastHasher128.new();
     if receiver is r? do {
         dispatch.write_str("default.receiver");
         dispatch.write_u32(r.iface.raw_u32());
@@ -180,7 +229,7 @@ fn physical(
             .builtin_canonical(k) => dispatch.write_u32(k.as(u32)),
         }
 
-        dispatch.write_u64(fc.pool.content_hash(w.subject.core));
+        dispatch.write_u64(term_content_hash(fc.pool, w.subject.core));
     }
     let kind: EnvAbiKind = when {
         shape.atoms.is_empty() => .zero_default_alloc,
@@ -197,7 +246,7 @@ fn physical(
 }
 
 pub struct MonoQueue where quote fc: *Fcu {
-    impl use @discovery.expansion;
+    impl use discovery.expansion;
 
     pending: Vec<Instance> = Vec<Instance>.new(),
     cursor: usize = 0usize,
@@ -210,7 +259,7 @@ pub struct MonoQueue where quote fc: *Fcu {
 }
 
 impl MonoQueue<fc> where quote fc: *Fcu {
-    pub fn new(.limit: usize = 65536usize) -> Self = Self { limit: limit }
+    pub fn new(.limit: usize = 262144usize) -> Self = Self { limit: limit }
 
     pub spec fn storage(*self) -> MemoryView =
         union_view(
@@ -242,7 +291,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 
     fn intern_list(*self, values: Slice<TypeRef>) -> !MonoErr ExtraSlice {
         return ExtraSlice.EMPTY while values.is_empty();
-        var h = Blake3Hasher.new();
+        var h = FastHasher128.new();
         for i in 0usize..values.len() {
             h.write_u32(values[i].core.*.raw_u32());
             h.write_u32(values[i].env.*.raw_u32());
@@ -271,7 +320,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         -- Two instantiations of a lifted Any can have the same alias
         -- partition but distinct carrier types. Keep logical keys apart
         -- even if the backend can share their pointer representation.
-        var hash = Blake3Hasher.new();
+        var hash = FastHasher128.new();
         hash.write_u32(env.raw_u32());
         for i in 0usize..carriers.len() {
             hash.write_u32(carriers[i].raw_u32());
@@ -286,7 +335,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         id
     }
 
-    fn carrier(*self, body: *BodyIr<>, parent: ?Instance, a: RuntimeAtom) -> !MonoErr TermId {
+    fn carrier(*self, body: *BodyIr, parent: ?Instance, a: RuntimeAtom) -> !MonoErr TermId {
         var receiver: ?Tuple<DeclId, TypeRef> = null;
         var arguments = Slice<TypeRef>.empty();
         if parent is caller? do {
@@ -344,10 +393,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 
     fn enqueue(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         inputs: Slice<TypeRef>,
         env: RuntimeEnvId,
-        .caller: ?*BodyIr<> = null,
+        .caller: ?*BodyIr = null,
         .parent: ?Instance = null,
         .receiver: ?MethodReceiver = null,
     ) -> !MonoErr Instance {
@@ -359,6 +408,12 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         for i in 0usize..inputs.len() {
             let t = inputs[i].*;
             return error MonoErr.InvalidArgument while not fc.pool.contains(t.core);
+            return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
+                fc.pool,
+                t.core,
+                MAX_MONO_TYPE_DEPTH + 1usize,
+            )
+                > MAX_MONO_TYPE_DEPTH;
 
             let e = shape.normalize<fc>(t.env, carriers.as_slice())!;
             args.push(TypeRef.with_env(t.core, e));
@@ -368,6 +423,12 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         var binding: ?Tuple<DeclId, TypeRef> = null;
         if receiver is r? do {
             return error MonoErr.InvalidArgument while not fc.pool.contains(r.subject.core);
+            return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
+                fc.pool,
+                r.subject.core,
+                MAX_MONO_TYPE_DEPTH + 1usize,
+            )
+                > MAX_MONO_TYPE_DEPTH;
             let e = shape.normalize<fc>(r.subject.env, carriers.as_slice())!;
             let subject = TypeRef.with_env(r.subject.core, e);
             normalized = MethodReceiver { iface: r.iface, subject: subject }
@@ -472,10 +533,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 }
 
 test logical_pointer_instances_share_abi_but_work_is_bounded {
-    var f = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var f = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let id = f.ref.decls.add();
     var q = MonoQueue<f.ref>.new(.limit = 2usize);
-    var b = BodyIr<>.new(id);
+    var b = BodyIr.new(id);
     let unit =
         b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit), luna_base.ItemRelSpan.SYNTHETIC);
     b.root = unit;
@@ -500,9 +561,9 @@ test logical_pointer_instances_share_abi_but_work_is_bounded {
 }
 
 test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let d = fc.ref.decls.add();
-    var builder = luna_body_ir.BodyIrBuilder<>.new(d);
+    var builder = luna_body_ir.BodyIrBuilder.new(d);
     let carrier = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
     for i in 0u16..2u16 {
         let local =
@@ -546,13 +607,13 @@ test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
 }
 
 test optional_construction_disables_pointer_erasure {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let ptr = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
     let a = [TypeRef.pure_core(TermId.ty_ptr_u8)];
     let b = [TypeRef.pure_core(ptr)];
     for i in 0usize..2usize {
         var q = MonoQueue<fc.ref>.new();
-        var body = BodyIr<>.new(fc.ref.decls.add());
+        var body = BodyIr.new(fc.ref.decls.add());
         let t = fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
         let opt = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.optional, t.raw_u32()));
         let op = if i == 0usize { RawOp.optional_absent } else { RawOp.optional_present }
@@ -565,10 +626,10 @@ test optional_construction_disables_pointer_erasure {
 }
 
 test dynamic_pointer_arguments_never_share_a_thin_physical_abi {
-    var f = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var f = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let id = f.ref.decls.add();
     var q = MonoQueue<f.ref>.new();
-    var b = BodyIr<>.new(id);
+    var b = BodyIr.new(id);
     b.root =
         b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit), luna_base.ItemRelSpan.SYNTHETIC);
     let iface = f.ref.pool.alloc_term(RawTermTag.trait_object_nullary, id.raw_u32());

@@ -15,7 +15,7 @@ use symbol::DefId;
 /// Magic header for serialized per-file `OwnedFileHir` payloads inside `FileHirBacking::InMemory`.
 pub const OWNED_FILE_HIR_MAGIC: [u8; 4] = *b"FHIR";
 
-pub const OWNED_FILE_HIR_VERSION: u32 = 8;
+pub const OWNED_FILE_HIR_VERSION: u32 = 10;
 
 /// Dense expression index inside one [`OwnedFileHir`].
 #[repr(transparent)]
@@ -357,6 +357,7 @@ pub enum OwnedItemKind {
     Static {
         ty: OwnedExprId,
         init: Option<OwnedExprId>,
+        is_mut: bool,
     },
     Mod {
         items: Vec<DeclId>,
@@ -583,6 +584,7 @@ pub struct OwnedTraitDef {
 #[derive(Clone, Debug)]
 pub struct OwnedImplDef {
     pub is_comptime_phase: bool,
+    pub is_negative: bool,
     pub self_ty: OwnedExprId,
     pub trait_ref: Option<OwnedExprId>,
     pub clause_params: Vec<OwnedClauseParam>,
@@ -859,6 +861,7 @@ pub enum OwnedExprKind {
     CodePatternQuote(OwnedPatId, Vec<OwnedCodeSub>),
     CodeSplice(OwnedExprId, Vec<OwnedCodeSub>),
     ContextualExprType(Vec<OwnedCodeCtxBinding>, OwnedExprId),
+    UnsafeContextualExprType(Vec<OwnedCodeCtxBinding>, OwnedExprId),
     ContextualPatternType(OwnedExprId, Vec<OwnedCodeCtxBinding>),
     Assumes(OwnedExprId),
     Asserts(OwnedExprId),
@@ -871,6 +874,7 @@ pub enum OwnedExprKind {
     },
     TakeReach(OwnedExprId),
     TakeCallOutcomes(OwnedExprId),
+    TakeDropOutcomes(OwnedExprId),
     TakeCallView(OwnedExprId),
     TakeBitVec(OwnedExprId),
     TakeTagName(OwnedExprId),
@@ -1298,6 +1302,7 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             }),
             hir::ItemKind::Impl(i) => OwnedItemKind::Impl(OwnedImplDef {
                 is_comptime_phase: matches!(i.phase, hir::ImplementationPhase::Comptime),
+                is_negative: i.is_negative,
                 self_ty: self.lower_expr(i.self_ty),
                 trait_ref: i.trait_ref.map(|e| self.lower_expr(e)),
                 clause_params: self.lower_clause_params(i.clause_params),
@@ -1308,9 +1313,10 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 ty: self.lower_expr(ty),
                 init: self.lower_expr(init),
             },
-            hir::ItemKind::Static(ty, init) => OwnedItemKind::Static {
+            hir::ItemKind::Static(ty, init, is_mut) => OwnedItemKind::Static {
                 ty: self.lower_expr(ty),
                 init: init.map(|e| self.lower_expr(e)),
+                is_mut: *is_mut,
             },
             hir::ItemKind::Mod(m) => OwnedItemKind::Mod {
                 items: m.items.iter().filter_map(|o| self.owner_decl(*o)).collect(),
@@ -1881,6 +1887,19 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                     .collect(),
                 self.lower_expr(res),
             ),
+            hir::ExprKind::UnsafeContextualExprType(ctx, res) => {
+                OwnedExprKind::UnsafeContextualExprType(
+                    ctx.iter()
+                        .map(|b| OwnedCodeCtxBinding {
+                            local_id: b.hir_id.local_id.raw(),
+                            name: b.name.name.to_string(),
+                            ty: self.lower_expr(b.ty),
+                            default: b.default.map(|e| self.lower_expr(e)),
+                        })
+                        .collect(),
+                    self.lower_expr(res),
+                )
+            }
             hir::ExprKind::ContextualPatternType(subj, ctx) => {
                 OwnedExprKind::ContextualPatternType(
                     self.lower_expr(subj),
@@ -1906,6 +1925,9 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             hir::ExprKind::TakeReach(e) => OwnedExprKind::TakeReach(self.lower_expr(e)),
             hir::ExprKind::TakeCallOutcomes(e) => {
                 OwnedExprKind::TakeCallOutcomes(self.lower_expr(e))
+            }
+            hir::ExprKind::TakeDropOutcomes(e) => {
+                OwnedExprKind::TakeDropOutcomes(self.lower_expr(e))
             }
             hir::ExprKind::TakeCallView(e) => OwnedExprKind::TakeCallView(self.lower_expr(e)),
             hir::ExprKind::TakeBitVec(e) => OwnedExprKind::TakeBitVec(self.lower_expr(e)),
@@ -2359,8 +2381,8 @@ pub fn hash_owned_item(file: &OwnedFileHir, item: &OwnedItem) -> ([u8; 16], [u8;
             hash_expr(&mut hh, file, *ty);
             weight = hash_expr(&mut bh, file, *init);
         }
-        OwnedItemKind::Static { ty, init } => {
-            hh.update(b"static");
+        OwnedItemKind::Static { ty, init, is_mut } => {
+            hh.update(if *is_mut { b"static_var" } else { b"static" });
             hash_expr(&mut hh, file, *ty);
             if let Some(init) = init {
                 weight = hash_expr(&mut bh, file, *init);
@@ -2691,6 +2713,7 @@ fn hash_expr(h: &mut Sha256, file: &OwnedFileHir, id: OwnedExprId) -> u32 {
         | OwnedExprKind::TakeCell(e)
         | OwnedExprKind::TakeReach(e)
         | OwnedExprKind::TakeCallOutcomes(e)
+        | OwnedExprKind::TakeDropOutcomes(e)
         | OwnedExprKind::TakeCallView(e)
         | OwnedExprKind::TakeBitVec(e)
         | OwnedExprKind::TakeIntrinsic(e)
@@ -3485,6 +3508,7 @@ fn enc_item(e: &mut Enc, item: &OwnedItem) {
         OwnedItemKind::Impl(im) => {
             e.u8(11);
             e.bool(im.is_comptime_phase);
+            e.bool(im.is_negative);
             e.u32(im.self_ty.0);
             e.opt_expr(im.trait_ref);
             enc_clause_params(e, &im.clause_params);
@@ -3499,10 +3523,11 @@ fn enc_item(e: &mut Enc, item: &OwnedItem) {
             e.u32(ty.0);
             e.u32(init.0);
         }
-        OwnedItemKind::Static { ty, init } => {
+        OwnedItemKind::Static { ty, init, is_mut } => {
             e.u8(13);
             e.u32(ty.0);
             e.opt_expr(*init);
+            e.bool(*is_mut);
         }
         OwnedItemKind::Mod { items } => {
             e.u8(14);
@@ -3741,6 +3766,7 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
         }
         11 => {
             let is_comptime_phase = d.bool()?;
+            let is_negative = d.bool()?;
             let self_ty = OwnedExprId(d.u32()?);
             let trait_ref = d.opt_expr()?;
             let clause_params = dec_clause_params(d)?;
@@ -3752,6 +3778,7 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
             }
             OwnedItemKind::Impl(OwnedImplDef {
                 is_comptime_phase,
+                is_negative,
                 self_ty,
                 trait_ref,
                 clause_params,
@@ -3766,6 +3793,7 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
         13 => OwnedItemKind::Static {
             ty: OwnedExprId(d.u32()?),
             init: d.opt_expr()?,
+            is_mut: d.bool()?,
         },
         14 => {
             let n = d.u32()? as usize;
@@ -4675,6 +4703,11 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             enc_code_ctx(e, ctx);
             e.u32(res.0);
         }
+        OwnedExprKind::UnsafeContextualExprType(ctx, res) => {
+            e.u8(107);
+            enc_code_ctx(e, ctx);
+            e.u32(res.0);
+        }
         OwnedExprKind::ContextualPatternType(subj, ctx) => {
             e.u8(54);
             e.u32(subj.0);
@@ -4711,6 +4744,10 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
         }
         OwnedExprKind::TakeCallOutcomes(x) => {
             e.u8(105);
+            e.u32(x.0);
+        }
+        OwnedExprKind::TakeDropOutcomes(x) => {
+            e.u8(108);
             e.u32(x.0);
         }
         OwnedExprKind::TakeCallView(x) => {
@@ -5203,6 +5240,8 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         104 => OwnedExprKind::TakeReach(OwnedExprId(d.u32()?)),
         105 => OwnedExprKind::TakeCallOutcomes(OwnedExprId(d.u32()?)),
         106 => OwnedExprKind::TakeCallView(OwnedExprId(d.u32()?)),
+        107 => OwnedExprKind::UnsafeContextualExprType(dec_code_ctx(d)?, OwnedExprId(d.u32()?)),
+        108 => OwnedExprKind::TakeDropOutcomes(OwnedExprId(d.u32()?)),
         _ => return Err(format!("invalid expr tag {tag}")),
     };
     Ok(OwnedExpr {

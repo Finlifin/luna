@@ -1,7 +1,7 @@
 # Issue 0120: Trait Specialization Soundness Failures — Caller Inherits Blanket `memory(none)`/`willreturn` (O2 Deletes Atomic Writes & `@llvm.trap()`), Pointer-Receiver Blanket Stealing, and Premature Assoc-Type Reduction
 
 - **Severity**: Sev-0 (O0-vs-O2 Miscompilation Deleting Global Writes & Abort Traps + Wrong Trait Dispatch + Generic Type-Check Unsoundness)
-- **Status**: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `885c261d`, `90f3d7b6`, `daff2c95`. Originally: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs` + `compiler/fcu_iir/src/lower.rs:509` + `compiler/fcu_iir/src/llvm_emit.rs:3482-3498` (unspecialized generic verification summary computed from blanket impl stamped onto caller `IirUnit.behavior`, causing LLVM `-O2` to delete side effects and `@llvm.trap()` in specialized impls!)
   - `compiler/fcu_elab/src/exprs.rs:11334-11424` (`x.as(Trait).method()` runs `select_impl_driving` on `*T` before auto-deref without the blanket-stealing guard present at `exprs.rs:27316-27324`)

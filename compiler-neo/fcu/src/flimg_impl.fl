@@ -80,7 +80,7 @@ fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<Te
                     null => u32.MAX,
                 },
             );
-        slab.word(e.inherent.select(1u32, 0u32));
+        slab.word(e.inherent.select(1u32, 0u32) + e.negative.select(2u32, 0u32));
         slab.word(row.head.tag);
     }
 
@@ -196,6 +196,9 @@ impl:impl_access MappedFlimg {
             _ => return error FlimgErr.InvalidRecord,
         }
 
+        let flags = get(data, 14usize);
+        return error FlimgErr.InvalidRecord while flags > 3u32;
+
         ImplEntry {
             impl_decl: pool.mapped_decl(lane, get(data, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             trait_decl: pool.mapped_decl(lane, get(data, 1usize)).ok_or(FlimgErr.InvalidHandle)!,
@@ -212,7 +215,8 @@ impl:impl_access MappedFlimg {
             } else {
                 pool.mapped_symbol(lane, get(data, 13usize)).ok_or(FlimgErr.InvalidHandle)!
             },
-            inherent: get(data, 14usize) == 1u32,
+            inherent: (flags % 2u32) == 1u32,
+            negative: (flags / 2u32) == 1u32,
             lane: lane,
         }
     }

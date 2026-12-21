@@ -2,9 +2,6 @@
    Elaborating the body must not execute select early to discover the head.
    The expected result is an opaque Identity<bool> Type value.
 -}
-typealias Type = .Type'builtin;
-typealias bool = .bool'builtin;
-
 pure comptime fn Identity<T> -> Type {
     T
 }

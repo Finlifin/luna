@@ -13,42 +13,52 @@ pure fn hex_nibble(b: u8) -> !CryptoHashErr u8 {
     }
 }
 
+^attrs.compilation.inline_always
 pub pure fn and32(a: u32, b: u32) -> u32 {
     builtin.math.bit_and(a, b)
 }
 
+^attrs.compilation.inline_always
 pub pure fn or32(a: u32, b: u32) -> u32 {
     builtin.math.bit_or(a, b)
 }
 
+^attrs.compilation.inline_always
 pub pure fn not32(a: u32) -> u32 {
     builtin.math.bit_xor(a, 0xFFFFFFFFu32)
 }
 
+^attrs.compilation.inline_always
 pub pure fn xor32(a: u32, b: u32) -> u32 {
     builtin.math.bit_xor(a, b)
 }
 
+^attrs.compilation.inline_always
 pub pure fn and64(a: u64, b: u64) -> u64 {
     builtin.math.bit_and(a, b)
 }
 
+^attrs.compilation.inline_always
 pub pure fn or64(a: u64, b: u64) -> u64 {
     builtin.math.bit_or(a, b)
 }
 
+^attrs.compilation.inline_always
 pub pure fn not64(a: u64) -> u64 {
     builtin.math.bit_xor(a, 0xFFFFFFFFFFFFFFFFu64)
 }
 
+^attrs.compilation.inline_always
 pub pure fn xor64(a: u64, b: u64) -> u64 {
     builtin.math.bit_xor(a, b)
 }
 
+^attrs.compilation.inline_always
 pub pure fn xor8(a: u8, b: u8) -> u8 {
     builtin.math.bit_xor(a, b)
 }
 
+^attrs.compilation.inline_always
 pub pure fn or8(a: u8, b: u8) -> u8 {
     builtin.math.bit_or(a, b)
 }
@@ -59,6 +69,7 @@ pub fn usize_to_u64(n: usize) -> u64 {
     }
 }
 
+^attrs.compilation.inline_always
 pub fn str_as_bytes(text: str) -> &text Slice<u8> {
     let len = text.len();
     return Slice<u8>.empty() while len == 0usize;
@@ -67,42 +78,60 @@ pub fn str_as_bytes(text: str) -> &text Slice<u8> {
     unsafe { Slice<u8>.from_raw_parts(text.ptr().addr(), len) }
 }
 
-pub unsafe fn load_u32_be_raw(ptr: *u8) -> u32 {
+^attrs.compilation.inline_always
+pub unsafe fn load_u32_be_raw(ptr: *u8) -> u32
+where
+    outcomes read(ptr),
+{
     u32.from_be(ptr.cast_ptr(u32).read_ptr(.aligned = false))
 }
 
-pub unsafe fn load_u32_le_raw(ptr: *u8) -> u32 {
+^attrs.compilation.inline_always
+pub unsafe fn load_u32_le_raw(ptr: *u8) -> u32
+where
+    outcomes read(ptr),
+{
     u32.from_le(ptr.cast_ptr(u32).read_ptr(.aligned = false))
 }
 
-pub unsafe fn load_u64_be_raw(ptr: *u8) -> u64 {
+^attrs.compilation.inline_always
+pub unsafe fn load_u64_be_raw(ptr: *u8) -> u64
+where
+    outcomes read(ptr),
+{
     u64.from_be(ptr.cast_ptr(u64).read_ptr(.aligned = false))
 }
 
+^attrs.compilation.inline_always
 pub unsafe fn store_u32_be_raw(ptr: *u8, val: u32) {
     ptr.cast_ptr(u32).write_ptr(val.to_be(), .aligned = false);
 }
 
+^attrs.compilation.inline_always
 pub unsafe fn store_u32_le_raw(ptr: *u8, val: u32) {
     ptr.cast_ptr(u32).write_ptr(val.to_le(), .aligned = false);
 }
 
+^attrs.compilation.inline_always
 pub unsafe fn store_u64_be_raw(ptr: *u8, val: u64) {
     ptr.cast_ptr(u64).write_ptr(val.to_be(), .aligned = false);
 }
 
+^attrs.compilation.inline_always
 pub fn load_u32_be(data: Slice<u8>, off: usize) -> u32 {
     let len = data.len();
     return 0u32 while off > len or len - off < 4usize;
     unsafe { load_u32_be_raw(data.ref.as_ptr().padding_add(off)) }
 }
 
+^attrs.compilation.inline_always
 pub fn load_u32_le(data: Slice<u8>, off: usize) -> u32 {
     let len = data.len();
     return 0u32 while off > len or len - off < 4usize;
     unsafe { load_u32_le_raw(data.ref.as_ptr().padding_add(off)) }
 }
 
+^attrs.compilation.inline_always
 pub fn load_u64_be(data: Slice<u8>, off: usize) -> u64 {
     let len = data.len();
     return 0u64 while off > len or len - off < 8usize;
@@ -133,8 +162,8 @@ pub fn ct_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
     return false while la != b.len();
     return true while la == 0usize;
 
-    var pa = a.ref.as_ptr();
-    var pb = b.ref.as_ptr();
+    var pa = unsafe { a.ref.as_ptr() }
+    var pb = unsafe { b.ref.as_ptr() }
     var rem = la;
     var diff64: u64 = 0u64;
     var diff8: u8 = 0u8;

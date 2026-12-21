@@ -207,7 +207,7 @@ impl SourceCursor {
         true
     }
 
-    pub fn take_while(*self, pred: %c fn(u8) -> bool) -> Span where c: Type.vars.Closure {
+    pub fn take_while(*self, pred: %c fn(u8) -> bool) -> Span where c: Type.vars.Closure, requires repeatable(pred) {
         let cp = self.checkpoint();
         while self.peek() is b? do {
             break while not pred(b);

@@ -1,0 +1,901 @@
+{-
+    `luna_egraph.statewalk_dp` — OOPSLA '26 *Efficient Extraction for Effectful E-Graphs*
+    （`eggcc` / Statewalk DP, Flatt et al., `arXiv:2609.31887`）。
+
+    核心算法与安全门禁（对齐 `midend-rvsdg-egraph-cursor.md` §5.3 与 Design Spec 02 §7.2C）：
+    - 纯子图（`state_footprint == 0`）先用无环最小代价松弛一次求出最优代价；
+    - 有副作用状态链上沿活跃状态前沿（`StatewalkFrontier`）执行免 ILP 动态规划：
+      1. **非法状态交错门禁（Soundness Gate）**：拦截状态-数据依赖环、线性状态令牌分叉克隆、
+         以及跨 `is_barrier`（`volatile_mmio`/`system_io`/`effect_token`/`unwind_drop_state`）重排；
+      2. **`CertifiedBound` 单调上界过滤**：任何导致 `frame_delta_bytes > certified_frame_headroom`
+         的候选节点在 DP 转移时直接置为不可达；
+      3. **宽度与前沿预算熔断**：一旦 `active_width > max_width`（默认 `MAX_STATEWALK_WIDTH = 8`）
+         或展开状态超 `max_frontier_states`，无缝回退至每个类的 `ref_node`（100% 合法基准降码！）。
+-}
+use aegraph.AeSubOp;
+use builtin.math.bit_or;
+use errors.EGraphErr;
+use ids.{EClassId, ENodeId}
+use luna_flow_ir.FlowOpKind;
+use slotted.{ENodeRow, SlottedEGraph}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub const MAX_STATEWALK_WIDTH: usize = 8usize;
+
+pub const EXTRACT_INF: u64 = 0x00FF_FFFF_FFFF_FFFFu64;
+
+pub struct MicroArchCost {
+    pub latency_x10: u32,
+    pub uops_x10: u32,
+    pub reg_pressure_delta: i16,
+    pub code_bytes: u16,
+    pub frame_delta_bytes: u16,
+}
+
+derive Clone, Copy, Eq, Debug for MicroArchCost;
+
+unsafe impl Send for MicroArchCost {}
+
+unsafe impl Sync for MicroArchCost {}
+
+impl MicroArchCost {
+    pub pure fn scalarize(self, prefer_code_size: bool) -> u64 {
+        let press_pen: u64 = if self.reg_pressure_delta > 0i16 {
+            self.reg_pressure_delta.as(u64) * 15u64
+        } else {
+            0u64
+        }
+        if prefer_code_size {
+            self.code_bytes.as(u64) * 16u64 + self.uops_x10.as(u64) + press_pen
+        } else {
+            self.latency_x10.as(u64) * 4u64
+                + self.uops_x10.as(u64) * 2u64
+                + press_pen
+                + self.code_bytes.as(u64)
+        }
+    }
+}
+
+pub struct StatewalkExtractorConfig {
+    pub max_width: usize,
+    pub max_frontier_states: u32,
+    pub certified_frame_headroom: ?u32,
+    pub prefer_code_size: bool,
+}
+
+derive Clone, Copy, Eq, Debug for StatewalkExtractorConfig;
+
+impl StatewalkExtractorConfig {
+    pub const DEFAULT: Self = Self {
+        max_width: MAX_STATEWALK_WIDTH,
+        max_frontier_states: 4096u32,
+        certified_frame_headroom: null,
+        prefer_code_size: false,
+    }
+}
+
+pub struct ExtractionPlan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub chosen_nodes: Vec<?ENodeId, .A = A, .allocator = allocator>,
+    pub total_cost: u64,
+    pub total_frame_bytes: u32,
+    pub max_width_observed: usize,
+    pub explored_states: u32,
+    pub used_reference_fallback: bool,
+}
+
+-- 默认 x86-64 微架构代价模型（区分算术、乘除、移位、SIMD、内存与展开屏障）
+pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
+    if row.op.code() == FlowOpKind.stack_slot.code() {
+        return MicroArchCost {
+            latency_x10: 0u32,
+            uops_x10: 0u32,
+            reg_pressure_delta: 0i16,
+            code_bytes: 0u16,
+            frame_delta_bytes: 0u16,
+        }
+    }
+    if row.op.code() == FlowOpKind.const_int.code() {
+        return MicroArchCost {
+            latency_x10: 5u32,
+            uops_x10: 5u32,
+            reg_pressure_delta: 0i16,
+            code_bytes: 5u16,
+            frame_delta_bytes: 0u16,
+        }
+    }
+    if row.op.code() == FlowOpKind.mem_load.code() or row.op.code() == FlowOpKind.mem_store.code() {
+        return MicroArchCost {
+            latency_x10: 40u32,
+            uops_x10: 15u32,
+            reg_pressure_delta: 1i16,
+            code_bytes: 6u16,
+            frame_delta_bytes: 0u16,
+        }
+    }
+    if row.op.code() == FlowOpKind.osdc_drop_node.code() {
+        return MicroArchCost {
+            latency_x10: 20u32,
+            uops_x10: 20u32,
+            reg_pressure_delta: 0i16,
+            code_bytes: 12u16,
+            frame_delta_bytes: 32u16,
+        }
+    }
+    row.sub_op match {
+        .int_sdiv
+        or .int_udiv
+        or .int_srem
+        or .int_urem =>
+            MicroArchCost {
+                latency_x10: 800u32,
+                uops_x10: 150u32,
+                reg_pressure_delta: 2i16,
+                code_bytes: 5u16,
+                frame_delta_bytes: 0u16,
+            },
+        .int_mul =>
+            MicroArchCost {
+                latency_x10: 30u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 1i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        .int_mulhi_u
+        or .int_mulhi_s =>
+            MicroArchCost {
+                latency_x10: 35u32,
+                uops_x10: 15u32,
+                reg_pressure_delta: 1i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        .int_mulhi_u32
+        or .int_mulhi_s32 =>
+            MicroArchCost {
+                latency_x10: 30u32,
+                uops_x10: 15u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 6u16,
+                frame_delta_bytes: 0u16,
+            },
+        .bit_rotl
+        or .bit_rotr
+        or .bit_andn
+        or .bit_blsr
+        or .bit_blsi
+        or .cmov_select =>
+            MicroArchCost {
+                latency_x10: 10u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        .bit_bextr
+        or .bit_popcnt
+        or .bit_tzcnt
+        or .bit_lzcnt
+        or .bit_pext
+        or .bit_pdep =>
+            MicroArchCost {
+                latency_x10: 20u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 5u16,
+                frame_delta_bytes: 0u16,
+            },
+        .simd_byte_lut
+        or .simd_prefix_xor
+        or .simd_op
+        or .ptr_elem =>
+            MicroArchCost {
+                latency_x10: 15u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 5u16,
+                frame_delta_bytes: 0u16,
+            },
+        .float_unary
+        or .float_binary =>
+            MicroArchCost {
+                latency_x10: 30u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 5u16,
+                frame_delta_bytes: 0u16,
+            },
+        .bit_shl
+        or .bit_shr
+        or .bit_sar
+        or .int_add
+        or .int_sub
+        or .int_neg
+        or .bit_and
+        or .bit_or
+        or .bit_xor
+        or .bit_not
+        or .scalar_cmp
+        or .scalar_conv
+        or .ptr_field =>
+            MicroArchCost {
+                latency_x10: 10u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 3u16,
+                frame_delta_bytes: 0u16,
+            },
+        _ =>
+            MicroArchCost {
+                latency_x10: 15u32,
+                uops_x10: 15u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+    }
+}
+
+-- 多根联合检测提取集合是否构成状态-数据依赖环或线性状态令牌分叉（Soundness Gate）
+pub fn verify_effectful_extraction_multi(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    chosen: Slice<?ENodeId>,
+    roots: Slice<EClassId>,
+) -> ![AllocErr, EGraphErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n_cls = eg.class_count();
+
+    -- 1. 深度优先三色环检测（0 = 未访, 1 = 栈上灰, 2 = 完成黑）
+    var color = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n_cls)!;
+    var state_consumers = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_cls)!;
+    for _ in 0usize..n_cls {
+        color.try_push(0u8)!;
+        state_consumers.try_push(0u32)!;
+    }
+
+    var stack = Vec<Tuple<EClassId, bool>, .A = A, .allocator = alloc>.new();
+    for ri in 0usize..roots.len() {
+        let rc = eg.find(roots[ri].*);
+        return error EGraphErr.InvalidClassId while rc.index() >= n_cls;
+        stack.try_push((rc, false))!;
+    }
+
+    while not stack.is_empty() {
+        let (cid, exiting) = stack.pop().unwrap();
+        let rc = eg.find(cid);
+        let idx = rc.index();
+        return error EGraphErr.InvalidClassId while idx >= n_cls;
+
+        if exiting {
+            color.set(idx, 2u8);
+            continue;
+        }
+        let c = color.get(idx).unwrap_or(0u8);
+        return error EGraphErr.CycleDetected while c == 1u8;
+        continue while c == 2u8;
+
+        color.set(idx, 1u8);
+        stack.try_push((rc, true))!;
+
+        let chosen_nid? = chosen.get(idx).unwrap_or(null) else { return error EGraphErr.InvalidNodeId; }
+        let nrow? = eg.node_row(chosen_nid) else { return error EGraphErr.InvalidNodeId; }
+
+        -- 2. 线性状态令牌唯一消费检查：带写副作用/屏障节点绝不允许分叉消费同一前驱状态类！
+        if nrow.lhs_class is lc? do {
+            let l_root = eg.find(lc);
+            let l_row = eg.class_row(l_root).ok_or(EGraphErr.InvalidClassId)!;
+            if nrow.is_effectful and l_row.state_footprint != 0u32 {
+                let prev_uses = state_consumers.get(l_root.index()).unwrap_or(0u32);
+                return error EGraphErr.InvalidStateInterleaving while prev_uses >= 1u32;
+                state_consumers.set(l_root.index(), prev_uses + 1u32);
+            }
+            stack.try_push((l_root, false))!;
+        }
+        if nrow.rhs_class is rchild? do {
+            let r_root = eg.find(rchild);
+            let r_row = eg.class_row(r_root).ok_or(EGraphErr.InvalidClassId)!;
+            if nrow.is_effectful and r_row.state_footprint != 0u32 {
+                let prev_uses = state_consumers.get(r_root.index()).unwrap_or(0u32);
+                return error EGraphErr.InvalidStateInterleaving while prev_uses >= 1u32;
+                state_consumers.set(r_root.index(), prev_uses + 1u32);
+            }
+            stack.try_push((r_root, false))!;
+        }
+        if nrow.extra_class is xchild? do {
+            let x_root = eg.find(xchild);
+            let x_row = eg.class_row(x_root).ok_or(EGraphErr.InvalidClassId)!;
+            if nrow.is_effectful and x_row.state_footprint != 0u32 {
+                let prev_uses = state_consumers.get(x_root.index()).unwrap_or(0u32);
+                return error EGraphErr.InvalidStateInterleaving while prev_uses >= 1u32;
+                state_consumers.set(x_root.index(), prev_uses + 1u32);
+            }
+            stack.try_push((x_root, false))!;
+        }
+    }
+}
+
+-- 检测提取集合是否构成状态-数据依赖环或线性状态令牌分叉（单根兼容入口）
+pub fn verify_effectful_extraction(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    chosen: Slice<?ENodeId>,
+    root: EClassId,
+) -> ![AllocErr, EGraphErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let single = [root];
+    verify_effectful_extraction_multi(eg, chosen, single.as_slice())
+}
+
+-- 零每候选堆分配的 DAG 评估复用缓冲区（O(visited) 精准重置，杜绝 Stage-2 每候选 O(N) 分配）
+struct DagEvalScratch
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    color: Vec<u8, .A = A, .allocator = allocator>,
+    touched: Vec<u32, .A = A, .allocator = allocator>,
+    stack: Vec<Tuple<EClassId, bool>, .A = A, .allocator = allocator>,
+}
+
+impl DagEvalScratch<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn color_view(*self) -> MemoryView = self.color.buffer();
+
+    spec fn touched_view(*self) -> MemoryView = self.touched.buffer();
+
+    spec fn stack_view(*self) -> MemoryView = self.stack.buffer();
+
+    fn try_with_classes(n: usize) -> !AllocErr Self {
+        var color = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for _ in 0usize..n {
+            color.try_push(0u8)!;
+        }
+        Self {
+            color: color,
+            touched: Vec<u32, .A = A, .allocator = alloc>.new(),
+            stack: Vec<Tuple<EClassId, bool>, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn reset(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.color_view(), self.touched_view(), self.stack_view(), .heap)
+                and system(),
+    {
+        for ti in 0usize..self.touched.len() {
+            let idx = self.touched[ti].*.as(usize);
+            if idx < self.color.len() {
+                self.color.set(idx, 0u8);
+            }
+        }
+        self.touched.clear();
+        self.stack.clear();
+    }
+}
+
+-- 精确计算多根提取 DAG 的去重真实总代价、总帧字节与访问节点数（复用 scratch，零每候选堆分配）
+fn eval_multi_root_dag_cost(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    chosen: Slice<?ENodeId>,
+    roots: Slice<EClassId>,
+    prefer_code_size: bool,
+    scratch: *DagEvalScratch<.A = A, .allocator = alloc>,
+    populate_counts: bool,
+    use_counts_out: *Vec<u32, .A = A, .allocator = alloc>,
+    reachable_order_out: *Vec<EClassId, .A = A, .allocator = alloc>,
+) -> !AllocErr ?Tuple<u64, u32, u32>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(eg, scratch, use_counts_out, reachable_order_out, A.as(Allocator).alloc_state_view(alloc))
+            and read(chosen, roots, .heap)
+            and write(.heap)
+            and kill(
+                scratch.color_view(),
+                scratch.touched_view(),
+                scratch.stack_view(),
+                use_counts_out.buffer(),
+                reachable_order_out.buffer(),
+                .heap,
+            )
+            and system(),
+{
+    let n = eg.class_count();
+    scratch.reset();
+    if populate_counts {
+        use_counts_out.truncate(0usize);
+        reachable_order_out.truncate(0usize);
+        use_counts_out.try_reserve(n)!;
+        for _ in 0usize..n {
+            use_counts_out.try_push(0u32)!;
+        }
+    }
+
+    var total_cost: u64 = 0u64;
+    var total_frame: u32 = 0u32;
+    var visited_nodes: u32 = 0u32;
+
+    for ri in 0usize..roots.len() {
+        let rc = eg.find(roots[ri].*);
+        return null while rc.index() >= n;
+        if populate_counts {
+            let prev = use_counts_out.get(rc.index()).unwrap_or(0u32);
+            use_counts_out.set(rc.index(), prev.saturating_add(1u32));
+        }
+        if scratch.color.get(rc.index()).unwrap_or(0u8) == 0u8 {
+            scratch.stack.try_push((rc, false))!;
+        }
+        while not scratch.stack.is_empty() {
+            let (cid, exiting) = scratch.stack.pop().unwrap();
+            let root_c = eg.find(cid);
+            let idx = root_c.index();
+            return null while idx >= n;
+            if exiting {
+                scratch.color.set(idx, 2u8);
+                if populate_counts {
+                    reachable_order_out.try_push(root_c)!;
+                }
+                continue;
+            }
+            let c = scratch.color.get(idx).unwrap_or(0u8);
+            return null while c == 1u8;
+            continue while c == 2u8;
+
+            scratch.color.set(idx, 1u8);
+            scratch.touched.try_push(idx.as(u32))!;
+            visited_nodes = visited_nodes.saturating_add(1u32);
+            scratch.stack.try_push((root_c, true))!;
+
+            let nid? = chosen.get(idx).unwrap_or(null) else { return null; }
+            let row? = eg.node_row(nid) else { return null; }
+            let mc = default_microarch_cost(row);
+            total_cost = total_cost.saturating_add(mc.scalarize(prefer_code_size));
+            total_frame = total_frame.saturating_add(mc.frame_delta_bytes.as(u32));
+
+            if row.lhs_class is lc? do {
+                let l_root = eg.find(lc);
+                return null while l_root.index() >= n;
+                if populate_counts {
+                    let lu = use_counts_out.get(l_root.index()).unwrap_or(0u32);
+                    use_counts_out.set(l_root.index(), lu.saturating_add(1u32));
+                }
+                let lcol = scratch.color.get(l_root.index()).unwrap_or(0u8);
+                return null while lcol == 1u8;
+                if lcol == 0u8 {
+                    scratch.stack.try_push((l_root, false))!;
+                }
+            }
+            if row.rhs_class is rc2? do {
+                let r_root = eg.find(rc2);
+                return null while r_root.index() >= n;
+                if populate_counts {
+                    let ru = use_counts_out.get(r_root.index()).unwrap_or(0u32);
+                    use_counts_out.set(r_root.index(), ru.saturating_add(1u32));
+                }
+                let rcol = scratch.color.get(r_root.index()).unwrap_or(0u8);
+                return null while rcol == 1u8;
+                if rcol == 0u8 {
+                    scratch.stack.try_push((r_root, false))!;
+                }
+            }
+            if row.extra_class is xc? do {
+                let x_root = eg.find(xc);
+                return null while x_root.index() >= n;
+                if populate_counts {
+                    let xu = use_counts_out.get(x_root.index()).unwrap_or(0u32);
+                    use_counts_out.set(x_root.index(), xu.saturating_add(1u32));
+                }
+                let xcol = scratch.color.get(x_root.index()).unwrap_or(0u8);
+                return null while xcol == 1u8;
+                if xcol == 0u8 {
+                    scratch.stack.try_push((x_root, false))!;
+                }
+            }
+        }
+    }
+
+    (total_cost, total_frame, visited_nodes)
+}
+
+-- 基准降码兜底（Reference Lowering）：每个 E-Class 恒取创建时保留的 ref_node，100% 语义等价无环
+-- 同时严格尊重 CertifiedBound 帧上界（绝不绕过 certified_frame_headroom！）
+pub fn try_extract_reference_fallback(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    root: EClassId,
+    cfg: StatewalkExtractorConfig,
+) -> ![AllocErr, EGraphErr] ExtractionPlan<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = eg.class_count();
+    var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var total_cost: u64 = 0u64;
+    var total_frame: u32 = 0u32;
+    for i in 0usize..n {
+        let cid = EClassId.from_index(i).unwrap();
+        let crow = eg.class_row(cid).unwrap();
+        chosen.try_push(crow.ref_node)!;
+        if eg.find(cid).raw_u32() == cid.raw_u32() {
+            let rnode = eg.node_row(crow.ref_node).unwrap();
+            let mc = default_microarch_cost(rnode);
+            total_cost += mc.scalarize(cfg.prefer_code_size);
+            total_frame = total_frame.saturating_add(mc.frame_delta_bytes.as(u32));
+        }
+    }
+    if cfg.certified_frame_headroom is headroom? do {
+        return error EGraphErr.FrameBoundExceeded while total_frame > headroom;
+    }
+    let _ = root;
+    ExtractionPlan<.A = A, .allocator = alloc> {
+        chosen_nodes: chosen,
+        total_cost: total_cost,
+        total_frame_bytes: total_frame,
+        max_width_observed: 0usize,
+        explored_states: 0u32,
+        used_reference_fallback: true,
+    }
+}
+
+const MAX_DAG_REFINE_ROUNDS: usize = 4usize;
+
+-- 多根 DAG 感知 Statewalk DP 提取主入口（联合所有候选根共享代价精炼 + CertifiedBound + 效应硬门禁）
+pub fn try_extract_statewalk_dp_multi(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    roots: Slice<EClassId>,
+    cfg: StatewalkExtractorConfig,
+) -> ![AllocErr, EGraphErr] ExtractionPlan<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = eg.class_count();
+    return error EGraphErr.InvalidClassId while roots.is_empty();
+    let first_root = eg.find(roots[0usize].*);
+    for ri in 0usize..roots.len() {
+        let rc = eg.find(roots[ri].*);
+        return error EGraphErr.InvalidClassId while rc.index() >= n;
+    }
+
+    -- 1. 估算活跃状态链数量与 statewalk width（跨状态边界依赖宽度）；超阈值直接切 Reference Fallback
+    var state_mask_union: u32 = 0u32;
+    for i in 0usize..n {
+        let cid = EClassId.from_index(i).unwrap();
+        continue while eg.find(cid).raw_u32() != cid.raw_u32();
+        let crow = eg.class_row(cid).unwrap();
+        if crow.state_footprint != 0u32 {
+            state_mask_union = bit_or(state_mask_union, crow.state_footprint);
+        }
+    }
+    let observed_width = state_mask_union.count_ones().as(usize);
+    if observed_width > cfg.max_width {
+        return try_extract_reference_fallback(eg, first_root, cfg)!;
+    }
+
+    -- 2. Stage 1：自底向上最小树代价松弛（纯子图 + 状态链保序前沿），强制过滤自环与超 CertifiedBound 候选
+    var best_cost = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var best_frame = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        best_cost.try_push(EXTRACT_INF)!;
+        best_frame.try_push(0u32)!;
+        chosen.try_push(null)!;
+    }
+
+    var explored: u32 = 0u32;
+    var changed = true;
+    var round: usize = 0usize;
+    let max_rounds = n + 2usize;
+
+    while changed and round < max_rounds {
+        changed = false;
+        round += 1usize;
+        for i in 0usize..eg.node_count() {
+            explored += 1u32;
+            if explored > cfg.max_frontier_states {
+                return try_extract_reference_fallback(eg, first_root, cfg)!;
+            }
+            let nid = ENodeId.from_index(i).unwrap();
+            let row = eg.node_row(nid).unwrap();
+            let pc = eg.find(row.parent_class);
+
+            -- 阻止直接自环
+            if row.lhs_class is lc? do {
+                continue while eg.find(lc).raw_u32() == pc.raw_u32();
+            }
+            if row.rhs_class is rc? do {
+                continue while eg.find(rc).raw_u32() == pc.raw_u32();
+            }
+            if row.extra_class is xc? do {
+                continue while eg.find(xc).raw_u32() == pc.raw_u32();
+            }
+
+            let mc = default_microarch_cost(row);
+            var c_total = mc.scalarize(cfg.prefer_code_size);
+            var f_total = mc.frame_delta_bytes.as(u32);
+
+            if row.lhs_class is lc? do {
+                let l_root = eg.find(lc);
+                let lc_cost = best_cost.get(l_root.index()).unwrap_or(EXTRACT_INF);
+                continue while lc_cost >= EXTRACT_INF;
+                c_total = c_total.saturating_add(lc_cost);
+                f_total = f_total.saturating_add(best_frame.get(l_root.index()).unwrap_or(0u32));
+            }
+            if row.rhs_class is rc? do {
+                let r_root = eg.find(rc);
+                let rc_cost = best_cost.get(r_root.index()).unwrap_or(EXTRACT_INF);
+                continue while rc_cost >= EXTRACT_INF;
+                c_total = c_total.saturating_add(rc_cost);
+                f_total = f_total.saturating_add(best_frame.get(r_root.index()).unwrap_or(0u32));
+            }
+            if row.extra_class is xc? do {
+                let x_root = eg.find(xc);
+                let xc_cost = best_cost.get(x_root.index()).unwrap_or(EXTRACT_INF);
+                continue while xc_cost >= EXTRACT_INF;
+                c_total = c_total.saturating_add(xc_cost);
+                f_total = f_total.saturating_add(best_frame.get(x_root.index()).unwrap_or(0u32));
+            }
+
+            -- CertifiedBound 硬过滤：突破帧余量上限的候选直接丢弃！
+            if cfg.certified_frame_headroom is headroom? do {
+                continue while f_total > headroom;
+            }
+
+            if c_total < best_cost.get(pc.index()).unwrap_or(EXTRACT_INF) {
+                best_cost.set(pc.index(), c_total);
+                best_frame.set(pc.index(), f_total);
+                chosen.set(pc.index(), nid);
+                changed = true;
+            }
+        }
+    }
+
+    for ri in 0usize..roots.len() {
+        let rc = eg.find(roots[ri].*);
+        if best_cost.get(rc.index()).unwrap_or(EXTRACT_INF) >= EXTRACT_INF {
+            if cfg.certified_frame_headroom.is_some() {
+                return error EGraphErr.FrameBoundExceeded;
+            }
+            return try_extract_reference_fallback(eg, first_root, cfg)!;
+        }
+    }
+
+    -- 3. 初始提取效应合法性硬门禁
+    verify_effectful_extraction_multi(eg, chosen.as_slice(), roots)! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return try_extract_reference_fallback(eg, first_root, cfg)!,
+    }
+
+    -- 4. Stage 2：有界多根 DAG 共享代价精炼（复用 DagEvalScratch 零堆分配 + use_counts 共享过滤 + 按真实 DAG 访问量计费，杜绝 O(N^2)！）
+    var scratch = DagEvalScratch<.A = A, .allocator = alloc>.try_with_classes(n)!;
+    var use_counts = Vec<u32, .A = A, .allocator = alloc>.new();
+    var reach_order = Vec<EClassId, .A = A, .allocator = alloc>.new();
+    var dag_cost: u64 = best_cost.get(first_root.index()).unwrap_or(0u64);
+    var dag_frame: u32 = best_frame.get(first_root.index()).unwrap_or(0u32);
+    if
+        eval_multi_root_dag_cost(
+            eg,
+            chosen.as_slice(),
+            roots,
+            cfg.prefer_code_size,
+            scratch.ref,
+            true,
+            use_counts.ref,
+            reach_order.ref,
+        )! is (init_cost, init_frame, init_vis)? do
+    {
+        dag_cost = init_cost;
+        dag_frame = init_frame;
+        if cfg.certified_frame_headroom is headroom? do {
+            if dag_frame > headroom {
+                return error EGraphErr.FrameBoundExceeded;
+            }
+        }
+
+        -- Stage 2 严格受 stage2_budget（含真实 DAG 遍历节点数计费）限制，恒为有界线性时间
+        var stage2_work: u32 = init_vis;
+        let stage2_budget: u32 = cfg.max_frontier_states;
+        for _refine in 0usize..MAX_DAG_REFINE_ROUNDS {
+            break while stage2_work >= stage2_budget;
+            var improved_any = false;
+            for oi in 0usize..reach_order.len() {
+                break while stage2_work >= stage2_budget;
+                let pc = reach_order[oi].*;
+                let crow? = eg.class_row(pc) else { continue; }
+                let orig_choice = chosen.get(pc.index()).unwrap_or(null);
+                let orig_local_cost: u64 = if orig_choice is oc? do {
+                    if eg.node_row(oc) is orow? do {
+                        default_microarch_cost(orow).scalarize(cfg.prefer_code_size)
+                    } else {
+                        EXTRACT_INF
+                    }
+                } else {
+                    EXTRACT_INF
+                }
+
+                var cur_nid = crow.node_head;
+                var best_local_nid = orig_choice;
+                var best_local_dag_cost = dag_cost;
+                var best_local_dag_frame = dag_frame;
+
+                while cur_nid is cand_nid? do {
+                    break while stage2_work >= stage2_budget;
+                    let row = eg.node_row(cand_nid).unwrap();
+                    cur_nid = row.next_in_class;
+                    if orig_choice is oc? do {
+                        continue while oc.raw_u32() == cand_nid.raw_u32();
+                    }
+
+                    -- 仅尝试所有子等价类已有有效提取节点且非自环的候选，同时检测是否命中已共享子表达式
+                    var children_ok = true;
+                    var has_shared_child = false;
+                    if row.lhs_class is lc? do {
+                        let lr = eg.find(lc);
+                        if
+                            lr.raw_u32() == pc.raw_u32() or chosen.get(lr.index()).unwrap_or(null).is_none()
+                        {
+                            children_ok = false;
+                        } else if use_counts.get(lr.index()).unwrap_or(0u32) > 0u32 {
+                            has_shared_child = true;
+                        }
+                    }
+                    if children_ok {
+                        if row.rhs_class is rc? do {
+                            let rr = eg.find(rc);
+                            if
+                                rr.raw_u32() == pc.raw_u32()
+                                    or chosen.get(rr.index()).unwrap_or(null).is_none()
+                            {
+                                children_ok = false;
+                            } else if use_counts.get(rr.index()).unwrap_or(0u32) > 0u32 {
+                                has_shared_child = true;
+                            }
+                        }
+                    }
+                    if children_ok {
+                        if row.extra_class is xc? do {
+                            let xr = eg.find(xc);
+                            if
+                                xr.raw_u32() == pc.raw_u32()
+                                    or chosen.get(xr.index()).unwrap_or(null).is_none()
+                            {
+                                children_ok = false;
+                            } else if use_counts.get(xr.index()).unwrap_or(0u32) > 0u32 {
+                                has_shared_child = true;
+                            }
+                        }
+                    }
+                    continue while not children_ok;
+
+                    -- 剪枝：若候选无任何已在活跃 DAG 中共享的子式且局部指令代价不优于 Stage-1 最优解，必不可能降低总 DAG 代价！
+                    let cand_local_cost = default_microarch_cost(row).scalarize(cfg.prefer_code_size);
+                    continue while not has_shared_child and cand_local_cost >= orig_local_cost;
+
+                    -- 试探切换并评估精确多根 DAG 代价（零分配复用 scratch + 按真实访问节点数计费！）
+                    chosen.set(pc.index(), cand_nid);
+                    let eval_opt =
+                        eval_multi_root_dag_cost(
+                            eg,
+                            chosen.as_slice(),
+                            roots,
+                            cfg.prefer_code_size,
+                            scratch.ref,
+                            false,
+                            use_counts.ref,
+                            reach_order.ref,
+                        )!;
+                    var accept = false;
+                    if eval_opt is (cand_cost, cand_frame, vis_n)? do {
+                        let work_step = if vis_n > 0u32 { vis_n } else { 1u32 }
+                        stage2_work = stage2_work.saturating_add(work_step);
+                        explored = explored.saturating_add(work_step);
+                        let frame_ok = if cfg.certified_frame_headroom is headroom? do {
+                            cand_frame <= headroom
+                        } else {
+                            true
+                        }
+                        if frame_ok and cand_cost < best_local_dag_cost {
+                            let v_ok = verify_effectful_extraction_multi(
+                                eg,
+                                chosen.as_slice(),
+                                roots,
+                            ) match {
+                                _! => true,
+                                error AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                                error AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                                error _ => false,
+                            }
+                            if v_ok {
+                                best_local_nid = cand_nid;
+                                best_local_dag_cost = cand_cost;
+                                best_local_dag_frame = cand_frame;
+                                accept = true;
+                            }
+                        }
+                    } else {
+                        stage2_work = stage2_work.saturating_add(1u32);
+                        explored = explored.saturating_add(1u32);
+                    }
+                    if not accept {
+                        chosen.set(pc.index(), best_local_nid);
+                    } else {
+                        improved_any = true;
+                    }
+                }
+
+                chosen.set(pc.index(), best_local_nid);
+                if best_local_dag_cost < dag_cost {
+                    dag_cost = best_local_dag_cost;
+                    dag_frame = best_local_dag_frame;
+                }
+            }
+            break while not improved_any;
+            if
+                eval_multi_root_dag_cost(
+                    eg,
+                    chosen.as_slice(),
+                    roots,
+                    cfg.prefer_code_size,
+                    scratch.ref,
+                    true,
+                    use_counts.ref,
+                    reach_order.ref,
+                )! is (_, _, vis_n)? do
+            {
+                stage2_work = stage2_work.saturating_add(vis_n);
+            }
+        }
+    }
+
+    ExtractionPlan<.A = A, .allocator = alloc> {
+        chosen_nodes: chosen,
+        total_cost: dag_cost,
+        total_frame_bytes: dag_frame,
+        max_width_observed: observed_width,
+        explored_states: explored,
+        used_reference_fallback: false,
+    }
+}
+
+-- Statewalk DP 免 ILP 提取单根兼容入口
+pub fn try_extract_statewalk_dp(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    root: EClassId,
+    cfg: StatewalkExtractorConfig,
+) -> ![AllocErr, EGraphErr] ExtractionPlan<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let single = [root];
+    try_extract_statewalk_dp_multi(eg, single.as_slice(), cfg)
+}

@@ -1,0 +1,591 @@
+{-
+    `luna_mach_ir.sched` — Register-pressure-aware Pre-RA list scheduler
+    (paired with CC '22 DDG reductions, PERP & SLIL tracking) and x86-64
+    microarchitectural 64-cycle bitmask reservation-table Post-RA scheduler
+    (with macro-fusion bundle protection & loop alignment hints).
+-}
+use ddg.{DepKind, MachDdg, apply_cc22_reductions, build_block_ddg, build_block_ddg_latencies}
+use errors.SchedErr;
+use ids.{MachBlockId, MachInstId}
+use ir.{MachFunc, RegTargetConfig}
+use std.mem.Allocator;
+use std.prelude.*;
+
+pub enum MicroArchProfile {
+    generic_x86_64,
+    zen4_5,
+    golden_cove,
+}
+
+derive Clone, Copy, Eq, Debug for MicroArchProfile;
+
+impl MicroArchProfile {
+    pub pure fn issue_width(self) -> u8 {
+        self match {
+            .generic_x86_64 => 4u8,
+            .zen4_5 => 6u8,
+            .golden_cove => 5u8,
+        }
+    }
+
+    pub pure fn loop_align_bytes(self) -> u8 {
+        self match {
+            .generic_x86_64 => 16u8,
+            .zen4_5 or .golden_cove => 32u8,
+        }
+    }
+}
+
+pub struct SchedInstDesc {
+    pub latency: u8,
+    pub uops: u8,
+    pub port_mask: BitVec<16>,
+}
+
+derive Clone, Copy, Eq, Debug for SchedInstDesc;
+
+impl SchedInstDesc {
+    pub pure fn default_alu() -> Self {
+        Self { latency: 1u8, uops: 1u8, port_mask: 0x0063u16'bitvec }
+    }
+}
+
+-- 64-cycle circular bitmask reservation table (pure value type, zero heap allocation).
+pub struct X64ReservationTable {
+    pub port_occ: Array<BitVec<16>, 64usize>,
+    pub uop_used: Array<u8, 64usize>,
+    pub issue_width: u8,
+    pub cur_cycle: u32,
+}
+
+derive Clone, Copy for X64ReservationTable;
+
+impl X64ReservationTable {
+    pub fn new(issue_width: u8) -> Self {
+        Self {
+            port_occ: Array<BitVec<16>, 64usize>.from_repeat(0u16'bitvec),
+            uop_used: Array<u8, 64usize>.from_repeat(0u8),
+            issue_width: if issue_width == 0u8 { 4u8 } else { issue_width },
+            cur_cycle: 0u32,
+        }
+    }
+
+    pub fn advance_to(*self, next_cycle: u32) {
+        return while next_cycle <= self.cur_cycle.*;
+        let delta = next_cycle - self.cur_cycle.*;
+        if delta >= 64u32 {
+            self.port_occ.* = Array<BitVec<16>, 64usize>.from_repeat(0u16'bitvec);
+            self.uop_used.* = Array<u8, 64usize>.from_repeat(0u8);
+        } else {
+            for step in 0u32..delta {
+                let slot = (self.cur_cycle.* + step)'bitvec[0..6].as(usize);
+                self.port_occ[slot].* = 0u16'bitvec;
+                self.uop_used[slot].* = 0u8;
+            }
+        }
+        self.cur_cycle.* = next_cycle;
+    }
+
+    pub fn can_issue(*self, cycle: u32, uops: u8, port_mask: BitVec<16>) -> bool {
+        let slot = cycle'bitvec[0..6].as(usize);
+        if self.uop_used[slot].*.as(u16) + uops.as(u16) > self.issue_width.*.as(u16) {
+            return false;
+        }
+        return true while port_mask == 0u16'bitvec;
+        (port_mask and not self.port_occ[slot].*) != 0u16'bitvec
+    }
+
+    pub fn reserve(*self, cycle: u32, uops: u8, port_mask: BitVec<16>) {
+        let slot = cycle'bitvec[0..6].as(usize);
+        if port_mask != 0u16'bitvec {
+            let free_u16 = (port_mask and not self.port_occ[slot].*).as(u16);
+            if free_u16 != 0u16 {
+                let lowest = free_u16'bitvec and (0u16.wrapping_sub(free_u16))'bitvec;
+                self.port_occ[slot].* = self.port_occ[slot].* or lowest;
+            }
+        }
+        self.uop_used[slot].* += uops;
+    }
+
+    pub fn earliest_issue(*self, ready_cycle: u32, uops: u8, port_mask: BitVec<16>) -> u32 {
+        var cyc = if ready_cycle > self.cur_cycle.* { ready_cycle } else { self.cur_cycle.* }
+        for _ in 0u32..64u32 {
+            return cyc while self.can_issue(cyc, uops, port_mask);
+            cyc += 1u32;
+        }
+        cyc
+    }
+}
+
+pub struct PreRaSchedResult {
+    pub order: Vec<MachInstId>,
+    pub perp: u32,
+    pub slil: u32,
+    pub makespan: u32,
+    pub reductions_added: usize,
+}
+
+pub struct PostRaSchedResult {
+    pub order: Vec<MachInstId>,
+    pub makespan: u32,
+    pub fused_pairs: u32,
+    pub loop_align_bytes: u8,
+}
+
+-- Collect macro-fusion terminator partner for each local instruction node in `ddg`.
+fn collect_macro_fuse_targets(ddg: *MachDdg, n: usize) -> Vec<?usize> {
+    var fuse_target = Vec<?usize>.new();
+    for u in 0usize..n {
+        var partner: ?usize = null;
+        let out = ddg.outgoing(u);
+        for j in 0usize..out.len() {
+            if out[j].*.kind == .macro_fuse {
+                partner = out[j].*.to_local.as(usize);
+            }
+        }
+        fuse_target.push(partner);
+    }
+    fuse_target
+}
+
+-- Register-pressure-aware Pre-RA list scheduler with CC '22 DDG reductions.
+pub fn schedule_pre_ra(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+    target: RegTargetConfig,
+    lat_of: fn(u16) -> u16,
+    .pressure_margin: usize = 2usize,
+) -> !SchedErr PreRaSchedResult where A :- Allocator, quote alloc: lift *A {
+    let insts = func.block_inst_slice(block);
+    let n = insts.len();
+    var ddg = build_block_ddg(func, block, lat_of, .post_ra = false, .target = target)!;
+    let reductions = apply_cc22_reductions(ddg.ref, func, block)!;
+
+    let vcount = func.vreg_count();
+    var rem_uses = Vec<u32>.new();
+    var def_step = Vec<?u32>.new();
+    for _ in 0usize..vcount {
+        rem_uses.push(0u32);
+        def_step.push(null);
+    }
+
+    for i in 0usize..n {
+        let ops = func.inst_operands(insts[i].*);
+        for k in 0usize..ops.len() {
+            let op = ops[k].*;
+            if op.is_use() {
+                if op.as_vreg() is v? do {
+                    rem_uses.set(v.index(), rem_uses.get(v.index()).unwrap() + 1u32);
+                }
+            }
+        }
+    }
+
+    var rem_in = Vec<u16>.new();
+    var ready = Vec<usize>.new();
+    var ready_cycle = Vec<u32>.new();
+    for i in 0usize..n {
+        let deg = ddg.in_degree.get(i).unwrap();
+        rem_in.push(deg);
+        ready_cycle.push(0u32);
+        if deg == 0u16 {
+            ready.push(i);
+        }
+    }
+
+    -- Identify macro-fusion partners so Pre-RA scheduling keeps `cmp`/`test` + `jcc` adjacent
+    -- even in blocks that later receive RA `EditMove`s (where Post-RA preserves Pre-RA order).
+    let fuse_target = collect_macro_fuse_targets(ddg.ref, n);
+
+    var live_cnt = Array<usize, 4usize>.from_repeat(0usize);
+    var peak_excess = Array<u32, 4usize>.from_repeat(0u32);
+    var slil = 0u32;
+    var makespan = 0u32;
+    var order = Vec<MachInstId>.new();
+    var last_emitted: ?usize = null;
+
+    for step in 0usize..n {
+        return error SchedErr.DdgCycleDetected while ready.is_empty();
+        var high_pressure = false;
+        for b in 0usize..2usize {
+            let lim = target.allocable_count(b);
+            if lim > pressure_margin and live_cnt[b].* >= lim - pressure_margin {
+                high_pressure = true;
+            }
+        }
+
+        var immediate_partner: ?usize = null;
+        if last_emitted is prev_u? do {
+            immediate_partner = fuse_target.get(prev_u).unwrap();
+        }
+
+        var best_pos = 0usize;
+        var best_score = i64.MIN;
+        var best_deferred = true;
+        var best_is_fused_partner = false;
+        for ri in 0usize..ready.len() {
+            let u = ready.get(ri).unwrap();
+            let ops = func.inst_operands(insts[u].*);
+            var delta_p = 0i64;
+            for k in 0usize..ops.len() {
+                let op = ops[k].*;
+                if op.is_def() {
+                    delta_p += 1i64;
+                }
+                if op.is_use() {
+                    if op.as_vreg() is v? do {
+                        -- Deduplicate repeated uses of the same VReg within one instruction
+                        -- so a multi-use kill decrements pressure exactly once.
+                        var seen_earlier = false;
+                        for prev_k in 0usize..k {
+                            let prev_op = ops[prev_k].*;
+                            if prev_op.is_use() {
+                                if prev_op.as_vreg() is pv? do {
+                                    if pv == v {
+                                        seen_earlier = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if not seen_earlier {
+                            var occ = 0u32;
+                            for scan_k in k..ops.len() {
+                                let scan_op = ops[scan_k].*;
+                                if scan_op.is_use() {
+                                    if scan_op.as_vreg() is sv? do {
+                                        if sv == v {
+                                            occ += 1u32;
+                                        }
+                                    }
+                                }
+                            }
+                            if rem_uses.get(v.index()).unwrap() <= occ {
+                                delta_p -= 1i64;
+                            }
+                        }
+                    }
+                }
+            }
+            let h = ddg.height.get(u).unwrap().as(i64);
+            let su = ddg.sethi_ullman.get(u).unwrap().as(i64);
+            let score = if high_pressure {
+                (-delta_p) * 1024i64 + h * 16i64 - su
+            } else {
+                h * 64i64 - (if delta_p > 0i64 { delta_p * 8i64 } else { delta_p * 2i64 })
+            }
+            let is_fused_partner = if immediate_partner is ip? do { ip == u } else { false }
+            let is_deferred = fuse_target.get(u).unwrap().is_some() and ready.len() > 1usize;
+            let better = when {
+                is_fused_partner and not best_is_fused_partner => true,
+                not is_fused_partner and best_is_fused_partner => false,
+                best_deferred and not is_deferred => true,
+                not best_deferred and is_deferred => false,
+                score > best_score => true,
+                else => false,
+            }
+            if better or ri == 0usize {
+                best_score = score;
+                best_pos = ri;
+                best_deferred = is_deferred;
+                best_is_fused_partner = is_fused_partner;
+            }
+        }
+
+        let chosen = ready.swap_remove(best_pos).unwrap();
+        last_emitted = chosen;
+        let chosen_id = insts[chosen].*;
+        order.push(chosen_id);
+
+        let cur_cyc = ready_cycle.get(chosen).unwrap();
+        let chosen_lat = lat_of(func.inst_row(chosen_id).unwrap().opcode).as(u32);
+        if cur_cyc + chosen_lat > makespan {
+            makespan = cur_cyc + chosen_lat;
+        }
+
+        -- Update liveness, SLIL, and PERP.
+        let ops = func.inst_operands(chosen_id);
+        for k in 0usize..ops.len() {
+            let op = ops[k].*;
+            if op.is_use() {
+                if op.as_vreg() is v? do {
+                    let rem = rem_uses.get(v.index()).unwrap();
+                    if rem > 0u32 {
+                        let next_rem = rem - 1u32;
+                        rem_uses.set(v.index(), next_rem);
+                        if next_rem == 0u32 {
+                            let bank = op.reg_class.bank_index();
+                            if live_cnt[bank].* > 0usize {
+                                live_cnt[bank].* -= 1usize;
+                            }
+                            if def_step.get(v.index()).unwrap() is ds? do {
+                                slil += step.as(u32) - ds;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for k in 0usize..ops.len() {
+            let op = ops[k].*;
+            if op.is_def() {
+                if op.as_vreg() is v? do {
+                    def_step.set(v.index(), step.as(u32));
+                    if rem_uses.get(v.index()).unwrap() > 0u32 {
+                        let bank = op.reg_class.bank_index();
+                        live_cnt[bank].* += 1usize;
+                        let lim = target.allocable_count(bank);
+                        if live_cnt[bank].* > lim {
+                            let exc = (live_cnt[bank].* - lim).as(u32);
+                            if exc > peak_excess[bank].* {
+                                peak_excess[bank].* = exc;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let out = ddg.outgoing(chosen);
+        for ei in 0usize..out.len() {
+            let e = out[ei].*;
+            let v = e.to_local.as(usize);
+            let arrival = cur_cyc + e.latency.as(u32);
+            if arrival > ready_cycle.get(v).unwrap() {
+                ready_cycle.set(v, arrival);
+            }
+            let next_deg = rem_in.get(v).unwrap() - 1u16;
+            rem_in.set(v, next_deg);
+            if next_deg == 0u16 {
+                ready.push(v);
+            }
+        }
+    }
+
+    let total_perp = peak_excess[0usize].* + peak_excess[1usize].*;
+    PreRaSchedResult {
+        order: order,
+        perp: total_perp,
+        slil: slil,
+        makespan: makespan,
+        reductions_added: reductions,
+    }
+}
+
+fn block_has_edits(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    for i in 0usize..func.edits.len() {
+        return true while func.edits.get(i).unwrap().block == block;
+    }
+    false
+}
+
+-- Post-RA microarchitectural reservation-table scheduler preserving macro-fusion bundles.
+-- When `func.edits` already contains per-instruction spill/reload `EditMove`s for `block`,
+-- preserves original instruction order so `EditMove.pos_in_block` indices remain exact while
+-- still computing makespan, macro-fusion count, and DSB/LSD loop alignment metadata.
+pub fn schedule_post_ra(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+    profile: MicroArchProfile,
+    desc_of: fn(u16) -> SchedInstDesc,
+    .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
+) -> !SchedErr PostRaSchedResult where A :- Allocator, quote alloc: lift *A {
+    let insts = func.block_inst_slice(block);
+    let n = insts.len();
+    let blk = func.blocks.get(block.index()).unwrap();
+    let align_bytes = if blk.is_loop_header { profile.loop_align_bytes() } else { 1u8 }
+
+    if block_has_edits(func, block) {
+        var preserved = Vec<MachInstId>.new();
+        var makespan = 0u32;
+        var fused_pairs = 0u32;
+        for i in 0usize..n {
+            let iid = insts[i].*;
+            preserved.push(iid);
+            let row = func.inst_row(iid).unwrap();
+            let d = desc_of(row.opcode);
+            makespan += d.latency.as(u32);
+            if i > 0usize and row.flags.is_terminator {
+                var term_reads_flags = row.flags.uses_flags;
+                if not term_reads_flags {
+                    let ops = func.inst_operands(iid);
+                    for oi in 0usize..ops.len() {
+                        let op = ops[oi].*;
+                        if op.is_use() and op.reg_class == .flags {
+                            term_reads_flags = true;
+                            break;
+                        }
+                    }
+                }
+                if term_reads_flags {
+                    let prev_row = func.inst_row(insts[i - 1usize].*).unwrap();
+                    if prev_row.flags.is_macro_fusible {
+                        fused_pairs += 1u32;
+                    }
+                }
+            }
+        }
+        return PostRaSchedResult {
+            order: preserved,
+            makespan: makespan,
+            fused_pairs: fused_pairs,
+            loop_align_bytes: align_bytes,
+        }
+    }
+
+    var lats = Vec<u16>.new();
+    for i in 0usize..n {
+        let op = func.inst_row(insts[i].*).unwrap().opcode;
+        lats.push(desc_of(op).latency.as(u16));
+    }
+    var ddg = build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = true, .target = target)!;
+    var table = X64ReservationTable.new(profile.issue_width());
+
+    -- Identify macro-fusion partner: if instruction u has a `macro_fuse` edge to terminator t,
+    -- defer u until it can be emitted immediately before t.
+    let fuse_target = collect_macro_fuse_targets(ddg.ref, n);
+
+    var rem_in = Vec<u16>.new();
+    var ready = Vec<usize>.new();
+    var ready_cycle = Vec<u32>.new();
+    for i in 0usize..n {
+        let deg = ddg.in_degree.get(i).unwrap();
+        rem_in.push(deg);
+        ready_cycle.push(0u32);
+        if deg == 0u16 {
+            ready.push(i);
+        }
+    }
+
+    var order = Vec<MachInstId>.new();
+    var makespan = 0u32;
+    var fused_pairs = 0u32;
+    var last_emitted: ?usize = null;
+
+    for _ in 0usize..n {
+        return error SchedErr.DdgCycleDetected while ready.is_empty();
+        var best_pos = 0usize;
+        var best_cyc = u32.MAX;
+        var best_h = 0u16;
+        var best_lat = 0u8;
+        var best_deferred = true;
+        var best_is_fused_partner = false;
+
+        -- If the previous instruction was a macro-fusion flag producer, give its fused
+        -- terminator partner immediate top priority so no instruction can break the bundle.
+        var immediate_partner: ?usize = null;
+        if last_emitted is prev_u? do {
+            immediate_partner = fuse_target.get(prev_u).unwrap();
+        }
+
+        for ri in 0usize..ready.len() {
+            let u = ready.get(ri).unwrap();
+            let d = desc_of(func.inst_row(insts[u].*).unwrap().opcode);
+            let issue_cyc = table.earliest_issue(ready_cycle.get(u).unwrap(), d.uops, d.port_mask);
+            let h = ddg.height.get(u).unwrap();
+
+            let is_fused_partner = if immediate_partner is ip? do { ip == u } else { false }
+
+            -- Defer macro-fusible flag producer when other non-terminator instructions are still ready.
+            let is_deferred = fuse_target.get(u).unwrap().is_some() and ready.len() > 1usize;
+
+            let better = when {
+                is_fused_partner and not best_is_fused_partner => true,
+                not is_fused_partner and best_is_fused_partner => false,
+                best_deferred and not is_deferred => true,
+                not best_deferred and is_deferred => false,
+                issue_cyc < best_cyc => true,
+                issue_cyc == best_cyc and h > best_h => true,
+                -- Latency-hiding tie-breaker: launch longer-latency loads/SIMD/muls earlier.
+                issue_cyc == best_cyc and h == best_h and d.latency > best_lat => true,
+                else => false,
+            }
+            if better or ri == 0usize {
+                best_pos = ri;
+                best_cyc = issue_cyc;
+                best_h = h;
+                best_lat = d.latency;
+                best_deferred = is_deferred;
+                best_is_fused_partner = is_fused_partner;
+            }
+        }
+
+        let chosen = ready.swap_remove(best_pos).unwrap();
+        let chosen_id = insts[chosen].*;
+        let d = desc_of(func.inst_row(chosen_id).unwrap().opcode);
+        table.advance_to(best_cyc);
+        table.reserve(best_cyc, d.uops, d.port_mask);
+
+        if last_emitted is prev_u? do {
+            if fuse_target.get(prev_u).unwrap() is ft? do {
+                if ft == chosen {
+                    fused_pairs += 1u32;
+                }
+            }
+        }
+        last_emitted = chosen;
+        order.push(chosen_id);
+
+        let finish_cyc = best_cyc + d.latency.as(u32);
+        if finish_cyc > makespan {
+            makespan = finish_cyc;
+        }
+
+        let out = ddg.outgoing(chosen);
+        for ei in 0usize..out.len() {
+            let e = out[ei].*;
+            let v = e.to_local.as(usize);
+            let arrival = best_cyc + e.latency.as(u32);
+            if arrival > ready_cycle.get(v).unwrap() {
+                ready_cycle.set(v, arrival);
+            }
+            let next_deg = rem_in.get(v).unwrap() - 1u16;
+            rem_in.set(v, next_deg);
+            if next_deg == 0u16 {
+                ready.push(v);
+            }
+        }
+    }
+
+    PostRaSchedResult {
+        order: order,
+        makespan: makespan,
+        fused_pairs: fused_pairs,
+        loop_align_bytes: align_bytes,
+    }
+}
+
+-- Commit a Post-RA schedule back into `func.block_insts` and stamp DSB/LSD uOp-cache
+-- alignment metadata (`loop_align_bytes`) onto `func.blocks[block].align_bytes`.
+pub fn apply_post_ra_schedule(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+    res: *PostRaSchedResult,
+)
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and read(res)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    if func.blocks.get(block.index()) is blk? do {
+        if not block_has_edits(func, block) {
+            let slice = blk.insts;
+            let n = res.order.len();
+            if n == slice.len_usize() {
+                for i in 0usize..n {
+                    func.block_insts.set(slice.start_usize() + i, res.order.get(i).unwrap());
+                }
+            }
+        }
+        if func.blocks.get_ref(block.index()) is b_ref? do {
+            b_ref.align_bytes.* = res.loop_align_bytes.*;
+        }
+    }
+}

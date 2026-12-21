@@ -1,7 +1,7 @@
 # Issue 0299: `EffectHandle` Wildcard Handler Arms (`op(_) => {}` and `for pat if guard` / Refutable `for` Fallback `_ => ()`) Never Check `Linear` (`E7409` Bypass) and Silently Leak Every `Drop` Item (`O0/O2=0` vs `37`)
 
 - **Severity**: **Sev-0** (Universal silent `Drop` leak on every idiomatic `for x if cond in iter` and refutable `for pat in iter` loop as well as `inline effect` wildcard handlers, leaking `Vec`/`String`/`Box`/`File`/`MutexGuard`, PLUS complete `Linear` `E7409` bypass on `op(_) => {}`!)
-- **Status**: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121`, `--sysroot library-s1-astra3`)
+- **Status**: Resolved (`fcu_verify` `Linear`/`Drop` pattern checks in `9a39f4b6`; backend `lower.rs`/`inline_effects.rs`/`llvm_emit.rs` drop glue registration and wildcard/non-moving handler-arm drops in `swarm/fix-backend`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:2923-2950` (`ExprView::EffectHandle` Phase 4 never calls `check_pattern_wild_discards_linear`, `check_nested_custom_drop_pattern`, or `record_drop_root` on handler arm patterns against the effect operation's parameter types!)
   - `compiler/fcu_elab/src/exprs.rs:27074-27093` (`elaborate_for_expr` emits a synthetic wildcard fallback arm `wild_pat => ()` whenever the `for` pattern is refutable or has an `if guard`)

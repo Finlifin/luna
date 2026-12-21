@@ -1,8 +1,5 @@
 {- Regression: required computations prepare associated-value selections
    after binding ordinary Type inputs in their frozen declaration world. -}
-typealias Type = .Type'builtin;
-typealias char = .char'builtin;
-
 trait Flag {
     assoc enabled: bool;
 }

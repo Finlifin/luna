@@ -10,7 +10,7 @@ use std.prelude.*;
 use std.process.{Command, Output}
 
 fn compatible(program: str, expected: str) -> bool {
-    var probe = Command<>.new(program);
+    var probe = Command.new(program);
     let _ = probe.arg("--version");
     let report = probe.output()! {
         _ => return false,
@@ -22,18 +22,18 @@ fn compatible(program: str, expected: str) -> bool {
     version.contains(expected)
 }
 
-fn tool(api: *Llvm, name: str) -> !LlvmErr String<> {
+fn tool(api: *Llvm, name: str) -> !LlvmErr String {
     let (major, minor, patch) = api.version();
     let expected = std.fmt.format("LLVM version {}.{}.{}\n", major, minor, patch);
-    return String<>.from_str(name) while compatible(name, expected.as_str());
+    return String.from_str(name) while compatible(name, expected.as_str());
     let versioned = std.fmt.format("{}-{}", name, major);
     return error LlvmErr.Unsupported while not compatible(versioned.as_str(), expected.as_str());
     versioned
 }
 
 struct ToolInput {
-    directory: String<>,
-    path: String<>,
+    directory: String,
+    path: String,
 }
 
 impl ToolInput {
@@ -64,12 +64,12 @@ impl Drop for ToolInput {
     }
 }
 
-fn run(program: str, args: Slice<str>, data: Slice<u8>) -> !LlvmErr Output<> {
+fn run(program: str, args: Slice<str>, data: Slice<u8>) -> !LlvmErr Output {
     let input = ToolInput.create()!;
     std.fs.write_slice(input.path.as_str(), data)! {
         _ => return error LlvmErr.Emit,
     }
-    var command = Command<>.new(program);
+    var command = Command.new(program);
     let _ = command.args(args).arg(input.path.as_str());
     let output = command.output()! {
         _ => return error LlvmErr.Emit,

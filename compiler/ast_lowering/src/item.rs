@@ -210,7 +210,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::ImplDef | NodeKind::NamedImplDef => {
                 self.lower_impl_def(node, ImplementationPhase::Runtime)
             }
-            NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef => {
+            NodeKind::ImplTraitDef | NodeKind::NegImplTraitDef | NodeKind::NamedImplTraitDef => {
                 self.lower_impl_trait_def(node, ImplementationPhase::Runtime, false)
             }
             NodeKind::TypealiasDef | NodeKind::NewtypeDef => self.lower_named_type(node),
@@ -303,7 +303,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                             }
                             return self.lower_impl_def(cursor, phase);
                         }
-                        Some(NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef) => {
+                        Some(
+                            NodeKind::ImplTraitDef
+                            | NodeKind::NegImplTraitDef
+                            | NodeKind::NamedImplTraitDef,
+                        ) => {
                             return self.lower_impl_trait_def(cursor, phase, modifiers.is_unsafe);
                         }
                         Some(NodeKind::ImplUse) => {
@@ -445,7 +449,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::ConstDef => self.lower_const_def(node),
             // TODO: parser还不是能很好地区分ConstDef和ConstDecl，先将两者都当成ConstDef来处理，后续再完善parser以区分两者
             NodeKind::ConstDecl => self.lower_const_def(node),
-            NodeKind::StaticDef => self.lower_static_def(node),
+            NodeKind::StaticDef | NodeKind::StaticVarDef => self.lower_static_def(node),
 
             NodeKind::Pub => {
                 let Some(&inner_node) = children.first() else {
@@ -500,10 +504,6 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         hir::common::PathAnchor::Super(n) => hir::common::PathAnchor::Super(n + 1),
                         _ => hir::common::PathAnchor::Super(1),
                     };
-                    cursor = self.ast.get_children(cursor)[0];
-                }
-                Some(NodeKind::PackagePath) => {
-                    anchor = hir::common::PathAnchor::Package;
                     cursor = self.ast.get_children(cursor)[0];
                 }
                 _ => break,
@@ -1148,7 +1148,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             }
         }
         if let Some(hir::Expr {
-            kind: ExprKind::ContextualExprType(bindings, _),
+            kind:
+                ExprKind::ContextualExprType(bindings, _)
+                | ExprKind::UnsafeContextualExprType(bindings, _),
             ..
         }) = ctx_ret_ty
         {
@@ -1167,7 +1169,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 kind = inner;
             }
             if let hir::ClauseParamKind::Positional(_, ty) = kind {
-                if let ExprKind::ContextualExprType(entries, _) = &ty.kind {
+                if let ExprKind::ContextualExprType(entries, _)
+                | ExprKind::UnsafeContextualExprType(entries, _) = &ty.kind
+                {
                     let mut names = std::collections::HashSet::new();
                     for entry in entries {
                         if !names.insert(entry.name.name) {
@@ -1194,7 +1198,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 let hir::common::TyParamKind::Positional(ty) = parameter.ty.kind else {
                     continue;
                 };
-                if let ExprKind::ContextualExprType(entries, _) = &ty.kind {
+                if let ExprKind::ContextualExprType(entries, _)
+                | ExprKind::UnsafeContextualExprType(entries, _) = &ty.kind
+                {
                     let mut names = std::collections::HashSet::new();
                     for entry in entries {
                         if !names.insert(entry.name.name) {
@@ -1695,9 +1701,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::ConstDef
                     | NodeKind::ConstDecl
                     | NodeKind::StaticDef
+                    | NodeKind::StaticVarDef
                     | NodeKind::ImplDef
                     | NodeKind::NamedImplDef
                     | NodeKind::ImplTraitDef
+                    | NodeKind::NegImplTraitDef
                     | NodeKind::NamedImplTraitDef
                     | NodeKind::DeriveDef
                     | NodeKind::NamedDeriveDef
@@ -1722,6 +1730,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
+                                    | NodeKind::StaticVarDef
                                     | NodeKind::NamedImplDef
                                     | NodeKind::NamedImplTraitDef
                                     | NodeKind::NamedDeriveDef
@@ -1747,9 +1756,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
+                                    | NodeKind::StaticVarDef
                                     | NodeKind::ImplDef
                                     | NodeKind::NamedImplDef
                                     | NodeKind::ImplTraitDef
+                                    | NodeKind::NegImplTraitDef
                                     | NodeKind::NamedImplTraitDef
                                     | NodeKind::DeriveDef
                                     | NodeKind::NamedDeriveDef
@@ -2156,6 +2167,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::ConstDef
                     | NodeKind::ConstDecl
                     | NodeKind::StaticDef
+                    | NodeKind::StaticVarDef
                     | NodeKind::ImplUse,
                 ) => {
                     let owner = self.lower_top_level_node(elem);
@@ -2177,6 +2189,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
+                                    | NodeKind::StaticVarDef
                             )
                         )
                     }) =>
@@ -2198,6 +2211,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
+                                    | NodeKind::StaticVarDef
                             )
                         )
                     }) =>
@@ -2481,6 +2495,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::ConstDef
                     | NodeKind::ConstDecl
                     | NodeKind::StaticDef
+                    | NodeKind::StaticVarDef
                     | NodeKind::StructDef
                     | NodeKind::EnumDef
                     | NodeKind::UnionDef
@@ -2489,6 +2504,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::ImplDef
                     | NodeKind::NamedImplDef
                     | NodeKind::ImplTraitDef
+                    | NodeKind::NegImplTraitDef
                     | NodeKind::NamedImplTraitDef
                     | NodeKind::DeriveDef
                     | NodeKind::NamedDeriveDef
@@ -2596,6 +2612,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
         let impl_def = ImplDef {
             is_unsafe: false,
+            is_negative: false,
             generation_trait: None,
             phase,
             self_ty: self_ty_ref,
@@ -2633,8 +2650,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         phase: ImplementationPhase,
         is_unsafe: bool,
     ) -> OwnerId {
-        let Some((kind @ (NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef), span, children)) =
-            self.ast.get_node(node)
+        let Some((
+            kind @ (NodeKind::ImplTraitDef
+            | NodeKind::NegImplTraitDef
+            | NodeKind::NamedImplTraitDef),
+            span,
+            children,
+        )) = self.ast.get_node(node)
         else {
             let fallback_span = self.ast.get_span(node).unwrap_or_default();
             self.emit_malformed(
@@ -2690,6 +2712,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
         let impl_def = ImplDef {
             is_unsafe,
+            is_negative: kind == NodeKind::NegImplTraitDef,
             generation_trait: None,
             phase,
             self_ty: self_ty_ref,
@@ -2933,9 +2956,19 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
         let id_node = children[0];
         let type_params_multi = children[1];
-        let type_expr_node = children[2];
+        let (type_expr_node, has_pub_repr) = if kind == NodeKind::NewtypeDef
+            && self.ast.get_node_kind(children[2]) == Some(NodeKind::Pub)
+            && let Some(inner) = self.ast.get_children(children[2]).first().copied()
+        {
+            (inner, true)
+        } else {
+            (children[2], false)
+        };
 
         let owner_id = self.package.alloc_owner_id();
+        if has_pub_repr {
+            self.package.mark_newtype_pub_repr(owner_id);
+        }
         let prev_owner = self.current_owner;
         self.current_owner = owner_id;
         self.ensure_owner_counter();
@@ -3110,7 +3143,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 // The default code expression is checked in its declared
                 // virtual context, just like a contextual const initializer.
                 // These names must not become parameters or escape to later defaults.
-                let code_scope = if let ExprKind::ContextualExprType(bindings, _) = &ty_ref.kind {
+                let code_scope = if let ExprKind::ContextualExprType(bindings, _)
+                | ExprKind::UnsafeContextualExprType(bindings, _) = &ty_ref.kind
+                {
                     let scope = self.local_enter(resolve::RibKind::MatchBody);
                     let parts = self.ast.get_children(children[1]);
                     for (binding, &node) in bindings
@@ -3396,7 +3431,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     fn lower_static_def(&mut self, node: NodeIndex) -> OwnerId {
-        let Some((NodeKind::StaticDef, span, children)) = self.ast.get_node(node) else {
+        let Some((kind @ (NodeKind::StaticDef | NodeKind::StaticVarDef), span, children)) =
+            self.ast.get_node(node)
+        else {
             let fallback_span = self.ast.get_span(node).unwrap_or_default();
             self.emit_malformed(
                 &format!("invalid static definition node index {node}"),
@@ -3435,7 +3472,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let item = Item {
             owner_id,
             ident,
-            kind: ItemKind::Static(type_expr, init_expr),
+            kind: ItemKind::Static(type_expr, init_expr, kind == NodeKind::StaticVarDef),
             span,
         };
         let item_ref = self.arena.alloc_item(item);

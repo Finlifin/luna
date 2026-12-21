@@ -1,0 +1,158 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_llvm_cgu_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_llvm_cgu_e2e::multi_cgu_native_elf_compile_execute_and_incremental_flobj_cache_hit::v1",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\nmod lib_math;\n\npub fn main() -> i32 {\n    println(\"flurry-cgu-v1\")! { _ => builtin.control.runtime_abort() };\n    lib_math.math_compute(4i32, 6i32)\n}\n",
+        "lib_math.fl": "pub pure fn math_compute(x: i32, y: i32) -> i32 {\n    (x * 3i32) + (y * 5i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "flurry-cgu-v1\n",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Multi-CGU cross-module call (4*3+6*5=42); original Rust test constructed BodyIr directly and asserted .flobj incremental cache hit."
+    },
+    {
+      "id": "fcu_llvm_cgu_e2e::multi_cgu_native_elf_compile_execute_and_incremental_flobj_cache_hit::v2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\nmod lib_math;\n\npub fn main() -> i32 {\n    println(\"flurry-cgu-v2\")! { _ => builtin.control.runtime_abort() };\n    lib_math.math_compute(7i32, 8i32)\n}\n",
+        "lib_math.fl": "pub pure fn math_compute(x: i32, y: i32) -> i32 {\n    (x * 3i32) + (y * 5i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 61,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "flurry-cgu-v2\n",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Multi-CGU v2 edit (7*3+8*5=61) reusing unchanged lib_math module."
+    },
+    {
+      "id": "fcu_llvm_cgu_e2e::multi_cgu_thinlto_flbc_o3_compile_execute_and_cache_hit",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\nmod lib_math;\n\npub fn main() -> i32 {\n    println(\"flurry-thinlto-o3\")! { _ => builtin.control.runtime_abort() };\n    lib_math.math_compute(4i32, 6i32)\n}\n",
+        "lib_math.fl": "pub pure fn math_compute(x: i32, y: i32) -> i32 {\n    (x * 3i32) + (y * 5i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "flurry-thinlto-o3\n",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "-O3 multi-CGU native build & execution; original Rust test also verified ThinLTO .flbc bitcode magic & warm cache hit."
+    },
+    {
+      "id": "fcu_llvm_cgu_e2e::certified_llvm_attributes_emitted_directly_into_llvm_module",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "^attrs.compilation.inline_always\npub fn copy_byte(dst: *u8, src: *u8) -> u8\nwhere\n    requires separated(dst, src),\n    outcomes read(src) and write(dst)\n{\n    let b = src.*;\n    dst.* = b;\n    b\n}\n\npub fn main() -> i32 {\n    var a: u8 = 7u8;\n    var b: u8 = 0u8;\n    copy_byte(b.ref, a.ref).as(i32) - 7i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "noalias",
+          "writeonly",
+          "readonly",
+          "nonnull",
+          "nounwind",
+          "willreturn",
+          "nofree",
+          "nosync",
+          "alwaysinline"
+        ],
+        "ir_absent": []
+      },
+      "notes": "Verifies verified separated/outcomes contracts emit certified LLVM parameter & function attributes."
+    },
+    {
+      "id": "fcu_llvm_cgu_e2e::test_suite_shared_lib_reuses_library_cgu_and_so_across_test_edits",
+      "mode": "test_ok",
+      "files": {
+        "main.fl": "mod lib_math;\n\ntest shard_v1 {\n    assumes lib_math.math_compute(10i32, 2i32) == 40i32;\n}\n\ntest shard_v2 {\n    assumes lib_math.math_compute(6i32, 7i32) == 53i32;\n}\n",
+        "lib_math.fl": "pub pure fn math_compute(x: i32, y: i32) -> i32 {\n    (x * 3i32) + (y * 5i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Multi-module test shard execution; original Rust test also verified library .so reuse across test edits."
+    }
+  ]
+}

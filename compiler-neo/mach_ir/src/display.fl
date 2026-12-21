@@ -1,0 +1,380 @@
+{-
+    `luna_mach_ir.display` — Mandatory Lisp-style S-expression `Display`
+    implementations and context-carrying adapters for `MachFunc` and `MachDdg`
+    (`AGENTS.md` §5). Output is deterministic, properly escaped, and directly
+    formattable by standard Lisp/S-expression editors.
+-}
+use builtin.fmt.{ByteWriter, Display}
+use ddg.{DepKind, MachDdg}
+use ids.{MachBlockId, MachInstId, PReg, PhysLoc, SplNodeId, VReg}
+use ir.{MachFunc, MachOperand, OperandRole, RegClass, SplKind}
+use luna_base.{StringPool, str_as_bytes}
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+
+fn write_escaped_str(output: *W, text: str) -> !W.Err void where W :- ByteWriter {
+    output.write_str("\"")!;
+    let bytes = str_as_bytes(text);
+    for i in 0usize..bytes.len() {
+        let b = bytes[i].*;
+        b match {
+            34u8 => output.write_str("\\\"")!,
+            92u8 => output.write_str("\\\\")!,
+            10u8 => output.write_str("\\n")!,
+            13u8 => output.write_str("\\r")!,
+            9u8 => output.write_str("\\t")!,
+            _ => output.write_byte(b)!,
+        }
+    }
+    output.write_str("\"")
+}
+
+fn write_preg(output: *W, p: PReg) -> !W.Err void where W :- ByteWriter {
+    p match {
+        .gpr { hw } => {
+            let name = hw.as(u8) match {
+                0u8 => "rax",
+                1u8 => "rcx",
+                2u8 => "rdx",
+                3u8 => "rbx",
+                4u8 => "rsp",
+                5u8 => "rbp",
+                6u8 => "rsi",
+                7u8 => "rdi",
+                8u8 => "r8",
+                9u8 => "r9",
+                10u8 => "r10",
+                11u8 => "r11",
+                12u8 => "r12",
+                13u8 => "r13",
+                14u8 => "r14",
+                15u8 => "r15",
+                _ => "gpr",
+            }
+            output.write_str(name)
+        },
+        .vec { hw } => {
+            let s = std.fmt.format("xmm{}", hw.as(u8));
+            output.write_str(s.as_str())
+        },
+        .kmask { hw } => {
+            let s = std.fmt.format("k{}", hw.as(u8));
+            output.write_str(s.as_str())
+        },
+        .flags { hw: _ } => output.write_str("rflags"),
+    }
+}
+
+fn write_phys_loc(output: *W, loc: PhysLoc) -> !W.Err void where W :- ByteWriter {
+    loc match {
+        .reg { preg, pad: _ } => {
+            if PReg.from_raw(preg.as(u8)) is p? do {
+                write_preg(output, p)
+            } else {
+                output.write_str("bad-reg")
+            }
+        },
+        .stack { slot } => {
+            let s = std.fmt.format("(stack s{})", slot.as(u32));
+            output.write_str(s.as_str())
+        },
+        .remat { const_id } => {
+            let s = std.fmt.format("(remat c{})", const_id.as(u32));
+            output.write_str(s.as_str())
+        },
+    }
+}
+
+fn write_spl_node(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    id: SplNodeId,
+    output: *W,
+    depth: u32,
+) -> !W.Err void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    if depth > 64u32 or id.index() >= func.spl_nodes.len() {
+        return output.write_str("(spl-truncated)");
+    }
+    let node = func.spl_nodes.get(id.index()).unwrap();
+    node match {
+        .leaf_block(b) => {
+            let s = std.fmt.format("(leaf b{})", b.raw_u32());
+            output.write_str(s.as_str())
+        },
+        .break_edge(b) => {
+            let s = std.fmt.format("(break b{})", b.raw_u32());
+            output.write_str(s.as_str())
+        },
+        .continue_edge(b) => {
+            let s = std.fmt.format("(continue b{})", b.raw_u32());
+            output.write_str(s.as_str())
+        },
+        .early_exit { block, is_error_ret } => {
+            let s = std.fmt.format("(early-exit b{} (err {}))", block.raw_u32(), is_error_ret);
+            output.write_str(s.as_str())
+        },
+        .seq_pair { first, second } => {
+            output.write_str("(seq ")!;
+            write_spl_node(func, first, output, depth + 1u32)!;
+            output.write_str(" ")!;
+            write_spl_node(func, second, output, depth + 1u32)!;
+            output.write_str(")")
+        },
+        .gamma_branch { header, then_node, else_node, merge } => {
+            let head_s = std.fmt.format("(gamma (header b{}) (then ", header.raw_u32());
+            output.write_str(head_s.as_str())!;
+            write_spl_node(func, then_node, output, depth + 1u32)!;
+            output.write_str(") (else ")!;
+            write_spl_node(func, else_node, output, depth + 1u32)!;
+            output.write_str(")")!;
+            if merge is m? do {
+                let ms = std.fmt.format(" (merge b{})", m.raw_u32());
+                output.write_str(ms.as_str())!;
+            }
+            output.write_str(")")
+        },
+        .theta_loop { header, body, exit, trip_hint } => {
+            let head_s =
+                std.fmt.format("(theta (header b{}) (trip-hint {}) (body ", header.raw_u32(), trip_hint);
+            output.write_str(head_s.as_str())!;
+            write_spl_node(func, body, output, depth + 1u32)!;
+            let tail_s = std.fmt.format(") (exit b{}))", exit.raw_u32());
+            output.write_str(tail_s.as_str())
+        },
+    }
+}
+
+pub struct MachFuncDisplay
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub func: *MachFunc<.A = A, .allocator = allocator>,
+    pub strings: *StringPool,
+    pub isa_mnemonic: fn(u16) -> str,
+    pub show_spl: bool = true,
+    pub show_spans: bool = false,
+    pub show_edits: bool = true,
+}
+
+impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let f = self.func.*;
+        let name = self.strings.*.get(f.name.*).unwrap_or("");
+        output.write_str("(mach-func (name ")!;
+        write_escaped_str(output, name)!;
+        let hdr = std.fmt.format(") (cc {}) (ssa {})", f.call_conv.*'tag_name, f.ssa_valid.*);
+        output.write_str(hdr.as_str())!;
+
+        if f.budget.*.certified_max_bytes is bound? do {
+            let bs = std.fmt.format(" (certified-max-frame {})", bound);
+            output.write_str(bs.as_str())!;
+        }
+
+        if f.spill_slots.len() > 0usize {
+            output.write_str("\n  (stack-frame")!;
+            for i in 0usize..f.spill_slots.len() {
+                let sl = f.spill_slots.get(i).unwrap();
+                let ss =
+                    std
+                        .fmt
+                        .format(
+                            "\n    (slot s{} (size {}) (align {}) (kind {}) (rbp-off {}))",
+                            i,
+                            sl.size_bytes,
+                            sl.align_bytes,
+                            sl.kind'tag_name,
+                            sl.rbp_offset,
+                        );
+                output.write_str(ss.as_str())!;
+            }
+            output.write_str(")")!;
+        }
+
+        if self.show_spl.* {
+            if f.spl_root.* is root? do {
+                output.write_str("\n  (spl ")!;
+                write_spl_node(f, root, output, 0u32)!;
+                output.write_str(")")!;
+            }
+        }
+
+        let mnemonic = self.isa_mnemonic.*;
+        for bi in 0usize..f.blocks.len() {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            let blk = f.blocks.get(bi).unwrap();
+            let bhdr =
+                std
+                    .fmt
+                    .format("\n  (block b{} (weight {}) (depth {})", bi, blk.exec_weight, blk.loop_depth);
+            output.write_str(bhdr.as_str())!;
+
+            let params = f.block_param_slice(bid);
+            if params.len() > 0usize {
+                output.write_str(" (params")!;
+                for pi in 0usize..params.len() {
+                    let v = params[pi].*;
+                    let cls = f.vreg_class(v).unwrap_or(.gpr64);
+                    let ps = std.fmt.format(" (v{} {}", v.raw_u32(), cls'tag_name);
+                    output.write_str(ps.as_str())!;
+                    if f.assigned_loc(v) is loc? do {
+                        output.write_str(" (alloc ")!;
+                        write_phys_loc(output, loc)!;
+                        output.write_str(")")!;
+                    }
+                    output.write_str(")")!;
+                }
+                output.write_str(")")!;
+            }
+
+            let insts = f.block_inst_slice(bid);
+            for ii in 0usize..insts.len() {
+                let iid = insts[ii].*;
+                let row = f.inst_row(iid).unwrap();
+                let ops = f.inst_operands(iid);
+                let ihdr = std.fmt.format("\n    (inst i{} (op ", iid.raw_u32());
+                output.write_str(ihdr.as_str())!;
+                write_escaped_str(output, mnemonic(row.opcode))!;
+                output.write_str(")")!;
+                if row.mem_chain != 0u16 {
+                    let cs = std.fmt.format(" (chain {})", row.mem_chain);
+                    output.write_str(cs.as_str())!;
+                }
+                if row.flags.is_terminator {
+                    output.write_str(" (terminator)")!;
+                }
+                if row.flags.is_call {
+                    output.write_str(" (call)")!;
+                }
+                if row.flags.is_copy {
+                    output.write_str(" (copy)")!;
+                }
+
+                output.write_str(" (ops")!;
+                for oi in 0usize..ops.len() {
+                    let op = ops[oi].*;
+                    let os = std.fmt.format(" ({} {}", op.role'tag_name, op.reg_class'tag_name);
+                    output.write_str(os.as_str())!;
+                    if op.as_vreg() is v? do {
+                        let vs = std.fmt.format(" v{}", v.raw_u32());
+                        output.write_str(vs.as_str())!;
+                        if f.assigned_loc(v) is loc? do {
+                            output.write_str(" (alloc ")!;
+                            write_phys_loc(output, loc)!;
+                            output.write_str(")")!;
+                        }
+                    } else if op.role == .imm32 {
+                        let im = std.fmt.format(" {}", op.payload'bitvec.as(i32));
+                        output.write_str(im.as_str())!;
+                    } else if op.role == .block_target {
+                        let bt = std.fmt.format(" b{}", op.payload);
+                        output.write_str(bt.as_str())!;
+                    } else if op.role == .mem_slot {
+                        let ms = std.fmt.format(" s{}", op.payload);
+                        output.write_str(ms.as_str())!;
+                    }
+                    if op.as_fixed_preg() is fp? do {
+                        output.write_str(" (fixed ")!;
+                        write_preg(output, fp)!;
+                        output.write_str(")")!;
+                    }
+                    output.write_str(")")!;
+                }
+                output.write_str(")")!;
+
+                if self.show_spans.* {
+                    if f.debug_spans.get(iid.index()) is sp? do {
+                        let ss = std.fmt.format(" (span {} {})", sp.rel_start, sp.rel_len);
+                        output.write_str(ss.as_str())!;
+                    }
+                }
+                output.write_str(")")!;
+            }
+            output.write_str(")")!;
+        }
+
+        if self.show_edits.* and f.edits.len() > 0usize {
+            output.write_str("\n  (edits")!;
+            for i in 0usize..f.edits.len() {
+                let ed = f.edits.get(i).unwrap();
+                let es =
+                    std
+                        .fmt
+                        .format(
+                            "\n    (edit b{} {} (before {}) (src ",
+                            ed.block.raw_u32(),
+                            ed.pos_in_block,
+                            ed.before_inst,
+                        );
+                output.write_str(es.as_str())!;
+                write_phys_loc(output, ed.src)!;
+                output.write_str(") (dst ")!;
+                write_phys_loc(output, ed.dst)!;
+                output.write_str("))")!;
+            }
+            output.write_str(")")!;
+        }
+
+        if self.show_edits.* and f.edge_copies.len() > 0usize {
+            output.write_str("\n  (edge-copies")!;
+            for i in 0usize..f.edge_copies.len() {
+                let ec = f.edge_copies.get(i).unwrap();
+                let es =
+                    std
+                        .fmt
+                        .format(
+                            "\n    (edge-copy b{} b{} (src ",
+                            ec.from_block.raw_u32(),
+                            ec.to_block.raw_u32(),
+                        );
+                output.write_str(es.as_str())!;
+                write_phys_loc(output, ec.src)!;
+                output.write_str(") (dst ")!;
+                write_phys_loc(output, ec.dst)!;
+                output.write_str("))")!;
+            }
+            output.write_str(")")!;
+        }
+
+        output.write_str(")")
+    }
+}
+
+pub struct DdgDisplay {
+    pub ddg: *MachDdg,
+}
+
+impl Display for DdgDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let g = self.ddg.*;
+        let hdr = std.fmt.format("(mach-ddg (nodes {}) (edges {})", g.node_count.*, g.edge_count());
+        output.write_str(hdr.as_str())!;
+        for u in 0usize..g.node_count.* {
+            let nh =
+                std
+                    .fmt
+                    .format(
+                        "\n  (node {} (in {}) (height {}) (su {})",
+                        u,
+                        g.in_degree.get(u).unwrap(),
+                        g.height.get(u).unwrap(),
+                        g.sethi_ullman.get(u).unwrap(),
+                    );
+            output.write_str(nh.as_str())!;
+            let out = g.outgoing(u);
+            for j in 0usize..out.len() {
+                let e = out[j].*;
+                let es =
+                    std.fmt.format(" (to {} (lat {}) (kind {}))", e.to_local, e.latency, e.kind'tag_name);
+                output.write_str(es.as_str())!;
+            }
+            output.write_str(")")!;
+        }
+        output.write_str(")")
+    }
+}

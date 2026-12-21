@@ -1,7 +1,7 @@
 # Issue 0308: `callable_effect_row` Fails to Unwrap `ErrorResult`, Dropping All Evidence & `ptr %ctx` Arguments on Indirect Calls to `fn(...) -> !Err #Eff T` — Instant 100%-Safe `SIGSEGV` at `-O0` and `-O2`
 
 - **Severity**: Sev-0 (100%-safe indirect function-pointer / closure call ABI mismatch: callee expects evidence pointers and/or trailing `ptr %ctx`, caller omits all of them -> immediate `SIGSEGV (139)` at both `-O0` and `-O2`)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`, directly affecting upstream commit `0c607317`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `a68d3be2`. Originally: Open on `luna-s1-upstream1` (`dev@6db02240`, directly affecting upstream commit `0c607317`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/unit.rs:3596-3616` (`callable_effect_row`, shared by `uses_capturing_continuations` at `unit.rs:1689-1693` and LLVM lowering at `llvm_emit.rs:4856-4858, 6570-6577, 7623-7626`)
 

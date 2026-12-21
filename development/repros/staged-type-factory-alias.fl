@@ -2,11 +2,11 @@ struct Holder where T {
     pub typealias Payload = T;
 }
 
-comptime fn Make(T: .Type'builtin) -> .Type'builtin {
+comptime fn Make(T: Type) -> Type {
     Holder<T>
 }
 
-fn configured(comptime T: .Type'builtin, value: defer T) -> defer T {
+fn configured(comptime T: Type, value: defer T) -> defer T {
     const Container = Make(T);
     const Alias = Container.Payload;
     let result: Alias = value;
@@ -14,5 +14,5 @@ fn configured(comptime T: .Type'builtin, value: defer T) -> defer T {
 }
 
 fn run() -> bool {
-    configured(bool, true) and configured(.u32'builtin, 7) == 7
+    configured(bool, true) and configured(u32, 7) == 7
 }

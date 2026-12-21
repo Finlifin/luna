@@ -124,16 +124,16 @@ impl:machine TargetMachine {
         }
         return error LlvmErr.Unsupported while arch != "X86" and (options.model == .kernel or options.model == .medium);
         return error LlvmErr.Unsupported while arch != "X86" and arch != "AArch64" and options.model == .large;
-        let triple = CString<>.new(name)! {
+        let triple = CString.new(name)! {
             _ => return error LlvmErr.InvalidName,
         }
-        let cpu = CString<>.new(options.cpu)! {
+        let cpu = CString.new(options.cpu)! {
             _ => return error LlvmErr.InvalidName,
         }
-        let features = CString<>.new(options.features)! {
+        let features = CString.new(options.features)! {
             _ => return error LlvmErr.InvalidName,
         }
-        let pointer = c.ConstPtr<u8>.from_flurry_ptr(triple.as_ptr());
+        let pointer = c.ConstPtr<u8>.from_flurry_ptr(unsafe { triple.as_ptr() });
         while registry.swap(1u32, .acquire) != 0u32 {}
         let result = lookup(api, arch, pointer);
         registry.store(0u32, .release);

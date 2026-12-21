@@ -1,7 +1,7 @@
 # Issue 0348 · `^attrs.packed.bit` struct and `newtype` `.as(...)` casts forge/destroy cross-module private `Linear` capability tokens and silently skip `Drop.drop` in 100%-safe code
 
 - **Severity**: Sev-0 (100%-safe cross-module forging and destruction of private `Linear` capability tokens + silent `Drop.drop` bypass)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
+- **Status**: Resolved on `swarm/fix-elab` (`^attrs.packed.bit` fixed in `26f0acf0`; `newtype = pub Underlying` syntax, defining-module visibility, `Linear` cross-module encapsulation, and safe `Drop` unwrap rejection landed per DR-0021 Option A)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:23823-23912` (`is_valid_as_cast` & `bit_packed_struct_has_restricted_domain` for `^attrs.packed.bit` structs)
   - `compiler/fcu_elab/src/exprs.rs:23504-23516, 23838-23840` (`is_direct_newtype_cast` for `newtype`)

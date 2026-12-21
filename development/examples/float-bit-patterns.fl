@@ -1,28 +1,19 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
+typealias Single = f32;
+typealias Double = f64;
+typealias Byte = u8;
+typealias Sign = BitVec<1>;
+typealias Mantissa = BitVec<23>;
+typealias Exponent64 = BitVec<11>;
+typealias Mantissa64 = BitVec<52>;
 
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Single = .f32'builtin;
-typealias Double = .f64'builtin;
-typealias Byte = .u8'builtin;
-typealias Sign = .BitVec'builtin<1>;
-typealias Mantissa = .BitVec'builtin<23>;
-typealias Exponent64 = .BitVec'builtin<11>;
-typealias Mantissa64 = .BitVec'builtin<52>;
-
-fn decode(value: Single) -> Tuple<Byte, Byte, .u32'builtin> {
+fn decode(value: Single) -> Tuple<Byte, Byte, u32> {
     let 0b(sign: Sign) (exponent: Byte) (mantissa: Mantissa) = value'bitvec;
-    (sign.as(Byte), exponent, mantissa.as(.u32'builtin))
+    (sign.as(Byte), exponent, mantissa.as(u32))
 }
 
-fn decode_double(value: Double) -> Tuple<Byte, .u16'builtin, .u64'builtin> {
+fn decode_double(value: Double) -> Tuple<Byte, u16, u64> {
     let 0b(sign: Sign) (exponent: Exponent64) (mantissa: Mantissa64) = value'bitvec;
-    (sign.as(Byte), exponent.as(.u16'builtin), mantissa.as(.u64'builtin))
+    (sign.as(Byte), exponent.as(u16), mantissa.as(u64))
 }
 
 fn is_nan(value: Single) -> bool {
@@ -32,7 +23,7 @@ fn is_nan(value: Single) -> bool {
     }
 }
 
-fn example() -> Tuple<Byte, Byte, .u32'builtin> {
+fn example() -> Tuple<Byte, Byte, u32> {
     decode(13.625)
 }
 

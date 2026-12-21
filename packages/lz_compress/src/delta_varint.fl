@@ -107,7 +107,7 @@ where
     push_varint_u64(count.as(u64), out.ref)!;
     return out while count == 0usize;
 
-    let base = values.ref.as_ptr();
+    let base = unsafe { values.ref.as_ptr() };
     var prev = unsafe { base.read_ptr() }
     push_varint_u64(zigzag_encode(prev), out.ref)!;
 
@@ -134,7 +134,7 @@ where
     push_varint_u64(count.as(u64), out.ref)!;
     return out while count == 0usize;
 
-    let in_ptr = input.ref.as_ptr();
+    let in_ptr = unsafe { input.ref.as_ptr() };
     var prev = unsafe { raw_read_u64_le(in_ptr, 0usize) }'bitvec.as(i64);
     push_varint_u64(zigzag_encode(prev), out.ref)!;
 

@@ -1,0 +1,2667 @@
+{-
+    `luna_target_x86_64.isel_arith` — Track-2 ISel constants, integer arithmetic,
+    BMI/POPCNT/LZCNT bit manipulation, immediate strength reduction, comparisons,
+    boolean logic, scalar conversions, and Flurry `BitVec` operations.
+
+    Invariants:
+    - Uses canonical `FlowIntBinOp` and `FlowCmpKind` enums (zero raw `u32` codes).
+    - Delegates `shl 32` / `mask32` / `mulhi32` / `mulhi64` to `isel_mulhi`,
+      `cmov_select` to `isel_control`, and `simd_byte_lut` to `isel_simd`.
+    - Elides dead `setcc` for branch/cmov-only `scalar_cmp`/`bit_eq` nodes.
+-}
+use errors.X86CodegenErr;
+use isel.X86MachOp;
+use isel_state.{IselState, checked_add_disp, pow2_shift_i32, scalar_int_bit_width}
+use luna_flow_ir.{FlowCmpKind, FlowGraph, FlowIntBinOp, FlowNodeHotRow, FlowNodeId, FlowValId}
+use luna_mach_ir.{MachInstFlags, MachInstId, MachOperand, PReg, RegClass, VReg}
+use regs.CondCode;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:arith IselState<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_lower_const(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let v = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let cval = hot.data;
+        if hot.op == .const_int {
+            self.try_record_node_const_val(out_slot, cval)!;
+        } else if cval <= 0x7FFF_FFFFu64 {
+            self.node_const_imm.set(out_slot, cval.as(i32));
+        } else if cval >= 0xFFFF_FFFF_8000_0000u64 {
+            self.node_const_imm.set(out_slot, cval'bitvec[0..32].as(i32));
+        }
+        self.try_emit_load_imm64_into(insts, v, cval)!;
+    }
+
+    fn try_lower_int_binary_unary_bit(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        bin_op: FlowIntBinOp,
+        lhs_v: FlowValId,
+        width_bits: u32,
+        dst: VReg,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let feats = self.features.*;
+        let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+        bin_op match {
+            .bit_blsr => {
+                if feats.bmi1 {
+                    var flags = MachInstFlags.empty();
+                    flags.defs_flags = true;
+                    let id = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.blsr_rr64.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(l_r, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                            .flags = flags,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                } else {
+                    -- Baseline fallback: `blsr` = `lhs & (lhs - 1)`.
+                    let tmp_in = self.try_copy_gpr(insts, l_r)!;
+                    let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    var tf = MachInstFlags.empty();
+                    tf.is_two_addr = true;
+                    tf.defs_flags = true;
+                    let tid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.sub_ri32.code(),
+                            [
+                                MachOperand.def_reg(tmp, RegClass.gpr64),
+                                MachOperand.tied_use(tmp_in, RegClass.gpr64, 0u8),
+                                MachOperand.imm_i32(1i32),
+                            ]
+                                .as_slice(),
+                            .flags = tf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(tid)!;
+                    let a_in = self.try_copy_gpr(insts, l_r)!;
+                    var af = MachInstFlags.empty();
+                    af.is_two_addr = true;
+                    af.is_commutable = true;
+                    af.defs_flags = true;
+                    let aid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.and_rr64.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.tied_use(a_in, RegClass.gpr64, 0u8),
+                                MachOperand.use_reg(tmp, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                            .flags = af,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(aid)!;
+                }
+            },
+            .bit_blsi => {
+                if feats.bmi1 {
+                    var flags = MachInstFlags.empty();
+                    flags.defs_flags = true;
+                    let id = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.blsi_rr64.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(l_r, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                            .flags = flags,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                } else {
+                    -- Baseline fallback: `blsi` = `lhs & (-lhs)`.
+                    let tmp_in = self.try_copy_gpr(insts, l_r)!;
+                    let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    var tf = MachInstFlags.empty();
+                    tf.is_two_addr = true;
+                    tf.defs_flags = true;
+                    let tid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.neg_r64.code(),
+                            [
+                                MachOperand.def_reg(tmp, RegClass.gpr64),
+                                MachOperand.tied_use(tmp_in, RegClass.gpr64, 0u8),
+                            ]
+                                .as_slice(),
+                            .flags = tf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(tid)!;
+                    let a_in = self.try_copy_gpr(insts, l_r)!;
+                    var af = MachInstFlags.empty();
+                    af.is_two_addr = true;
+                    af.is_commutable = true;
+                    af.defs_flags = true;
+                    let aid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.and_rr64.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.tied_use(a_in, RegClass.gpr64, 0u8),
+                                MachOperand.use_reg(tmp, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                            .flags = af,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(aid)!;
+                }
+            },
+            _ => {
+                let supported = bin_op match {
+                    .bit_popcnt => feats.popcnt,
+                    .bit_tzcnt => feats.bmi1,
+                    _ => feats.lzcnt,
+                }
+                if not supported {
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
+                let is_narrow = width_bits == 32u32 or width_bits == 16u32 or width_bits == 8u32;
+                let op = if is_narrow {
+                    bin_op match {
+                        .bit_popcnt => X86MachOp.popcnt_rr32,
+                        .bit_tzcnt => X86MachOp.tzcnt_rr32,
+                        _ => X86MachOp.lzcnt_rr32,
+                    }
+                } else {
+                    bin_op match {
+                        .bit_popcnt => X86MachOp.popcnt_rr64,
+                        .bit_tzcnt => X86MachOp.tzcnt_rr64,
+                        _ => X86MachOp.lzcnt_rr64,
+                    }
+                }
+                var src_r = l_r;
+                if width_bits == 16u32 or width_bits == 8u32 {
+                    if bin_op == .bit_popcnt or bin_op == .bit_tzcnt {
+                        let zx = self.func.try_new_vreg(RegClass.gpr64)! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        let zop = if width_bits == 8u32 {
+                            X86MachOp.movzx_r64_r8
+                        } else {
+                            X86MachOp.movzx_r64_r16
+                        }
+                        let zid = self
+                            .func
+                            .try_push_inst(
+                                zop.code(),
+                                [
+                                    MachOperand.def_reg(zx, RegClass.gpr64),
+                                    MachOperand.use_reg(l_r, RegClass.gpr64),
+                                ]
+                                    .as_slice(),
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(zid)!;
+                        if bin_op == .bit_tzcnt {
+                            let sentinel = if width_bits == 8u32 { 0x100i32 } else { 0x1_0000i32 }
+                            let o_in = self.try_copy_gpr(insts, zx)!;
+                            let o_out = self.func.try_new_vreg(RegClass.gpr64)! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            var of = MachInstFlags.empty();
+                            of.is_two_addr = true;
+                            of.defs_flags = true;
+                            let oid = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.or_ri32_w32.code(),
+                                    [
+                                        MachOperand.def_reg(o_out, RegClass.gpr64),
+                                        MachOperand.tied_use(o_in, RegClass.gpr64, 0u8),
+                                        MachOperand.imm_i32(sentinel),
+                                    ]
+                                        .as_slice(),
+                                    .flags = of,
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(oid)!;
+                            src_r = o_out;
+                        } else {
+                            src_r = zx;
+                        }
+                    } else {
+                        -- Narrow `lzcnt` (8/16-bit): `(x << (32 - w)) | (1 << (31 - w))` then `lzcnt_rr32`.
+                        let sh = if width_bits == 8u32 { 24i32 } else { 16i32 }
+                        let sentinel = if width_bits == 8u32 { 0x0080_0000i32 } else { 0x8000i32 }
+                        let s_in = self.try_copy_gpr(insts, l_r)!;
+                        let s_out = self.func.try_new_vreg(RegClass.gpr64)! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        var sf = MachInstFlags.empty();
+                        sf.is_two_addr = true;
+                        sf.defs_flags = true;
+                        let sid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.shl_ri8_w32.code(),
+                                [
+                                    MachOperand.def_reg(s_out, RegClass.gpr64),
+                                    MachOperand.tied_use(s_in, RegClass.gpr64, 0u8),
+                                    MachOperand.imm_i32(sh),
+                                ]
+                                    .as_slice(),
+                                .flags = sf,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(sid)!;
+                        let o_in = self.try_copy_gpr(insts, s_out)!;
+                        let o_out = self.func.try_new_vreg(RegClass.gpr64)! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        let oid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.or_ri32_w32.code(),
+                                [
+                                    MachOperand.def_reg(o_out, RegClass.gpr64),
+                                    MachOperand.tied_use(o_in, RegClass.gpr64, 0u8),
+                                    MachOperand.imm_i32(sentinel),
+                                ]
+                                    .as_slice(),
+                                .flags = sf,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(oid)!;
+                        src_r = o_out;
+                    }
+                }
+                var flags = MachInstFlags.empty();
+                flags.defs_flags = true;
+                let id = self
+                    .func
+                    .try_push_inst(
+                        op.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(src_r, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            },
+        }
+    }
+
+    fn try_lower_prefix_xor(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        lhs_v: FlowValId,
+        dst: VReg,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+        if self.features.pclmul.* {
+            let pid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.pclmul_prefix_xor.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(l_r, RegClass.gpr64)]
+                        .as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(pid)!;
+            return;
+        }
+        var cur = l_r;
+        let shifts = [1i32, 2i32, 4i32, 8i32, 16i32, 32i32];
+        for si in 0usize..6usize {
+            let sh_in = self.try_copy_gpr(insts, cur)!;
+            let sh_v = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var sf = MachInstFlags.empty();
+            sf.is_two_addr = true;
+            sf.defs_flags = true;
+            let sid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.shl_ri8.code(),
+                    [
+                        MachOperand.def_reg(sh_v, RegClass.gpr64),
+                        MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                        MachOperand.imm_i32(shifts[si].*),
+                    ]
+                        .as_slice(),
+                    .flags = sf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(sid)!;
+            let xr_in = self.try_copy_gpr(insts, cur)!;
+            let next_v = if si == 5usize {
+                dst
+            } else {
+                self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+            }
+            var xf = MachInstFlags.empty();
+            xf.is_two_addr = true;
+            xf.is_commutable = true;
+            xf.defs_flags = true;
+            let xid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.xor_rr64.code(),
+                    [
+                        MachOperand.def_reg(next_v, RegClass.gpr64),
+                        MachOperand.tied_use(xr_in, RegClass.gpr64, 0u8),
+                        MachOperand.use_reg(sh_v, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                    .flags = xf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(xid)!;
+            cur = next_v;
+        }
+    }
+
+    fn try_emit_mul_small_const(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        l_r: VReg,
+        imm: i32,
+        dst: VReg,
+        out_slot: usize,
+        is_w32: bool,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let shl_op = if is_w32 { X86MachOp.shl_ri8_w32 } else { X86MachOp.shl_ri8 }
+        let add_op = if is_w32 { X86MachOp.add_rr32 } else { X86MachOp.add_rr64 }
+        let sub_op = if is_w32 { X86MachOp.sub_rr32 } else { X86MachOp.sub_rr64 }
+        let pow2_sh = pow2_shift_i32(imm);
+        when {
+            imm == 0i32 => {
+                let id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_ri32.code(),
+                        [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            },
+            imm == 1i32 => {
+                if is_w32 {
+                    let id = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.mov_rr32.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(l_r, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                } else {
+                    var cf = MachInstFlags.empty();
+                    cf.is_copy = true;
+                    let id = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.mov_rr64.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(l_r, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                            .flags = cf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                }
+            },
+            imm == -1i32 and not is_w32 => {
+                let lt = self.try_copy_gpr(insts, l_r)!;
+                var nf = MachInstFlags.empty();
+                nf.is_two_addr = true;
+                nf.defs_flags = true;
+                let id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.neg_r64.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                        ]
+                            .as_slice(),
+                        .flags = nf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            },
+            imm == 2i32 or imm == 3i32 or imm == 5i32 or imm == 9i32 => {
+                let sc = imm match {
+                    2i32 => 1i32,
+                    3i32 => 2i32,
+                    5i32 => 4i32,
+                    _ => 8i32,
+                }
+                self.try_emit_lea_sib_op(insts, dst, l_r, l_r, sc, 0i32, is_w32)!;
+                if not is_w32 {
+                    self.node_sib_base.set(out_slot, l_r);
+                    self.node_sib_idx.set(out_slot, l_r);
+                    self.node_sib_scale.set(out_slot, sc.as(u8));
+                    self.node_sib_disp.set(out_slot, 0i32);
+                    if imm == 2i32 {
+                        self.node_scaled_src.set(out_slot, l_r);
+                        self.node_scaled_factor.set(out_slot, 2u8);
+                    }
+                }
+            },
+            pow2_sh.is_some() => {
+                let sh = pow2_sh.unwrap();
+                let lt = self.try_copy_gpr(insts, l_r)!;
+                var flags = MachInstFlags.empty();
+                flags.is_two_addr = true;
+                flags.defs_flags = true;
+                let ops =
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                        MachOperand.imm_i32(sh.as(i32)),
+                    ];
+                let id = self.func.try_push_inst(shl_op.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+                if not is_w32 and (imm == 4i32 or imm == 8i32) {
+                    self.node_scaled_src.set(out_slot, l_r);
+                    self.node_scaled_factor.set(out_slot, imm.as(u8));
+                }
+            },
+            -- 2-cycle non-destructive 2-LEA strength reduction: `t = x + x*s1; dst = b2 + t*s2`.
+            imm == 7i32
+                or imm == 11i32
+                or imm == 13i32
+                or imm == 15i32
+                or imm == 19i32
+                or imm == 21i32
+                or imm == 25i32
+                or imm == 27i32
+                or imm == 37i32
+                or imm == 45i32
+                or imm == 73i32
+                or imm == 81i32 => {
+                let (s1, s2, use_t_base) = imm match {
+                    7i32 => (2i32, 2i32, false),
+                    11i32 => (4i32, 2i32, false),
+                    13i32 => (2i32, 4i32, false),
+                    15i32 => (2i32, 4i32, true),
+                    19i32 => (8i32, 2i32, false),
+                    21i32 => (4i32, 4i32, false),
+                    25i32 => (4i32, 4i32, true),
+                    27i32 => (2i32, 8i32, true),
+                    37i32 => (8i32, 4i32, false),
+                    45i32 => (4i32, 8i32, true),
+                    73i32 => (8i32, 8i32, false),
+                    _ => (8i32, 8i32, true),
+                }
+                let t = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                self.try_emit_lea_sib_op(insts, t, l_r, l_r, s1, 0i32, is_w32)!;
+                let base2 = if use_t_base { t } else { l_r }
+                self.try_emit_lea_sib_op(insts, dst, base2, t, s2, 0i32, is_w32)!;
+            },
+            -- 2-cycle `LEA + SHL` for `(3|5|9) * (2|4|8)`.
+            imm == 6i32
+                or imm == 10i32
+                or imm == 12i32
+                or imm == 18i32
+                or imm == 20i32
+                or imm == 24i32
+                or imm == 36i32
+                or imm == 40i32
+                or imm == 72i32 => {
+                let (s1, sh) = imm match {
+                    6i32 => (2i32, 1i32),
+                    10i32 => (4i32, 1i32),
+                    12i32 => (2i32, 2i32),
+                    18i32 => (8i32, 1i32),
+                    20i32 => (4i32, 2i32),
+                    24i32 => (2i32, 3i32),
+                    36i32 => (8i32, 2i32),
+                    40i32 => (4i32, 3i32),
+                    _ => (8i32, 3i32),
+                }
+                let t = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                self.try_emit_lea_sib_op(insts, t, l_r, l_r, s1, 0i32, is_w32)!;
+                var sf = MachInstFlags.empty();
+                sf.is_two_addr = true;
+                sf.defs_flags = true;
+                let sid = self
+                    .func
+                    .try_push_inst(
+                        shl_op.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.tied_use(t, RegClass.gpr64, 0u8),
+                            MachOperand.imm_i32(sh),
+                        ]
+                            .as_slice(),
+                        .flags = sf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+            },
+            -- 2-cycle `SHL + ADD/SUB` for `2^k +/- 1` (`*17`, `*31`, `*33`, `*63`, `*65`).
+            imm == 17i32 or imm == 31i32 or imm == 33i32 or imm == 63i32 or imm == 65i32 => {
+                let (sh, is_sub) = imm match {
+                    17i32 => (4i32, false),
+                    31i32 => (5i32, true),
+                    33i32 => (5i32, false),
+                    63i32 => (6i32, true),
+                    _ => (6i32, false),
+                }
+                let lt = self.try_copy_gpr(insts, l_r)!;
+                let shifted = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                var sf = MachInstFlags.empty();
+                sf.is_two_addr = true;
+                sf.defs_flags = true;
+                let sid = self
+                    .func
+                    .try_push_inst(
+                        shl_op.code(),
+                        [
+                            MachOperand.def_reg(shifted, RegClass.gpr64),
+                            MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                            MachOperand.imm_i32(sh),
+                        ]
+                            .as_slice(),
+                        .flags = sf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+                var af = MachInstFlags.empty();
+                af.is_two_addr = true;
+                af.defs_flags = true;
+                af.is_commutable = not is_sub;
+                let aid = self
+                    .func
+                    .try_push_inst(
+                        (if is_sub { sub_op } else { add_op }).code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.tied_use(shifted, RegClass.gpr64, 0u8),
+                            MachOperand.use_reg(l_r, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = af,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(aid)!;
+            },
+            else => {
+                let mul_op = if is_w32 { X86MachOp.imul_rri32_w32 } else { X86MachOp.imul_rri32 }
+                var flags = MachInstFlags.empty();
+                flags.defs_flags = true;
+                let ops =
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(l_r, RegClass.gpr64),
+                        MachOperand.imm_i32(imm),
+                    ];
+                let id = self.func.try_push_inst(mul_op.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            },
+        }
+    }
+
+    fn try_lower_int_binary_imm(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        bin_op: FlowIntBinOp,
+        base_v: FlowValId,
+        l_r: VReg,
+        imm: i32,
+        dst: VReg,
+        out_slot: usize,
+        is_w32: bool,
+    ) -> ![AllocErr, X86CodegenErr] bool {
+        bin_op match {
+            .int_add or .int_sub or .bit_and or .bit_or or .bit_xor => {
+                let op = if is_w32 {
+                    bin_op match {
+                        .int_add => X86MachOp.add_ri32_w32,
+                        .int_sub => X86MachOp.sub_ri32_w32,
+                        .bit_and => X86MachOp.and_ri32_w32,
+                        .bit_or => X86MachOp.or_ri32_w32,
+                        _ => X86MachOp.xor_ri32_w32,
+                    }
+                } else {
+                    bin_op match {
+                        .int_add => X86MachOp.add_ri32,
+                        .int_sub => X86MachOp.sub_ri32,
+                        .bit_and => X86MachOp.and_ri32,
+                        .bit_or => X86MachOp.or_ri32,
+                        _ => X86MachOp.xor_ri32,
+                    }
+                }
+
+                -- Track `[base + disp]` / `[sb + si*sc + (sdisp + disp)]` addressing for `int_add`/`int_sub`
+                -- and emit single-cycle 3-operand `lea_sib` / `lea_disp` (or elide when all uses fold into SIB!).
+                if not is_w32 and (bin_op == .int_add or (bin_op == .int_sub and imm != i32.MIN)) {
+                    let delta = if bin_op == .int_add { imm } else { -imm }
+                    let base_slot = base_v.slot_index();
+                    let elide_addr = self.is_addr_only_fused(out_slot);
+                    if self.sib_base_of(base_v) is sb? do {
+                        if checked_add_disp(self.node_sib_disp.get(base_slot).unwrap(), delta) is nd? do {
+                            let si = self.node_sib_idx.get(base_slot).unwrap().unwrap();
+                            let sc = self.node_sib_scale.get(base_slot).unwrap();
+                            self.node_sib_base.set(out_slot, sb);
+                            self.node_sib_idx.set(out_slot, si);
+                            self.node_sib_scale.set(out_slot, sc);
+                            self.node_sib_disp.set(out_slot, nd);
+                            if not elide_addr {
+                                self.try_emit_lea_sib_op(insts, dst, sb, si, sc.as(i32), nd, false)!;
+                            }
+                            return true;
+                        }
+                    } else if self.ptr_field_base_of(base_v) is pb? do {
+                        if
+                            checked_add_disp(
+                                self.node_ptr_field_disp.get(base_slot).unwrap(),
+                                delta,
+                            ) is nd? do
+                        {
+                            self.node_ptr_field_base.set(out_slot, pb);
+                            self.node_ptr_field_disp.set(out_slot, nd);
+                            if not elide_addr {
+                                let lid = self
+                                    .func
+                                    .try_push_inst(
+                                        X86MachOp.lea_disp.code(),
+                                        [
+                                            MachOperand.def_reg(dst, RegClass.gpr64),
+                                            MachOperand.use_reg(pb, RegClass.gpr64),
+                                            MachOperand.imm_i32(nd),
+                                        ]
+                                            .as_slice(),
+                                    )! {
+                                    _ => return error X86CodegenErr.MachIrFailure,
+                                }
+                                insts.try_push(lid)!;
+                            }
+                            return true;
+                        }
+                    } else {
+                        self.node_ptr_field_base.set(out_slot, l_r);
+                        self.node_ptr_field_disp.set(out_slot, delta);
+                        if elide_addr {
+                            return true;
+                        }
+                    }
+                }
+                let lt = self.try_copy_gpr(insts, l_r)!;
+                var flags = MachInstFlags.empty();
+                flags.is_two_addr = true;
+                flags.defs_flags = true;
+                let ops =
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                        MachOperand.imm_i32(imm),
+                    ];
+                let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+                if is_w32 {
+                    self.node_is_zext32.set(out_slot, true);
+                } else if bin_op == .bit_and and imm >= 0i32 {
+                    self.node_is_zext32.set(out_slot, true);
+                    self.node_is_sext32.set(out_slot, true);
+                }
+                true
+            },
+            .int_mul => {
+                self.try_emit_mul_small_const(insts, l_r, imm, dst, out_slot, is_w32)!;
+                if is_w32 {
+                    self.node_is_zext32.set(out_slot, true);
+                }
+                true
+            },
+            .bit_shl or .bit_shr or .bit_sar or .bit_rotl or .bit_rotr => {
+                return false while imm < 0i32 or imm >= 64i32;
+                if bin_op == .bit_shl or bin_op == .bit_shr or bin_op == .bit_sar {
+                    if self.node_const_u64_of(base_v) is lc? do {
+                        let sh_u = imm.as(u32);
+                        let raw_folded = bin_op match {
+                            .bit_shl => lc.wrapping_shl(sh_u),
+                            .bit_shr => lc.wrapping_shr(sh_u),
+                            _ => lc'bitvec.as(i64).wrapping_shr(sh_u)'bitvec.as(u64),
+                        }
+                        let folded = if is_w32 {
+                            builtin.math.bit_and(raw_folded, 0xFFFF_FFFFu64)
+                        } else {
+                            raw_folded
+                        }
+                        self.try_emit_load_imm64_into(insts, dst, folded)!;
+                        self.try_record_node_const_val(out_slot, folded)!;
+                        return true;
+                    }
+                }
+                let narrow_sh = is_w32 and imm > 0i32 and imm < 32i32 and bin_op == .bit_shl;
+                let op = if narrow_sh {
+                    X86MachOp.shl_ri8_w32
+                } else {
+                    bin_op match {
+                        .bit_shl => X86MachOp.shl_ri8,
+                        .bit_shr => X86MachOp.shr_ri8,
+                        .bit_sar => X86MachOp.sar_ri8,
+                        .bit_rotl => X86MachOp.rol_ri8,
+                        _ => X86MachOp.ror_ri8,
+                    }
+                }
+                let lt = self.try_copy_gpr(insts, l_r)!;
+                var flags = MachInstFlags.empty();
+                flags.is_two_addr = true;
+                flags.defs_flags = true;
+                let ops =
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                        MachOperand.imm_i32(imm),
+                    ];
+                let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+                if narrow_sh {
+                    self.node_is_zext32.set(out_slot, true);
+                } else if bin_op == .bit_shl and (imm == 1i32 or imm == 2i32 or imm == 3i32) {
+                    self.node_scaled_src.set(out_slot, l_r);
+                    self.node_scaled_factor.set(out_slot, (1u32.wrapping_shl(imm.as(u32))).as(u8));
+                } else if bin_op == .bit_shr and imm >= 32i32 {
+                    self.node_is_zext32.set(out_slot, true);
+                    if imm >= 33i32 {
+                        self.node_is_sext32.set(out_slot, true);
+                    }
+                } else if bin_op == .bit_sar and imm >= 32i32 {
+                    self.node_is_sext32.set(out_slot, true);
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+
+    fn try_lower_int_binary(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let lhs_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let sub_op_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let bin_op? = FlowIntBinOp.from_code(sub_op_raw) else {
+            return error X86CodegenErr.UnsupportedFlowOp;
+        }
+        let feats = self.features.*;
+
+        -- Elide single-use `bit_shl(x, 32)` whose sole consumer is `bit_sar`/`bit_shr(_, 32..63)`.
+        if bin_op == .bit_shl and hot.flags.no_trap {
+            if graph.packet_val_in(pkt, 1usize) is sh_rhs? do {
+                if self.node_const_u64_of(sh_rhs) == 32u64 {
+                    self.try_ensure_node(out_slot)!;
+                    self.node_shl32_src.set(out_slot, lhs_v);
+                    if self.is_shl32_only_fused(out_slot) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        -- Elide `bit_shl(idx, 1|2|3)` / `int_mul(idx, 2|4|8)` whose ALL uses fold into SIB `base + idx*scale`!
+        if
+            hot.flags.no_trap
+                and not self.is_mask32_only_fused(out_slot)
+                and self.is_scaled_only_fused(out_slot)
+        {
+            if graph.packet_val_in(pkt, 1usize) is rhs_sc? do {
+                if bin_op == .bit_shl and self.node_const_u64_of(lhs_v).is_none() {
+                    if self.node_const_u64_of(rhs_sc) is sh? do {
+                        if sh == 1u64 or sh == 2u64 or sh == 3u64 {
+                            let idx_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+                            self.try_ensure_node(out_slot)!;
+                            self.node_scaled_src.set(out_slot, idx_r);
+                            self.node_scaled_factor.set(out_slot, (1u32.wrapping_shl(sh.as(u32))).as(u8));
+                            return;
+                        }
+                    }
+                } else if bin_op == .int_mul {
+                    let lc = self.node_const_u64_of(lhs_v);
+                    let rc = self.node_const_u64_of(rhs_sc);
+                    if rc is f? do {
+                        if lc.is_none() and (f == 2u64 or f == 4u64 or f == 8u64) {
+                            let idx_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+                            self.try_ensure_node(out_slot)!;
+                            self.node_scaled_src.set(out_slot, idx_r);
+                            self.node_scaled_factor.set(out_slot, f.as(u8));
+                            return;
+                        }
+                    } else if lc is f? do {
+                        if rc.is_none() and (f == 2u64 or f == 4u64 or f == 8u64) {
+                            let idx_r = self.try_get_val_vreg(rhs_sc, RegClass.gpr64)!;
+                            self.try_ensure_node(out_slot)!;
+                            self.node_scaled_src.set(out_slot, idx_r);
+                            self.node_scaled_factor.set(out_slot, f.as(u8));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        bin_op match {
+            .cmov_select => {
+                let then_v? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let else_v? = graph.packet_val_in(pkt, 2usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let t_r = self.try_get_val_vreg(then_v, RegClass.gpr64)!;
+                let e_r = self.try_get_val_vreg(else_v, RegClass.gpr64)!;
+                self.try_emit_cond_cmov(insts, lhs_v, dst, t_r, e_r)!;
+                return;
+            },
+            .bit_blsr or .bit_blsi or .bit_popcnt or .bit_tzcnt or .bit_lzcnt => {
+                let width_bits = graph.packet_aux(pkt, 2usize).unwrap_or(64u32);
+                self.try_lower_int_binary_unary_bit(insts, bin_op, lhs_v, width_bits, dst)!;
+                if bin_op == .bit_popcnt or bin_op == .bit_tzcnt or bin_op == .bit_lzcnt {
+                    self.node_is_sext32.set(out_slot, true);
+                    self.node_is_zext32.set(out_slot, true);
+                }
+                return;
+            },
+            .simd_prefix_xor => {
+                self.try_lower_prefix_xor(insts, lhs_v, dst)!;
+                return;
+            },
+            _ => {},
+        }
+
+        let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+
+        if bin_op == .bit_sar or bin_op == .bit_shr {
+            let fused =
+                self.try_lower_shl32_right_shift_fusion(insts, bin_op, lhs_v, rhs_v, dst, out_slot)!;
+            if fused {
+                return;
+            }
+        }
+        if bin_op == .bit_and {
+            let fused = self.try_lower_mask32_fusion(insts, lhs_v, rhs_v, dst, out_slot)!;
+            if fused {
+                return;
+            }
+        }
+        if bin_op == .int_mulhi_u32 or bin_op == .int_mulhi_s32 {
+            self.try_lower_mulhi32(insts, bin_op, lhs_v, rhs_v, dst, out_slot)!;
+            return;
+        }
+
+        let use_w32 = hot.flags.no_trap and self.is_mask32_only_fused(out_slot);
+        var base_v = lhs_v;
+        var rhs_imm = self.node_const_of(rhs_v);
+        if
+            rhs_imm.is_none()
+                and (bin_op == .int_add
+                    or bin_op == .int_mul
+                    or bin_op == .bit_and
+                    or bin_op == .bit_or
+                    or bin_op == .bit_xor)
+        {
+            if self.node_const_of(lhs_v) is limm? do {
+                base_v = rhs_v;
+                rhs_imm = limm;
+            }
+        }
+        if rhs_imm is imm? do {
+            -- Fold `sib + imm` / `ptr_field + imm` without touching an elided `base_v` VReg!
+            if not use_w32 and (bin_op == .int_add or (bin_op == .int_sub and imm != i32.MIN)) {
+                let delta = if bin_op == .int_add { imm } else { -imm }
+                let bslot = base_v.slot_index();
+                if self.sib_base_of(base_v) is sb? do {
+                    if checked_add_disp(self.node_sib_disp.get(bslot).unwrap(), delta) is nd? do {
+                        let si = self.node_sib_idx.get(bslot).unwrap().unwrap();
+                        let sc = self.node_sib_scale.get(bslot).unwrap();
+                        self.node_sib_base.set(out_slot, sb);
+                        self.node_sib_idx.set(out_slot, si);
+                        self.node_sib_scale.set(out_slot, sc);
+                        self.node_sib_disp.set(out_slot, nd);
+                        if not self.is_addr_only_fused(out_slot) {
+                            self.try_emit_lea_sib_op(insts, dst, sb, si, sc.as(i32), nd, false)!;
+                        }
+                        return;
+                    }
+                } else if self.ptr_field_base_of(base_v) is pb? do {
+                    if checked_add_disp(self.node_ptr_field_disp.get(bslot).unwrap(), delta) is nd? do {
+                        self.node_ptr_field_base.set(out_slot, pb);
+                        self.node_ptr_field_disp.set(out_slot, nd);
+                        if not self.is_addr_only_fused(out_slot) {
+                            let lid = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.lea_disp.code(),
+                                    [
+                                        MachOperand.def_reg(dst, RegClass.gpr64),
+                                        MachOperand.use_reg(pb, RegClass.gpr64),
+                                        MachOperand.imm_i32(nd),
+                                    ]
+                                        .as_slice(),
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(lid)!;
+                        }
+                        return;
+                    }
+                }
+            }
+            let base_is_elided_scaled =
+                bin_op == .int_add
+                    and not use_w32
+                    and not base_v.is_region_arg()
+                    and base_v.slot_index() < self.node_scaled_src.len()
+                    and self.node_scaled_src.get(base_v.slot_index()).unwrap().is_some();
+            if not base_is_elided_scaled {
+                let l_r_imm = self.try_get_val_vreg(base_v, RegClass.gpr64)!;
+                let folded =
+                    self
+                        .try_lower_int_binary_imm(
+                            insts,
+                            bin_op,
+                            base_v,
+                            l_r_imm,
+                            imm,
+                            dst,
+                            out_slot,
+                            use_w32,
+                        )!;
+                if folded {
+                    return;
+                }
+            }
+        }
+
+        -- Scaled-index `base + (idx * {2,4,8})` / `base + idx` BEFORE materializing any elided operand!
+        if bin_op == .int_add and not use_w32 {
+            let lslot = lhs_v.slot_index();
+            let rslot = rhs_v.slot_index();
+            let r_scaled =
+                not rhs_v.is_region_arg()
+                    and rslot < self.node_scaled_src.len()
+                    and self.node_scaled_src.get(rslot).unwrap().is_some();
+            let l_scaled =
+                not lhs_v.is_region_arg()
+                    and lslot < self.node_scaled_src.len()
+                    and self.node_scaled_src.get(lslot).unwrap().is_some();
+            if r_scaled or l_scaled {
+                let (base_fv, scaled_slot) = if r_scaled { (lhs_v, rslot) } else { (rhs_v, lslot) }
+                let idx_vr = self.node_scaled_src.get(scaled_slot).unwrap().unwrap();
+                let sc = self.node_scaled_factor.get(scaled_slot).unwrap();
+                let bslot = base_fv.slot_index();
+                let (sb, sdisp) = if self.ptr_field_base_of(base_fv) is pb? do {
+                    (pb, self.node_ptr_field_disp.get(bslot).unwrap())
+                } else {
+                    (self.try_get_val_vreg(base_fv, RegClass.gpr64)!, 0i32)
+                }
+                self.node_sib_base.set(out_slot, sb);
+                self.node_sib_idx.set(out_slot, idx_vr);
+                self.node_sib_scale.set(out_slot, sc);
+                self.node_sib_disp.set(out_slot, sdisp);
+                if not self.is_addr_only_fused(out_slot) {
+                    self.try_emit_lea_sib_op(insts, dst, sb, idx_vr, sc.as(i32), sdisp, false)!;
+                }
+                return;
+            }
+            if self.is_addr_only_fused(out_slot) {
+                if self.ptr_field_base_of(lhs_v) is pb? do {
+                    let r_r0 = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+                    self.node_sib_base.set(out_slot, pb);
+                    self.node_sib_idx.set(out_slot, r_r0);
+                    self.node_sib_scale.set(out_slot, 1u8);
+                    self.node_sib_disp.set(out_slot, self.node_ptr_field_disp.get(lslot).unwrap());
+                } else if self.ptr_field_base_of(rhs_v) is pb? do {
+                    let l_r0 = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+                    self.node_sib_base.set(out_slot, pb);
+                    self.node_sib_idx.set(out_slot, l_r0);
+                    self.node_sib_scale.set(out_slot, 1u8);
+                    self.node_sib_disp.set(out_slot, self.node_ptr_field_disp.get(rslot).unwrap());
+                } else {
+                    let l_r0 = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+                    let r_r0 = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+                    self.node_sib_base.set(out_slot, l_r0);
+                    self.node_sib_idx.set(out_slot, r_r0);
+                    self.node_sib_scale.set(out_slot, 1u8);
+                    self.node_sib_disp.set(out_slot, 0i32);
+                }
+                return;
+            }
+        }
+
+        let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+        let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+        bin_op match {
+            .bit_andn => {
+                if feats.bmi1 {
+                    var af = MachInstFlags.empty();
+                    af.defs_flags = true;
+                    let id = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.andn_rrr64.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(l_r, RegClass.gpr64),
+                                MachOperand.use_reg(r_r, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                            .flags = af,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                } else {
+                    let n_in = self.try_copy_gpr(insts, l_r)!;
+                    let inv = self.func.try_new_vreg(RegClass.gpr64)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    var nf = MachInstFlags.empty();
+                    nf.is_two_addr = true;
+                    let nid_i = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.not_r64.code(),
+                            [
+                                MachOperand.def_reg(inv, RegClass.gpr64),
+                                MachOperand.tied_use(n_in, RegClass.gpr64, 0u8),
+                            ]
+                                .as_slice(),
+                            .flags = nf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(nid_i)!;
+                    let a_in = self.try_copy_gpr(insts, inv)!;
+                    var af = MachInstFlags.empty();
+                    af.is_two_addr = true;
+                    af.is_commutable = true;
+                    af.defs_flags = true;
+                    let aid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.and_rr64.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.tied_use(a_in, RegClass.gpr64, 0u8),
+                                MachOperand.use_reg(r_r, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                            .flags = af,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(aid)!;
+                }
+            },
+            .int_mulhi_u or .int_mulhi_s => self.try_lower_mulhi64(insts, bin_op, l_r, r_r, dst)!,
+            .bit_bextr or .bit_pext or .bit_pdep => {
+                if (bin_op == .bit_pext or bin_op == .bit_pdep) and feats.bmi2 {
+                    let op = if bin_op == .bit_pext { X86MachOp.pext_rrr64 } else { X86MachOp.pdep_rrr64 }
+                    let id = self
+                        .func
+                        .try_push_inst(
+                            op.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(l_r, RegClass.gpr64),
+                                MachOperand.use_reg(r_r, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                } else {
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
+            },
+            .simd_byte_lut => self.try_lower_simd_byte_lut(insts, l_r, r_r, dst)!,
+            .bit_shl or .bit_shr or .bit_sar or .bit_rotl or .bit_rotr => {
+                if feats.bmi2 and (bin_op == .bit_shl or bin_op == .bit_shr or bin_op == .bit_sar) {
+                    let op = bin_op match {
+                        .bit_shl => X86MachOp.shlx_rrr64,
+                        .bit_shr => X86MachOp.shrx_rrr64,
+                        _ => X86MachOp.sarx_rrr64,
+                    }
+                    let ops =
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(l_r, RegClass.gpr64),
+                            MachOperand.use_reg(r_r, RegClass.gpr64),
+                        ];
+                    let id = self.func.try_push_inst(op.code(), ops.as_slice())! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                } else {
+                    let op = bin_op match {
+                        .bit_shl => X86MachOp.shl_cl64,
+                        .bit_shr => X86MachOp.shr_cl64,
+                        .bit_sar => X86MachOp.sar_cl64,
+                        .bit_rotl => X86MachOp.rol_cl64,
+                        _ => X86MachOp.ror_cl64,
+                    }
+                    let lt = self.try_copy_gpr(insts, l_r)!;
+                    let rt = self.try_copy_gpr(insts, r_r)!;
+                    var flags = MachInstFlags.empty();
+                    flags.is_two_addr = true;
+                    flags.defs_flags = true;
+                    let ops =
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                            MachOperand.fixed_use_reg(rt, RegClass.gpr64, PReg.gp(1u8).unwrap()),
+                        ];
+                    let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                }
+            },
+            .int_sdiv or .int_udiv or .int_srem or .int_urem => {
+                let is_rem = bin_op == .int_srem or bin_op == .int_urem;
+                let is_signed_div = bin_op == .int_sdiv or bin_op == .int_srem;
+                let op = bin_op match {
+                    .int_sdiv => X86MachOp.sdiv_rr64,
+                    .int_udiv => X86MachOp.udiv_rr64,
+                    .int_srem => X86MachOp.srem_rr64,
+                    _ => X86MachOp.urem_rr64,
+                }
+                let div_w = scalar_int_bit_width(hot.result_ty).unwrap_or(64u32);
+                let l_norm = when {
+                    div_w == 32u32 => self.try_get_or_emit_ext32(insts, lhs_v, l_r, is_signed_div)!,
+                    div_w == 8u32
+                        or div_w == 16u32 => self.try_norm_sub32_cmp_reg(insts, l_r, div_w, is_signed_div)!,
+                    else => l_r,
+                }
+                let r_norm = when {
+                    div_w == 32u32 => self.try_get_or_emit_ext32(insts, rhs_v, r_r, is_signed_div)!,
+                    div_w == 8u32
+                        or div_w == 16u32 => self.try_norm_sub32_cmp_reg(insts, r_r, div_w, is_signed_div)!,
+                    else => r_r,
+                }
+                let lt = self.try_copy_gpr(insts, l_norm)!;
+                let res_tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let dst_p = if is_rem { PReg.gp(2u8).unwrap() } else { PReg.gp(0u8).unwrap() }
+                let clob_p = if is_rem { PReg.gp(0u8).unwrap() } else { PReg.gp(2u8).unwrap() }
+                var flags = MachInstFlags.empty();
+                flags.has_side_effect = true;
+                flags.defs_flags = true;
+                let ops =
+                    [
+                        MachOperand.fixed_def_reg(res_tmp, RegClass.gpr64, dst_p),
+                        MachOperand.fixed_use_reg(lt, RegClass.gpr64, PReg.gp(0u8).unwrap()),
+                        MachOperand.use_reg(r_norm, RegClass.gpr64),
+                        MachOperand.clobber(clob_p, RegClass.gpr64),
+                    ];
+                let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+                var cf = MachInstFlags.empty();
+                cf.is_copy = true;
+                let cid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rr64.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(res_tmp, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = cf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(cid)!;
+            },
+            .int_add or .int_sub or .int_mul or .bit_and or .bit_or or .bit_xor => {
+                -- Unscaled materialized `base + idx`: record `[base + idx*1 + disp]` SIB metadata for downstream loads/stores.
+                if bin_op == .int_add and not use_w32 {
+                    let lslot = lhs_v.slot_index();
+                    let rslot = rhs_v.slot_index();
+                    if self.ptr_field_base_of(lhs_v) is pb? do {
+                        self.node_sib_base.set(out_slot, pb);
+                        self.node_sib_idx.set(out_slot, r_r);
+                        self.node_sib_scale.set(out_slot, 1u8);
+                        self.node_sib_disp.set(out_slot, self.node_ptr_field_disp.get(lslot).unwrap());
+                    } else if self.ptr_field_base_of(rhs_v) is pb? do {
+                        self.node_sib_base.set(out_slot, pb);
+                        self.node_sib_idx.set(out_slot, l_r);
+                        self.node_sib_scale.set(out_slot, 1u8);
+                        self.node_sib_disp.set(out_slot, self.node_ptr_field_disp.get(rslot).unwrap());
+                    } else {
+                        self.node_sib_base.set(out_slot, l_r);
+                        self.node_sib_idx.set(out_slot, r_r);
+                        self.node_sib_scale.set(out_slot, 1u8);
+                        self.node_sib_disp.set(out_slot, 0i32);
+                    }
+                }
+                let op = if use_w32 {
+                    bin_op match {
+                        .int_add => X86MachOp.add_rr32,
+                        .int_sub => X86MachOp.sub_rr32,
+                        .int_mul => X86MachOp.imul_rr32,
+                        .bit_and => X86MachOp.and_rr32,
+                        .bit_or => X86MachOp.or_rr32,
+                        _ => X86MachOp.xor_rr32,
+                    }
+                } else {
+                    bin_op match {
+                        .int_add => X86MachOp.add_rr64,
+                        .int_sub => X86MachOp.sub_rr64,
+                        .int_mul => X86MachOp.imul_rr64,
+                        .bit_and => X86MachOp.and_rr64,
+                        .bit_or => X86MachOp.or_rr64,
+                        _ => X86MachOp.xor_rr64,
+                    }
+                }
+                let lt = self.try_copy_gpr(insts, l_r)!;
+                var flags = MachInstFlags.empty();
+                flags.is_two_addr = true;
+                flags.defs_flags = true;
+                flags.is_commutable = bin_op != .int_sub;
+                let ops =
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                        MachOperand.use_reg(r_r, RegClass.gpr64),
+                    ];
+                let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+                if use_w32 {
+                    self.node_is_zext32.set(out_slot, true);
+                } else if bin_op == .bit_and and (self.is_zext32_val(lhs_v) or self.is_zext32_val(rhs_v)) {
+                    self.node_is_zext32.set(out_slot, true);
+                }
+            },
+            _ => return error X86CodegenErr.UnsupportedFlowOp,
+        }
+    }
+
+    fn try_lower_int_unary(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let sub_op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let s_r = self.try_get_val_vreg(src_v, RegClass.gpr64)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let feats = self.features.*;
+        sub_op match {
+            6u32 => {
+                if feats.bmi1 {
+                    var flags = MachInstFlags.empty();
+                    flags.defs_flags = true;
+                    let ops =
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(s_r, RegClass.gpr64),
+                        ];
+                    let id = self
+                        .func
+                        .try_push_inst(X86MachOp.blsr_rr64.code(), ops.as_slice(), .flags = flags)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                } else {
+                    let tmp_in = self.try_copy_gpr(insts, s_r)!;
+                    let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    var tf = MachInstFlags.empty();
+                    tf.is_two_addr = true;
+                    tf.defs_flags = true;
+                    let tid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.sub_ri32.code(),
+                            [
+                                MachOperand.def_reg(tmp, RegClass.gpr64),
+                                MachOperand.tied_use(tmp_in, RegClass.gpr64, 0u8),
+                                MachOperand.imm_i32(1i32),
+                            ]
+                                .as_slice(),
+                            .flags = tf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(tid)!;
+                    let a_in = self.try_copy_gpr(insts, s_r)!;
+                    var af = MachInstFlags.empty();
+                    af.is_two_addr = true;
+                    af.is_commutable = true;
+                    af.defs_flags = true;
+                    let aid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.and_rr64.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.tied_use(a_in, RegClass.gpr64, 0u8),
+                                MachOperand.use_reg(tmp, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                            .flags = af,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(aid)!;
+                }
+            },
+            2u32 or 3u32 or 4u32 => {
+                let supported = sub_op match {
+                    2u32 => feats.popcnt,
+                    3u32 => feats.lzcnt,
+                    _ => feats.bmi1,
+                }
+                if not supported {
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
+                let op = sub_op match {
+                    2u32 => X86MachOp.popcnt_rr64,
+                    3u32 => X86MachOp.lzcnt_rr64,
+                    _ => X86MachOp.tzcnt_rr64,
+                }
+                var flags = MachInstFlags.empty();
+                flags.defs_flags = true;
+                let ops =
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(s_r, RegClass.gpr64)];
+                let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+                self.node_is_sext32.set(out_slot, true);
+                self.node_is_zext32.set(out_slot, true);
+            },
+            1u32 or 5u32 => {
+                -- `not` and `bswap` do NOT modify RFLAGS on x86-64.
+                let op = if sub_op == 1u32 { X86MachOp.not_r64 } else { X86MachOp.bswap_r64 }
+                let st_v = self.try_copy_gpr(insts, s_r)!;
+                var flags = MachInstFlags.empty();
+                flags.is_two_addr = true;
+                let ops =
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(st_v, RegClass.gpr64, 0u8),
+                    ];
+                let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            },
+            _ => {
+                let st_v = self.try_copy_gpr(insts, s_r)!;
+                var flags = MachInstFlags.empty();
+                flags.is_two_addr = true;
+                flags.defs_flags = true;
+                let ops =
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(st_v, RegClass.gpr64, 0u8),
+                    ];
+                let id = self
+                    .func
+                    .try_push_inst(X86MachOp.neg_r64.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            },
+        }
+    }
+
+    fn try_lower_bool_logic(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let lhs_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let sub_op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        if (pkt.val_in.len_usize() == 1usize or sub_op == 0u32) and not lhs_v.is_region_arg() {
+            let lslot = lhs_v.slot_index();
+            if lslot < self.node_cmp_active.len() and self.node_cmp_active.get(lslot).unwrap() {
+                if self.node_cmp_lhs.get(lslot).unwrap() is cl? do {
+                    let raw_cc = self.node_cmp_cc.get(lslot).unwrap();
+                    let inv_cc = CondCode.from_u8(raw_cc).unwrap_or(CondCode.e).invert().raw_u8();
+                    self.try_ensure_node(out_slot)!;
+                    self.node_cmp_lhs.set(out_slot, cl);
+                    self.node_cmp_rhs.set(out_slot, self.node_cmp_rhs.get(lslot).unwrap());
+                    self.node_cmp_imm.set(out_slot, self.node_cmp_imm.get(lslot).unwrap());
+                    self.node_cmp_cc.set(out_slot, inv_cc);
+                    self.node_cmp_active.set(out_slot, true);
+                    self.node_cmp_is_w32.set(out_slot, self.node_cmp_is_w32.get(lslot).unwrap());
+                    if self.is_branch_only_cmp(out_slot) {
+                        return;
+                    }
+                }
+            }
+        }
+        let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+        let lt = self.try_copy_gpr(insts, l_r)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        var flags = MachInstFlags.empty();
+        flags.is_two_addr = true;
+        flags.defs_flags = true;
+        if pkt.val_in.len_usize() == 1usize or sub_op == 0u32 {
+            -- Logical `not b` -> `xor dst, 1`
+            let ops =
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                    MachOperand.imm_i32(1i32),
+                ];
+            let id = self.func.try_push_inst(X86MachOp.xor_ri32.code(), ops.as_slice(), .flags = flags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        } else {
+            let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+                return error X86CodegenErr.MalformedFlowGraph;
+            }
+            let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+            let op = if sub_op == 1u32 { X86MachOp.and_rr64 } else { X86MachOp.or_rr64 }
+            flags.is_commutable = true;
+            let ops =
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                    MachOperand.use_reg(r_r, RegClass.gpr64),
+                ];
+            let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        }
+    }
+
+    fn try_lower_scalar_conv(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let s_r = self.try_get_val_vreg(src_v, RegClass.gpr64)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let conv_kind = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        if hot.op == .scalar_conv and conv_kind == 1u32 {
+            var reused: ?VReg = null;
+            if self.is_sext32_val(src_v) {
+                reused = s_r;
+            } else {
+                reused = self.lookup_block_sext32(src_v);
+            }
+            if reused is sr? do {
+                var flags = MachInstFlags.empty();
+                flags.is_copy = true;
+                let ops =
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(sr, RegClass.gpr64)];
+                let id = self
+                    .func
+                    .try_push_inst(X86MachOp.mov_rr64.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            } else {
+                let ops =
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(s_r, RegClass.gpr64)];
+                let id = self.func.try_push_inst(X86MachOp.movsxd_rr.code(), ops.as_slice())! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+                self.try_record_block_sext32(src_v, dst)!;
+            }
+            self.node_is_sext32.set(out_slot, true);
+        } else {
+            var flags = MachInstFlags.empty();
+            flags.is_copy = true;
+            let ops = [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(s_r, RegClass.gpr64)];
+            let id = self.func.try_push_inst(X86MachOp.mov_rr64.code(), ops.as_slice(), .flags = flags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            if self.is_sext32_val(src_v) {
+                self.node_is_sext32.set(out_slot, true);
+            }
+            if self.is_zext32_val(src_v) {
+                self.node_is_zext32.set(out_slot, true);
+            }
+        }
+    }
+
+    fn try_lower_bit_extract(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- `#212` §3 exact zero-poison BitVec extraction:
+        -- `bit_index`: `val_in.len >= 2` -> `(word >> val_in[1]) & 1`; `val_in.len == 1` -> `(word >> aux[0]) & 1`.
+        -- `bit_window`: `val_in.len >= 3` -> runtime `[lo=val_in[1], hi=val_in[2])`; `val_in.len == 2` -> runtime `lo`, const `w=aux[0]`; `val_in.len == 1` -> const `[aux[0], aux[1])`.
+        -- `bit_slice`: `[aux[0], aux[1])` half-open (or BMI2 `pext` if `val_in.len >= 2`).
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let s_r = self.try_get_val_vreg(src_v, RegClass.gpr64)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let feats = self.features.*;
+        if hot.op == .bit_index and pkt.val_in.len_usize() >= 2usize {
+            let idx_v = graph.packet_val_in(pkt, 1usize).unwrap();
+            let idx_r = self.try_get_val_vreg(idx_v, RegClass.gpr64)!;
+            let shifted = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            if feats.bmi2 {
+                let sid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shrx_rrr64.code(),
+                        [
+                            MachOperand.def_reg(shifted, RegClass.gpr64),
+                            MachOperand.use_reg(s_r, RegClass.gpr64),
+                            MachOperand.use_reg(idx_r, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+            } else {
+                let lt = self.try_copy_gpr(insts, s_r)!;
+                let rt = self.try_copy_gpr(insts, idx_r)!;
+                var sf = MachInstFlags.empty();
+                sf.is_two_addr = true;
+                sf.defs_flags = true;
+                let sid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shr_cl64.code(),
+                        [
+                            MachOperand.def_reg(shifted, RegClass.gpr64),
+                            MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                            MachOperand.fixed_use_reg(rt, RegClass.gpr64, PReg.gp(1u8).unwrap()),
+                        ]
+                            .as_slice(),
+                        .flags = sf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+            }
+            let sh_in = self.try_copy_gpr(insts, shifted)!;
+            var af = MachInstFlags.empty();
+            af.is_two_addr = true;
+            af.defs_flags = true;
+            let aid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.and_ri32.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                        MachOperand.imm_i32(1i32),
+                    ]
+                        .as_slice(),
+                    .flags = af,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(aid)!;
+            return;
+        }
+        if hot.op == .bit_window and pkt.val_in.len_usize() >= 3usize {
+            -- Runtime `[lo, hi)`: branchless `(word >> lo) & mask(hi - lo)` with `w==0 => 0`, `w>=64 => u64.MAX`.
+            let lo_r = self.try_get_val_vreg(graph.packet_val_in(pkt, 1usize).unwrap(), RegClass.gpr64)!;
+            let hi_r = self.try_get_val_vreg(graph.packet_val_in(pkt, 2usize).unwrap(), RegClass.gpr64)!;
+            let shifted = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            if feats.bmi2 {
+                let sid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shrx_rrr64.code(),
+                        [
+                            MachOperand.def_reg(shifted, RegClass.gpr64),
+                            MachOperand.use_reg(s_r, RegClass.gpr64),
+                            MachOperand.use_reg(lo_r, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+            } else {
+                let lt = self.try_copy_gpr(insts, s_r)!;
+                let rt = self.try_copy_gpr(insts, lo_r)!;
+                var sf = MachInstFlags.empty();
+                sf.is_two_addr = true;
+                sf.defs_flags = true;
+                let sid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shr_cl64.code(),
+                        [
+                            MachOperand.def_reg(shifted, RegClass.gpr64),
+                            MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                            MachOperand.fixed_use_reg(rt, RegClass.gpr64, PReg.gp(1u8).unwrap()),
+                        ]
+                            .as_slice(),
+                        .flags = sf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+            }
+
+            -- `w = hi - lo`, `inv_w = 64 - w`, `mask = (~0u64) >> inv_w`
+            let hi_c = self.try_copy_gpr(insts, hi_r)!;
+            let w_r = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var subf = MachInstFlags.empty();
+            subf.is_two_addr = true;
+            subf.defs_flags = true;
+            let wid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.sub_rr64.code(),
+                    [
+                        MachOperand.def_reg(w_r, RegClass.gpr64),
+                        MachOperand.tied_use(hi_c, RegClass.gpr64, 0u8),
+                        MachOperand.use_reg(lo_r, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                    .flags = subf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(wid)!;
+            let c64 = self.try_emit_load_imm64(insts, 64u64)!;
+            let inv_w = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let iwid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.sub_rr64.code(),
+                    [
+                        MachOperand.def_reg(inv_w, RegClass.gpr64),
+                        MachOperand.tied_use(c64, RegClass.gpr64, 0u8),
+                        MachOperand.use_reg(w_r, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                    .flags = subf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(iwid)!;
+            let all_ones = self.try_emit_load_imm64(insts, 0xFFFF_FFFF_FFFF_FFFFu64)!;
+            let zero_r = self.try_emit_load_imm64(insts, 0u64)!;
+            let m0 = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            if feats.bmi2 {
+                let m0id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shrx_rrr64.code(),
+                        [
+                            MachOperand.def_reg(m0, RegClass.gpr64),
+                            MachOperand.use_reg(all_ones, RegClass.gpr64),
+                            MachOperand.use_reg(inv_w, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(m0id)!;
+            } else {
+                let a1c = self.try_copy_gpr(insts, all_ones)!;
+                let iwc = self.try_copy_gpr(insts, inv_w)!;
+                let m0id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shr_cl64.code(),
+                        [
+                            MachOperand.def_reg(m0, RegClass.gpr64),
+                            MachOperand.tied_use(a1c, RegClass.gpr64, 0u8),
+                            MachOperand.fixed_use_reg(iwc, RegClass.gpr64, PReg.gp(1u8).unwrap()),
+                        ]
+                            .as_slice(),
+                        .flags = subf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(m0id)!;
+            }
+
+            -- Guard `w >= 64` -> `all_ones` (`cmp w_r, 64; cmovae m1, all_ones`)
+            var cmpf = MachInstFlags.empty();
+            cmpf.is_macro_fusible = true;
+            cmpf.defs_flags = true;
+            let cm1 = self
+                .func
+                .try_push_inst(
+                    X86MachOp.cmp_ri32.code(),
+                    [MachOperand.use_reg(w_r, RegClass.gpr64), MachOperand.imm_i32(64i32)].as_slice(),
+                    .flags = cmpf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let m0_c = self.try_copy_gpr(insts, m0)!;
+            let m1 = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var cvf = MachInstFlags.empty();
+            cvf.is_two_addr = true;
+            cvf.uses_flags = true;
+            let c1 = self
+                .func
+                .try_push_inst(
+                    X86MachOp.cmovcc_rr64.code(),
+                    [
+                        MachOperand.def_reg(m1, RegClass.gpr64),
+                        MachOperand.tied_use(m0_c, RegClass.gpr64, 0u8),
+                        MachOperand.use_reg(all_ones, RegClass.gpr64),
+                        MachOperand.imm_i32(CondCode.ae.raw_u8().as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = cvf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(cm1)!;
+            insts.try_push(c1)!;
+
+            -- Guard `hi <= lo` (`w == 0`) -> `0` (`cmp hi_r, lo_r; cmovbe m2, zero_r`)
+            let cm2 = self
+                .func
+                .try_push_inst(
+                    X86MachOp.cmp_rr64.code(),
+                    [MachOperand.use_reg(hi_r, RegClass.gpr64), MachOperand.use_reg(lo_r, RegClass.gpr64)]
+                        .as_slice(),
+                    .flags = cmpf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let m1_c = self.try_copy_gpr(insts, m1)!;
+            let m2 = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let c2 = self
+                .func
+                .try_push_inst(
+                    X86MachOp.cmovcc_rr64.code(),
+                    [
+                        MachOperand.def_reg(m2, RegClass.gpr64),
+                        MachOperand.tied_use(m1_c, RegClass.gpr64, 0u8),
+                        MachOperand.use_reg(zero_r, RegClass.gpr64),
+                        MachOperand.imm_i32(CondCode.be.raw_u8().as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = cvf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(cm2)!;
+            insts.try_push(c2)!;
+            let sh_in = self.try_copy_gpr(insts, shifted)!;
+            var af = MachInstFlags.empty();
+            af.is_two_addr = true;
+            af.is_commutable = true;
+            af.defs_flags = true;
+            let aid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.and_rr64.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                        MachOperand.use_reg(m2, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                    .flags = af,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(aid)!;
+            return;
+        }
+        if hot.op == .bit_window and pkt.val_in.len_usize() == 2usize {
+            let lo_r = self.try_get_val_vreg(graph.packet_val_in(pkt, 1usize).unwrap(), RegClass.gpr64)!;
+            let width_bits = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
+            if width_bits == 0u32 {
+                let zid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_ri32.code(),
+                        [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(zid)!;
+                return;
+            }
+            let shifted = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            if feats.bmi2 {
+                let sid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shrx_rrr64.code(),
+                        [
+                            MachOperand.def_reg(shifted, RegClass.gpr64),
+                            MachOperand.use_reg(s_r, RegClass.gpr64),
+                            MachOperand.use_reg(lo_r, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+            } else {
+                let lt = self.try_copy_gpr(insts, s_r)!;
+                let rt = self.try_copy_gpr(insts, lo_r)!;
+                var sf = MachInstFlags.empty();
+                sf.is_two_addr = true;
+                sf.defs_flags = true;
+                let sid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shr_cl64.code(),
+                        [
+                            MachOperand.def_reg(shifted, RegClass.gpr64),
+                            MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
+                            MachOperand.fixed_use_reg(rt, RegClass.gpr64, PReg.gp(1u8).unwrap()),
+                        ]
+                            .as_slice(),
+                        .flags = sf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+            }
+            if width_bits < 64u32 {
+                let mv = self.try_emit_load_imm64(insts, 1u64.wrapping_shl(width_bits) - 1u64)!;
+                let sh_in = self.try_copy_gpr(insts, shifted)!;
+                var af = MachInstFlags.empty();
+                af.is_two_addr = true;
+                af.is_commutable = true;
+                af.defs_flags = true;
+                let aid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.and_rr64.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                            MachOperand.use_reg(mv, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = af,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(aid)!;
+            } else {
+                var cf = MachInstFlags.empty();
+                cf.is_copy = true;
+                let cid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rr64.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(shifted, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = cf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(cid)!;
+            }
+            return;
+        }
+        let shift_bits = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let width_bits = if hot.op == .bit_index {
+            1u32
+        } else {
+            let end_bits = graph.packet_aux(pkt, 1usize).unwrap_or(shift_bits + 8u32);
+            if end_bits > shift_bits { end_bits - shift_bits } else { 0u32 }
+        }
+        if pkt.val_in.len_usize() >= 2usize and feats.bmi2 and hot.op == .bit_slice {
+            let mask_v = graph.packet_val_in(pkt, 1usize).unwrap();
+            let m_r = self.try_get_val_vreg(mask_v, RegClass.gpr64)!;
+            let ops =
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(s_r, RegClass.gpr64),
+                    MachOperand.use_reg(m_r, RegClass.gpr64),
+                ];
+            let id = self.func.try_push_inst(X86MachOp.pext_rrr64.code(), ops.as_slice())! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        } else {
+            var shifted_r = s_r;
+            if shift_bits > 0u32 and shift_bits < 64u32 {
+                let st_in = self.try_copy_gpr(insts, s_r)!;
+                let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                var sflags = MachInstFlags.empty();
+                sflags.is_two_addr = true;
+                sflags.defs_flags = true;
+                let s_ops =
+                    [
+                        MachOperand.def_reg(tmp, RegClass.gpr64),
+                        MachOperand.tied_use(st_in, RegClass.gpr64, 0u8),
+                        MachOperand.imm_i32(shift_bits.as(i32)),
+                    ];
+                let sid = self
+                    .func
+                    .try_push_inst(X86MachOp.shr_ri8.code(), s_ops.as_slice(), .flags = sflags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+                shifted_r = tmp;
+            }
+            if width_bits == 0u32 {
+                let z_ops = [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(0i32)];
+                let zid = self.func.try_push_inst(X86MachOp.mov_ri32.code(), z_ops.as_slice())! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(zid)!;
+            } else if width_bits <= 31u32 {
+                let sh_in = self.try_copy_gpr(insts, shifted_r)!;
+                let mask_i32 = (1u64.wrapping_shl(width_bits) - 1u64).as(i32);
+                var aflags = MachInstFlags.empty();
+                aflags.is_two_addr = true;
+                aflags.defs_flags = true;
+                let a_ops =
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                        MachOperand.imm_i32(mask_i32),
+                    ];
+                let aid = self
+                    .func
+                    .try_push_inst(X86MachOp.and_ri32.code(), a_ops.as_slice(), .flags = aflags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(aid)!;
+                self.node_is_zext32.set(out_slot, true);
+                self.node_is_sext32.set(out_slot, true);
+            } else if width_bits == 32u32 {
+                let mid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rr32.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(shifted_r, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(mid)!;
+                self.node_is_zext32.set(out_slot, true);
+            } else if width_bits >= 33u32 and width_bits <= 63u32 {
+                -- 31..63-bit mask via 64-bit immediate pool so upper bits are strictly zeroed.
+                let mask64 = 1u64.wrapping_shl(width_bits) - 1u64;
+                let pool_idx = self.func.imm64_pool.len().as(u32);
+                self.func.imm64_pool.try_push(mask64)!;
+                let mask_v = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let m_ops =
+                    [
+                        MachOperand.def_reg(mask_v, RegClass.gpr64),
+                        MachOperand {
+                            role: .imm64_idx,
+                            reg_class: .gpr64,
+                            aux_u8: 0u8,
+                            flags: 0u8,
+                            payload: pool_idx,
+                        },
+                    ];
+                let mid = self.func.try_push_inst(X86MachOp.mov_ri64.code(), m_ops.as_slice())! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(mid)!;
+                let sh_in = self.try_copy_gpr(insts, shifted_r)!;
+                var aflags = MachInstFlags.empty();
+                aflags.is_two_addr = true;
+                aflags.is_commutable = true;
+                aflags.defs_flags = true;
+                let a_ops =
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                        MachOperand.use_reg(mask_v, RegClass.gpr64),
+                    ];
+                let aid = self
+                    .func
+                    .try_push_inst(X86MachOp.and_rr64.code(), a_ops.as_slice(), .flags = aflags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(aid)!;
+            } else {
+                var cflags = MachInstFlags.empty();
+                cflags.is_copy = true;
+                let c_ops =
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(shifted_r, RegClass.gpr64),
+                    ];
+                let cid = self
+                    .func
+                    .try_push_inst(X86MachOp.mov_rr64.code(), c_ops.as_slice(), .flags = cflags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(cid)!;
+            }
+        }
+    }
+
+    fn try_lower_bit_concat(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- MSB-first Flurry `a ++ b` (`iir/src/views.fl:721`): val_in[0] = hi, val_in[1] = lo!
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let hi_v? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let lo_v? = graph.packet_val_in(pkt, 1usize) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let lo_bits = graph.packet_aux(pkt, 0usize).unwrap_or(8u32).min(63u32);
+        let hi_r = self.try_get_val_vreg(hi_v, RegClass.gpr64)!;
+        let lo_r = self.try_get_val_vreg(lo_v, RegClass.gpr64)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let hi_in = self.try_copy_gpr(insts, hi_r)!;
+        let hi_sh = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var sflags = MachInstFlags.empty();
+        sflags.is_two_addr = true;
+        sflags.defs_flags = true;
+        let s_ops =
+            [
+                MachOperand.def_reg(hi_sh, RegClass.gpr64),
+                MachOperand.tied_use(hi_in, RegClass.gpr64, 0u8),
+                MachOperand.imm_i32(lo_bits.as(i32)),
+            ];
+        let sid = self.func.try_push_inst(X86MachOp.shl_ri8.code(), s_ops.as_slice(), .flags = sflags)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(sid)!;
+        let o_in = self.try_copy_gpr(insts, hi_sh)!;
+        var oflags = MachInstFlags.empty();
+        oflags.is_two_addr = true;
+        oflags.is_commutable = true;
+        oflags.defs_flags = true;
+        let o_ops =
+            [
+                MachOperand.def_reg(dst, RegClass.gpr64),
+                MachOperand.tied_use(o_in, RegClass.gpr64, 0u8),
+                MachOperand.use_reg(lo_r, RegClass.gpr64),
+            ];
+        let oid = self.func.try_push_inst(X86MachOp.or_rr64.code(), o_ops.as_slice(), .flags = oflags)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(oid)!;
+    }
+
+    fn try_lower_bit_update(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- Update bitfield: `aux = [start, width]` -> `(base & ~field_mask) | ((ins & low_mask) << start)`.
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let base_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let ins_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let base_r = self.try_get_val_vreg(base_v, RegClass.gpr64)!;
+        let ins_r = self.try_get_val_vreg(ins_v, RegClass.gpr64)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let start_bits = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).min(63u32);
+        let width_bits =
+            graph.packet_aux(pkt, 1usize).unwrap_or(64u32 - start_bits).min(64u32 - start_bits);
+        if width_bits == 0u32 {
+            var cflags = MachInstFlags.empty();
+            cflags.is_copy = true;
+            let cid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rr64.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(base_r, RegClass.gpr64)]
+                        .as_slice(),
+                    .flags = cflags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(cid)!;
+        } else if width_bits >= 64u32 {
+            var cflags = MachInstFlags.empty();
+            cflags.is_copy = true;
+            let cid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rr64.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(ins_r, RegClass.gpr64)]
+                        .as_slice(),
+                    .flags = cflags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(cid)!;
+        } else {
+            let low_mask = 1u64.wrapping_shl(width_bits) - 1u64;
+            let field_mask = low_mask.wrapping_shl(start_bits);
+            let feats = self.features.*;
+
+            let fm_v = self.try_emit_load_imm64(insts, field_mask)!;
+            let cleared = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            if feats.bmi1 {
+                var anflags = MachInstFlags.empty();
+                anflags.defs_flags = true;
+                let anid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.andn_rrr64.code(),
+                        [
+                            MachOperand.def_reg(cleared, RegClass.gpr64),
+                            MachOperand.use_reg(fm_v, RegClass.gpr64),
+                            MachOperand.use_reg(base_r, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = anflags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(anid)!;
+            } else {
+                let inv_in = self.try_copy_gpr(insts, fm_v)!;
+                let inv_v = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                var nflags = MachInstFlags.empty();
+                nflags.is_two_addr = true;
+                let nid_i = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.not_r64.code(),
+                        [
+                            MachOperand.def_reg(inv_v, RegClass.gpr64),
+                            MachOperand.tied_use(inv_in, RegClass.gpr64, 0u8),
+                        ]
+                            .as_slice(),
+                        .flags = nflags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(nid_i)!;
+                let b_in = self.try_copy_gpr(insts, base_r)!;
+                var aflags = MachInstFlags.empty();
+                aflags.is_two_addr = true;
+                aflags.is_commutable = true;
+                aflags.defs_flags = true;
+                let aid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.and_rr64.code(),
+                        [
+                            MachOperand.def_reg(cleared, RegClass.gpr64),
+                            MachOperand.tied_use(b_in, RegClass.gpr64, 0u8),
+                            MachOperand.use_reg(inv_v, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = aflags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(aid)!;
+            }
+
+            -- Mask `ins` to `width_bits` and shift left by `start_bits`.
+            let lm_v = self.try_emit_load_imm64(insts, low_mask)!;
+            let ins_in = self.try_copy_gpr(insts, ins_r)!;
+            let ins_masked = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var imflags = MachInstFlags.empty();
+            imflags.is_two_addr = true;
+            imflags.is_commutable = true;
+            imflags.defs_flags = true;
+            let imid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.and_rr64.code(),
+                    [
+                        MachOperand.def_reg(ins_masked, RegClass.gpr64),
+                        MachOperand.tied_use(ins_in, RegClass.gpr64, 0u8),
+                        MachOperand.use_reg(lm_v, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                    .flags = imflags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(imid)!;
+            var ins_placed = ins_masked;
+            if start_bits > 0u32 {
+                let sh_in = self.try_copy_gpr(insts, ins_masked)!;
+                let ins_sh = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                var sflags = MachInstFlags.empty();
+                sflags.is_two_addr = true;
+                sflags.defs_flags = true;
+                let sid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shl_ri8.code(),
+                        [
+                            MachOperand.def_reg(ins_sh, RegClass.gpr64),
+                            MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                            MachOperand.imm_i32(start_bits.as(i32)),
+                        ]
+                            .as_slice(),
+                        .flags = sflags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+                ins_placed = ins_sh;
+            }
+
+            let o_in = self.try_copy_gpr(insts, cleared)!;
+            var oflags = MachInstFlags.empty();
+            oflags.is_two_addr = true;
+            oflags.is_commutable = true;
+            oflags.defs_flags = true;
+            let oid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.or_rr64.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(o_in, RegClass.gpr64, 0u8),
+                        MachOperand.use_reg(ins_placed, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                    .flags = oflags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(oid)!;
+        }
+    }
+
+    fn try_norm_sub32_cmp_reg(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        raw_r: VReg,
+        cmp_bits: u32,
+        is_signed: bool,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        if not is_signed {
+            let zop = if cmp_bits == 8u32 { X86MachOp.movzx_r64_r8 } else { X86MachOp.movzx_r64_r16 }
+            let dst = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let zid = self
+                .func
+                .try_push_inst(
+                    zop.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(raw_r, RegClass.gpr64)]
+                        .as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(zid)!;
+            return dst;
+        }
+        let sh = (64u32 - cmp_bits).as(i32);
+        let c0 = self.try_copy_gpr(insts, raw_r)!;
+        let shifted = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var sf = MachInstFlags.empty();
+        sf.is_two_addr = true;
+        sf.defs_flags = true;
+        let sid1 = self
+            .func
+            .try_push_inst(
+                X86MachOp.shl_ri8.code(),
+                [
+                    MachOperand.def_reg(shifted, RegClass.gpr64),
+                    MachOperand.tied_use(c0, RegClass.gpr64, 0u8),
+                    MachOperand.imm_i32(sh),
+                ]
+                    .as_slice(),
+                .flags = sf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let dst = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let sid2 = self
+            .func
+            .try_push_inst(
+                X86MachOp.sar_ri8.code(),
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.tied_use(shifted, RegClass.gpr64, 0u8),
+                    MachOperand.imm_i32(sh),
+                ]
+                    .as_slice(),
+                .flags = sf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(sid1)!;
+        insts.try_push(sid2)!;
+        dst
+    }
+
+    fn try_lower_scalar_cmp(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let raw_lhs_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let raw_rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let cmp_kind =
+            graph.packet_aux(pkt, 0usize).and_then(|c| FlowCmpKind.from_code(c)).unwrap_or(FlowCmpKind.eq);
+
+        -- Canonicalize `0 == x` / `0 != x` -> `x == 0` / `x != 0` so `test_rr{32,64} + jz/jnz` fuses!
+        let swap_zero_lhs =
+            (cmp_kind == .eq or cmp_kind == .ne)
+                and self.node_const_u64_of(raw_lhs_v) == 0u64
+                and self.node_const_u64_of(raw_rhs_v).is_none();
+        let lhs_v = if swap_zero_lhs { raw_rhs_v } else { raw_lhs_v }
+        let rhs_v = if swap_zero_lhs { raw_lhs_v } else { raw_rhs_v }
+        let cc_raw = cmp_kind.code();
+        let cmp_bits =
+            self
+                .infer_flow_val_bit_width(graph, lhs_v)
+                .or_else(|| self.infer_flow_val_bit_width(graph, rhs_v))
+                .unwrap_or(64u32);
+        let is_sub32 = cmp_bits == 8u32 or cmp_bits == 16u32;
+        let is_eq_ne_zext32_zero =
+            (cmp_kind == .eq or cmp_kind == .ne)
+                and self.node_const_u64_of(rhs_v) == 0u64
+                and self.is_zext32_val(lhs_v);
+        let is_w32 = cmp_bits == 32u32 or is_sub32 or is_eq_ne_zext32_zero;
+        let is_signed_cmp = cmp_kind == .slt or cmp_kind == .sge or cmp_kind == .sle or cmp_kind == .sgt;
+
+        let l_raw = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+        let l_r = if is_sub32 {
+            self.try_norm_sub32_cmp_reg(insts, l_raw, cmp_bits, is_signed_cmp)!
+        } else {
+            l_raw
+        }
+        self.try_ensure_node(out_slot)!;
+        self.node_cmp_lhs.set(out_slot, l_r);
+        self.node_cmp_cc.set(out_slot, cc_raw.as(u8));
+        self.node_cmp_active.set(out_slot, true);
+        self.node_cmp_is_w32.set(out_slot, is_w32);
+        let branch_only = self.is_branch_only_cmp(out_slot);
+
+        let rhs_imm_opt: ?i32 = if is_sub32 {
+            if self.node_const_u64_of(rhs_v) is raw_c? do {
+                let mask = if cmp_bits == 8u32 { 0xFFu64 } else { 0xFFFFu64 }
+                let low = builtin.math.bit_and(raw_c, mask);
+                if is_signed_cmp {
+                    if cmp_bits == 8u32 {
+                        low.as(u8)'bitvec.as(i8).as(i32)
+                    } else {
+                        low.as(u16)'bitvec.as(i16).as(i32)
+                    }
+                } else {
+                    low.as(i32)
+                }
+            } else {
+                null
+            }
+        } else if is_w32 {
+            if self.node_const_of(rhs_v) is imm? do {
+                imm
+            } else if self.node_const_u64_of(rhs_v) is raw_c? do {
+                if raw_c <= 0xFFFF_FFFFu64 { raw_c'bitvec[0..32].as(i32) } else { null }
+            } else {
+                null
+            }
+        } else {
+            self.node_const_of(rhs_v)
+        }
+        let cmp_imm_op = if is_w32 { X86MachOp.cmp_ri32_w32 } else { X86MachOp.cmp_ri32 }
+        let cmp_rr_op = if is_w32 { X86MachOp.cmp_rr32 } else { X86MachOp.cmp_rr64 }
+
+        if rhs_imm_opt is imm? do {
+            self.node_cmp_imm.set(out_slot, imm);
+            self.node_cmp_rhs.set(out_slot, null);
+            if not branch_only {
+                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                var cmp_flags = MachInstFlags.empty();
+                cmp_flags.is_macro_fusible = true;
+                cmp_flags.defs_flags = true;
+                let cmp_ops = [MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.imm_i32(imm)];
+                let cmp_id = self
+                    .func
+                    .try_push_inst(cmp_imm_op.code(), cmp_ops.as_slice(), .flags = cmp_flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                var set_flags = MachInstFlags.empty();
+                set_flags.uses_flags = true;
+                let set_ops =
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(cc_raw'bitvec.as(i32))];
+                let set_id = self
+                    .func
+                    .try_push_inst(X86MachOp.setcc_r8.code(), set_ops.as_slice(), .flags = set_flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(cmp_id)!;
+                insts.try_push(set_id)!;
+            }
+        } else {
+            let r_raw = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+            let r_r = if is_sub32 {
+                self.try_norm_sub32_cmp_reg(insts, r_raw, cmp_bits, is_signed_cmp)!
+            } else {
+                r_raw
+            }
+            self.node_cmp_rhs.set(out_slot, r_r);
+            self.node_cmp_imm.set(out_slot, null);
+            if not branch_only {
+                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                var cmp_flags = MachInstFlags.empty();
+                cmp_flags.is_macro_fusible = true;
+                cmp_flags.defs_flags = true;
+                let cmp_ops =
+                    [MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.use_reg(r_r, RegClass.gpr64)];
+                let cmp_id = self
+                    .func
+                    .try_push_inst(cmp_rr_op.code(), cmp_ops.as_slice(), .flags = cmp_flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                var set_flags = MachInstFlags.empty();
+                set_flags.uses_flags = true;
+                let set_ops =
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(cc_raw'bitvec.as(i32))];
+                let set_id = self
+                    .func
+                    .try_push_inst(X86MachOp.setcc_r8.code(), set_ops.as_slice(), .flags = set_flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(cmp_id)!;
+                insts.try_push(set_id)!;
+            }
+        }
+    }
+}

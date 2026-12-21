@@ -602,15 +602,22 @@ pub struct ReachabilityEdge {
 
 impl ReachabilityEdge {
     pub(crate) fn from_guarantee(g: SignatureGuarantee<'_>) -> Option<Self> {
-        let (param_slot, field_index) = match g {
-            SignatureGuarantee::Reach(slot, path) => (slot, Projection::fields(path)),
-            SignatureGuarantee::ReachDeref(slot, path) => (slot, Projection::deref_fields(path)),
+        let (source_kind, param_slot, field_index) = match g {
+            SignatureGuarantee::Reach(slot, path) => {
+                (ReachSourceKind::Param, slot, Projection::fields(path))
+            }
+            SignatureGuarantee::ReachDeref(slot, path) => {
+                (ReachSourceKind::Param, slot, Projection::deref_fields(path))
+            }
+            SignatureGuarantee::ReachEnv(slot) => {
+                (ReachSourceKind::EnvParam, slot, Projection::Whole)
+            }
             _ => return None,
         };
         Some(Self {
             param_slot,
             field_index,
-            source_kind: ReachSourceKind::Param,
+            source_kind,
             strength: DepStrength::Alive,
         })
     }

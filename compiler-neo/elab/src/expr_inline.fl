@@ -20,8 +20,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let subject = infra_contracts.condition_type(self, operand).ok_or(ElabErr.InvalidType)!;
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.evidence = self.unit.*;
-        if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
-            binder.alias_args = self.unit.*.subst.as_slice();
+        if self.input.default_owner.*.is_none() {
+            binder.alias_args = sigs.unit_alias_args(self.unit.*);
         }
         var args = Vec<TermId>.new();
         let iface = infra_impls.trait_head(binder.ref, right, args.ref, .subject = subject.core)!;
@@ -237,15 +237,19 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         return error ElabErr.InvalidType while owner.item_tag != .enum_def;
 
         var variants = Vec<HirNodeId>.new();
-        infra_headers.leaves(file, owner.node, variants.ref, 0u32)!;
+        var paths = infra_headers.VariantPaths { strings: fc.strings }
+        infra_headers.leaves(file, owner.node, variants.ref, 0u32, .paths = paths.ref)!;
         return error ElabErr.InvalidType while variants.is_empty();
+        return error ElabErr.InvalidDeclaration while paths.names.len() != variants.len();
 
         var arms = Vec<luna_body_ir.MatchArm>.new();
         for i in 0usize..variants.len() {
             let key = variants.get(i).unwrap();
-            let item = file.hir.node(key).unwrap();
-            let symbol = item.name.ok_or(ElabErr.InvalidDeclaration)!;
-            let payload = infra_headers.variant_payload(file, key)!;
+            let full_name = paths.names.get_ref(i).ok_or(ElabErr.InvalidDeclaration)!;
+            let symbol = fc.strings.intern(full_name.as_str())! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            let payload = infra_headers.variant_payload_for(fc, file, decl, i, key)!;
             let arity = payload.children.len();
 
             self.unit.*.budgets.spend(1u64 + arity.as(u64))!;
@@ -433,7 +437,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             let span = self.input.*.span(self.site.*);
             var diag =
                 luna_base
-                    .CompilerDiag<>
+                    .CompilerDiag
                     .new(
                         luna_base.diag_codes.E2231,
                         .error_sev,
@@ -700,4 +704,119 @@ test selectors_replay_immutable_inputs_in_a_fresh_frame {
             );
     std.panic.assert(open.is_err());
     std.panic.assert_eq(diag, luna_base.diag_codes.E2223.number);
+}
+
+test multilevel_enum_tag_names_emit_full_dotted_paths {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; "
+        "pub pure comptime fn storage(t:Type) -> Object = { __flurry_enum_base_type:t } "
+        "pub pure comptime fn bits(n:usize) -> Object = { __flurry_enum_width:n } "
+        "pub const encoded = { __flurry_enum_discrete_tag:true } "
+        "enum Event { "
+        "    top, "
+        "    a.{ "
+        "        b.{ "
+        "            c(u32), "
+        "            d, "
+        "            s { x: u8, }, "
+        "        }, "
+        "        leaf, "
+        "    }, "
+        "} "
+        "^attrs.storage(u8) ^attrs.bits(8) ^attrs.encoded enum Packet { "
+        "    hi.{ "
+        "        sub.{ "
+        "            zero: 0b0000_0000, "
+        "            one: 0b0000_0001, "
+        "            wide: 0b1 (lo: Bits<7>), "
+        "        }, "
+        "    }, "
+        "} "
+        "enum Status where T: Type { network.{ ready(T), idle, }, stopped, } "
+        "comptime fn id_event(e: Event) -> Event { e } "
+        "fn runtime_event(x: Event) -> str { x'tag_name } "
+        "fn runtime_packet(p: Packet) -> str { p'tag_name } "
+        "fn comptime_check() -> u32 { "
+        "    inline if Event.top'tag_name == \"top\" "
+        "        and Event.c(7u32)'tag_name == \"a.b.c\" "
+        "        and Event.a.b.c(7u32)'tag_name == \"a.b.c\" "
+        "        and id_event(.a.b.c(7u32))'tag_name == \"a.b.c\" "
+        "        and Event.d'tag_name == \"a.b.d\" "
+        "        and Event.a.b.d'tag_name == \"a.b.d\" "
+        "        and id_event(.a.b.d)'tag_name == \"a.b.d\" "
+        "        and (Event.s { x: 1u8 })'tag_name == \"a.b.s\" "
+        "        and (Event.a.b.s { x: 1u8 })'tag_name == \"a.b.s\" "
+        "        and id_event(.a.b.s { x: 1u8 })'tag_name == \"a.b.s\" "
+        "        and Event.leaf'tag_name == \"a.leaf\" "
+        "        and Event.a.leaf'tag_name == \"a.leaf\" "
+        "        and Packet.zero'tag_name == \"hi.sub.zero\" "
+        "        and Packet.hi.sub.zero'tag_name == \"hi.sub.zero\" "
+        "        and Packet.one'tag_name == \"hi.sub.one\" "
+        "        and Packet.hi.sub.one'tag_name == \"hi.sub.one\" "
+        "        and Status<bool>.network.ready(true)'tag_name == \"network.ready\" "
+        "        and Status<bool>.network.idle'tag_name == \"network.idle\" "
+        "    { 42u32 } else { 0u32 } "
+        "}";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var unit_in = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    unit_in.attrs_root = file.module;
+    unit_in.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, unit_in);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(unit_in, pt.ref);
+    let id_decl = infra_tests.find(fc.ref, unit_in, "id_event");
+    let _ =
+        freeze.elaborate_and_publish_body(pt.ref, unit_in, id_decl)# {
+            luna_base.emit_diag(d) => std.panic.panic("id_event {} {}", d.code.number, d.message.as_str()),
+        }
+            .unwrap();
+
+    -- Comptime evaluation folds all 2- and 3-level variants (unit, tuple, struct, pattern) to 42.
+    let ct_decl = infra_tests.find(fc.ref, unit_in, "comptime_check");
+    let ct_body = freeze.elaborate_fn_body(pt.ref, unit_in, ct_decl)# {
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("comptime_check {} {}", d.code.number, d.message.as_str()),
+    }
+    let ct_ir = ct_body.unwrap();
+    std.panic.assert_eq(literals.literal_index(ct_ir.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+
+    -- Runtime Event'tag_name match arms emit exact full dotted string literals.
+    let rt_decl = infra_tests.find(fc.ref, unit_in, "runtime_event");
+    let rt_body = freeze.elaborate_fn_body(pt.ref, unit_in, rt_decl)# {
+        luna_base.emit_diag(d) => std.panic.panic("runtime_event {} {}", d.code.number, d.message.as_str()),
+    }
+    let rt_ir = rt_body.unwrap();
+    var seen_event = Vec<str>.new();
+    for i in 0usize..rt_ir.ref.expr_count() {
+        continue while rt_ir.ref.ops_slice()[i].* != RawOp.lit_str;
+        let sym = luna_base.SymId.new(rt_ir.ref.data_slice()[i].*.as(u32)).unwrap();
+        seen_event.push(fc.ref.strings.get(sym).unwrap());
+    }
+    let expected_event = ["top", "a.b.c", "a.b.d", "a.b.s", "a.leaf"];
+    std.panic.assert_eq(seen_event.len(), expected_event.len());
+    for i in 0usize..expected_event.len() {
+        std.panic.assert_eq(seen_event.get(i).unwrap(), expected_event[i].*);
+    }
+
+    -- Runtime discrete_tag pattern enum Packet'tag_name emits full dotted paths too.
+    let pkt_decl = infra_tests.find(fc.ref, unit_in, "runtime_packet");
+    let pkt_body = freeze.elaborate_fn_body(pt.ref, unit_in, pkt_decl)# {
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("runtime_packet {} {}", d.code.number, d.message.as_str()),
+    }
+    let pkt_ir = pkt_body.unwrap();
+    var seen_pkt = Vec<str>.new();
+    for i in 0usize..pkt_ir.ref.expr_count() {
+        continue while pkt_ir.ref.ops_slice()[i].* != RawOp.lit_str;
+        let sym = luna_base.SymId.new(pkt_ir.ref.data_slice()[i].*.as(u32)).unwrap();
+        seen_pkt.push(fc.ref.strings.get(sym).unwrap());
+    }
+    let expected_pkt = ["hi.sub.zero", "hi.sub.one", "hi.sub.wide"];
+    std.panic.assert_eq(seen_pkt.len(), expected_pkt.len());
+    for i in 0usize..expected_pkt.len() {
+        std.panic.assert_eq(seen_pkt.get(i).unwrap(), expected_pkt[i].*);
+    }
 }

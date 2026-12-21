@@ -25,7 +25,8 @@ fn sample_wait_goal(wait_key: WaitKey, observed: *u64) -> #await_fact GoalStep {
 }
 
 test algebraic_effect_local_suspend_and_resume_on_bounded_stack_pool {
-    var pool = BoundedStackPool<16384usize>.new(4usize)! {
+    -- Pool outlives the local delimited continuation resumed in this test.
+    var pool = unsafe { BoundedStackPool<16384usize>.new(4usize) }! {
         _ => std.panic.panic("pool init failed"),
     }
     var observed: u64 = 0u64;
@@ -67,7 +68,7 @@ fn sample_non_replayable_trial() -> #[emit_diag, comptime_side_effect] ?u32 {
 }
 
 test candidate_probe_blocks_non_replayable_comptime_and_rolls_back_linear_tx {
-    var unit = UnitElab<>.new(DeclId.new(1u32).unwrap());
+    var unit = UnitElab.new(DeclId.new(1u32).unwrap());
     let tx = unit.begin_trial();
     let _m = unit.inf.fresh_meta(Sort.ty, ItemRelSpan.SYNTHETIC);
     std.panic.assert_eq(unit.inf.meta_count(), 1usize);
@@ -119,15 +120,15 @@ use luna_pool.{TermId, TypeRef}
 use source_map.SourceMap;
 
 fn reject_with_diag(span: DiagSpan) -> #emit_diag void {
-    emit_diag(CompilerDiag<>.new(luna_base.diag_codes.E2902, .error_sev, span, "bad candidate"))#;
+    emit_diag(CompilerDiag.new(luna_base.diag_codes.E2902, .error_sev, span, "bad candidate"))#;
 }
 
 test nested_trials_rollback_state_and_capture_diagnostics_without_refunding_work {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("probe.fl", "f(x)")! {
         _ => std.panic.panic("fixture"),
     }
-    var unit = UnitElab<>.new(DeclId.new(1u32).unwrap());
+    var unit = UnitElab.new(DeclId.new(1u32).unwrap());
     let u = unit.ref;
     let before = unit.budgets.steps;
     let first = unit.probe(false) do || -> #[emit_diag, comptime_side_effect] ?u32 {
@@ -193,7 +194,7 @@ test goal_can_suspend_again_and_trial_rollback_reclaims_the_stack {
     let cell = value.ref;
     let a = WaitKey.candidate_set(2u32);
     let b = WaitKey.candidate_set(7u32);
-    var unit = UnitElab<>.new(DeclId.new(0u32).unwrap());
+    var unit = UnitElab.new(DeclId.new(0u32).unwrap());
     let tx = unit.begin_trial();
     unit.scheduler.submit(|| -> #await_fact GoalStep { await_twice(a, b, cell)# }).unwrap();
     unit.scheduler.publish(a).unwrap();
@@ -210,7 +211,7 @@ test goal_can_suspend_again_and_trial_rollback_reclaims_the_stack {
 }
 
 test vm_callback_inside_a_probe_rolls_back_before_publication {
-    var unit = UnitElab<>.new(DeclId.new(1u32).unwrap());
+    var unit = UnitElab.new(DeclId.new(1u32).unwrap());
     let u = unit.ref;
     let op = ComptimeSideEffect.emit_compile_warn {
         owner: DeclId.new(1u32).unwrap(),
@@ -222,7 +223,7 @@ test vm_callback_inside_a_probe_rolls_back_before_publication {
         var events = Vec<host.Event>.new();
         u
             .deferred_diags
-            .push(CompilerDiag<>.new(luna_base.diag_codes.E2202, .error_sev, span, "provisional"));
+            .push(CompilerDiag.new(luna_base.diag_codes.E2202, .error_sev, span, "provisional"));
         std
             .panic
             .assert(

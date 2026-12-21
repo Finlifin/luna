@@ -1,7 +1,7 @@
 # Issue 0089: `WritePtr` Overwriting `Drop` Containers (`bp.* = ...`, `vp.* = ...`) and Rebinding `var arena` Omit Drop Invalidation — 100% Safe Heap UAF on `Box`, `Vec`, `String`, and `ArenaAllocator`
 
 - **Severity**: Critical (Sev-0 Heap Use-After-Free & Cross-Allocator Corruption)
-- **Status**: Open (verified on `sound/fixes@5992ce01` / `luna-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@5992ce01` / `luna-s1-w12`)
 - **Affected Subsystem**: `compiler/fcu_verify/src/memory_effects.rs`
   - `ExprView::WritePtr` (`L3331–3368`)
   - `ExprView::AssignLocal` (`L2814–2836`) & runtime-dependent `quote` env dependency strength

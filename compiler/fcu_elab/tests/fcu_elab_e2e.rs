@@ -316,6 +316,7 @@ fn end_to_end_hir_generic_struct_trait_and_streaming_check_mode() {
         ident: id("impl_measure_point"),
         kind: ItemKind::Impl(ImplDef {
             is_unsafe: false,
+            is_negative: false,
             generation_trait: None,
             phase: ImplementationPhase::Runtime,
             self_ty,

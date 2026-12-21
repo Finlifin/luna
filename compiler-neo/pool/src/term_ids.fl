@@ -117,9 +117,9 @@ impl Debug for TermId {
     }
 }
 
-impl Send for TermId {}
+unsafe impl Send for TermId {}
 
-impl Sync for TermId {}
+unsafe impl Sync for TermId {}
 
 impl TermId {
     pub const PREINTERNED_COUNT: u32 = 64u32;
@@ -131,22 +131,23 @@ impl TermId {
         Self.try_from((lane'bitvec ++ local_idx'bitvec[0..24]).as(u32))
     }
 
+    ^attrs.compilation.inline_always
     pub pure fn from_raw(bits: u32) -> ?Self = Self.try_from(bits);
 
+    ^attrs.compilation.inline_always
     pub pure fn lane(self) -> u8 = self'bitvec[24..32].as(u8);
 
+    ^attrs.compilation.inline_always
     pub pure fn local_idx(self) -> u32 = self'bitvec[0..24].as(u32);
 
+    ^attrs.compilation.inline_always
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
-    pub pure fn is_preinterned(self) -> bool {
-        self match {
-            .local(_) or .mmap(_) => false,
-            _ => true,
-        }
-    }
+    ^attrs.compilation.inline_always
+    pub pure fn is_preinterned(self) -> bool = self'bitvec.as(u32) < 64u32;
 
-    pub pure fn is_mmap_lane(self) -> bool = self matches .mmap(_);
+    ^attrs.compilation.inline_always
+    pub pure fn is_mmap_lane(self) -> bool = self'bitvec.as(u32) >= 0x8000_0000u32;
 }
 
 ^attrs.layout.base_type(u32)
@@ -190,9 +191,9 @@ impl Debug for RuntimeEnvId {
     }
 }
 
-impl Send for RuntimeEnvId {}
+unsafe impl Send for RuntimeEnvId {}
 
-impl Sync for RuntimeEnvId {}
+unsafe impl Sync for RuntimeEnvId {}
 
 impl RuntimeEnvId {
     pub const LAST_INDEX: u32 = 0x7FFF_FFFFu32;
@@ -325,9 +326,9 @@ impl Debug for RawTermTag {
     }
 }
 
-impl Send for RawTermTag {}
+unsafe impl Send for RawTermTag {}
 
-impl Sync for RawTermTag {}
+unsafe impl Sync for RawTermTag {}
 
 impl RawTermTag {
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
@@ -360,9 +361,9 @@ pub struct TypeRef {
 
 derive Clone, Copy, Eq, Hash, Debug for TypeRef;
 
-impl Send for TypeRef {}
+unsafe impl Send for TypeRef {}
 
-impl Sync for TypeRef {}
+unsafe impl Sync for TypeRef {}
 
 impl TypeRef {
     pub pure fn pure_core(core: TermId) -> Self {

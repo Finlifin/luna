@@ -65,13 +65,13 @@ fn signed_magnitude(magnitude: u128, negative: bool) -> !NumericErr i128 {
     magnitude'bitvec.as(i128)
 }
 
-fn widen(n: i128) -> BigInt<> {
+fn widen(n: i128) -> BigInt {
     let bits = abs_i128_to_u128(n)'bitvec;
     let words = [bits[0..32].as(u32), bits[32..64].as(u32), bits[64..96].as(u32), bits[96..128].as(u32)];
-    deliver_alloc<DefaultAllocator.default>(BigInt<>.from_words(words.as_slice(), .negative = n < 0i128))
+    deliver_alloc<DefaultAllocator.default>(BigInt.from_words(words.as_slice(), .negative = n < 0i128))
 }
 
-fn narrow(n: *BigInt<>) -> !NumericErr i128 {
+fn narrow(n: *BigInt) -> !NumericErr i128 {
     return error NumericErr.Overflow while n.limb_count() > 4usize;
     let low = n.magnitude_word(1usize)'bitvec ++ n.magnitude_word(0usize)'bitvec;
     let high = n.magnitude_word(3usize)'bitvec ++ n.magnitude_word(2usize)'bitvec;
@@ -132,8 +132,8 @@ impl Rational {
     -- When a cross-product cannot fit, switch to exact ratios. Narrow only
     -- the normalized result, so cancellation precedes every range check.
     fn exact(self, rhs: Self, op: Binary) -> !NumericErr Self {
-        let a = BigRational<>.new(widen(self.num), widen(self.den))!;
-        let b = BigRational<>.new(widen(rhs.num), widen(rhs.den))!;
+        let a = BigRational.new(widen(self.num), widen(self.den))!;
+        let b = BigRational.new(widen(rhs.num), widen(rhs.den))!;
         let result = op match {
             .add => a.add(b.ref)!,
             .sub => a.sub(b.ref)!,

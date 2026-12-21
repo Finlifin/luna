@@ -1,19 +1,10 @@
--- Build with --copy-protocol Duplicate --drop-protocol Retire.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 newtype Enabled = bool;
 
-impl Duplicate for Enabled {}
+derive Clone, Copy for Enabled;
 
 newtype Handle = *bool;
 
-impl Duplicate for Handle {}
+derive Clone, Copy for Handle;
 
 fn enable(handle: Handle) {
     let pointer = handle.as(*bool);

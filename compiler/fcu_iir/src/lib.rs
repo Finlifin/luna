@@ -39,7 +39,8 @@ pub use llvm_emit::{
     BitVecOptConfig, EmitError, IirToLlvmEmitter, LlvmBlockId, LlvmBuilderSink, LlvmCmpPred,
     LlvmFnAttr, LlvmFnId, LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId,
     LlvmTypeParamAttr, LlvmValId, PhysicalLlvmType, RecordedFn, RecordedOp, RecordingLlvmSink,
-    lower_term_to_physical_type, physical_type_size_align,
+    has_extra_target_features, lower_term_to_physical_type, parse_target_feature_overrides,
+    physical_type_size_align, target_features_inline_compatible,
 };
 pub use lower::{FcuLayoutWorld, lower_mono_unit, lower_mono_unit_with_shape};
 pub use mono::{

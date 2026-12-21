@@ -1,7 +1,7 @@
 # Issue 0152: Borrowed `x.ref.dyn(Trait)` Allows By-Value `self` Method Dispatch — 100% Safe Double/Triple-Drop, `Box` Double-Free/UAF (`O0/O2=92`), and `Linear` Double-Consumption (`O0/O2=84`)
 
 - **Severity**: **Sev-0** (100% safe double-free, heap use-after-free, triple-drop of a single object, and double-consumption of `Linear` resources)
-- **Status**: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:16824-16875` (`ExprView::DynCall` blindly emits `by_value_receiver = !p0_is_ptr` without checking whether the `dyn Trait` receiver owns its concrete value vs borrows a pointer `x.ref.dyn(Trait)`)
   - `compiler/fcu_verify/src/affine_cleanup.rs` (moving `d` in `d.consume()` only marks `d` as moved, leaving the underlying borrowed local `x` completely live and unmoved)

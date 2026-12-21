@@ -1,7 +1,7 @@
 # Issue 0223: `hoist_partial_eval_operands` Bypassed in `DynCall`, Calls with `comptime` Args, `EffectRequest`, and Closure Callees — 100%-Safe `Drop` Leaks & `Linear` Abandonment
 
 - **Severity**: Sev-0 (Universal `Linear` obligation abandonment bypassing `E7409` AND silent `Drop` leaks / `MutexGuard` deadlocks across four core expression forms in 100%-safe Flurry)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved (`swarm/fix-elab`: `hoist_partial_eval_operands` skips individual comptime-only operands instead of bailing out, hoists operands across `DynCall`, `EffectRequest`, and indirect/closure callees, and `body_expr_may_exit_early` traverses `DirectPassing` `EffectRequest`, `DynCast`, `Intrinsic`, `EffectComputation`, bit writes, and `Match`/`LetPattern` pattern expressions)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs`:
     - lines 32998–33050 (`hoist_partial_eval_operands`: bails out completely at lines 33030–33034 whenever ANY operand in `0..=last_exit` is comptime-only, e.g., `comptime T: Type` or `comptime N: usize`)

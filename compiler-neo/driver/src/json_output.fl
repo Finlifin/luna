@@ -1,7 +1,7 @@
 use std.prelude.*;
 
 -- Escape the JSON control range, retaining Unicode scalar values.
-pub fn json_quote(out: *String<>, value: str)
+pub fn json_quote(out: *String, value: str)
 where
     outcomes
         modify(out)
@@ -37,12 +37,12 @@ where
 }
 
 test quote_json_controls_without_altering_utf8 {
-    var out = String<>.new();
+    var out = String.new();
     json_quote(out.ref, "东\n\0\t\\\"");
     std.panic.assert_eq(out.as_str(), "\"东\\n\\u0000\\t\\\\\\\"\"");
 }
 
-fn strings(out: *String<>, values: *Vec<String<>>) {
+fn strings(out: *String, values: *Vec<String>) {
     out.push_char('[');
     for i in 0usize..values.len() {
         if i != 0usize {
@@ -55,8 +55,8 @@ fn strings(out: *String<>, values: *Vec<String<>>) {
 
 -- Attach the original byte spans to machine-readable diagnostics. LSP
 -- locations use UTF-16 separately and never replace the compiler spans.
-pub fn diagnostic_details(map: *source_map.SourceMap<>, d: *luna_base.CompilerDiag<>) -> String<> {
-    var result = String<>.new();
+pub fn diagnostic_details(map: *source_map.SourceMap, d: *luna_base.CompilerDiag) -> String {
+    var result = String.new();
     do {
         let out = result.ref;
 

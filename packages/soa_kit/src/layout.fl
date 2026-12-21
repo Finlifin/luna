@@ -1,12 +1,16 @@
 use std.mem.Layout;
 use std.prelude.*;
 
+^attrs.compilation.inline_always
 pub pure fn align_up_checked(value: usize, align: usize) -> ?usize {
     builtin.mem.align_up_usize(value, align)
 }
 
-pub fn align_up_validated(value: usize, align: usize) -> usize {
-    align_up_checked(value, align).expect("previously validated column alignment")
+^attrs.compilation.inline_always
+pub pure fn align_up_validated(value: usize, align: usize) -> usize {
+    return value while align <= 1usize;
+    let mask = align - 1usize;
+    builtin.math.bit_and(value +% mask, usize.MAX - mask)
 }
 
 pub fn make_layout(total_bytes: usize, max_align: usize) -> ?Layout {
@@ -20,6 +24,7 @@ pub fn compute_growth_cap(cur_cap: usize, required: usize) -> usize {
 }
 
 -- Zero-sized or empty columns need no allocation, only an aligned dangling pointer.
+^attrs.compilation.inline_always
 fn dangling_ptr(comptime T: Type) -> *T {
     unsafe { builtin.mem.raw_ptr(T, Type.align_of(T)) }
 }
@@ -35,11 +40,13 @@ fn step_checked(off: usize, max_align: *usize, cap: usize) -> ?usize where T {
     aligned.checked_add(bytes)
 }
 
+^attrs.compilation.inline_always
 fn step_offset(off: usize, cap: usize) -> usize where T {
     return off while Type.size_of(T) == 0usize;
     align_up_validated(off, Type.align_of(T)) + cap * builtin.mem.stride_of(T)
 }
 
+^attrs.compilation.inline_always
 fn col_base_ptr(base: ?*u8, off: usize) -> *T where T {
     return dangling_ptr(T) while Type.size_of(T) == 0usize;
     base match {
@@ -51,6 +58,7 @@ fn col_base_ptr(base: ?*u8, off: usize) -> *T where T {
     }
 }
 
+^attrs.compilation.inline_always
 fn col_slot_ptr(col_base: *T, index: usize) -> *T where T {
     return dangling_ptr(T) while Type.size_of(T) == 0usize;
 
@@ -58,10 +66,12 @@ fn col_slot_ptr(col_base: *T, index: usize) -> *T where T {
     unsafe { col_base.padding_add(index * builtin.mem.stride_of(T)) }
 }
 
+^attrs.compilation.inline_always
 fn col_ptr_at(base: ?*u8, off: usize, index: usize) -> *T where T {
     col_slot_ptr<T>(col_base_ptr<T>(base, off), index)
 }
 
+^attrs.compilation.inline_always
 fn col_slice_at(base: ?*u8, off: usize, len: usize) -> Slice<T> where T {
     let ptr = col_base_ptr<T>(base, off);
 
@@ -69,11 +79,48 @@ fn col_slice_at(base: ?*u8, off: usize, len: usize) -> Slice<T> where T {
     unsafe { Slice<T>.from_raw_parts(ptr.addr(), len) }
 }
 
+^attrs.compilation.inline_always
+fn raw_base_or_dangling(base: ?*u8) -> *u8 {
+    base match {
+        ptr? => ptr,
+        null => unsafe { builtin.mem.raw_ptr(u8, 1usize) },
+    }
+}
+
+^attrs.compilation.inline_always
+fn col_read_aligned(raw_base: *u8, aligned_off: usize, index: usize) -> T where T {
+    if Type.size_of(T) == 0usize {
+        return unsafe { builtin.mem.read(dangling_ptr(T)) }
+    }
+
+    -- The backing block was sized with validated aligned column offsets and `index < cap`.
+    let slot = unsafe { raw_base.padding_add(aligned_off + index * builtin.mem.stride_of(T)).cast_ptr(T) }
+    unsafe { builtin.mem.read(slot) }
+}
+
+^attrs.compilation.inline_always
+fn col_write_aligned(raw_base: *u8, aligned_off: usize, index: usize, val: T) where T {
+    if Type.size_of(T) == 0usize {
+        unsafe {
+            builtin.mem.write(dangling_ptr(T), val);
+        }
+        return;
+    }
+
+    -- The backing block was sized with validated aligned column offsets and `index < cap`.
+    let slot = unsafe { raw_base.padding_add(aligned_off + index * builtin.mem.stride_of(T)).cast_ptr(T) }
+    unsafe {
+        builtin.mem.write(slot, val);
+    }
+}
+
+^attrs.compilation.inline_always
 fn col_read_at(base: ?*u8, off: usize, index: usize) -> T where T {
     -- Reading an owned field transfers it once. Non-consuming reads require Copy.
     unsafe { builtin.mem.read(col_ptr_at<T>(base, off, index)) }
 }
 
+^attrs.compilation.inline_always
 fn col_replace_at(base: ?*u8, off: usize, index: usize, value: T) where T {
     let slot = col_ptr_at<T>(base, off, index);
 
@@ -95,6 +142,7 @@ fn copy_one_col(new_base: *u8, new_off: usize, old_base: ?*u8, old_off: usize, l
     }
 }
 
+^attrs.compilation.inline_always
 fn write_one_col(base: ?*u8, off: usize, index: usize, val: T) where T {
     -- A scatter or move owns an empty slot within the reserved column.
     unsafe {
@@ -102,12 +150,14 @@ fn write_one_col(base: ?*u8, off: usize, index: usize, val: T) where T {
     }
 }
 
+^attrs.compilation.inline_always
 fn move_one_col(base: ?*u8, off: usize, dst_idx: usize, src_idx: usize) where T {
     return while Type.size_of(T) == 0usize or src_idx == dst_idx;
     let moved = col_read_at<T>(base, off, src_idx);
     write_one_col(base, off, dst_idx, moved);
 }
 
+^attrs.compilation.inline_always
 fn swap_one_col(base: ?*u8, off: usize, a: usize, b: usize) where T {
     return while Type.size_of(T) == 0usize or a == b;
     let first = col_ptr_at<T>(base, off, a);

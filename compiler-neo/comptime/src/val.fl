@@ -23,9 +23,9 @@ pub struct ComptimeVal {
 
 derive Clone, Copy, Eq, Hash, Debug for ComptimeVal;
 
-impl Send for ComptimeVal {}
+unsafe impl Send for ComptimeVal {}
 
-impl Sync for ComptimeVal {}
+unsafe impl Sync for ComptimeVal {}
 
 impl ComptimeVal {
     pub const TAG_ARENA: u3 = 0u3;

@@ -1,0 +1,313 @@
+{-
+    `crypto_hash.blake3_simd` — Clean-room, bit-exact 8-chunk parallel `Simd<u32, 8>`
+    (AVX2 256-bit YMM) compression kernel for BLAKE3 (`>= 8 KiB` inputs).
+
+    Processes 8 contiguous 1 KiB chunks simultaneously across 16 blocks x 7 rounds:
+    - Exact 3-pass `interleave_lo`/`interleave_hi` 8x8 `u32x8` matrix transpose
+      (zero `swizzle_dyn`, pure LLVM constant `shufflevector` lowering to AVX2 shuffles).
+    - Static unrolled 7-round message schedule with constant `rotate_right(16|12|8|7)`.
+    - Dispatched at compile time under `inline if std.simd.has_avx2()` with 100% scalar
+      fallback on non-AVX2 targets.
+-}
+use std.prelude.*;
+use std.simd.u32x8;
+use util.or32;
+
+const FLAG_CHUNK_START: u32 = 1u32;
+const FLAG_CHUNK_END: u32 = 2u32;
+
+const IV0: u32 = 0x6A09E667u32;
+const IV1: u32 = 0xBB67AE85u32;
+const IV2: u32 = 0x3C6EF372u32;
+const IV3: u32 = 0xA54FF53Au32;
+
+struct Vec8x8 {
+    r0: u32x8,
+    r1: u32x8,
+    r2: u32x8,
+    r3: u32x8,
+    r4: u32x8,
+    r5: u32x8,
+    r6: u32x8,
+    r7: u32x8,
+}
+
+derive Clone, Copy for Vec8x8;
+
+{-
+    Exact 8x8 `u32x8` transpose via 3 perfect-shuffle passes (24 portable
+    `interleave_lo`/`interleave_hi` ops -> `out[j][i] == rows[i][j]`).
+-}
+^attrs.compilation.inline_always
+pure fn transpose_8x8(rows: Vec8x8) -> Vec8x8 {
+    let p0 = rows.r0.interleave_lo(rows.r4);
+    let p1 = rows.r0.interleave_hi(rows.r4);
+    let p2 = rows.r1.interleave_lo(rows.r5);
+    let p3 = rows.r1.interleave_hi(rows.r5);
+    let p4 = rows.r2.interleave_lo(rows.r6);
+    let p5 = rows.r2.interleave_hi(rows.r6);
+    let p6 = rows.r3.interleave_lo(rows.r7);
+    let p7 = rows.r3.interleave_hi(rows.r7);
+
+    let q0 = p0.interleave_lo(p4);
+    let q1 = p0.interleave_hi(p4);
+    let q2 = p1.interleave_lo(p5);
+    let q3 = p1.interleave_hi(p5);
+    let q4 = p2.interleave_lo(p6);
+    let q5 = p2.interleave_hi(p6);
+    let q6 = p3.interleave_lo(p7);
+    let q7 = p3.interleave_hi(p7);
+
+    Vec8x8 {
+        r0: q0.interleave_lo(q4),
+        r1: q0.interleave_hi(q4),
+        r2: q1.interleave_lo(q5),
+        r3: q1.interleave_hi(q5),
+        r4: q2.interleave_lo(q6),
+        r5: q2.interleave_hi(q6),
+        r6: q3.interleave_lo(q7),
+        r7: q3.interleave_hi(q7),
+    }
+}
+
+^attrs.compilation.inline_always
+fn g_vec(a: *u32x8, b: *u32x8, c: *u32x8, d: *u32x8, mx: u32x8, my: u32x8, rot16: u32x8, rot12: u32x8, rot8: u32x8, rot7: u32x8) {
+    let a1 = a.*.add(b.*).add(mx);
+    let d1 = d.*.bit_xor(a1).rotate_right(rot16);
+    let c1 = c.*.add(d1);
+    let b1 = b.*.bit_xor(c1).rotate_right(rot12);
+    let a2 = a1.add(b1).add(my);
+    let d2 = d1.bit_xor(a2).rotate_right(rot8);
+    let c2 = c1.add(d2);
+    let b2 = b1.bit_xor(c2).rotate_right(rot7);
+    a.* = a2;
+    b.* = b2;
+    c.* = c2;
+    d.* = d2;
+}
+
+{-
+    Compress 8 contiguous 1,024-byte BLAKE3 chunks (`8,192` bytes starting at `base_ptr`)
+    with chunk counters `start_counter .. start_counter + 8` in parallel using `u32x8`.
+    Returns the 8 resulting 8-word chunk chaining values (`out[0..8]`).
+-}
+pub unsafe fn compress_chunks_8x(base_ptr: *u8, start_counter: u64, key_words: Array<u32, 8>, flags: u32) -> Array<Array<u32, 8>, 8>
+where
+    outcomes read(base_ptr, .heap) and write(.heap) and system(),
+{
+    let base_addr = base_ptr.addr();
+
+    var cv0 = u32x8.splat(key_words[0].*);
+    var cv1 = u32x8.splat(key_words[1].*);
+    var cv2 = u32x8.splat(key_words[2].*);
+    var cv3 = u32x8.splat(key_words[3].*);
+    var cv4 = u32x8.splat(key_words[4].*);
+    var cv5 = u32x8.splat(key_words[5].*);
+    var cv6 = u32x8.splat(key_words[6].*);
+    var cv7 = u32x8.splat(key_words[7].*);
+
+    let c0 = start_counter;
+    let c1 = start_counter.wrapping_add(1u64);
+    let c2 = start_counter.wrapping_add(2u64);
+    let c3 = start_counter.wrapping_add(3u64);
+    let c4 = start_counter.wrapping_add(4u64);
+    let c5 = start_counter.wrapping_add(5u64);
+    let c6 = start_counter.wrapping_add(6u64);
+    let c7 = start_counter.wrapping_add(7u64);
+
+    let t0 =
+        u32x8
+            .from_array(
+                [
+                    c0'bitvec[0..32].as(u32),
+                    c1'bitvec[0..32].as(u32),
+                    c2'bitvec[0..32].as(u32),
+                    c3'bitvec[0..32].as(u32),
+                    c4'bitvec[0..32].as(u32),
+                    c5'bitvec[0..32].as(u32),
+                    c6'bitvec[0..32].as(u32),
+                    c7'bitvec[0..32].as(u32),
+                ],
+            );
+    let t1 =
+        u32x8
+            .from_array(
+                [
+                    c0'bitvec[32..64].as(u32),
+                    c1'bitvec[32..64].as(u32),
+                    c2'bitvec[32..64].as(u32),
+                    c3'bitvec[32..64].as(u32),
+                    c4'bitvec[32..64].as(u32),
+                    c5'bitvec[32..64].as(u32),
+                    c6'bitvec[32..64].as(u32),
+                    c7'bitvec[32..64].as(u32),
+                ],
+            );
+
+    let v_iv0 = u32x8.splat(IV0);
+    let v_iv1 = u32x8.splat(IV1);
+    let v_iv2 = u32x8.splat(IV2);
+    let v_iv3 = u32x8.splat(IV3);
+    let v_blen = u32x8.splat(64u32);
+    let rot16 = u32x8.splat(16u32);
+    let rot12 = u32x8.splat(12u32);
+    let rot8 = u32x8.splat(8u32);
+    let rot7 = u32x8.splat(7u32);
+
+    for b in 0usize..16usize {
+        let boff = b * 64usize;
+        let lo_t =
+            transpose_8x8(
+                Vec8x8 {
+                    r0: u32x8.load_unaligned_addr(base_addr + boff),
+                    r1: u32x8.load_unaligned_addr(base_addr + 1024usize + boff),
+                    r2: u32x8.load_unaligned_addr(base_addr + 2048usize + boff),
+                    r3: u32x8.load_unaligned_addr(base_addr + 3072usize + boff),
+                    r4: u32x8.load_unaligned_addr(base_addr + 4096usize + boff),
+                    r5: u32x8.load_unaligned_addr(base_addr + 5120usize + boff),
+                    r6: u32x8.load_unaligned_addr(base_addr + 6144usize + boff),
+                    r7: u32x8.load_unaligned_addr(base_addr + 7168usize + boff),
+                },
+            );
+        let hi_t =
+            transpose_8x8(
+                Vec8x8 {
+                    r0: u32x8.load_unaligned_addr(base_addr + boff + 32usize),
+                    r1: u32x8.load_unaligned_addr(base_addr + 1024usize + boff + 32usize),
+                    r2: u32x8.load_unaligned_addr(base_addr + 2048usize + boff + 32usize),
+                    r3: u32x8.load_unaligned_addr(base_addr + 3072usize + boff + 32usize),
+                    r4: u32x8.load_unaligned_addr(base_addr + 4096usize + boff + 32usize),
+                    r5: u32x8.load_unaligned_addr(base_addr + 5120usize + boff + 32usize),
+                    r6: u32x8.load_unaligned_addr(base_addr + 6144usize + boff + 32usize),
+                    r7: u32x8.load_unaligned_addr(base_addr + 7168usize + boff + 32usize),
+                },
+            );
+
+        let m0 = lo_t.r0;
+        let m1 = lo_t.r1;
+        let m2 = lo_t.r2;
+        let m3 = lo_t.r3;
+        let m4 = lo_t.r4;
+        let m5 = lo_t.r5;
+        let m6 = lo_t.r6;
+        let m7 = lo_t.r7;
+        let m8 = hi_t.r0;
+        let m9 = hi_t.r1;
+        let m10 = hi_t.r2;
+        let m11 = hi_t.r3;
+        let m12 = hi_t.r4;
+        let m13 = hi_t.r5;
+        let m14 = hi_t.r6;
+        let m15 = hi_t.r7;
+
+        let b_flag = or32(or32(flags, if b == 0usize { FLAG_CHUNK_START } else { 0u32 }), if b == 15usize { FLAG_CHUNK_END } else { 0u32 });
+
+        var s0 = cv0;
+        var s1 = cv1;
+        var s2 = cv2;
+        var s3 = cv3;
+        var s4 = cv4;
+        var s5 = cv5;
+        var s6 = cv6;
+        var s7 = cv7;
+        var s8 = v_iv0;
+        var s9 = v_iv1;
+        var s10 = v_iv2;
+        var s11 = v_iv3;
+        var s12 = t0;
+        var s13 = t1;
+        var s14 = v_blen;
+        var s15 = u32x8.splat(b_flag);
+
+        -- Round 0
+        g_vec(s0.ref, s4.ref, s8.ref, s12.ref, m0, m1, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s5.ref, s9.ref, s13.ref, m2, m3, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s6.ref, s10.ref, s14.ref, m4, m5, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s7.ref, s11.ref, s15.ref, m6, m7, rot16, rot12, rot8, rot7);
+        g_vec(s0.ref, s5.ref, s10.ref, s15.ref, m8, m9, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s6.ref, s11.ref, s12.ref, m10, m11, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s7.ref, s8.ref, s13.ref, m12, m13, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s4.ref, s9.ref, s14.ref, m14, m15, rot16, rot12, rot8, rot7);
+
+        -- Round 1
+        g_vec(s0.ref, s4.ref, s8.ref, s12.ref, m2, m6, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s5.ref, s9.ref, s13.ref, m3, m10, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s6.ref, s10.ref, s14.ref, m7, m0, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s7.ref, s11.ref, s15.ref, m4, m13, rot16, rot12, rot8, rot7);
+        g_vec(s0.ref, s5.ref, s10.ref, s15.ref, m1, m11, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s6.ref, s11.ref, s12.ref, m12, m5, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s7.ref, s8.ref, s13.ref, m9, m14, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s4.ref, s9.ref, s14.ref, m15, m8, rot16, rot12, rot8, rot7);
+
+        -- Round 2
+        g_vec(s0.ref, s4.ref, s8.ref, s12.ref, m3, m4, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s5.ref, s9.ref, s13.ref, m10, m12, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s6.ref, s10.ref, s14.ref, m13, m2, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s7.ref, s11.ref, s15.ref, m7, m14, rot16, rot12, rot8, rot7);
+        g_vec(s0.ref, s5.ref, s10.ref, s15.ref, m6, m5, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s6.ref, s11.ref, s12.ref, m9, m0, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s7.ref, s8.ref, s13.ref, m11, m15, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s4.ref, s9.ref, s14.ref, m8, m1, rot16, rot12, rot8, rot7);
+
+        -- Round 3
+        g_vec(s0.ref, s4.ref, s8.ref, s12.ref, m10, m7, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s5.ref, s9.ref, s13.ref, m12, m9, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s6.ref, s10.ref, s14.ref, m14, m3, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s7.ref, s11.ref, s15.ref, m13, m15, rot16, rot12, rot8, rot7);
+        g_vec(s0.ref, s5.ref, s10.ref, s15.ref, m4, m0, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s6.ref, s11.ref, s12.ref, m11, m2, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s7.ref, s8.ref, s13.ref, m5, m8, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s4.ref, s9.ref, s14.ref, m1, m6, rot16, rot12, rot8, rot7);
+
+        -- Round 4
+        g_vec(s0.ref, s4.ref, s8.ref, s12.ref, m12, m13, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s5.ref, s9.ref, s13.ref, m9, m11, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s6.ref, s10.ref, s14.ref, m15, m10, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s7.ref, s11.ref, s15.ref, m14, m8, rot16, rot12, rot8, rot7);
+        g_vec(s0.ref, s5.ref, s10.ref, s15.ref, m7, m2, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s6.ref, s11.ref, s12.ref, m5, m3, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s7.ref, s8.ref, s13.ref, m0, m1, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s4.ref, s9.ref, s14.ref, m6, m4, rot16, rot12, rot8, rot7);
+
+        -- Round 5
+        g_vec(s0.ref, s4.ref, s8.ref, s12.ref, m9, m14, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s5.ref, s9.ref, s13.ref, m11, m5, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s6.ref, s10.ref, s14.ref, m8, m12, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s7.ref, s11.ref, s15.ref, m15, m1, rot16, rot12, rot8, rot7);
+        g_vec(s0.ref, s5.ref, s10.ref, s15.ref, m13, m3, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s6.ref, s11.ref, s12.ref, m0, m10, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s7.ref, s8.ref, s13.ref, m2, m6, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s4.ref, s9.ref, s14.ref, m4, m7, rot16, rot12, rot8, rot7);
+
+        -- Round 6
+        g_vec(s0.ref, s4.ref, s8.ref, s12.ref, m11, m15, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s5.ref, s9.ref, s13.ref, m5, m0, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s6.ref, s10.ref, s14.ref, m1, m9, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s7.ref, s11.ref, s15.ref, m8, m6, rot16, rot12, rot8, rot7);
+        g_vec(s0.ref, s5.ref, s10.ref, s15.ref, m14, m10, rot16, rot12, rot8, rot7);
+        g_vec(s1.ref, s6.ref, s11.ref, s12.ref, m2, m12, rot16, rot12, rot8, rot7);
+        g_vec(s2.ref, s7.ref, s8.ref, s13.ref, m3, m4, rot16, rot12, rot8, rot7);
+        g_vec(s3.ref, s4.ref, s9.ref, s14.ref, m7, m13, rot16, rot12, rot8, rot7);
+
+        cv0 = s0.bit_xor(s8);
+        cv1 = s1.bit_xor(s9);
+        cv2 = s2.bit_xor(s10);
+        cv3 = s3.bit_xor(s11);
+        cv4 = s4.bit_xor(s12);
+        cv5 = s5.bit_xor(s13);
+        cv6 = s6.bit_xor(s14);
+        cv7 = s7.bit_xor(s15);
+    }
+
+    let out_t = transpose_8x8(Vec8x8 { r0: cv0, r1: cv1, r2: cv2, r3: cv3, r4: cv4, r5: cv5, r6: cv6, r7: cv7 });
+    [
+        out_t.r0.to_array(),
+        out_t.r1.to_array(),
+        out_t.r2.to_array(),
+        out_t.r3.to_array(),
+        out_t.r4.to_array(),
+        out_t.r5.to_array(),
+        out_t.r6.to_array(),
+        out_t.r7.to_array(),
+    ]
+}

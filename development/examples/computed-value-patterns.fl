@@ -1,14 +1,5 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Int = .Integer'builtin;
-typealias Byte = .u8'builtin;
+typealias Int = Integer;
+typealias Byte = u8;
 typealias Text = ""'type;
 
 comptime fn first() -> Int {
@@ -61,7 +52,7 @@ comptime fn run() -> Tuple<Int, Int, Int, bool, bool, bool, bool, Int> {
 
 comptime fn scalar_equal() -> Tuple<bool, bool, bool, bool, bool, bool> {
     let byte: Byte = 255;
-    let signed: .i8'builtin = -128;
+    let signed: i8 = -128;
     (true == true, true != false, 'a' != 'b', "hello" == "hello", byte == 255, signed != 127)
 }
 

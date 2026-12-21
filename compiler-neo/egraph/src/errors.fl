@@ -1,0 +1,46 @@
+{-
+    `luna_egraph.errors` — E-Graph 饱和提取与规则包验真错误类型。
+
+    遵循 `AGENTS.md` §5：错误枚举严格使用 `PascalCaseErr` 与 `PascalCase` 变体。
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum EGraphErr {
+    InvalidClassId,
+    InvalidNodeId,
+    InvalidSlotId,
+    SlotArityOverflow,
+    CycleDetected,
+    InvalidStateInterleaving,
+    StatewalkWidthExceeded,
+    FrameBoundExceeded,
+    NodeBudgetExceeded,
+    FuelExhausted,
+    LatticeContradiction,
+}
+
+derive Clone, Copy, Eq, Debug for EGraphErr;
+
+unsafe impl Send for EGraphErr {}
+
+unsafe impl Sync for EGraphErr {}
+
+pub enum RulePkgErr {
+    MissingProofCert,
+    InvalidProofCert,
+    CounterexampleFound { witness: u64 },
+    SolverTimeout,
+    SolverUnknown,
+    Tier2Unauthorized,
+    SandboxFuelExceeded,
+    SandboxMemoryExceeded,
+    TargetFeatureUnsupported,
+    DuplicateRule,
+}
+
+derive Clone, Copy, Eq, Debug for RulePkgErr;
+
+unsafe impl Send for RulePkgErr {}
+
+unsafe impl Sync for RulePkgErr {}

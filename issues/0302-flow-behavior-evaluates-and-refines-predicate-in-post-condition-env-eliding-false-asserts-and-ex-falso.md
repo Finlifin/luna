@@ -1,7 +1,7 @@
 # Issue 0302: `flow_behavior.rs` Evaluates and Refines `ExprView::Predicate` in Post-Condition `ArithEnv` Without Purity Guard, Silently Eliding False `asserts` in `P5` and Creating `verified fn` Ex-Falso Div-by-Zero / Infinite Recursion
 
 - **Severity**: **Sev-0** (`verified fn` + `^attrs.purity.p5` verifier soundness breach: silently elides a **runtime-false `asserts`** while attaching LLVM `willreturn memory(none)` at `-O0` and `-O2`, AND turns a **runtime-true `assumes`** into `env.unreachable = true` (ex falso quodlibet), certifying guaranteed division by zero `100 / 0` (`SIGILL`) and unbounded infinite recursion in `verified fn`)
-- **Status**: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121` with `--sysroot library-s1-astra3`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121` with `--sysroot library-s1-astra3`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/flow_behavior.rs:2517-2612` (`ExprView::Predicate`: walks `condition` mutating `env` at line 2522, then calls `eval_bool_predicate(env, condition)` at lines 2555 & 2573 and `refine_env_with_expr(env, condition, true)` at lines 2528, 2552, 2576, 2589 in the **post-condition** `env` without checking `expr_is_pure_arith(self.body, condition)`)
   - Related omission at `compiler/fcu_verify/src/flow_behavior.rs:3220-3237` (`ExprView::ScalarEq | ScalarLe | ScalarLt | ScalarGt | ScalarGe`: calls `eval_expr_arith(env, expr)` after walking `left` and `right` without checking `expr_is_pure_arith(self.body, expr)`, unlike `ExprView::IntBinary` at line 2690)

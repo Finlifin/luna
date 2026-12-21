@@ -1,0 +1,945 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_verify_round2_soundness_e2e.rs",
+  "group": "soundness_fcu",
+  "cases": [
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0032_nested_pointer_argmem_o0_and_o2::r1",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "fn write_through_double_ptr(pp: **i32) {\n    pp.*.* = 7;\n}\nfn main() -> i32 {\n    var x: i32 = 0;\n    let p: *i32 = x.ref;\n    write_through_double_ptr(p.ref);\n    x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 7,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0032_nested_pointer_argmem_o0_and_o2::r2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "struct Bomb {\n    id: i32,\n    log: *i32,\n}\nimpl Drop for Bomb {\n    fn drop(*self) {\n        self.log.*.* = self.log.*.* + self.id.*;\n    }\n}\nfn take_one(a: Bomb) {\n}\nfn main() -> i32 {\n    var log: i32 = 0;\n    take_one(Bomb { id: 1, log: log.ref });\n    log\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0032_nested_pointer_argmem_o0_and_o2::r3",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "struct Env { out: *i32 }\nstruct Res where quote env: lift *Env { id: i32 }\nimpl Res<env> where quote env: lift *Env {\n    fn touch(*self) {\n        env.out.*.* = 9;\n    }\n}\nfn main() -> i32 {\n    var log: i32 = 0;\n    let e = Env { out: log.ref };\n    let r = Res<e.ref> { id: 1 };\n    r.touch();\n    log\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 9,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0032_nested_pointer_argmem_o0_and_o2::r4",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "^attrs.effects.direct_passing\neffect get_bomb() -> Bomb;\nstruct Bomb {\n    id: i32,\n    log: *i32,\n}\nimpl Drop for Bomb {\n    fn drop(*self) {\n        self.log.*.* = self.log.*.* + self.id.*;\n    }\n}\nfn run_with_bomb(log: *i32) {\n    let b = get_bomb()# {\n        get_bomb() => Bomb { id: 3, log: log }\n    };\n}\nfn main() -> i32 {\n    var log: i32 = 0;\n    run_with_bomb(log.ref);\n    log\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 3,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0033_and_0045a_nested_copy_field_and_temp_rvalue_drops::nested_partial_move_err",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Inner { id: i32 }\nimpl Drop for Inner { fn drop(*self) {} }\nstruct Wrap { inner: Inner }\nfn eat_inner(i: Inner) {}\nfn eat_wrap(w: Wrap) {}\nfn main() -> i32 {\n    let w = Wrap { inner: Inner { id: 1 } };\n    eat_inner(w.inner);\n    eat_wrap(w);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7408"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0033_and_0045a_nested_copy_field_and_temp_rvalue_drops::temp_linear_proj_err",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Tok { id: i32 }\nimpl Linear for Tok {}\nfn make_tok() -> Tok { Tok { id: 1 } }\nfn main() -> i32 {\n    let x = make_tok().id;\n    x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0033_and_0045a_nested_copy_field_and_temp_rvalue_drops::temp_linear_tag_name_err",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Tok { id: i32 }\nimpl Linear for Tok {}\nenum Status { ready(Tok), empty }\nfn make_tok() -> Tok { Tok { id: 1 } }\nfn main() -> i32 {\n    let _ = Status.ready(make_tok())'tag_name;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0033_and_0045a_nested_copy_field_and_temp_rvalue_drops::nested_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "struct Inner {\n    id: i32,\n    log: *i32,\n}\nimpl Drop for Inner {\n    fn drop(*self) {\n        self.log.*.* = self.log.*.* + self.id.*;\n    }\n}\nstruct Wrap {\n    inner: Inner,\n}\nstruct Outer {\n    wrap: Wrap,\n}\nfn eat_wrap(w: Wrap) {}\nfn main() -> i32 {\n    var log: i32 = 0;\n    let w = Wrap { inner: Inner { id: 10, log: log.ref } };\n    let a = w.inner.id;\n    let b = w.inner.id;\n    eat_wrap(w);\n    let o = Outer { wrap: Wrap { inner: Inner { id: 5, log: log.ref } } };\n    let c = o.wrap.inner.id;\n    -- a=10, b=10, c=5, w dropped (+10), o2 dropped at do exit (+5) => 40\n    var log2: i32 = 0;\n    do {\n        let o2 = Outer { wrap: Wrap { inner: Inner { id: 5, log: log2.ref } } };\n        let _ = o2.wrap.inner.id;\n    };\n    a + b + c + log + log2\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 40,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0033_and_0045a_nested_copy_field_and_temp_rvalue_drops::temp_proj_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "struct Trace {\n    id: i32,\n    log: *i32,\n}\nimpl Drop for Trace {\n    fn drop(*self) {\n        self.log.*.* = self.log.*.* + self.id.*;\n    }\n}\nstruct Pair {\n    first: Trace,\n    second: Trace,\n}\nenum Status {\n    ready(Trace),\n    empty,\n}\nfn make(id: i32, log: *i32) -> Trace {\n    Trace { id: id, log: log }\n}\nfn make_pair(a: i32, b: i32, log: *i32) -> Pair {\n    Pair { first: Trace { id: a, log: log }, second: Trace { id: b, log: log } }\n}\nfn take_i32(x: i32) -> i32 { x }\nfn main() -> i32 {\n    var log: i32 = 0;\n    let id1 = make(7, log.ref).id;\n    let id2 = take_i32(make(3, log.ref).id);\n    let ok1 = true and (make(4, log.ref).id > 0);\n    let ok2 = false and (make(100, log.ref).id > 0);\n    let tag = Status.ready(Trace { id: 5, log: log.ref })'tag_name;\n    var pair_log: i32 = 0;\n    do {\n        let kept = make_pair(2, 6, pair_log.ref).first;\n        -- `second` (6) must have dropped already; `kept` (2) drops at end of `do`.\n        let _ = kept.id;\n    };\n    let bonus = if ok1 and (not ok2) and tag == \"ready\" { 1 } else { 0 };\n    -- log = 7 + 3 + 4 + 5 = 19, pair_log = 6 + 2 = 8, id1+id2 = 10, bonus = 1 => 38\n    log + pair_log + id1 + id2 + bonus\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 38,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_priv_stash_uaf",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\nfn stash(out: **Boxed, p: *Boxed) {\n    out.* = p;\n}\nfn main() -> i32 {\n    var dummy = Boxed { v: 0 };\n    var stolen: *Boxed = dummy.ref;\n    do {\n        let b = Boxed { v: 111 };\n        stash(stolen.ref, b.ref);\n    };\n    stolen.v.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302|E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original OR assertion: E7302 || E7306"
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_pub_stash_undeclared",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\npub fn stash_pub(out: **Boxed, p: *Boxed) {\n    out.* = p;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_pub_stash_explicit_uaf",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\npub fn stash_explicit(out: **Boxed, p: *Boxed)\nwhere outcomes write(out) and connect(p, out)\n{\n    out.* = p;\n}\nfn main() -> i32 {\n    var dummy = Boxed { v: 0 };\n    var stolen: *Boxed = dummy.ref;\n    do {\n        let b = Boxed { v: 111 };\n        stash_explicit(stolen.ref, b.ref);\n    };\n    stolen.v.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302|E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original OR assertion: E7302 || E7306"
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_pub_stash_missing_connect",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\npub fn stash_bad_outcomes(out: **Boxed, p: *Boxed)\nwhere outcomes write(out)\n{\n    out.* = p;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_a_handler_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\neffect stash(p: *Boxed);\nfn producer() -> #stash void {\n    let b = Boxed { v: 111 };\n    stash(b.ref)#;\n}\nfn leak_via_handler() -> i32 {\n    var dummy = Boxed { v: 0 };\n    var stolen: *Boxed = dummy.ref;\n    producer()# {\n        stash(p) => { stolen = p; }\n    };\n    stolen.v.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_a_inline_do_handler_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\neffect stash(p: *Boxed);\nfn main() -> i32 {\n    var dummy = Boxed { v: 0 };\n    var stolen: *Boxed = dummy.ref;\n    do {\n        let b = Boxed { v: 111 };\n        stash(b.ref)#;\n    }# {\n        stash(p) => { stolen = p; }\n    };\n    stolen.v.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_b_unannotated_effect_return",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "effect leak(p: *i32) -> *i32;\nfn main() -> i32 {\n    let q = do {\n        let x = 77i32;\n        leak(x.ref)#\n    }# {\n        leak(p) => p\n    };\n    q.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7304"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_b_annotated_effect_uaf",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "effect echo(p: *i32) -> &p *i32;\nfn bad() -> #echo i32 {\n    let q = do {\n        let x = 77i32;\n        echo(x.ref)#\n    };\n    q.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_c_callback_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\nfn sender(cb: %c fn(*Boxed)) where c: Type.vars.Closure {\n    let b = Boxed { v: 222 };\n    cb(b.ref);\n}\nfn main() -> i32 {\n    var dummy = Boxed { v: 0 };\n    var stolen: *Boxed = dummy.ref;\n    let st = stolen.ref;\n    sender(|p: *Boxed| { st.* = p; });\n    stolen.v.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_sysroot_optional_inspect_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\nfn main() -> i32 {\n    var dummy = Boxed { v: 0 };\n    var stolen: *Boxed = dummy.ref;\n    let sp = stolen.ref;\n    let opt: ?Boxed = Boxed { v: 99 };\n    let _ = opt.inspect(|p| { sp.* = p; });\n    stolen.v.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_sysroot_error_inspect_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum DummyErr { Bad }\nstruct Boxed { v: i32 }\nfn ok_val() -> !DummyErr Boxed { Boxed { v: 99 } }\nfn main() -> i32 {\n    var dummy = Boxed { v: 0 };\n    var stolen: *Boxed = dummy.ref;\n    let sp = stolen.ref;\n    let res = ok_val();\n    let _ = res.inspect(|p| { sp.* = p; });\n    stolen.v.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0022_connect_handler_and_callback_escape_matrix::e22_valid",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "struct Boxed { v: i32 }\neffect touch() -> bool;\npub fn safe_write_scalar(out: *i32, v: i32) {\n    out.* = v;\n}\npub fn stash_explicit(out: **Boxed, p: *Boxed)\nwhere outcomes write(out) and connect(p, out)\n{\n    out.* = p;\n}\nfn main() -> i32 {\n    var num: i32 = 0;\n    safe_write_scalar(num.ref, 10);\n\n    let outer_b = Boxed { v: 12 };\n    var dummy = Boxed { v: 0 };\n    var slot: *Boxed = dummy.ref;\n    stash_explicit(slot.ref, outer_b.ref);\n\n    var flag = false;\n    let target = flag.ref;\n    let ok = touch()# {\n        touch() => do { target.* = true; target.* }\n    };\n\n    var sum: i32 = 0;\n    let sum_ptr = sum.ref;\n    let opt: ?Boxed = Boxed { v: 7 };\n    let _ = opt.inspect(|p| {\n        let local_copy = p;\n        sum_ptr.* = sum_ptr.* + local_copy.v.*;\n    });\n\n    let bonus = if ok and flag { 1 } else { 0 };\n    num + slot.v.* + sum + bonus\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 30,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0023_runtime_dependent_quote_escape_and_drop_matrix::q23_a_use_after_scope",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Env { val: i32 }\nstruct Res where quote env: lift *Env { id: i32 }\nimpl Res<env> where quote env: lift *Env {\n    fn read(*self) -> i32 { env.val.* }\n}\nfn main() -> i32 {\n    let r = do {\n        let e = Env { val: 77 };\n        Res<e.ref> { id: 1 }\n    };\n    r.read()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0023_runtime_dependent_quote_escape_and_drop_matrix::q23_b_drop_after_scope",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Env { out: *i32 }\nstruct Res where quote env: lift *Env { id: i32 }\nimpl Drop for Res<env> where quote env: lift *Env {\n    fn drop(*self) {\n        env.out.*.* = env.out.*.* + self.id.*;\n    }\n}\nfn main() -> i32 {\n    var log: i32 = 0;\n    do {\n        let r = do {\n            let e = Env { out: log.ref };\n            Res<e.ref> { id: 1 }\n        };\n    };\n    log\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0023_runtime_dependent_quote_escape_and_drop_matrix::q23_c_bare_impl_drop_rejected",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Env { out: *i32 }\nstruct Res where quote env: lift *Env { id: i32 }\nimpl Drop for Res where quote env: lift *Env {\n    fn drop(*self) {\n        env.out.*.* = 1;\n    }\n}\nfn main() -> i32 {\n    var log: i32 = 0;\n    let e = Env { out: log.ref };\n    let r = Res<e.ref> { id: 1 };\n    log\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "missing required type/quote argument"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0023_runtime_dependent_quote_escape_and_drop_matrix::q23_d_closure_capture_quote_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Env { val: i32 }\nstruct Res where quote env: lift *Env { id: i32 }\nimpl Res<env> where quote env: lift *Env {\n    fn read(*self) -> i32 { env.val.* }\n}\nfn main() -> i32 {\n    let f = do {\n        let e = Env { val: 77 };\n        let r = Res<e.ref> { id: 1 };\n        || r.read()\n    };\n    f()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302|E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original OR assertion: E7302 || E7306"
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0023_runtime_dependent_quote_escape_and_drop_matrix::q23_valid",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "struct Env { val: i32, out: *i32 }\nstruct Res where quote env: lift *Env { id: i32 }\nimpl Res<env> where quote env: lift *Env {\n    fn read(*self) -> i32 { env.val.* + self.id.* }\n}\nimpl Drop for Res<env> where quote env: lift *Env {\n    fn drop(*self) {\n        env.out.*.* = env.out.*.* + self.id.*;\n    }\n}\nfn main() -> i32 {\n    var log: i32 = 0;\n    let v = do {\n        let e = Env { val: 30, out: log.ref };\n        let r = Res<e.ref> { id: 5 };\n        r.read()\n    };\n    v + log\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 40,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::issue_0023_runtime_dependent_quote_escape_and_drop_matrix::q23_default_alloc",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.mem.Box;\nfn main() -> i32 {\n    let b = do {\n        Box<i32>.new(42i32)\n    };\n    b.get()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::quote_requires_stable_input_and_preserves_snapshot_for_drop::construct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Env { id: i32, log: *i32 }\nstruct Ticket where quote env: lift *Env { id: i32 }\nimpl Ticket<env> where quote env: lift *Env {\n    fn read(*self) -> i32 { env.id.* }\n}\nimpl Drop for Ticket<env> where quote env: lift *Env {\n    fn drop(*self) { env.log.*.* = env.log.*.* + self.id.*; }\n}\nfn read() -> i32 where quote env: lift *Env { env.id.* }\n\nfn main() -> i32 {\n    var log: i32 = 0;\n    let a = Env { id: 7, log: log.ref };\n    var p: *Env = a.ref;\n    let t = Ticket<p> { id: 3 };\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "stable path",
+          "let snap = p;"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::quote_requires_stable_input_and_preserves_snapshot_for_drop::named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Env { id: i32, log: *i32 }\nstruct Ticket where quote env: lift *Env { id: i32 }\nimpl Ticket<env> where quote env: lift *Env {\n    fn read(*self) -> i32 { env.id.* }\n}\nimpl Drop for Ticket<env> where quote env: lift *Env {\n    fn drop(*self) { env.log.*.* = env.log.*.* + self.id.*; }\n}\nfn read() -> i32 where quote env: lift *Env { env.id.* }\n\nfn main() -> i32 {\n    var log: i32 = 0;\n    let a = Env { id: 7, log: log.ref };\n    var p: *Env = a.ref;\n    let t = Ticket<.env = p> { id: 3 };\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "stable path",
+          "let snap = p;"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::quote_requires_stable_input_and_preserves_snapshot_for_drop::annotation",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Env { id: i32, log: *i32 }\nstruct Ticket where quote env: lift *Env { id: i32 }\nimpl Ticket<env> where quote env: lift *Env {\n    fn read(*self) -> i32 { env.id.* }\n}\nimpl Drop for Ticket<env> where quote env: lift *Env {\n    fn drop(*self) { env.log.*.* = env.log.*.* + self.id.*; }\n}\nfn read() -> i32 where quote env: lift *Env { env.id.* }\n\nfn main() -> i32 {\n    var log: i32 = 0;\n    let a = Env { id: 7, log: log.ref };\n    var p: *Env = a.ref;\n    let t: ?Ticket<p> = null;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "stable path",
+          "let snap = p;"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::quote_requires_stable_input_and_preserves_snapshot_for_drop::call",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Env { id: i32, log: *i32 }\nstruct Ticket where quote env: lift *Env { id: i32 }\nimpl Ticket<env> where quote env: lift *Env {\n    fn read(*self) -> i32 { env.id.* }\n}\nimpl Drop for Ticket<env> where quote env: lift *Env {\n    fn drop(*self) { env.log.*.* = env.log.*.* + self.id.*; }\n}\nfn read() -> i32 where quote env: lift *Env { env.id.* }\n\nfn main() -> i32 {\n    var log: i32 = 0;\n    let a = Env { id: 7, log: log.ref };\n    var p: *Env = a.ref;\n    let _ = read<p>();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "stable path",
+          "let snap = p;"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::quote_requires_stable_input_and_preserves_snapshot_for_drop::cancel_ref",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Env { id: i32, log: *i32 }\nstruct Ticket where quote env: lift *Env { id: i32 }\nimpl Ticket<env> where quote env: lift *Env {\n    fn read(*self) -> i32 { env.id.* }\n}\nimpl Drop for Ticket<env> where quote env: lift *Env {\n    fn drop(*self) { env.log.*.* = env.log.*.* + self.id.*; }\n}\nfn read() -> i32 where quote env: lift *Env { env.id.* }\n\nfn main() -> i32 {\n    var log: i32 = 0;\n    let a = Env { id: 7, log: log.ref };\n    var p: *Env = a.ref;\n    let _ = read<p.ref.*>();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "stable path",
+          "let snap = p;"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_round2_soundness_e2e::quote_requires_stable_input_and_preserves_snapshot_for_drop::snapshot",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Env { id: i32, log: *i32 }\nstruct Ticket where quote env: lift *Env { id: i32 }\nimpl Ticket<env> where quote env: lift *Env {\n    fn read(*self) -> i32 { env.id.* }\n}\nimpl Drop for Ticket<env> where quote env: lift *Env {\n    fn drop(*self) { env.log.*.* = env.log.*.* + self.id.*; }\n}\nfn read() -> i32 where quote env: lift *Env { env.id.* }\n\nfn main() -> i32 {\n    var l1: i32 = 0;\n    var l2: i32 = 0;\n    var a = Env { id: 10, log: l1.ref };\n    let b = Env { id: 20, log: l2.ref };\n    var p: *Env = a.ref;\n    let value = do {\n        let snap = p;\n        let t = Ticket<snap> { id: 3 };\n        p = b.ref;\n        let next = p;\n        t.read() + read<next>() + read<a.ref>()\n    };\n    value + l1 + 2i32 * l2\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 43,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

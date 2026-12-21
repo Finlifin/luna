@@ -1,7 +1,7 @@
 # Issue 0067: `std.simd.Simd` Safe `pure fn` `div`/`rem`/`shl`/`shr` Emit Unchecked LLVM UB (`SIGFPE` at `-O0` vs Garbage at `-O2`) and `Simd`/`bitcast` Allow Invalid `char` Forgery & LLVM Verifier ICEs
 
 - **Severity**: Critical (Safe `pure fn` LLVM UB & O0-vs-O2 Miscompilation + Safe Invalid-`char` Forgery + LLVM Verifier ICEs)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `library/std/simd/vec.fl` (L28-30 `Simd` struct, L72 `impl Simd<T, N>`, L197-199 `bitcast`, L214-220 `div`/`rem`, L300+ `shl`/`shr`)
   - `compiler/luna/src/host/llvm_capi_builder.rs` (LLVM vector `sdiv`/`udiv`/`srem`/`urem`/`shl`/`lshr`/`ashr`/`bitcast` intrinsic emission)

@@ -120,7 +120,7 @@ where
 
 -- Moving a table moves its values. Domain tags carry no runtime storage.
 -- A shared allocator is required even when the payload is protected by a mutex.
-impl Send for Interner<T, .Tag = Tag, .A = A, .allocator = alloc>
+unsafe impl Send for Interner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash + Send,
     Tag,
@@ -128,7 +128,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Send for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+unsafe impl Send for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash + Send,
     Tag,
@@ -136,7 +136,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+unsafe impl Sync for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash + Sync,
     Tag,

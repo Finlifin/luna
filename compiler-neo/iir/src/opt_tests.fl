@@ -16,23 +16,17 @@ use unit.{IirInstId, IirUnit, RawIirOp}
 use verify_iir.verify_iir_unit;
 use views.IirInstView;
 
-fn emit(
-    ir: *IirUnit<>,
-    op: RawIirOp,
-    args: Slice<IirInstId>,
-    metadata: Slice<u32>,
-    ty: TypeId,
-) -> IirInstId {
+fn emit(ir: *IirUnit, op: RawIirOp, args: Slice<IirInstId>, metadata: Slice<u32>, ty: TypeId) -> IirInstId {
     let data = ir.encode(args, metadata);
     ir.append(op, data, ty, RuntimeEnvId.empty, origin())
 }
 
-fn literal(ir: *IirUnit<>, op: RawIirOp, bits: u64, ty: TypeId) -> IirInstId {
+fn literal(ir: *IirUnit, op: RawIirOp, bits: u64, ty: TypeId) -> IirInstId {
     ir.append(op, bits, ty, RuntimeEnvId.empty, origin())
 }
 
 test direct_effect_inlining_and_capturing_boundary {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     var ir = empty(ty);
     ir.patterns.hot.push(PatHotRow { op: RawPatOp.tuple, data: 0u64 });
@@ -69,7 +63,7 @@ test direct_effect_inlining_and_capturing_boundary {
 }
 
 test bit_folding_and_range_composition {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let wide = TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.primitive_bitvec, 32u32)).unwrap();
     let mid = TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.primitive_bitvec, 16u32)).unwrap();
     let byte = TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.primitive_bitvec, 8u32)).unwrap();
@@ -115,7 +109,7 @@ test bit_folding_and_range_composition {
 }
 
 test scan_hint_preserves_checked_scalar_loop {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let pointer = TypeId.from_term(pool.ref, TermId.ty_ptr_u8).unwrap();
     let byte = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
     let idx = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
@@ -153,13 +147,16 @@ test scan_hint_preserves_checked_scalar_loop {
     verify_iir_unit(ir.ref, pool.ref).unwrap();
     let baseline = ir.raw_data_of(body).unwrap();
     std.panic.assert_eq(mark_byte_scans(ir.ref, pool.ref), 1usize);
-    let view = IirInstView<.unit = ir.ref> { id: root }
-    let .loop_op(loop_data) = view else {
-        std.panic.assert(false);
-        return;
+    do {
+        let ir_ptr = ir.ref;
+        let view = IirInstView<.unit = ir_ptr> { id: root }
+        let .loop_op(loop_data) = view else {
+            std.panic.assert(false);
+            return;
+        }
+        std.panic.assert_eq(loop_data.vector_width, 16u32);
+        std.panic.assert_eq(loop_data.body, body);
     }
-    std.panic.assert_eq(loop_data.vector_width, 16u32);
-    std.panic.assert_eq(loop_data.body, body);
     std.panic.assert_eq(ir.raw_data_of(body).unwrap(), baseline);
     std.panic.assert_eq(mark_byte_scans(ir.ref, pool.ref), 0usize);
     verify_iir_unit(ir.ref, pool.ref).unwrap();
@@ -195,7 +192,7 @@ test scan_hint_preserves_checked_scalar_loop {
 use tests.must_reject;
 
 test devirtualization_preserves_evaluation_order_and_quote_slots {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     let core = ty.term().raw_u32();
     let fn_terms = [core, 2u32, core, core, 10u32];
@@ -244,7 +241,7 @@ test devirtualization_preserves_evaluation_order_and_quote_slots {
 }
 
 test unary_handler_returns_the_consumed_argument {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     var ir = empty(ty);
     ir.locals.push(TypeRef.pure_core(ty.term()));
@@ -276,7 +273,7 @@ test unary_handler_returns_the_consumed_argument {
 }
 
 test shared_request_requires_a_handler_on_each_path {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     var ir = empty(ty);
     ir.patterns.hot.push(PatHotRow { op: RawPatOp.tuple, data: 0u64 });

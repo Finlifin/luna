@@ -1,0 +1,439 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave1_backend_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave1_backend_e2e::snd_06_03_simd_swizzle_dyn_16_32_64_differential_and_cross_target_ir::swizzle_native",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.simd.{u8x16, u8x32, u8x64};\n\nfn check_16(tbl: Array<u8, 16>, idx: Array<u8, 16>) -> bool {\n    let got = u8x16.from_array(tbl).swizzle_dyn(u8x16.from_array(idx)).to_array();\n    for i in 0usize..16usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 16usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\nfn check_32(tbl: Array<u8, 32>, idx: Array<u8, 32>) -> bool {\n    let got = u8x32.from_array(tbl).swizzle_dyn(u8x32.from_array(idx)).to_array();\n    for i in 0usize..32usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 32usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\nfn check_64(tbl: Array<u8, 64>, idx: Array<u8, 64>) -> bool {\n    let got = u8x64.from_array(tbl).swizzle_dyn(u8x64.from_array(idx)).to_array();\n    for i in 0usize..64usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 64usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\npub fn main() -> i32 {\n    -- Non-zero distinctive byte tables so accidental wrapping vs zeroing always shows up.\n    var t16 = Array<u8, 16>.from_repeat(0u8);\n    for i in 0usize..16usize {\n        t16[i] = (0xA0u8 + i.as(u8));\n    }\n    var t32 = Array<u8, 32>.from_repeat(0u8);\n    for i in 0usize..32usize {\n        t32[i] = (0x41u8 + i.as(u8));\n    }\n    var t64 = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        t64[i] = (0x21u8 + i.as(u8));\n    }\n\n    -- 1. 16B: boundary indices 0..15, 16..127 (previously wrapped by raw pshufb!), 128..255.\n    let idx16_oob: Array<u8, 16> = [\n        0u8, 15u8, 16u8, 17u8, 31u8, 32u8, 47u8, 63u8,\n        64u8, 100u8, 126u8, 127u8, 128u8, 129u8, 200u8, 255u8,\n    ];\n    return 1i32 while not check_16(t16, idx16_oob);\n\n    -- Exhaustive sweep over all 256 u8 index values for 16B (16 windows x 16 lanes).\n    for base in 0usize..16usize {\n        var sweep = Array<u8, 16>.from_repeat(0u8);\n        for j in 0usize..16usize {\n            sweep[j] = (base * 16usize + j).as(u8);\n        }\n        return 2i32 while not check_16(t16, sweep);\n    }\n\n    -- 2. 32B: explicit cross-lane permutation (low 16 lanes read high 16..31, high 16 read 0..15)\n    --    plus out-of-range 32..127 and 128..255 indices.\n    var idx32_cross = Array<u8, 32>.from_repeat(0u8);\n    for i in 0usize..16usize {\n        idx32_cross[i] = (31usize - i).as(u8);\n        idx32_cross[i + 16usize] = (15usize - i).as(u8);\n    }\n    return 3i32 while not check_32(t32, idx32_cross);\n\n    -- Exhaustive sweep over all 256 u8 index values for 32B (8 windows x 32 lanes).\n    for base in 0usize..8usize {\n        var sweep = Array<u8, 32>.from_repeat(0u8);\n        for j in 0usize..32usize {\n            sweep[j] = (base * 32usize + j).as(u8);\n        }\n        return 4i32 while not check_32(t32, sweep);\n    }\n\n    -- 3. 64B: every 16B chunk reads from all 4 chunks (reverse + interleaved cross-lane)\n    --    plus exhaustive 0..=255 sweep (4 windows x 64 lanes).\n    var idx64_cross = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        idx64_cross[i] = (63usize - i).as(u8);\n    }\n    return 5i32 while not check_64(t64, idx64_cross);\n\n    var idx64_interleave = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        let chunk = i % 4usize;\n        let off = i / 4usize;\n        idx64_interleave[i] = (chunk * 16usize + off).as(u8);\n    }\n    return 6i32 while not check_64(t64, idx64_interleave);\n\n    for base in 0usize..4usize {\n        var sweep = Array<u8, 64>.from_repeat(0u8);\n        for j in 0usize..64usize {\n            sweep[j] = (base * 64usize + j).as(u8);\n        }\n        return 7i32 while not check_64(t64, sweep);\n    }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_backend_e2e::snd_06_03_simd_swizzle_dyn_16_32_64_differential_and_cross_target_ir::swizzle_ir_x86_generic",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nuse std.simd.{u8x16, u8x32, u8x64};\n\nfn check_16(tbl: Array<u8, 16>, idx: Array<u8, 16>) -> bool {\n    let got = u8x16.from_array(tbl).swizzle_dyn(u8x16.from_array(idx)).to_array();\n    for i in 0usize..16usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 16usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\nfn check_32(tbl: Array<u8, 32>, idx: Array<u8, 32>) -> bool {\n    let got = u8x32.from_array(tbl).swizzle_dyn(u8x32.from_array(idx)).to_array();\n    for i in 0usize..32usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 32usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\nfn check_64(tbl: Array<u8, 64>, idx: Array<u8, 64>) -> bool {\n    let got = u8x64.from_array(tbl).swizzle_dyn(u8x64.from_array(idx)).to_array();\n    for i in 0usize..64usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 64usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\npub fn main() -> i32 {\n    -- Non-zero distinctive byte tables so accidental wrapping vs zeroing always shows up.\n    var t16 = Array<u8, 16>.from_repeat(0u8);\n    for i in 0usize..16usize {\n        t16[i] = (0xA0u8 + i.as(u8));\n    }\n    var t32 = Array<u8, 32>.from_repeat(0u8);\n    for i in 0usize..32usize {\n        t32[i] = (0x41u8 + i.as(u8));\n    }\n    var t64 = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        t64[i] = (0x21u8 + i.as(u8));\n    }\n\n    -- 1. 16B: boundary indices 0..15, 16..127 (previously wrapped by raw pshufb!), 128..255.\n    let idx16_oob: Array<u8, 16> = [\n        0u8, 15u8, 16u8, 17u8, 31u8, 32u8, 47u8, 63u8,\n        64u8, 100u8, 126u8, 127u8, 128u8, 129u8, 200u8, 255u8,\n    ];\n    return 1i32 while not check_16(t16, idx16_oob);\n\n    -- Exhaustive sweep over all 256 u8 index values for 16B (16 windows x 16 lanes).\n    for base in 0usize..16usize {\n        var sweep = Array<u8, 16>.from_repeat(0u8);\n        for j in 0usize..16usize {\n            sweep[j] = (base * 16usize + j).as(u8);\n        }\n        return 2i32 while not check_16(t16, sweep);\n    }\n\n    -- 2. 32B: explicit cross-lane permutation (low 16 lanes read high 16..31, high 16 read 0..15)\n    --    plus out-of-range 32..127 and 128..255 indices.\n    var idx32_cross = Array<u8, 32>.from_repeat(0u8);\n    for i in 0usize..16usize {\n        idx32_cross[i] = (31usize - i).as(u8);\n        idx32_cross[i + 16usize] = (15usize - i).as(u8);\n    }\n    return 3i32 while not check_32(t32, idx32_cross);\n\n    -- Exhaustive sweep over all 256 u8 index values for 32B (8 windows x 32 lanes).\n    for base in 0usize..8usize {\n        var sweep = Array<u8, 32>.from_repeat(0u8);\n        for j in 0usize..32usize {\n            sweep[j] = (base * 32usize + j).as(u8);\n        }\n        return 4i32 while not check_32(t32, sweep);\n    }\n\n    -- 3. 64B: every 16B chunk reads from all 4 chunks (reverse + interleaved cross-lane)\n    --    plus exhaustive 0..=255 sweep (4 windows x 64 lanes).\n    var idx64_cross = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        idx64_cross[i] = (63usize - i).as(u8);\n    }\n    return 5i32 while not check_64(t64, idx64_cross);\n\n    var idx64_interleave = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        let chunk = i % 4usize;\n        let off = i / 4usize;\n        idx64_interleave[i] = (chunk * 16usize + off).as(u8);\n    }\n    return 6i32 while not check_64(t64, idx64_interleave);\n\n    for base in 0usize..4usize {\n        var sweep = Array<u8, 64>.from_repeat(0u8);\n        for j in 0usize..64usize {\n            sweep[j] = (base * 64usize + j).as(u8);\n        }\n        return 7i32 while not check_64(t64, sweep);\n    }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--target-cpu",
+        "x86-64"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [
+          "llvm.x86.ssse3.pshuf.b",
+          "llvm.x86.avx2.pshuf.b",
+          "llvm.x86.avx512.pshuf.b"
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_backend_e2e::snd_06_03_simd_swizzle_dyn_16_32_64_differential_and_cross_target_ir::swizzle_ir_x86_v3",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nuse std.simd.{u8x16, u8x32, u8x64};\n\nfn check_16(tbl: Array<u8, 16>, idx: Array<u8, 16>) -> bool {\n    let got = u8x16.from_array(tbl).swizzle_dyn(u8x16.from_array(idx)).to_array();\n    for i in 0usize..16usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 16usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\nfn check_32(tbl: Array<u8, 32>, idx: Array<u8, 32>) -> bool {\n    let got = u8x32.from_array(tbl).swizzle_dyn(u8x32.from_array(idx)).to_array();\n    for i in 0usize..32usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 32usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\nfn check_64(tbl: Array<u8, 64>, idx: Array<u8, 64>) -> bool {\n    let got = u8x64.from_array(tbl).swizzle_dyn(u8x64.from_array(idx)).to_array();\n    for i in 0usize..64usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 64usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\npub fn main() -> i32 {\n    -- Non-zero distinctive byte tables so accidental wrapping vs zeroing always shows up.\n    var t16 = Array<u8, 16>.from_repeat(0u8);\n    for i in 0usize..16usize {\n        t16[i] = (0xA0u8 + i.as(u8));\n    }\n    var t32 = Array<u8, 32>.from_repeat(0u8);\n    for i in 0usize..32usize {\n        t32[i] = (0x41u8 + i.as(u8));\n    }\n    var t64 = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        t64[i] = (0x21u8 + i.as(u8));\n    }\n\n    -- 1. 16B: boundary indices 0..15, 16..127 (previously wrapped by raw pshufb!), 128..255.\n    let idx16_oob: Array<u8, 16> = [\n        0u8, 15u8, 16u8, 17u8, 31u8, 32u8, 47u8, 63u8,\n        64u8, 100u8, 126u8, 127u8, 128u8, 129u8, 200u8, 255u8,\n    ];\n    return 1i32 while not check_16(t16, idx16_oob);\n\n    -- Exhaustive sweep over all 256 u8 index values for 16B (16 windows x 16 lanes).\n    for base in 0usize..16usize {\n        var sweep = Array<u8, 16>.from_repeat(0u8);\n        for j in 0usize..16usize {\n            sweep[j] = (base * 16usize + j).as(u8);\n        }\n        return 2i32 while not check_16(t16, sweep);\n    }\n\n    -- 2. 32B: explicit cross-lane permutation (low 16 lanes read high 16..31, high 16 read 0..15)\n    --    plus out-of-range 32..127 and 128..255 indices.\n    var idx32_cross = Array<u8, 32>.from_repeat(0u8);\n    for i in 0usize..16usize {\n        idx32_cross[i] = (31usize - i).as(u8);\n        idx32_cross[i + 16usize] = (15usize - i).as(u8);\n    }\n    return 3i32 while not check_32(t32, idx32_cross);\n\n    -- Exhaustive sweep over all 256 u8 index values for 32B (8 windows x 32 lanes).\n    for base in 0usize..8usize {\n        var sweep = Array<u8, 32>.from_repeat(0u8);\n        for j in 0usize..32usize {\n            sweep[j] = (base * 32usize + j).as(u8);\n        }\n        return 4i32 while not check_32(t32, sweep);\n    }\n\n    -- 3. 64B: every 16B chunk reads from all 4 chunks (reverse + interleaved cross-lane)\n    --    plus exhaustive 0..=255 sweep (4 windows x 64 lanes).\n    var idx64_cross = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        idx64_cross[i] = (63usize - i).as(u8);\n    }\n    return 5i32 while not check_64(t64, idx64_cross);\n\n    var idx64_interleave = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        let chunk = i % 4usize;\n        let off = i / 4usize;\n        idx64_interleave[i] = (chunk * 16usize + off).as(u8);\n    }\n    return 6i32 while not check_64(t64, idx64_interleave);\n\n    for base in 0usize..4usize {\n        var sweep = Array<u8, 64>.from_repeat(0u8);\n        for j in 0usize..64usize {\n            sweep[j] = (base * 64usize + j).as(u8);\n        }\n        return 7i32 while not check_64(t64, sweep);\n    }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--target-cpu",
+        "x86-64-v3"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "llvm.x86.ssse3.pshuf.b.128",
+          "llvm.x86.avx2.pshuf.b",
+          "icmp ult <16 x i8>",
+          "icmp ult <32 x i8>"
+        ],
+        "ir_absent": [
+          "llvm.x86.avx512.pshuf.b"
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_backend_e2e::snd_06_03_simd_swizzle_dyn_16_32_64_differential_and_cross_target_ir::swizzle_ir_aarch64",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nuse std.simd.{u8x16, u8x32, u8x64};\n\nfn check_16(tbl: Array<u8, 16>, idx: Array<u8, 16>) -> bool {\n    let got = u8x16.from_array(tbl).swizzle_dyn(u8x16.from_array(idx)).to_array();\n    for i in 0usize..16usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 16usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\nfn check_32(tbl: Array<u8, 32>, idx: Array<u8, 32>) -> bool {\n    let got = u8x32.from_array(tbl).swizzle_dyn(u8x32.from_array(idx)).to_array();\n    for i in 0usize..32usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 32usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\nfn check_64(tbl: Array<u8, 64>, idx: Array<u8, 64>) -> bool {\n    let got = u8x64.from_array(tbl).swizzle_dyn(u8x64.from_array(idx)).to_array();\n    for i in 0usize..64usize {\n        let k = idx[i].*.as(usize);\n        let expected: u8 = if k < 64usize { tbl[k].* } else { 0u8 };\n        return false while got[i].* != expected;\n    }\n    true\n}\n\npub fn main() -> i32 {\n    -- Non-zero distinctive byte tables so accidental wrapping vs zeroing always shows up.\n    var t16 = Array<u8, 16>.from_repeat(0u8);\n    for i in 0usize..16usize {\n        t16[i] = (0xA0u8 + i.as(u8));\n    }\n    var t32 = Array<u8, 32>.from_repeat(0u8);\n    for i in 0usize..32usize {\n        t32[i] = (0x41u8 + i.as(u8));\n    }\n    var t64 = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        t64[i] = (0x21u8 + i.as(u8));\n    }\n\n    -- 1. 16B: boundary indices 0..15, 16..127 (previously wrapped by raw pshufb!), 128..255.\n    let idx16_oob: Array<u8, 16> = [\n        0u8, 15u8, 16u8, 17u8, 31u8, 32u8, 47u8, 63u8,\n        64u8, 100u8, 126u8, 127u8, 128u8, 129u8, 200u8, 255u8,\n    ];\n    return 1i32 while not check_16(t16, idx16_oob);\n\n    -- Exhaustive sweep over all 256 u8 index values for 16B (16 windows x 16 lanes).\n    for base in 0usize..16usize {\n        var sweep = Array<u8, 16>.from_repeat(0u8);\n        for j in 0usize..16usize {\n            sweep[j] = (base * 16usize + j).as(u8);\n        }\n        return 2i32 while not check_16(t16, sweep);\n    }\n\n    -- 2. 32B: explicit cross-lane permutation (low 16 lanes read high 16..31, high 16 read 0..15)\n    --    plus out-of-range 32..127 and 128..255 indices.\n    var idx32_cross = Array<u8, 32>.from_repeat(0u8);\n    for i in 0usize..16usize {\n        idx32_cross[i] = (31usize - i).as(u8);\n        idx32_cross[i + 16usize] = (15usize - i).as(u8);\n    }\n    return 3i32 while not check_32(t32, idx32_cross);\n\n    -- Exhaustive sweep over all 256 u8 index values for 32B (8 windows x 32 lanes).\n    for base in 0usize..8usize {\n        var sweep = Array<u8, 32>.from_repeat(0u8);\n        for j in 0usize..32usize {\n            sweep[j] = (base * 32usize + j).as(u8);\n        }\n        return 4i32 while not check_32(t32, sweep);\n    }\n\n    -- 3. 64B: every 16B chunk reads from all 4 chunks (reverse + interleaved cross-lane)\n    --    plus exhaustive 0..=255 sweep (4 windows x 64 lanes).\n    var idx64_cross = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        idx64_cross[i] = (63usize - i).as(u8);\n    }\n    return 5i32 while not check_64(t64, idx64_cross);\n\n    var idx64_interleave = Array<u8, 64>.from_repeat(0u8);\n    for i in 0usize..64usize {\n        let chunk = i % 4usize;\n        let off = i / 4usize;\n        idx64_interleave[i] = (chunk * 16usize + off).as(u8);\n    }\n    return 6i32 while not check_64(t64, idx64_interleave);\n\n    for base in 0usize..4usize {\n        var sweep = Array<u8, 64>.from_repeat(0u8);\n        for j in 0usize..64usize {\n            sweep[j] = (base * 64usize + j).as(u8);\n        }\n        return 7i32 while not check_64(t64, sweep);\n    }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "aarch64-unknown-linux-gnu"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "llvm.aarch64.neon.tbl1",
+          "llvm.aarch64.neon.tbl2",
+          "llvm.aarch64.neon.tbl4"
+        ],
+        "ir_absent": [
+          "llvm.x86."
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_backend_e2e::issue_0307_aapcs64_float_union_call_and_return",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub union Aliases {\n    first: f32,\n    second: f32,\n}\n\nimpl Clone for Aliases {\n    fn clone(*self) -> Self {\n        Aliases { first: unsafe { self.*.first } }\n    }\n}\nimpl Copy for Aliases {}\n\n^attrs.abi(.c)\npub fn float_identity(v: Aliases) -> Aliases { v }\n\npub fn main() -> i32 {\n    let value = float_identity(Aliases { first: 2.0f32 });\n    unsafe { value.first.as(i32) } - 2i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "aarch64-unknown-linux-gnu"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "define [1 x float] @float_identity([1 x float]",
+          "call [1 x float] @float_identity([1 x float]"
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_backend_e2e::snd_06_02_c_abi_multi_target_ir_dispatch_e2e::sysv",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub struct Hfa4 {\n    a: f64,\n    b: f64,\n    c: f64,\n    d: f64,\n}\n\n^attrs.abi(.c)\npub struct PairF32 {\n    x: f32,\n    y: f32,\n}\n\n^attrs.abi(.c)\npub struct Rgb3 {\n    r: u8,\n    g: u8,\n    b: u8,\n}\n\n^attrs.abi(.c)\npub fn abi_hfa4(v: Hfa4) -> Hfa4 { v }\n\n^attrs.abi(.c)\npub fn abi_pair_f32(v: PairF32) -> PairF32 { v }\n\n^attrs.abi(.c)\npub fn abi_rgb3(v: Rgb3) -> Rgb3 { v }\n\npub fn main() -> i32 {\n    let h = abi_hfa4(Hfa4 { a: 1.0f64, b: 2.0f64, c: 3.0f64, d: 4.0f64 });\n    let p = abi_pair_f32(PairF32 { x: 2.0f32, y: 3.0f32 });\n    let c = abi_rgb3(Rgb3 { r: 4u8, g: 5u8, b: 6u8 });\n    (h.a.as(i32) + p.x.as(i32) + c.r.as(i32)) - 7i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "x86_64-unknown-linux-gnu"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "@abi_hfa4(",
+            "header_contains": [
+              "define void @abi_hfa4(ptr noalias sret(",
+              "byval("
+            ]
+          },
+          {
+            "fn": "@abi_pair_f32(",
+            "header_contains": [
+              "define double @abi_pair_f32(double"
+            ]
+          },
+          {
+            "fn": "@abi_rgb3(",
+            "header_contains": [
+              "define i24 @abi_rgb3(i24"
+            ]
+          }
+        ]
+      },
+      "notes": "SysV AMD64 C-ABI aggregate classification."
+    },
+    {
+      "id": "fcu_gap_wave1_backend_e2e::snd_06_02_c_abi_multi_target_ir_dispatch_e2e::aarch64",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub struct Hfa4 {\n    a: f64,\n    b: f64,\n    c: f64,\n    d: f64,\n}\n\n^attrs.abi(.c)\npub struct PairF32 {\n    x: f32,\n    y: f32,\n}\n\n^attrs.abi(.c)\npub struct Rgb3 {\n    r: u8,\n    g: u8,\n    b: u8,\n}\n\n^attrs.abi(.c)\npub fn abi_hfa4(v: Hfa4) -> Hfa4 { v }\n\n^attrs.abi(.c)\npub fn abi_pair_f32(v: PairF32) -> PairF32 { v }\n\n^attrs.abi(.c)\npub fn abi_rgb3(v: Rgb3) -> Rgb3 { v }\n\npub fn main() -> i32 {\n    let h = abi_hfa4(Hfa4 { a: 1.0f64, b: 2.0f64, c: 3.0f64, d: 4.0f64 });\n    let p = abi_pair_f32(PairF32 { x: 2.0f32, y: 3.0f32 });\n    let c = abi_rgb3(Rgb3 { r: 4u8, g: 5u8, b: 6u8 });\n    (h.a.as(i32) + p.x.as(i32) + c.r.as(i32)) - 7i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "aarch64-unknown-linux-gnu"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "@abi_hfa4(",
+            "header_contains": [
+              "define [4 x double] @abi_hfa4([4 x double]"
+            ]
+          },
+          {
+            "fn": "@abi_pair_f32(",
+            "header_contains": [
+              "define [2 x float] @abi_pair_f32([2 x float]"
+            ]
+          },
+          {
+            "fn": "@abi_rgb3(",
+            "header_contains": [
+              "define i32 @abi_rgb3(i32"
+            ]
+          }
+        ]
+      },
+      "notes": "AAPCS64 HFA and small-struct C-ABI classification."
+    },
+    {
+      "id": "fcu_gap_wave1_backend_e2e::snd_06_02_c_abi_multi_target_ir_dispatch_e2e::win64",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub struct Hfa4 {\n    a: f64,\n    b: f64,\n    c: f64,\n    d: f64,\n}\n\n^attrs.abi(.c)\npub struct PairF32 {\n    x: f32,\n    y: f32,\n}\n\n^attrs.abi(.c)\npub struct Rgb3 {\n    r: u8,\n    g: u8,\n    b: u8,\n}\n\n^attrs.abi(.c)\npub fn abi_hfa4(v: Hfa4) -> Hfa4 { v }\n\n^attrs.abi(.c)\npub fn abi_pair_f32(v: PairF32) -> PairF32 { v }\n\n^attrs.abi(.c)\npub fn abi_rgb3(v: Rgb3) -> Rgb3 { v }\n\npub fn main() -> i32 {\n    let h = abi_hfa4(Hfa4 { a: 1.0f64, b: 2.0f64, c: 3.0f64, d: 4.0f64 });\n    let p = abi_pair_f32(PairF32 { x: 2.0f32, y: 3.0f32 });\n    let c = abi_rgb3(Rgb3 { r: 4u8, g: 5u8, b: 6u8 });\n    (h.a.as(i32) + p.x.as(i32) + c.r.as(i32)) - 7i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "x86_64-pc-windows-msvc"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "@abi_hfa4(",
+            "header_contains": [
+              "define void @abi_hfa4(ptr noalias sret("
+            ],
+            "header_absent": [
+              "byval("
+            ]
+          },
+          {
+            "fn": "@abi_pair_f32(",
+            "header_contains": [
+              "define i64 @abi_pair_f32(i64"
+            ]
+          },
+          {
+            "fn": "@abi_rgb3(",
+            "header_contains": [
+              "define void @abi_rgb3(ptr noalias sret("
+            ],
+            "header_absent": [
+              "byval("
+            ]
+          }
+        ]
+      },
+      "notes": "Win64 C-ABI aggregate classification (hidden ptr without byval)."
+    },
+    {
+      "id": "fcu_gap_wave1_backend_e2e::snd_06_01_layer2_trap_guard_indirect_call_preserves_trap_at_o2",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nfn add_one(x: i32) -> i32 {\n    x + 1i32\n}\n\npub fn invoke_indirect(f: fn(i32) -> i32, x: i32) -> i32 {\n    f(x)\n}\n\npub fn main() -> i32 {\n    let f: fn(i32) -> i32 = add_one;\n    invoke_indirect(f, 41i32) - 42i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "invoke_indirect",
+            "attr_absent": [
+              "willreturn",
+              "memory(none)"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_backend_e2e::issue_0322_aapcs64_keeps_two_word_arguments_atomic",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub struct Triple { a: i32, b: i32, c: i32 }\n\n^attrs.abi(.c)\npub fn fl_receive(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, t: Triple, extra: i64) -> i64 {\n    a + b + c + d + e + f + g + t.a.as(i64) + t.b.as(i64) + t.c.as(i64) + extra * 1000i64\n}\n\n^attrs.abi(.c)\nfn c_receive(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, t: Triple, extra: i64) -> i64;\n\n^attrs.abi(.c)\npub fn fl_send(extra: i64) -> i64 {\n    let t = Triple { a: 8, b: 9, c: 10 };\n    unsafe { c_receive(1, 2, 3, 4, 5, 6, 7, t, extra) }\n}\n\n^attrs.abi(.c)\npub fn fl_roundtrip(t: Triple) -> Triple { t }\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "aarch64-unknown-linux-gnu"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "@c_receive("
+        ],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "@fl_receive(",
+            "header_contains": [
+              "[2 x i64]"
+            ],
+            "header_absent": [
+              "byval"
+            ]
+          },
+          {
+            "fn": "@fl_send(",
+            "body_contains": [
+              "[2 x i64]"
+            ],
+            "body_absent": [
+              "byval"
+            ]
+          },
+          {
+            "fn": "@fl_roundtrip(",
+            "header_contains": [
+              "define [2 x i64] @fl_roundtrip([2 x i64]"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    }
+  ]
+}

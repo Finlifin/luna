@@ -76,17 +76,17 @@ impl PackageSources {
     -- The graph owns package identity and alias order. A snapshot only
     -- selects source files for this package, keyed by canonical paths.
     pub fn from_package(
-        package: *ResolvedPackage<>,
-        snapshot: *Snapshot<>,
-        sources: *SourceMap<>,
-        strings: *StringPool<>,
+        package: *ResolvedPackage,
+        snapshot: *Snapshot,
+        sources: *SourceMap,
+        strings: *StringPool,
     ) -> !ResolveErr Self
     where
         outcomes
             modify(sources, snapshot, package, strings)
                 and read(snapshot.buffer(), .heap, .external)
                 and write(.heap, .external)
-                and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap)
+                and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
                 and system(),
     {
         let name = strings.intern(package.name.as_str())! {
@@ -116,9 +116,9 @@ impl PackageSources {
     pub fn from_snapshot(
         pkg: PackageId,
         name: SymId,
-        snapshot: *Snapshot<>,
+        snapshot: *Snapshot,
         entry: str,
-        sources: *SourceMap<>,
+        sources: *SourceMap,
         .is_sysroot: bool = false,
         .auto_prelude: bool = true,
     ) -> !ResolveErr Self
@@ -127,7 +127,7 @@ impl PackageSources {
             modify(sources, snapshot)
                 and read(entry, snapshot.buffer(), .heap, .external)
                 and write(.heap, .external)
-                and kill(sources.buffer(), .heap)
+                and kill(sources.buffer(), .heap, .external)
                 and system(),
     {
         let contents = snapshot.text(entry)! {
@@ -172,7 +172,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn make(source: *PackageSources, strings: *StringPool<>) -> !ResolveErr Self {
+    fn make(source: *PackageSources, strings: *StringPool) -> !ResolveErr Self {
         var files = Vec<Route>.new();
         for i in 0usize..source.files.len() {
             let path = source.files[i].relative.as_str();

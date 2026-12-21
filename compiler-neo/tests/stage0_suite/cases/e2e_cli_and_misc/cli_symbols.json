@@ -1,0 +1,481 @@
+{
+  "source_rs": "compiler/luna/tests/cli_symbols.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "cli_symbols::demangle_fl3_and_pass_through_other_lines",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "demangle",
+        "-v",
+        "_FL3FP4_demoM4_mathN4_bumpG0_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb",
+        "_FL3F",
+        "_FL4F",
+        "main"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "demo.math.bump [fn, u2lg3vc4ejhe5isyhjcos5aap6ocasxb]\n_FL3F [Malformed]\n_FL4F [UnknownVersion]\nmain [Foreign]\n",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original Rust test also verified `luna demangle` stdin pass-through."
+    },
+    {
+      "id": "cli_symbols::rejects_conflicting_or_inapplicable_debug_flags::ast_g",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "demo.fl",
+        "--emit",
+        "ast",
+        "-g"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_symbols::rejects_conflicting_or_inapplicable_debug_flags::g_and_g0",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "build",
+        "demo.fl",
+        "-o",
+        "demo",
+        "-g",
+        "-g0"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_symbols::rejects_conflicting_or_inapplicable_debug_flags::separate_without_g",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "build",
+        "demo.fl",
+        "-o",
+        "demo",
+        "--debug-output",
+        "separate"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_symbols::rejects_conflicting_or_inapplicable_debug_flags::dump_llvm_separate",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "demo.fl",
+        "--emit",
+        "llvm",
+        "-g",
+        "--debug-output",
+        "separate"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_symbols::rejects_conflicting_or_inapplicable_debug_flags::symbolize_no_obj",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "symbolize",
+        "--address",
+        "0x123"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_symbols::rejects_conflicting_or_inapplicable_debug_flags::symbolize_both",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "symbolize",
+        "--object",
+        "foo",
+        "--address",
+        "0x123",
+        "--lookup",
+        "bar"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_symbols::rejects_conflicting_or_inapplicable_debug_flags::bad_debug_info",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "build",
+        "demo.fl",
+        "-o",
+        "demo",
+        "--debug-info",
+        "bad"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_symbols::rejects_conflicting_or_inapplicable_debug_flags::dup_remap_prefix",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "build",
+        "demo.fl",
+        "-o",
+        "demo",
+        "-g",
+        "--remap-path-prefix",
+        "a=b",
+        "--remap-path-prefix",
+        "a=c"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_symbols::source_to_llvm_keeps_fl3_names_and_distinguishes_debug_levels::g0_no_dbg",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "demo.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "{entry}",
+        "--emit",
+        "llvm",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1",
+        "-g0"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "!dbg"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [
+          "_FL3"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_symbols::source_to_llvm_keeps_fl3_names_and_distinguishes_debug_levels::full_g_remap",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "demo.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "{entry}",
+        "--emit",
+        "llvm",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1",
+        "-g",
+        "--remap-path-prefix",
+        "{dir}=/src"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "!DIFile(filename: \"demo.fl\", directory: \"/src\")",
+          "!DISubprogram(name: \"demo.bump\", linkageName: \"_FL3",
+          "DILocalVariable(name: \"x\", arg: 1",
+          "DILocalVariable(name: \"y\"",
+          "DILexicalBlock(",
+          "#dbg_declare(",
+          "#dbg_value(",
+          "DICompositeType(tag: DW_TAG_structure_type, name: \"demo.Pair\", size: 64",
+          "DIDerivedType(tag: DW_TAG_pointer_type",
+          "!DILocation(line: 2, column: 13,"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_symbols::source_to_llvm_keeps_fl3_names_and_distinguishes_debug_levels::lines_only",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn unrelated() {}\nfn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "demo.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "dump",
+        "{entry}",
+        "--emit",
+        "llvm",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1",
+        "--debug-info",
+        "lines"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DILocalVariable"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [
+          "emissionKind: LineTablesOnly",
+          "!DILocation(line: 3, column: 13,"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_symbols::source_to_llvm_keeps_fl3_names_and_distinguishes_debug_levels::separate_debug_build",
+      "mode": "cli",
+      "files": {
+        "demo.fl": "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\n\nstruct Pair {\n    left: u8,\n    right: u32,\n}\n\nfn sum(p: Pair, extra: *u32) -> u32 {\n    p.right +% extra.*\n}\n\npub fn main() -> u32 {\n    let extra = 1u32;\n    let p = Pair { left: 7u8, right: 41u32 }\n    bump(sum(p, extra.ref))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "demo.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "build",
+        "{entry}",
+        "-o",
+        "{dir}/sample",
+        "-g",
+        "--debug-output",
+        "separate",
+        "--remap-path-prefix",
+        "{dir}=/src",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Builds sample + sample.debug (.gnu_debuglink); original Rust test also verified `luna symbolize --lookup/--address` and debug CRC mismatch detection."
+    }
+  ]
+}

@@ -85,7 +85,7 @@ impl TrackingAlloc {
     }
 }
 
-impl Allocator for TrackingAlloc {
+unsafe impl Allocator for TrackingAlloc {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         let blk = DefaultAllocator.default.allocate(layout)!;
         self.allocs.* += 1usize;
@@ -296,7 +296,7 @@ impl TrackingAlloc {
     }
 }
 
-impl Allocator for TrackingAlloc {
+unsafe impl Allocator for TrackingAlloc {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         let blk = DefaultAllocator.default.allocate(layout)!;
         self.allocs.* += 1usize;

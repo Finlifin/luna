@@ -150,6 +150,10 @@ where
 
     fn binding_item(*self, cp: ParseCheckpoint, header: Header, op: TokenKind) -> !AllocErr void {
         let focus = self.tok();
+        var info = header;
+        if op == TokenKind.kw_static and self.eat(.kw_var) {
+            info.flags.is_mutable = true;
+        }
         let key = self.name()!;
         let tag = op match {
             .kw_newtype => AstTag.item_newtype,
@@ -167,8 +171,10 @@ where
             self.expr(0u8, .unrestricted)!;
         }
 
-        var info = header;
         if self.eat(.punct_eq) {
+            if op == TokenKind.kw_newtype {
+                let _ = self.eat(.kw_pub) or self.eat(.kw_private);
+            }
             self.expr(0u8, .unrestricted)!;
             info.body = self.last_id();
         } else if op != TokenKind.kw_assoc and op != TokenKind.kw_static {
@@ -278,6 +284,13 @@ where
         }
 
         let key = if self.eat(.punct_colon) { self.name()! } else { null }
+        var info = header;
+        if op == TokenKind.kw_impl and self.eat(.kw_not) {
+            info.flags.is_negative = true;
+            if key.is_some() {
+                self.complain("negative implementation cannot be named")!;
+            }
+        }
         self.expr(0u8, .stop_before_outer_block)!;
         if op == TokenKind.kw_derive {
             while self.eat(.punct_comma) {
@@ -304,16 +317,19 @@ where
             }
 
             self.semi()!;
+        } else if info.flags.is_negative and self.peek() != TokenKind.punct_lbrace {
+            self.semi()!;
         } else {
             self.members(tag)!;
         }
-        self.finish(cp, tag, .name = key, .header = header)
+        self.finish(cp, tag, .name = key, .header = info)
     }
 
     fn container(*self, cp: ParseCheckpoint, header: Header, tag: AstTag) -> !AllocErr void {
         let focus = self.tok();
         let key = self.name()!;
-        if tag == AstTag.item_mod and self.eat(.punct_semi) {
+        if tag == AstTag.item_mod and self.peek() != TokenKind.punct_lbrace {
+            self.semi()!;
             return self.finish(cp, .item_mod_stmt, .name = key, .focus = focus, .header = header);
         }
         if tag == AstTag.item_trait and self.eat(.punct_colon_minus) {

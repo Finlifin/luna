@@ -1,12 +1,14 @@
 {- Attribute values are ordinary comptime data checked by their consumers. -}
 use bindings.Object;
 
+pub mod codegen;
 pub mod compilation;
 pub mod derivation;
 pub mod effects;
 pub mod layout;
 pub mod macros;
 pub mod mem;
+pub mod pipeline;
 pub mod purity;
 pub mod quote_fn_template;
 pub mod version;

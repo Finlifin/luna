@@ -1,7 +1,7 @@
 # Issue 0097: Partial-Move & Full-Destructure Silently Skip User `Drop.drop(*self)` (Violating `drop-elaboration.md` `LabeledText`), and `E7408` Is Bypassed via `var s = self` Aliasing
 
 - **Severity**: Critical (Silent User `Drop` Omission / Resource Leak + `E7408` Alias Bypass Leading to Safe Heap UAF)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/lower.rs:2865-2930` (partial-move cleanup drops only remaining sibling fields and omits the parent's user `impl Drop`)
   - `compiler/fcu_elab/src/patterns.rs:1616-1652` (`E2236` check only runs `if *has_rest`, allowing full destructuring `let Guard { b, log: _ } = g;` to silently bypass `Drop`)

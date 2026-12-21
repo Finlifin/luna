@@ -9,7 +9,7 @@ use luna_body_ir.{BodyIr, ExprId, RawOp}
 use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, SemanticPool, TermId, TypeLayout, TypeRef}
 use source_map.FileId;
-use std.mem.Allocator;
+use std.mem.{Allocator, DefaultAllocator, Layout, RawBlock}
 use std.prelude.*;
 use std.sync.{RwLock, RwLockReadGuard, Send, Sync}
 use verify_summary.{FnVerificationSummary, SummaryErr}
@@ -23,6 +23,9 @@ pub struct DeclMeta {
     -- The containing module index is shared by all its members.
     -- Only the declaration introducing a namespace has this identity.
     pub is_module: bool = false,
+    pub is_static: bool = false,
+    pub is_mutable_static: bool = false,
+    pub is_uninit_static: bool = false,
     pub inherent_member: bool = false,
     pub kind: NominalKind = .structure,
     pub abi: ?SymId = null,
@@ -31,6 +34,7 @@ pub struct DeclMeta {
     pub encoding: ?luna_pool.EnumRepr = null,
     pub comptime_phase: bool = false,
     pub value_receiver: bool = false,
+    pub has_quote_params: bool = false,
     pub operation_abi: ?u8 = null,
     pub fields: ExtraSlice = ExtraSlice.EMPTY,
     pub associated: ExtraSlice = ExtraSlice.EMPTY,
@@ -53,16 +57,50 @@ derive Clone, Copy, Eq, Debug for DeclSource;
 
 use decl_columns.DeclColumns;
 
-pub struct DenseDeclTable {
-    impl use @synth.synth_products;
-    impl use @publication.verified_products;
-
-    storage: RwLock<DeclColumns>,
+struct SynthHirEntry {
+    id: DeclId,
+    raw_addr: usize,
+    raw_layout: Layout,
 }
 
-impl Send for DenseDeclTable {}
+impl Drop for SynthHirEntry {
+    fn drop(*self) {
+        let addr = self.raw_addr.*;
+        if addr != 0usize {
+            let layout = self.raw_layout.*;
+            self.raw_addr.* = 0usize;
+            builtin.mem.drop(unsafe { builtin.mem.raw_read(FileHir, addr) });
+            if layout.byte_size() != 0u64 {
+                unsafe {
+                    DefaultAllocator
+                        .default
+                        .as(Allocator)
+                        .deallocate(RawBlock.from_raw_parts(addr, layout));
+                }
+            }
+        }
+    }
+}
 
-impl Sync for DenseDeclTable {}
+struct SynthHirStore {
+    entries: Vec<SynthHirEntry>,
+}
+
+unsafe impl Send for SynthHirStore {}
+
+unsafe impl Sync for SynthHirStore {}
+
+pub struct DenseDeclTable {
+    impl use synth.synth_products;
+    impl use publication.verified_products;
+
+    storage: RwLock<DeclColumns>,
+    synth_hirs: RwLock<SynthHirStore>,
+}
+
+unsafe impl Send for DenseDeclTable {}
+
+unsafe impl Sync for DenseDeclTable {}
 
 -- Unlike copied headers, a body view retains its read guard. It never
 -- exposes a pointer into a Vec that a later publication can relocate.
@@ -72,7 +110,8 @@ pub struct BodyRead {
 }
 
 impl BodyRead {
-    pub fn view(*self) -> &self *BodyIr<> = self.guard.as_ptr().bodies.get_ref(self.slot.*).unwrap();
+    pub fn view(*self) -> &self *BodyIr =
+        unsafe { self.guard.as_ptr() }.bodies.get_ref(self.slot.*).unwrap();
 
     pub fn expr_count(*self) -> usize = self.view().expr_count();
 
@@ -86,21 +125,64 @@ impl BodyRead {
 }
 
 impl DenseDeclTable {
-    pub fn new() -> Self = Self { storage: RwLock<DeclColumns>.new(DeclColumns.new()) }
+    pub fn new() -> Self =
+        Self {
+            storage: RwLock<DeclColumns>.new(DeclColumns.new()),
+            synth_hirs: RwLock<SynthHirStore>.new(SynthHirStore { entries: Vec<SynthHirEntry>.new() }),
+        }
+
+    pub fn set_synth_hir(*self, id: DeclId, hir: FileHir) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.synth_hirs, .heap, .external)
+                and connect(hir'cell, self)
+                and system(),
+    {
+        return false while self.local_index(id).is_none();
+        let layout? = Layout.of(FileHir) else { return false; }
+        let block = DefaultAllocator.default.as(Allocator).allocate(layout)! {
+            _ => return false,
+        }
+        unsafe {
+            builtin.mem.raw_write(block.address(), hir);
+        }
+        let entry = SynthHirEntry { id: id, raw_addr: block.address(), raw_layout: block.layout() }
+        let guard = self.synth_hirs.write();
+        guard.as_ptr().entries.push(entry);
+        true
+    }
+
+    pub fn synth_hir_ptr(*self, id: DeclId) -> &self ?*FileHir {
+        let guard = self.synth_hirs.read();
+        let list = unsafe { guard.as_ptr() }.entries;
+        var i = list.len();
+        while i > 0usize {
+            i -= 1usize;
+            let entry = list.get_ref(i).unwrap();
+            if entry.id.* == id {
+                let addr = entry.raw_addr.*;
+                return unsafe { builtin.mem.raw_ptr(FileHir, addr) }
+            }
+        }
+        null
+    }
 
     pub fn first_local(*self) -> u32 {
         let guard = self.storage.read();
-        guard.as_ptr().first_local()
+        unsafe { guard.as_ptr() }.first_local()
     }
 
     pub fn len(*self) -> usize {
         let guard = self.storage.read();
-        guard.as_ptr().len()
+        unsafe { guard.as_ptr() }.len()
     }
 
     pub fn local_index(*self, id: DeclId) -> ?usize {
         let guard = self.storage.read();
-        guard.as_ptr().local_index(id)
+        unsafe { guard.as_ptr() }.local_index(id)
     }
 
     pub fn add(
@@ -139,17 +221,17 @@ impl DenseDeclTable {
 
     pub fn metadata(*self, id: DeclId) -> ?DeclMeta {
         let guard = self.storage.read();
-        guard.as_ptr().metadata(id)
+        unsafe { guard.as_ptr() }.metadata(id)
     }
 
     pub fn source(*self, id: DeclId) -> ?DeclSource {
         let guard = self.storage.read();
-        guard.as_ptr().source(id)
+        unsafe { guard.as_ptr() }.source(id)
     }
 
     fn const_term(*self, id: DeclId) -> ?TermId {
         let guard = self.storage.read();
-        let cols = guard.as_ptr();
+        let cols = unsafe { guard.as_ptr() }
         let index = cols.local_index(id)?;
         cols.values.get(index).unwrap()
     }
@@ -164,7 +246,7 @@ impl DenseDeclTable {
 
     pub fn signature(*self, id: DeclId) -> ?luna_pool.TypeId {
         let guard = self.storage.read();
-        guard.as_ptr().signature(id)
+        unsafe { guard.as_ptr() }.signature(id)
     }
 
     pub fn set_signature(*self, id: DeclId, core: luna_pool.TypeId) -> bool {
@@ -218,6 +300,32 @@ impl DenseDeclTable {
         true
     }
 
+    pub fn set_static_storage(
+        *self,
+        id: DeclId,
+        .mutable: bool = false,
+        .uninitialized: bool = false,
+    ) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        cols.meta[i].is_static.* = true;
+        cols.meta[i].is_mutable_static.* = mutable;
+        cols.meta[i].is_uninit_static.* = uninitialized;
+        true
+    }
+
+    pub fn set_source(*self, id: DeclId, src: DeclSource, .inherent_member: bool = false) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        cols.sources[i].* = src;
+        if inherent_member {
+            cols.meta[i].inherent_member.* = true;
+        }
+        true
+    }
+
     pub fn set_fields(
         *self,
         id: DeclId,
@@ -225,6 +333,7 @@ impl DenseDeclTable {
         .names: Slice<SymId> = Slice<SymId>.empty(),
         .kind: NominalKind = .structure,
         .encoding: ?luna_pool.EnumRepr = null,
+        .has_quote_params: bool = false,
     ) -> bool
     where
         outcomes
@@ -235,14 +344,23 @@ impl DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        guard.as_ptr().set_fields(id, fields, .names = names, .kind = kind, .encoding = encoding)
+        guard
+            .as_ptr()
+            .set_fields(
+                id,
+                fields,
+                .names = names,
+                .kind = kind,
+                .encoding = encoding,
+                .has_quote_params = has_quote_params,
+            )
     }
 
     -- Publish the display name and domain from the same field range.
     -- Reading both under one guard also works after the defining HIR retires.
     pub fn named_field(*self, id: DeclId, index: usize) -> ?Tuple<SymId, TermId> {
         let guard = self.storage.read();
-        let cols = guard.as_ptr();
+        let cols = unsafe { guard.as_ptr() }
         let range = cols.metadata(id)?.fields;
         return null while index >= range.len_usize();
         let k = range.start_usize() + index;
@@ -251,7 +369,7 @@ impl DenseDeclTable {
 
     pub fn field_type(*self, id: DeclId, index: usize) -> ?TermId {
         let guard = self.storage.read();
-        let cols = guard.as_ptr();
+        let cols = unsafe { guard.as_ptr() }
         let range = cols.metadata(id)?.fields;
         return null while index >= range.len_usize();
         cols.fields.get(range.start_usize() + index)
@@ -272,7 +390,7 @@ impl DenseDeclTable {
 
     pub fn associated(*self, id: DeclId, index: usize) -> ?DeclId {
         let guard = self.storage.read();
-        let cols = guard.as_ptr();
+        let cols = unsafe { guard.as_ptr() }
         let range = cols.metadata(id)?.associated;
         return null while index >= range.len_usize();
         cols.associated.get(range.start_usize() + index)
@@ -293,17 +411,17 @@ impl DenseDeclTable {
 
     pub fn layout(*self, id: DeclId) -> ?TypeLayout {
         let guard = self.storage.read();
-        guard.as_ptr().layout(id)
+        unsafe { guard.as_ptr() }.layout(id)
     }
 
     pub fn layout_offset(*self, layout: TypeLayout, index: usize) -> ?u64 {
         let guard = self.storage.read();
-        guard.as_ptr().layout_offset(layout, index)
+        unsafe { guard.as_ptr() }.layout_offset(layout, index)
     }
 
     pub fn summary(*self, id: DeclId) -> ?FnVerificationSummary {
         let guard = self.storage.read();
-        guard.as_ptr().summary(id)
+        unsafe { guard.as_ptr() }.summary(id)
     }
 
     pub fn append_extra(*self, words: Slice<u32>) -> ExtraSlice
@@ -325,13 +443,13 @@ impl DenseDeclTable {
         cert: FnVerificationSummary,
     ) -> !SummaryErr FnVerificationSummary where A :- Allocator, quote a: lift *A {
         let guard = self.storage.read();
-        cert.seal(pool, guard.as_ptr().summary_words())
+        cert.seal(pool, unsafe { guard.as_ptr() }.summary_words())
     }
 
     pub fn summary_word(*self, range: ExtraSlice, index: usize) -> ?u32 {
         return null while index >= range.len_usize();
         let guard = self.storage.read();
-        guard.as_ptr().summary_extra.get(range.start_usize() + index)
+        unsafe { guard.as_ptr() }.summary_extra.get(range.start_usize() + index)
     }
 
     pub fn set_summary(*self, id: DeclId, summary: FnVerificationSummary) -> bool {
@@ -342,14 +460,14 @@ impl DenseDeclTable {
     pub fn body(*self, id: DeclId) -> &self ?BodyRead {
         let guard = self.storage.read();
         let slot = do {
-            let cols = guard.as_ptr();
+            let cols = unsafe { guard.as_ptr() }
             let index = cols.local_index(id)?;
             cols.body_indices.get(index).unwrap()?
         }
         BodyRead { guard: guard, slot: slot.as(usize) }
     }
 
-    pub fn set_body(*self, id: DeclId, body: BodyIr<>, .transparent: bool = false) -> bool
+    pub fn set_body(*self, id: DeclId, body: BodyIr, .transparent: bool = false) -> bool
     where
         outcomes
             modify(self, body'cell)

@@ -14,10 +14,10 @@ use signatures.Signature;
 use std.prelude.*;
 
 struct Context {
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     source: DeclSource,
-    hir: ?*FileHir<>,
+    hir: ?*FileHir,
     sig: ?*Signature,
 }
 
@@ -37,7 +37,7 @@ impl Context {
         DiagSpan.new(self.source.file, start, len, .expansion = rel.expansion_id())
     }
 
-    fn file(self, source: DeclSource) -> &self ?*FileHir<> {
+    fn file(self, source: DeclSource) -> &self ?*FileHir {
         let h = self.hir?;
         return null while h.file.* != source.file;
         h
@@ -128,9 +128,9 @@ impl Context {
         null
     }
 
-    fn name(self, local: LocalIdx) -> String<> {
-        let meta? = self.body.locals_slice().get(local.index()) else { return String<>.new(); }
-        String<>.from_str(self.fc.strings.get(meta.name).unwrap_or(""))
+    fn name(self, local: LocalIdx) -> String {
+        let meta? = self.body.locals_slice().get(local.index()) else { return String.new(); }
+        String.from_str(self.fc.strings.get(meta.name).unwrap_or(""))
     }
 
     fn field(self, ty: TermId, ordinal: usize) -> ?Tuple<SymId, TermId, bool> {
@@ -166,17 +166,17 @@ impl Context {
         (name, payload, unary)
     }
 
-    fn path(self, p: Place) -> String<> {
+    fn path(self, p: Place) -> String {
         let local? = self.local(p) else {
             if p.root == .global {
                 if DeclId.new(p.ordinal) is d? do {
                     if self.fc.decls.metadata(d) is m? do {
-                        return String<>.from_str(self.fc.strings.get(m.name).unwrap_or(".global"));
+                        return String.from_str(self.fc.strings.get(m.name).unwrap_or(".global"));
                     }
                 }
             }
 
-            return String<>
+            return String
                 .from_str(
                     p.root match {
                         .constant => ".constant",
@@ -192,7 +192,7 @@ impl Context {
         }
 
         var name = self.name(local);
-        return String<>.from_str("unnamed binding") while name.is_empty();
+        return String.from_str("unnamed binding") while name.is_empty();
         var ty = self.body.locals_slice()[local.index()].ty.core.*;
         var depth = p.depth;
 
@@ -231,7 +231,7 @@ impl Context {
         name
     }
 
-    fn dependency(self, p: Place) -> String<> {
+    fn dependency(self, p: Place) -> String {
         let path = self.path(p);
         p.root match {
             .param or .env_param => std.fmt.format("parameter `{}`", path.as_str()),
@@ -240,7 +240,7 @@ impl Context {
         }
     }
 
-    fn footprint(self, f: Fact) -> String<> {
+    fn footprint(self, f: Fact) -> String {
         let name = self.path(f.place);
         let operation = f.action match {
             .read => "read",
@@ -262,11 +262,12 @@ impl Context {
                 }
             },
             .drop_outcomes => return std.fmt.format("{}'drop_outcomes", name.as_str()),
+            .trait_effect => return String.from_str("trait effect"),
             .call_argument => "argument",
             .call_outcomes => return std.fmt.format("{}(...)'call_outcomes", name.as_str()),
             .returned or .element_source => return std.fmt.format("&{}", name.as_str()),
-            .system_event => return String<>.from_str("system()"),
-            .empty => return String<>.from_str("empty_effect()"),
+            .system_event => return String.from_str("system()"),
+            .empty => return String.from_str("empty_effect()"),
         }
         if f.action matches .connect or .sub_view or .separated {
             return std.fmt.format("{}({}, {})", operation, name.as_str(), self.path(f.target).as_str());
@@ -274,27 +275,34 @@ impl Context {
         std.fmt.format("{}({})", operation, name.as_str())
     }
 
-    fn start(self, code: DiagCode, site: ?ExprId, message: str) -> CompilerDiag<> {
+    fn start(self, code: DiagCode, site: ?ExprId, message: str) -> CompilerDiag {
         let span = if site is id? do { self.span(id) } else { self.declaration(self.source) }
-        CompilerDiag<>.new(code, .error_sev, span, message)
+        CompilerDiag.new(code, .error_sev, span, message)
     }
 }
 
-fn label(d: *CompilerDiag<>, span: DiagSpan, text: str) {
+fn label(d: *CompilerDiag, span: DiagSpan, text: str) {
     d.try_add_label(span, text).unwrap();
 }
 
-fn help(d: *CompilerDiag<>, text: str) {
+fn help(d: *CompilerDiag, text: str) {
     d.try_add_help(text).unwrap();
 }
 
 fn diagnostic(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     e: VerifyErr,
-    hir: ?*FileHir<>,
+    hir: ?*FileHir,
     .sig: ?*Signature = null,
-) -> #emit_diag VerifyErr {
+) -> #emit_diag VerifyErr
+where
+    outcomes
+        read(fc, body, hir, sig, .heap, .external)
+            and write(.heap, .external)
+            and kill(.heap, .external)
+            and system(),
+{
     let source? = fc.decls.source(body.owner.*) else { return e; }
     let ctx = Context { fc: fc, body: body, source: source, hir: hir, sig: sig }
     var d = build(ctx, e);
@@ -310,7 +318,7 @@ fn diagnostic(
     e
 }
 
-fn build(ctx: Context, e: VerifyErr) -> CompilerDiag<> {
+fn build(ctx: Context, e: VerifyErr) -> CompilerDiag {
     e match {
         .FootprintExceeded(issue)
         or .UseAfterKill(issue)
@@ -330,7 +338,7 @@ fn build(ctx: Context, e: VerifyErr) -> CompilerDiag<> {
     }
 }
 
-fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag<> {
+fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag {
     let (code, reason, advice) = e match {
         .MissingCleanup(
             _,
@@ -423,7 +431,7 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag<
             },
     }
 
-    var subject = String<>.from_str("temporary value");
+    var subject = String.from_str("temporary value");
     if issue.local is slot? do {
         let name = ctx.name(slot);
 
@@ -455,7 +463,7 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag<
     d
 }
 
-fn operation(ctx: Context, e: VerifyErr) -> CompilerDiag<> {
+fn operation(ctx: Context, e: VerifyErr) -> CompilerDiag {
     let (code, site, text, advice): Tuple<DiagCode, ?ExprId, str, str> = e match {
         .MemoryBudgetExceeded(
             id,
@@ -532,16 +540,23 @@ fn operation(ctx: Context, e: VerifyErr) -> CompilerDiag<> {
                 "text view escapes its backing region",
                 "return owned text or keep its backing storage alive in the caller",
             ),
-        _ =>
+        .CfgMalformed =>
             (
                 diag_codes.E2901,
                 null,
                 "elaboration produced an invalid function body",
                 "include this function when reporting the verification failure",
             ),
+        _ =>
+            (
+                diag_codes.E2901,
+                null,
+                "internal verification error",
+                "include this function when reporting the verification failure",
+            ),
     }
 
-    var message = String<>.from_str(text);
+    var message = String.from_str(text);
     if site is id? do {
         let op = ctx.body.op_of(id);
         let detail = op match {
@@ -573,10 +588,10 @@ fn operation(ctx: Context, e: VerifyErr) -> CompilerDiag<> {
     d
 }
 
-fn reach(ctx: Context, issue: MemoryIssue, d: *CompilerDiag<>) {
+fn reach(ctx: Context, issue: MemoryIssue, d: *CompilerDiag) {
     let result = ctx.annotation(true);
-    var missing = String<>.new();
-    var declared = String<>.new();
+    var missing = String.new();
+    var declared = String.new();
 
     if ctx.sig is sig? do {
         for i in 0usize..sig.returns.len() {
@@ -624,7 +639,7 @@ fn reach(ctx: Context, issue: MemoryIssue, d: *CompilerDiag<>) {
     }
 }
 
-fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d: *CompilerDiag<>) {
+fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d: *CompilerDiag) {
     let fact = issue.fact;
     e match {
         .FootprintExceeded(_) => {
@@ -729,7 +744,7 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
     }
 }
 
-fn memory(ctx: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag<> {
+fn memory(ctx: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
     let fact = issue.fact;
     let owner = ctx.dependency(fact.place);
     let place = owner.as_str();
@@ -770,7 +785,7 @@ fn memory(ctx: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag<> {
             if issue.missing_purity =>
             (
                 diag_codes.E7308,
-                String<>.from_str("implementation does not preserve the trait method's purity requirement"),
+                String.from_str("implementation does not preserve the trait method's purity requirement"),
             ),
         .TraitContract(
             _,

@@ -252,7 +252,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     fn lower_non_operator_expr(&mut self, ctx: ExprContext, node: NodeIndex) -> Expr<'hir> {
         let (kind, span, children) = self.ast.get_node(node).expect("valid expression node");
         match kind {
-            NodeKind::ContextualExprType | NodeKind::ContextualPatternType => {
+            NodeKind::ContextualExprType
+            | NodeKind::UnsafeContextualExprType
+            | NodeKind::ContextualPatternType => {
                 let subject = (kind == NodeKind::ContextualPatternType)
                     .then(|| self.lower_expr(ExprContext::Type, children[0]));
                 let scope = self.local_enter(resolve::RibKind::MatchBody);
@@ -260,15 +262,17 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 for &entry in self.ast.get_multi_child_slice(children[1]).unwrap_or(&[]) {
                     let parts = self.ast.get_children(entry);
                     let name = self.node_to_ident(parts[0]);
-                    let default = if kind == NodeKind::ContextualExprType
-                        && self.resolve(name).is_ok_and(|resolved| {
-                            matches!(
-                                resolved.kind,
-                                BindingKind::Local(_)
-                                    | BindingKind::ExpandedLocal(..)
-                                    | BindingKind::FnParam(_)
-                            )
-                        }) {
+                    let default = if matches!(
+                        kind,
+                        NodeKind::ContextualExprType | NodeKind::UnsafeContextualExprType
+                    ) && self.resolve(name).is_ok_and(|resolved| {
+                        matches!(
+                            resolved.kind,
+                            BindingKind::Local(_)
+                                | BindingKind::ExpandedLocal(..)
+                                | BindingKind::FnParam(_)
+                        )
+                    }) {
                         let value = self.lower_expr(ctx, parts[0]);
                         Some(&*self.arena.alloc_expr(value))
                     } else {
@@ -292,6 +296,8 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     span,
                     kind: if kind == NodeKind::ContextualPatternType {
                         ExprKind::ContextualPatternType(self.arena.alloc_expr(result), bindings)
+                    } else if kind == NodeKind::UnsafeContextualExprType {
+                        ExprKind::UnsafeContextualExprType(bindings, self.arena.alloc_expr(result))
                     } else {
                         ExprKind::ContextualExprType(bindings, self.arena.alloc_expr(result))
                     },
@@ -496,6 +502,15 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         Expr {
                             hir_id: self.next_hir_id(),
                             kind: ExprKind::TakeCallOutcomes(inner_ref),
+                            span,
+                        }
+                    }
+                    "drop_outcomes" => {
+                        let inner_expr = self.lower_expr(ctx, children[0]);
+                        let inner_ref = self.arena.alloc_expr(inner_expr);
+                        Expr {
+                            hir_id: self.next_hir_id(),
+                            kind: ExprKind::TakeDropOutcomes(inner_ref),
                             span,
                         }
                     }
@@ -1678,6 +1693,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 | NodeKind::ImplDef
                 | NodeKind::NamedImplDef
                 | NodeKind::ImplTraitDef
+                | NodeKind::NegImplTraitDef
                 | NodeKind::NamedImplTraitDef
                 | NodeKind::TypealiasDef
                 | NodeKind::ModuleDef
@@ -1691,6 +1707,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 | NodeKind::NewtypeDef
                 | NodeKind::ConstDef
                 | NodeKind::StaticDef
+                | NodeKind::StaticVarDef
                 | NodeKind::TestDef
                 | NodeKind::TestTemplateDef
                 | NodeKind::TestTemplateInstance => {
@@ -1775,6 +1792,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                 | NodeKind::ImplDef
                                 | NodeKind::NamedImplDef
                                 | NodeKind::ImplTraitDef
+                                | NodeKind::NegImplTraitDef
                                 | NodeKind::NamedImplTraitDef
                                 | NodeKind::TypealiasDef
                                 | NodeKind::ModuleDef
@@ -1788,6 +1806,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                 | NodeKind::NewtypeDef
                                 | NodeKind::ConstDef
                                 | NodeKind::StaticDef
+                | NodeKind::StaticVarDef
                                 | NodeKind::TestDef
                                 | NodeKind::TestTemplateDef
                                 | NodeKind::TestTemplateInstance
@@ -3079,7 +3098,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         };
 
         let code_scope = if let Some(Expr {
-            kind: ExprKind::ContextualExprType(bindings, _),
+            kind:
+                ExprKind::ContextualExprType(bindings, _)
+                | ExprKind::UnsafeContextualExprType(bindings, _),
             ..
         }) = ty
         {

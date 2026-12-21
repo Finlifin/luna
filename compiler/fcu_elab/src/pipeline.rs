@@ -204,6 +204,7 @@ pub fn elaborate_and_check_fcu_with_executor(
     drive_wave(wave_layouts);
     verify_trait_impls_and_coherence(fcu, exec, roots);
     drive_wave(body_wave);
+    elaborate_called_derive_specializations(fcu, exec);
 
     // A factory can publish a method after package roots have been collected, and calls to
     // open / comptime-parameterized runtime functions can specialize `OpenInstance` bodies
@@ -431,6 +432,32 @@ fn estimate_unit_weight(fcu: &Fcu, unit: AnalUnit) -> u32 {
     }
 }
 
+/// Elaborate concrete `CodeGenerator` (`derive fn`) method specializations actually
+/// referenced by elaborated user bodies during `check`, so body-level errors in called
+/// derives (e.g. `E2211` misaligned packed-field pointers in `derive Eq/Clone/Debug`,
+/// `#0219`) are reported at `luna check` time rather than slipping through to codegen.
+fn elaborate_called_derive_specializations(fcu: &Fcu, exec: &FcuElabExecutor) {
+    let mut seen: rustc_hash::FxHashSet<(DeclId, Vec<fcu::TermId>)> =
+        rustc_hash::FxHashSet::default();
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    loop {
+        let pending = exec.take_pending_called_derives();
+        if pending.is_empty() {
+            break;
+        }
+        let mut any = false;
+        for (decl, args) in pending {
+            if seen.insert((decl, args.clone())) {
+                any = true;
+                let _ = exec.elaborate_specialized_fn_body(&mut pt, decl, &args, false);
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+}
+
 /// Eagerly verify trait impl coherence (overlap), supertrait requirements, method signature
 /// conformance, and associated value types for all `ImplHeader` roots after header/sig waves.
 fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[AnalUnit]) {
@@ -487,7 +514,9 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             let head = fcu_tyres::type_head_key_of_term(&fcu.pool, impl_hdr.subject);
             if checked_buckets.insert((trait_decl, head)) {
                 let mut impls = fcu.impl_index.lookup_bucket(trait_decl, head);
+                impls.extend(fcu.impl_index.lookup_negative_bucket(trait_decl, head));
                 impls.extend(fcu.impl_index.lookup_blankets(trait_decl));
+                impls.extend(fcu.impl_index.lookup_negative_blankets(trait_decl));
                 impls.sort_unstable_by_key(|d| d.0);
                 impls.dedup();
                 if impls.len() > 1 {
@@ -522,10 +551,16 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     // types defined in both `impl` (Runtime) and `comptime impl` (Comptime)
                     // for the same `(trait, subject, trait_args)` must resolve identically.
                     for i in 0..impls.len() {
+                        if fcu.decls.is_negative_impl(impls[i]) {
+                            continue;
+                        }
                         let Some(ha) = fcu.decls.impls.get(impls[i].0).copied() else {
                             continue;
                         };
                         for &ib in &impls[(i + 1)..] {
+                            if fcu.decls.is_negative_impl(ib) {
+                                continue;
+                            }
                             let Some(hb) = fcu.decls.impls.get(ib.0).copied() else {
                                 continue;
                             };
@@ -580,6 +615,12 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             }
         }
 
+        // Explicit negative trait impls (`impl not C for T`) undergo ownership & coherence
+        // checks above, and have no supertrait/member/derivation obligations below.
+        if fcu.decls.is_negative_impl(impl_decl) {
+            continue;
+        }
+
         let Some(trait_hdr) = fcu.decls.traits.get(trait_decl.0).copied() else {
             continue;
         };
@@ -614,7 +655,10 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             fcu::ImplPhase::Comptime => QueryPhase::Comptime,
             fcu::ImplPhase::Runtime | fcu::ImplPhase::Both => QueryPhase::Runtime,
         };
-        let qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
+        let mut qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
+        if let Some(m) = impl_meta {
+            qctx = qctx.with_caller_pkg(m.pkg);
+        }
         let mut lex_caps = CapabilityEnv::new();
         let impl_clauses = fcu_tyres::decode_impl_clauses(&fcu.pool, impl_hdr.clauses);
         let instantiate = |t| semantic_pool::subst_term(&fcu.pool, pt.tid, t, 0, &impl_rigids);
@@ -641,6 +685,58 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     ptc_stack.assume_type_neq(ty(*left), ty(*right))
                 }
                 ClauseItem::Subtype { sub, sup } => ptc_stack.assume_subtype(ty(*sub), ty(*sup)),
+                ClauseItem::NotTraitBound {
+                    subject,
+                    trait_id,
+                    trait_args,
+                } => {
+                    let s = instantiate(*subject);
+                    let raw_targs: smallvec::SmallVec<[u32; 4]> = trait_args
+                        .iter()
+                        .copied()
+                        .map(|a| instantiate(a).0)
+                        .collect();
+                    let args_slice = if raw_targs.is_empty() {
+                        fcu::ExtraSlice::EMPTY
+                    } else {
+                        fcu.pool.alloc_extra(pt.tid, &raw_targs)
+                    };
+                    ptc_stack.assume(fcu_ptc::Formula::Not(Box::new(
+                        fcu_ptc::Formula::has_trait(s, *trait_id, args_slice),
+                    )));
+                }
+                ClauseItem::ComptimePred { expr, expected } => {
+                    let e = instantiate(*expr);
+                    let rhs = if *expected {
+                        TermId::VAL_TRUE
+                    } else {
+                        TermId::VAL_FALSE
+                    };
+                    ptc_stack.assume(fcu_ptc::Formula::term_eq(e, rhs));
+                }
+                ClauseItem::TypePred {
+                    pred,
+                    subject,
+                    expected,
+                } => {
+                    let s = instantiate(*subject);
+                    let pname = fcu.pool.sym_str(*pred);
+                    if let Some(kind) = crate::ptc_bridge::predicate_name_to_type_kind(pname) {
+                        let base = fcu_ptc::Formula::has_kind(s, kind);
+                        ptc_stack.assume(if *expected {
+                            base
+                        } else {
+                            fcu_ptc::Formula::Not(Box::new(base))
+                        });
+                    } else if pname == "is_not_sized" {
+                        let base = fcu_ptc::Formula::not_sized(s);
+                        ptc_stack.assume(if *expected {
+                            base
+                        } else {
+                            fcu_ptc::Formula::Not(Box::new(base))
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -689,25 +785,38 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             }
         }
 
-        // 2b. Structural `Copy` / transitive-`Drop` and default `derive Clone` validation
-        // (`docs/resource-management/once-clone-copy.md`, Issue 0029):
+        // 2b. Structural `Copy` / transitive-`Drop`, default `derive Clone`, and DR-0014
+        // compiler-verified structural `derive Send` / `derive Sync` validation
+        // (`docs/resource-management/once-clone-copy.md`, `docs/traits/declarations.md:58`):
         // - Every `impl Copy` and `derive Copy` on a nominal type must have no direct `Drop`,
         //   no field/variant payload with direct or transitive `Drop`, and every field/variant
         //   payload must satisfy `Copy` (using the impl's own `where` capabilities for generics).
         // - Every default `derive Clone` (without custom `.use(strategy)`) must have every
         //   field/variant payload satisfy `Clone`.
+        // - Every default structural `derive Send` / `derive Sync` (without custom `.use(...)`)
+        //   must target a nominal type and recursively verify that every field/variant payload
+        //   satisfies `Send` / `Sync`.
         let copy_tr = fcu.protocols.copy_trait;
         let clone_tr = fcu.protocols.clone_trait;
+        let send_tr = fcu.protocols.send_trait;
+        let sync_tr = fcu.protocols.sync_trait;
         let is_copy_impl = copy_tr == Some(trait_decl);
-        let is_default_derive_clone = clone_tr == Some(trait_decl)
-            && exec.load_decl_hir(fcu, impl_decl).is_some_and(|(_, it)| {
-                matches!(
-                    &it.kind,
-                    crate::hir_repr::OwnedItemKind::Derive { strategies, .. }
-                        if strategies.first().copied().flatten().is_none()
-                )
-            });
-        if (is_copy_impl || is_default_derive_clone) && subject != TermId::ANY_TYPE {
+        let is_default_derive = exec.load_decl_hir(fcu, impl_decl).is_some_and(|(_, it)| {
+            matches!(
+                &it.kind,
+                crate::hir_repr::OwnedItemKind::Derive { strategies, .. }
+                    if strategies.first().copied().flatten().is_none()
+            )
+        });
+        let is_default_derive_clone = clone_tr == Some(trait_decl) && is_default_derive;
+        let is_default_derive_send = send_tr == Some(trait_decl) && is_default_derive;
+        let is_default_derive_sync = sync_tr == Some(trait_decl) && is_default_derive;
+        if (is_copy_impl
+            || is_default_derive_clone
+            || is_default_derive_send
+            || is_default_derive_sync)
+            && subject != TermId::ANY_TYPE
+        {
             if let TermData::Nominal {
                 decl: subj_decl,
                 args: subj_args,
@@ -717,9 +826,10 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                 let mut direct_drop_conflict = false;
                 if is_copy_impl
                     && fcu.protocols.drop_trait.is_some_and(|dt| {
-                        !fcu.impl_index
+                        fcu.impl_index
                             .lookup_bucket(dt, fcu::TypeHeadKey::nominal(subj_decl))
-                            .is_empty()
+                            .into_iter()
+                            .any(|d| !fcu.decls.is_negative_impl(d))
                     })
                 {
                     direct_drop_conflict = true;
@@ -807,9 +917,58 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                                 );
                                 break;
                             }
+                        } else if is_default_derive_send || is_default_derive_sync {
+                            let mut marker_vis = smallvec::SmallVec::new();
+                            if !type_satisfies_send_or_sync(
+                                &mut pt,
+                                exec,
+                                &qctx,
+                                &lex_caps,
+                                &ptc_stack,
+                                trait_decl,
+                                phase,
+                                fty,
+                                &mut marker_vis,
+                                0,
+                            ) {
+                                let marker_name = if is_default_derive_send {
+                                    "Send"
+                                } else {
+                                    "Sync"
+                                };
+                                let fty_str = crate::type_display::format_term(fcu, fty);
+                                fcu.diags.emit(
+                                    unit,
+                                    impl_file,
+                                    impl_span,
+                                    Severity::Error,
+                                    Some(2001),
+                                    format!(
+                                        "cannot derive `{marker_name}` for `{subj_str}`: {label} of type `{fty_str}` does not implement `{marker_name}`"
+                                    ),
+                                );
+                                break;
+                            }
                         }
                     }
                 }
+            } else if is_default_derive_send || is_default_derive_sync {
+                let marker_name = if is_default_derive_send {
+                    "Send"
+                } else {
+                    "Sync"
+                };
+                let subj_str = crate::type_display::format_term(fcu, subject);
+                fcu.diags.emit(
+                    unit,
+                    impl_file,
+                    impl_span,
+                    Severity::Error,
+                    Some(2001),
+                    format!(
+                        "cannot structurally derive `{marker_name}` for non-nominal type `{subj_str}`"
+                    ),
+                );
             }
         }
 
@@ -1713,7 +1872,8 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                 ));
             }
         }
-        let qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
+        let qctx =
+            ImplQueryContext::new(&empty_overlay, &empty_named).with_caller_pkg(umeta.pkg);
         let uname = fcu.pool.sym_str(umeta.name).to_string();
         let uspan = fcu
             .decls
@@ -1979,9 +2139,10 @@ fn type_has_transitive_drop(
             .any(|&cap| type_has_transitive_drop(fcu, tid, cap, visited, depth + 1)),
         TermData::Nominal { decl, args } => {
             if fcu.protocols.drop_trait.is_some_and(|dt| {
-                !fcu.impl_index
+                fcu.impl_index
                     .lookup_bucket(dt, fcu::TypeHeadKey::nominal(decl))
-                    .is_empty()
+                    .into_iter()
+                    .any(|d| !fcu.decls.is_negative_impl(d))
             }) {
                 return true;
             }
@@ -2000,9 +2161,10 @@ fn type_has_transitive_drop(
         }
         TermData::NormalForm { head, args, .. } => {
             if fcu.protocols.drop_trait.is_some_and(|dt| {
-                !fcu.impl_index
+                fcu.impl_index
                     .lookup_bucket(dt, fcu::TypeHeadKey::normal_form(head))
-                    .is_empty()
+                    .into_iter()
+                    .any(|d| !fcu.decls.is_negative_impl(d))
             }) {
                 return true;
             }
@@ -2256,6 +2418,246 @@ fn type_satisfies_copy_or_clone(
         }
         TermData::DeferredErrorResult { .. } | TermData::Hole { .. } => {
             ty == TermId::ANY_TYPE || !is_copy_check
+        }
+        _ => false,
+    }
+}
+
+/// Check whether `ty` satisfies `std.sync.Send` or `std.sync.Sync` for compiler-verified
+/// structural `derive Send` / `derive Sync` (DR-0014, `docs/traits/declarations.md:58`).
+///
+/// Raw pointers (`*T`), continuations (`builtin.Continuation`), and contextual closures are
+/// unconditionally non-`Send` / non-`Sync`; nominals (such as `Slice<T>`, `Box<T>`, `Rc<T>`,
+/// and user structs/enums) and type parameters must discharge `target_trait` via `impl` or
+/// lexical `where` capabilities.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn type_satisfies_send_or_sync(
+    pt: &mut fcu::PerThread<'_>,
+    exec: &FcuElabExecutor,
+    qctx: &fcu_tyres::ImplQueryContext<'_>,
+    lex_caps: &fcu_tyres::CapabilityEnv,
+    ptc_stack: &fcu_ptc::LocalPtcStack,
+    target_trait: DeclId,
+    phase: fcu_tyres::QueryPhase,
+    ty: fcu::TermId,
+    visited: &mut smallvec::SmallVec<[fcu::TermId; 16]>,
+    depth: u32,
+) -> bool {
+    use fcu::{Sort, TypeRef};
+    use fcu_ptc::FcuPtcWorld;
+    use fcu_tyres::{
+        Budget as TyBudget, CapabilityOutcome, FcuPtcAdapter, TraitGoal, discharge_trait_goal,
+    };
+    use semantic_pool::{Primitive, TermData};
+
+    if visited.contains(&ty) {
+        return true;
+    }
+    if depth > 24 {
+        return false;
+    }
+    visited.push(ty);
+
+    match pt.fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation)
+        | TermData::Pointer(_)
+        | TermData::ContextualClosure { .. } => false,
+        TermData::Primitive(_)
+        | TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::AbiFunction { .. }
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. }
+        | TermData::DomainMarker(_)
+        | TermData::ValUnit
+        | TermData::ValBool(_)
+        | TermData::ValChar(_)
+        | TermData::ValFloat16(_)
+        | TermData::ValBFloat16(_)
+        | TermData::ValFloat32(_)
+        | TermData::ValFloat64(_)
+        | TermData::ValInt(_)
+        | TermData::ValDecimal(_)
+        | TermData::ValBitVec(_)
+        | TermData::ValString(_)
+        | TermData::ValSymbol(_)
+        | TermData::Rigid {
+            sort: Sort::ComptimeValue | Sort::Runtime,
+            ..
+        }
+        | TermData::Bound {
+            sort: Sort::ComptimeValue | Sort::Runtime,
+            ..
+        } => true,
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::Computation { result: inner, .. }
+        | TermData::RefinedCallback { base: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => type_satisfies_send_or_sync(
+            pt,
+            exec,
+            qctx,
+            lex_caps,
+            ptc_stack,
+            target_trait,
+            phase,
+            inner,
+            visited,
+            depth + 1,
+        ),
+        TermData::Tuple(elems) => elems.iter().all(|&e| {
+            type_satisfies_send_or_sync(
+                pt,
+                exec,
+                qctx,
+                lex_caps,
+                ptc_stack,
+                target_trait,
+                phase,
+                e,
+                visited,
+                depth + 1,
+            )
+        }),
+        TermData::Record(fields) => fields.iter().all(|&(_, fty)| {
+            type_satisfies_send_or_sync(
+                pt,
+                exec,
+                qctx,
+                lex_caps,
+                ptc_stack,
+                target_trait,
+                phase,
+                fty,
+                visited,
+                depth + 1,
+            )
+        }),
+        TermData::ErrorResult { errors, result } => {
+            type_satisfies_send_or_sync(
+                pt,
+                exec,
+                qctx,
+                lex_caps,
+                ptc_stack,
+                target_trait,
+                phase,
+                result,
+                visited,
+                depth + 1,
+            ) && errors.iter().all(|&e| {
+                type_satisfies_send_or_sync(
+                    pt,
+                    exec,
+                    qctx,
+                    lex_caps,
+                    ptc_stack,
+                    target_trait,
+                    phase,
+                    e,
+                    visited,
+                    depth + 1,
+                )
+            })
+        }
+        TermData::Closure { environment, .. } => environment.iter().all(|&cap| {
+            type_satisfies_send_or_sync(
+                pt,
+                exec,
+                qctx,
+                lex_caps,
+                ptc_stack,
+                target_trait,
+                phase,
+                cap,
+                visited,
+                depth + 1,
+            )
+        }),
+        TermData::NormalForm { head, args, .. } => {
+            if let Some(elem) = extract_builtin_array_nf_elem(pt.fcu, head, &args) {
+                return type_satisfies_send_or_sync(
+                    pt,
+                    exec,
+                    qctx,
+                    lex_caps,
+                    ptc_stack,
+                    target_trait,
+                    phase,
+                    elem,
+                    visited,
+                    depth + 1,
+                );
+            }
+            if let Some(elems) = extract_builtin_tuple_nf_elems(pt.fcu, head, &args) {
+                return elems.iter().all(|&e| {
+                    type_satisfies_send_or_sync(
+                        pt,
+                        exec,
+                        qctx,
+                        lex_caps,
+                        ptc_stack,
+                        target_trait,
+                        phase,
+                        e,
+                        visited,
+                        depth + 1,
+                    )
+                });
+            }
+            let mut world = FcuPtcWorld::new(pt.fcu);
+            let mut adapter = FcuPtcAdapter::new(ptc_stack, &mut world, pt.tid);
+            let mut budget = TyBudget::default();
+            let goal = TraitGoal::new(
+                TypeRef::from_closed(ty),
+                target_trait,
+                smallvec::SmallVec::new(),
+                phase,
+            );
+            matches!(
+                discharge_trait_goal(
+                    pt,
+                    Some(exec),
+                    qctx,
+                    lex_caps,
+                    &goal,
+                    &mut adapter,
+                    &mut budget,
+                ),
+                CapabilityOutcome::Satisfied(_)
+            )
+        }
+        TermData::Nominal { .. }
+        | TermData::Rigid {
+            sort: Sort::Type, ..
+        }
+        | TermData::Bound {
+            sort: Sort::Type, ..
+        }
+        | TermData::AssociatedType { .. }
+        | TermData::FieldType { .. } => {
+            let mut world = FcuPtcWorld::new(pt.fcu);
+            let mut adapter = FcuPtcAdapter::new(ptc_stack, &mut world, pt.tid);
+            let mut budget = TyBudget::default();
+            let goal = TraitGoal::new(
+                TypeRef::from_closed(ty),
+                target_trait,
+                smallvec::SmallVec::new(),
+                phase,
+            );
+            matches!(
+                discharge_trait_goal(
+                    pt,
+                    Some(exec),
+                    qctx,
+                    lex_caps,
+                    &goal,
+                    &mut adapter,
+                    &mut budget,
+                ),
+                CapabilityOutcome::Satisfied(_)
+            )
         }
         _ => false,
     }

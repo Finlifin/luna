@@ -1,0 +1,581 @@
+{-
+    `luna_target_x86_64.tpde` — Track 1 (`debug` / `-O0`, targeting >= 20x vs LLVM -O0)
+    TPDE (CGO '26, `arXiv:2505.22610`) single-pass fused codegen directly from
+    `luna_flow_ir.FlowGraph` + `NestingTree` to x86-64 machine bytes and canonical
+    `.flprod` `luna_pipeline.product.CguProduct` (zero `MachIR` round-trip!).
+
+    Module architecture:
+    - `tpde.fl`          — public config/slot/output types, Safe ICF digest, and driver entry points.
+    - `tpde_regcache.fl` — `TpdeRegFile`, `TpdeCtx`, O(N) pre-analysis, and flat region dispatch.
+    - `tpde_arith.fl`    — `impl:arith` integer/bit/mulhi/cmp/bool/BitVec lowering.
+    - `tpde_mem.fl`      — `impl:mem` memory, addressing, aggregates, multi-word copy, `err_wrap`.
+    - `tpde_control.fl`  — `impl:control` calls, `err_elim`, `region_out`, `gamma_*`, `theta_loop`.
+    - `tpde_simd.fl`     — `impl:simd` AVX2 SIMD ops, vector memory, and `byte_scan_vec`.
+-}
+use abi.{AbiRegSpec, CallingConv}
+use builtin.fmt.{ByteWriter, Debug}
+use encode.CodeBuffer;
+use errors.X86CodegenErr;
+use isa.IsaFeatureMask;
+use luna_base.{Blake3Hasher, Digest128, Digest256, DiskHandle, deliver_domain_alloc}
+use luna_flow_ir.{FlowGraph, FlowValId}
+use luna_pipeline.{
+    BbLayoutEntry,
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    ExportedSymbol,
+    FLPROD_PAGE_ALIGN,
+    HydrateGroupId,
+    HydrationContract,
+    IPRA_FLAG_EXTERN_C,
+    IPRA_FLAG_FLURRY_FAST,
+    IPRA_FLAG_HAS_CERTIFIED_BOUND,
+    IpraFnSummary,
+    ProductPayload,
+    ProductPayloadKind,
+    SECTION_FLAG_ADDRESS_TAKEN,
+    SECTION_FLAG_EXECUTABLE,
+    SECTION_FLAG_ICF_ELIGIBLE,
+    SectionBlob,
+    SectionKind,
+    SectionToc,
+    SymbolVisibility,
+}
+use regs.{Gpr64, MemAddr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use tpde_regcache.{TpdeCtx, TpdeRegFile, align_up_u32, map_tpde_enc, map_tpde_enc_err}
+
+-- TpdeValueSlot.flags bit positions
+pub const TPDE_FLAG_LOCAL_ONLY: u16 = 1u16;
+pub const TPDE_FLAG_TRIVIALLY_RECOMP: u16 = 2u16;
+pub const TPDE_FLAG_LOOP_FIXED: u16 = 4u16;
+pub const TPDE_FLAG_IS_STACK_ADDR: u16 = 8u16;
+pub const TPDE_FLAG_IS_CONST_INT: u16 = 16u16;
+pub const TPDE_FLAG_IS_VEC_HOME: u16 = 32u16;
+
+{- 16-bit packed per-part register/state slot (aligned with TPDE §3.2). -}
+^attrs.packed.bit
+pub struct TpdePartSlot {
+    pub reg: BitVec<5>,
+    pub reg_valid: bool,
+    pub locked: bool,
+    pub modified: bool,
+    pub fixed: bool,
+    pub bank: BitVec<2>,
+    pub reserved: BitVec<5>,
+}
+
+impl Clone for TpdePartSlot {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for TpdePartSlot {}
+
+impl Eq for TpdePartSlot {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
+}
+
+impl Debug for TpdePartSlot {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("TpdePartSlot(")!;
+        let bits = self.*'bitvec.as(u16);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl TpdePartSlot {
+    pub pure fn empty() -> Self {
+        Self {
+            reg: 0,
+            reg_valid: false,
+            locked: false,
+            modified: false,
+            fixed: false,
+            bank: 0,
+            reserved: 0,
+        }
+    }
+}
+
+{- Exact 16-byte naturally aligned TPDE value assignment slot (zero padding). -}
+pub struct TpdeValueSlot {
+    pub frame_off: i32,
+    pub ref_count: u32,
+    pub flags: u16,
+    pub part0: TpdePartSlot,
+    pub aux: u32,
+}
+
+derive Clone, Copy, Eq, Debug for TpdeValueSlot;
+
+impl TpdeValueSlot {
+    pub pure fn empty() -> Self {
+        Self { frame_off: 0i32, ref_count: 0u32, flags: 0u16, part0: TpdePartSlot.empty(), aux: 0u32 }
+    }
+
+    pub pure fn is_trivially_recomp(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_TRIVIALLY_RECOMP'bitvec).as(u16) != 0u16;
+
+    pub pure fn is_loop_fixed_cand(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_LOOP_FIXED'bitvec).as(u16) != 0u16;
+
+    pub pure fn is_const_int(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_IS_CONST_INT'bitvec).as(u16) != 0u16;
+
+    pub pure fn is_stack_addr(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_IS_STACK_ADDR'bitvec).as(u16) != 0u16;
+
+    pub pure fn is_vec_home(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_IS_VEC_HOME'bitvec).as(u16) != 0u16;
+}
+
+{- Linear register lock guard: guarantees every locked register is released after emission. -}
+pub struct TpdeRegLock {
+    pub reg: Gpr64,
+    pub val_slot: ?u32,
+}
+
+impl Linear for TpdeRegLock {}
+
+{- Configuration for Track-1 TPDE single-pass emission into a canonical `.flprod` CguProduct. -}
+pub struct TpdeConfig {
+    pub key: CguAtomKey,
+    pub hydrate_group: HydrateGroupId,
+    pub call_conv: CallingConv = CallingConv.flurry_fast,
+    pub certified_max_frame: ?u32 = null,
+    pub interface_hash: Digest128 = Digest128.ZERO,
+    pub is_address_taken: bool = false,
+    pub features: IsaFeatureMask = IsaFeatureMask.baseline_x86_64(),
+}
+
+derive Clone, Copy, Eq, Debug for TpdeConfig;
+
+pub struct TpdeOutput
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub product: CguProduct<.A = A, .allocator = allocator>,
+    pub frame_bytes: u32,
+    pub code_bytes: usize,
+    pub spill_count: u32,
+    pub fixed_loop_regs: u32,
+}
+
+{- Compute canonical BLAKE3 content hash with relocation holes zeroed & targets hashed (Safe ICF). -}
+pub fn compute_canonical_section_digest(code: Slice<u8>, relocs: Slice<CompactReloc>) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.flprod.icf.v1");
+    h.write_u64(code.len().as(u64));
+
+    -- Fast O(B + R) bulk-slice hashing when relocations are offset-monotonic (always true for
+    -- `CodeBuffer` output): hash contiguous unmasked slices directly and feed a static zero slice
+    -- for each relocation hole, eliminating O(B * R) scans and 1-byte BLAKE3 calls.
+    var is_monotonic = true;
+    for ri in 1usize..relocs.len() {
+        if relocs[ri].*.offset < relocs[ri - 1usize].*.offset {
+            is_monotonic = false;
+            break;
+        }
+    }
+
+    if is_monotonic {
+        let zeros = Array<u8, 8usize>.from_repeat(0u8);
+        let zslice = zeros.as_slice();
+        var cursor: usize = 0usize;
+        let clen = code.len();
+        for ri in 0usize..relocs.len() {
+            let r = relocs[ri].*;
+            let hole_len = if r.kind == 1u8 { 8usize } else { 4usize }
+            let r_start = r.offset.as(usize).min(clen);
+            let r_end = r.offset.as(usize).saturating_add(hole_len).min(clen);
+            if r_start > cursor {
+                h.write_bytes(code.slice(cursor, r_start).unwrap());
+                cursor = r_start;
+            }
+            if r_end > cursor {
+                let mask_len = r_end - cursor;
+                h.write_bytes(zslice.slice(0usize, mask_len).unwrap());
+                cursor = r_end;
+            }
+        }
+        if cursor < clen {
+            h.write_bytes(code.slice(cursor, clen).unwrap());
+        }
+    } else {
+        for byte_idx in 0usize..code.len() {
+            var masked = false;
+            for ri in 0usize..relocs.len() {
+                let r = relocs[ri].*;
+                let hole_len = if r.kind == 1u8 { 8usize } else { 4usize }
+                let r_start = r.offset.as(usize);
+                if byte_idx >= r_start and byte_idx < r_start + hole_len {
+                    masked = true;
+                    break;
+                }
+            }
+            let b = if masked { 0u8 } else { code[byte_idx].* }
+            let single = [b];
+            h.write_bytes(single.as_slice());
+        }
+    }
+
+    for i in 0usize..relocs.len() {
+        let r = relocs[i].*;
+        h.write_u32(r.kind.as(u32));
+        h.write_u32(r.offset);
+        h.write_u32(r.target.to_u32());
+        h.write_u32(r.addend'bitvec.as(u32));
+    }
+    h.finish_256()
+}
+
+fn try_package_tpde_product(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    config: TpdeConfig,
+    ctx: *TpdeCtx<A, alloc>,
+    total_frame_bytes: u32,
+) -> ![AllocErr, X86CodegenErr] TpdeOutput<.A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let emitted = ctx.code.as_bytes();
+    var sec_bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(emitted.len())!;
+    sec_bytes.try_extend_from_slice(emitted)!;
+
+    let raw_relocs = ctx.code.relocs();
+    var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
+    for i in 0usize..raw_relocs.len() {
+        let r = raw_relocs[i].*;
+        let target = DiskHandle.imported_at(r.symbol_idx).unwrap_or(DiskHandle.local_at(0u32).unwrap());
+        prod_relocs
+            .try_push(
+                CompactReloc {
+                    section_idx: 0u16,
+                    kind: r.kind.raw_u8(),
+                    _pad0: 0u8,
+                    offset: r.offset,
+                    target: target,
+                    addend: r.addend,
+                },
+            )!;
+    }
+
+    let icf_digest = compute_canonical_section_digest(sec_bytes.as_slice(), prod_relocs.as_slice());
+    var icf_flags = (SECTION_FLAG_EXECUTABLE'bitvec or SECTION_FLAG_ICF_ELIGIBLE'bitvec).as(u8);
+    if config.is_address_taken {
+        icf_flags = (icf_flags'bitvec or SECTION_FLAG_ADDRESS_TAKEN'bitvec).as(u8);
+    }
+    let toc = SectionToc {
+        kind: SectionKind.text_normal,
+        align_log2: 4u8,
+        icf_flags: icf_flags,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: sec_bytes.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: prod_relocs.len().as(u32),
+        canonical_content_hash: icf_digest,
+    }
+
+    var header =
+        CguProductHeader<.A = A, .allocator = alloc>
+            .new(config.key, config.hydrate_group, ProductPayloadKind.native_sections);
+    var wire = header.wire;
+    wire.region1_offset = FLPROD_PAGE_ALIGN;
+    wire.region1_bytes = sec_bytes.len().as(u64);
+    wire.cgu_digest = icf_digest;
+    wire.interface_hash = config.interface_hash;
+    wire.target_feature_mask = config.features.to_u64();
+    wire.section_count = 1u16;
+    wire.export_count = 1u16;
+    wire.bb_count = ctx.bb_layout.len().as(u32);
+    header.wire = wire;
+
+    var ipra_flags = when {
+        config.call_conv == .flurry_fast => IPRA_FLAG_FLURRY_FAST,
+        config.call_conv == .sysv64 => IPRA_FLAG_EXTERN_C,
+        else => 0u8,
+    }
+    var bound_val = 0u32;
+    if config.certified_max_frame is limit? do {
+        ipra_flags = (ipra_flags'bitvec or IPRA_FLAG_HAS_CERTIFIED_BOUND'bitvec).as(u8);
+        bound_val = limit;
+        header.try_add_contract(HydrationContract.certified_max_frame { bound_bytes: limit })!;
+    }
+    header.ipra = IpraFnSummary {
+        gpr_clobber_mask: ctx.regs.used.*.as(u16),
+        vec_clobber_mask: ctx.vec_used.*,
+        kmask_clobber: 0u8,
+        abi_flags: ipra_flags,
+        callee_count: prod_relocs.len().as(u16),
+        actual_frame_bytes: total_frame_bytes,
+        certified_bound_bytes: bound_val,
+    }
+    header.section_tocs.try_push(toc)!;
+    header.section_names.try_push(graph.symbol.*)!;
+    header
+        .exports
+        .try_push(
+            ExportedSymbol {
+                name: graph.symbol.*,
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: sec_bytes.len().as(u32),
+                align: 16u32,
+            },
+        )!;
+    for bi in 0usize..ctx.bb_layout.len() {
+        header.bb_layout.try_push(ctx.bb_layout.get(bi).unwrap())!;
+    }
+
+    var sections = Vec<SectionBlob<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+    sections.try_push(SectionBlob<.A = A, .allocator = alloc> { toc: toc, bytes: sec_bytes })!;
+
+    let code_bytes = emitted.len();
+    let product = CguProduct<.A = A, .allocator = alloc> {
+        header: header,
+        payload: ProductPayload<.A = A, .allocator = alloc>
+            .native_sections {
+            sections: sections,
+            relocs: prod_relocs,
+            debug_bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
+        },
+    }
+    TpdeOutput<.A = A, .allocator = alloc> {
+        product: product,
+        frame_bytes: total_frame_bytes,
+        code_bytes: code_bytes,
+        spill_count: ctx.spill_count.*,
+        fixed_loop_regs: ctx.fixed_loop_regs.*,
+    }
+}
+
+{-
+    Track 1 entry point: compile a `FlowGraph` directly into x86-64 machine bytes
+    and a canonical 3-region `.flprod` `CguProduct` in a single fused pass.
+-}
+pub fn try_compile_flow_tpde(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    config: TpdeConfig,
+) -> ![AllocErr, X86CodegenErr] TpdeOutput<.A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    let root_rid? = graph.root_region.* else { return error X86CodegenErr.MalformedFlowGraph; }
+
+    let abi = AbiRegSpec.for_cc(config.call_conv);
+    let init_cap = (graph.node_count() * 8usize).max(128usize);
+    var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(init_cap)!;
+    let epilogue_label = map_tpde_enc(code.try_alloc_label())!;
+
+    -- Collect allocatable callee-saved GP registers so prologue/epilogue preserve ABI invariants!
+    var saved_regs = Vec<Gpr64, .A = A, .allocator = alloc>.new();
+    let callee_mask = abi.gp_allocatable and abi.gp_callee_saved and not Gpr64.r11.bit_mask();
+    for r_idx in 0u8..16u8 {
+        let g = Gpr64.from_u8(r_idx).unwrap();
+        if (callee_mask and g.bit_mask()) != 0 {
+            saved_regs.try_push(g)!;
+        }
+    }
+    let callee_save_bytes = (saved_regs.len() * 8usize).as(u32);
+
+    var ctx = TpdeCtx<A, alloc> {
+        code: code,
+        regs: TpdeRegFile.new(abi),
+        abi: abi,
+        features: config.features,
+        arg_slot_base: graph.node_count(),
+        slots: Vec<TpdeValueSlot, .A = A, .allocator = alloc>.new(),
+        const_vals: Vec<u64, .A = A, .allocator = alloc>.new(),
+        bb_layout: Vec<BbLayoutEntry, .A = A, .allocator = alloc>.new(),
+        -- Start spill/local slots strictly below saved callee-save pushes (`[rbp - callee_save_bytes - ...]`)!
+        frame_cursor: callee_save_bytes,
+        spill_count: 0u32,
+        fixed_loop_regs: 0u32,
+        loop_depth: 0u32,
+        vec_used: 0u16,
+        used_avx2: false,
+        last_written_slot: null,
+        epilogue_label: epilogue_label,
+        region_extra_owner: Vec<usize, .A = A, .allocator = alloc>.new(),
+        region_extra_idx: Vec<usize, .A = A, .allocator = alloc>.new(),
+        region_extra_off: Vec<i32, .A = A, .allocator = alloc>.new(),
+    }
+
+    -- Pass 1: O(N) Pre-Analysis
+    ctx.try_preanalyze_flow(graph)!;
+
+    -- Prologue: `push rbp; mov rbp, rsp; push saved_regs[0..k]; sub rsp, imm32 (patched after pass 2)`
+    ctx.code.try_push_r(Gpr64.rbp)!;
+    ctx.code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
+    for si in 0usize..saved_regs.len() {
+        ctx.code.try_push_r(saved_regs.get(si).unwrap())!;
+    }
+
+    -- Emit fixed 7-byte `sub rsp, imm32` (`48 81 EC <imm32>`) so frame size patches in-place!
+    ctx.code.try_emit_u8(0x48u8)!;
+    ctx.code.try_emit_u8(0x81u8)!;
+    ctx.code.try_emit_u8(0xECu8)!;
+    let frame_imm_off = ctx.code.len();
+    ctx.code.try_emit_i32(0i32)!;
+
+    -- Bind function entry parameters in root region to ABI argument registers and incoming stack slots!
+    -- Incoming stack args sit at `[rbp + 16 + 8 * (pi - gp_arg_count)]` (above saved rbp + return address).
+    if graph.region_row(root_rid) is root_row? do {
+        let gp_cap = abi.gp_arg_count.as(usize);
+        let n_params = root_row.args.len_usize();
+        for pi in 0usize..n_params {
+            if graph.extra_word(root_row.args.start_usize() + pi) is raw_v? do {
+                if FlowValId.new(raw_v) is fv? do {
+                    let s = ctx.val_slot_of(fv);
+                    ctx.try_ensure_slot(s)!;
+                    if pi < gp_cap {
+                        ctx.bind_slot_reg(s, abi.gp_args[pi].*, true, false);
+                    } else {
+                        var sl = ctx.slots.get(s).unwrap();
+                        sl.frame_off = 16i32 + ((pi - gp_cap) * 8usize).as(i32);
+                        ctx.slots.set(s, sl);
+                    }
+                }
+            }
+        }
+    }
+
+    -- Pass 2: Single fused ISel + fast RA + direct machine-code emission
+    ctx.try_emit_region_fused(graph, root_rid)!;
+
+    -- Epilogue: restore `rsp` to `[rbp - callee_save_bytes]`, pop saved_regs in reverse, restore `rbp`, `ret`.
+    map_tpde_enc_err(ctx.code.bind_label(ctx.epilogue_label))!;
+    if ctx.used_avx2 and config.call_conv == .sysv64 {
+        ctx.code.try_vzeroupper()!;
+    }
+    if callee_save_bytes > 0u32 {
+        map_tpde_enc(
+            ctx.code.try_lea(Gpr64.rsp, MemAddr.disp(Gpr64.rbp, 0i32 - callee_save_bytes.as(i32))),
+        )!;
+        for rev in 0usize..saved_regs.len() {
+            let si = saved_regs.len() - 1usize - rev;
+            ctx.code.try_pop_r(saved_regs.get(si).unwrap())!;
+        }
+    }
+    ctx.code.try_mov_rr64(Gpr64.rsp, Gpr64.rbp)!;
+    ctx.code.try_pop_r(Gpr64.rbp)!;
+    ctx.code.try_ret()!;
+
+    -- Compute exact 16B-aligned frame size (call retaddr 8B + saved rbp 8B + aligned locals/callee-saves).
+    let sub_locals_total = align_up_u32(ctx.frame_cursor, 16u32);
+    let sub_imm = sub_locals_total - callee_save_bytes;
+    let total_frame_bytes = 16u32 + sub_locals_total;
+
+    -- Enforce Proposal 0013 monotonic `CertifiedBound` hard gate!
+    if config.certified_max_frame is limit? do {
+        if total_frame_bytes > limit {
+            return error X86CodegenErr.FrameBoundExceeded { actual: total_frame_bytes, limit: limit }
+        }
+    }
+
+    -- Patch `sub rsp, imm32` in-place + resolve all forward/backward branch fixups.
+    let raw_slice = ctx.code.as_bytes();
+    let f_bv = sub_imm'bitvec;
+    raw_slice[frame_imm_off].* = f_bv[0..8].as(u8);
+    raw_slice[frame_imm_off + 1usize].* = f_bv[8..16].as(u8);
+    raw_slice[frame_imm_off + 2usize].* = f_bv[16..24].as(u8);
+    raw_slice[frame_imm_off + 3usize].* = f_bv[24..32].as(u8);
+    map_tpde_enc_err(ctx.code.resolve_fixups())!;
+
+    try_package_tpde_product(graph, config, ctx.ref, total_frame_bytes)
+}
+
+pub fn compile_flow_tpde(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    config: TpdeConfig,
+) -> !DecideAllocErr(alloc) !X86CodegenErr TpdeOutput<.A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<
+        alloc>(
+        X86CodegenErr,
+        try_compile_flow_tpde<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(graph, config),
+    )
+}
+
+test tpde_canonical_section_digest_masks_monotonic_and_adjacent_reloc_holes {
+    var code_a = Array<u8, 32usize>.from_repeat(0x90u8);
+    var code_b = Array<u8, 32usize>.from_repeat(0x90u8);
+
+    -- Reloc 0 (4B at off 4), Reloc 1 (8B at off 8, adjacent), Reloc 2 (4B at off 30, truncated at tail).
+    code_a[4usize].* = 0x11u8;
+    code_a[5usize].* = 0x22u8;
+    code_a[8usize].* = 0x33u8;
+    code_a[15usize].* = 0x44u8;
+    code_a[30usize].* = 0x55u8;
+    code_a[31usize].* = 0x66u8;
+
+    code_b[4usize].* = 0xAAu8;
+    code_b[5usize].* = 0xBBu8;
+    code_b[8usize].* = 0xCCu8;
+    code_b[15usize].* = 0xDDu8;
+    code_b[30usize].* = 0xEEu8;
+    code_b[31usize].* = 0xFFu8;
+
+    let tgt = DiskHandle.imported_at(0u32).unwrap();
+    let relocs =
+        [
+            CompactReloc {
+                section_idx: 0u16,
+                kind: 4u8,
+                _pad0: 0u8,
+                offset: 4u32,
+                target: tgt,
+                addend: -4i32,
+            },
+            CompactReloc {
+                section_idx: 0u16,
+                kind: 1u8,
+                _pad0: 0u8,
+                offset: 8u32,
+                target: tgt,
+                addend: 0i32,
+            },
+            CompactReloc {
+                section_idx: 0u16,
+                kind: 4u8,
+                _pad0: 0u8,
+                offset: 30u32,
+                target: tgt,
+                addend: -4i32,
+            },
+        ];
+    let da = compute_canonical_section_digest(code_a.as_slice(), relocs.as_slice());
+    let db = compute_canonical_section_digest(code_b.as_slice(), relocs.as_slice());
+    std.panic.assert_eq(da, db);
+
+    -- Mutating an unmasked byte outside relocation holes MUST change the digest.
+    code_b[20usize].* = 0xC3u8;
+    let dc = compute_canonical_section_digest(code_b.as_slice(), relocs.as_slice());
+    std.panic.assert(da != dc);
+}

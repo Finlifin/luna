@@ -1,12 +1,3 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
 trait Mapper where A {
     fn pair(self, other: B) -> Tuple<A, B> where B;
     fn identity(value: B) -> B where B;
@@ -32,12 +23,12 @@ fn apply(action: fn(T) -> T, value: T) -> T where T {
 
 fn entry() -> bool {
     -- A is fixed by the interface; B follows the function type context.
-    let pair: fn(Holder<.u8'builtin>, bool) -> Tuple<.u8'builtin, bool> = Holder<.u8'builtin>.as(Mapper<.u8'builtin>).pair;
-    let (number, flag) = pair(Holder<.u8'builtin> { value: 9 }, true);
+    let pair: fn(Holder<u8>, bool) -> Tuple<u8, bool> = Holder<u8>.as(Mapper<u8>).pair;
+    let (number, flag) = pair(Holder<u8> { value: 9 }, true);
 
     -- Explicit method arguments supply B without repeating A.
-    let identity = Holder<.u8'builtin>.as(Mapper<.u8'builtin>).identity<bool>;
-    let (_, other) = Holder<.u8'builtin> { value: 7 }.as(Mapper<.u8'builtin>).pair<bool>(...do { (true,) });
-    let inferred = apply(Holder<.u8'builtin>.as(Mapper<.u8'builtin>).identity, true);
+    let identity = Holder<u8>.as(Mapper<u8>).identity<bool>;
+    let (_, other) = Holder<u8> { value: 7 }.as(Mapper<u8>).pair<bool>(...do { (true,) });
+    let inferred = apply(Holder<u8>.as(Mapper<u8>).identity, true);
     number == 9 and identity(flag) and other and inferred
 }

@@ -1,13 +1,11 @@
-typealias Type = .Type'builtin;
-
 pure comptime fn Identity<T: Type> -> Type {
     T
 }
 
 pure comptime fn Other<T: Type> -> Type = T;
-typealias ByteIdentity = Identity<.u8'builtin>;
+typealias ByteIdentity = Identity<u8>;
 
-fn keep(value: ByteIdentity) -> Identity<.u8'builtin> {
+fn keep(value: ByteIdentity) -> Identity<u8> {
     value
 }
 
@@ -16,14 +14,14 @@ fn generic(value: Identity<T>) -> Identity<T> where T {
 }
 
 comptime fn Observed() -> Type {
-    Identity<.u8'builtin>
+    Identity<u8>
 }
 
 comptime fn Pass(value: Type) -> Type {
     value
 }
 
-typealias Same = Pass(Identity<.u8'builtin>);
+typealias Same = Pass(Identity<u8>);
 
 fn same(value: Same) -> ByteIdentity {
     value
@@ -37,7 +35,7 @@ pure comptime fn NeverRun<T: Type> -> Type {
     diverge()
 }
 
-typealias Opaque = NeverRun<.u8'builtin>;
+typealias Opaque = NeverRun<u8>;
 
 fn keep_opaque(value: Opaque) -> Opaque {
     value

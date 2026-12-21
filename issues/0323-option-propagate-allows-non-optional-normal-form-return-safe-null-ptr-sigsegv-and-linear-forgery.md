@@ -1,7 +1,7 @@
 # Issue 0323: `OptionPropagate` (`?`) Unconditionally Accepts Any `TermData::NormalForm` Return Type (`Tuple<*i32, i64>`, `Tuple<Ticket, i64>`) — 100%-Safe Null-Pointer `SIGSEGV` and `Linear` Fabrication
 
 - **Severity**: **Sev-0** (100%-safe null-pointer dereference `SIGSEGV (139)` at `-O0` / UB at `-O2`, and 100%-safe `Linear` resource fabrication from thin air in non-generic functions returning `Tuple<...>` or `Array<...>`)
-- **Status**: `Open` (live-verified on `luna-current` / `luna-s1-perf2` built from `dev@c0029b89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: `Open` (live-verified on `luna-current` / `luna-s1-perf2` built from `dev@c0029b89`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:3241-3307` (`OwnedExprKind::OptionPropagate`: line `3253` unconditionally allows `TermData::NormalForm { .. }` in `enc_allows_opt`, emitting `return OptionalAbsent : ret_ty` (`const_null`) for non-optional `Tuple`/`Array` return types; line `3306` also silently treats `?` on non-optional values as a no-op)
 

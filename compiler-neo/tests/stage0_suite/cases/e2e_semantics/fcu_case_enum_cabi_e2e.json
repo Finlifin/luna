@@ -1,0 +1,1102 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_case_enum_cabi_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0041_case_pattern_fn_exhaustiveness_and_overlap::0041_non_exh_enum",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Color { red, green, blue }\n\nfn code(c: Color) -> i32;\nfn code(case .red) -> i32 { 1i32 }\nfn code(case .green) -> i32 { 2i32 }\n\nfn main() -> i32 { code(Color.red) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2301"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0041: `case` pattern-functions exhaustiveness & overlap ─────────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0041_case_pattern_fn_exhaustiveness_and_overlap::0041_non_exh_2d",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn smaller(a: ?i32, b: ?i32) -> i32;\nfn smaller(case null, case null) -> i32 { 10i32 }\nfn smaller(case x?, case null) -> i32 { x }\nfn smaller(case null, case y?) -> i32 { y }\n\nfn main() -> i32 { smaller(7i32, null) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2301"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0041: `case` pattern-functions exhaustiveness & overlap ─────────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0041_case_pattern_fn_exhaustiveness_and_overlap::0041_overlap_wild_first",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn pick(x: ?i32) -> i32;\nfn pick(case _) -> i32 { 99i32 }\nfn pick(case v?) -> i32 { v }\n\nfn main() -> i32 { pick(7i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2303"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0041: `case` pattern-functions exhaustiveness & overlap ─────────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0041_case_pattern_fn_exhaustiveness_and_overlap::0041_overlap_wild_second",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn pick(x: ?i32) -> i32;\nfn pick(case v?) -> i32 { v }\nfn pick(case _) -> i32 { 99i32 }\n\nfn main() -> i32 { pick(7i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2303"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0041: `case` pattern-functions exhaustiveness & overlap ─────────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0041_case_pattern_fn_exhaustiveness_and_overlap::0041_overlap_2d",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn combine(a: ?i32, b: ?i32) -> i32;\nfn combine(case null, case null) -> i32 { 0i32 }\nfn combine(case x?, case _) -> i32 { x }\nfn combine(case _, case y?) -> i32 { y }\n\nfn main() -> i32 { combine(1i32, 2i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2303"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0041: `case` pattern-functions exhaustiveness & overlap ─────────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0041_case_pattern_fn_exhaustiveness_and_overlap::0041_positive",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nenum Color { red, green, blue }\n\nfn code(c: Color) -> i32;\nfn code(case .red) -> i32 { 1i32 }\nfn code(case .green) -> i32 { 2i32 }\nfn code(case .blue) -> i32 { 4i32 }\n\nfn smaller_present(first: ?i32, second: ?i32) -> i32;\nfn smaller_present(case null, case null) -> i32 { 0i32 }\nfn smaller_present(case first?, case null) -> i32 { first }\nfn smaller_present(case null, case second?) -> i32 { second }\nfn smaller_present(case first?, case second?) -> i32 {\n    if first < second { first } else { second }\n}\n\nfn main() -> i32 {\n    code(Color.red)\n        + code(Color.green)\n        + code(Color.blue)\n        + smaller_present(null, null)\n        + smaller_present(10i32, null)\n        + smaller_present(null, 20i32)\n        + smaller_present(7i32, 9i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 44,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0041: `case` pattern-functions exhaustiveness & overlap ─────────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0046_enum_comptime_encoding_overlap_and_width_only_packed_bit::0046_p7_2_comptime_int_overlap",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn bad_code() -> u8 { 0xA5u8 }\n\n^attrs.layout.base_type(u8)\n^attrs.layout.discrete_tag\nenum Packet {\n    empty = bad_code(),\n    data: 0xA (payload: BitVec<4>),\n}\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2105"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0046: `discrete_tag` comptime encodings & width-only `packed.bit` ──"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0046_enum_comptime_encoding_overlap_and_width_only_packed_bit::0046_p7_3_comptime_sym_dup",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn ready_code() -> Symbol { .wire_ready }\n\n^attrs.layout.base_type(Symbol)\n^attrs.layout.discrete_tag\nenum Msg {\n    ready = ready_code(),\n    dup = .wire_ready,\n}\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2105"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0046: `discrete_tag` comptime encodings & width-only `packed.bit` ──"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0046_enum_comptime_encoding_overlap_and_width_only_packed_bit::0046_p7_3b_sym_pattern_dup",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn ready_code() -> Symbol { .wire_ready }\n\n^attrs.layout.base_type(Symbol)\n^attrs.layout.discrete_tag\nenum Msg {\n    ready = ready_code(),\n    waiting: .wire_ready,\n}\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2105"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0046: `discrete_tag` comptime encodings & width-only `packed.bit` ──"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0046_enum_comptime_encoding_overlap_and_width_only_packed_bit::0046_width2_out_of_range",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn too_big() -> u8 { 4u8 }\n\n^attrs.layout.width(2)\n^attrs.layout.discrete_tag\nenum Tag {\n    a = 0,\n    b = too_big(),\n}\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "2105"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0046: `discrete_tag` comptime encodings & width-only `packed.bit` ──"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0046_enum_comptime_encoding_overlap_and_width_only_packed_bit::0046_p7_5_positive",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\n^attrs.layout.width(2)\n^attrs.layout.discrete_tag\nenum Tag {\n    a = 0,\n    b = 2,\n}\n\n^attrs.packed.bit\nstruct HasTag {\n    t: Tag,\n    pad: BitVec<6>,\n}\n\ncomptime fn ok_code() -> u8 { 0x00u8 }\n\n^attrs.layout.base_type(u8)\n^attrs.layout.discrete_tag\nenum Packet {\n    empty = ok_code(),\n    data: 0xA (payload: BitVec<4>),\n}\n\nfn main() -> i32 {\n    if Type.size_of(HasTag) != 1usize {\n        return 1i32;\n    }\n    let h = HasTag { t: Tag.b, pad: 0b000101 };\n    let is_b = h.t match {\n        .b => 40i32,\n        .a => 10i32,\n    };\n    let p = Packet.empty;\n    let pk = p match {\n        .empty => 2i32,\n        .data { payload } => payload.as(u8).as(i32),\n    };\n    is_b + pk\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0046: `discrete_tag` comptime encodings & width-only `packed.bit` ──"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0046_enum_comptime_encoding_overlap_and_width_only_packed_bit::0046_p7_5_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.layout.width(2)\n^attrs.layout.discrete_tag\nenum Tag {\n    a = 0,\n    b = 2,\n}\n\n^attrs.packed.bit\nstruct HasTag {\n    t: Tag,\n    pad: BitVec<6>,\n}\n\ncomptime fn ok_code() -> u8 { 0x00u8 }\n\n^attrs.layout.base_type(u8)\n^attrs.layout.discrete_tag\nenum Packet {\n    empty = ok_code(),\n    data: 0xA (payload: BitVec<4>),\n}\n\nfn main() -> i32 {\n    if Type.size_of(HasTag) != 1usize {\n        return 1i32;\n    }\n    let h = HasTag { t: Tag.b, pad: 0b000101 };\n    let is_b = h.t match {\n        .b => 40i32,\n        .a => 10i32,\n    };\n    let p = Packet.empty;\n    let pk = p match {\n        .empty => 2i32,\n        .data { payload } => payload.as(u8).as(i32),\n    };\n    is_b + pk\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0046: `discrete_tag` comptime encodings & width-only `packed.bit` ──"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_err_result",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum MyErr { Fail }\n^attrs.abi(.c)\npub fn c_err(x: i32) -> !MyErr i32 {\n    if x == 0i32 { error MyErr.Fail } else { x }\n}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_opt_i32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub fn c_opt(x: ?i32) -> ?i32 { x }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_str",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub fn c_str(s: str) -> &s str { s }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_packed_bit",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.packed.bit\nstruct Bits { a: bool, b: u3 }\n^attrs.abi(.c)\npub fn c_bits(x: Bits) -> Bits { x }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_closure",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub fn c_closure(f: %c fn() -> i32) -> i32 where c: Type.vars.Closure { f() }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_plain_flurry_fn",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub fn c_fn(f: fn(i32) -> i32) -> i32 { f(1i32) }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_quote_env",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Env { v: i32 }\n^attrs.abi(.c)\npub fn with_env(x: i32) -> i32 where quote env: lift *Env {\n    x + env.v.*\n}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_zst_struct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Empty {}\n^attrs.abi(.c)\npub fn take_empty(e: Empty) -> Empty { e }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_multi_field_aggregate",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Big { a: i64, b: i64, c: i64 }\n^attrs.abi(.c)\npub fn take_big(b: Big) -> Big { b }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_flurry_enum",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum Color { red, green }\n^attrs.abi(.c)\npub fn take_color(c: Color) -> i32 { 0i32 }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_fn_ptr_type_opt_i32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn take_cb(cb: ^attrs.abi(.c) fn(?i32) -> i32) -> i32 { 0i32 }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_valid_c_abi",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.ffi.c;\n\nstruct Big { a: i64, b: i64, c: i64 }\n\n^attrs.abi(.c)\npub fn add_scalars(a: i32, b: i32) -> i32 { a + b }\n\n^attrs.abi(.c)\npub fn read_big_ptr(p: *Big) -> i64 { p.a.* + p.b.* + p.c.* }\n\n^attrs.abi(.c)\npub fn call_cb(cb: ^attrs.abi(.c) fn(i32, i32) -> i32, x: i32, y: i32) -> i32 {\n    cb(x, y)\n}\n\n^attrs.abi(.c)\npub fn passthrough_cptr(p: ?c.ConstPtr<u8>) -> ?c.ConstPtr<u8> { p }\n\n^attrs.abi(.c)\npub fn noop_void(_x: i32) -> void {}\n\nfn main() -> i32 {\n    let b = Big { a: 10i64, b: 12i64, c: 20i64 };\n    noop_void(1i32);\n    let _p = passthrough_cptr(null);\n    let s1 = call_cb(add_scalars, 1i32, 2i32);\n    let s2 = read_big_ptr(b.ref).as(i32);\n    s2 + s1 - 3i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0042_c_abi_rejects_non_ffi_types_and_quote_env::0042_valid_c_abi_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.ffi.c;\n\nstruct Big { a: i64, b: i64, c: i64 }\n\n^attrs.abi(.c)\npub fn add_scalars(a: i32, b: i32) -> i32 { a + b }\n\n^attrs.abi(.c)\npub fn read_big_ptr(p: *Big) -> i64 { p.a.* + p.b.* + p.c.* }\n\n^attrs.abi(.c)\npub fn call_cb(cb: ^attrs.abi(.c) fn(i32, i32) -> i32, x: i32, y: i32) -> i32 {\n    cb(x, y)\n}\n\n^attrs.abi(.c)\npub fn passthrough_cptr(p: ?c.ConstPtr<u8>) -> ?c.ConstPtr<u8> { p }\n\n^attrs.abi(.c)\npub fn noop_void(_x: i32) -> void {}\n\nfn main() -> i32 {\n    let b = Big { a: 10i64, b: 12i64, c: 20i64 };\n    noop_void(1i32);\n    let _p = passthrough_cptr(null);\n    let s1 = call_cb(add_scalars, 1i32, 2i32);\n    let s2 = read_big_ptr(b.ref).as(i32);\n    s2 + s1 - 3i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────"
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::contextual_grouped_variants_keep_the_complete_path",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nenum Event { a.{ ready, inner.{ data(i32) } }, ab.{ ready }, stop }\nfn read(e: Event) -> i32 = e match {\n    .a.inner.data(n) => n,\n    .a.ready => 1,\n    .ab => 2,\n    .stop => 0,\n}\nfn main() -> i32 = read(.a.inner.data(39)) + read(.a.ready) + read(.ab.ready);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::intrinsic_marker_checks_the_evaluated_object_and_attachment::intrinsic_alias",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "use attrs.compilation.intrinsic_enum as tags; ^tags enum Ops { a, b }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::intrinsic_marker_checks_the_evaluated_object_and_attachment::invalid_marker",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.compilation.intrinsic_enum struct Bad { x: i32 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "only valid on enum"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::intrinsic_marker_checks_the_evaluated_object_and_attachment::invalid_marker_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use attrs.compilation.intrinsic_enum as tags; ^tags fn bad() {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "only valid on enum"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::intrinsic_marker_checks_the_evaluated_object_and_attachment::invalid_marker_3",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^{ __flurry_intrinsic_enum: 1 } enum Bad { a, b }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "requires a bool"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0382_and_0383_pattern_enum_niche_and_constant_encoding",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\n^attrs.layout.base_type(u32)\n^attrs.layout.width(32)\n^attrs.layout.discrete_tag\nenum Ticket {\n    at: 0b0 (index: BitVec<31>),\n}\n\nderive Clone, Copy, Eq for Ticket;\n\n^attrs.layout.base_type(u8)\n^attrs.layout.width(8)\n^attrs.layout.discrete_tag\nenum FullByte {\n    lo: 0b0 (v: BitVec<7>),\n    hi: 0b1 (v: BitVec<7>),\n}\n\nderive Clone, Copy, Eq for FullByte;\n\n^attrs.layout.base_type(u32)\n^attrs.layout.width(32)\n^attrs.layout.discrete_tag\nenum Label {\n    active = 47,\n    other: 0b10 (value: BitVec<30>),\n}\n\nderive Clone, Copy, Eq for Label;\n\nstruct Boxed {\n    label: Label,\n    opt_ticket: ?Ticket,\n}\n\nimpl Boxed {\n    const ACTIVE: Self = Self { label: Label.active, opt_ticket: null }\n    const OTHER: Self = Self { label: Label.other { value: 5 }, opt_ticket: Ticket.at { index: 0 } }\n}\n\nconst CONST_NONE: ?Ticket = null;\nconst CONST_ZERO: ?Ticket = Ticket.at { index: 0 };\n\nfn main() -> i32 {\n    -- 0382: unused prefix serves as zero-cost optional niche, while exhaustive enum stays tagged.\n    if Type.size_of(Ticket) != 4usize or Type.size_of(?Ticket) != 4usize {\n        return 1i32;\n    }\n    if Type.size_of(FullByte) != 1usize or Type.size_of(?FullByte) != 2usize {\n        return 2i32;\n    }\n    if Ticket.try_from(0x8000_0000u32).is_some() {\n        return 3i32;\n    }\n    let none_rt: ?Ticket = null;\n    let zero_rt: ?Ticket = Ticket.at { index: 0 };\n    if none_rt.is_some() or zero_rt.is_none() {\n        return 4i32;\n    }\n    if CONST_NONE.is_some() or CONST_ZERO.is_none() {\n        return 5i32;\n    }\n    let z = zero_rt match {\n        t? => t'bitvec.as(u32),\n        null => 99u32,\n    };\n    if z != 0u32 {\n        return 6i32;\n    }\n    if none_rt == zero_rt or zero_rt != CONST_ZERO or none_rt != CONST_NONE {\n        return 7i32;\n    }\n\n    -- 0383: constant struct members preserve discrete pattern-enum encodings (unit and payload).\n    let direct_active = Boxed { label: Label.active, opt_ticket: null }\n    let stored_active = Boxed.ACTIVE;\n    if direct_active.label'bitvec.as(u32) != 47u32 or stored_active.label'bitvec.as(u32) != 47u32 {\n        return 8i32;\n    }\n    if stored_active.opt_ticket.is_some() {\n        return 9i32;\n    }\n    let stored_other = Boxed.OTHER;\n    if stored_other.label'bitvec.as(u32) != 0x8000_0005u32 {\n        return 10i32;\n    }\n    if stored_other.opt_ticket.is_none() {\n        return 11i32;\n    }\n    42i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::issue_0384_wrapped_enum_niche_propagation_and_boundaries",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\n^attrs.layout.base_type(u32)\n^attrs.layout.width(32)\n^attrs.layout.discrete_tag\nenum Ticket {\n    empty = 0,\n    at: 0b01 (index: BitVec<30>),\n}\n\nderive Clone, Copy, Eq for Ticket;\n\nstruct Domain {}\n\nstruct Wrapper where D {\n    raw: Ticket,\n}\n\nderive Clone, Copy, Eq for Wrapper<D> where D;\n\nnewtype Key = Ticket;\n\nderive Clone, Copy for Key;\n\nstruct Outer {\n    w: Wrapper<Domain>,\n}\n\nstruct Pair {\n    tag: u32,\n    key: Key,\n}\n\nderive Clone, Copy for Pair;\n\nstruct HoldsOpt {\n    inner: ?Ticket,\n}\n\nderive Clone, Copy for HoldsOpt;\n\nstruct DropGuard {\n    ticket: Ticket,\n    counter: *u32,\n}\n\nimpl Drop for DropGuard {\n    fn drop(*self) {\n        self.counter.*.* = self.counter.*.* + 1u32;\n    }\n}\n\nconst CONST_W_NONE: ?Wrapper<Domain> = null;\nconst CONST_W_EMPTY: ?Wrapper<Domain> = Wrapper<Domain> { raw: Ticket.empty };\n\nfn main() -> i32 {\n    -- Direct, struct wrapper, newtype, nested struct, and multi-field struct all reuse Ticket's niche.\n    if Type.size_of(?Ticket) != 4usize {\n        return 1i32;\n    }\n    if Type.size_of(Wrapper<Domain>) != 4usize or Type.size_of(?Wrapper<Domain>) != 4usize {\n        return 2i32;\n    }\n    if Type.size_of(Key) != 4usize or Type.size_of(?Key) != 4usize {\n        return 3i32;\n    }\n    if Type.size_of(Outer) != 4usize or Type.size_of(?Outer) != 4usize {\n        return 4i32;\n    }\n    if Type.size_of(Pair) != 8usize or Type.size_of(?Pair) != 8usize {\n        return 5i32;\n    }\n\n    -- Soundness boundaries: outer absence must stay distinct from inner absence.\n    if Type.size_of(??Wrapper<Domain>) != 8usize {\n        return 6i32;\n    }\n    if Type.size_of(HoldsOpt) != 4usize or Type.size_of(?HoldsOpt) != 8usize {\n        return 7i32;\n    }\n\n    -- Runtime construction, matching, extraction, and equality on ?Wrapper<Domain>.\n    let w_none: ?Wrapper<Domain> = null;\n    let w_empty: ?Wrapper<Domain> = Wrapper<Domain> { raw: Ticket.empty };\n    let w_at: ?Wrapper<Domain> = Wrapper<Domain> { raw: Ticket.at { index: 19 } };\n    if w_none.is_some() or w_empty.is_none() or w_at.is_none() {\n        return 8i32;\n    }\n    if CONST_W_NONE.is_some() or CONST_W_EMPTY.is_none() {\n        return 9i32;\n    }\n    if w_none != CONST_W_NONE or w_empty != CONST_W_EMPTY or w_none == w_empty {\n        return 10i32;\n    }\n    let got_empty = w_empty match {\n        w? => w.raw'bitvec.as(u32),\n        null => 99u32,\n    };\n    let got_at = w_at match {\n        w? => w.raw'bitvec.as(u32),\n        null => 99u32,\n    };\n    if got_empty != 0u32 or got_at != 0x4000_0013u32 {\n        return 11i32;\n    }\n\n    -- Runtime construction and extraction on ?Key and ?Pair.\n    let k_none: ?Key = null;\n    let k_some: ?Key = Key(Ticket.at { index: 7 });\n    if k_none.is_some() or k_some.is_none() {\n        return 12i32;\n    }\n    let p_none: ?Pair = null;\n    let p_some: ?Pair = Pair { tag: 11u32, key: Key(Ticket.empty) };\n    if p_none.is_some() or p_some.is_none() {\n        return 13i32;\n    }\n    let p_tag = p_some match {\n        p? => p.tag,\n        null => 0u32,\n    };\n    if p_tag != 11u32 {\n        return 14i32;\n    }\n\n    -- Outer vs inner absence on ?HoldsOpt and ??Wrapper<Domain>.\n    let h_none: ?HoldsOpt = null;\n    let h_some_null: ?HoldsOpt = HoldsOpt { inner: null };\n    if h_none.is_some() or h_some_null.is_none() {\n        return 15i32;\n    }\n    let inner_absent = h_some_null match {\n        h? => h.inner.is_none(),\n        null => false,\n    };\n    if not inner_absent {\n        return 16i32;\n    }\n\n    -- Drop glue soundness for a Drop-bearing struct with structural pattern-enum niche.\n    if Type.size_of(?DropGuard) != Type.size_of(DropGuard) {\n        return 17i32;\n    }\n    var drops = 0u32;\n    do {\n        let g_none: ?DropGuard = null;\n        let _ = g_none;\n    }\n    if drops != 0u32 {\n        return 18i32;\n    }\n    do {\n        let g_some: ?DropGuard = DropGuard { ticket: Ticket.empty, counter: drops.ref };\n        let _ = g_some;\n    }\n    if drops != 1u32 {\n        return 19i32;\n    }\n    42i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::integer_range_pattern_enum_abi_niche_and_runtime_checks::range_pattern_enum_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u32)\n^attrs.layout.discrete_tag\npub enum TermId {\n    a: 1,\n    b: 2,\n    other: 3 .. <u32.MAX>,\n}\nderive Clone, Copy for TermId;\n\npub struct WrappedTerm {\n    id: TermId,\n}\n\n^attrs.layout.base_type(u32)\n^attrs.layout.discrete_tag\npub enum NamedRange {\n    zero: 0,\n    rest: (1 .. <u32.MAX>) as raw,\n}\nderive Clone, Copy for NamedRange;\n\n^attrs.layout.base_type(i8)\n^attrs.layout.discrete_tag\npub enum SignedBand {\n    neg: -10 ..= -1,\n    zero: 0,\n    pos: 1 ..= 10,\n}\nderive Clone, Copy for SignedBand;\n\n^attrs.layout.base_type(u8)\n^attrs.layout.discrete_tag\npub enum MixedByte {\n    hi_a: 0xA (lo: BitVec<4>),\n    low_or_mid: 0..0x20 or 0x40..0xA0,\n    top: 0xB0..=0xFE,\n}\nderive Clone, Copy for MixedByte;\n\nconst C_A: TermId = TermId.a;\nconst C_OTHER: TermId = TermId.other(100u32);\nconst C_NONE: ?TermId = null;\nconst C_SOME: ?TermId = TermId.other(4294967294u32);\n\nfn decode_term(id: TermId) -> u32 {\n    id match {\n        .a => 10u32,\n        .b => 20u32,\n        .other(raw) => raw,\n    }\n}\n\nfn main() -> i32 {\n    -- Zero-overhead single-u32 ABI and automatic ?TermId / ?WrappedTerm niche at u32.MAX.\n    if Type.size_of(TermId) != 4usize or Type.size_of(?TermId) != 4usize {\n        return 1i32;\n    }\n    if Type.size_of(?WrappedTerm) != 4usize {\n        return 2i32;\n    }\n    if Type.size_of(NamedRange) != 4usize or Type.size_of(?NamedRange) != 4usize {\n        return 3i32;\n    }\n    if Type.size_of(SignedBand) != 1usize or Type.size_of(?SignedBand) != 1usize {\n        return 4i32;\n    }\n    if Type.size_of(MixedByte) != 1usize or Type.size_of(?MixedByte) != 1usize {\n        return 5i32;\n    }\n\n    -- Constant encodings & optional constants.\n    if C_A.as(u32) != 1u32 or C_OTHER.as(u32) != 100u32 {\n        return 6i32;\n    }\n    if C_NONE.is_some() or C_SOME.is_none() {\n        return 7i32;\n    }\n    let some_raw = C_SOME match {\n        t? => decode_term(t),\n        null => 0u32,\n    };\n    if some_raw != 4294967294u32 {\n        return 8i32;\n    }\n\n    -- Runtime construction, matching, and .as(u32).\n    let t_a = TermId.a;\n    let t_b = TermId.b;\n    let t_min = TermId.other(3u32);\n    let t_max = TermId.other(u32.MAX - 1u32);\n    if decode_term(t_a) != 10u32 or decode_term(t_b) != 20u32 {\n        return 9i32;\n    }\n    if decode_term(t_min) != 3u32 or decode_term(t_max) != 4294967294u32 {\n        return 10i32;\n    }\n    if t_min.as(u32) != 3u32 or t_max.as(u32) != 4294967294u32 {\n        return 11i32;\n    }\n\n    -- Checked try_from accepts valid encodings and rejects uncovered holes (0 and u32.MAX).\n    if TermId.try_from(0u32).is_some() or TermId.try_from(u32.MAX).is_some() {\n        return 12i32;\n    }\n    let tf_a = TermId.try_from(1u32) match {\n        t? => decode_term(t),\n        null => 0u32,\n    };\n    let tf_o = TermId.try_from(777u32) match {\n        t? => decode_term(t),\n        null => 0u32,\n    };\n    if tf_a != 10u32 or tf_o != 777u32 {\n        return 13i32;\n    }\n\n    -- Named `as` binding payload.\n    let nr = NamedRange.rest { raw: 55u32 };\n    let nr_val = nr match {\n        .zero => 0u32,\n        .rest { raw } => raw,\n    };\n    if nr_val != 55u32 or nr.as(u32) != 55u32 {\n        return 14i32;\n    }\n\n    -- Signed i8 range crossing negative/zero/positive.\n    let sn = SignedBand.neg(-7i8);\n    let sp = SignedBand.pos(9i8);\n    let s_sum = (sn match { .neg(v) => v, .zero => 0i8, .pos(v) => v })\n        + (sp match { .neg(v) => v, .zero => 0i8, .pos(v) => v });\n    if s_sum != 2i8 {\n        return 15i32;\n    }\n\n    -- Mixed BitVec + or-range + range enum.\n    let mb1 = MixedByte.hi_a { lo: 5 };\n    let mb2 = MixedByte.low_or_mid(0x55u8);\n    let mb3 = MixedByte.top(0xFEu8);\n    if mb1.as(u8) != 0xA5u8 or mb2.as(u8) != 0x55u8 or mb3.as(u8) != 0xFEu8 {\n        return 16i32;\n    }\n    if MixedByte.try_from(0x30u8).is_some() or MixedByte.try_from(0xFFu8).is_some() {\n        return 17i32;\n    }\n    let mb2_out = mb2 match {\n        .hi_a { lo } => lo.as(u8),\n        .low_or_mid(v) => v,\n        .top(v) => v,\n    };\n    if mb2_out != 0x55u8 {\n        return 18i32;\n    }\n\n    42i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::integer_range_pattern_enum_abi_niche_and_runtime_checks::sub2",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u32)\n^attrs.layout.discrete_tag\npub enum TermId {\n    a: 1,\n    b: 2,\n    other: 3 .. <u32.MAX>,\n}\n\nfn make_other(x: u32) -> TermId {\n    TermId.other(x)\n}\n\nfn main() -> i32 {\n    var bad = 2u32;\n    let t = make_other(bad);\n    t.as(u32).as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::integer_range_pattern_enum_abi_niche_and_runtime_checks::overlap_const_range",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u32)\n^attrs.layout.discrete_tag\nenum E { a: 5, other: 3..10 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2105"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::integer_range_pattern_enum_abi_niche_and_runtime_checks::overlap_range_range",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u32)\n^attrs.layout.discrete_tag\nenum E { r1: 1..=10, r2: 10..20 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2105"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::integer_range_pattern_enum_abi_niche_and_runtime_checks::overlap_bitvec_range",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u8)\n^attrs.layout.discrete_tag\nenum E { hi: 0xA (lo: BitVec<4>), other: 0x90..=0xA0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2105"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::integer_range_pattern_enum_abi_niche_and_runtime_checks::empty_range",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u32)\n^attrs.layout.discrete_tag\nenum E { empty: 10..10 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2105"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::integer_range_pattern_enum_abi_niche_and_runtime_checks::oob_endpoint",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u8)\n^attrs.layout.discrete_tag\nenum E { bad: 0..256 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2105"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_case_enum_cabi_e2e::integer_range_pattern_enum_abi_niche_and_runtime_checks::comptime_range_oob",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.layout.base_type(u32)\n^attrs.layout.discrete_tag\nenum TermId {\n    a: 1,\n    b: 2,\n    other: 3 .. <u32.MAX>,\n}\nconst BAD: TermId = TermId.other(2u32);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

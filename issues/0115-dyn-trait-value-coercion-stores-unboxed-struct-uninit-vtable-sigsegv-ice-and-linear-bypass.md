@@ -1,7 +1,7 @@
 # Issue 0115: Value-to-`dyn Trait` Coercion (`val.as(dyn Speak)`) Stores Raw Unboxed Struct Into `{ ptr, ptr }` Slot (Uninit Vtable `SIGSEGV -11` at O0 / `0` at O2), Breaks Generic `%c dyn Trait` Calls (LLVM ICE), and Bypasses `Linear`
 
 - **Severity**: Sev-0 (Catastrophic memory corruption / uninitialized vtable pointer dereference `SIGSEGV -11` at `-O0` vs `0` at `-O2` on valid safe `dyn Trait` code, LLVM pre-opt verifier ICE on `%c dyn Trait` function arguments, and `Linear` bypass on `MustClose.as(dyn Speak)`)
-- **Status**: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs` (`.as(dyn Trait)` elaboration emits concrete struct value without boxing/fat-pointer construction and omits `Linear` check when erasing `MustClose :- Linear` to `dyn Trait`)
   - `compiler/fcu_iir/src/lower.rs:6210-6235` & `compiler/fcu_iir/src/llvm_emit.rs:1548, 5953` (`dyn Trait` local store emits `store { i32 } { i32 10 }, ptr %local_0` directly into `alloca { ptr, ptr }`, leaving `vtable_ptr` uninitialized!)

@@ -1,20 +1,20 @@
 use pkg_model.{Project, edges, version}
 use std.prelude.*;
 
-fn label(p: *Project, i: usize) -> String<> {
+fn label(p: *Project, i: usize) -> String {
     let pkg = p.graph.packages[i];
     std.fmt.format("{} v{}", pkg.name.as_str(), version(p.manifests[i]).as_str())
 }
 
 fn connector(last: bool) -> str = if last { "└── " } else { "├── " }
 
-fn duplicates(p: *Project) -> String<> {
-    var out = String<>.new();
+fn duplicates(p: *Project) -> String {
+    var out = String.new();
     for pos in 0usize..p.order.len() {
         let i = p.order[pos].*;
         let pkg = p.graph.packages[i];
         var many = false;
-        var parents = Vec<String<>>.new();
+        var parents = Vec<String>.new();
 
         for j in 0usize..p.graph.packages.len() {
             let other = p.graph.packages[j];
@@ -66,7 +66,7 @@ fn duplicates(p: *Project) -> String<> {
 }
 
 struct Display {
-    text: String<> = String<>.new(),
+    text: String = String.new(),
     seen: Vec<bool> = Vec<bool>.new(),
     limit: usize,
 }
@@ -114,7 +114,7 @@ impl Display {
     }
 }
 
-fn render(p: *Project, opts: package_options.PackageOptions) -> String<> {
+fn render(p: *Project, opts: package_options.PackageOptions) -> String {
     return duplicates(p) while opts.duplicates;
     var tree = Display { limit: opts.depth.unwrap_or(usize.MAX) }
     for i in 0usize..p.graph.packages.len() {

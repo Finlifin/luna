@@ -37,7 +37,7 @@ fn encode_strings(
     result
 }
 
-fn encode_symbols(strings: *StringPool<>, plan: *TermPlan) -> !FlimgErr Section {
+fn encode_symbols(strings: *StringPool, plan: *TermPlan) -> !FlimgErr Section {
     var out = Section.new(.string_pool, plan.symbols.len());
     var pos = 0u32;
     out.word(pos);
@@ -171,7 +171,7 @@ impl:swiss_access MappedFlimg {
         self.view(.string_pool, base + start, end - start)
     }
 
-    fn map_symbols(*self, strings: *StringPool<>) -> !FlimgErr Vec<SymId> {
+    fn map_symbols(*self, strings: *StringPool) -> !FlimgErr Vec<SymId> {
         let desc = self.section(.string_pool);
         let count = desc.entry_count;
         var symbols = Vec<SymId>.new();

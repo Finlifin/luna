@@ -4,7 +4,7 @@ struct Ops {
     }
 }
 
-comptime fn Make() -> .Type'builtin {
+comptime fn Make() -> Type {
     Ops
 }
 

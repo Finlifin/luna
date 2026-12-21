@@ -28,7 +28,7 @@ struct Evaluator where quote map: *SourceMap, quote file: FileId {
 }
 
 fn scan(
-    strings: *StringPool<>,
+    strings: *StringPool,
     errors: *bool,
 ) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
     tokenize_file<map, file>(strings)# {
@@ -40,7 +40,7 @@ fn scan(
 
 fn parse(
     tokens: *TokenStream<map, file>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     errors: *bool,
 ) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
     parse_file(tokens, strings)# {
@@ -57,7 +57,7 @@ fn evaluate(source: str, path: str) -> !ManifestErr Document {
 }
 
 fn evaluate_into(source: str, path: str, doc: *Document) -> !ManifestErr void {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add(path, source)! {
         _ => return error ManifestErr.ParseFailed,
     }

@@ -10,7 +10,7 @@ use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use term_ids.{RawTermTag, Sort, TermId, TypeRef}
-use worlds.{LayoutErr, LayoutWorld, NicheKind, TypeLayout}
+use worlds.{DiscreteNiche, LayoutErr, LayoutWorld, NicheKind, TypeLayout}
 
 pub enum NominalKind {
     structure,
@@ -31,6 +31,7 @@ struct Definition {
     encoding: ?discrete.EnumRepr,
     fields: ExtraSlice,
     niche: NicheKind,
+    is_volatile: bool = false,
 }
 
 derive Clone, Copy for Definition;
@@ -64,7 +65,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    impl use @packed.packed_layout;
+    impl use packed.packed_layout;
 
     pool: *SemanticPool<.A = A, .allocator = allocator>,
     pointer_bytes: u32,
@@ -72,6 +73,7 @@ where
     members: Vec<TermId, .A = A, .allocator = allocator>,
     option_cases: HashMap<TermId, bool, .A = A, .allocator = allocator>,
     widths: HashMap<TermId, u32, .A = A, .allocator = allocator>,
+    discrete_niches: HashMap<TermId, DiscreteNiche, .A = A, .allocator = allocator>,
     cache: HashMap<TermId, TypeLayout, .A = A, .allocator = allocator>,
     active: Vec<TermId, .A = A, .allocator = allocator>,
     offsets: Vec<u64, .A = A, .allocator = allocator>,
@@ -86,6 +88,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             members: Vec<TermId, .A = A, .allocator = alloc>.new(),
             option_cases: HashMap<TermId, bool, .A = A, .allocator = alloc>.new(),
             widths: HashMap<TermId, u32, .A = A, .allocator = alloc>.new(),
+            discrete_niches: HashMap<TermId, DiscreteNiche, .A = A, .allocator = alloc>.new(),
             cache: HashMap<TermId, TypeLayout, .A = A, .allocator = alloc>.new(),
             active: Vec<TermId, .A = A, .allocator = alloc>.new(),
             offsets: Vec<u64, .A = A, .allocator = alloc>.new(),
@@ -97,6 +100,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             self.members.buffer(),
             self.cache.buffer(),
             self.widths.buffer(),
+            self.discrete_niches.buffer(),
             self.option_cases.buffer(),
             self.active.buffer(),
             self.offsets.buffer(),
@@ -115,6 +119,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                     self.option_cases.buffer(),
                     self.cache.buffer(),
                     self.widths.buffer(),
+                    self.discrete_niches.buffer(),
                     .heap,
                     .external,
                 )
@@ -123,9 +128,16 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         let _ = self.option_cases.insert(core, true)!;
         self.cache.clear();
         self.widths.clear();
+        self.discrete_niches.clear();
     }
 
     pub fn cached_count(*self) -> usize = self.cache.len();
+
+    pub fn discrete_niche(*self, core: TermId) -> ?DiscreteNiche {
+        let layout = self.cache.get(core)?;
+        return null while layout.niche != .discrete_sentinel;
+        self.discrete_niches.get(core)
+    }
 
     pub fn field_offset(*self, layout: TypeLayout, index: usize) -> ?u64 {
         return null while index >= layout.fields.len_usize();
@@ -139,16 +151,34 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         fields: Slice<TermId>,
         .niche: NicheKind = .none,
         .encoding: ?discrete.EnumRepr = null,
+        .is_volatile: bool = false,
     ) -> !DecideAllocErr(alloc) void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.members.buffer(), self.cache.buffer(), self.widths.buffer(), .heap, .external)
+                and kill(
+                    self.members.buffer(),
+                    self.cache.buffer(),
+                    self.widths.buffer(),
+                    self.discrete_niches.buffer(),
+                    .heap,
+                    .external,
+                )
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_register(decl, kind, fields, .niche = niche, .encoding = encoding))
+        let res =
+            self
+                .try_register(
+                    decl,
+                    kind,
+                    fields,
+                    .niche = niche,
+                    .encoding = encoding,
+                    .is_volatile = is_volatile,
+                );
+        deliver_alloc<alloc>(res)
     }
 
     pub fn try_register(
@@ -158,23 +188,38 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         fields: Slice<TermId>,
         .niche: NicheKind = .none,
         .encoding: ?discrete.EnumRepr = null,
+        .is_volatile: bool = false,
     ) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.members.buffer(), self.cache.buffer(), self.widths.buffer(), .heap, .external)
+                and kill(
+                    self.members.buffer(),
+                    self.cache.buffer(),
+                    self.widths.buffer(),
+                    self.discrete_niches.buffer(),
+                    .heap,
+                    .external,
+                )
                 and system(),
     {
         return error AllocErr.OutOfMemory while fields.len() > u32.MAX.as(usize) - self.members.len();
         let range = ExtraSlice { start: self.members.len().as(u32), len: fields.len().as(u32) }
         self.members.try_reserve(fields.len())!;
-        let def = Definition { kind: kind, fields: range, niche: niche, encoding: encoding }
+        let def = Definition {
+            kind: kind,
+            fields: range,
+            niche: niche,
+            encoding: encoding,
+            is_volatile: is_volatile,
+        }
         let _ = self.defs.try_insert(Idx<DeclId>.new(decl.index()).unwrap(), def)!;
         self.members.try_extend_from_slice(fields)!;
         self.cache.clear();
         self.widths.clear();
+        self.discrete_niches.clear();
     }
 
     fn primitive(*self, p: u32) -> !LayoutErr TypeLayout {
@@ -191,7 +236,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             15u32 or 20u32 or 26u32 or 27u32 => scalar(2u64, 2u32),
             17u32 or 22u32 or 29u32 => scalar(8u64, 8u32),
             18u32 or 23u32 => scalar(16u64, 16u32),
-            24u32 or 25u32 => scalar(word.as(u64), word),
+            11u32 or 24u32 or 25u32 => scalar(word.as(u64), word),
             _ => error LayoutErr.UnsizedType,
         }
     }
@@ -212,16 +257,25 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
     fn aggregate(
         *self,
+        owner: ?TermId,
         fields: Slice<TermId>,
         kind: NominalKind,
         niche: NicheKind,
+        is_volatile: bool,
     ) -> ![AllocErr, LayoutErr] TypeLayout {
         var size = 0u64;
         var align = 1u32;
         var offsets = Vec<u64, .A = A, .allocator = alloc>.new();
+        let can_propagate =
+            not is_volatile
+                and owner.is_some()
+                and (kind == .structure or kind == .packed_byte)
+                and (niche == .none or niche == .discrete_sentinel);
+        var propagated: ?DiscreteNiche = null;
 
         for i in 0usize..fields.len() {
-            let field = self.compute(fields[i].*)!;
+            let field_id = fields[i].*;
+            let field = self.compute(field_id)!;
             let alignment = (kind == .packed_byte).select(1u32, field.align);
             align = align.max(alignment);
 
@@ -236,18 +290,40 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
             let start = pad(size, alignment)!;
             offsets.try_push(start)!;
+            if can_propagate and propagated.is_none() and field.niche == .discrete_sentinel {
+                if self.discrete_niches.get(field_id) is child_dn? do {
+                    if start <= (u32.MAX / 8u32).as(u64) {
+                        let base_bits = (start * 8u64).as(u32);
+                        if base_bits <= u32.MAX - child_dn.bit_offset {
+                            propagated = DiscreteNiche {
+                                bit_offset: base_bits + child_dn.bit_offset,
+                                bit_width: child_dn.bit_width,
+                                sentinel: child_dn.sentinel,
+                            }
+                        }
+                    }
+                }
+            }
             size = start.checked_add(field.size).ok_or(LayoutErr.LayoutOverflow)!;
         }
 
         if kind == .enumeration {
             var result = tagged(size, align, fields.len())!;
-            result.niche = niche;
+            result.niche = if is_volatile or niche == .discrete_sentinel { .none } else { niche }
 
             return result;
         }
         return error LayoutErr.LayoutOverflow while offsets.len() > u32.MAX.as(usize) - self.offsets.len();
 
-        var result = scalar(pad(size, align)!, align, .niche = niche);
+        var final_niche = if is_volatile or niche == .discrete_sentinel { NicheKind.none } else { niche }
+        if owner is owner_id? do {
+            if propagated is dn? do {
+                final_niche = .discrete_sentinel;
+                let _ = self.discrete_niches.try_insert(owner_id, dn)!;
+            }
+        }
+
+        var result = scalar(pad(size, align)!, align, .niche = final_niche);
         result.fields = ExtraSlice { start: self.offsets.len().as(u32), len: offsets.len().as(u32) }
         self.offsets.try_extend_from_slice(offsets.as_slice())!;
         result
@@ -318,8 +394,19 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         if def.encoding is repr? do {
             return error LayoutErr.UnsupportedIncompleteType while def.kind != .enumeration
                 or self.try_bit_width(repr.base)! != repr.width;
-            let result = self.compute(repr.base)!;
+            var result = self.compute(repr.base)!;
             let _ = self.widths.try_insert(id, repr.width)!;
+            if def.is_volatile {
+                result.niche = .none;
+            } else if def.niche != .none and def.niche != .discrete_sentinel {
+                result.niche = def.niche;
+            } else if repr.niche_sentinel(p) is sentinel? do {
+                result.niche = .discrete_sentinel;
+                let dn = DiscreteNiche { bit_offset: 0u32, bit_width: repr.width, sentinel: sentinel }
+                let _ = self.discrete_niches.try_insert(id, dn)!;
+            } else {
+                result.niche = .none;
+            }
             return result;
         }
         return self.vector_layout(id) while def.kind == .vector;
@@ -350,8 +437,20 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
             let raw = fields.get(0usize).unwrap();
             var shape = self.compute(raw)!;
-            if shape.niche == .option_case_custom or def.niche != .none {
+            if def.is_volatile {
+                shape.niche = .none;
+            } else if shape.niche == .option_case_custom {
+                shape.niche = if def.niche == .discrete_sentinel { .none } else { def.niche }
+            } else if def.niche != .none and def.niche != .discrete_sentinel {
                 shape.niche = def.niche;
+            } else if shape.niche == .discrete_sentinel {
+                if self.discrete_niches.get(raw) is inner_dn? do {
+                    let _ = self.discrete_niches.try_insert(id, inner_dn)!;
+                } else {
+                    shape.niche = .none;
+                }
+            } else if def.niche == .discrete_sentinel {
+                shape.niche = .none;
             }
 
             let width = self.try_bit_width(raw)! {
@@ -364,7 +463,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         }
 
         return self.bit_fields(id, fields.as_slice()) while def.kind == .packed_bit;
-        self.aggregate(fields.as_slice(), def.kind, def.niche)
+        self.aggregate(id, fields.as_slice(), def.kind, def.niche, def.is_volatile)
     }
 
     fn composite(*self, id: TermId, tag: RawTermTag) -> ![AllocErr, LayoutErr] TypeLayout {
@@ -376,6 +475,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         }
         self
             .aggregate(
+                null,
                 members.as_slice(),
                 if tag == RawTermTag.error_qualified {
                     NominalKind.enumeration
@@ -383,7 +483,20 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                     NominalKind.structure
                 },
                 .none,
+                false,
             )
+    }
+
+    fn forward_layout(*self, id: TermId, inner: TermId) -> ![AllocErr, LayoutErr] TypeLayout {
+        var layout = self.compute(inner)!;
+        if layout.niche == .discrete_sentinel {
+            if self.discrete_niches.get(inner) is dn? do {
+                let _ = self.discrete_niches.try_insert(id, dn)!;
+            } else {
+                layout.niche = .none;
+            }
+        }
+        layout
     }
 
     fn shape(*self, id: TermId) -> ![AllocErr, LayoutErr] TypeLayout {
@@ -421,7 +534,8 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             or .nf_function
             or .nf_function_collected
             or .function => scalar(word.as(u64), word, .niche = .non_zero),
-            .lift_op => self.compute(TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!),
+            .lift_op =>
+                self.forward_layout(id, TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!),
             .nominal_nullary or .nominal or .normal_form_type => self.nominal(id, tag),
             .trait_object_nullary or .trait_object => scalar(word.as(u64) * 2u64, word),
             .error_qualified
@@ -429,7 +543,9 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             or .closure_qualified
             or .closure_context_value
             or .record => self.composite(id, tag),
-            .effect_qualified or .type_core or .refinement => self.compute(self.extra(id, 0usize)!),
+            .effect_qualified
+            or .type_core
+            or .refinement => self.forward_layout(id, self.extra(id, 0usize)!),
             .domain_marker or .contextual_code or .code_pattern => error LayoutErr.UnsizedType,
             _ => error LayoutErr.UnsupportedIncompleteType,
         }
@@ -449,6 +565,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         var layout = result!;
         if self.option_cases.get(id).is_some() {
             layout.niche = .option_case_custom;
+            let _ = self.discrete_niches.remove(id);
         }
         let _ = self.cache.try_insert(id, layout)!;
         layout
@@ -481,7 +598,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     }
 }
 
-impl LayoutWorld for PoolLayoutWorld<> {
+impl LayoutWorld for PoolLayoutWorld {
     fn layout_of(*self, core: TermId) -> !LayoutErr TypeLayout
     where
         outcomes
@@ -549,8 +666,8 @@ impl:products SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quo
 }
 
 test fixed_vector_layout_uses_only_registered_declarations_and_rejects_open_widths {
-    var pool = SemanticPool<>.new();
-    var world = PoolLayoutWorld<>.new(pool.ref);
+    var pool = SemanticPool.new();
+    var world = PoolLayoutWorld.new(pool.ref);
     let head = DeclId.new(12u32).unwrap();
     world.register(head, .vector, Slice<TermId>.empty());
     let count = pool.alloc_term(RawTermTag.val_int, 16u32);
@@ -565,4 +682,20 @@ test fixed_vector_layout_uses_only_registered_declarations_and_rejects_open_widt
     let n = pool.try_bound(0u32, 0u32, 1u32).unwrap();
     let open = pool.application(.normal_form_type, head, [TermId.ty_u8, n].as_slice());
     std.panic.assert(world.layout_of(open) matches error LayoutErr.UnsupportedIncompleteType);
+}
+
+test continuation_primitive_has_word_layout {
+    var pool = SemanticPool.new();
+    var world = PoolLayoutWorld.new(pool.ref, .pointer_bytes = 8u32);
+    let shape = world.layout_of(TermId.ty_continuation).unwrap();
+    std.panic.assert_eq(shape.size, 8u64);
+    std.panic.assert_eq(shape.align, 8u32);
+    let pair_decl = DeclId.new(21u32).unwrap();
+    world.register(pair_decl, .structure, [TermId.ty_u32, TermId.ty_continuation].as_slice());
+    let pair = pool.alloc_term(RawTermTag.nominal_nullary, pair_decl.raw_u32());
+    let head = DeclId.new(20u32).unwrap();
+    world.register(head, .enumeration, [TermId.ty_u32, pair].as_slice());
+    let enum_ty = pool.alloc_term(RawTermTag.nominal_nullary, head.raw_u32());
+    let enum_shape = world.layout_of(enum_ty).unwrap();
+    std.panic.assert(enum_shape.size >= 16u64 and enum_shape.align == 8u32);
 }

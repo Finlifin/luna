@@ -1,14 +1,4 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 fn increment(comptime T: Type, value: T) -> T
 where

@@ -1,7 +1,7 @@
 # Issue 0175: Safe lock-bypass and shared-mutable-`*T` APIs in `std.sync.locks` and `std.mem.Rc` enable 100%-safe heap UAF, lock-exclusivity breach, and data races
 
 - **Severity**: **Sev-0** (100%-safe single-threaded heap use-after-free via `Rc`, 100%-safe lock-exclusivity breach on `Mutex` and `RwLock`, 100%-safe mutation through shared `RwLockReadGuard`, `OnceLock`, and `LazyLock`, and cross-thread data races / UAF)
-- **Status**: Open (reproduced on `luna-s1-wave15`, `sound/fixes@3cfbb86c`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `fc32081f`, merged to `dev@59fa191b`) — gated raw-pointer / lock-bypassing APIs on `Rc`, `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`, `OnceLock`, and `LazyLock` behind `pub unsafe fn` with safe read-only/consuming alternatives.
 - **Affected Subsystem**:
   - `library/std/mem/rc.fl:122-130` (`Rc.as_ptr(*self) -> *T`, `Rc.with_ref(*self, f: %c fn(*T) -> R)`)
   - `library/std/sync/locks.fl:121-123` (`Mutex.get_mut(*self) -> &self.data *T`)

@@ -1,7 +1,7 @@
 # Issue 0140: `verified fn` Never Checks Callee `requires` Preconditions (Neither Statically Nor at Runtime), Silently Breaking `ensures` and Allowing Runtime Traps (`SIGILL`)
 
 - **Severity**: **High (Program-Verification Soundness Violation of `docs/program-verification/safety.md:71–75`)**
-- **Status**: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/flow_behavior.rs` (`ExprView::Call` / `CallSimple` omits checking callee `requires` preconditions against the caller's `ArithEnv`!)
   - `compiler/fcu_iir/src/lower.rs` (safe/unverified callers calling a function with `requires` emit no runtime precondition guard either)

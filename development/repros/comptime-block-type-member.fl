@@ -5,7 +5,7 @@ struct Outer {
 }
 
 struct Packet {
-    selected: .Type'builtin,
+    selected: Type,
 }
 
 comptime fn packet() -> Packet {

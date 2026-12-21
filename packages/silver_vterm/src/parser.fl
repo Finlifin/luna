@@ -1,0 +1,501 @@
+{-
+    Paul Williams VT500 / ANSI / CSI / SGR / DEC-Private / OSC / UTF-8
+    streaming state-machine parser using idiomatic pattern matching (`match`).
+-}
+use grid.{TermColor, TermGrid}
+use std.cmp.min;
+use std.collections.Vec;
+use std.prelude.*;
+
+pub enum ParserState {
+    ground,
+    escape,
+    escape_intermediate,
+    csi_entry,
+    csi_param,
+    csi_intermediate,
+    osc_string,
+    osc_esc,
+    dcs_string,
+    dcs_esc,
+}
+
+derive Clone, Copy, Eq, Debug for ParserState;
+
+pub struct VtParser {
+    state: ParserState,
+    params: Vec<u16>,
+    cur_param: u16,
+    has_cur_param: bool,
+    designate: u8 = 0u8,
+    private_prefix: u8,
+    osc_buf: Vec<u8>,
+    utf8_min: u32,
+    utf8_cp: u32,
+    utf8_remaining: u8,
+}
+
+impl VtParser {
+    pub fn new() -> Self =
+        VtParser {
+            state: ParserState.ground,
+            params: Vec<u16>.with_capacity(16usize),
+            cur_param: 0u16,
+            has_cur_param: false,
+            private_prefix: 0u8,
+            osc_buf: Vec<u8>.with_capacity(64usize),
+            utf8_min: 0u32,
+            utf8_cp: 0u32,
+            utf8_remaining: 0u8,
+        }
+
+    pub fn feed_bytes(*self, data: Slice<u8>, grid: *TermGrid)
+    where
+        outcomes
+            modify(self, grid)
+                and read(data, .heap)
+                and write(.heap)
+                and kill(self.params.buffer())
+                and kill(self.osc_buf.buffer())
+                and kill(grid.title.buffer())
+                and kill(grid.pending_reply.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let len = data.len();
+        var skip_until: usize = 0usize;
+        for i in 0usize..len {
+            if i < skip_until {
+                continue;
+            }
+            let b = data.get(i).unwrap();
+            when {
+                self.state.* == ParserState.ground and self.utf8_remaining.* == 0u8 and b >= 32u8 and b <= 126u8 => {
+                    var end = i + 1usize;
+                    while end < len and data.get(end).unwrap() >= 32u8 and data.get(end).unwrap() <= 126u8 {
+                        end += 1usize;
+                    }
+                    grid.put_ascii_run(data, i, end);
+                    skip_until = end;
+                },
+                self.state.* == ParserState.ground and self.utf8_remaining.* == 0u8 and b == 10u8 => grid.newline_control(),
+                self.state.* == ParserState.ground and self.utf8_remaining.* == 0u8 and b == 13u8 => grid.carriage_return(),
+                else => self.advance(b, grid),
+            }
+        }
+    }
+
+    fn reset_csi(*self) {
+        self.params.clear();
+        self.cur_param.* = 0u16;
+        self.has_cur_param.* = false;
+        self.private_prefix.* = 0u8;
+    }
+
+    fn push_param(*self) {
+        if self.params.len() < 16usize {
+            self.params.push(self.cur_param.*);
+        }
+        self.cur_param.* = 0u16;
+        self.has_cur_param.* = false;
+    }
+
+    fn p_raw(*self, idx: usize, fb: u16) -> u16 = if idx >= self.params.len() { fb } else { self.params[idx].* }
+
+    fn p_or(*self, idx: usize, fb: u16) -> u16 {
+        let v = self.p_raw(idx, 0u16);
+        (v == 0u16).select(fb, v)
+    }
+
+    fn advance(*self, byte: u8, grid: *TermGrid) {
+        if byte == 24u8 or byte == 26u8 {
+            self.utf8_remaining.* = 0u8;
+            self.state.* = ParserState.ground;
+            return;
+        }
+        if self.state.* == ParserState.ground and self.utf8_remaining.* > 0u8 {
+            if byte >= 128u8 and byte <= 191u8 {
+                self.utf8_cp.* = self.utf8_cp.* * 64u32 + (byte - 128u8).as(u32);
+                self.utf8_remaining.* -= 1u8;
+                if self.utf8_remaining.* == 0u8 {
+                    let cp = self.utf8_cp.*;
+                    let valid = cp >= self.utf8_min.* and char.from_u32(cp) != null;
+                    grid.put_char(valid.select(cp, 0xfffdu32));
+                }
+                return;
+            }
+            grid.put_char(0xfffdu32);
+            self.utf8_remaining.* = 0u8;
+            self.utf8_cp.* = 0u32;
+        }
+        if byte == 27u8 and self.state.* != ParserState.osc_string and self.state.* != ParserState.dcs_string {
+            self.state.* = ParserState.escape;
+            return;
+        }
+        self.state.* match {
+            .ground => self.handle_ground(byte, grid),
+            .escape => self.handle_escape(byte, grid),
+            .escape_intermediate =>
+                if byte >= 48u8 and byte <= 126u8 {
+                    if self.designate.* == 40u8 {
+                        grid.g0_line.* = byte == 48u8;
+                    }
+                    if self.designate.* == 41u8 {
+                        grid.g1_line.* = byte == 48u8;
+                    }
+                    self.state.* = ParserState.ground;
+                },
+            .csi_entry => self.handle_csi(byte, grid, true),
+            .csi_param => self.handle_csi(byte, grid, false),
+            .csi_intermediate =>
+                if byte >= 64u8 and byte <= 126u8 {
+                    self.dispatch_csi(byte, grid);
+                    self.state.* = ParserState.ground;
+                },
+            .osc_string =>
+                byte match {
+                    7u8 => {
+                        self.dispatch_osc(grid);
+                        self.state.* = ParserState.ground;
+                    },
+                    27u8 => self.state.* = ParserState.osc_esc,
+                    _ =>
+                        if self.osc_buf.len() < 256usize {
+                            self.osc_buf.push(byte);
+                        },
+                },
+            .osc_esc =>
+                byte match {
+                    92u8 => {
+                        self.dispatch_osc(grid);
+                        self.state.* = ParserState.ground;
+                    },
+                    _ => {
+                        self.state.* = ParserState.escape;
+                        self.handle_escape(byte, grid);
+                    },
+                },
+            .dcs_string =>
+                if byte == 27u8 {
+                    self.state.* = ParserState.dcs_esc;
+                },
+            .dcs_esc =>
+                byte match {
+                    92u8 => self.state.* = ParserState.ground,
+                    _ => {
+                        self.state.* = ParserState.escape;
+                        self.handle_escape(byte, grid);
+                    },
+                },
+        }
+    }
+
+    fn handle_ground(*self, b: u8, grid: *TermGrid) {
+        b match {
+            14u8 or 15u8 => grid.shifted.* = b == 14u8,
+            13u8 => grid.carriage_return(),
+            10u8 or 11u8 or 12u8 => grid.newline_control(),
+            8u8 => grid.backspace(),
+            9u8 => grid.tab(1u16, true),
+            7u8 => {
+                var m = grid.modes.*;
+                m.has_bell = true;
+                grid.modes.* = m;
+            },
+            32u8..=126u8 => grid.put_char(b.as(u32)),
+            194u8..=223u8 => {
+                self.utf8_cp.* = (b - 192u8).as(u32);
+                self.utf8_min.* = 128u32;
+                self.utf8_remaining.* = 1u8;
+            },
+            224u8..=239u8 => {
+                self.utf8_cp.* = (b - 224u8).as(u32);
+                self.utf8_min.* = 2048u32;
+                self.utf8_remaining.* = 2u8;
+            },
+            240u8..=244u8 => {
+                self.utf8_cp.* = (b - 240u8).as(u32);
+                self.utf8_min.* = 65536u32;
+                self.utf8_remaining.* = 3u8;
+            },
+            128u8..=255u8 => grid.put_char(0xfffdu32),
+            _ => {},
+        }
+    }
+
+    fn handle_escape(*self, b: u8, grid: *TermGrid) {
+        b match {
+            91u8 => {
+                self.reset_csi();
+                self.state.* = ParserState.csi_entry;
+            }, -- '['
+            93u8 => {
+                self.osc_buf.clear();
+                self.state.* = ParserState.osc_string;
+            }, -- ']'
+            107u8 or 80u8 or 95u8 or 94u8 => self.state.* = ParserState.dcs_string, -- 'k' 'P' '_' '^'
+            32u8..=47u8 => {
+                self.designate.* = b;
+                self.state.* = ParserState.escape_intermediate;
+            },
+            _ => {
+                b match {
+                    55u8 => grid.save_cursor(), -- '7'
+                    56u8 => grid.restore_cursor(), -- '8'
+                    68u8 => grid.linefeed(), -- 'D'
+                    69u8 => {
+                        grid.carriage_return();
+                        grid.linefeed();
+                    },
+                    72u8 => grid.tabs[grid.cursor_col.*.as(usize)].* = true, -- HTS
+                    90u8 => grid.push_reply_str("\x{1b}[?1;2c"), -- DECID
+                    77u8 => grid.reverse_index(), -- 'M'
+                    99u8 => grid.full_reset(), -- 'c'
+                    _ => {},
+                }
+                self.state.* = ParserState.ground;
+            },
+        }
+    }
+
+    fn handle_csi(*self, b: u8, grid: *TermGrid, is_entry: bool) {
+        if is_entry and (b == 63u8 or b == 62u8 or b == 60u8) {
+            self.private_prefix.* = b;
+            self.state.* = ParserState.csi_param;
+            return;
+        }
+        b match {
+            48u8..=57u8 => {
+                self.cur_param.* = min(self.cur_param.*.as(u32) * 10u32 + (b - 48u8).as(u32), 65535u32).as(u16);
+                self.has_cur_param.* = true;
+                self.state.* = ParserState.csi_param;
+            },
+            59u8 or 58u8 => {
+                self.push_param();
+                self.state.* = ParserState.csi_param;
+            },
+            32u8..=47u8 => {
+                if self.has_cur_param.* {
+                    self.push_param();
+                }
+                self.state.* = ParserState.csi_intermediate;
+            },
+            64u8..=126u8 => {
+                if self.has_cur_param.* or self.params.len() > 0usize {
+                    self.push_param();
+                }
+                self.dispatch_csi(b, grid);
+                self.state.* = ParserState.ground;
+            },
+            _ => self.state.* = ParserState.ground,
+        }
+    }
+
+    fn dispatch_csi(*self, fb: u8, grid: *TermGrid) {
+        if self.private_prefix.* == 63u8 {
+            return while fb != 104u8 and fb != 108u8;
+            let on = fb == 104u8;
+            for i in 0usize..self.params.len() {
+                var m = grid.modes.*;
+                self.params[i].* match {
+                    1u16 => grid.app_cursor_keys.* = on,
+                    6u16 => {
+                        m.origin_mode = on;
+                        grid.modes.* = m;
+                        grid.move_cursor_to(1u16, 1u16);
+                    },
+                    1000u16 or 1002u16 or 1003u16 => grid.mouse_mode.* = on.select(self.params[i].*, 0u16),
+                    1006u16 => grid.mouse_sgr.* = on,
+                    7u16 => {
+                        m.auto_wrap = on;
+                        grid.modes.* = m;
+                    },
+                    25u16 => {
+                        m.cursor_visible = on;
+                        grid.modes.* = m;
+                    },
+                    1049u16
+                    or 1047u16
+                    or 47u16 =>
+                        if on {
+                            grid.enter_alt_screen();
+                        } else {
+                            grid.leave_alt_screen();
+                        },
+                    2004u16 => {
+                        m.bracketed_paste = on;
+                        grid.modes.* = m;
+                    },
+                    2026u16 => grid.sync_output.* = on,
+                    _ => {},
+                }
+            }
+            return;
+        }
+        return while self.private_prefix.* != 0u8;
+        let p1 = self.p_or(0usize, 1u16);
+        fb match {
+            104u8 or 108u8 => {
+                for i in 0usize..self.params.len() {
+                    if self.params[i].* == 4u16 {
+                        var m = grid.modes.*;
+                        m.insert_mode = fb == 104u8;
+                        grid.modes.* = m;
+                    } else if self.params[i].* == 20u16 {
+                        grid.newline.* = fb == 104u8;
+                    }
+                }
+            },
+            73u8 or 90u8 => grid.tab(p1, fb == 73u8), -- CHT / CBT
+            103u8 =>
+                self.p_raw(0usize, 0u16) match {
+                    0u16 => grid.tabs[grid.cursor_col.*.as(usize)].* = false,
+                    3u16 => grid.reset_tabs(false),
+                    _ => {},
+                },
+            109u8 => self.dispatch_sgr(grid), -- 'm'
+            65u8 => grid.move_cursor_rel(0i32 - p1.as(i32), 0i32), -- 'A'
+            66u8 => grid.move_cursor_rel(p1.as(i32), 0i32), -- 'B'
+            67u8 => grid.move_cursor_rel(0i32, p1.as(i32)), -- 'C'
+            68u8 => grid.move_cursor_rel(0i32, 0i32 - p1.as(i32)), -- 'D'
+            69u8 => {
+                grid.move_cursor_rel(p1.as(i32), 0i32);
+                grid.carriage_return();
+            }, -- 'E'
+            70u8 => {
+                grid.move_cursor_rel(0i32 - p1.as(i32), 0i32);
+                grid.carriage_return();
+            }, -- 'F'
+            71u8 => {
+                grid.cursor_col.* = (p1 - 1u16).min(grid.cols.* - 1u16);
+                grid.pending_wrap.* = false;
+            }, -- 'G'
+            72u8 or 102u8 => grid.move_cursor_to(p1, self.p_or(1usize, 1u16)), -- 'H' | 'f'
+            74u8 => grid.erase_display(self.p_raw(0usize, 0u16)), -- 'J'
+            75u8 => grid.erase_line(self.p_raw(0usize, 0u16)), -- 'K'
+            88u8 => grid.erase_chars(p1), -- 'X'
+            76u8 => grid.insert_lines(p1), -- 'L'
+            77u8 => grid.delete_lines(p1), -- 'M'
+            100u8 => grid.move_cursor_to(p1, grid.cursor_col.* + 1u16), -- 'd'
+            98u8 => grid.repeat_last_char(p1), -- 'b'
+            80u8 => grid.delete_chars(p1), -- 'P'
+            64u8 => grid.insert_chars(p1), -- '@'
+            83u8 => grid.scroll_up(p1), -- 'S'
+            84u8 => grid.scroll_down(p1), -- 'T'
+            114u8 => grid.set_scroll_region(p1, self.p_raw(1usize, grid.rows.*)), -- 'r'
+            110u8 =>
+                if grid.pending_reply.len() > 65504usize {
+                    return;
+                } else if self.p_raw(0usize, 0u16) == 5u16 {
+                    grid.push_reply_str("\x{1b}[0n");
+                } else if self.p_raw(0usize, 0u16) == 6u16 {
+                    -- 'n'
+                    grid.push_reply_str("\x{1b}[");
+                    push_u16_reply(grid, grid.cursor_row.*.saturating_sub(grid.modes.*.origin_mode.select(grid.scroll_top.*, 0u16)) + 1u16);
+                    grid.pending_reply.push(59u8);
+                    push_u16_reply(grid, grid.cursor_col.* + 1u16);
+                    grid.pending_reply.push(82u8);
+                },
+            99u8 => grid.push_reply_str("\x{1b}[?1;2c"), -- 'c'
+            115u8 => grid.save_cursor(), -- 's'
+            117u8 => grid.restore_cursor(), -- 'u'
+            _ => {},
+        }
+    }
+
+    fn dispatch_sgr(*self, grid: *TermGrid) {
+        if self.params.len() == 0usize {
+            grid.reset_sgr();
+            return;
+        }
+        var i: usize = 0usize;
+        while i < self.params.len() {
+            let p = self.params[i].*;
+            var a = grid.cur_attrs.*;
+            p match {
+                0u16 => {
+                    grid.reset_sgr();
+                    a = grid.cur_attrs.*;
+                },
+                1u16 => a.bold = true,
+                2u16 => a.dim = true,
+                3u16 => a.italic = true,
+                4u16 => a.underline = true,
+                7u16 => a.inverse = true,
+                9u16 => a.strikethrough = true,
+                22u16 => {
+                    a.bold = false;
+                    a.dim = false;
+                },
+                23u16 => a.italic = false,
+                24u16 => a.underline = false,
+                27u16 => a.inverse = false,
+                29u16 => a.strikethrough = false,
+                30u16..=37u16 => grid.cur_fg.* = TermColor.indexed((p - 30u16).as(u8)),
+                39u16 => grid.cur_fg.* = TermColor.default_fg,
+                40u16..=47u16 => grid.cur_bg.* = TermColor.indexed((p - 40u16).as(u8)),
+                49u16 => grid.cur_bg.* = TermColor.default_bg,
+                90u16..=97u16 => grid.cur_fg.* = TermColor.indexed((p - 82u16).as(u8)),
+                100u16..=107u16 => grid.cur_bg.* = TermColor.indexed((p - 92u16).as(u8)),
+                38u16 or 48u16 => {
+                    let is_fg = p == 38u16;
+                    if i + 2usize < self.params.len() and self.params[i + 1usize].* == 5u16 {
+                        let c = TermColor.indexed((self.params[i + 2usize].* % 256u16).as(u8));
+                        if is_fg {
+                            grid.cur_fg.* = c;
+                        } else {
+                            grid.cur_bg.* = c;
+                        }
+                        i += 2usize;
+                    } else if i + 4usize < self.params.len() and self.params[i + 1usize].* == 2u16 {
+                        let c =
+                            TermColor
+                                .rgb(
+                                    (self.params[i + 2usize].* % 256u16).as(u8),
+                                    (self.params[i + 3usize].* % 256u16).as(u8),
+                                    (self.params[i + 4usize].* % 256u16).as(u8),
+                                );
+                        if is_fg {
+                            grid.cur_fg.* = c;
+                        } else {
+                            grid.cur_bg.* = c;
+                        }
+                        i += 4usize;
+                    }
+                },
+                _ => {},
+            }
+            grid.cur_attrs.* = a;
+            i += 1usize;
+        }
+    }
+
+    fn dispatch_osc(*self, grid: *TermGrid) {
+        return while self.osc_buf.len() < 2usize;
+        let code = self.osc_buf[0usize].*;
+        return while (code != 48u8 and code != 50u8) or self.osc_buf[1usize].* != 59u8;
+        var bytes = Vec<u8>.with_capacity(self.osc_buf.len());
+        for i in 2usize..self.osc_buf.len() {
+            bytes.push(self.osc_buf[i].*);
+        }
+        let title = String.from_utf8_vec_lossy(bytes);
+        grid.set_title(title.as_str());
+    }
+}
+
+fn push_u16_reply(grid: *TermGrid, val: u16) {
+    if val == 0u16 {
+        grid.pending_reply.push(48u8);
+        return;
+    }
+    var buf = Vec<u8>.with_capacity(8usize);
+    var n = val;
+    while n > 0u16 {
+        buf.push(48u8 + (n % 10u16).as(u8));
+        n /= 10u16;
+    }
+    buf.reverse();
+    for i in 0usize..buf.len() {
+        grid.pending_reply.push(buf[i].*);
+    }
+}

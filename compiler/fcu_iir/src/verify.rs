@@ -2099,6 +2099,14 @@ impl<'a> VerifyCtx<'a> {
                 for hd in handlers {
                     *in_handler_arm = Some(hd.abi);
                     for arm in hd.arms {
+                        self.walk_pattern_scopes(
+                            arm.pattern,
+                            active_loops,
+                            in_unsafe_scope,
+                            active_effect_handlers,
+                            in_handler_arm,
+                            visiting,
+                        );
                         self.walk_scopes(
                             arm.guard,
                             active_loops,
@@ -2283,6 +2291,14 @@ impl<'a> VerifyCtx<'a> {
                     visiting,
                 );
                 for arm in arms {
+                    self.walk_pattern_scopes(
+                        arm.pattern,
+                        active_loops,
+                        in_unsafe_scope,
+                        active_effect_handlers,
+                        in_handler_arm,
+                        visiting,
+                    );
                     self.walk_scopes(
                         arm.guard,
                         active_loops,
@@ -2293,6 +2309,50 @@ impl<'a> VerifyCtx<'a> {
                     );
                     self.walk_scopes(
                         arm.body,
+                        active_loops,
+                        in_unsafe_scope,
+                        active_effect_handlers,
+                        in_handler_arm,
+                        visiting,
+                    );
+                }
+            }
+            IirInstView::LetPattern {
+                pattern,
+                value,
+                guard,
+                otherwise,
+                ..
+            } => {
+                self.walk_scopes(
+                    value,
+                    active_loops,
+                    in_unsafe_scope,
+                    active_effect_handlers,
+                    in_handler_arm,
+                    visiting,
+                );
+                self.walk_pattern_scopes(
+                    pattern,
+                    active_loops,
+                    in_unsafe_scope,
+                    active_effect_handlers,
+                    in_handler_arm,
+                    visiting,
+                );
+                if guard.is_some() {
+                    self.walk_scopes(
+                        guard,
+                        active_loops,
+                        in_unsafe_scope,
+                        active_effect_handlers,
+                        in_handler_arm,
+                        visiting,
+                    );
+                }
+                if otherwise.is_some() {
+                    self.walk_scopes(
+                        otherwise,
                         active_loops,
                         in_unsafe_scope,
                         active_effect_handlers,
@@ -2336,6 +2396,31 @@ impl<'a> VerifyCtx<'a> {
         }
 
         visiting.remove(&id);
+    }
+
+    /// Walk embedded expressions inside `PatView::Then` / `PatView::Guard` patterns so unhandled
+    /// effects or illegal loop exits inside pattern expressions are verified (`issues/0278`).
+    fn walk_pattern_scopes(
+        &mut self,
+        pat: body_ir::PatId,
+        active_loops: &mut Vec<LocalIdx>,
+        in_unsafe_scope: &mut bool,
+        active_effect_handlers: &mut Vec<DeclId>,
+        in_handler_arm: &mut Option<EffectAbi>,
+        visiting: &mut FxHashSet<IirId>,
+    ) {
+        let mut pat_exprs: SmallVec<[IirId; 4]> = SmallVec::new();
+        crate::inline_effects::visit_pat_expr_insts(self.unit, pat, &mut |pe| pat_exprs.push(pe));
+        for pe in pat_exprs {
+            self.walk_scopes(
+                pe,
+                active_loops,
+                in_unsafe_scope,
+                active_effect_handlers,
+                in_handler_arm,
+                visiting,
+            );
+        }
     }
 
     fn async_arm_work(&self, mut body: IirId) -> Option<IirId> {
@@ -3312,6 +3397,7 @@ mod capturing_tests {
                     elem: Box::new(elem),
                     len
                 }],
+                part_offsets: smallvec::smallvec![0],
                 size: len * width,
                 align: width,
             };
@@ -3392,6 +3478,7 @@ mod capturing_tests {
             crate::c_abi::classify_c_abi_type(&fcu, union_ty, crate::c_abi::CAbiTarget::SysVAmd64),
             crate::c_abi::CAbiClass::Coerced {
                 parts: smallvec::smallvec![crate::llvm_emit::PhysicalLlvmType::Int(32)],
+                part_offsets: smallvec::smallvec![0],
                 size: 4,
                 align: 4,
             }
@@ -3400,6 +3487,7 @@ mod capturing_tests {
             crate::c_abi::classify_c_abi_type(&fcu, union_ty, crate::c_abi::CAbiTarget::Win64),
             crate::c_abi::CAbiClass::Coerced {
                 parts: smallvec::smallvec![crate::llvm_emit::PhysicalLlvmType::Int(32)],
+                part_offsets: smallvec::smallvec![0],
                 size: 4,
                 align: 4,
             }
@@ -3523,5 +3611,295 @@ mod capturing_tests {
             )),
             "unexpected errors: {errs:?}"
         );
+    }
+
+    #[test]
+    fn issue_0278_walk_scopes_catches_unhandled_effect_in_pat_then_and_guard() {
+        use crate::unit::IirOp;
+
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+        let eff_decl = reg_decl(&fcu, "ping", DeclKind::EffectOp);
+        let fn_decl = reg_decl(&fcu, "pure_fn", DeclKind::Function);
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            fn_decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            sp(0, 10),
+        );
+        let unit_lit = b.emit_unit(TypeRef::from_closed(TermId::VOID), sp(0, 10));
+        let body_ir = b.finish(unit_lit);
+        let sum = summary_with_flags(&fcu, VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED));
+        let mut pt = fcu.per_thread(tid);
+        let base_unit =
+            lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body_ir.as_ref(), &sum)
+                .expect("lower base unit");
+
+        // 1. Match arm with PatView::Then containing an unhandled EffectRequest.
+        let mut unit = base_unit.clone();
+        let scrut = unit.push_inst(
+            IirOp::LitI64,
+            1,
+            TypeRef::from_closed(TermId::I32),
+            sp(0, 1),
+        );
+        let req_extra = unit.extra.len() as u32;
+        unit.extra.extend_from_slice(&[eff_decl.0, 0, 0, 0, 0, 0]);
+        let eff_req = unit.push_inst(
+            IirOp::EffectRequest,
+            req_extra as u64,
+            TypeRef::from_closed(TermId::I32),
+            sp(0, 1),
+        );
+        let arm_body = unit.push_inst(
+            IirOp::LitI64,
+            42,
+            TypeRef::from_closed(TermId::I32),
+            sp(0, 1),
+        );
+        let wild = unit.patterns.push_wild();
+        let then_pat = unit.patterns.push_then(wild, body_ir::ExprId(0), wild);
+        unit.pat_exprs.push((then_pat, eff_req));
+
+        let match_extra = unit.extra.len() as u32;
+        unit.extra.extend_from_slice(&[
+            body_ir::MatchPlanIdx::NONE.0,
+            1,
+            then_pat.0,
+            IirId::NONE.0,
+            arm_body.0,
+        ]);
+        let match_id = unit.push_inst(
+            IirOp::Match,
+            (scrut.0 as u64) | ((match_extra as u64) << 32),
+            TypeRef::from_closed(TermId::I32),
+            sp(0, 1),
+        );
+        unit.root = match_id;
+
+        let res = verify_iir_unit(&fcu, &unit);
+        assert!(
+            matches!(
+                res,
+                Err(ref errs)
+                    if errs.iter().any(|e| matches!(e, IirVerifyError::UnverifiedEffectObligation { .. }))
+            ),
+            "verify_iir_unit must reject unhandled EffectRequest inside PatView::Then: {res:?}"
+        );
+
+        // 2. LetPattern containing a nested PatView::Guard with an unhandled EffectRequest.
+        let mut unit2 = base_unit;
+        let scrut2 = unit2.push_inst(
+            IirOp::LitI64,
+            1,
+            TypeRef::from_closed(TermId::I32),
+            sp(0, 1),
+        );
+        let req2_extra = unit2.extra.len() as u32;
+        unit2.extra.extend_from_slice(&[eff_decl.0, 0, 0, 0, 0, 0]);
+        let eff_req2 = unit2.push_inst(
+            IirOp::EffectRequest,
+            req2_extra as u64,
+            TypeRef::from_closed(TermId::BOOL),
+            sp(0, 1),
+        );
+        let wild2 = unit2.patterns.push_wild();
+        let guard_pat = unit2.patterns.push_guard(wild2, body_ir::ExprId(0));
+        unit2.pat_exprs.push((guard_pat, eff_req2));
+        let lp_extra = unit2.extra.len() as u32;
+        unit2
+            .extra
+            .extend_from_slice(&[scrut2.0, IirId::NONE.0, IirId::NONE.0, 0]);
+        let lp_id = unit2.push_inst(
+            IirOp::LetPattern,
+            (guard_pat.0 as u64) | ((lp_extra as u64) << 32),
+            TypeRef::from_closed(TermId::VOID),
+            sp(0, 1),
+        );
+        unit2.root = lp_id;
+        let res2 = verify_iir_unit(&fcu, &unit2);
+        assert!(
+            matches!(
+                res2,
+                Err(ref errs)
+                    if errs.iter().any(|e| matches!(e, IirVerifyError::UnverifiedEffectObligation { .. }))
+            ),
+            "verify_iir_unit must reject unhandled EffectRequest inside LetPattern PatView::Guard: {res2:?}"
+        );
+    }
+
+    #[test]
+    fn issue_0185_lower_cmp_hoists_only_rvalue_temps() {
+        use crate::unit::IirOp;
+        use fcu::{ExtraSlice, NominalHeaderData};
+        use semantic_pool::PackedMode;
+
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+        let cont_ty = fcu
+            .pool
+            .intern_term(tid, &TermKey::Primitive(Primitive::Continuation));
+        let opt_cont_ty = fcu.pool.intern_term(tid, &TermKey::Optional(cont_ty));
+        let ptr_opt_ty = fcu.pool.intern_term(tid, &TermKey::Pointer(opt_cont_ty));
+        let holder_decl = reg_decl(&fcu, "Holder", DeclKind::Struct);
+        let field_sym = fcu.pool.intern_sym(tid, "opt");
+        let fields_slice = fcu.pool.alloc_extra(tid, &[field_sym.0, opt_cont_ty.0]);
+        fcu.decls.nominals.publish(
+            holder_decl.0,
+            NominalHeaderData {
+                kind: DeclKind::Struct,
+                packed_mode: PackedMode::None as u8,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: fields_slice,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: fcu::OptTermId::NONE,
+            },
+        );
+        let holder_ty = fcu.pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: holder_decl,
+                args: &[],
+            },
+        );
+
+        let fn_decl = reg_decl(&fcu, "cmp_test", DeclKind::Function);
+        let sum = summary_with_flags(&fcu, VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED));
+        let mut pt = fcu.per_thread(tid);
+
+        // 1. Borrowed field projection `h.opt == null` must NOT hoist or emit CleanupScope.
+        {
+            let mut b = BodyIrBuilder::new(
+                AnalUnitId::ZERO,
+                fn_decl,
+                FunctionPhase::Runtime,
+                BodySafety::Safe,
+                BodyBoundary::Public,
+                sp(0, 10),
+            );
+            let h_loc = b.push_local(LocalMeta::new(
+                TypeRef::from_closed(holder_ty),
+                OptSymId::NONE,
+                LocalFlags::PARAM,
+                0,
+            ));
+            let h_e = b.emit_local(h_loc, TypeRef::from_closed(holder_ty), sp(0, 1));
+            let f_e = b.emit_field(
+                h_e,
+                OptDeclId::some(holder_decl),
+                0,
+                TypeRef::from_closed(opt_cont_ty),
+                sp(0, 2),
+            );
+            let null_e = b.emit_optional_absent(TypeRef::from_closed(opt_cont_ty), sp(3, 7));
+            let eq_e = b.emit_binary(
+                body_ir::RawOp::SCALAR_EQ,
+                f_e,
+                null_e,
+                TypeRef::from_closed(TermId::BOOL),
+                sp(0, 7),
+            );
+            let body_ir = b.finish(eq_e);
+            let unit =
+                lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body_ir.as_ref(), &sum)
+                    .expect("lower borrowed field cmp");
+            let cleanup_count = unit
+                .ops
+                .iter()
+                .filter(|op| **op == IirOp::CleanupScope.raw())
+                .count();
+            assert_eq!(
+                cleanup_count, 0,
+                "borrowed field comparison h.opt == null must not emit synthetic CleanupScope"
+            );
+        }
+
+        // 2. Borrowed pointer read `p.* == null` must NOT hoist or emit CleanupScope.
+        {
+            let mut b = BodyIrBuilder::new(
+                AnalUnitId::ZERO,
+                fn_decl,
+                FunctionPhase::Runtime,
+                BodySafety::Unsafe,
+                BodyBoundary::Public,
+                sp(0, 10),
+            );
+            let p_loc = b.push_local(LocalMeta::new(
+                TypeRef::from_closed(ptr_opt_ty),
+                OptSymId::NONE,
+                LocalFlags::PARAM,
+                0,
+            ));
+            let p_e = b.emit_local(p_loc, TypeRef::from_closed(ptr_opt_ty), sp(0, 1));
+            let read_e = b.emit_read_ptr(p_e, TypeRef::from_closed(opt_cont_ty), sp(0, 3));
+            let null_e = b.emit_optional_absent(TypeRef::from_closed(opt_cont_ty), sp(4, 8));
+            let eq_e = b.emit_binary(
+                body_ir::RawOp::SCALAR_EQ,
+                read_e,
+                null_e,
+                TypeRef::from_closed(TermId::BOOL),
+                sp(0, 8),
+            );
+            let body_ir = b.finish(eq_e);
+            let unit =
+                lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body_ir.as_ref(), &sum)
+                    .expect("lower ptr read cmp");
+            let cleanup_count = unit
+                .ops
+                .iter()
+                .filter(|op| **op == IirOp::CleanupScope.raw())
+                .count();
+            assert_eq!(
+                cleanup_count, 0,
+                "borrowed pointer read comparison p.* == null must not emit synthetic CleanupScope"
+            );
+        }
+
+        // 3. Owned rvalue temporary `OptionalPresent(c) == null` MUST emit 1 synthetic CleanupScope.
+        {
+            let mut b = BodyIrBuilder::new(
+                AnalUnitId::ZERO,
+                fn_decl,
+                FunctionPhase::Runtime,
+                BodySafety::Safe,
+                BodyBoundary::Public,
+                sp(0, 10),
+            );
+            let c_loc = b.push_local(LocalMeta::new(
+                TypeRef::from_closed(cont_ty),
+                OptSymId::NONE,
+                LocalFlags::PARAM,
+                0,
+            ));
+            let c_e = b.emit_local(c_loc, TypeRef::from_closed(cont_ty), sp(0, 1));
+            let opt_e =
+                b.emit_optional_present(c_e, TypeRef::from_closed(opt_cont_ty), sp(0, 2));
+            let null_e = b.emit_optional_absent(TypeRef::from_closed(opt_cont_ty), sp(3, 7));
+            let eq_e = b.emit_binary(
+                body_ir::RawOp::SCALAR_EQ,
+                opt_e,
+                null_e,
+                TypeRef::from_closed(TermId::BOOL),
+                sp(0, 7),
+            );
+            let body_ir = b.finish(eq_e);
+            let unit =
+                lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body_ir.as_ref(), &sum)
+                    .expect("lower rvalue temp cmp");
+            let cleanup_count = unit
+                .ops
+                .iter()
+                .filter(|op| **op == IirOp::CleanupScope.raw())
+                .count();
+            assert_eq!(
+                cleanup_count, 1,
+                "owned rvalue temporary comparison must emit 1 synthetic CleanupScope"
+            );
+        }
     }
 }

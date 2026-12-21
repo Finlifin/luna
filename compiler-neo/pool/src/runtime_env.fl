@@ -31,9 +31,9 @@ pub struct RuntimeAtom {
 
 derive Clone, Copy, Eq, Hash, Debug for RuntimeAtom;
 
-impl Send for RuntimeAtom {}
+unsafe impl Send for RuntimeAtom {}
 
-impl Sync for RuntimeAtom {}
+unsafe impl Sync for RuntimeAtom {}
 
 impl RuntimeAtom {
     -- Frame zero in an environment is reserved for the holes filled by

@@ -36,6 +36,10 @@ impl Clone for TypeMarker<T> where T {
 impl Copy for TypeMarker<T> where T {}
 
 impl Eq for TypeMarker<T> where T {
+    spec fn eq_effect(*self, _other: *Self) -> MemoryEffect {
+        empty_effect()
+    }
+
     fn eq(*self, _other: *Self) -> bool {
         true
     }

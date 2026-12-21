@@ -1,7 +1,7 @@
 # Issue 0328: Missing Field Access on `dyn Trait`, `newtype`, `**T`, and `Record` Bypasses `E2266` and Blindly Adopts Expected Type — 100% Safe Null-Pointer `SIGSEGV` and `Linear` Forgery
 
 - **Severity**: Sev-0 (100% safe arbitrary type forgery — null `*T` dereference `SIGSEGV`, O0-vs-O2 UB divergence, and `Linear` resource fabrication without calling any constructor)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:20052-20114` (`elaborate_projection_inner` -> `missing_field_on_concrete` whitelist omits `TermData::TraitObject`, `DeclKind::Newtype`, `TermData::Pointer`, and `TermData::Record`, falling through `_ => false` to line `20111` where `let ty = expected.unwrap_or(ANY_TYPE); emit_named_field(base_e, field_sym, ty)` blindly fabricates any expected type!)
 

@@ -1,7 +1,7 @@
 # Issue 0354: Trait-Impl Purity Tier Conformance Skipped When `impl` Method Omits `^attrs.purity` — Non-Terminating `pure fn` Satisfies `P5` and Mutating `P0` `fn` Satisfies `P3`
 
 - **Severity**: **Sev-1** (Purity tier hierarchy & `P5` total-termination contract violation across trait/dyn-trait boundaries)
-- **Status**: `Open` on `luna-s1-astra4` (`dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `a68d3be2`. Originally: `Open` on `luna-s1-astra4` (`dev@f9e2bf73`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/pipeline.rs:1806-1830` (`else if let (Some(req_t), Some(got_t)) = (tm_tier, im_tier)` ignores `tm_tier` whenever `im_tier` is `None`)
 

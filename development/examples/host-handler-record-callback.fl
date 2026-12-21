@@ -1,20 +1,10 @@
 -- The callback owns a non-Copy state; the handler only borrows it.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
 struct State {
     bit: bool,
     live: bool,
 }
 
-impl Retire for State {
+impl Drop for State {
     fn drop(*self) {
         assumes self.live.*;
         assumes self.bit.*;

@@ -1,12 +1,14 @@
 {-
     Umbrella workspace for the pure-Flurry self-hosting `luna` compiler (`compiler-neo/`).
 
-    Strictly acyclic 17-package DAG:
-      Layer 0: base
-      Layer 1: lex -> syntax -> fmt / resolve -> hir
-      Layer 2: pool -> body_ir -> fcu -> resolution -> comptime -> elab
-      Layer 3: verify -> iir -> backend_llvm
-      Layer 4: driver -> luna (single-binary CLI / serve / lsp / mcp)
+    Strictly acyclic 25-package DAG:
+      Layer 0:  base
+      Layer 1:  lex -> syntax -> fmt / resolve -> hir
+      Layer 2:  pool -> body_ir -> fcu -> resolution -> comptime -> elab
+      Layer 3A: verify -> iir -> pipeline
+      Layer 3B: flow_ir -> egraph, mach_ir, hydrate
+      Layer 3C: flurry_rt, target_x86_64, target_wasm, backend_llvm
+      Layer 4:  driver -> luna (single-binary CLI / serve / lsp / mcp)
 -}
 pub const UMBRELLA = {
     name: "luna",
@@ -25,6 +27,14 @@ pub const UMBRELLA = {
         "elab",
         "verify",
         "iir",
+        "pipeline",
+        "flow_ir",
+        "egraph",
+        "mach_ir",
+        "hydrate",
+        "flurry_rt",
+        "target_x86_64",
+        "target_wasm",
         "backend_llvm",
         "driver",
         "luna",

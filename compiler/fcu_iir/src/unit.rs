@@ -3978,13 +3978,15 @@ pub fn trait_object_interface(fcu: &Fcu, ty: TermId) -> Option<DeclId> {
     }
 }
 
-/// Extract concrete trait interface arguments from a bare `dyn Trait<Args...>` or
-/// contextual `%c dyn Trait<Args...>` term.
+/// Extract concrete trait interface arguments from a bare `dyn Trait<Args...>`,
+/// borrowed `*dyn Trait<Args...>`, or contextual `%c dyn Trait<Args...>` / `%c *dyn Trait<Args...>` term.
 pub fn trait_object_interface_args(fcu: &Fcu, ty: TermId) -> SmallVec<[TermId; 4]> {
-    match fcu.pool.view(ty) {
+    let target = fcu.pool.borrowed_dyn_target(ty).unwrap_or(ty);
+    match fcu.pool.view(target) {
         semantic_pool::TermData::TraitObject { args, .. } => args.into_iter().collect(),
         semantic_pool::TermData::ContextualClosure { signature, .. } => {
-            match fcu.pool.view(signature) {
+            let sig_target = fcu.pool.borrowed_dyn_target(signature).unwrap_or(signature);
+            match fcu.pool.view(sig_target) {
                 semantic_pool::TermData::TraitObject { args, .. } => args.into_iter().collect(),
                 _ => SmallVec::new(),
             }

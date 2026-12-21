@@ -1,0 +1,179 @@
+{-
+    `luna_hydrate.wasm_merge` — Wasm32 binary module merger (`Spec 04 §1.3`).
+    Merges multiple `ProductPayload.wasm_module` atomic CGUs into a single valid
+    Wasm32 binary (`\0asm\x01\0\0\0`) serving both user Wasm targets and Tier-1 Wasm plugins.
+-}
+use errors.HydrateErr;
+use std.mem.AllocErr;
+use std.prelude.*;
+
+pub const WASM_MAGIC_0: u8 = 0x00u8;
+pub const WASM_MAGIC_1: u8 = 0x61u8; -- 'a'
+pub const WASM_MAGIC_2: u8 = 0x73u8; -- 's'
+pub const WASM_MAGIC_3: u8 = 0x6Du8; -- 'm'
+
+pub const WASM_SEC_CUSTOM: u8 = 0u8;
+pub const WASM_SEC_TYPE: u8 = 1u8;
+pub const WASM_SEC_IMPORT: u8 = 2u8;
+pub const WASM_SEC_FUNCTION: u8 = 3u8;
+pub const WASM_SEC_MEMORY: u8 = 5u8;
+pub const WASM_SEC_EXPORT: u8 = 7u8;
+pub const WASM_SEC_CODE: u8 = 10u8;
+pub const WASM_SEC_DATA: u8 = 11u8;
+
+pub fn write_uleb128(out: *Vec<u8>, value: u32) -> !AllocErr void
+where
+    outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+{
+    var v = value;
+    while true {
+        var byte = builtin.math.bit_and(v, 0x7Fu32).as(u8);
+        v = builtin.math.wrapping_shr(v, 7u32);
+        if v != 0u32 {
+            byte = builtin.math.bit_or(byte, 0x80u8);
+        }
+        out.try_push(byte)!;
+        break while v == 0u32;
+    }
+}
+
+pub fn read_uleb128(buf: Slice<u8>, start: usize) -> !HydrateErr Tuple<u32, usize> {
+    var result: u32 = 0u32;
+    var shift: u32 = 0u32;
+    var pos = start;
+    while pos < buf.len() and shift < 35u32 {
+        let byte = buf[pos].*;
+        pos += 1usize;
+        let low = builtin.math.bit_and(byte, 0x7Fu8).as(u32);
+        result = builtin.math.bit_or(result, builtin.math.wrapping_shl(low, shift));
+        if builtin.math.bit_and(byte, 0x80u8) == 0u8 {
+            return (result, pos);
+        }
+        shift += 7u32;
+    }
+    error HydrateErr.CorruptProductFormat
+}
+
+pub fn is_valid_wasm_header(bytes: Slice<u8>) -> bool {
+    return false while bytes.len() < 8usize;
+    bytes[0usize].* == WASM_MAGIC_0
+        and bytes[1usize].* == WASM_MAGIC_1
+        and bytes[2usize].* == WASM_MAGIC_2
+        and bytes[3usize].* == WASM_MAGIC_3
+        and bytes[4usize].* == 1u8
+        and bytes[5usize].* == 0u8
+        and bytes[6usize].* == 0u8
+        and bytes[7usize].* == 0u8
+}
+
+pub struct WasmSectionSlice {
+    pub sec_id: u8,
+    pub payload_start: usize,
+    pub payload_end: usize,
+}
+
+derive Clone, Copy, Eq, Debug for WasmSectionSlice;
+
+pub fn parse_wasm_sections(module_bytes: Slice<u8>) -> ![AllocErr, HydrateErr] Vec<WasmSectionSlice> {
+    return error HydrateErr.CorruptProductFormat while not is_valid_wasm_header(module_bytes);
+    var out = Vec<WasmSectionSlice>.new();
+    var pos: usize = 8usize;
+    while pos < module_bytes.len() {
+        let sec_id = module_bytes[pos].*;
+        pos += 1usize;
+        let (sec_len, next_pos) = read_uleb128(module_bytes, pos)!;
+        let end? = next_pos.checked_add(sec_len.as(usize)) else {
+            return error HydrateErr.CorruptProductFormat;
+        }
+        return error HydrateErr.CorruptProductFormat while end > module_bytes.len();
+        out.try_push(WasmSectionSlice { sec_id: sec_id, payload_start: next_pos, payload_end: end })!;
+        pos = end;
+    }
+    out
+}
+
+{-
+    Deterministically merge multiple Wasm32 CGU modules into one combined Wasm32 module,
+    combining vector-encoded sections (Type/Function/Export/Code/Data) in canonical section-ID order.
+-}
+pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr] Vec<u8> {
+    var out = Vec<u8>.new();
+
+    -- Standard 8-byte Wasm v1 header
+    out.try_push(WASM_MAGIC_0)!;
+    out.try_push(WASM_MAGIC_1)!;
+    out.try_push(WASM_MAGIC_2)!;
+    out.try_push(WASM_MAGIC_3)!;
+    out.try_push(1u8)!;
+    out.try_push(0u8)!;
+    out.try_push(0u8)!;
+    out.try_push(0u8)!;
+
+    -- Parse all input modules first to validate headers and sections
+    var parsed = Vec<Vec<WasmSectionSlice>>.try_with_capacity(modules.len())!;
+    for i in 0usize..modules.len() {
+        parsed.try_push(parse_wasm_sections(modules[i].*)!)!;
+    }
+
+    -- Merge vector sections in strictly ascending Wasm section-ID order (1..=11)
+    let ordered_ids =
+        [
+            WASM_SEC_TYPE,
+            WASM_SEC_IMPORT,
+            WASM_SEC_FUNCTION,
+            WASM_SEC_MEMORY,
+            WASM_SEC_EXPORT,
+            WASM_SEC_CODE,
+            WASM_SEC_DATA,
+        ];
+    for id_idx in 0usize..ordered_ids.len() {
+        let target_id = ordered_ids[id_idx].*;
+        var total_entries: u32 = 0u32;
+        var body = Vec<u8>.new();
+
+        for m in 0usize..modules.len() {
+            let mod_bytes = modules[m].*;
+            let secs = parsed.get_ref(m).unwrap();
+            for s in 0usize..secs.len() {
+                let sec = secs.get(s).unwrap();
+                continue while sec.sec_id != target_id;
+                let (cnt, items_start) = read_uleb128(mod_bytes, sec.payload_start)!;
+                total_entries += cnt;
+                for b in items_start..sec.payload_end {
+                    body.try_push(mod_bytes[b].*)!;
+                }
+            }
+        }
+
+        if total_entries > 0u32 {
+            var sec_payload = Vec<u8>.new();
+            write_uleb128(sec_payload.ref, total_entries)!;
+            for b in 0usize..body.len() {
+                sec_payload.try_push(body.get(b).unwrap())!;
+            }
+            out.try_push(target_id)!;
+            write_uleb128(out.ref, sec_payload.len().as(u32))!;
+            for b in 0usize..sec_payload.len() {
+                out.try_push(sec_payload.get(b).unwrap())!;
+            }
+        }
+    }
+
+    -- Append custom sections (id == 0) in deterministic module order
+    for m in 0usize..modules.len() {
+        let mod_bytes = modules[m].*;
+        let secs = parsed.get_ref(m).unwrap();
+        for s in 0usize..secs.len() {
+            let sec = secs.get(s).unwrap();
+            continue while sec.sec_id != WASM_SEC_CUSTOM;
+            let len = sec.payload_end - sec.payload_start;
+            out.try_push(WASM_SEC_CUSTOM)!;
+            write_uleb128(out.ref, len.as(u32))!;
+            for b in sec.payload_start..sec.payload_end {
+                out.try_push(mod_bytes[b].*)!;
+            }
+        }
+    }
+
+    out
+}

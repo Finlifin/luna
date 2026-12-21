@@ -1,14 +1,4 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-typealias F64 = .f64'builtin;
+typealias F64 = f64;
 
 fn defaulted(comptime T: Type, comptime value: T, comptime .copy: T = value + 1.0) -> T
 where

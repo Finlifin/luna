@@ -1,7 +1,7 @@
 # Issue 0171: `finalize_param_contracts` Certifies Unsound LLVM `ptr noalias` on Regular Pointer Parameters Alongside `quote` Runtime-Dependent `env_params` — Live `-O2` Stale-Load & Dead-Store Miscompilation
 
 - **Severity**: **Sev-0** (100%-Safe Silent `-O0` vs `-O2` Miscompilation: Stale Load Folding & Dead-Store Elimination via Unsound LLVM `noalias`)
-- **Status**: `Open` on `sound/fixes@24b55826` (`luna-s1-wave13`, `--sysroot library-s1-wave13`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@24b55826` (`luna-s1-wave13`, `--sysroot library-s1-wave13`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs`:
     - `finalize_param_contracts` (`lines 10528-10586`) — collects `ptr_params` ONLY across `(0..param_count)`, completely excluding `quote` runtime-dependent `env_params` (`param_count..param_count + env_count`, such as `quote .env_q: lift *i32` or `quote .allocator: lift *A`) AND non-direct-pointer parameters carrying views/pointers!

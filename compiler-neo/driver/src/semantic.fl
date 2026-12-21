@@ -1,3 +1,9 @@
+{-
+    `luna_driver.semantic` — End-to-end semantic driver session orchestration:
+    workspace resolution, HIR lowering, derivation expansion, parallel FCU
+    elaboration/verification, cache mount/publish, incremental revision refresh,
+    Path-1 warm hot-patch fast path, and dispatch into native/LLVM codegen.
+-}
 use frontend.has_errors;
 use jobs.analyze;
 use luna_base.{CompilerDiag, DeclId, DiagSpan, ModuleId, SymId, diag_codes}
@@ -9,11 +15,11 @@ use revisions.Revision;
 use source_map.SourceMap;
 use std.prelude.*;
 
-fn module_paths(fc: *Fcu<>) -> !DriverErr Vec<SymId> where quote scope: *luna_resolve.ResolvedPackageSet<> {
+fn module_paths(fc: *Fcu) -> !DriverErr Vec<SymId> where quote scope: *luna_resolve.ResolvedPackageSet {
     var paths = Vec<SymId>.new();
     for i in 0usize..scope.tree.modules.len() {
         let node = scope.tree.modules.get(i).unwrap();
-        var path = String<>.new();
+        var path = String.new();
         if node.parent is parent? do {
             let prefix = paths.get(parent.index()).ok_or(DriverErr.CompilationFailed)!;
             path.push_str(fc.strings.get(prefix).unwrap());
@@ -31,10 +37,10 @@ fn module_paths(fc: *Fcu<>) -> !DriverErr Vec<SymId> where quote scope: *luna_re
 }
 
 fn compile(
-    fc: *Fcu<>,
+    fc: *Fcu,
     project: *Project,
-    sources: *SourceMap<>,
-    diags: *Vec<CompilerDiag<>>,
+    sources: *SourceMap,
+    diags: *Vec<CompilerDiag>,
     jobs: u16,
     fuel: u64,
     entry: str,
@@ -42,41 +48,53 @@ fn compile(
     bindings: ?*codegen.Bindings,
     origins_out: *Vec<luna_resolve.ExpansionRecord>,
     .revision: ?*Revision = null,
+    .keep_sources: bool = false,
+    .prof: ?*timings.PhaseTimings = null,
 ) -> !DriverErr ?DeclId {
+    let t_res = timings.mark_opt(prof);
     let scope = resolve_inputs(project, sources, fc.strings, diags)!;
     origins_out.extend_from_slice(scope.tree.expansions.as_slice());
+    timings.add_resolve_us(prof, t_res);
+    let t_hir = timings.mark_opt(prof);
     let files = lower_inputs(project, scope.ref, sources, fc.strings, diags)!;
-    compile_resolved(
-        fc,
-        project,
-        sources,
-        diags,
-        jobs,
-        fuel,
-        entry,
-        discard,
-        bindings,
-        scope.ref,
-        files,
-        .revision = revision,
-    )
+    timings.add_hir_us(prof, t_hir);
+    let t_elab = timings.mark_opt(prof);
+    let sel =
+        compile_resolved(
+            fc,
+            project,
+            sources,
+            diags,
+            jobs,
+            fuel,
+            entry,
+            discard,
+            bindings,
+            scope.ref,
+            files,
+            .revision = revision,
+            .keep_sources = keep_sources,
+        )!;
+    timings.add_elab_us(prof, t_elab);
+    sel
 }
 
 fn compile_resolved(
-    fc: *Fcu<>,
+    fc: *Fcu,
     project: *Project,
-    sources: *SourceMap<>,
-    diags: *Vec<CompilerDiag<>>,
+    sources: *SourceMap,
+    diags: *Vec<CompilerDiag>,
     jobs: u16,
     fuel: u64,
     entry: str,
     discard: bool,
     bindings: ?*codegen.Bindings,
-    scope: *luna_resolve.ResolvedPackageSet<>,
-    lowered: Vec<luna_hir.FileHir<>>,
+    scope: *luna_resolve.ResolvedPackageSet,
+    lowered: Vec<luna_hir.FileHir>,
     .revision: ?*Revision = null,
+    .keep_sources: bool = false,
 ) -> !DriverErr ?DeclId {
-    var files = Vec<luna_hir.FileHir<>>.new();
+    var files = Vec<luna_hir.FileHir>.new();
     files.append(lowered.ref);
     var attrs_root: ?ModuleId = null;
     var builtin_root: ?ModuleId = null;
@@ -103,7 +121,7 @@ fn compile_resolved(
     }
 
     let paths = module_paths<scope>(fc)!;
-    var problems = Vec<CompilerDiag<>>.new();
+    var problems = Vec<CompilerDiag>.new();
     var generated = derivations.expand(fc, files.as_slice(), problems.ref)!;
 
     if not problems.is_empty() {
@@ -214,7 +232,7 @@ fn compile_resolved(
     }
 
     if bindings is output? do {
-        if not projections.is_empty() or codegen.needs_sources(fc) {
+        if keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
             output.pipeline.jobs.* = projections;
             output.pipeline.sources.* =
                 pipeline_session
@@ -238,10 +256,10 @@ fn compile_resolved(
     selected
 }
 
-fn missing_entry(fc: *Fcu<>, project: *Project, entry: str) -> CompilerDiag<> {
+fn missing_entry(fc: *Fcu, project: *Project, entry: str) -> CompilerDiag {
     let file = project.packages[project.primary.*.index()].entry.*;
     let msg = std.fmt.format("entry \"{}\" not found", entry);
-    var d = CompilerDiag<>.new(diag_codes.E4005, .error_sev, DiagSpan.new(file, 0u32, 0u32), msg.as_str());
+    var d = CompilerDiag.new(diag_codes.E4005, .error_sev, DiagSpan.new(file, 0u32, 0u32), msg.as_str());
     var names = Vec<str>.new();
     var sites = Vec<?DiagSpan>.new();
 
@@ -273,9 +291,9 @@ fn test_roots(
     req: SemanticRequest,
     opts: SessionOptions,
     bindings: *codegen.Bindings,
-    payload: *String<>,
-    sources: *SourceMap<>,
-) -> !DriverErr i32 where quote fc: *Fcu<> {
+    payload: *String,
+    sources: *SourceMap,
+) -> !DriverErr i32 where quote fc: *Fcu {
     var code = 0i32;
     for i in 0usize..project.roots.len() {
         let pkg = project.roots.get(i).unwrap();
@@ -296,8 +314,8 @@ fn test_roots(
 }
 
 fn finish_analysis(
-    sources: *SourceMap<>,
-    diags: *Vec<CompilerDiag<>>,
+    sources: *SourceMap,
+    diags: *Vec<CompilerDiag>,
     expansions: Slice<luna_resolve.ExpansionRecord>,
     status: i32,
     native: bool,
@@ -314,7 +332,7 @@ fn finish_analysis(
         let at = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
         diags
             .push(
-                CompilerDiag<>
+                CompilerDiag
                     .new(diag_codes.E2901, .error_sev, at, "semantic query failed without a result"),
             );
     }
@@ -327,13 +345,30 @@ fn process(
     req: SemanticRequest,
     opts: SessionOptions,
     .backend: ?*luna_backend_llvm.LlvmBackend = null,
-    .vfs: ?*vfs_kit.Vfs<> = null,
+    .vfs: ?*vfs_kit.Vfs = null,
     .state: ?*resident.Session = null,
-) -> !DriverErr DriverResponse<> {
-    var sources = SourceMap<>.new();
-    var diags = Vec<CompilerDiag<>>.new();
-    var fc = Fcu<>.new(opts.target);
+) -> !DriverErr DriverResponse {
+    var sources = SourceMap.new();
+    var diags = Vec<CompilerDiag>.new();
+    var fc = Fcu.new(opts.target);
+    var prof = timings.PhaseTimings.from_env();
 
+    -- Stat-first Path-1 incremental hot-patch BEFORE `read_project`: when no in-memory
+    -- VFS overlays are active, avoid full workspace scanning and untouched file reads.
+    let t_pre_hp = prof.ref.mark();
+    if vfs.is_none() and native_hotpatch.try_pre_read_fast_hotpatch(cmd, req, opts) {
+        prof.hotpatch_pre_read_us = timings.PhaseTimings.elapsed_us(t_pre_hp);
+        prof.ref.report_if_enabled();
+        return DriverResponse {
+            exit_code: 0i32,
+            payload: String.new(),
+            sources: sources,
+            diagnostics: diags,
+        }
+    }
+    prof.hotpatch_pre_read_us = timings.PhaseTimings.elapsed_us(t_pre_hp);
+
+    let t_read = prof.ref.mark();
     let project = read_project(
         req,
         opts,
@@ -347,14 +382,27 @@ fn process(
             if has_errors(
                 diags.ref,
             ) =>
-            return DriverResponse<> {
+            return DriverResponse {
                 exit_code: 1i32,
-                payload: String<>.new(),
+                payload: String.new(),
                 sources: sources,
                 diagnostics: diags,
             },
 
         err => return error err,
+    }
+    prof.project_read_us = timings.PhaseTimings.elapsed_us(t_read);
+
+    -- Wave-5 `< 5ms` Path-1 incremental hot-patch fast path: skip lexing/parsing/elaborating
+    -- untouched modules when a verified `.flpatch` + workspace snapshot matches on disk.
+    if native_hotpatch.try_fast_incremental_hotpatch(project.ref, sources.ref, cmd, req, opts) {
+        prof.ref.report_if_enabled();
+        return DriverResponse {
+            exit_code: 0i32,
+            payload: String.new(),
+            sources: sources,
+            diagnostics: diags,
+        }
     }
 
     let cache =
@@ -366,7 +414,7 @@ fn process(
     if checkable {
         if state is shared? do {
             if (shared.lookup(req, cmd, project.ref, sources.ref)!) is hit? do {
-                return DriverResponse<> {
+                return DriverResponse {
                     exit_code: hit.status,
                     payload: hit.text,
                     sources: sources,
@@ -377,7 +425,7 @@ fn process(
     }
 
     if cache {
-        var image = Fcu<>.new(opts.target);
+        var image = Fcu.new(opts.target);
         if cached_from(image.ref, req, project.key, cmd)! is hot? do {
             if state is shared? do {
                 shared.stats.mounts.* += 1usize;
@@ -387,7 +435,7 @@ fn process(
                 }
             }
 
-            return DriverResponse<> { exit_code: 0i32, payload: hot, sources: sources, diagnostics: diags }
+            return DriverResponse { exit_code: 0i32, payload: hot, sources: sources, diagnostics: diags }
         }
     }
 
@@ -404,7 +452,20 @@ fn process(
 
     var code = 0i32;
     let entry: str = if req.expression.is_empty() { req.entry } else { project.eval_name.as_str() }
-    let native = cmd matches .build_cmd(_) or .run_cmd or .test_cmd or .dump_cmd(.llvm) or .dump_cmd(.asm);
+    let p13_dump =
+        cmd
+            matches .dump_cmd(.flow_ir)
+            or .dump_cmd(.mach_ir)
+            or .dump_cmd(.flprod)
+            or .dump_cmd(.wasm)
+            or .build_cmd(.flow_ir_text)
+            or .build_cmd(.mach_ir_text)
+            or .build_cmd(.flprod_artifact)
+            or .build_cmd(.wasm_module);
+    let native =
+        p13_dump
+            or (cmd matches .build_cmd(_) or .run_cmd or .test_cmd or .dump_cmd(.llvm) or .dump_cmd(.asm));
+    let use_p13_stack = p13_dump or (native and opts.backend != .llvm);
     var bindings = codegen.Bindings {}
     var expansions = Vec<luna_resolve.ExpansionRecord>.new();
 
@@ -420,6 +481,8 @@ fn process(
         if native or cmd == .dump_cmd(.iir) { bindings.ref } else { null },
         expansions.ref,
         .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
+        .keep_sources = use_p13_stack,
+        .prof = prof.ref,
     )! {
         .CompilationFailed => {
             code = 1i32;
@@ -429,12 +492,36 @@ fn process(
         _ as err => return error err,
     }
 
-    var payload = String<>.new();
+    var payload = String.new();
 
     if code == 0i32 and cmd == .test_cmd and project.roots.len() > 1usize {
-        let host = backend.ok_or(DriverErr.InvalidRequest)!;
-        code =
-            test_roots<fc.ref>(host, project.ref, cmd, req, opts, bindings.ref, payload.ref, sources.ref)!;
+        if use_p13_stack {
+            code = native_pipeline.test_roots<fc.ref>(project.ref, req, opts, bindings.ref, payload.ref)!;
+        } else {
+            let host = backend.ok_or(DriverErr.InvalidRequest)!;
+            code =
+                test_roots<
+                    fc.ref>(host, project.ref, cmd, req, opts, bindings.ref, payload.ref, sources.ref)!;
+        }
+    } else if code == 0i32 and use_p13_stack and (entry.is_empty() or selected.is_some()) {
+        let p13_status =
+            native_pipeline
+                .execute<fc.ref>(
+                    project.primary,
+                    selected,
+                    cmd,
+                    req,
+                    opts,
+                    bindings.ref,
+                    payload.ref,
+                    .proj = project.ref,
+                    .sources = sources.ref,
+                    .prof = prof.ref,
+                );
+        code = p13_status! {
+            .CompilationFailed or .LinkFailed => 1i32,
+            err => return error err,
+        }
     } else if code == 0i32 and native and (entry.is_empty() or selected.is_some()) {
         let host = backend.ok_or(DriverErr.InvalidRequest)!;
         let native_status =
@@ -461,7 +548,7 @@ fn process(
         payload = codegen.render<fc.ref>(project.primary, selected, opts, bindings.ref)! {
             .CompilationFailed => {
                 code = 1i32;
-                String<>.new()
+                String.new()
             },
 
             err => return error err,
@@ -474,7 +561,7 @@ fn process(
             luna_resolve.restore_expansion_diagnostics(diags.ref, expansions.as_slice());
             frontend.finish_diagnostics(diags.ref, sources.ref);
 
-            return DriverResponse<> {
+            return DriverResponse {
                 exit_code: 1i32,
                 payload: payload,
                 sources: sources,
@@ -490,7 +577,7 @@ fn process(
         payload = shown! {
             .CompilationFailed => {
                 code = 1i32;
-                String<>.new()
+                String.new()
             },
 
             _ as err => return error err,
@@ -520,7 +607,8 @@ fn process(
         artifacts.append(bindings.ref.pipeline.artifacts);
     }
 
-    DriverResponse<> {
+    prof.ref.report_if_enabled();
+    DriverResponse {
         exit_code: code,
         payload: payload,
         sources: sources,
@@ -544,17 +632,17 @@ fn cached(
     req: SemanticRequest,
     key: luna_base.Digest256,
     cmd: DriverCommand,
-) -> !DriverErr ?String<> {
-    var image = Fcu<>.new(opts.target);
+) -> !DriverErr ?String {
+    var image = Fcu.new(opts.target);
     cached_from(image.ref, req, key, cmd)
 }
 
 fn cached_from(
-    image: *Fcu<>,
+    image: *Fcu,
     req: SemanticRequest,
     key: luna_base.Digest256,
     cmd: DriverCommand,
-) -> !DriverErr ?String<> {
+) -> !DriverErr ?String {
     let hit = mount_cache_entry(image, req.cache_dir, key)! {
         .IoFailed => return error DriverErr.IoFailed,
         .LaneExhausted => return error DriverErr.CompilationFailed,
@@ -563,12 +651,12 @@ fn cached_from(
         _ => return null,
     }
     return null while hit.is_none();
-    return String<>.new() while cmd == .check_cmd;
+    return String.new() while cmd == .check_cmd;
 
     cached_summary(image, req, key)
 }
 
-fn cached_summary(image: *Fcu<>, req: SemanticRequest, key: luna_base.Digest256) -> !DriverErr ?String<> {
+fn cached_summary(image: *Fcu, req: SemanticRequest, key: luna_base.Digest256) -> !DriverErr ?String {
     mapped_summary(image, req.entry)! {
         .CacheCorrupted => {
             luna_fcu.evict_mounted_entry(image, req.cache_dir, key)! {
@@ -580,7 +668,7 @@ fn cached_summary(image: *Fcu<>, req: SemanticRequest, key: luna_base.Digest256)
     }
 }
 
-fn mapped_summary(image: *Fcu<>, entry: str) -> !DriverErr ?String<> {
+fn mapped_summary(image: *Fcu, entry: str) -> !DriverErr ?String {
     -- Mirror compile's source selection even when the image contains
     -- dependency declarations or compiler-generated owners.
     var found: ?DeclId = null;

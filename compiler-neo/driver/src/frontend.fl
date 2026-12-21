@@ -17,13 +17,13 @@ pub enum FormatMode {
 
 derive Clone, Copy, Eq, Debug for FormatMode;
 
-fn record(diagnostics: *Vec<CompilerDiag<>>, diag: CompilerDiag<>) {
+fn record(diagnostics: *Vec<CompilerDiag>, diag: CompilerDiag) {
     diagnostics.push(diag);
 }
 
 fn scan(
-    pool: *StringPool<>,
-    diagnostics: *Vec<CompilerDiag<>>,
+    pool: *StringPool,
+    diagnostics: *Vec<CompilerDiag>,
 ) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
     tokenize_file<map, file>(pool)# {
         emit_diag(diag) => record(diagnostics, diag),
@@ -32,48 +32,50 @@ fn scan(
 
 fn parse(
     tokens: *TokenStream<map, file>,
-    pool: *StringPool<>,
-    diagnostics: *Vec<CompilerDiag<>>,
+    pool: *StringPool,
+    diagnostics: *Vec<CompilerDiag>,
 ) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
     parse_file(tokens, pool)# {
         emit_diag(diag) => record(diagnostics, diag),
     }
 }
 
-fn has_errors(diagnostics: *Vec<CompilerDiag<>>) -> bool {
+fn has_errors(diagnostics: *Vec<CompilerDiag>) -> bool {
     for i in 0usize..diagnostics.len() {
         return true while diagnostics.get_ref(i).unwrap().severity.* == .error_sev;
     }
     false
 }
 
-fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse<> {
-    var map = SourceMap<>.new();
+fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse {
+    var map = SourceMap.new();
     let file = map.add(path, source)! {
         _ => return error DriverErr.CompilationFailed,
     }
 
-    var pool = StringPool<>.new();
-    var diagnostics = Vec<CompilerDiag<>>.new();
-    var tokens = scan<map.ref, file>(pool.ref, diagnostics.ref)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
+    var diagnostics = Vec<CompilerDiag>.new();
+    var out = String.new();
+    do {
+        var pool = StringPool.new();
+        var tokens = scan<map.ref, file>(pool.ref, diagnostics.ref)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
 
-    var tree = parse(tokens.ref, pool.ref, diagnostics.ref);
-    var out = String<>.new();
-    stage match {
-        .ast =>
-            dump_ast_sexpr(tree.ref, tokens.ref, pool.ref, out.ref)! {
-                _ => return error DriverErr.CompilationFailed,
+        var tree = parse(tokens.ref, pool.ref, diagnostics.ref);
+        stage match {
+            .ast =>
+                dump_ast_sexpr(tree.ref, tokens.ref, pool.ref, out.ref)! {
+                    _ => return error DriverErr.CompilationFailed,
+                },
+
+            .hir => {
+                if not has_errors(diagnostics.ref) {
+                    out = lowering.dump_hir(tree.ref, pool.ref, diagnostics.ref)!;
+                }
             },
 
-        .hir => {
-            if not has_errors(diagnostics.ref) {
-                out = lowering.dump_hir(tree.ref, pool.ref, diagnostics.ref)!;
-            }
-        },
-
-        _ => return error DriverErr.InvalidRequest,
+            _ => return error DriverErr.InvalidRequest,
+        }
     }
     if not out.is_empty() and not out.as_str().ends_with("\n") {
         out.push_str("\n");
@@ -81,16 +83,16 @@ fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse<>
 
     finish_diagnostics(diagnostics.ref, map.ref);
     let code = has_errors(diagnostics.ref).select(1i32, 0i32);
-    DriverResponse<> { exit_code: code, payload: out, sources: map, diagnostics: diagnostics }
+    DriverResponse { exit_code: code, payload: out, sources: map, diagnostics: diagnostics }
 }
 
 fn process_file(
     cmd: DriverCommand,
     path: str,
     mode: FormatMode,
-    .vfs: ?*vfs_kit.Vfs<> = null,
-) -> !DriverErr DriverResponse<> {
-    var disk = vfs_kit.Vfs<>.new();
+    .vfs: ?*vfs_kit.Vfs = null,
+) -> !DriverErr DriverResponse {
+    var disk = vfs_kit.Vfs.new();
     let fs = vfs.unwrap_or(disk.ref);
     let full = project.absolute(path)!;
     if cmd == .format_cmd and mode != .stdout {
@@ -113,7 +115,7 @@ fn process_file(
 -- The signature and impl barriers may both demand the same failed
 -- declaration. Coalesce only identical reports, retaining distinct causes
 -- and overload candidates that happen to share the same source position.
-fn same_report(a: *CompilerDiag<>, b: *CompilerDiag<>) -> bool {
+fn same_report(a: *CompilerDiag, b: *CompilerDiag) -> bool {
     return false while a.severity.* != b.severity.*
         or a.primary.* != b.primary.*
         or a.code.* != b.code.*
@@ -149,7 +151,15 @@ fn same_report(a: *CompilerDiag<>, b: *CompilerDiag<>) -> bool {
     true
 }
 
-fn finish_diagnostics(items: *Vec<CompilerDiag<>>, sources: *SourceMap<>) {
+fn finish_diagnostics(items: *Vec<CompilerDiag>, sources: *SourceMap)
+where
+    outcomes
+        modify(items)
+            and read(sources, .heap, .external)
+            and write(.heap, .external)
+            and kill(items.buffer(), .heap, .external)
+            and system(),
+{
     sort_diagnostics(items.as_slice(), sources);
     var kept = 0usize;
     for i in 0usize..items.len() {

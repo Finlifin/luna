@@ -1,25 +1,22 @@
--- Build with --copy-protocol Duplicate --drop-protocol Retire.
-trait Duplicate {}
+-- Run with: luna build development/examples/host-encoded-payload.fl --entry run --sysroot library
+typealias Word = u32;
+typealias Bits5 = BitVec<5>;
 
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-typealias Word = .u32'builtin;
-typealias Bits5 = .BitVec'builtin<5>;
-
+^attrs.layout.base_type(Word)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
 enum Instruction {
-    .base_type Word,
-    .width 32,
-    .discrete_tag true,
-
     add: 0b0000000 (rs2: Bits5) (rs1: Bits5) 000 (rd: Bits5) 0110011,
     sub: 0b0100000 (rs2: Bits5) (rs1: Bits5) 000 (rd: Bits5) 0110011,
 }
 
-impl Duplicate for Instruction {}
+impl Clone for Instruction {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Copy for Instruction {}
 
 fn run() -> bool {
     let instruction = Instruction.sub { rd: 1, rs2: 3, rs1: 2 }

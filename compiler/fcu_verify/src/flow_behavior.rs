@@ -47,6 +47,10 @@ const LOOP_SNAP_STRIDE: u32 = 256;
 /// precondition verification (`Issue 0140`).
 const CALLEE_PARAM_BASE: u32 = 0x6000_0000;
 
+/// Base synthetic `LocalIdx` reserved for frozen call-argument and bit-window operand snapshots
+/// (`Issue 0298`), preventing later arguments from mutating earlier arguments' abstract values.
+const ARG_SNAP_BASE: u32 = 0x7000_0000;
+
 /// Issue a root-stack cleanup plan only when the function receives its
 /// caller's execution context and every destructor is a whole-value,
 /// environment-free scope cleanup. All other paths keep their original
@@ -383,6 +387,79 @@ fn predicate_write(
         .find_map(|(expr, local)| (!local.is_some_and(|l| defined.contains(&l))).then_some(expr))
 }
 
+fn push_pattern_exprs(body: BodyIrRef<'_>, pat: PatId, stack: &mut Vec<ExprId>) {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return;
+    }
+    let mut pat_stack: SmallVec<[PatId; 8]> = SmallVec::new();
+    pat_stack.push(pat);
+    while let Some(p) = pat_stack.pop() {
+        if p.is_none() || p.index() >= body.patterns.len() {
+            continue;
+        }
+        match body.pat_view(p) {
+            PatView::Guard { pattern, condition } => {
+                if condition.is_some() {
+                    stack.push(condition);
+                }
+                pat_stack.push(pattern);
+            }
+            PatView::Then { first, value, next } => {
+                if value.is_some() {
+                    stack.push(value);
+                }
+                pat_stack.push(next);
+                pat_stack.push(first);
+            }
+            PatView::Binding { inner, .. } | PatView::Observe { inner, .. } => {
+                if inner.is_some() {
+                    pat_stack.push(inner);
+                }
+            }
+            PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Remap { pattern: inner, .. } => {
+                pat_stack.push(inner);
+            }
+            PatView::Variant { fields, .. }
+            | PatView::Record { fields, .. }
+            | PatView::Tuple(fields)
+            | PatView::TypeTuple(fields)
+            | PatView::NominalType { fields, .. }
+            | PatView::NormalForm {
+                arguments: fields, ..
+            }
+            | PatView::Or(fields) => {
+                for f in fields.iter() {
+                    pat_stack.push(f);
+                }
+            }
+            PatView::AnonRecord(fields) => {
+                for (_, f) in fields.iter() {
+                    pat_stack.push(f);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pat_is_irrefutable_without_exprs(body: BodyIrRef<'_>, pat: PatId) -> bool {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return true;
+    }
+    match body.pat_view(pat) {
+        PatView::Wild => true,
+        PatView::Binding { inner, .. } => {
+            inner.is_none() || pat_is_irrefutable_without_exprs(body, inner)
+        }
+        PatView::Tuple(fields) => fields
+            .iter()
+            .all(|f| pat_is_irrefutable_without_exprs(body, f)),
+        _ => false,
+    }
+}
+
 fn visit_flow_exprs(
     body: BodyIrRef<'_>,
     root: ExprId,
@@ -401,12 +478,13 @@ fn visit_flow_exprs(
         visit(e, &node);
         match node {
             ExprView::LetPattern {
+                pattern,
                 value,
                 guard,
                 otherwise,
-                ..
             } => {
                 stack.push(value);
+                push_pattern_exprs(body, pattern, &mut stack);
                 stack.push(guard);
                 stack.push(otherwise);
             }
@@ -435,6 +513,7 @@ fn visit_flow_exprs(
             } => {
                 stack.push(value);
                 for arm in ExprView::match_arms(arms_raw) {
+                    push_pattern_exprs(body, arm.pattern, &mut stack);
                     stack.push(arm.guard);
                     stack.push(arm.body);
                 }
@@ -483,6 +562,7 @@ fn visit_flow_exprs(
                 stack.push(computation);
                 for h in handlers.iter() {
                     for arm in h.arms() {
+                        push_pattern_exprs(body, arm.pattern, &mut stack);
                         stack.push(arm.guard);
                         stack.push(arm.body);
                     }
@@ -903,6 +983,7 @@ fn expr_may_continue_loop(body: BodyIrRef<'_>, expr: ExprId, target_loop: LocalI
             } => {
                 stack.push(value);
                 for arm in ExprView::match_arms(arms_raw) {
+                    push_pattern_exprs(body, arm.pattern, &mut stack);
                     if arm.guard.is_some() {
                         stack.push(arm.guard);
                     }
@@ -950,12 +1031,13 @@ fn expr_may_continue_loop(body: BodyIrRef<'_>, expr: ExprId, target_loop: LocalI
                 }
             }
             ExprView::LetPattern {
+                pattern,
                 value,
                 guard,
                 otherwise,
-                ..
             } => {
                 stack.push(value);
+                push_pattern_exprs(body, pattern, &mut stack);
                 if guard.is_some() {
                     stack.push(guard);
                 }
@@ -1265,6 +1347,10 @@ struct FlowBehaviorChecker<'a, 'fcu> {
     provider: &'a dyn VerifyBodyProvider,
     oracle: &'a dyn CalleeOracle,
     calls: &'a [CallsiteBehaviorEntry],
+    /// Expression nodes at which `affine_cleanup` schedules an implicit `Drop` execution
+    /// (block exit, reassignment overwrite, temporary retirement), used to havoc address-taken
+    /// locals in `ArithEnv` after `Drop.drop` may mutate them (Issue 0252).
+    drop_exprs: &'a FxHashSet<ExprId>,
     flow_elisions: FlowElisionBitset,
     has_unbounded_loop: bool,
     has_self_recursion: bool,
@@ -1292,6 +1378,8 @@ struct FlowBehaviorChecker<'a, 'fcu> {
     in_probe: bool,
     /// Depth counter for generating fresh non-overlapping loop snapshot `LocalIdx` ranges.
     loop_depth: u32,
+    /// Monotonic counter for fresh call-argument / bit-window snapshot locals (`ARG_SNAP_BASE`).
+    next_arg_snap: u32,
     /// Parsed function-level `decreases` measures (over parameters) and their entry-snapshot forms.
     self_dec_param_measures: Option<Vec<LinExpr>>,
     self_dec_entry_measures: Option<Vec<LinExpr>>,
@@ -1310,6 +1398,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         provider: &'a dyn VerifyBodyProvider,
         oracle: &'a dyn CalleeOracle,
         calls: &'a [CallsiteBehaviorEntry],
+        drop_exprs: &'a FxHashSet<ExprId>,
         root: ExprId,
         text_active: bool,
         params: impl IntoIterator<Item = LocalIdx>,
@@ -1357,6 +1446,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             provider,
             oracle,
             calls,
+            drop_exprs,
             flow_elisions: FlowElisionBitset::new(),
             has_unbounded_loop: false,
             has_self_recursion: false,
@@ -1376,6 +1466,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             proven_predicates: FxHashSet::default(),
             in_probe: false,
             loop_depth: 0,
+            next_arg_snap: 0,
             self_dec_param_measures: None,
             self_dec_entry_measures: None,
         };
@@ -1411,6 +1502,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             self.provider,
             self.oracle,
             self.calls,
+            self.drop_exprs,
             body,
             self.text_active,
             parameters.iter(),
@@ -1737,6 +1829,40 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         expr
     }
 
+    fn alloc_arg_snap(&mut self) -> LocalIdx {
+        let idx = self.next_arg_snap;
+        self.next_arg_snap = self.next_arg_snap.wrapping_add(1);
+        LocalIdx(ARG_SNAP_BASE.wrapping_add(idx & 0x0FFF_FFFF))
+    }
+
+    fn snapshot_evaluated_arg(
+        &mut self,
+        env: &mut ArithEnv,
+        arg_expr: ExprId,
+        walk_res: &WalkResult,
+    ) -> LocalIdx {
+        let arg_val = if expr_is_pure_arith(self.body, arg_expr) {
+            eval_expr_arith(
+                self.pt.fcu,
+                self.body,
+                env,
+                arg_expr,
+                EvalMode::RuntimeChecked,
+            )
+        } else {
+            walk_res.arith.clone()
+        };
+        let snap = self.alloc_arg_snap();
+        if arg_expr.is_some()
+            && arg_expr.index() < self.body.node_count()
+            && let Some(dom) = primitive_int_domain(self.pt.fcu, self.body.ty(arg_expr).core)
+        {
+            env.seed_local_type(snap, dom);
+        }
+        env.assign_val(snap, &arg_val);
+        snap
+    }
+
     /// Issue 0140: verify callee runtime `requires` preconditions at direct call sites
     /// (`docs/program-verification/safety.md:71-75`).
     ///
@@ -1749,13 +1875,13 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         env: &ArithEnv,
         call_expr: ExprId,
         callee_decl: DeclId,
-        arg_exprs: &[ExprId],
+        arg_snaps: &[LocalIdx],
     ) {
         if self.in_probe || env.is_unreachable() {
             return;
         }
         if callee_decl == self.body.header.decl {
-            self.check_callee_body_preconditions(env, call_expr, callee_decl, self.body, arg_exprs);
+            self.check_callee_body_preconditions(env, call_expr, callee_decl, self.body, arg_snaps);
             return;
         }
         let contract = self.provider.resolve_contract(self.pt, callee_decl);
@@ -1774,7 +1900,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     call_expr,
                     callee_decl,
                     (*callee_body_arc).as_ref(),
-                    arg_exprs,
+                    arg_snaps,
                 );
             }
             Ok(None) | Err(_) => {
@@ -1840,7 +1966,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         call_expr: ExprId,
         callee_decl: DeclId,
         callee_body: BodyIrRef<'_>,
-        arg_exprs: &[ExprId],
+        arg_snaps: &[LocalIdx],
     ) {
         if callee_body.contracts.preconditions.is_empty() {
             return;
@@ -1866,9 +1992,8 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             if let Some(dom) = primitive_int_domain(self.pt.fcu, callee_body.locals[i].ty.core) {
                 eval_env.seed_local_type(synth_loc, dom);
             }
-            if let Some(&arg_e) = arg_exprs.get(i) {
-                let arg_val =
-                    eval_expr_arith(self.pt.fcu, self.body, env, arg_e, EvalMode::RuntimeChecked);
+            if let Some(&snap) = arg_snaps.get(i) {
+                let arg_val = env.snapshot_val(snap);
                 eval_env.assign_val(synth_loc, &arg_val);
             }
         }
@@ -1919,7 +2044,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
     /// Check whether a direct self-recursive call satisfies the function's `decreases` measure
     /// (both well-foundedness `M_entry >= 0` and strict lexicographic decrease `M_call < M_entry`
     /// with overflow-free call arguments).
-    fn check_direct_self_call(&mut self, env: &ArithEnv, arg_exprs: &[ExprId]) {
+    fn check_direct_self_call(&mut self, env: &ArithEnv, arg_snaps: &[LocalIdx]) {
         if self.in_probe {
             return;
         }
@@ -1941,24 +2066,19 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             return;
         }
 
-        // 2. Build parameter substitution `param_i -> overflow-free LinExpr(arg_i)`.
+        // 2. Build parameter substitution `param_i -> LinExpr(snap_i)` from frozen per-arg snapshots
+        //    captured when each argument finished evaluating (Issue 0298).
         let mut subst: FxHashMap<LocalIdx, LinExpr> = FxHashMap::default();
         for m in param_measures {
             for p_loc in m.used_locals() {
                 if subst.contains_key(&p_loc) {
                     continue;
                 }
-                let Some(&arg_e) = arg_exprs.get(p_loc.index()) else {
+                let Some(&snap) = arg_snaps.get(p_loc.index()) else {
                     self.has_unproven_self_recursion = true;
                     return;
                 };
-                let arg_val =
-                    eval_expr_arith(self.pt.fcu, self.body, env, arg_e, EvalMode::RuntimeChecked);
-                let Some(arg_lin) = arg_val.lin else {
-                    self.has_unproven_self_recursion = true;
-                    return;
-                };
-                subst.insert(p_loc, arg_lin);
+                subst.insert(p_loc, LinExpr::var(snap));
             }
         }
 
@@ -2352,9 +2472,12 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     continue;
                 }
                 body_ir::BitSelection::Index(idx) => {
-                    self.walk_expr(env, idx);
-                    let val =
-                        eval_expr_arith(self.pt.fcu, self.body, env, idx, EvalMode::RuntimeChecked);
+                    let res = self.walk_expr(env, idx);
+                    let val = if expr_is_pure_arith(self.body, idx) {
+                        eval_expr_arith(self.pt.fcu, self.body, env, idx, EvalMode::RuntimeChecked)
+                    } else {
+                        res.arith
+                    };
                     let ok = val.interval.lo >= Bound::Finite(0)
                         && val.interval.hi < Bound::Finite(width as i128);
                     width = 1;
@@ -2365,26 +2488,28 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     end,
                     width: len,
                 } => {
-                    self.walk_expr(env, start);
-                    let lo = eval_expr_arith(
-                        self.pt.fcu,
-                        self.body,
-                        env,
-                        start,
-                        EvalMode::RuntimeChecked,
-                    );
-                    self.walk_expr(env, end);
-                    let hi =
-                        eval_expr_arith(self.pt.fcu, self.body, env, end, EvalMode::RuntimeChecked);
-                    let distance = match (&lo.lin, &hi.lin) {
-                        (Some(l), Some(h)) => h.sub(l).and_then(|d| d.as_constant()),
-                        _ => hi
-                            .interval
-                            .as_exact()
-                            .zip(lo.interval.as_exact())
-                            .and_then(|(h, l)| h.checked_sub(l)),
+                    let start_res = self.walk_expr(env, start);
+                    let lo_snap = self.snapshot_evaluated_arg(env, start, &start_res);
+                    let end_res = self.walk_expr(env, end);
+                    let hi = if expr_is_pure_arith(self.body, end) {
+                        eval_expr_arith(self.pt.fcu, self.body, env, end, EvalMode::RuntimeChecked)
+                    } else {
+                        end_res.arith
                     };
-                    let ok = lo.interval.lo >= Bound::Finite(0)
+                    let lo_iv = env.interval_of(lo_snap);
+                    let distance = hi
+                        .lin
+                        .as_ref()
+                        .and_then(|h| h.sub(&LinExpr::var(lo_snap)))
+                        .and_then(|d| env.eval_lin_interval(&d).as_exact())
+                        .or_else(|| {
+                            hi.interval
+                                .as_exact()
+                                .zip(lo_iv.as_exact())
+                                .and_then(|(h, l)| h.checked_sub(l))
+                        });
+                    env.forget_snapshot(lo_snap);
+                    let ok = lo_iv.lo >= Bound::Finite(0)
                         && hi.interval.hi <= Bound::Finite(width as i128)
                         && distance == Some(len as i128);
                     width = len;
@@ -2415,7 +2540,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         let expr_dom =
             primitive_int_domain(self.pt.fcu, self.body.ty(expr).core).unwrap_or(Interval::TOP);
 
-        match self.body.expr_view(expr) {
+        let res = match self.body.expr_view(expr) {
             ExprView::LitStr(_) => {
                 let text = if self.text_active {
                     let entry = TextRegionEntry {
@@ -2487,6 +2612,13 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             }
 
             ExprView::AssignLocal { root, value } => {
+                if !self.in_probe
+                    && let Some(slot) = self.body.locals.get(root.index())
+                    && self.type_is_volatile_whole(slot.ty.core)
+                {
+                    self.has_volatile_access = true;
+                }
+                self.check_volatile_whole_expr(value);
                 let res = self.walk_expr(env, value);
                 env.assign_val(root, &res.arith);
                 if self.text_active {
@@ -3104,20 +3236,27 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 let is_self_call = callee_decl == Some(self.body.header.decl);
                 self.walk_expr(env, callee);
                 let mut arg_origins = TextOriginSet::default();
-                let mut arg_exprs = Vec::with_capacity(arguments.len());
+                let mut arg_snaps: SmallVec<[LocalIdx; 8]> =
+                    SmallVec::with_capacity(arguments.len());
                 for arg in arguments.iter() {
                     let o = self.walk_expr(env, arg.value);
                     arg_origins.join(&o.text);
-                    arg_exprs.push(arg.value);
+                    if is_self_call || callee_decl.is_some() {
+                        let snap = self.snapshot_evaluated_arg(env, arg.value, &o);
+                        arg_snaps.push(snap);
+                    }
                 }
                 for e in env_arguments.iter() {
                     self.walk_expr(env, e);
                 }
                 if is_self_call {
-                    self.check_direct_self_call(env, &arg_exprs);
+                    self.check_direct_self_call(env, &arg_snaps);
                 }
                 if let Some(cdecl) = callee_decl {
-                    self.check_callee_preconditions(env, expr, cdecl, &arg_exprs);
+                    self.check_callee_preconditions(env, expr, cdecl, &arg_snaps);
+                }
+                for snap in arg_snaps {
+                    env.forget_snapshot(snap);
                 }
                 self.havoc_address_taken(env);
                 self.havoc_active_handler_locals(env);
@@ -3143,17 +3282,24 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 let is_self_call = callee_decl == Some(self.body.header.decl);
                 self.walk_expr(env, callee);
                 let mut arg_origins = TextOriginSet::default();
-                let mut arg_exprs = Vec::with_capacity(arguments.len());
+                let mut arg_snaps: SmallVec<[LocalIdx; 8]> =
+                    SmallVec::with_capacity(arguments.len());
                 for arg in arguments.iter() {
                     let o = self.walk_expr(env, arg);
                     arg_origins.join(&o.text);
-                    arg_exprs.push(arg);
+                    if is_self_call || callee_decl.is_some() {
+                        let snap = self.snapshot_evaluated_arg(env, arg, &o);
+                        arg_snaps.push(snap);
+                    }
                 }
                 if is_self_call {
-                    self.check_direct_self_call(env, &arg_exprs);
+                    self.check_direct_self_call(env, &arg_snaps);
                 }
                 if let Some(cdecl) = callee_decl {
-                    self.check_callee_preconditions(env, expr, cdecl, &arg_exprs);
+                    self.check_callee_preconditions(env, expr, cdecl, &arg_snaps);
+                }
+                for snap in arg_snaps {
+                    env.forget_snapshot(snap);
                 }
                 self.havoc_address_taken(env);
                 self.havoc_active_handler_locals(env);
@@ -3209,14 +3355,17 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 arguments,
                 ..
             } => {
-                self.walk_expr(env, receiver);
-                let mut arg_exprs: SmallVec<[ExprId; 8]> = SmallVec::new();
-                arg_exprs.push(receiver);
+                let recv_res = self.walk_expr(env, receiver);
+                let mut arg_snaps: SmallVec<[LocalIdx; 8]> = SmallVec::new();
+                arg_snaps.push(self.snapshot_evaluated_arg(env, receiver, &recv_res));
                 for arg in arguments.iter() {
-                    self.walk_expr(env, arg.value);
-                    arg_exprs.push(arg.value);
+                    let o = self.walk_expr(env, arg.value);
+                    arg_snaps.push(self.snapshot_evaluated_arg(env, arg.value, &o));
                 }
-                self.check_callee_preconditions(env, expr, member, &arg_exprs);
+                self.check_callee_preconditions(env, expr, member, &arg_snaps);
+                for snap in arg_snaps {
+                    env.forget_snapshot(snap);
+                }
                 self.havoc_address_taken(env);
                 self.havoc_active_handler_locals(env);
                 WalkResult {
@@ -3328,8 +3477,22 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 }
             }
 
-            ExprView::Discard(e)
-            | ExprView::OptionalPresent(e)
+            ExprView::Discard(e) => {
+                let r = self.walk_expr(env, e);
+                if e.is_some()
+                    && e.index() < self.body.node_count()
+                    && self.provider.needs_drop_type(self.pt, self.body.ty(e).core)
+                {
+                    self.havoc_address_taken(env);
+                    self.havoc_active_handler_locals(env);
+                }
+                WalkResult {
+                    text: r.text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
+            }
+
+            ExprView::OptionalPresent(e)
             | ExprView::ErrorConvert { value: e, .. }
             | ExprView::EffectComputation { body: e, .. }
             | ExprView::FloatNeg(e)
@@ -3531,6 +3694,17 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 let mut handler_def_set = FxHashSet::default();
                 for h in handlers.iter() {
                     for arm in h.arms() {
+                        let mut pat_exprs = Vec::new();
+                        push_pattern_exprs(self.body, arm.pattern, &mut pat_exprs);
+                        for pe in pat_exprs {
+                            scan_expr_locals(
+                                self.body,
+                                pe,
+                                &mut handler_mod_set,
+                                &mut handler_addr_set,
+                                &mut handler_def_set,
+                            );
+                        }
                         if arm.guard.is_some() {
                             scan_expr_locals(
                                 self.body,
@@ -3612,6 +3786,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         if self.text_active {
                             self.text_origins = pre_text.clone();
                         }
+                        self.walk_pattern_exprs(&mut arm_env, arm.pattern);
                         if arm.guard.is_some() {
                             self.walk_expr(&mut arm_env, arm.guard);
                             if expr_is_pure_arith(self.body, arm.guard) {
@@ -3652,18 +3827,64 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             }
 
             ExprView::LetPattern {
+                pattern,
                 value,
                 guard,
                 otherwise,
-                ..
             } => {
                 self.walk_expr(env, value);
+                if matches!(self.body.pat_view(pattern), PatView::Wild)
+                    && value.is_some()
+                    && value.index() < self.body.node_count()
+                    && self
+                        .provider
+                        .needs_drop_type(self.pt, self.body.ty(value).core)
+                {
+                    self.havoc_address_taken(env);
+                    self.havoc_active_handler_locals(env);
+                }
+                let pre_pat_env = env.clone();
+                let irrefutable = pat_is_irrefutable_without_exprs(self.body, pattern);
+                self.walk_pattern_exprs(env, pattern);
+                let mut guard_false_env: Option<ArithEnv> = None;
                 if guard.is_some() {
-                    self.walk_expr(env, guard);
+                    let pure_guard = expr_is_pure_arith(self.body, guard);
+                    let guard_res = self.walk_expr(env, guard);
+                    if !env.is_unreachable() {
+                        let mut gf = env.clone();
+                        if pure_guard {
+                            refine_env_with_expr(self.pt.fcu, self.body, &mut gf, guard, false);
+                            refine_env_with_expr(self.pt.fcu, self.body, env, guard, true);
+                        } else if guard_res.arith.bool_val == Some(true) {
+                            gf.mark_unreachable();
+                        } else if guard_res.arith.bool_val == Some(false) {
+                            env.mark_unreachable();
+                        }
+                        guard_false_env = Some(gf);
+                    }
                 }
                 if otherwise.is_some() {
-                    let mut oth_env = env.clone();
+                    let mut oth_env = if irrefutable {
+                        if let Some(gf) = guard_false_env {
+                            gf
+                        } else if guard.is_some() {
+                            ArithEnv::unreachable_env()
+                        } else {
+                            pre_pat_env
+                        }
+                    } else {
+                        let mut joined = pre_pat_env;
+                        if let Some(gf) = guard_false_env {
+                            joined.join_with(&gf);
+                        } else if !env.is_unreachable() {
+                            joined.join_with(env);
+                        }
+                        joined
+                    };
                     self.walk_expr(&mut oth_env, otherwise);
+                    if !oth_env.is_unreachable() {
+                        env.join_with(&oth_env);
+                    }
                 }
                 WalkResult::empty()
             }
@@ -3789,7 +4010,12 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             | ExprView::QuoteExpr { .. }
             | ExprView::SpliceExpr { .. }
             | ExprView::Unknown(_, _) => WalkResult::empty(),
+        };
+        if self.drop_exprs.contains(&expr) {
+            self.havoc_address_taken(env);
+            self.havoc_active_handler_locals(env);
         }
+        res
     }
 
     fn check_text_return(&mut self, origin: &TextOriginSet, ret_expr: ExprId) {
@@ -3883,6 +4109,22 @@ pub fn verify_flow_and_certify_summary(
             && body.root.index() < body.node_count()
             && type_contains_str(pt.fcu, body.ty(body.root).core));
 
+    let drop_exprs: FxHashSet<ExprId> = affine
+        .cleanup_sites
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.action,
+                crate::codec::CleanupAction::DropUnconditional
+                    | crate::codec::CleanupAction::DropConditional
+                    | crate::codec::CleanupAction::DropPartialField
+                    | crate::codec::CleanupAction::ScopeExitDrop
+                    | crate::codec::CleanupAction::DropOnRoot
+            )
+        })
+        .map(|s| ExprId(s.expr_id))
+        .collect();
+
     let param_count = (body.header.param_count as usize).min(body.locals.len());
     let (mut checker, mut env, body_defined_locals) = FlowBehaviorChecker::for_callable(
         pt,
@@ -3893,6 +4135,7 @@ pub fn verify_flow_and_certify_summary(
         provider,
         oracle,
         &mem.callsite_behaviors,
+        &drop_exprs,
         body.root,
         text_active,
         (0..param_count).map(|i| LocalIdx::new(i as u32)),
@@ -4401,6 +4644,111 @@ pub fn verify_flow_and_certify_summary(
             body.root,
             diag_code::PURE_VIOLATION,
             "`pure fn` cannot perform volatile or synchronization memory access (P4)",
+        );
+    }
+
+    // DR-0015 / explicit `outcomes` & `TraitEffect` soundness: whenever a signature certifies
+    // `NO_SYNC` / `NO_FREE` (empty or read-only explicit `outcomes`, or non-`system()`
+    // `TraitEffect` contract), enforce that the body performs NO volatile accesses, NO
+    // synchronization/atomic operations (`non_delegated_clears_no_sync`), and (for read-only /
+    // empty contracts) NO deallocations (`non_delegated_clears_no_free`).
+    let has_explicit_outcomes = body.contracts.outcomes.is_some();
+    let (
+        sig_declares_empty,
+        has_any_read_guarantee,
+        declared_allows_volatile,
+        declared_allows_sync,
+        declared_allows_free,
+    ) = if let Some(s) = decl_sig {
+        let mut is_empty = false;
+        let mut has_read = false;
+        let mut allows_volatile = false;
+        let mut allows_sync = false;
+        let mut allows_write_or_kill = false;
+        for g in fcu::decl_table::SignatureGuarantee::decode(
+            checker.pt.fcu.pool.extra_slice(s.result_guarantees),
+        ) {
+            match g {
+                fcu::decl_table::SignatureGuarantee::Empty => {
+                    is_empty = true;
+                }
+                fcu::decl_table::SignatureGuarantee::Read(..)
+                | fcu::decl_table::SignatureGuarantee::ReadView(..)
+                | fcu::decl_table::SignatureGuarantee::ReadEnv(_)
+                | fcu::decl_table::SignatureGuarantee::ReadRegion(_) => {
+                    has_read = true;
+                }
+                fcu::decl_table::SignatureGuarantee::System
+                | fcu::decl_table::SignatureGuarantee::TraitEffect(_)
+                | fcu::decl_table::SignatureGuarantee::CallOutcomesParam(..)
+                | fcu::decl_table::SignatureGuarantee::DropOutcomesParam(..) => {
+                    allows_volatile = true;
+                    allows_sync = true;
+                    allows_write_or_kill = true;
+                }
+                fcu::decl_table::SignatureGuarantee::Write(..)
+                | fcu::decl_table::SignatureGuarantee::WriteView(..)
+                | fcu::decl_table::SignatureGuarantee::WriteEnv(_)
+                | fcu::decl_table::SignatureGuarantee::WriteRegion(_)
+                | fcu::decl_table::SignatureGuarantee::Kill(..)
+                | fcu::decl_table::SignatureGuarantee::Connect(..) => {
+                    allows_sync = true;
+                    allows_write_or_kill = true;
+                }
+                _ => {}
+            }
+        }
+        (
+            is_empty,
+            has_read,
+            allows_volatile,
+            allows_sync,
+            allows_write_or_kill,
+        )
+    } else {
+        (false, false, false, false, false)
+    };
+    let sig_certifies_readonly_or_empty = has_explicit_outcomes
+        && (sig_declares_empty || (has_any_read_guarantee && !declared_allows_sync));
+    let forbids_volatile =
+        (has_explicit_outcomes && !declared_allows_volatile) || mem.trait_effect_forbids_sync;
+    let forbids_sync = sig_certifies_readonly_or_empty || mem.trait_effect_forbids_sync;
+    let forbids_free =
+        (sig_certifies_readonly_or_empty && !declared_allows_free) || mem.trait_effect_forbids_free;
+    if ((forbids_volatile && checker.has_volatile_access)
+        || (forbids_sync && (mem.non_delegated_clears_no_sync || affine.drop_clears_no_sync)))
+        && mem.first_error.is_none()
+        && checker.first_error.is_none()
+    {
+        let code = if mem.trait_effect_forbids_sync
+            || body.header.boundary() == Some(body_ir::ContractBoundary::TraitMethod)
+        {
+            diag_code::TRAIT_CONTRACT_VIOLATION
+        } else {
+            diag_code::OUTCOME_FOOTPRINT_EXCEEDED
+        };
+        checker.emit_error(
+            body.root,
+            code,
+            "volatile or synchronization memory access requires `system()` in declared `outcomes`",
+        );
+    }
+    if forbids_free
+        && (mem.non_delegated_clears_no_free || affine.drop_clears_no_free)
+        && mem.first_error.is_none()
+        && checker.first_error.is_none()
+    {
+        let code = if mem.trait_effect_forbids_free
+            || body.header.boundary() == Some(body_ir::ContractBoundary::TraitMethod)
+        {
+            diag_code::TRAIT_CONTRACT_VIOLATION
+        } else {
+            diag_code::OUTCOME_FOOTPRINT_EXCEEDED
+        };
+        checker.emit_error(
+            body.root,
+            code,
+            "memory deallocation exceeds declared read-only/empty `outcomes`",
         );
     }
 

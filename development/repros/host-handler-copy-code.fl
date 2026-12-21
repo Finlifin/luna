@@ -1,16 +1,4 @@
 -- The handler borrows a stable callback slot with an explicit Copy protocol proof.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for fn(*bool) {}
-
-impl Duplicate for *T where T {}
-
 effect inspect(pointer: *bool) -> bool;
 
 fn subject(pointer: *bool) -> #inspect bool {

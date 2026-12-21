@@ -1,8 +1,8 @@
 -- Exact-width construction preserves representations, including NaN payloads.
-typealias Byte = .u8'builtin;
-typealias SignedByte = .i8'builtin;
-typealias Single = .f32'builtin;
-typealias Double = .f64'builtin;
+typealias Byte = u8;
+typealias SignedByte = i8;
+typealias Single = f32;
+typealias Double = f64;
 
 fn signed(value: Byte) -> SignedByte {
     value'bitvec.as(SignedByte)
@@ -14,21 +14,21 @@ fn signed_field(value: Byte) -> SignedByte {
     }
 }
 
-fn single(value: .u32'builtin) -> Single {
+fn single(value: u32) -> Single {
     value'bitvec.as(Single)
 }
 
-fn single_field(value: .u32'builtin) -> Single {
+fn single_field(value: u32) -> Single {
     value'bitvec match {
         0x(field: Single) => field,
     }
 }
 
-fn double(value: .u64'builtin) -> Double {
+fn double(value: u64) -> Double {
     value'bitvec.as(Double)
 }
 
-fn double_field(value: .u64'builtin) -> Double {
+fn double_field(value: u64) -> Double {
     value'bitvec match {
         0x(field: Double) => field,
     }
@@ -41,13 +41,13 @@ fn maximum(value: Byte) -> bool {
     }
 }
 
-fn zero(value: .u32'builtin) -> bool {
+fn zero(value: u32) -> bool {
     value'bitvec match {
         0x(0.0: Single) => true,
         _ => false,
     }
 }
 
-fn roundtrip(value: .u128'builtin) -> .u128'builtin {
-    value'bitvec.as(.i128'builtin)'bitvec.as(.u128'builtin)
+fn roundtrip(value: u128) -> u128 {
+    value'bitvec.as(i128)'bitvec.as(u128)
 }

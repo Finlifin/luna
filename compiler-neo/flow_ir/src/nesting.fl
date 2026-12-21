@@ -1,0 +1,345 @@
+{-
+    `luna_flow_ir.nesting` — PLDI '26 *SSA without Dominance for Higher-Order Programs* `NestingTree`。
+
+    核心不变量（对齐 Leißa & Griebler PLDI '26 `arXiv:2604.09961` 与 Design Spec 02 §6.1）：
+    - 基于自由变量集合 `fv(r)` 构造作用域嵌套树 `NestingTree`，替代传统一阶 CFG 支配树；
+    - 合法性铁律：对任意区域 `r` 中的每个自由变量 `v ∈ fv(r)`，`def_scope(v)` 必为 `nest(r)` 的真祖先
+      （`depth(def_scope(v)) < depth(nest(r))` 且沿 `parent` 链可达）；
+    - `earliest_scope` 在 O(1)/O(k) 内给出任意纯节点集合合法外提的最外层作用域，支持高阶闭包与 OSDC 续体；
+    - 同步提供 Lisp 风格 S-expression `NestingTreeDisplay`。
+-}
+use builtin.fmt.{ByteWriter, Display}
+use errors.FlowErr;
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowRegionId, FlowValId, NestNodeId}
+use luna_base.ExtraSlice;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct NestNodeRow {
+    pub parent: ?NestNodeId,
+    pub depth: u16,
+    pub region: FlowRegionId,
+    pub binders: ExtraSlice,
+    pub free_vars: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for NestNodeRow;
+
+unsafe impl Send for NestNodeRow {}
+
+unsafe impl Sync for NestNodeRow {}
+
+pub struct NestingTree
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: SoaVec<NestNodeRow, .A = A, .allocator = allocator>,
+    extra: Vec<u32, .A = A, .allocator = allocator>,
+    region_to_nest: Vec<?NestNodeId, .A = A, .allocator = allocator>,
+}
+
+fn contains_u32(slice: Slice<u32>, needle: u32) -> bool {
+    for i in 0usize..slice.len() {
+        return true while slice[i].* == needle;
+    }
+    false
+}
+
+fn push_unique_sorted(buf: *Vec<u32, .A = A, .allocator = alloc>, val: u32) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return while contains_u32(buf.as_slice(), val);
+    buf.try_push(val)!;
+
+    -- 插入排序维持升序，保证跨运行确定性
+    var idx = buf.len() - 1usize;
+    while idx > 0usize {
+        let prev = buf.get(idx - 1usize).unwrap();
+        break while prev <= val;
+        buf.set(idx, prev);
+        buf.set(idx - 1usize, val);
+        idx -= 1usize;
+    }
+}
+
+impl NestingTree<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
+
+    pub spec fn extra_view(*self) -> MemoryView = self.extra.buffer();
+
+    pub fn node_count(*self) -> usize = self.nodes.len();
+
+    pub fn nest_for_region(*self, r: FlowRegionId) -> ?NestNodeId {
+        self.region_to_nest.get(r.index()).unwrap_or(null)
+    }
+
+    pub fn row(*self, id: NestNodeId) -> ?NestNodeRow {
+        let idx = id.index();
+        return null while idx >= self.nodes.len();
+        NestNodeRow {
+            parent: self.nodes.col_get(.parent, idx)?,
+            depth: self.nodes.col_get(.depth, idx)?,
+            region: self.nodes.col_get(.region, idx)?,
+            binders: self.nodes.col_get(.binders, idx)?,
+            free_vars: self.nodes.col_get(.free_vars, idx)?,
+        }
+    }
+
+    pub fn depth_of(*self, id: NestNodeId) -> ?u16 = self.nodes.col_get(.depth, id.index());
+
+    pub fn parent_of(*self, id: NestNodeId) -> ?NestNodeId {
+        self.nodes.col_get(.parent, id.index()).unwrap_or(null)
+    }
+
+    pub fn free_var_at(*self, id: NestNodeId, i: usize) -> ?FlowValId {
+        let r = self.row(id)?;
+        return null while i >= r.free_vars.len_usize();
+        FlowValId.new(self.extra.get(r.free_vars.start_usize() + i)?)
+    }
+
+    pub fn free_var_count(*self, id: NestNodeId) -> usize {
+        let r? = self.row(id) else { return 0usize; }
+        r.free_vars.len_usize()
+    }
+
+    pub fn is_ancestor(*self, anc: NestNodeId, desc: NestNodeId) -> bool {
+        let anc_depth? = self.depth_of(anc) else { return false; }
+        var cur: ?NestNodeId = desc;
+        var hops: usize = 0usize;
+        while cur is c? do {
+            return true while c.raw_u32() == anc.raw_u32();
+            let cd? = self.depth_of(c) else { return false; }
+            return false while cd <= anc_depth;
+            cur = self.parent_of(c);
+            hops += 1usize;
+            return false while hops > self.nodes.len();
+        }
+        false
+    }
+
+    -- 查找某自由变量在 NestingTree 中的定义作用域（包含其 binder 的最内节点）
+    pub fn def_scope_of(*self, val: FlowValId) -> ?NestNodeId {
+        let raw = val.raw_u32();
+        for i in 0usize..self.nodes.len() {
+            let nid = NestNodeId.from_index(i)?;
+            let r = self.row(nid)?;
+            for j in 0usize..r.binders.len_usize() {
+                if self.extra.get(r.binders.start_usize() + j) is w? do {
+                    return nid while w == raw;
+                }
+            }
+        }
+        null
+    }
+
+    -- PLDI '26 earliest_scope: 返回包含所有给定依赖变量的最深必需作用域（合法外提上界）
+    pub fn earliest_scope(*self, deps: Slice<FlowValId>) -> ?NestNodeId {
+        var deepest: ?NestNodeId = null;
+        var best_depth: u16 = 0u16;
+        for i in 0usize..deps.len() {
+            if self.def_scope_of(deps[i].*) is def_n? do {
+                let d = self.depth_of(def_n).unwrap_or(0u16);
+                if deepest.is_none() or d > best_depth {
+                    deepest = def_n;
+                    best_depth = d;
+                }
+            }
+        }
+        if deepest.is_some() {
+            deepest
+        } else if self.nodes.len() > 0usize {
+            NestNodeId.from_index(0usize)
+        } else {
+            null
+        }
+    }
+
+    -- 验证全部自由变量的真祖先不变量（SSA without Dominance）
+    pub fn verify_invariants(*self) -> !FlowErr void {
+        for i in 0usize..self.nodes.len() {
+            let nid = NestNodeId.from_index(i).ok_or(FlowErr.NestingInvariantViolation)!;
+            let r? = self.row(nid) else { return error FlowErr.NestingInvariantViolation; }
+            for j in 0usize..r.free_vars.len_usize() {
+                let w? = self.extra.get(r.free_vars.start_usize() + j) else {
+                    return error FlowErr.NestingInvariantViolation;
+                }
+                let fv? = FlowValId.new(w) else { return error FlowErr.NestingInvariantViolation; }
+                if self.def_scope_of(fv) is def_n? do {
+                    let ok = def_n.raw_u32() != nid.raw_u32() and self.is_ancestor(def_n, nid);
+                    return error FlowErr.NestingInvariantViolation while not ok;
+                }
+            }
+        }
+    }
+}
+
+pub fn try_build_nesting_tree(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> !AllocErr NestingTree<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n_reg = graph.region_count();
+    var nodes = SoaVec<NestNodeRow, .A = A, .allocator = alloc>.new();
+    var extra = Vec<u32, .A = A, .allocator = alloc>.new();
+    var reg_map = Vec<?NestNodeId, .A = A, .allocator = alloc>.try_with_capacity(n_reg)!;
+    for _ in 0usize..n_reg {
+        reg_map.try_push(null)!;
+    }
+
+    -- 1. Pass 1: 收集每个区域的 binders（区域形参 + 区域内所有存活节点输出值）与外部自由变量
+    for r in 0usize..n_reg {
+        let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+        let rrow = graph.region_row(rid).unwrap();
+
+        -- 收集本作用域引入的 binders（区域参数 + 区域内节点输出）
+        var binders_buf = Vec<u32, .A = A, .allocator = alloc>.new();
+        for j in 0usize..rrow.args.len_usize() {
+            if graph.extra_word(rrow.args.start_usize() + j) is w? do {
+                push_unique_sorted(binders_buf.ref, w)!;
+            }
+        }
+        for j in 0usize..rrow.nodes.len_usize() {
+            if graph.extra_word(rrow.nodes.start_usize() + j) is nw? do {
+                if FlowNodeId.new(nw) is nid? do {
+                    if graph.flags_of(nid) is fl? do {
+                        continue while fl.is_dead;
+                    }
+                    if FlowValId.out_at(nid.raw_u32()) is out_v? do {
+                        push_unique_sorted(binders_buf.ref, out_v.raw_u32())!;
+                    }
+                }
+            }
+        }
+        let b_start = extra.len();
+        for j in 0usize..binders_buf.len() {
+            extra.try_push(binders_buf[j].*)!;
+        }
+        let binders_slice =
+            ExtraSlice.new(b_start.as(u32), binders_buf.len().as(u32)).ok_or(AllocErr.InvalidLayout)!;
+
+        -- 收集本区域内所有指令引用的外部自由变量（不在 binders_buf 内）
+        var fv_buf = Vec<u32, .A = A, .allocator = alloc>.new();
+        for j in 0usize..rrow.nodes.len_usize() {
+            if graph.extra_word(rrow.nodes.start_usize() + j) is nw? do {
+                if FlowNodeId.new(nw) is nid? do {
+                    if graph.flags_of(nid) is fl? do {
+                        continue while fl.is_dead;
+                    }
+                    if graph.decode_packet(nid) is pkt? do {
+                        for k in 0usize..pkt.val_in.len_usize() {
+                            if graph.packet_val_in(pkt, k) is vid? do {
+                                let vr = vid.raw_u32();
+                                if not contains_u32(binders_buf.as_slice(), vr) {
+                                    push_unique_sorted(fv_buf.ref, vr)!;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let fv_start = extra.len();
+        for j in 0usize..fv_buf.len() {
+            extra.try_push(fv_buf[j].*)!;
+        }
+        let fv_slice =
+            ExtraSlice.new(fv_start.as(u32), fv_buf.len().as(u32)).ok_or(AllocErr.InvalidLayout)!;
+
+        let nest_id = NestNodeId.from_index(nodes.len()).ok_or(AllocErr.InvalidLayout)!;
+        nodes
+            .try_push(
+                NestNodeRow {
+                    parent: null,
+                    depth: 0u16,
+                    region: rid,
+                    binders: binders_slice,
+                    free_vars: fv_slice,
+                },
+            )!;
+        reg_map.set(r, nest_id);
+    }
+
+    -- 2. Pass 2: 回填词法父指针与真实深度（不假设 parent.index() < child.index()！）
+    for r in 0usize..n_reg {
+        let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+        let rrow = graph.region_row(rid).unwrap();
+        let parent_nest = if rrow.parent is pr? do { reg_map.get(pr.index()).unwrap_or(null) } else { null }
+        std.panic.assert(nodes.col_set(.parent, r, parent_nest));
+    }
+    for r in 0usize..n_reg {
+        var depth: u16 = 0u16;
+        var cur = nodes.col_get(.parent, r).unwrap_or(null);
+        var hops: usize = 0usize;
+        while cur is pn? do {
+            depth = depth.saturating_add(1u16);
+            hops += 1usize;
+            break while hops >= n_reg;
+            cur = nodes.col_get(.parent, pn.index()).unwrap_or(null);
+        }
+        std.panic.assert(nodes.col_set(.depth, r, depth));
+    }
+
+    NestingTree<.A = A, .allocator = alloc> { nodes: nodes, extra: extra, region_to_nest: reg_map }
+}
+
+pub fn build_nesting_tree(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> !DecideAllocErr(alloc) NestingTree<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    deliver_alloc<alloc>(try_build_nesting_tree(graph))
+}
+
+pub struct NestingTreeDisplay {
+    pub tree: *NestingTree,
+}
+
+impl Display for NestingTreeDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let t = self.tree.*;
+        let head = std.fmt.format("(nesting-tree (nodes {})", t.node_count());
+        output.write_str(head.as_str())!;
+        for i in 0usize..t.node_count() {
+            let nid = NestNodeId.from_index(i).unwrap();
+            let row = t.row(nid).unwrap();
+            let p_str = if row.parent is p? do {
+                std.fmt.format("n{}", p.index())
+            } else {
+                String.from_str("none")
+            }
+            let line =
+                std
+                    .fmt
+                    .format(
+                        "\n  (nest n{} (region r{}) (parent {}) (depth {}) (binders {}) (fv {}))",
+                        i,
+                        row.region.index(),
+                        p_str.as_str(),
+                        row.depth,
+                        row.binders.len_usize(),
+                        row.free_vars.len_usize(),
+                    );
+            output.write_str(line.as_str())!;
+        }
+        output.write_str(")")
+    }
+}

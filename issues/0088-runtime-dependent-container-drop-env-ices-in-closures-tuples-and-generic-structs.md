@@ -1,7 +1,7 @@
 # Issue 0088: Runtime-Dependent Allocator Containers Fail in Closures (`missing drop environment for hole 0`), Tuples (`unresolved-hole`), and Generic Structs/Enums (False `E2202`)
 
 - **Severity**: High (Blocks Core Runtime-Dependent Allocator Composability in Closures, Tuples, and Generic Aggregates)
-- **Status**: Open (verified on `sound/fixes@5992ce01` / `luna-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@5992ce01` / `luna-s1-w12`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs` (`L4399–4410`: `"missing drop environment for hole 0"`)
   - `compiler/fcu_iir/src/lower.rs` & `verify.rs` (`L520–530`: `(iir-error unresolved-hole "callee[2].type_arg" (index 0) (sort runtime))`)

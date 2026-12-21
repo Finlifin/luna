@@ -1,0 +1,434 @@
+{-
+    `luna_target_x86_64.isel_mulhi` — Track-2 x86-64 sign/zero-extension fusion
+    and 32/64-bit `mulhi` magic-multiplier tile selection.
+
+    Optimizations preserved:
+    - `(x << 32) >>s (32 + s)` -> `movsxd_rr` (+ optional `sar s`) with constant
+      folding and redundant-extension elision via `node_is_sext32`.
+    - `(x << 32) >>u (32 + s)` / `x & 0xFFFF_FFFF` -> `mov_rr32` (+ optional `shr s`)
+      with constant folding and redundant-extension elision via `node_is_zext32`.
+    - `int_mulhi_u32` / `int_mulhi_s32`: full constant folding, direct 3-operand
+      `imul_rri32` for signed/low-bit constants, high-bit `u32` constant reuse
+      without redundant `mov_rr32`, and already-extended input elision.
+    - `int_mulhi_u` / `int_mulhi_s`: fixed `rax`/`rdx` `mul`/`imul` lowering.
+-}
+use errors.X86CodegenErr;
+use isel.X86MachOp;
+use isel_state.IselState;
+use luna_flow_ir.{FlowIntBinOp, FlowValId}
+use luna_mach_ir.{MachInstFlags, MachInstId, MachOperand, PReg, RegClass, VReg}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:mulhi IselState<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_lower_shl32_right_shift_fusion(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        bin_op: FlowIntBinOp,
+        lhs_v: FlowValId,
+        rhs_v: FlowValId,
+        dst: VReg,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] bool {
+        let sh_u64? = self.node_const_u64_of(rhs_v) else { return false; }
+        return false while sh_u64 < 32u64 or sh_u64 >= 64u64;
+        let orig_v? = self.shl32_src_of(lhs_v) else { return false; }
+        let exact32 = sh_u64 == 32u64;
+        let single_fused = not lhs_v.is_region_arg() and self.is_shl32_only_fused(lhs_v.slot_index());
+        return false while not exact32 and not single_fused;
+
+        let is_signed = bin_op == .bit_sar;
+        let rem_sh = (sh_u64 - 32u64).as(u32);
+        if self.node_const_u64_of(orig_v) is oc? do {
+            let folded = if is_signed {
+                let sx = oc'bitvec[0..32].as(i32).as(i64);
+                sx.wrapping_shr(rem_sh)'bitvec.as(u64)
+            } else {
+                let zx = builtin.math.bit_and(oc, 0xFFFF_FFFFu64);
+                zx.wrapping_shr(rem_sh)
+            }
+            self.try_emit_load_imm64_into(insts, dst, folded)!;
+            self.try_record_node_const_val(out_slot, folded)!;
+            return true;
+        }
+        let orig_r = self.try_get_val_vreg(orig_v, RegClass.gpr64)!;
+        let already_ext = if is_signed { self.is_sext32_val(orig_v) } else { self.is_zext32_val(orig_v) }
+        var cached_ext: ?VReg = null;
+        if already_ext {
+            cached_ext = orig_r;
+        } else if is_signed {
+            cached_ext = self.lookup_block_sext32(orig_v);
+        } else {
+            cached_ext = self.lookup_block_zext32(orig_v);
+        }
+        let ext_op = if is_signed { X86MachOp.movsxd_rr } else { X86MachOp.mov_rr32 }
+        if exact32 {
+            if cached_ext is reused_r? do {
+                var cf = MachInstFlags.empty();
+                cf.is_copy = true;
+                let cid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rr64.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(reused_r, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = cf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(cid)!;
+            } else {
+                let eid = self
+                    .func
+                    .try_push_inst(
+                        ext_op.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(orig_r, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(eid)!;
+                if is_signed {
+                    self.try_record_block_sext32(orig_v, dst)!;
+                } else {
+                    self.try_record_block_zext32(orig_v, dst)!;
+                }
+            }
+        } else if not is_signed {
+            -- Unsigned `(x << 32) >>u (32 + rem_sh)` (`rem_sh in 1..31`):
+            -- single 32-bit `shr r32, rem_sh` clears bits 32..63 implicitly (zero `mov_rr32`!).
+            let sh_in = self.try_copy_gpr(insts, orig_r)!;
+            var sf = MachInstFlags.empty();
+            sf.is_two_addr = true;
+            sf.defs_flags = true;
+            let sid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.shr_ri8_w32.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                        MachOperand.imm_i32(rem_sh.as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = sf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(sid)!;
+        } else {
+            let ext_base = self.try_get_or_emit_ext32(insts, orig_v, orig_r, true)!;
+            let ext_v = self.try_copy_gpr(insts, ext_base)!;
+            let sh_op = X86MachOp.sar_ri8;
+            var sf = MachInstFlags.empty();
+            sf.is_two_addr = true;
+            sf.defs_flags = true;
+            let sid = self
+                .func
+                .try_push_inst(
+                    sh_op.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(ext_v, RegClass.gpr64, 0u8),
+                        MachOperand.imm_i32(rem_sh.as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = sf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(sid)!;
+        }
+        if is_signed {
+            self.node_is_sext32.set(out_slot, true);
+        } else {
+            self.node_is_zext32.set(out_slot, true);
+            if rem_sh >= 1u32 {
+                self.node_is_sext32.set(out_slot, true);
+            }
+        }
+        true
+    }
+
+    fn try_lower_mask32_fusion(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        lhs_v: FlowValId,
+        rhs_v: FlowValId,
+        dst: VReg,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] bool {
+        let l_u64 = self.node_const_u64_of(lhs_v);
+        let r_u64 = self.node_const_u64_of(rhs_v);
+        return false while r_u64 != 0xFFFF_FFFFu64 and l_u64 != 0xFFFF_FFFFu64;
+        let other_v = if r_u64 == 0xFFFF_FFFFu64 { lhs_v } else { rhs_v }
+        if self.node_const_u64_of(other_v) is oc? do {
+            let folded = builtin.math.bit_and(oc, 0xFFFF_FFFFu64);
+            self.try_emit_load_imm64_into(insts, dst, folded)!;
+            self.try_record_node_const_val(out_slot, folded)!;
+            return true;
+        }
+        let other_r = self.try_get_val_vreg(other_v, RegClass.gpr64)!;
+        var reused_z: ?VReg = null;
+        if self.is_zext32_val(other_v) {
+            reused_z = other_r;
+        } else {
+            reused_z = self.lookup_block_zext32(other_v);
+        }
+        if reused_z is rz? do {
+            var cf = MachInstFlags.empty();
+            cf.is_copy = true;
+            let cid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rr64.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(rz, RegClass.gpr64)]
+                        .as_slice(),
+                    .flags = cf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(cid)!;
+        } else {
+            let mid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rr32.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(other_r, RegClass.gpr64)]
+                        .as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(mid)!;
+            self.try_record_block_zext32(other_v, dst)!;
+        }
+        self.node_is_zext32.set(out_slot, true);
+        true
+    }
+
+    fn try_lower_mulhi32(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        bin_op: FlowIntBinOp,
+        lhs_v: FlowValId,
+        rhs_v: FlowValId,
+        dst: VReg,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let is_signed = bin_op == .int_mulhi_s32;
+        let sh_op = if is_signed { X86MachOp.sar_ri8 } else { X86MachOp.shr_ri8 }
+        let lc_opt = self.node_const_u64_of(lhs_v);
+        let rc_opt = self.node_const_u64_of(rhs_v);
+        if lc_opt is lc? and rc_opt is rc? do {
+            let folded = if is_signed {
+                let ax = lc'bitvec[0..32].as(i32).as(i64);
+                let bx = rc'bitvec[0..32].as(i32).as(i64);
+                ax.wrapping_mul(bx).wrapping_shr(32u32)'bitvec.as(u64)
+            } else {
+                let ax = builtin.math.bit_and(lc, 0xFFFF_FFFFu64);
+                let bx = builtin.math.bit_and(rc, 0xFFFF_FFFFu64);
+                ax.wrapping_mul(bx).wrapping_shr(32u32)
+            }
+            self.try_emit_load_imm64_into(insts, dst, folded)!;
+            self.try_record_node_const_val(out_slot, folded)!;
+            return;
+        }
+        if rc_opt.is_some() or lc_opt.is_some() {
+            let (
+                var_v,
+                const_v,
+                c_u64,
+            ) = if rc_opt is rc? do { (lhs_v, rhs_v, rc) } else { (rhs_v, lhs_v, lc_opt.unwrap()) }
+            let var_r = self.try_get_val_vreg(var_v, RegClass.gpr64)!;
+            let m_u32 = builtin.math.bit_and(c_u64, 0xFFFF_FFFFu64);
+            let prod = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+
+            -- `s32` magic multiplier ALWAYS fits in signed `i32` (`imul_rri32`);
+            -- `u32` fits in `imul_rri32` iff bit 31 is 0 (`<= 0x7FFF_FFFF`).
+            if is_signed or m_u32 <= 0x7FFF_FFFFu64 {
+                let a_ext = self.try_get_or_emit_ext32(insts, var_v, var_r, is_signed)!;
+                let m_i32 = c_u64'bitvec[0..32].as(i32);
+                var mf = MachInstFlags.empty();
+                mf.defs_flags = true;
+                let id_mul = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.imul_rri32.code(),
+                        [
+                            MachOperand.def_reg(prod, RegClass.gpr64),
+                            MachOperand.use_reg(a_ext, RegClass.gpr64),
+                            MachOperand.imm_i32(m_i32),
+                        ]
+                            .as_slice(),
+                        .flags = mf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id_mul)!;
+            } else {
+                -- `u32` constant with bit 31 set (`>= 0x8000_0000`): reuse already-zext32
+                -- hoisted `const_v` (5B `mov_ri32`) with ZERO `mov_rr32` on the constant!
+                let a_base = self.try_get_or_emit_ext32(insts, var_v, var_r, false)!;
+                let a_ext = self.try_copy_gpr(insts, a_base)!;
+                let b_ext = if c_u64 == m_u32 {
+                    self.try_get_val_vreg(const_v, RegClass.gpr64)!
+                } else {
+                    self.try_emit_load_imm64(insts, m_u32)!
+                }
+                var mf = MachInstFlags.empty();
+                mf.is_two_addr = true;
+                mf.is_commutable = true;
+                mf.defs_flags = true;
+                let id_mul = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.imul_rr64.code(),
+                        [
+                            MachOperand.def_reg(prod, RegClass.gpr64),
+                            MachOperand.tied_use(a_ext, RegClass.gpr64, 0u8),
+                            MachOperand.use_reg(b_ext, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = mf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id_mul)!;
+            }
+            var sf = MachInstFlags.empty();
+            sf.is_two_addr = true;
+            sf.defs_flags = true;
+            let id_sh = self
+                .func
+                .try_push_inst(
+                    sh_op.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(prod, RegClass.gpr64, 0u8),
+                        MachOperand.imm_i32(32i32),
+                    ]
+                        .as_slice(),
+                    .flags = sf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id_sh)!;
+            if is_signed {
+                self.node_is_sext32.set(out_slot, true);
+            } else {
+                self.node_is_zext32.set(out_slot, true);
+            }
+            return;
+        }
+        let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+        let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+        let a_base = self.try_get_or_emit_ext32(insts, lhs_v, l_r, is_signed)!;
+        let a_ext = self.try_copy_gpr(insts, a_base)!;
+        let b_ext = self.try_get_or_emit_ext32(insts, rhs_v, r_r, is_signed)!;
+        let prod = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var mf = MachInstFlags.empty();
+        mf.is_two_addr = true;
+        mf.is_commutable = true;
+        mf.defs_flags = true;
+        let id2 = self
+            .func
+            .try_push_inst(
+                X86MachOp.imul_rr64.code(),
+                [
+                    MachOperand.def_reg(prod, RegClass.gpr64),
+                    MachOperand.tied_use(a_ext, RegClass.gpr64, 0u8),
+                    MachOperand.use_reg(b_ext, RegClass.gpr64),
+                ]
+                    .as_slice(),
+                .flags = mf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var sf = MachInstFlags.empty();
+        sf.is_two_addr = true;
+        sf.defs_flags = true;
+        let id3 = self
+            .func
+            .try_push_inst(
+                sh_op.code(),
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.tied_use(prod, RegClass.gpr64, 0u8),
+                    MachOperand.imm_i32(32i32),
+                ]
+                    .as_slice(),
+                .flags = sf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id2)!;
+        insts.try_push(id3)!;
+        if is_signed {
+            self.node_is_sext32.set(out_slot, true);
+        } else {
+            self.node_is_zext32.set(out_slot, true);
+        }
+    }
+
+    fn try_lower_mulhi64(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        bin_op: FlowIntBinOp,
+        l_r: VReg,
+        r_r: VReg,
+        dst: VReg,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let a_copy = self.try_copy_gpr(insts, l_r)!;
+        let b_copy = self.try_copy_gpr(insts, r_r)!;
+        let hi_tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let mop = if bin_op == .int_mulhi_u { X86MachOp.mulhi_u64 } else { X86MachOp.mulhi_s64 }
+        var mf = MachInstFlags.empty();
+        mf.defs_flags = true;
+        let mid = self
+            .func
+            .try_push_inst(
+                mop.code(),
+                [
+                    MachOperand.fixed_def_reg(hi_tmp, RegClass.gpr64, PReg.gp(2u8).unwrap()),
+                    MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, PReg.gp(0u8).unwrap()),
+                    MachOperand.use_reg(b_copy, RegClass.gpr64),
+                    MachOperand.clobber(PReg.gp(0u8).unwrap(), RegClass.gpr64),
+                ]
+                    .as_slice(),
+                .flags = mf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var cf = MachInstFlags.empty();
+        cf.is_copy = true;
+        let cid = self
+            .func
+            .try_push_inst(
+                X86MachOp.mov_rr64.code(),
+                [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(hi_tmp, RegClass.gpr64)]
+                    .as_slice(),
+                .flags = cf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(mid)!;
+        insts.try_push(cid)!;
+    }
+}

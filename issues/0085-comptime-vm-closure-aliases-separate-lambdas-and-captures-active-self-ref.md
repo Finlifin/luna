@@ -1,7 +1,7 @@
 # Issue 0085: `comptime_vm` Aliases Separate Lambdas' Capture Cells via `(frame_idx, local)` and Silently Snapshots Active `self` Value-Refs
 
 - **Severity**: High (Comptime Semantics Violation & Silent Miscompilation of Comptime Constants)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/vm.rs` (`ExprView::Closure`, `L2105–2143`)
   - `compiler/comptime_vm/src/vm_tier1.rs` (`L1445–1475`)

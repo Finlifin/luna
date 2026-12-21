@@ -5,9 +5,9 @@ use std.prelude.*;
 use val.ComptimeVal;
 
 test slot_cow_and_budget {
-    var pool = SemanticPool<>.new();
-    var arena = ComptimeArena<>.new();
-    var slots = ComptimeSlots<>.new();
+    var pool = SemanticPool.new();
+    var arena = ComptimeArena.new();
+    var slots = ComptimeSlots.new();
     let words = [TermId.ty_any.raw_u32(), u32.MAX, 1u32, TermId.val_true.raw_u32()];
     let original = pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice());
     let value = arena.thaw_from_term(pool.ref, original, TermId.ty_any).unwrap();
@@ -32,13 +32,13 @@ test slot_cow_and_budget {
         );
     arena.reset();
     std.panic.assert_eq(arena.live_bytes, 0usize);
-    var tiny = ComptimeArena<>.new(.limit = 0usize);
+    var tiny = ComptimeArena.new(.limit = 0usize);
     std.panic.assert(tiny.float64(1u64) matches error ComptimeErr.ArenaBudgetExhausted);
 }
 
 test numeric_roundtrip {
-    var pool = SemanticPool<>.new();
-    var arena = ComptimeArena<>.new();
+    var pool = SemanticPool.new();
+    var arena = ComptimeArena.new();
     let numbers = [i64.MIN, -2147483649i64, -1i64, 42i64, i64.MAX];
     for i in 0usize..5usize {
         let value = arena.signed(numbers[i].*, TermId.ty_i64).unwrap();
@@ -52,8 +52,8 @@ test numeric_roundtrip {
 }
 
 test boundary_rejects_nested_handles_before_any_child_is_interned {
-    var pool = SemanticPool<>.new();
-    var arena = ComptimeArena<>.new();
+    var pool = SemanticPool.new();
+    var arena = ComptimeArena.new();
     let data = [1u32, 0u32, 2u32, 0u32];
     let handle = pool.intern(RawTermTag.val_store_handle, 1u32, data.as_slice());
     let packet = [TermId.ty_any.raw_u32(), u32.MAX, 1u32, handle.raw_u32()];
@@ -87,7 +87,7 @@ test boundary_rejects_nested_handles_before_any_child_is_interned {
 }
 
 test reborrow_releases_only_the_forwarding_slot {
-    var slots = ComptimeSlots<>.new();
+    var slots = ComptimeSlots.new();
     let _ = slots.push(ComptimeVal.FALSE, TermId.ty_bool, 0u16).unwrap();
     let first = slots.borrow(0usize).unwrap();
     let _ = slots.push(first, TermId.ty_bool, 1u16).unwrap();

@@ -442,7 +442,11 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
                     .cold_meta
                     .decl_path(st)
                     .unwrap_or_else(|| format!("decl_{}", st.0));
-                owned_statics.push(sk);
+                owned_statics.push(format!(
+                    "{sk}:mut={}:vol={}",
+                    u8::from(fcu.decls.is_mutable_static(st)),
+                    u8::from(fcu.decls.is_static_volatile(st)),
+                ));
             }
             for vt in &u.vtables {
                 let ik = fcu

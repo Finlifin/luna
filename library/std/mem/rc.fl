@@ -3,10 +3,83 @@
     Uses Flurry's runtime-dependent allocator paradigm (`DefaultAllocator`
     carries zero storage overhead; custom allocators are tracked by identity).
 -}
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.mem.drop as retire_value;
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.mem.{TypeMarker, drop as retire_value, make_type_marker}
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
 use mem.layout.Layout;
+
+{-
+    Read-only borrowed view into the payload of an `Rc<T>`.
+
+    Because Flurry `*T` permits mutation, `RcRef<T>` intentionally withholds
+    direct `*T` access in safe code and exposes only read-only value operations
+    (`get`, `clone_value`, `Eq`, `Debug`, `Display`). Escaping to a raw `*T`
+    requires `unsafe { view.as_ptr() }` with caller-verified aliasing discipline.
+-}
+pub struct RcRef where T {
+    raw_addr: usize,
+    marker: TypeMarker<T>,
+}
+
+impl AsCell for RcRef<T> where T {
+    spec fn as_cell(self) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr)
+    }
+}
+
+impl Clone for RcRef<T> where T {
+    spec fn clone_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn clone(*self) -> Self {
+        RcRef<T> { raw_addr: self.raw_addr.*, marker: make_type_marker<T>() }
+    }
+}
+
+impl Copy for RcRef<T> where T {}
+
+impl RcRef<T> where T {
+    pub pure fn as_addr(self) -> usize = self.raw_addr;
+
+    pub unsafe fn as_ptr(self) -> &self *T {
+        builtin.mem.raw_ptr(T, self.raw_addr)
+    }
+}
+
+impl RcRef<T> where T :- Copy {
+    pub fn get(self) -> T {
+        unsafe { builtin.mem.raw_ptr(T, self.raw_addr).* }
+    }
+}
+
+impl RcRef<T> where T :- Clone {
+    pub fn clone_value(self) -> T {
+        T.as(Clone).clone(unsafe { builtin.mem.raw_ptr(T, self.raw_addr) })
+    }
+}
+
+impl Eq for RcRef<T> where T :- Eq {
+    fn eq(*self, other: *Self) -> bool {
+        let lhs = unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
+        let rhs = unsafe { builtin.mem.raw_ptr(T, other.raw_addr.*) }
+        lhs.as(Eq).eq(rhs)
+    }
+}
+
+impl Debug for RcRef<T> where T :- Debug {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let inner = unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
+        inner.as(Debug).write_debug(output)
+    }
+}
+
+impl Display for RcRef<T> where T :- Display {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let inner = unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
+        inner.as(Display).fmt(output, .format = format)
+    }
+}
 
 struct RcBox where T {
     strong: usize,
@@ -60,7 +133,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn clone(*self) -> Self {
+    fn clone(*self) -> Self
+    where
+        outcomes verification.read(self) and verification.read(.heap) and verification.write(.heap) and kill(self.pointee()) and system(),
+    {
         let addr = self.raw_addr.*;
         if addr != 0usize {
             let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, addr) }
@@ -107,13 +183,56 @@ where
         box_ptr.strong.*
     }
 
-    pub fn as_ptr(*self) -> &self.pointee() *T {
+    {-
+        Returns a safe read-only view `RcRef<T>` bound to this `Rc`'s
+        allocation. Never exposes a writable `*T` in safe code.
+    -}
+    pub fn as_ref(*self) -> &self.pointee() RcRef<T> {
         let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) }
+        RcRef<T> { raw_addr: unsafe { builtin.mem.ptr_addr(box_ptr.value) }, marker: make_type_marker<T>() }
+    }
+
+    {- Runs `f` with a safe read-only `RcRef<T>` view into the shared value. -}
+    pub fn with_view(*self, f: %c fn(RcRef<T>) -> R) -> &self.pointee() R where R, c: Type.vars.Closure {
+        f(Self.as_ref(self))
+    }
+
+    pub fn as_const_addr(*self) -> usize {
+        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) }
+        unsafe { builtin.mem.ptr_addr(box_ptr.value) }
+    }
+
+    {-
+        Returns a mutable `*T` pointer if and only if this `Rc` is uniquely
+        owned (`strong_count() == 1`); otherwise returns `null`. Invalidated by
+        `Rc.clone` via `kill(self.pointee())`.
+    -}
+    pub fn get_mut(*self) -> &self.pointee() ?*T {
+        let addr = self.raw_addr.*;
+        if addr == 0usize {
+            return null;
+        }
+        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, addr) }
+        if box_ptr.strong.* != 1usize {
+            return null;
+        }
         box_ptr.value
     }
 
-    pub fn with_ref(*self, f: %c fn(*T) -> R) -> &self.pointee() R where R, c: Type.vars.Closure {
-        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) }
+    {-
+        Returns a raw `*T` pointer to the shared `Rc` payload.
+
+        Safety: Flurry `*T` permits writes. Because an `Rc<T>` may have aliases,
+        callers must ensure either strictly read-only use or exclusive
+        ownership (`strong_count() == 1`) with no live views from sibling clones.
+    -}
+    pub unsafe fn as_ptr(*self) -> &self.pointee() *T {
+        let box_ptr = builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*);
+        box_ptr.value
+    }
+
+    pub unsafe fn with_ref(*self, f: %c fn(*T) -> R) -> R where R, c: Type.vars.Closure {
+        let box_ptr = builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*);
         f(box_ptr.value)
     }
 
@@ -154,6 +273,19 @@ where
     }
 }
 
+impl Rc<T, .A = A, .allocator = alloc>
+where
+    T :- Clone,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn clone_inner(*self) -> T {
+        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) }
+        T.as(Clone).clone(box_ptr.value)
+    }
+}
+
 impl Debug for Rc<T, .A = A, .allocator = alloc>
 where
     T :- Debug,
@@ -162,6 +294,6 @@ where
     quote alloc: lift *A,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as_ptr().as(Debug).write_debug(output)
+        unsafe { self.as_ptr() }.as(Debug).write_debug(output)
     }
 }

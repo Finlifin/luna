@@ -1,7 +1,7 @@
 # Issue 0334: CMTT Code-Producing `comptime fn` Silently Swallows All `ComptimeVm` Failures (`asserts(false)`, `1 / 0`) Whenever a Syntactic Trailing Quote Exists
 
 - **Severity**: Sev-0 (Complete compile-time safety/contract bypass — `asserts(false)`, bounds checks, and `1 / 0` traps inside CMTT code generators are silently ignored, splicing guarded/invalid runtime code with `exit 0`!)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/cmtt_elab.rs:910-994` (`eval_code_producing_comptime_call` swallows `Err(vm_err)` whenever `static_handle.is_some()` and falls back to `vm_res_handle.or(static_handle)`!)
 

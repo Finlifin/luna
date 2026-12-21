@@ -1,0 +1,967 @@
+{-
+    `luna_mach_ir.ir` — Flat DOD SSA-form `MachFunc` with hot/cold `SoaVec`
+    storage, inherited SPL grammatical tree, explicit `MemoryView` specs,
+    and allocator-parametric `DecideAllocErr` construction APIs.
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use errors.MachErr;
+use ids.{MachBlockId, MachInstId, MachSymId, PReg, PhysLoc, SpillSlotId, SplNodeId, VReg}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId, deliver_domain_alloc}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum RegClass {
+    gpr64 = 0,
+    gpr32 = 1,
+    vec128 = 2,
+    vec256 = 3,
+    vec512 = 4,
+    kmask = 5,
+    flags = 6,
+}
+
+derive Clone, Copy, Eq, Debug for RegClass;
+
+impl RegClass {
+    pub pure fn bank_index(self) -> usize {
+        self match {
+            .gpr64 or .gpr32 => 0usize,
+            .vec128 or .vec256 or .vec512 => 1usize,
+            .kmask => 2usize,
+            .flags => 3usize,
+        }
+    }
+
+    pub pure fn byte_size(self) -> u32 {
+        self match {
+            .gpr32 => 4u32,
+            .gpr64 or .kmask or .flags => 8u32,
+            .vec128 => 16u32,
+            .vec256 => 32u32,
+            .vec512 => 64u32,
+        }
+    }
+
+    pub pure fn align_bytes(self) -> u32 = self.byte_size();
+}
+
+pub enum MachCallConv {
+    flurry_fast,
+    cold_cc,
+    sysv64,
+    win64,
+    c_abi,
+}
+
+derive Clone, Copy, Eq, Debug for MachCallConv;
+
+^attrs.packed.bit
+pub struct MachInstFlags {
+    pub is_call: bool,
+    pub is_terminator: bool,
+    pub is_copy: bool,
+    pub is_remat: bool,
+    pub is_cold: bool,
+    pub has_mem_read: bool,
+    pub has_mem_write: bool,
+    pub has_side_effect: bool,
+    pub is_two_addr: bool,
+    pub is_commutable: bool,
+    pub is_macro_fusible: bool,
+    pub defs_flags: bool,
+    pub uses_flags: bool,
+    pub _reserved: BitVec<3>,
+}
+
+impl Clone for MachInstFlags {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for MachInstFlags {}
+
+impl Eq for MachInstFlags {
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self, other) =
+        self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
+}
+
+impl Debug for MachInstFlags {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("MachInstFlags(")!;
+        let bits = self.*'bitvec.as(u16);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl MachInstFlags {
+    pub pure fn empty() -> Self {
+        Self {
+            is_call: false,
+            is_terminator: false,
+            is_copy: false,
+            is_remat: false,
+            is_cold: false,
+            has_mem_read: false,
+            has_mem_write: false,
+            has_side_effect: false,
+            is_two_addr: false,
+            is_commutable: false,
+            is_macro_fusible: false,
+            defs_flags: false,
+            uses_flags: false,
+            _reserved: 0u8'bitvec[0..3],
+        }
+    }
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum OperandRole {
+    use_vreg = 0,
+    def_vreg = 1,
+    early_def_vreg = 2,
+    tied_use_vreg = 3,
+    fixed_use = 4,
+    fixed_def = 5,
+    clobber_preg = 6,
+    imm32 = 7,
+    imm64_idx = 8,
+    mem_slot = 9,
+    block_target = 10,
+    sym_ref = 11,
+}
+
+derive Clone, Copy, Eq, Debug for OperandRole;
+
+-- Naturally aligned zero-padding 8B in-memory operand record.
+pub struct MachOperand {
+    pub role: OperandRole,
+    pub reg_class: RegClass,
+    pub aux_u8: u8,
+    pub flags: u8,
+    pub payload: u32,
+}
+
+derive Clone, Copy, Eq, Debug for MachOperand;
+
+impl MachOperand {
+    pub const FLAG_KILL: u8 = 1u8;
+    pub const FLAG_DEAD_DEF: u8 = 2u8;
+
+    pub pure fn use_reg(v: VReg, cls: RegClass, .kill: bool = false) -> Self {
+        Self {
+            role: .use_vreg,
+            reg_class: cls,
+            aux_u8: 0u8,
+            flags: if kill { Self.FLAG_KILL } else { 0u8 },
+            payload: v.raw_u32(),
+        }
+    }
+
+    pub pure fn def_reg(v: VReg, cls: RegClass) -> Self {
+        Self { role: .def_vreg, reg_class: cls, aux_u8: 0u8, flags: 0u8, payload: v.raw_u32() }
+    }
+
+    pub pure fn early_def(v: VReg, cls: RegClass) -> Self {
+        Self { role: .early_def_vreg, reg_class: cls, aux_u8: 0u8, flags: 0u8, payload: v.raw_u32() }
+    }
+
+    pub pure fn tied_use(v: VReg, cls: RegClass, def_operand_idx: u8) -> Self {
+        Self {
+            role: .tied_use_vreg,
+            reg_class: cls,
+            aux_u8: def_operand_idx,
+            flags: 0u8,
+            payload: v.raw_u32(),
+        }
+    }
+
+    pub pure fn fixed_use_reg(v: VReg, cls: RegClass, p: PReg) -> Self {
+        Self { role: .fixed_use, reg_class: cls, aux_u8: p.raw_u8(), flags: 0u8, payload: v.raw_u32() }
+    }
+
+    pub pure fn fixed_def_reg(v: VReg, cls: RegClass, p: PReg) -> Self {
+        Self { role: .fixed_def, reg_class: cls, aux_u8: p.raw_u8(), flags: 0u8, payload: v.raw_u32() }
+    }
+
+    pub pure fn clobber(p: PReg, cls: RegClass) -> Self {
+        Self { role: .clobber_preg, reg_class: cls, aux_u8: p.raw_u8(), flags: 0u8, payload: 0u32 }
+    }
+
+    pub pure fn imm_i32(val: i32) -> Self {
+        Self { role: .imm32, reg_class: .gpr32, aux_u8: 0u8, flags: 0u8, payload: val'bitvec.as(u32) }
+    }
+
+    pub pure fn slot_ref(slot: SpillSlotId, cls: RegClass) -> Self {
+        Self { role: .mem_slot, reg_class: cls, aux_u8: 0u8, flags: 0u8, payload: slot.raw_u32() }
+    }
+
+    pub pure fn branch_target(target: MachBlockId) -> Self {
+        Self { role: .block_target, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: target.raw_u32() }
+    }
+
+    pub pure fn symbol_ref(sym: MachSymId) -> Self {
+        Self { role: .sym_ref, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: sym.raw_u32() }
+    }
+
+    pub pure fn is_use(self) -> bool {
+        self.role matches .use_vreg or .tied_use_vreg or .fixed_use
+    }
+
+    pub pure fn is_def(self) -> bool {
+        self.role matches .def_vreg or .early_def_vreg or .fixed_def
+    }
+
+    pub pure fn is_kill(self) -> bool = builtin.math.bit_and(self.flags, Self.FLAG_KILL) != 0u8;
+
+    pub pure fn as_vreg(self) -> ?VReg {
+        return null while not self.is_use() and not self.is_def();
+        VReg.new(self.payload)
+    }
+
+    pub pure fn as_fixed_preg(self) -> ?PReg {
+        return null while not (self.role matches .fixed_use or .fixed_def or .clobber_preg);
+        PReg.from_raw(self.aux_u8)
+    }
+
+    pub pure fn as_block(self) -> ?MachBlockId {
+        return null while self.role != .block_target;
+        MachBlockId.new(self.payload)
+    }
+}
+
+-- Hot instruction row (16B/row in SoaVec, zero cold debug metadata).
+pub struct MachInstHotRow {
+    pub opcode: u16,
+    pub flags: MachInstFlags,
+    pub sched_class: u16,
+    pub mem_chain: u16,
+    pub operands: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for MachInstHotRow;
+
+pub enum SpillSlotKind {
+    local_var,
+    spill,
+    osdc_drop_node,
+    osdc_drop_frame,
+    callee_save,
+    outgoing_arg,
+    parmov_scratch,
+}
+
+derive Clone, Copy, Eq, Debug for SpillSlotKind;
+
+pub struct SpillSlotDesc {
+    pub size_bytes: u32,
+    pub align_bytes: u32,
+    pub kind: SpillSlotKind,
+    pub hot_group: u16 = 0u16,
+    pub rbp_offset: i32 = 0i32,
+    pub live_start: u32 = 0u32,
+    pub live_end: u32 = 0u32,
+}
+
+derive Clone, Copy, Eq, Debug for SpillSlotDesc;
+
+pub struct MachBlock {
+    pub insts: ExtraSlice = ExtraSlice.EMPTY,
+    pub params: ExtraSlice = ExtraSlice.EMPTY,
+    pub succs: ExtraSlice = ExtraSlice.EMPTY,
+    pub preds: ExtraSlice = ExtraSlice.EMPTY,
+    pub edge_args: ExtraSlice = ExtraSlice.EMPTY,
+    pub exec_weight: u32 = 1u32,
+    pub loop_depth: u16 = 0u16,
+    pub is_cold: bool = false,
+    pub is_loop_header: bool = false,
+    pub align_bytes: u8 = 1u8,
+}
+
+derive Clone, Copy, Eq, Debug for MachBlock;
+
+-- Inherited SPL grammatical decomposition node from FlowIR (RVSDG).
+pub enum SplKind {
+    leaf_block(MachBlockId),
+    break_edge(MachBlockId),
+    continue_edge(MachBlockId),
+    seq_pair { first: SplNodeId, second: SplNodeId },
+    gamma_branch { header: MachBlockId, then_node: SplNodeId, else_node: SplNodeId, merge: ?MachBlockId },
+    theta_loop { header: MachBlockId, body: SplNodeId, exit: MachBlockId, trip_hint: u32 },
+    early_exit { block: MachBlockId, is_error_ret: bool },
+}
+
+derive Clone, Copy, Eq, Debug for SplKind;
+
+-- Monotonic stack-frame bound contract (wired 1-to-1 with luna_pipeline.HydrationContract).
+pub struct FrameBudget {
+    pub certified_max_bytes: ?u32 = null,
+}
+
+derive Clone, Copy, Eq, Debug for FrameBudget;
+
+-- Target physical register bank masks & ABI conventions.
+pub struct RegTargetConfig {
+    pub gpr_allocable_mask: u32,
+    pub gpr_callee_saved_mask: u32,
+    pub gpr_caller_saved_mask: u32,
+    pub vec_allocable_mask: u32,
+    pub vec_callee_saved_mask: u32,
+    pub vec_caller_saved_mask: u32,
+    pub gpr_scratch: ?PReg,
+    pub gpr_scratch2: ?PReg = PReg.gp(10u8),
+    pub vec_scratch: ?PReg,
+    pub vec_scratch2: ?PReg = PReg.vec_reg(14u8),
+    pub issue_width: u8,
+}
+
+derive Clone, Copy, Eq, Debug for RegTargetConfig;
+
+impl RegTargetConfig {
+    -- Standard x86_64 SysV AMD64: 12 allocable GPRs (excl. rsp=4, rbp=5, r10=10 & r11=11 scratch),
+    -- 14 allocable YMMs (excl. ymm14 & ymm15 scratch) so 2-spilled-source insts never collide.
+    pub pure fn x86_64_sysv() -> Self {
+        Self {
+            gpr_allocable_mask: 0xF3CFu32,
+            gpr_callee_saved_mask: 0xF008u32,
+            gpr_caller_saved_mask: 0x0FC7u32,
+            vec_allocable_mask: 0x3FFFu32,
+            vec_callee_saved_mask: 0x0000u32,
+            vec_caller_saved_mask: 0xFFFFu32,
+            gpr_scratch: PReg.gp(11u8),
+            gpr_scratch2: PReg.gp(10u8),
+            vec_scratch: PReg.vec_reg(15u8),
+            vec_scratch2: PReg.vec_reg(14u8),
+            issue_width: 4u8,
+        }
+    }
+
+    pub pure fn x86_64_flurry_fast() -> Self = Self.x86_64_sysv();
+
+    pub pure fn allocable_mask(self, bank: usize) -> u32 {
+        when {
+            bank == 0usize => self.gpr_allocable_mask,
+            bank == 1usize => self.vec_allocable_mask,
+            bank == 2usize => 0xFEu32,
+            else => 1u32,
+        }
+    }
+
+    pub pure fn allocable_count(self, bank: usize) -> usize {
+        self.allocable_mask(bank).count_ones().as(usize)
+    }
+
+    pub pure fn caller_saved_mask(self, bank: usize) -> u32 {
+        when {
+            bank == 0usize => self.gpr_caller_saved_mask,
+            bank == 1usize => self.vec_caller_saved_mask,
+            else => 0u32,
+        }
+    }
+
+    pub pure fn callee_saved_mask(self, bank: usize) -> u32 {
+        when {
+            bank == 0usize => self.gpr_callee_saved_mask,
+            bank == 1usize => self.vec_callee_saved_mask,
+            else => 0u32,
+        }
+    }
+
+    pub pure fn preg_for_bit(bank: usize, bit: u8) -> ?PReg {
+        when {
+            bank == 0usize => PReg.gp(bit),
+            bank == 1usize => PReg.vec_reg(bit),
+            bank == 2usize => PReg.kmask_reg(bit),
+            else => PReg.flags_reg(),
+        }
+    }
+}
+
+-- Post-RA allocator-inserted register/stack edit move (spill, reload, split, or parmov).
+pub struct EditMove {
+    pub block: MachBlockId,
+    pub pos_in_block: u32,
+    pub before_inst: bool,
+    pub src: PhysLoc,
+    pub dst: PhysLoc,
+    pub reg_class: RegClass,
+}
+
+derive Clone, Copy, Eq, Debug for EditMove;
+
+-- Post-RA control-flow edge parallel copy move.
+pub struct EdgeCopy {
+    pub from_block: MachBlockId,
+    pub to_block: MachBlockId,
+    pub src: PhysLoc,
+    pub dst: PhysLoc,
+    pub reg_class: RegClass,
+}
+
+derive Clone, Copy, Eq, Debug for EdgeCopy;
+
+-- Owning DOD MachIR function container (does NOT implement AsCell; uses named spec fn views).
+pub struct MachFunc
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub name: SymId,
+    pub call_conv: MachCallConv,
+    pub budget: FrameBudget = FrameBudget {},
+    pub ssa_valid: bool = true,
+    pub epoch: u64 = 0u64,
+    pub spl_root: ?SplNodeId = null,
+
+    pub hot: SoaVec<MachInstHotRow, .A = A, .allocator = allocator>,
+    pub operands: Vec<MachOperand, .A = A, .allocator = allocator>,
+    pub vreg_classes: Vec<RegClass, .A = A, .allocator = allocator>,
+    pub vreg_def_inst: Vec<?MachInstId, .A = A, .allocator = allocator>,
+    pub vreg_remat_const: Vec<?u32, .A = A, .allocator = allocator>,
+    pub vreg_orig_alias: Vec<?VReg, .A = A, .allocator = allocator>,
+    pub vreg_assigned: Vec<?PhysLoc, .A = A, .allocator = allocator>,
+
+    pub blocks: Vec<MachBlock, .A = A, .allocator = allocator>,
+    pub block_insts: Vec<MachInstId, .A = A, .allocator = allocator>,
+    pub block_params: Vec<VReg, .A = A, .allocator = allocator>,
+    pub block_succs: Vec<MachBlockId, .A = A, .allocator = allocator>,
+    pub block_preds: Vec<MachBlockId, .A = A, .allocator = allocator>,
+    pub edge_args: Vec<VReg, .A = A, .allocator = allocator>,
+    pub spl_nodes: Vec<SplKind, .A = A, .allocator = allocator>,
+
+    pub imm64_pool: Vec<u64, .A = A, .allocator = allocator>,
+    pub spill_slots: Vec<SpillSlotDesc, .A = A, .allocator = allocator>,
+    pub edits: Vec<EditMove, .A = A, .allocator = allocator>,
+    pub edge_copies: Vec<EdgeCopy, .A = A, .allocator = allocator>,
+    pub debug_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
+}
+
+impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub spec fn hot_view(*self) -> MemoryView = self.hot.buffer();
+    pub spec fn operands_view(*self) -> MemoryView = self.operands.buffer();
+    pub spec fn blocks_view(*self) -> MemoryView = self.blocks.buffer();
+    pub spec fn debug_view(*self) -> MemoryView = self.debug_spans.buffer();
+
+    pub spec fn state_view(*self) -> MemoryView {
+        union_view(
+            self.hot.buffer(),
+            self.operands.buffer(),
+            self.vreg_classes.buffer(),
+            self.vreg_def_inst.buffer(),
+            self.vreg_remat_const.buffer(),
+            self.vreg_orig_alias.buffer(),
+            self.vreg_assigned.buffer(),
+            self.blocks.buffer(),
+            self.block_insts.buffer(),
+            self.block_params.buffer(),
+            self.block_succs.buffer(),
+            self.block_preds.buffer(),
+            self.edge_args.buffer(),
+            self.spl_nodes.buffer(),
+            self.imm64_pool.buffer(),
+            self.spill_slots.buffer(),
+            self.edits.buffer(),
+            self.edge_copies.buffer(),
+            self.debug_spans.buffer(),
+        )
+    }
+
+    pub fn new(name: SymId, .call_conv: MachCallConv = .flurry_fast) -> Self {
+        Self {
+            name: name,
+            call_conv: call_conv,
+            hot: SoaVec<MachInstHotRow, .A = A, .allocator = alloc>.new(),
+            operands: Vec<MachOperand, .A = A, .allocator = alloc>.new(),
+            vreg_classes: Vec<RegClass, .A = A, .allocator = alloc>.new(),
+            vreg_def_inst: Vec<?MachInstId, .A = A, .allocator = alloc>.new(),
+            vreg_remat_const: Vec<?u32, .A = A, .allocator = alloc>.new(),
+            vreg_orig_alias: Vec<?VReg, .A = A, .allocator = alloc>.new(),
+            vreg_assigned: Vec<?PhysLoc, .A = A, .allocator = alloc>.new(),
+            blocks: Vec<MachBlock, .A = A, .allocator = alloc>.new(),
+            block_insts: Vec<MachInstId, .A = A, .allocator = alloc>.new(),
+            block_params: Vec<VReg, .A = A, .allocator = alloc>.new(),
+            block_succs: Vec<MachBlockId, .A = A, .allocator = alloc>.new(),
+            block_preds: Vec<MachBlockId, .A = A, .allocator = alloc>.new(),
+            edge_args: Vec<VReg, .A = A, .allocator = alloc>.new(),
+            spl_nodes: Vec<SplKind, .A = A, .allocator = alloc>.new(),
+            imm64_pool: Vec<u64, .A = A, .allocator = alloc>.new(),
+            spill_slots: Vec<SpillSlotDesc, .A = A, .allocator = alloc>.new(),
+            edits: Vec<EditMove, .A = A, .allocator = alloc>.new(),
+            edge_copies: Vec<EdgeCopy, .A = A, .allocator = alloc>.new(),
+            debug_spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn inst_count(*self) -> usize = self.hot.len();
+    pub fn block_count(*self) -> usize = self.blocks.len();
+    pub fn vreg_count(*self) -> usize = self.vreg_classes.len();
+    pub fn spill_slot_count(*self) -> usize = self.spill_slots.len();
+    pub fn spl_node_count(*self) -> usize = self.spl_nodes.len();
+
+    pub fn opcodes(*self) -> &self.hot_view() Slice<u16> = self.hot.col(.opcode);
+
+    pub fn inst_row(*self, id: MachInstId) -> ?MachInstHotRow {
+        let i = id.index();
+        return null while i >= self.hot.len();
+        self.hot.get(i)
+    }
+
+    pub fn inst_operands(*self, id: MachInstId) -> &self.operands_view() Slice<MachOperand> {
+        let row? = self.inst_row(id) else { return Slice<MachOperand>.empty(); }
+        let s = row.operands.start_usize();
+        let e = row.operands.end_usize();
+        let all = self.operands.as_slice();
+        all.slice(s, e).unwrap_or(Slice<MachOperand>.empty())
+    }
+
+    pub fn block_ref(*self, id: MachBlockId) -> &self.blocks_view() ?*MachBlock {
+        self.blocks.get_ref(id.index())
+    }
+
+    pub fn block_inst_slice(*self, id: MachBlockId) -> &self.block_insts.buffer() Slice<MachInstId> {
+        let b? = self.blocks.get(id.index()) else { return Slice<MachInstId>.empty(); }
+        let all = self.block_insts.as_slice();
+        all.slice(b.insts.start_usize(), b.insts.end_usize()).unwrap_or(Slice<MachInstId>.empty())
+    }
+
+    pub fn block_param_slice(*self, id: MachBlockId) -> &self.block_params.buffer() Slice<VReg> {
+        let b? = self.blocks.get(id.index()) else { return Slice<VReg>.empty(); }
+        let all = self.block_params.as_slice();
+        all.slice(b.params.start_usize(), b.params.end_usize()).unwrap_or(Slice<VReg>.empty())
+    }
+
+    pub fn block_succ_slice(*self, id: MachBlockId) -> &self.block_succs.buffer() Slice<MachBlockId> {
+        let b? = self.blocks.get(id.index()) else { return Slice<MachBlockId>.empty(); }
+        let all = self.block_succs.as_slice();
+        all.slice(b.succs.start_usize(), b.succs.end_usize()).unwrap_or(Slice<MachBlockId>.empty())
+    }
+
+    pub fn block_pred_slice(*self, id: MachBlockId) -> &self.block_preds.buffer() Slice<MachBlockId> {
+        let b? = self.blocks.get(id.index()) else { return Slice<MachBlockId>.empty(); }
+        let all = self.block_preds.as_slice();
+        all.slice(b.preds.start_usize(), b.preds.end_usize()).unwrap_or(Slice<MachBlockId>.empty())
+    }
+
+    pub fn block_edge_args_for_succ(
+        *self,
+        from: MachBlockId,
+        succ_pos: usize,
+    ) -> &self.edge_args.buffer() Slice<VReg> {
+        let b? = self.blocks.get(from.index()) else { return Slice<VReg>.empty(); }
+        let succs = self.block_succ_slice(from);
+        return Slice<VReg>.empty() while succ_pos >= succs.len();
+        var off = b.edge_args.start_usize();
+        for i in 0usize..succ_pos {
+            let target = succs[i].*;
+            off += self.block_param_slice(target).len();
+        }
+        let target = succs[succ_pos].*;
+        let n = self.block_param_slice(target).len();
+        let all = self.edge_args.as_slice();
+        all.slice(off, off + n).unwrap_or(Slice<VReg>.empty())
+    }
+
+    pub fn vreg_class(*self, v: VReg) -> ?RegClass = self.vreg_classes.get(v.index());
+
+    pub fn assigned_loc(*self, v: VReg) -> ?PhysLoc {
+        let i = v.index();
+        return null while i >= self.vreg_assigned.len();
+        self.vreg_assigned.get(i).unwrap_or(null)
+    }
+
+    pub fn canonical_vreg(*self, v: VReg) -> VReg {
+        var cur = v;
+        for _ in 0usize..16usize {
+            let i = cur.index();
+            break while i >= self.vreg_orig_alias.len();
+            let next? = self.vreg_orig_alias.get(i).unwrap_or(null) else { break; }
+            break while next == cur;
+            cur = next;
+        }
+        cur
+    }
+
+    pub fn set_vreg_orig_alias(*self, temp_v: VReg, orig_v: VReg)
+    where
+        outcomes modify(self, .heap) and kill(self.vreg_orig_alias.buffer(), .heap) and system(),
+    {
+        let i = temp_v.index();
+        if i < self.vreg_orig_alias.len() {
+            self.vreg_orig_alias.set(i, orig_v);
+        }
+    }
+
+    pub fn try_new_vreg(*self, cls: RegClass, .remat_const: ?u32 = null) -> ![AllocErr, MachErr] VReg
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        let id? = VReg.from_index(self.vreg_classes.len()) else { return error MachErr.VRegIndexOverflow; }
+        self.vreg_classes.try_reserve(1usize)!;
+        self.vreg_def_inst.try_reserve(1usize)!;
+        self.vreg_remat_const.try_reserve(1usize)!;
+        self.vreg_orig_alias.try_reserve(1usize)!;
+        self.vreg_classes.try_push(cls)!;
+        self.vreg_def_inst.try_push(null)!;
+        self.vreg_remat_const.try_push(remat_const)!;
+        self.vreg_orig_alias.try_push(null)!;
+        id
+    }
+
+    pub fn new_vreg(*self, cls: RegClass, .remat_const: ?u32 = null) -> !DecideAllocErr(alloc) !MachErr VReg
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(MachErr, self.try_new_vreg(cls, .remat_const = remat_const))
+    }
+
+    pub fn try_push_inst(
+        *self,
+        opcode: u16,
+        ops: Slice<MachOperand>,
+        .flags: MachInstFlags = MachInstFlags.empty(),
+        .sched_class: u16 = 0u16,
+        .mem_chain: u16 = 0u16,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> ![AllocErr, MachErr] MachInstId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and read(ops)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        let id? = MachInstId.from_index(self.hot.len()) else { return error MachErr.InstIndexOverflow; }
+        let op_start = self.operands.len();
+        let slice? = ExtraSlice.new(op_start.as(u32), ops.len().as(u32)) else {
+            return error MachErr.MalformedOperandSlice;
+        }
+        self.operands.try_reserve(ops.len())!;
+        self.hot.try_reserve(1usize)!;
+        self.debug_spans.try_reserve(1usize)!;
+        for i in 0usize..ops.len() {
+            let op = ops[i].*;
+            self.operands.try_push(op)!;
+            if op.is_def() {
+                if op.as_vreg() is v? do {
+                    if v.index() < self.vreg_def_inst.len() {
+                        self.vreg_def_inst.set(v.index(), id);
+                    }
+                }
+            }
+        }
+        let row = MachInstHotRow {
+            opcode: opcode,
+            flags: flags,
+            sched_class: sched_class,
+            mem_chain: mem_chain,
+            operands: slice,
+        }
+        self.hot.try_push(row)!;
+        self.debug_spans.try_push(span)!;
+        id
+    }
+
+    pub fn push_inst(
+        *self,
+        opcode: u16,
+        ops: Slice<MachOperand>,
+        .flags: MachInstFlags = MachInstFlags.empty(),
+        .sched_class: u16 = 0u16,
+        .mem_chain: u16 = 0u16,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !MachErr MachInstId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and read(ops)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(
+            MachErr,
+            self
+                .try_push_inst(
+                    opcode,
+                    ops,
+                    .flags = flags,
+                    .sched_class = sched_class,
+                    .mem_chain = mem_chain,
+                    .span = span,
+                ),
+        )
+    }
+
+    pub fn try_add_block(
+        *self,
+        .exec_weight: u32 = 1u32,
+        .loop_depth: u16 = 0u16,
+        .is_cold: bool = false,
+        .is_loop_header: bool = false,
+    ) -> ![AllocErr, MachErr] MachBlockId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        let id? = MachBlockId.from_index(self.blocks.len()) else {
+            return error MachErr.BlockIndexOverflow;
+        }
+        self
+            .blocks
+            .try_push(
+                MachBlock {
+                    exec_weight: exec_weight,
+                    loop_depth: loop_depth,
+                    is_cold: is_cold,
+                    is_loop_header: is_loop_header,
+                    align_bytes: if is_loop_header and not is_cold { 32u8 } else { 1u8 },
+                },
+            )!;
+        id
+    }
+
+    pub fn add_block(
+        *self,
+        .exec_weight: u32 = 1u32,
+        .loop_depth: u16 = 0u16,
+        .is_cold: bool = false,
+        .is_loop_header: bool = false,
+    ) -> !DecideAllocErr(alloc) !MachErr MachBlockId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(
+            MachErr,
+            self
+                .try_add_block(
+                    .exec_weight = exec_weight,
+                    .loop_depth = loop_depth,
+                    .is_cold = is_cold,
+                    .is_loop_header = is_loop_header,
+                ),
+        )
+    }
+
+    pub fn try_set_block_contents(
+        *self,
+        block: MachBlockId,
+        insts: Slice<MachInstId>,
+        params: Slice<VReg>,
+        succs: Slice<MachBlockId>,
+        preds: Slice<MachBlockId>,
+        edge_args: Slice<VReg>,
+    ) -> ![AllocErr, MachErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and read(insts, params, succs, preds, edge_args)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        return error MachErr.InvalidBlock while block.index() >= self.blocks.len();
+        let i_start = self.block_insts.len();
+        let p_start = self.block_params.len();
+        let s_start = self.block_succs.len();
+        let pr_start = self.block_preds.len();
+        let ea_start = self.edge_args.len();
+
+        let i_slice? = ExtraSlice.new(i_start.as(u32), insts.len().as(u32)) else {
+            return error MachErr.MalformedOperandSlice;
+        }
+        let p_slice? = ExtraSlice.new(p_start.as(u32), params.len().as(u32)) else {
+            return error MachErr.MalformedOperandSlice;
+        }
+        let s_slice? = ExtraSlice.new(s_start.as(u32), succs.len().as(u32)) else {
+            return error MachErr.MalformedOperandSlice;
+        }
+        let pr_slice? = ExtraSlice.new(pr_start.as(u32), preds.len().as(u32)) else {
+            return error MachErr.MalformedOperandSlice;
+        }
+        let ea_slice? = ExtraSlice.new(ea_start.as(u32), edge_args.len().as(u32)) else {
+            return error MachErr.MalformedOperandSlice;
+        }
+
+        self.block_insts.try_reserve(insts.len())!;
+        self.block_params.try_reserve(params.len())!;
+        self.block_succs.try_reserve(succs.len())!;
+        self.block_preds.try_reserve(preds.len())!;
+        self.edge_args.try_reserve(edge_args.len())!;
+
+        for i in 0usize..insts.len() {
+            self.block_insts.try_push(insts[i].*)!;
+        }
+        for i in 0usize..params.len() {
+            self.block_params.try_push(params[i].*)!;
+        }
+        for i in 0usize..succs.len() {
+            self.block_succs.try_push(succs[i].*)!;
+        }
+        for i in 0usize..preds.len() {
+            self.block_preds.try_push(preds[i].*)!;
+        }
+        for i in 0usize..edge_args.len() {
+            self.edge_args.try_push(edge_args[i].*)!;
+        }
+
+        let b = self.blocks.get_ref(block.index()).unwrap();
+        b.insts.* = i_slice;
+        b.params.* = p_slice;
+        b.succs.* = s_slice;
+        b.preds.* = pr_slice;
+        b.edge_args.* = ea_slice;
+    }
+
+    pub fn set_block_contents(
+        *self,
+        block: MachBlockId,
+        insts: Slice<MachInstId>,
+        params: Slice<VReg>,
+        succs: Slice<MachBlockId>,
+        preds: Slice<MachBlockId>,
+        edge_args: Slice<VReg>,
+    ) -> !DecideAllocErr(alloc) !MachErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and read(insts, params, succs, preds, edge_args)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<
+            alloc>(MachErr, self.try_set_block_contents(block, insts, params, succs, preds, edge_args))
+    }
+
+    pub fn try_add_spl(*self, node: SplKind) -> ![AllocErr, MachErr] SplNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        let id? = SplNodeId.from_index(self.spl_nodes.len()) else { return error MachErr.SplIndexOverflow; }
+        self.spl_nodes.try_push(node)!;
+        id
+    }
+
+    pub fn add_spl(*self, node: SplKind) -> !DecideAllocErr(alloc) !MachErr SplNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(MachErr, self.try_add_spl(node))
+    }
+
+    pub fn try_add_spill_slot(*self, desc: SpillSlotDesc) -> ![AllocErr, MachErr] SpillSlotId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        let id? = SpillSlotId.from_index(self.spill_slots.len()) else {
+            return error MachErr.SlotIndexOverflow;
+        }
+        self.spill_slots.try_push(desc)!;
+        id
+    }
+
+    pub fn add_spill_slot(*self, desc: SpillSlotDesc) -> !DecideAllocErr(alloc) !MachErr SpillSlotId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(MachErr, self.try_add_spill_slot(desc))
+    }
+
+    -- Lazy allocation of vreg_assigned: stays 0B until first assignment.
+    pub fn try_assign_vreg(*self, v: VReg, loc: PhysLoc) -> ![AllocErr, MachErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        let idx = v.index();
+        return error MachErr.InvalidVReg while idx >= self.vreg_classes.len();
+        if self.vreg_assigned.len() < self.vreg_classes.len() {
+            let missing = self.vreg_classes.len() - self.vreg_assigned.len();
+            self.vreg_assigned.try_reserve(missing)!;
+            for _ in 0usize..missing {
+                self.vreg_assigned.try_push(null)!;
+            }
+        }
+        self.vreg_assigned.set(idx, loc);
+    }
+
+    pub fn assign_vreg(*self, v: VReg, loc: PhysLoc) -> !DecideAllocErr(alloc) !MachErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(MachErr, self.try_assign_vreg(v, loc))
+    }
+
+    pub fn try_record_edit(*self, edit: EditMove) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        self.edits.try_push(edit)
+    }
+
+    pub fn record_edit(*self, edit: EditMove) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_record_edit(edit))
+    }
+
+    pub fn try_record_edge_copy(*self, copy_op: EdgeCopy) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        self.edge_copies.try_push(copy_op)
+    }
+
+    pub fn record_edge_copy(*self, copy_op: EdgeCopy) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(self.state_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_record_edge_copy(copy_op))
+    }
+}

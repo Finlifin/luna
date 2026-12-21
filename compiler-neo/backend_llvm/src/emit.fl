@@ -14,18 +14,18 @@ struct Static {
 derive Clone, Copy for Static;
 
 struct Program {
-    cgu: *CguUnit<>,
-    pool: *SemanticPool<>,
+    cgu: *CguUnit,
+    pool: *SemanticPool,
     cfg: *CodegenConfig,
-    world: *PoolLayoutWorld<>,
+    world: *PoolLayoutWorld,
     ctx: *llvm_kit.Context,
     ir: *llvm_kit.Module,
     globals: Vec<Static> = Vec<Static>.new(),
     lookup_ready: bool = false,
     sequence: u32 = 0u32,
 
-    impl use @types.types;
-    impl use @abi.classify;
+    impl use types.types;
+    impl use abi.classify;
 }
 
 impl Program {
@@ -88,7 +88,7 @@ impl Program {
         f
     }
 
-    fn definition(*self, key: PhysicalCodegenKey) -> &self ?*IirUnit<> {
+    fn definition(*self, key: PhysicalCodegenKey) -> &self ?*IirUnit {
         for i in 0usize..self.cgu.*.units.len() {
             let other = self.cgu.*.units[i];
             return other while other.physical_key.* == key;
@@ -131,14 +131,14 @@ impl Program {
     -- FL3's compact name view has a byte-counted terminal and a
     -- 160-bit base32 suffix. Include both instance digests and the
     -- environment ABI, which distinguish otherwise identical paths.
-    fn symbol(*self, key: PhysicalCodegenKey) -> String<> {
+    fn symbol(*self, key: PhysicalCodegenKey) -> String {
         let name = self.name(key.decl);
         let link = self.link(key);
         if link.no_mangle or link.export_c {
-            return String<>.from_str(name);
+            return String.from_str(name);
         }
 
-        var result = String<>.from_str("_FL3FZ");
+        var result = String.from_str("_FL3FZ");
         var simple = not name.is_empty() and name.len() <= 190usize;
         let bytes = str_as_bytes(name);
         for i in 0usize..bytes.len() {
@@ -191,13 +191,13 @@ impl Program {
 fn render(
     ctx: *llvm_kit.Context,
     ir: *llvm_kit.Module,
-    cgu: *CguUnit<>,
-    pool: *SemanticPool<>,
+    cgu: *CguUnit,
+    pool: *SemanticPool,
     cfg: *CodegenConfig,
 ) -> !LlvmBackendErr void {
     return error LlvmBackendErr.UnsupportedTarget while cfg.target.endian.* != .little;
 
-    var world = PoolLayoutWorld<>.new(pool, .pointer_bytes = cfg.target.*.pointer_bytes().as(u32));
+    var world = PoolLayoutWorld.new(pool, .pointer_bytes = cfg.target.*.pointer_bytes().as(u32));
     if cfg.info.* is info? do {
         for i in 0usize..info.option_cases.len() {
             world.register_option_case(info.option_cases.get(i).unwrap().subject);

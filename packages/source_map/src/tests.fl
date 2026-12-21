@@ -4,7 +4,7 @@ use std.prelude.*;
 use width.scalar_width;
 
 test source_positions {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("input.fl", "a水😀\r\nb");
     std.panic.assert(map.char_count(file).unwrap_or(0usize) == 6usize);
     std.panic.assert(map.line_count(file).unwrap_or(0usize) == 2usize);
@@ -19,7 +19,7 @@ test source_positions {
 fn fail() -> NoReturn = std.process.abort();
 
 test source_editor_positions {
-    var map = SourceMap<>.new(.line_breaks = .editor);
+    var map = SourceMap.new(.line_breaks = .editor);
     let file = map.add("file", "a水😀\r\nb\n");
     std.panic.assert(map.line_count(file).contains(3usize));
     let after? = map.byte_to_utf16(file, 8usize) else { fail() }
@@ -34,7 +34,7 @@ test source_editor_positions {
 }
 
 test source_line_separators {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let empty = map.add("empty", "");
     std.panic.assert(map.line_count(empty).contains(1usize));
     std.panic.assert(map.line_index(empty, 0usize).contains(0usize));
@@ -53,7 +53,7 @@ test source_line_separators {
 }
 
 test source_span_boundaries {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("example", "a\t水e\x{301}😀");
     asserts Type.size_of(GlobalSpan<map.ref>) == 8usize;
     asserts Type.size_of(SourceSpan<map.ref, file>) == 8usize;
@@ -78,7 +78,7 @@ test source_span_boundaries {
 }
 
 test source_span_snapshot_identity {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let a = map.add("v", "old");
     let eof = SourceSpan<map.ref, a> { start: 3u34, len: 0u30 }
     let old_end? = eof.global() else { fail() }
@@ -105,7 +105,7 @@ test source_span_snapshot_identity {
 }
 
 test source_span_raw_limits {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("x", "abc");
     let high = SourceSpan<map.ref, file> { start: 17_179_869_183u34, len: 1_073_741_823u30 }
     asserts high.start_offset() == 17_179_869_183u64;
@@ -124,7 +124,7 @@ fn sample(name: str) -> ?str {
 }
 
 test source_snapshot_resolver {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     std.panic.assert(map.fetch("missing", sample) == null);
     std.panic.assert(map.is_empty());
     let original? = map.fetch("source", sample) else { fail() }
@@ -138,7 +138,7 @@ test source_snapshot_resolver {
 }
 
 test source_missing_file_not_cached {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let failed = map.load("missing-source-map-fixture/does-not-exist.fl") match {
         error _ => true,
         _ => false,
@@ -171,7 +171,7 @@ test source_failed_allocation_releases_snapshot {
 fn current_source(implicit __file__: str) -> str = __file__;
 
 test source_owns_cached_file {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let path = current_source();
     let first = map.load(path)! {
         _ => fail(),
@@ -237,7 +237,7 @@ test source_custom_allocator_releases_name_index {
 }
 
 test source_views_survive_directory_growth {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let first = map.add("path", "alpha\nβ");
     let text? = map.text(first) else { fail() }
     let path? = map.name(first) else { fail() }

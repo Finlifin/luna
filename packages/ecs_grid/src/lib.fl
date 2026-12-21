@@ -1,2 +1,2 @@
 use grid;
-pub use grid.{Cell, Grid}
+pub use grid.{Cell, Grid, Neighbors}

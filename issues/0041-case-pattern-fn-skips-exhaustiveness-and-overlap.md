@@ -1,5 +1,6 @@
 # Issue 0041: `case` Pattern-Functions Skip Exhaustiveness & Overlap Checking, Trapping at Runtime (`SIGILL -4`)
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
 - **Severity**: High (Missing Static Exhaustiveness Check -> Runtime `SIGILL` Trap & Order-Dependent Overlapping Dispatch)
 - **Category**: Pattern Matching / Function-Level Pattern Dispatch (`case`)
 - **Baseline Binary**: `/home/fin/luna/tmp/formals/row-layout-consistency/temp/luna`

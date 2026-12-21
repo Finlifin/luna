@@ -10,8 +10,8 @@ Trait 声明告诉调用者可以依赖什么。方法描述操作，关联项�
 
 ~~~text
 trait_def -> (unsafe | pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
-assoc_decl -> assoc id: expr (= default)? clauses?
-impl_trait_def -> comptime? unsafe? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
+assoc_decl -> final? assoc id: expr (= default)? clauses?
+impl_trait_def -> comptime? unsafe? final? impl not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 trait_bound_decl_clause -> id :- expr
 normal_form_head_application -> expr<argument*>
 for_type -> for<parameter_type*> expr
@@ -53,13 +53,18 @@ Reachability 等嵌入层类型、CMTT 类型和闭包类型不作为用户 impl
 
 `unsafe impl` 只承担接口不变量。成员仍按各自签名检查，调用者只需在调用 `unsafe fn` 时满足其安全前提。实现不能改变成员的 `unsafe fn` 边界，也不能丢失接口承诺的 `pure fn` 纯度。两相接口分别检查对应阶段的成员。
 
+标准库中需要实现者承担安全不变量的协议均采用 `unsafe trait`，包括：
+- `std.mem.Allocator`（DR-0012）：承诺返回的 `RawBlock` 有效、独占、已对齐且满足布局大小，配合 `unsafe fn RawBlock.from_raw_parts` 守住分配边界。
+- `std.sync.Send` 与 `std.sync.Sync`（DR-0014）：跨线程转移与共享访问的线程安全契约；用户类型应优先使用编译器结构性验证的 `derive Send, Sync`（递归检查全部字段），仅底层并发原语（如 `Arc`、`Mutex`、`RwLock`、通道）手写 `unsafe impl`；对于 `*T`、`Rc<T>`、`MutexGuard<T>`、`Continuation`、`Slice<T>` 等非线程安全类型，通过显式负实现（`impl not Send` / `impl not Sync`）阻止下游包装伪造实现。
+- `builtin.OptionCase`、`std.runtime.StackPool` 及稳定模式视图协议等同样遵循同一套 `unsafe trait` / `unsafe impl` 机制。
+
 ### 关联项
 
 关联项允许声明任意合法类型的值，`assoc Element: Type` 只是其中一种。其声明阶段、求值和使用仍遵守对应类型与阶段契约；允许任意类型不等于允许运行时对象内容参与任意编译时计算。
 
 关联项通过选定的完整接口实例取得。两个接口都声明 Element，不意味着两个 Element 相等。依赖其他关联项的成员在替换后重新检查要求；关联项的循环定义不能作为自身成立的证明。
 
-有默认值的关联项可由实现替换。没有默认的必需项必须提供；不能以另一 phase 或另一 trait 的同名成员补齐。
+有默认值的关联项可由实现替换。没有默认的必需项必须提供；不能以另一 phase 或另一 trait 的同名成员补齐。在结构精度特化下（DR-0013 B1），若某份通配或低精度实现的关联类型仍可能被更高精度实现覆盖，则该关联类型在泛型定义端的 `ordinary` 归一化中保持抽象符号 `T.as(Tr).Assoc`，不提前归约为通配定义，除非实现或对应关联项显式标记 `final`（或主体本身已闭合不可再特化）。
 
 泛型关联值的初始化可以依赖接口值参数，并调用 comptime 函数。此时先检查初始化程序，待选择具体实现并完成参数替换后再执行；不能在泛型定义处把尚未确定的参数当作闭合常量求值。
 
@@ -96,7 +101,10 @@ fn check() -> bool {
 
 合取要求每项能力分别成立，不合并各 trait 的声明身份，也不按书写顺序赋予同名成员优先级。提供 D 中同名方法不会自动创建父接口的实现。泛型环境有 D 的合法证据时，可以使用其要求的各项能力；实际调用仍保留各自来源。
 
-这两个 `:-` 位置用于正向能力组合。否定要求放进子句的 requires，例如 `where T :- A + B, requires not (T :- C)`。否定需要有效证明；没有找到 C 的实现或查询仍未决，不自动证明 T 不满足 C。
+这两个 `:-` 位置用于正向能力组合。否定要求放进子句的 requires，例如 `where T :- A + B, requires not (T :- C)`。否定需要有效证明；没有找到 C 的实现或查询仍未决，不自动证明 T 不满足 C（禁止开放世界失败即否定 NAF）。否定证据只允许来自三类合法引入规则（DR-0013 A1）：
+1. **显式负实现**：`impl not C for T where ...`（受与正向 `impl` 相同的孤儿规则与一致性检查约束，严禁与任何正向 `impl C` 重叠），为开放世界提供跨包稳定的否定证据；
+2. **本地闭合对（Closed Local Orphan Pair）**：当前包同时拥有主体 `T` 与接口 `C` 的定义归属权（下游包按孤儿规则不可能为 `T` 补充 `impl C`），且包内不存在适用的正向实现时，可导出否定证据；
+3. **内建互斥与禁止主体**：规范明确禁止用户实现或内建互斥的主体/协议（如闭包类型、`Linear` 与 `Copy` 互斥，以及标准库对 `*T`/`Rc`/`MutexGuard`/`Continuation`/`Slice` 声明的负实现）。
 
 实现方法的参数、接收者、返回值及阶段必须兑现接口。前提只能在合法替换关系下减弱，结果保证只能保持或加强；错误、效应和环境需求不能超出接口允许的范围。可接受差异必须有已定义的适配依据，不由此开放任意参数逆变或结果协变。
 

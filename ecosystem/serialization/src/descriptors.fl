@@ -155,7 +155,7 @@ where
                 and kill(.heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.fields.push(field))
+        deliver_alloc<alloc>(self.fields.try_push(field))
     }
 }
 

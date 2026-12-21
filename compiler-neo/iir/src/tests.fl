@@ -3,7 +3,8 @@ use std.prelude.*;
 use unit.{BehaviorAttributes, IirInstId, PointerParamAttrs}
 
 test iir_compact_layouts {
-    std.panic.assert_eq(Type.size_of(?IirInstId), 4usize);
+    std.panic.assert_eq(Type.size_of(IirInstId), 4usize);
+    std.panic.assert(IirInstId.invalid.is_invalid());
     std.panic.assert_eq(Type.size_of(?RuntimeEnvShapeId), 4usize);
     std.panic.assert_eq(Type.size_of(PointerParamAttrs), 1usize);
     std.panic.assert_eq(Type.size_of(BehaviorAttributes), 1usize);
@@ -15,9 +16,9 @@ use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use unit.{IirUnit, RawIirOp}
 use views.{IirInstView, IirInstViewTag}
 
-fn empty(ty: TypeId) -> IirUnit<> {
+fn empty(ty: TypeId) -> IirUnit {
     let owner = DeclId.new(0u32).unwrap();
-    IirUnit<>
+    IirUnit
         .new(
             MonoKey { decl: owner, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
             PhysicalCodegenKey {
@@ -33,7 +34,7 @@ fn empty(ty: TypeId) -> IirUnit<> {
 fn origin() -> ItemRelSpan = ItemRelSpan.direct(1u32, 5u32).unwrap();
 
 test checked_inst_payloads {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     var ir = empty(ty);
     let x = ir.append(RawIirOp.lit_u64, 42u64, ty, RuntimeEnvId.empty, origin());
@@ -63,7 +64,7 @@ use luna_pool.{RawTermTag, TypeRef}
 use pipeline.IirVerifyErr;
 use verify_iir.verify_iir_unit;
 
-fn must_reject(ir: *IirUnit<>, pool: *SemanticPool<>, expected: IirVerifyErr) {
+fn must_reject(ir: *IirUnit, pool: *SemanticPool, expected: IirVerifyErr) {
     verify_iir_unit(ir, pool)! {
         _ as problem => {
             std.panic.assert_eq(problem, expected);
@@ -74,7 +75,7 @@ fn must_reject(ir: *IirUnit<>, pool: *SemanticPool<>, expected: IirVerifyErr) {
 }
 
 test seven_instance_invariants {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     var ir = empty(ty);
     let x = ir.append(RawIirOp.lit_u64, 4u64, ty, RuntimeEnvId.empty, origin());
@@ -112,7 +113,7 @@ test seven_instance_invariants {
 
 use luna_base.Digest256;
 
-fn operation_row(pool: *SemanticPool<>, raw: u32) -> luna_pool.EffectRowId {
+fn operation_row(pool: *SemanticPool, raw: u32) -> luna_pool.EffectRowId {
     let operation = [raw, 0u32];
     let op = pool.intern(RawTermTag.nominal, 0u32, operation.as_slice());
     let entries = [1u32, op.raw_u32()];
@@ -120,7 +121,7 @@ fn operation_row(pool: *SemanticPool<>, raw: u32) -> luna_pool.EffectRowId {
     luna_pool.EffectRowId.from_term(pool, row).unwrap()
 }
 
-fn local_signature_hash(pool: *SemanticPool<>) -> Digest256 {
+fn local_signature_hash(pool: *SemanticPool) -> Digest256 {
     let ty = TypeId.from_term(pool, TermId.ty_u64).unwrap();
     let words = [ty.term().raw_u32(), 0u32];
     let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
@@ -138,8 +139,8 @@ fn local_signature_hash(pool: *SemanticPool<>) -> Digest256 {
 }
 
 test worker_local_signatures_do_not_perturb_cache_keys {
-    var first = SemanticPool<>.new();
-    var second = SemanticPool<>.new();
+    var first = SemanticPool.new();
+    var second = SemanticPool.new();
     let _ = second.alloc_term(RawTermTag.nominal_nullary, 909u32);
     let a = local_signature_hash(first.ref);
     let b = local_signature_hash(second.ref);
@@ -147,7 +148,7 @@ test worker_local_signatures_do_not_perturb_cache_keys {
 }
 
 test stack_pool_callbacks_have_an_ordered_abi {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     var ir = empty(ty);
     let owner = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
@@ -194,7 +195,7 @@ test stack_pool_callbacks_have_an_ordered_abi {
 
 use luna_base.{DiagCode, diag_codes}
 
-fn reject_code(ir: *IirUnit<>, pool: *SemanticPool<>, expected: DiagCode, .located: bool = false) {
+fn reject_code(ir: *IirUnit, pool: *SemanticPool, expected: DiagCode, .located: bool = false) {
     var site = pipeline.VerificationSite {}
     verify_iir_unit(ir, pool, .site = site.ref)! {
         e => {
@@ -208,7 +209,7 @@ fn reject_code(ir: *IirUnit<>, pool: *SemanticPool<>, expected: DiagCode, .locat
 }
 
 test diagnose_incomplete_types_in_nested_operands {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     var ir = empty(ty);
     ir.root = ir.append(RawIirOp.lit_u64, 3u64, ty, RuntimeEnvId.empty, origin());
@@ -231,7 +232,7 @@ test diagnose_incomplete_types_in_nested_operands {
 }
 
 test diagnose_distinct_storage_and_control_failures {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     var ir = empty(ty);
     let env = RuntimeEnvId.empty;
@@ -255,7 +256,7 @@ test diagnose_distinct_storage_and_control_failures {
 }
 
 test simd_gate_rechecks_closed_storage_identity_and_scalar_lanes {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let storage = DeclId.new(5u32).unwrap();
     let count = pool.alloc_term(RawTermTag.val_int, 4u32);
     let args = [TermId.ty_u64, count];
@@ -284,7 +285,7 @@ test simd_gate_rechecks_closed_storage_identity_and_scalar_lanes {
 }
 
 test reject_uncertified_intrinsics_and_effects_at_their_source {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     var ir = empty(ty);
     let env = RuntimeEnvId.empty;
@@ -340,13 +341,239 @@ test checked_rawiirop_wire_codes {
 test dense_index_bounds {
     std.panic.assert(RuntimeEnvShapeId.from_index(0x7FFF_FFFFusize).is_some());
     std.panic.assert(RuntimeEnvShapeId.from_index(0x8000_0000usize).is_none());
-    std.panic.assert(IirInstId.from_index(0x7FFF_FFFFusize).is_some());
-    std.panic.assert(IirInstId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(IirInstId.from_index(0xFFFF_FFFEusize).is_some());
+    std.panic.assert(IirInstId.from_index(0xFFFF_FFFFusize).is_none());
+    std.panic.assert(IirInstId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert_eq(IirInstId.invalid.raw_u32(), 0xFFFF_FFFFu32);
+    std.panic.assert(IirInstId.at(7u32).is_valid());
 }
 
 test compact_index_layouts {
     std.panic.assert_eq(Type.size_of(RuntimeEnvShapeId), 4usize);
     std.panic.assert_eq(Type.size_of(?RuntimeEnvShapeId), Type.size_of(RuntimeEnvShapeId));
     std.panic.assert_eq(Type.size_of(IirInstId), 4usize);
-    std.panic.assert_eq(Type.size_of(?IirInstId), Type.size_of(IirInstId));
+    std.panic.assert_eq(IirInstId.INVALID, IirInstId.invalid);
+}
+
+test continuation_and_control_panic_intrinsics_verify_arity_and_unsafe {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let env = RuntimeEnvId.empty;
+    let ops =
+        [
+            luna_body_ir.IntrinsicOperation.cont_resume_raw,
+            .cont_abort_raw,
+            .cont_crosses_c_frame,
+            .cont_origin_thread_id,
+            .cont_ev_capture_slice,
+            .cont_ev_swap_ancestor,
+            .control_panic,
+        ];
+    for i in 0usize..ops.len() {
+        let op = ops[i].*;
+        var ir = empty(ty);
+        var vals = Vec<IirInstId>.new();
+        for _ in 0usize..op.arity() {
+            vals.push(ir.append(RawIirOp.lit_u64, 0u64, ty, env, origin()));
+        }
+        let binding = [1u32, i.as(u32), op.code(), 0u32];
+        let packet = ir.encode(vals.as_slice(), binding.as_slice());
+        let call = ir.append(RawIirOp.intrinsic_op, packet, ty, env, origin());
+
+        -- Outside `unsafe_scope`: must be rejected with E8111.
+        ir.root = call;
+        reject_code(ir.ref, pool.ref, diag_codes.E8111, .located = true);
+
+        -- Inside `unsafe_scope` with exact arity: must pass.
+        let block = ir.encode([call].as_slice(), Slice<u32>.empty());
+        ir.root = ir.append(RawIirOp.unsafe_scope, block, ty, env, origin());
+        verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+        -- Inside `unsafe_scope` with wrong arity (missing one arg): must be rejected with E8111.
+        let vals_slice = vals.as_slice();
+        let short_vals = vals_slice.slice(0usize, op.arity() - 1usize).unwrap();
+        let bad_packet = ir.encode(short_vals, binding.as_slice());
+        ir.rewrite(call, RawIirOp.intrinsic_op, bad_packet);
+        reject_code(ir.ref, pool.ref, diag_codes.E8111, .located = true);
+    }
+}
+
+test fast_iir_hash_is_deterministic_sensitive_and_full_256_bits {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let env = RuntimeEnvId.empty;
+    var a = empty(ty);
+    let x1 = a.append(RawIirOp.lit_u64, 17u64, ty, env, origin());
+    let x2 = a.append(RawIirOp.lit_u64, 25u64, ty, env, origin());
+    let mode = [64u32, 0u32];
+    let sum_a = a.encode([x1, x2].as_slice(), mode.as_slice());
+    a.root = a.append(RawIirOp.int_binary, sum_a, ty, env, origin());
+    a.refresh_hash(pool.ref);
+    let h1 = a.content_hash;
+    let abi1 = a.abi_sig_hash;
+
+    -- Identical unit must yield bit-identical 128-bit ABI and 256-bit content digests.
+    var b = empty(ty);
+    let y1 = b.append(RawIirOp.lit_u64, 17u64, ty, env, origin());
+    let y2 = b.append(RawIirOp.lit_u64, 25u64, ty, env, origin());
+    let sum_b = b.encode([y1, y2].as_slice(), mode.as_slice());
+    b.root = b.append(RawIirOp.int_binary, sum_b, ty, env, origin());
+    b.refresh_hash(pool.ref);
+    std.panic.assert_eq(a.content_hash, b.content_hash);
+    std.panic.assert_eq(a.abi_sig_hash, b.abi_sig_hash);
+
+    -- Both 128-bit halves of Digest256 must be populated and distinct.
+    let bytes = h1.bytes;
+    var lo_nonzero = false;
+    var hi_nonzero = false;
+    var halves_differ = false;
+    for i in 0usize..16usize {
+        if bytes[i].* != 0u8 {
+            lo_nonzero = true;
+        }
+        if bytes[16usize + i].* != 0u8 {
+            hi_nonzero = true;
+        }
+        if bytes[i].* != bytes[16usize + i].* {
+            halves_differ = true;
+        }
+    }
+    std.panic.assert(lo_nonzero and hi_nonzero and halves_differ);
+
+    -- Perturbing an operand literal must change content_hash while keeping abi_sig_hash identical.
+    b.rewrite(y2, RawIirOp.lit_u64, 26u64);
+    b.refresh_hash(pool.ref);
+    std.panic.assert(b.content_hash != h1);
+    std.panic.assert_eq(b.abi_sig_hash, abi1);
+}
+
+test verify_iir_type_cache_and_invocation_param_bitmask {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let env = RuntimeEnvId.empty;
+    var ir = empty(ty);
+
+    -- Exercise pre-interned fast path + >8 compound types to test ring eviction and MRU hits.
+    var ptrs = Vec<TypeId>.new();
+    for k in 0u32..10u32 {
+        let nom = pool.alloc_term(RawTermTag.nominal_nullary, 500u32 + k);
+        let ptr = pool.alloc_term(RawTermTag.pointer, nom.raw_u32());
+        let tid = TypeId.from_term(pool.ref, ptr).unwrap();
+        ptrs.push(tid);
+        let _ = ir.append(RawIirOp.static_addr, k.as(u64), tid, env, origin());
+        let _ = ir.append(RawIirOp.static_addr, (k + 100u32).as(u64), tid, env, origin());
+    }
+
+    -- Build a valid 66-argument direct call covering both <64 bitmask and >=64 overflow list.
+    var args = Vec<IirInstId>.new();
+    var aux = Vec<u32>.new();
+    aux.push(7u32); -- target decl
+    aux.push(66u32); -- ordinary arg count
+    aux.push(0u32); -- env arg count
+    aux.push(0u32); -- bindings count
+    for p in 0u32..66u32 {
+        args.push(ir.append(RawIirOp.lit_u64, p.as(u64), ty, env, origin()));
+        aux.push(p * 256u32);
+    }
+    aux.push(0u32); -- instance type arg count
+    aux.push(0u32); -- runtime env id (empty)
+
+    let valid_call = ir.encode(args.as_slice(), aux.as_slice());
+    let call_id = ir.append(RawIirOp.call_direct, valid_call, ty, env, origin());
+    ir.root = call_id;
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+    -- Duplicate parameter <64 must be rejected as MalformedInstruction.
+    aux.set(4usize + 5usize, 2u32 * 256u32);
+    let dup_lo = ir.encode(args.as_slice(), aux.as_slice());
+    ir.rewrite(call_id, RawIirOp.call_direct, dup_lo);
+    must_reject(ir.ref, pool.ref, .MalformedInstruction);
+
+    -- Restore <64 and introduce duplicate parameter >=64 (65 -> 64): must also be rejected.
+    aux.set(4usize + 5usize, 5u32 * 256u32);
+    aux.set(4usize + 65usize, 64u32 * 256u32);
+    let dup_hi = ir.encode(args.as_slice(), aux.as_slice());
+    ir.rewrite(call_id, RawIirOp.call_direct, dup_hi);
+    must_reject(ir.ref, pool.ref, .MalformedInstruction);
+
+    -- Non-type pre-interned term (val_int_0 = raw 43) must NOT bypass Types.check.
+    aux.set(4usize + 65usize, 65u32 * 256u32);
+    let restored = ir.encode(args.as_slice(), aux.as_slice());
+    ir.rewrite(call_id, RawIirOp.call_direct, restored);
+    ir.locals.push(TypeRef.pure_core(TermId.val_int_0));
+    must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+}
+
+test fast_path_verify_rejects_malformed_fast_ops_and_call_hash_stays_canonical {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let bool_ty = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let env = RuntimeEnvId.empty;
+
+    -- Malformed non-packet lit_bool (data == 2) must be rejected as MalformedInstruction.
+    var ir = empty(bool_ty);
+    ir.root = ir.append(RawIirOp.lit_bool, 2u64, bool_ty, env, origin());
+    must_reject(ir.ref, pool.ref, .MalformedInstruction);
+
+    -- Malformed int_binary with only 1 input must be rejected as MalformedInstruction.
+    var ir2 = empty(u64_ty);
+    let a = ir2.append(RawIirOp.lit_u64, 1u64, u64_ty, env, origin());
+    let bad_bin = ir2.encode([a].as_slice(), [64u32, 0u32].as_slice());
+    ir2.root = ir2.append(RawIirOp.int_binary, bad_bin, u64_ty, env, origin());
+    must_reject(ir2.ref, pool.ref, .MalformedInstruction);
+
+    -- Malformed if_op with non-bool condition must be rejected as MalformedInstruction.
+    var ir3 = empty(u64_ty);
+    let c = ir3.append(RawIirOp.lit_u64, 1u64, u64_ty, env, origin());
+    let t = ir3.append(RawIirOp.lit_u64, 2u64, u64_ty, env, origin());
+    let bad_if = ir3.encode([c, t].as_slice(), Slice<u32>.empty());
+    ir3.root = ir3.append(RawIirOp.if_op, bad_if, u64_ty, env, origin());
+    must_reject(ir3.ref, pool.ref, .MalformedInstruction);
+
+    -- Malformed let_local with out-of-bounds local must be rejected as InvalidLocal.
+    var ir4 = empty(u64_ty);
+    let v = ir4.append(RawIirOp.lit_u64, 9u64, u64_ty, env, origin());
+    let bad_let = ir4.encode([v].as_slice(), [3u32].as_slice());
+    ir4.root = ir4.append(RawIirOp.let_local, bad_let, u64_ty, env, origin());
+    must_reject(ir4.ref, pool.ref, .InvalidLocal);
+
+    -- hash_call_aux must stay invariant to worker-local TermId numbering on call_direct type args.
+    var p1 = SemanticPool.new();
+    var p2 = SemanticPool.new();
+    let _ = p2.alloc_term(RawTermTag.nominal_nullary, 777u32);
+    let t1 = p1.alloc_term(RawTermTag.nominal_nullary, 42u32);
+    let t2 = p2.alloc_term(RawTermTag.nominal_nullary, 42u32);
+    std.panic.assert(t1 != t2);
+
+    var c1 = empty(u64_ty);
+    let arg1 = c1.append(RawIirOp.lit_u64, 5u64, u64_ty, env, origin());
+    let aux1 = [9u32, 1u32, 0u32, 0u32, 0u32, 1u32, t1.raw_u32(), 0u32, 0u32];
+    c1.root =
+        c1
+            .append(
+                RawIirOp.call_direct,
+                c1.encode([arg1].as_slice(), aux1.as_slice()),
+                u64_ty,
+                env,
+                origin(),
+            );
+    verify_iir_unit(c1.ref, p1.ref).unwrap();
+    c1.refresh_hash(p1.ref);
+
+    var c2 = empty(u64_ty);
+    let arg2 = c2.append(RawIirOp.lit_u64, 5u64, u64_ty, env, origin());
+    let aux2 = [9u32, 1u32, 0u32, 0u32, 0u32, 1u32, t2.raw_u32(), 0u32, 0u32];
+    c2.root =
+        c2
+            .append(
+                RawIirOp.call_direct,
+                c2.encode([arg2].as_slice(), aux2.as_slice()),
+                u64_ty,
+                env,
+                origin(),
+            );
+    verify_iir_unit(c2.ref, p2.ref).unwrap();
+    c2.refresh_hash(p2.ref);
+
+    std.panic.assert_eq(c1.content_hash, c2.content_hash);
 }

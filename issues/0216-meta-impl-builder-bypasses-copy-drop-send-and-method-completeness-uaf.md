@@ -1,7 +1,7 @@
 # Issue 0216: `meta.ImplBuilder.new_trait` Bypasses `Copy`/`Drop`, `Send`/`Sync`, and Method Completeness Checks (100%-Safe Heap UAF, Double-Drop, `Send` Forgery)
 
 - **Severity**: Sev-0 (Complete memory safety & concurrency soundness bypass in 100%-safe Flurry — live heap UAF, double-drop, `!Send` teleportation, and backend crash)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: `Resolved` (fixed on `swarm/fix-backend`: `comptime_vm` prewarms trait/nominal headers & impl buckets and validates `unsafe trait` gating, `Copy`/`Drop`/`Linear` mutual exclusion & structural `Copy` fields, `Send`/`Sync` structural safety, required trait method/assoc completeness, and method modifier parity in `stage_impl`; regression-tested in `fcu_comptime_vm_soundness_e2e`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/vm.rs`: lines 7665–7708 (`build_trait_impl`)
   - `compiler/comptime_vm/src/synth.rs`: lines 560–611 (`stage_impl`), lines 1674–1980 (`commit_to_fcu` publishes `StagedImplDef` directly into `fcu.decls.impls` without running any of `fcu_elab/src/sigs.rs`'s trait-impl semantic validators!)

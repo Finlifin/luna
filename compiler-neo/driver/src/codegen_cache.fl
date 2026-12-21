@@ -10,37 +10,37 @@ use luna_iir.ArtifactKind;
 use requests.DriverErr;
 use std.prelude.*;
 
-fn directory(requested: str, disabled: bool) -> !DriverErr String<> {
-    return String<>.new() while disabled;
+fn directory(requested: str, disabled: bool) -> !DriverErr String {
+    return String.new() while disabled;
     let root = if requested.is_empty() {
         std.env.env_var("XDG_CACHE_HOME")! {
             _ => {
                 let home = std.env.env_var("HOME")! {
-                    _ => return String<>.new(),
+                    _ => return String.new(),
                 }
                 std.fmt.format("{}/.cache", home.as_str())
             },
         }
     } else {
-        String<>.from_str(requested)
+        String.from_str(requested)
     }
-    return String<>.new() while root.is_empty();
+    return String.new() while root.is_empty();
     let path = if requested.is_empty() { std.fmt.format("{}/luna/objects", root.as_str()) } else { root }
     std.fs.create_dir_all(path.as_str())! {
         _ => {
-            return String<>.new() while requested.is_empty();
+            return String.new() while requested.is_empty();
             return error DriverErr.IoFailed;
         },
     }
     path
 }
 
-fn location(dir: str, key: Digest256, kind: ArtifactKind) -> String<> {
-    return String<>.new() while dir.is_empty();
+fn location(dir: str, key: Digest256, kind: ArtifactKind) -> String {
+    return String.new() while dir.is_empty();
     let suffix = kind match {
         .native_object => "flobj",
         .thinlto_bitcode => "flbc",
-        _ => return String<>.new(),
+        _ => return String.new(),
     }
     let bytes = key.bytes;
     let hex = crypto_hash.to_hex(bytes.as_slice());

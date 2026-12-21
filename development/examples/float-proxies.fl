@@ -1,6 +1,6 @@
 -- Explicit builtin views until builtin package/prelude loading is connected.
-typealias F32 = .f32'builtin;
-typealias F64 = .f64'builtin;
+typealias F32 = f32;
+typealias F64 = f64;
 
 -- Round straight to f32: converting through f64 would lose this distinction.
 fn single() -> F32 {

@@ -1,0 +1,1021 @@
+{-
+    Ported Stage-0 P0 `fcu_elab` soundness wave regressions (`PASS_LEVEL_PARITY.md` §2):
+    Covers all 14 P0 files in `compiler/fcu_elab/tests/`:
+    1.  `coherence_multiparam_soundness.rs` (Issue 0064)
+    2.  `ptc_bridge_soundness.rs`           (Issue 0059)
+    3.  `visibility_soundness.rs`           (Issue 0062)
+    4.  `soundness_wave3_elab.rs`           (Issues 0066, 0075, 0080, 0083, 0320, 0336, 0337)
+    5.  `soundness_wave5_elab.rs`           (Issues 0091, 0092, 0096, 0099, 0106, 0108)
+    6.  `soundness_wave6_elab.rs`           (Issues 0110, 0112, 0115, 0116, 0118, 0119, 0120)
+    7.  `soundness_wave7_elab.rs`           (Issues 0088, 0097, 0123, 0131)
+    8.  `soundness_wave8_elab.rs`           (Issues 0136, 0138)
+    9.  `soundness_wave9_elab.rs`           (Issues 0149, 0154)
+    10. `soundness_wave10_elab.rs`          (Issues 0156, 0158)
+    11. `soundness_wave12_elab.rs`          (Issue 0161)
+    12. `soundness_wave15_elab.rs`          (Issue 0172)
+    13. `soundness_wave16_elab.rs`          (Issue 0176)
+    14. `soundness_wave17_elab.rs`          (Issue 0179)
+-}
+use expr_tests.frontend;
+use freeze.elaborate_and_publish_body;
+use ingest.ingest_file;
+use input.UnitInput;
+use luna_base.{DeclId, ExtraSlice, PackageId, TargetSpec, diag_codes, emit_diag}
+use luna_body_ir.RawOp;
+use luna_fcu.{Fcu, ImplIndexBuilder, PerThread}
+use luna_hir.{FileHir, lower_file_to_hir}
+use luna_lex.tokenize_file;
+use luna_pool.{FrozenConstant, RawTermTag, TermId, TypeId}
+use luna_resolve.{PackageSources, ResolvedPackageSet, build_package_set_base}
+use luna_syntax.parse_file;
+use source_map.SourceMap;
+use std.prelude.*;
+
+struct CheckSummary {
+    error_count: usize,
+    codes: Vec<u16>,
+}
+
+impl CheckSummary {
+    fn has_code(*self, expected: u16) -> bool {
+        for i in 0usize..self.codes.len() {
+            return true while self.codes.get(i).unwrap() == expected;
+        }
+        false
+    }
+
+    fn is_ok(*self) -> bool = self.error_count.* == 0usize;
+}
+
+fn check_source(
+    text: str,
+    .builtin_protocols: bool = false,
+    .attrs_protocols: bool = false,
+    .eval_consts: bool = false,
+) -> CheckSummary {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let hir = frontend(text, fc.ref.strings);
+    let range = ingest_file(fc.ref, hir.ref);
+    var input = UnitInput.new(hir.ref, range).unwrap();
+    if builtin_protocols {
+        input.builtin_root = hir.module;
+    }
+    if attrs_protocols {
+        input.attrs_root = hir.module;
+    }
+    literals.prepare_literals(fc.ref, input);
+
+    var error_count = 0usize;
+    var codes = Vec<u16>.new();
+
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        for i in 0usize..range.len_usize() {
+            let decl = input.decl(i).unwrap();
+            continue while input.owner(decl).unwrap().item_tag
+                matches .mod_def or .use_stmt or .impl_use_stmt;
+            let sig = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
+                emit_diag(d) => {
+                    if d.severity == .error_sev {
+                        error_count += 1usize;
+                        codes.push(d.code.number);
+                    }
+                },
+            }
+            if sig is ok_sig! do {
+                let _ = fc.ref.decls.set_signature(decl, TypeId.from_term(fc.ref.pool, ok_sig).unwrap());
+            } else {
+                error_count += 1usize;
+            }
+        }
+    }
+
+    var builder = ImplIndexBuilder.new();
+    var pending = Vec<infra_methods.SignatureObligation>.new();
+    let built = infra_impls.collect_impls(fc.ref, input, builder.ref, .pending = pending.ref)# {
+        emit_diag(d) => {
+            if d.severity == .error_sev {
+                error_count += 1usize;
+                codes.push(d.code.number);
+            }
+        },
+    }
+    if built matches error _ {
+        error_count += 1usize;
+    }
+    fc.ref.impl_index.* = builder.freeze();
+
+    if not pending.is_empty() {
+        let files = [input];
+        let validated = infra_methods.validate_methods(fc.ref, files.as_slice(), pending.as_slice())# {
+            emit_diag(d) => {
+                if d.severity == .error_sev {
+                    error_count += 1usize;
+                    codes.push(d.code.number);
+                }
+            },
+        }
+        if validated matches error _ {
+            error_count += 1usize;
+        }
+    }
+
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        let laid = layouts.validate_layouts(pt.ref, input)# {
+            emit_diag(d) => {
+                if d.severity == .error_sev {
+                    error_count += 1usize;
+                    codes.push(d.code.number);
+                }
+            },
+        }
+        if laid matches error _ {
+            error_count += 1usize;
+        }
+    }
+
+    var pt = PerThread<fc.ref>.new(0u8);
+    if eval_consts {
+        for i in 0usize..range.len_usize() {
+            let decl = input.decl(i).unwrap();
+            let row = input.owner(decl).unwrap();
+            continue while not (row.item_tag matches .const_def or .static_def);
+            continue while ingest.compiler_symbol(input, decl).is_some();
+            let evaluated = infra_eval.elaborate_const_val(pt.ref, input, decl)# {
+                emit_diag(d) => {
+                    if d.severity == .error_sev {
+                        error_count += 1usize;
+                        codes.push(d.code.number);
+                    }
+                },
+            }
+            if evaluated is term! do {
+                if FrozenConstant.from_term(fc.ref.pool, term) is val? do {
+                    let _ = fc.ref.decls.set_const_value(decl, val);
+                }
+            } else {
+                error_count += 1usize;
+            }
+        }
+    }
+
+    for i in 0usize..range.len_usize() {
+        let decl = input.decl(i).unwrap();
+        let row = input.owner(decl).unwrap();
+        continue while not (row.item_tag matches .fn_def or .test_def);
+        continue while row.body.is_none();
+        let done = elaborate_and_publish_body(pt.ref, input, decl)# {
+            emit_diag(d) => {
+                if d.severity == .error_sev {
+                    error_count += 1usize;
+                    codes.push(d.code.number);
+                }
+            },
+        }
+        if done matches error _ {
+            error_count += 1usize;
+        }
+    }
+
+    CheckSummary { error_count: error_count, codes: codes }
+}
+
+fn check_two_packages(vault_src: str, app_src: str) -> CheckSummary {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var map = SourceMap.new();
+    let p_vault = PackageId.new(0u16).unwrap();
+    let p_app = PackageId.new(1u16).unwrap();
+    let f_vault = map.add("vault/lib.fl", vault_src)! {
+        _ => std.panic.panic("vault source"),
+    }
+    let f_app = map.add("app/lib.fl", app_src)! {
+        _ => std.panic.panic("app source"),
+    }
+
+    let s_vault = PackageSources.new(p_vault, fc.ref.strings.intern("vault").unwrap(), f_vault);
+    var s_app = PackageSources.new(p_app, fc.ref.strings.intern("app").unwrap(), f_app);
+    s_app.add_dependency(fc.ref.strings.intern("vault").unwrap(), p_vault);
+    let pkgs = [s_vault, s_app];
+    let base = build_package_set_base(pkgs.as_slice(), map.ref, fc.ref.strings)# {
+        emit_diag(_) => std.panic.panic("resolve failed"),
+    }! {
+        _ => std.panic.panic("resolve err"),
+    }
+    var resolved = ResolvedPackageSet { tree: base.tree, upstream_decl_end: 0u32 }
+
+    let m_vault = resolved.tree.module_for_file(f_vault).unwrap();
+    let m_app = resolved.tree.module_for_file(f_app).unwrap();
+
+    var tv =
+        tokenize_file<map.ref, f_vault>(fc.ref.strings)# {
+            emit_diag(_) => std.panic.panic("lex vault"),
+        }
+            .unwrap();
+    var ast_v = parse_file(tv.ref, fc.ref.strings)# {
+        emit_diag(_) => std.panic.panic("parse vault"),
+    }
+    let hir_v = lower_file_to_hir(ast_v.ref, resolved.ref, fc.ref.strings, p_vault, m_vault)# {
+        emit_diag(_) => std.panic.panic("hir vault"),
+    }
+
+    var ta =
+        tokenize_file<map.ref, f_app>(fc.ref.strings)# {
+            emit_diag(_) => std.panic.panic("lex app"),
+        }
+            .unwrap();
+    var ast_a = parse_file(ta.ref, fc.ref.strings)# {
+        emit_diag(_) => std.panic.panic("parse app"),
+    }
+    let hir_a = lower_file_to_hir(ast_a.ref, resolved.ref, fc.ref.strings, p_app, m_app)# {
+        emit_diag(_) => std.panic.panic("hir app"),
+    }
+
+    let r_v = ingest_file(fc.ref, hir_v.ref);
+    let r_a = ingest_file(fc.ref, hir_a.ref);
+    let all_files = [hir_v, hir_a];
+    let all_ranges = [r_v, r_a];
+
+    var max_decl_idx = 0usize;
+    for fi in 0usize..all_files.len() {
+        let owners = all_files[fi].owners_slice();
+        for i in 0usize..owners.len() {
+            let di = owners[i].decl_id.*.index();
+            if di + 1usize > max_decl_idx {
+                max_decl_idx = di + 1usize;
+            }
+        }
+    }
+    var links = Vec<?DeclId>.new();
+    for _ in 0usize..max_decl_idx {
+        links.push(null);
+    }
+    for fi in 0usize..all_files.len() {
+        let owners = all_files[fi].owners_slice();
+        let range = all_ranges[fi].*;
+        for i in 0usize..owners.len() {
+            let src_idx = owners[i].decl_id.*.index();
+            let dst = DeclId.from_index(range.start_usize() + i).unwrap();
+            links[src_idx].* = dst;
+        }
+    }
+
+    var in_v = UnitInput.new(all_files[0usize], r_v).unwrap();
+    in_v.files = all_files.as_slice();
+    in_v.ranges = all_ranges.as_slice();
+    in_v.links = links.ref;
+    var in_a = UnitInput.new(all_files[1usize], r_a).unwrap();
+    in_a.files = all_files.as_slice();
+    in_a.ranges = all_ranges.as_slice();
+    in_a.links = links.ref;
+
+    literals.prepare_literals(fc.ref, in_v);
+    literals.prepare_literals(fc.ref, in_a);
+
+    var error_count = 0usize;
+    var codes = Vec<u16>.new();
+    let inputs = [in_v, in_a];
+
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        for fi in 0usize..inputs.len() {
+            let inp = inputs[fi].*;
+            for i in 0usize..inp.range.len_usize() {
+                let decl = inp.decl(i).unwrap();
+                continue while inp.owner(decl).unwrap().item_tag
+                    matches .mod_def or .use_stmt or .impl_use_stmt;
+                let sig = infra_headers.elaborate_decl_sig(pt.ref, inp, decl)# {
+                    emit_diag(d) => {
+                        if d.severity == .error_sev {
+                            error_count += 1usize;
+                            codes.push(d.code.number);
+                        }
+                    },
+                }
+                if sig is ok_sig! do {
+                    let _ =
+                        fc.ref.decls.set_signature(decl, TypeId.from_term(fc.ref.pool, ok_sig).unwrap());
+                } else {
+                    error_count += 1usize;
+                }
+            }
+        }
+    }
+
+    var builder = ImplIndexBuilder.new();
+    for fi in 0usize..inputs.len() {
+        let built = infra_impls.collect_impls(fc.ref, inputs[fi].*, builder.ref)# {
+            emit_diag(d) => {
+                if d.severity == .error_sev {
+                    error_count += 1usize;
+                    codes.push(d.code.number);
+                }
+            },
+        }
+        if built matches error _ {
+            error_count += 1usize;
+        }
+    }
+    fc.ref.impl_index.* = builder.freeze();
+
+    var pt = PerThread<fc.ref>.new(0u8);
+    for fi in 0usize..inputs.len() {
+        let inp = inputs[fi].*;
+        for i in 0usize..inp.range.len_usize() {
+            let decl = inp.decl(i).unwrap();
+            let row = inp.owner(decl).unwrap();
+            continue while not (row.item_tag matches .fn_def);
+            continue while row.body.is_none();
+            let done = elaborate_and_publish_body(pt.ref, inp, decl)# {
+                emit_diag(d) => {
+                    if d.severity == .error_sev {
+                        error_count += 1usize;
+                        codes.push(d.code.number);
+                    }
+                },
+            }
+            if done matches error _ {
+                error_count += 1usize;
+            }
+        }
+    }
+
+    CheckSummary { error_count: error_count, codes: codes }
+}
+
+-- ============================================================================
+-- 1. coherence_multiparam_soundness.rs (Issue 0064)
+-- ============================================================================
+test p0_coherence_multiparam_specialization_and_equal_precision_overlap {
+    let ok =
+        "pub trait Convert where To: Type { fn conv(*self) -> i32; } impl Convert<T> for i32 where "
+        "T: Type { fn conv(*self) -> i32 = 1i32; } impl Convert<i32> for i32 { fn conv(*self) -> "
+        "i32 = 2i32; } pub fn main() -> i32 { let x: i32 = 10i32; x.ref.as(Convert<i32>).conv() + "
+        "x.ref.as(Convert<u64>).conv() }";
+    let ok_res = check_source(ok);
+    std.panic.assert(ok_res.is_ok());
+
+    let bad =
+        "pub trait Convert where To: Type { fn conv(*self) -> i32; } impl Convert<i32> for T where "
+        "T: Type { fn conv(*self) -> i32 = 1i32; } impl Convert<U> for i32 where U: Type { fn "
+        "conv(*self) -> i32 = 2i32; }";
+    let bad_res = check_source(bad);
+    std.panic.assert(not bad_res.is_ok());
+    std.panic.assert(bad_res.has_code(diag_codes.E2601.number));
+}
+
+-- ============================================================================
+-- 2. ptc_bridge_soundness.rs (Issue 0059)
+-- ============================================================================
+test p0_ptc_bridge_user_methods_and_shadowed_type_never_hijacked {
+    var code = 0u16;
+    let src =
+        "pub struct Checker {} impl Checker { pub pure comptime fn is_struct(T: Type) -> bool { true "
+        "} pub pure comptime fn is_int(T: Type) -> bool { false } } pub struct Foo {} impl Foo { pub "
+        "pure comptime fn eq(A: Type, B: Type) -> bool { false } } pub pure comptime fn "
+        "my_size_of(T: Type) -> i64 { 999i64 } pub fn main() -> i32 { let a = inline if "
+        "Checker.is_struct(i32) { 10i32 } else { 99i32 }; let b = inline if Checker.is_int(i32) { "
+        "99i32 } else { 20i32 }; let c = inline if Foo.eq(i32, i32) { 99i32 } else { 42i32 }; let d "
+        "= inline if my_size_of(i32) == 999i64 { 7i32 } else { 99i32 }; a + b + c + d }";
+    let body = expr_tests.program(src, code.ref).unwrap();
+    std.panic.assert_eq(code, 0u16);
+
+    var saw_10 = false;
+    var saw_20 = false;
+    var saw_42 = false;
+    var saw_7 = false;
+    var saw_99 = false;
+    for i in 0usize..body.ops_slice().len() {
+        continue while body.ops_slice()[i].* != RawOp.lit_i64;
+        let v = body.data_slice()[i].*;
+        if v == 10u64 {
+            saw_10 = true;
+        }
+        if v == 20u64 {
+            saw_20 = true;
+        }
+        if v == 42u64 {
+            saw_42 = true;
+        }
+        if v == 7u64 {
+            saw_7 = true;
+        }
+        if v == 99u64 {
+            saw_99 = true;
+        }
+    }
+    std.panic.assert(saw_10 and saw_20 and saw_42 and saw_7);
+    std.panic.assert(not saw_99);
+}
+
+-- ============================================================================
+-- 3. visibility_soundness.rs (Issue 0062)
+-- ============================================================================
+test p0_visibility_cross_package_and_inline_mod_private_fields {
+    let vault =
+        "pub struct FakeBox { raw_addr: usize, pub tag: i32, } impl FakeBox { pub fn new(tag: i32) "
+        "-> FakeBox { FakeBox { raw_addr: 0usize, tag: tag } } pub fn addr(*self) -> usize { "
+        "self.raw_addr.* } }";
+    let app_ok =
+        "use vault.FakeBox; pub fn main() -> i32 { let b = FakeBox.new(7i32); let _ = b.ref.addr(); "
+        "b.tag }";
+    let ok = check_two_packages(vault, app_ok);
+    std.panic.assert(ok.is_ok());
+
+    let app_forge =
+        "use vault.FakeBox; pub fn main() -> FakeBox { FakeBox { raw_addr: 1usize, tag: 0i32 } }";
+    let forge = check_two_packages(vault, app_forge);
+    std.panic.assert(forge.has_code(diag_codes.E2271.number));
+
+    let app_read = "use vault.FakeBox; pub fn main() -> usize { let b = FakeBox.new(1i32); b.raw_addr }";
+    let read = check_two_packages(vault, app_read);
+    std.panic.assert(read.has_code(diag_codes.E2271.number));
+
+    let inline_priv_bad =
+        "mod inner { pub struct Secret { private key: i32, pub open: i32, } impl Secret { pub fn "
+        "make() -> Secret { Secret { key: 1i32, open: 2i32 } } } } pub fn bad() -> i32 { let s = "
+        "inner.Secret.make(); s.key }";
+    let priv_bad = check_source(inline_priv_bad);
+    std.panic.assert(priv_bad.has_code(diag_codes.E2271.number));
+}
+
+-- ============================================================================
+-- 4. soundness_wave3_elab.rs (Issues 0066, 0080, 0083, 0320, 0336, 0337)
+-- ============================================================================
+test p0_wave3_narrowing_invalidation_extern_safety_and_static_copy {
+    -- Issue 0066: direct assignment & alias write after non-null narrowing invalidate refinement.
+    let assign_bad =
+        "pub fn bad(a: *i32) -> i32 { var x: ?*i32 = a; if x != null { x = null; x.* } else { 0i32 "
+        "} }";
+    if check_source(assign_bad).is_ok() {
+        std.panic.panic("wave3: assign_bad unexpectedly passed");
+    }
+
+    let alias_bad =
+        "pub fn bad(a: *i32) -> i32 { var x: ?*i32 = a; let p = x.ref; if x != null { p.* = null; "
+        "x.* } else { 0i32 } }";
+    if check_source(alias_bad).is_ok() {
+        std.panic.panic("wave3: alias_bad unexpectedly passed");
+    }
+
+    let valid_narrow =
+        "pub fn good(a: *i32) -> i32 { let x: ?*i32 = a; if x != null { x.* } else { 0i32 } }";
+    if not check_source(valid_narrow).is_ok() {
+        std.panic.panic("wave3: valid_narrow failed");
+    }
+
+    -- Issue 0083: safe by-value read of non-Copy static rejected with E2225; .ref succeeds.
+    let non_copy_static =
+        "pub trait Clone {} pub trait Copy :- Clone {} impl Clone for i32 {} impl Copy for i32 {} "
+        "struct NonCopy { v: i32 } static S: NonCopy = NonCopy { v: 1i32 }; pub fn bad() -> "
+        "NonCopy { S }";
+    let nc_res = check_source(non_copy_static, .builtin_protocols = true);
+    if not nc_res.has_code(diag_codes.E2225.number) {
+        std.panic.panic("wave3: non_copy_static missing E2225");
+    }
+
+    let ref_static =
+        "pub trait Clone {} pub trait Copy :- Clone {} impl Clone for i32 {} impl Copy for i32 {} "
+        "struct NonCopy { v: i32 } impl NonCopy { pub fn get(*self) -> i32 { self.*.v } } "
+        "static S: NonCopy = NonCopy { v: 1i32 }; pub fn ok() -> i32 { S.ref.v.* + S.get() + S.v }";
+    if not check_source(ref_static, .builtin_protocols = true).is_ok() {
+        std.panic.panic("wave3: ref_static failed");
+    }
+
+    let static_by_val_method =
+        "pub trait Clone {} pub trait Copy :- Clone {} impl Clone for i32 {} impl Copy for i32 {} "
+        "struct NonCopy { v: i32 } impl NonCopy { pub fn take(self) -> i32 { self.v } } "
+        "static S: NonCopy = NonCopy { v: 1i32 }; pub fn bad() -> i32 { S.take() }";
+    if not check_source(static_by_val_method, .builtin_protocols = true).has_code(diag_codes.E2225.number) {
+        std.panic.panic("wave3: static_by_val_method missing E2225");
+    }
+
+    let static_non_copy_field =
+        "pub trait Clone {} pub trait Copy :- Clone {} impl Clone for i32 {} impl Copy for i32 {} "
+        "struct NonCopy { v: i32 } struct Outer { inner: NonCopy } "
+        "static S: Outer = Outer { inner: NonCopy { v: 1i32 } }; pub fn bad() -> NonCopy { S.inner }";
+    if
+        not check_source(static_non_copy_field, .builtin_protocols = true).has_code(diag_codes.E2225.number)
+    {
+        std.panic.panic("wave3: static_non_copy_field missing E2225");
+    }
+
+    -- Issue 0320: infinite loop diverges; while-loop yields void.
+    let div_ok = "pub fn diverge() -> i32 { while true {} }";
+    if not check_source(div_ok).is_ok() {
+        std.panic.panic("wave3: div_ok failed");
+    }
+    let while_bad = "pub fn bad(c: bool) -> i32 { while c {} }";
+    if check_source(while_bad).is_ok() {
+        std.panic.panic("wave3: while_bad unexpectedly passed");
+    }
+
+    -- Issue 0337: or-pattern alternatives must share compatible binding types.
+    let or_bad =
+        "enum E { a(i32), b(bool) } pub fn bad(e: E) -> i32 { e match { .a(x) or .b(x) => 1i32 } }";
+    if check_source(or_bad).is_ok() {
+        std.panic.panic("wave3: or_bad unexpectedly passed");
+    }
+}
+
+-- ============================================================================
+-- 5. soundness_wave5_elab.rs (Issues 0096, 0099, 0106, 0108)
+-- ============================================================================
+test p0_wave5_packed_ptr_deref_trait_conformance_and_closure_narrowing {
+    -- Issue 0099: unsafe fn cannot implement safe trait method (purity conformance is enforced
+    -- by `verify.conformance` with E7308 so body-aware purity diagnostics stay unified).
+    let unsafe_impl =
+        "trait T { fn run(*self) -> i32; } struct S {} impl T for S { unsafe fn run(*self) -> i32 { "
+        "1i32 } }";
+    if check_source(unsafe_impl).is_ok() {
+        std.panic.panic("wave5: unsafe_impl unexpectedly passed");
+    }
+
+    -- Issue 0106: postfix `.*` on concrete non-pointer rejected on rvalue and LHS.
+    let deref_i32 = "pub fn bad(x: i32) -> i32 { x.* }";
+    if check_source(deref_i32).is_ok() {
+        std.panic.panic("wave5: deref_i32 unexpectedly passed");
+    }
+    let deref_lhs = "pub fn bad() { var x: i32 = 1i32; x.* = 2i32; }";
+    if check_source(deref_lhs).is_ok() {
+        std.panic.panic("wave5: deref_lhs unexpectedly passed");
+    }
+
+    -- Issue 0108: closure mutating outer var invalidates occurrence narrowing across call.
+    let closure_bad =
+        "pub fn bad(a: *i32) -> i32 { var x: ?*i32 = a; let clear = || { x = null; }; if x != null "
+        "{ clear(); x.* } else { 0i32 } }";
+    if check_source(closure_bad).is_ok() {
+        std.panic.panic("wave5: closure_bad unexpectedly passed");
+    }
+}
+
+-- ============================================================================
+-- 6. soundness_wave6_elab.rs (Issues 0112, 0115, 0116, 0118, 0119, 0120)
+-- ============================================================================
+test p0_wave6_closures_dyn_cast_fn_ptr_effects_float_ranges_and_blanket_assoc {
+    -- Issue 0112: closure mutating outer var emits first-class capture_read + assign_capture.
+    var code = 0u16;
+    let mut_closure =
+        "pub fn f() -> i32 { var n: i32 = 10i32; let bump = || { n = n + 32i32; }; bump(); n }";
+    let body = expr_tests.program(mut_closure, code.ref).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.capture_read));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.assign_capture));
+
+    -- Issue 0116: coercing runtime-requires fn to plain fn ptr rejected (E2268), while HO-DOSL
+    -- verification contracts (`separated`, `repeatable`) remain eligible for `verify` projection.
+    let precond_ptr =
+        "verified fn checked(x: i32) -> i32 where requires x > 0i32 { x } pub fn bad() -> fn(i32) "
+        "-> i32 { checked }";
+    let p_res = check_source(precond_ptr);
+    std.panic.assert(p_res.has_code(diag_codes.E2268.number));
+
+    let verify_contract_cb =
+        "pub fn wrap(x: u32, p: *u32, f: fn(u32, *u32)) where outcomes f(x, p)'call_outcomes { "
+        "f(x, p); } pub fn touch(x: u32, p: *u32) where requires separated(carried_view(x), p), "
+        "outcomes write(p) {} pub fn ok(x: u32, p: *u32) where outcomes write(p) { wrap(x, p, touch); }";
+    if not check_source(verify_contract_cb).is_ok() {
+        std.panic.panic("wave6: verify_contract_cb failed");
+    }
+
+    -- Issue 0118: effect handler arm arity mismatch rejected.
+    let eff_arity = "effect ask() -> i32; pub fn bad() -> i32 { ask()# { ask(extra) => extra } }";
+    std.panic.assert(not check_source(eff_arity).is_ok());
+
+    -- Issue 0119: float ranges missing NaN and bare `not 1` rejected with E2301.
+    let float_nan = "pub fn bad(x: f64) -> i32 { x match { ..0.0 => 1i32, 0.0.. => 2i32 } }";
+    let fn_res = check_source(float_nan);
+    std.panic.assert(fn_res.has_code(diag_codes.E2301.number));
+    let not_one = "pub fn bad(x: i32) -> i32 { x match { not 1 => 1i32 } }";
+    std.panic.assert(check_source(not_one).has_code(diag_codes.E2301.number));
+
+    -- Issue 0120: T.as(Id).Out must NOT prematurely reduce against overridable blanket impl.
+    let blanket_assoc =
+        "pub trait Id { assoc Out: Type; } impl Id for T where T { assoc Out: Type = T; } impl Id "
+        "for u64 { assoc Out: Type = i32; } pub fn bad(x: T) -> T.as(Id).Out where T { x }";
+    std.panic.assert(not check_source(blanket_assoc).is_ok());
+}
+
+-- ============================================================================
+-- 7. soundness_wave7_elab.rs (Issues 0088, 0123, 0131)
+-- ============================================================================
+test p0_wave7_runtime_env_preservation_generic_bounds_and_bitvec_discriminants {
+    -- Issue 0088: generic struct preserves runtime-dependent allocator env and rejects mismatch.
+    let env_ok =
+        "struct Arena {} struct Handle where T, A, quote alloc: lift *A { v: T } struct Wrap where "
+        "U { inner: U } pub fn ok() -> i32 { let a = Arena {}; let h = Handle<i32, Arena, a.ref> { "
+        "v: 1i32 }; let w: Wrap<Handle<i32, Arena, a.ref>> = Wrap { inner: h }; w.inner.v }";
+    if not check_source(env_ok).is_ok() {
+        std.panic.panic("wave7: env_ok failed");
+    }
+
+    let env_bad =
+        "struct Arena {} struct Handle where T, A, quote alloc: lift *A { v: T } struct Wrap where "
+        "U { inner: U } pub fn bad() -> i32 { let a1 = Arena {}; let a2 = Arena {}; let h = "
+        "Handle<i32, Arena, a1.ref> { v: 1i32 }; let w: Wrap<Handle<i32, Arena, a2.ref>> = Wrap { "
+        "inner: h }; w.inner.v }";
+    if check_source(env_bad).is_ok() {
+        std.panic.panic("wave7: env_bad unexpectedly passed");
+    }
+
+    -- Issue 0123: ordinary generic enforces trait bounds, negated trait bounds, and type eq/neq.
+    let bound_bad =
+        "trait Marker {} fn need(x: T) where T, requires T :- Marker {} pub fn bad(x: U) where U { "
+        "need(x); }";
+    if check_source(bound_bad).is_ok() {
+        std.panic.panic("wave7: bound_bad unexpectedly passed");
+    }
+
+    let neg_contra =
+        "trait Marker {} fn forbid(x: T) where T, requires not (T :- Marker) {} pub fn bad(x: U) "
+        "where U, requires U :- Marker { forbid(x); }";
+    if check_source(neg_contra).is_ok() {
+        std.panic.panic("wave7: neg_contra unexpectedly passed");
+    }
+
+    let neg_unproved =
+        "trait Marker {} fn forbid(x: T) where T, requires not (T :- Marker) {} pub fn bad(x: U) "
+        "where U { forbid(x); }";
+    if check_source(neg_unproved).is_ok() {
+        std.panic.panic("wave7: neg_unproved unexpectedly passed");
+    }
+
+    let neg_ok =
+        "trait Marker {} fn forbid(x: T) where T, requires not (T :- Marker) {} pub fn ok(x: U) "
+        "where U, requires not (U :- Marker) { forbid(x); }";
+    if not check_source(neg_ok).is_ok() {
+        std.panic.panic("wave7: neg_ok failed");
+    }
+
+    let eq_bad =
+        "fn only_i32(x: T) where T, requires T == i32 {} pub fn bad(x: U) where U { only_i32(x); }";
+    if check_source(eq_bad).is_ok() {
+        std.panic.panic("wave7: eq_bad unexpectedly passed");
+    }
+
+    -- Issue 0131: duplicate explicit enum discriminants rejected with E2105, and
+    -- BitVec<8> discrete-tag enums reject duplicate or out-of-width encodings.
+    let dup_disc = "enum Status { ok = 10, err = 10 }";
+    if not check_source(dup_disc).has_code(diag_codes.E2105.number) {
+        std.panic.panic("wave7: dup_disc missing E2105");
+    }
+
+    let bv_attrs =
+        "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
+        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+        "pub pure comptime fn width(w: Integer) -> Object = { __flurry_enum_width: w } "
+        "pub const discrete_tag = { __flurry_discrete_tag: true } ";
+    let bv_dup =
+        std
+            .fmt
+            .format(
+                "{}^attrs.base_type(BitVec<8>) ^attrs.width(8) ^attrs.discrete_tag enum Bad {{ a = 1, b = 1 }}",
+                bv_attrs,
+            );
+    if check_source(bv_dup.as_str(), .attrs_protocols = true).is_ok() {
+        std.panic.panic("wave7: bv_dup unexpectedly passed");
+    }
+
+    let bv_oob =
+        std
+            .fmt
+            .format(
+                "{}^attrs.base_type(BitVec<8>) ^attrs.width(8) ^attrs.discrete_tag enum Bad {{ a = 300 }}",
+                bv_attrs,
+            );
+    if check_source(bv_oob.as_str(), .attrs_protocols = true).is_ok() {
+        std.panic.panic("wave7: bv_oob unexpectedly passed");
+    }
+}
+
+-- ============================================================================
+-- 8. soundness_wave8_elab.rs (Issues 0136, 0138)
+-- ============================================================================
+test p0_wave8_unannotated_effect_handle_null_and_parameterized_assoc {
+    -- Issue 0136: unannotated EffectHandle with null body + concrete arm infers concrete `?Hold`
+    -- (never leaving unresolved `Optional(TermId.ty_any)` on `res` or any body node).
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "effect ping(catch k: Continuation) -> i32; pub struct Hold { pub v: i32 } pub fn ok() -> "
+        "?Hold { let res = do { let _ = ping()#; null }# { ping(k) => { let _ = k; Hold { v: 42i32 } "
+        "} }; res }";
+    let hir = frontend(src, fc.ref.strings);
+    let range = ingest_file(fc.ref, hir.ref);
+    let input = UnitInput.new(hir.ref, range).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    var hold_decl: ?DeclId = null;
+    var ok_decl: ?DeclId = null;
+    for i in 0usize..range.len_usize() {
+        let d = input.decl(i).unwrap();
+        let sig =
+            infra_headers.elaborate_decl_sig(pt.ref, input, d)# {
+                emit_diag(_) => std.panic.panic("sig diag"),
+            }
+                .unwrap();
+        let _ = fc.ref.decls.set_signature(d, TypeId.from_term(fc.ref.pool, sig).unwrap());
+        let name = fc.ref.strings.get(input.owner(d).unwrap().name).unwrap();
+        if name == "Hold" {
+            hold_decl = d;
+        }
+        if name == "ok" {
+            ok_decl = d;
+        }
+    }
+    let ok_id = ok_decl.unwrap();
+    let _ =
+        elaborate_and_publish_body(pt.ref, input, ok_id)# {
+            emit_diag(_) => std.panic.panic("effect handle body diag"),
+        }
+            .unwrap();
+    let res_sym = fc.ref.strings.intern("res").unwrap();
+    let body_read = fc.ref.decls.body(ok_id).unwrap();
+    let bv = body_read.view();
+    var found_res = false;
+    let locals = bv.locals_slice();
+    for i in 0usize..locals.len() {
+        continue while locals[i].name.* != res_sym;
+        found_res = true;
+        let t = locals[i].ty.core.*;
+        std.panic.assert_eq(fc.ref.pool.tag_of(t), RawTermTag.optional);
+        let inner = TermId.from_raw(fc.ref.pool.data_of(t)).unwrap();
+        std.panic.assert(inner != TermId.ty_any);
+        std.panic.assert_eq(fc.ref.pool.data_of(inner), hold_decl.unwrap().raw_u32());
+    }
+    std.panic.assert(found_res);
+    let ops = bv.ops_slice();
+    for i in 0usize..ops.len() {
+        let op = ops[i].*;
+        continue while not (op matches .optional_absent or .optional_present or .effect_handle);
+        let eid = luna_body_ir.ExprId.from_index(i).unwrap();
+        let t = bv.ty_of(eid).unwrap().core;
+        if fc.ref.pool.tag_of(t) == RawTermTag.optional {
+            let inner = TermId.from_raw(fc.ref.pool.data_of(t)).unwrap();
+            std.panic.assert(inner != TermId.ty_any);
+        }
+    }
+
+    let ok_null_arm =
+        "effect ping(catch k: Continuation) -> i32; pub fn ok() -> ?i32 { let res = do { let x = "
+        "ping()#; x + 1i32 }# { ping(k) => { let _ = k; null } }; res }";
+    if not check_source(ok_null_arm).is_ok() {
+        std.panic.panic("wave8: ok_null_arm failed");
+    }
+
+    -- Issue 0138: parameterized specialization `Wrap<u64>` blocks premature `Wrap<T>.as(OutTy).Out`.
+    let spec_bad =
+        "pub struct Wrap where T { pub x: T } pub trait OutTy { assoc Out: Type; fn make(*self) -> "
+        "Self.Out; } impl OutTy for Wrap<T> where T { assoc Out: Type = i32; fn make(*self) -> i32 "
+        "{ 10i32 } } impl OutTy for Wrap<u64> { assoc Out: Type = u64; fn make(*self) -> u64 { 9u64 "
+        "} } pub fn bad(w: *Wrap<T>) -> i32 where T { w.as(OutTy).make() }";
+    if check_source(spec_bad).is_ok() {
+        std.panic.panic("wave8: spec_bad unexpectedly passed");
+    }
+
+    let spec_ok =
+        "pub struct Wrap where T { pub x: T } pub trait OutTy { assoc Out: Type; fn make(*self) -> "
+        "Self.Out; } impl OutTy for Wrap<T> where T { assoc Out: Type = i32; fn make(*self) -> i32 "
+        "{ 10i32 } } impl OutTy for Wrap<u64> { assoc Out: Type = u64; fn make(*self) -> u64 { 9u64 "
+        "} } pub fn ok(a: *Wrap<i32>, b: *Wrap<u64>) -> u64 { let x: i32 = a.as(OutTy).make(); let "
+        "y: u64 = b.as(OutTy).make(); y + x.as(u64) }";
+    if not check_source(spec_ok).is_ok() {
+        std.panic.panic("wave8: spec_ok failed");
+    }
+}
+
+-- ============================================================================
+-- 9. soundness_wave9_elab.rs (Issues 0149, 0154)
+-- ============================================================================
+test p0_wave9_null_rejected_for_non_optional_and_mutating_and_or_narrowing {
+    -- Issue 0149: `null` rejected for non-optional call params & composites.
+    let bad_nulls =
+        [
+            "fn take_ptr(p: *i32) -> i32 { p.* } pub fn bad() -> i32 { take_ptr(null) }",
+            "fn take_i32(x: i32) -> i32 { x } pub fn bad() -> i32 { take_i32(null) }",
+            "fn take_nr(x: NoReturn) -> i32 { let _ = x; 99i32 } pub fn bad() -> i32 { take_nr(null) }",
+            "pub fn bad(c: bool) -> i32 { let x: i32 = if c { null } else { 1i32 }; x }",
+            "struct Wrap where T { p: *T } pub fn bad() -> Wrap<i32> { Wrap { p: null } }",
+        ];
+    for i in 0usize..bad_nulls.len() {
+        if check_source(bad_nulls[i].*).is_ok() {
+            std.panic.panic("wave9: bad_nulls[{}] unexpectedly passed", i);
+        }
+    }
+
+    let ok_null =
+        "enum MyErr { Fail } fn take_opt(x: ?i32) -> i32 { if x != null { x } else { 0i32 } } fn "
+        "take_err_opt(x: !MyErr ?i32) -> i32 { let v = x! { _ => return 1i32 }; if v != null { v } "
+        "else { 42i32 } } pub fn ok() -> i32 { take_opt(null) + take_err_opt(null) }";
+    if not check_source(ok_null).is_ok() {
+        std.panic.panic("wave9: ok_null failed");
+    }
+
+    -- Issue 0154: mutating `and` RHS invalidates occurrence refinement; pure RHS preserves it.
+    let and_bad =
+        "pub fn bad(a: *i32) -> i32 { var x: ?*i32 = a; if x != null and do { x = null; true } { "
+        "x.* } else { 1i32 } }";
+    if check_source(and_bad).is_ok() {
+        std.panic.panic("wave9: and_bad unexpectedly passed");
+    }
+
+    let and_pure_ok =
+        "pub fn ok(a: *i32, flag: bool) -> i32 { let x: ?*i32 = a; if x != null and flag { x.* } "
+        "else { 1i32 } }";
+    if not check_source(and_pure_ok).is_ok() {
+        std.panic.panic("wave9: and_pure_ok failed");
+    }
+}
+
+-- ============================================================================
+-- 10 & 11. soundness_wave10_elab.rs (0156, 0158) & soundness_wave12_elab.rs (0161)
+-- ============================================================================
+test p0_wave10_wave12_bodyless_trait_requires_and_verified_subtyping {
+    -- Issue 0156: bodyless trait method with `requires` publishes contract-only BodyIr.
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src = "pub trait PosOp { verified fn op(*self, x: i32) -> i32 where requires x > 0i32; }";
+    let hir = frontend(src, fc.ref.strings);
+    let range = ingest_file(fc.ref, hir.ref);
+    let input = UnitInput.new(hir.ref, range).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    var op_decl: ?DeclId = null;
+    for i in 0usize..range.len_usize() {
+        let d = input.decl(i).unwrap();
+        let sig =
+            infra_headers.elaborate_decl_sig(pt.ref, input, d)# {
+                emit_diag(_) => std.panic.panic("sig diag"),
+            }
+                .unwrap();
+        let _ = fc.ref.decls.set_signature(d, TypeId.from_term(fc.ref.pool, sig).unwrap());
+        if input.owner(d).unwrap().item_tag == .fn_decl {
+            op_decl = d;
+        }
+    }
+    let op = op_decl.unwrap();
+    var unit = unit_elab.UnitElab.new(op);
+    let _ =
+        exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+            emit_diag(_) => std.panic.panic("contract body diag"),
+        }
+            .unwrap();
+    std.panic.assert(unit.body.body.root.is_none());
+    std.panic.assert(unit.body.body.contracts.requires_exprs.len > 0u32);
+
+    -- Issue 0158: impl dropping `verified` required by trait must be rejected.
+    let drop_verified =
+        "trait VerifiedOp { verified fn check(*self, x: i32) -> i32; } struct Impl {} impl "
+        "VerifiedOp for Impl { fn check(*self, x: i32) -> i32 { x } }";
+    std.panic.assert(not check_source(drop_verified).is_ok());
+}
+
+-- ============================================================================
+-- 12. soundness_wave15_elab.rs (Issue 0172)
+-- ============================================================================
+test p0_wave15_comptime_ensures_violations_and_requires_div_zero {
+    let bad_ensures =
+        "pure comptime fn LiePos(x: Integer) -> result: Integer where ensures result > 0 { x - 100 "
+        "} pub const BAD_VAL: Integer = LiePos(1);";
+    std.panic.assert(not check_source(bad_ensures, .eval_consts = true).is_ok());
+
+    let bad_second_ensures =
+        "pure comptime fn Bounded(x: i32) -> result: i32 where ensures result > 0i32, ensures "
+        "result < 10i32, { x } pub const BAD: i32 = Bounded(50i32);";
+    std.panic.assert(not check_source(bad_second_ensures, .eval_consts = true).is_ok());
+
+    let bad_div_req =
+        "pure comptime fn bad_req(d: i32) -> i32 where requires (10i32 / d) == 5i32 { 42i32 } pub "
+        "const BAD: i32 = bad_req(0i32);";
+    std.panic.assert(not check_source(bad_div_req, .eval_consts = true).is_ok());
+
+    let ok_ct =
+        "pure comptime fn LiePos(x: Integer) -> result: Integer where ensures result > 0 { x - 100 "
+        "} pure comptime fn Bounded(x: i32) -> result: i32 where ensures result > 0i32, ensures "
+        "result < 10i32, { x } pure comptime fn bad_req(d: i32) -> i32 where requires (10i32 / d) "
+        "== 5i32 { 42i32 } pub const OK_POS: Integer = LiePos(200); pub const OK_BOUND: i32 = "
+        "Bounded(5i32); pub const OK_REQ: i32 = bad_req(2i32);";
+    std.panic.assert(check_source(ok_ct, .eval_consts = true).is_ok());
+}
+
+-- ============================================================================
+-- 13. soundness_wave16_elab.rs (Issue 0176)
+-- ============================================================================
+test p0_wave16_parametric_error_row_forgery_rejected_and_widening_accepted {
+    let common =
+        "struct AErr { raw: u64 } struct BErr { ptr: *i32 } fn make_a(v: u64) -> ![AErr] i32 { "
+        "error AErr { raw: v } } fn id_rt(x: ![E] i32) -> &x ![E] i32 where E, { x } ";
+    let bad_bodies =
+        [
+            "pub fn bad(v: u64) -> ![E] i32 where E, { make_a(v) }",
+            "pub fn bad(x: ![A] i32) -> &x ![B] i32 where A, B, { id_rt(x) }",
+            "pub fn bad(x: ![E] i32) -> &x ![BErr] i32 where E, { id_rt(x) }",
+            "pub fn bad(c: bool, v: u64) -> ![E] i32 where E, { if c { make_a(v) } else { 0i32 } }",
+            "pub fn bad(a: AErr) -> ![E] i32 where E, { error a }",
+            "pub fn bad(x: ![A] i32) -> ![B] i32 where A, B, { let y = x!; y }",
+            "pub fn bad(x: ![E] i32) -> i32 where E, { x! {} }",
+        ];
+    for i in 0usize..bad_bodies.len() {
+        let src = std.fmt.format("{}{}", common, bad_bodies[i].*);
+        std.panic.assert(not check_source(src.as_str()).is_ok());
+    }
+
+    let ok_src =
+        "struct AErr { raw: u64 } fn make_a(v: u64) -> ![AErr] i32 { error AErr { raw: v } } pub "
+        "fn widen_g(x: ![A] i32) -> &x ![A, B] i32 where A, B, { x } pub fn widen_c(v: u64) -> "
+        "![AErr, E] i32 where E, { make_a(v) } pub fn ptc_eq(x: ![A] i32) -> &x ![B] i32 where A, "
+        "B, requires A == B, { x } pub fn handle_all(x: ![E] i32) -> i32 where E, { x! { _ => 0i32 "
+        "} }";
+    std.panic.assert(check_source(ok_src).is_ok());
+}
+
+-- ============================================================================
+-- 14. soundness_wave17_elab.rs (Issue 0179)
+-- ============================================================================
+test p0_wave17_f16_bf16_exact_body_nodes_and_comptime_arithmetic {
+    var code = 0u16;
+    let runtime_src =
+        "pub fn runtime_lits() -> f16 { let a: f16 = 1.5; let b: bf16 = 1.5; let c: f16 = 3; let d: "
+        "bf16 = -3bf16; let _ = b; let _ = c; let _ = d; a }";
+    let body = expr_tests.program(runtime_src, code.ref).unwrap();
+    std.panic.assert_eq(code, 0u16);
+
+    var saw_f16_15 = false;
+    var saw_f16_3 = false;
+    var saw_bf16_15 = false;
+    var saw_bf16_3 = false;
+    var saw_bf16_neg = false;
+    var f64_count = 0usize;
+    for i in 0usize..body.ops_slice().len() {
+        let op = body.ops_slice()[i].*;
+        let d = body.data_slice()[i].*;
+        if op == RawOp.lit_f16 {
+            if d == 0x3E00u64 {
+                saw_f16_15 = true;
+            }
+            if d == 0x4200u64 {
+                saw_f16_3 = true;
+            }
+        } else if op == RawOp.lit_bf16 {
+            if d == 0x3FC0u64 {
+                saw_bf16_15 = true;
+            }
+            if d == 0x4040u64 {
+                saw_bf16_3 = true;
+            }
+        } else if op == RawOp.float_neg {
+            let eid = luna_body_ir.ExprId.from_index(i).unwrap();
+            if body.ty_of(eid).unwrap().core == TermId.ty_bf16 {
+                saw_bf16_neg = true;
+            }
+        } else if op == RawOp.lit_f64 {
+            f64_count += 1usize;
+        }
+    }
+    std.panic.assert_eq(f64_count, 0usize);
+    std.panic.assert(saw_f16_15 and saw_f16_3 and saw_bf16_15 and saw_bf16_3 and saw_bf16_neg);
+
+    -- Comptime f16/bf16 division preserves exact IEEE binary16/bfloat16 rounding (0x3955 / 0x3F2B).
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let ct_src =
+        "pub comptime const BF16_A: bf16 = 1.5; pub comptime const BF16_B: bf16 = 2.25; pub "
+        "comptime const CT_BF16_DIV: bf16 = BF16_A / BF16_B; pub comptime const F16_A: f16 = 1.5; "
+        "pub comptime const F16_B: f16 = 2.25; pub comptime const CT_F16_DIV: f16 = F16_A / F16_B;";
+    let hir = frontend(ct_src, fc.ref.strings);
+    let range = ingest_file(fc.ref, hir.ref);
+    let input = UnitInput.new(hir.ref, range).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    for i in 0usize..range.len_usize() {
+        let d = input.decl(i).unwrap();
+        let sig =
+            infra_headers.elaborate_decl_sig(pt.ref, input, d)# {
+                emit_diag(_) => std.panic.panic("sig"),
+            }
+                .unwrap();
+        let _ = fc.ref.decls.set_signature(d, TypeId.from_term(fc.ref.pool, sig).unwrap());
+    }
+    var bf16_div_term: ?TermId = null;
+    var f16_div_term: ?TermId = null;
+    for i in 0usize..range.len_usize() {
+        let d = input.decl(i).unwrap();
+        let term =
+            infra_eval.elaborate_const_val(pt.ref, input, d)# {
+                emit_diag(_) => std.panic.panic("const eval"),
+            }
+                .unwrap();
+        let _ = fc.ref.decls.set_const_value(d, FrozenConstant.from_term(fc.ref.pool, term).unwrap());
+        let name = fc.ref.strings.get(input.owner(d).unwrap().name).unwrap();
+        if name == "CT_BF16_DIV" {
+            bf16_div_term = term;
+        }
+        if name == "CT_F16_DIV" {
+            f16_div_term = term;
+        }
+    }
+    let bf_t = bf16_div_term.unwrap();
+    let f16_t = f16_div_term.unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(bf_t), RawTermTag.val_bf16);
+    std.panic.assert_eq(fc.ref.pool.data_of(bf_t), 0x3F2Bu32);
+    std.panic.assert_eq(fc.ref.pool.tag_of(f16_t), RawTermTag.val_f16);
+    std.panic.assert_eq(fc.ref.pool.data_of(f16_t), 0x3955u32);
+}

@@ -1,7 +1,7 @@
 # Issue 0163: In-Place Element-Dropping Mutators `Box.{set, replace}`, `Slice.{fill, fill_with, clone_from_slice}`, and `Array.{fill, fill_with}` Omit `outcomes kill(...)` — 100% Safe Heap Use-After-Free
 
 - **Severity**: **Sev-0 (100% Safe Heap Use-After-Free in `builtin` & `std`)**
-- **Status**: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` with `--sysroot library-s1-wave12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` with `--sysroot library-s1-wave12`)
 - **Affected Subsystem**:
   - `library/std/mem/boxed.fl:116–132` (`Box.replace`, `Box.set`)
   - `library/builtin/mem/slice.fl:811–880` (`Slice.fill`, `Slice.fill_with`, `Slice.clone_from_slice`)

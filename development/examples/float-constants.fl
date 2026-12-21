@@ -1,14 +1,5 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias F32 = .f32'builtin;
-typealias F64 = .f64'builtin;
+typealias F32 = f32;
+typealias F64 = f64;
 const StoredType = F32;
 const StoredNaN = F32.NaN;
 const StoredInfinity = F64.Infinity;
@@ -22,7 +13,7 @@ comptime fn double() -> Tuple<F64, F64, F64> {
 }
 
 comptime fn direct() -> F32 {
-    (.f32'builtin).NaN
+    (f32).NaN
 }
 
 comptime fn constant_type() -> F32 {

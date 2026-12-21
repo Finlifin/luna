@@ -1,8 +1,5 @@
 -- Regression: dependent value indices retain their scope during associated
 -- initializer selection. Expected interpreter result: (bool true).
--- Run via development/cargo.py run -p luna -- <this-file> --interpret run.
-typealias Type = .Type'builtin;
-
 trait Base {
     assoc Key: Type;
     assoc initial: Key;
@@ -26,5 +23,5 @@ impl Child for Slot<T, seed> where T, seed: T {
 }
 
 fn run() -> bool {
-    Slot<bool, true>.as(Child).selected() and not Slot<bool, false>.as(Child).selected() and Slot<.u8'builtin, 7>.as(Child).selected() == 7
+    Slot<bool, true>.as(Child).selected() and not Slot<bool, false>.as(Child).selected() and Slot<u8, 7>.as(Child).selected() == 7
 }

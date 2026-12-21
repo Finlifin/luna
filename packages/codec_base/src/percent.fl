@@ -27,7 +27,7 @@ fn write_percent(input: Slice<u8>, out: *W, uppercase: bool, space_as_plus: bool
 
     let unres_lut = rfc3986_unreserved_lut();
     let pair_lut = if uppercase { hex_upper_pair_lut() } else { hex_lower_pair_lut() }
-    var cur = input.ref.as_ptr();
+    var cur = unsafe { input.ref.as_ptr() };
     var rem = len;
     var esc = Array<u8, 3>.from_repeat(37u8);
     let esc_ptr = unsafe { esc.as_mut_ptr() }
@@ -71,7 +71,7 @@ pub fn decode_percent_into(input: str, out: *W, .plus_as_space: bool = false) ->
     return while len == 0usize;
 
     let dec_lut = hex_dec_lut();
-    var cur = input.ptr();
+    var cur = unsafe { input.ptr() };
     var rem = len;
 
     unsafe {

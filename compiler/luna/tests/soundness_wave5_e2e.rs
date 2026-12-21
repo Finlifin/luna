@@ -276,9 +276,9 @@ impl Linear for Boxy<T> where T :- MustConsume {}
 
 pub trait Marker {}
 pub struct Wrap where T { val: i32, _m: builtin.mem.TypeMarker<T> }
-impl OptionCase for Wrap<T> where T :- Marker {
-    fn option_case_is_some(*self) -> bool { self.val.* != 0 }
-    fn option_case_null() -> Self { Wrap<T> { val: 0, _m: builtin.mem.make_type_marker<T>() } }
+unsafe impl OptionCase for Wrap<T> where T :- Marker {
+    pure fn option_case_is_some(*self) -> bool { self.val.* != 0 }
+    unsafe fn option_case_null() -> Self { Wrap<T> { val: 0, _m: builtin.mem.make_type_marker<T>() } }
 }
 
 pub fn main() -> i32 {
@@ -464,7 +464,7 @@ pub fn main() -> i32 {
 use std.mem.Rc;
 fn make_dangling() -> *i32 {
     let r = Rc<i32>.new(42);
-    r.with_ref(|p| p)
+    unsafe { r.with_ref(|p| p) }
 }
 pub fn main() -> i32 {
     make_dangling().*
@@ -506,7 +506,7 @@ pub fn main() -> i32 {
 use std.ffi.CString;
 fn make_dangling() -> *u8 {
     let cs = CString.new("hello")! { _ => builtin.control.runtime_abort() };
-    cs.as_ptr()
+    unsafe { cs.as_ptr() }
 }
 pub fn main() -> i32 {
     make_dangling().*.as(i32)
@@ -552,7 +552,7 @@ fn wrap_lazy(f: %c fn() -> T) -> LazyLock<T, c> where T: Type, c: Type.vars.Clos
 }
 pub fn main() -> i32 {
     let r = Rc<i32>.new(42);
-    let lz = wrap_lazy(|| -> i32 { r.as_ptr().* });
+    let lz = wrap_lazy(|| -> i32 { r.get() });
     require_send(lz);
     0
 }

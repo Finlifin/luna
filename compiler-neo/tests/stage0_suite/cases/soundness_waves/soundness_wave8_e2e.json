@@ -1,0 +1,428 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave8_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave8_e2e::wave8_runtime_soundness_o0_and_o2::combined",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse std.string.CowStr;\n\n-- \u2500\u2500 Issue 0139: Recursive & mutually recursive functions passed as fn pointers \u2500\u2500\nfn apply(f: fn(i32) -> i32, x: i32) -> i32 { f(x) }\n\nfn fact(n: i32) -> i32 {\n    if n <= 1 { 1 } else { n * apply(fact, n - 1) }\n}\n\nfn fa(n: i32) -> i32 { if n <= 0 { 0 } else { apply(fb, n - 1) } }\nfn fb(n: i32) -> i32 { if n <= 0 { 0 } else { apply(fa, n - 1) } }\n\n-- \u2500\u2500 Issue 0140: Proven verified calls & valid safe calls to requires-guarded callees \u2500\u2500\nverified fn need_pos(x: i32) -> result: i32\nwhere\n    requires x > 0,\n    ensures result > 0,\n{\n    x\n}\n\nverified fn div_pos(x: i32) -> i32 where requires x > 0 {\n    100 / x\n}\n\nverified fn ok_verified_caller(x: i32) -> i32 where requires x > 0 {\n    need_pos(x) + div_pos(x)\n}\n\nfn ok_safe_caller(x: i32) -> i32 {\n    need_pos(x)\n}\n\npub fn main() -> i32 {\n    -- 0139 checks\n    if fact(5) != 120 { return 1; }\n    if fa(4) != 0 { return 2; }\n\n    -- 0140 valid verified & safe calls\n    if ok_verified_caller(4) != 29 { return 3; }\n    var dyn_pos: i32 = 17;\n    if ok_safe_caller(dyn_pos) != 17 { return 4; }\n    if need_pos(10) != 10 { return 5; }\n\n    -- 0143 safe read-only CowStr.as_bytes()\n    let c_owned = CowStr.from_string(String.from_str(\"ABCD\"));\n    let b_owned = c_owned.as_bytes();\n    if b_owned.len() != 4usize or b_owned[0usize].* != 65u8 or b_owned[3usize].* != 68u8 {\n        return 6;\n    }\n    let c_empty = CowStr.empty();\n    if c_empty.as_bytes().len() != 0usize {\n        return 7;\n    }\n\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 runtime soundness (0139, 0140, 0143)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_runtime_soundness_o0_and_o2::0140_runtime_trap",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "verified fn need_pos(x: i32) -> result: i32\nwhere\n    requires x > 0,\n    ensures result > 0,\n{\n    x\n}\n\nfn call_safe(x: i32) -> i32 {\n    need_pos(x)\n}\n\npub fn main() -> i32 {\n    var bad: i32 = -5;\n    call_safe(bad)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0140: safe caller violating callee requires must trap at runtime."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0135_a_diverging_handle_uaf_double_move",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\neffect escape_op(catch k: builtin.Continuation) -> i32;\n\npub fn main() -> i32 {\n    let _ = do {\n        let _ = escape_op()#;\n        let d: i32 = builtin.control.runtime_abort();\n        d\n    }# {\n        escape_op(k) => {\n            let _ = k;\n            0\n        },\n    };\n    let b = Box<i32>.new(10);\n    let p = b.as_ptr();\n    let b1 = b;\n    let b2 = b;\n    builtin.mem.drop(b1);\n    let got = p.*;\n    let _ = b2.as_ptr().*;\n    got\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0135_a_diverging_handle_uaf_double_move)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0135_b_diverging_handle_stack_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "effect escape_op(catch k: builtin.Continuation) -> i32;\n\nfn dangling() -> *i32 {\n    let _ = do {\n        let _ = escape_op()#;\n        let d: i32 = builtin.control.runtime_abort();\n        d\n    }# {\n        escape_op(k) => {\n            let _ = k;\n            0\n        },\n    };\n    var local: i32 = 42;\n    local.ref\n}\n\npub fn main() -> i32 {\n    let p = dangling();\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0135_b_diverging_handle_stack_escape)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0135_c_diverging_handle_linear_leak",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "effect escape_op(catch k: builtin.Continuation) -> i32;\n\nstruct Ticket { v: i32 }\nimpl Linear for Ticket {}\n\npub fn main() -> i32 {\n    let _ = do {\n        let _ = escape_op()#;\n        let d: i32 = builtin.control.runtime_abort();\n        d\n    }# {\n        escape_op(k) => {\n            let _ = k;\n            0\n        },\n    };\n    let t = Ticket { v: 1 };\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0135_c_diverging_handle_linear_leak)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0135_d_diverging_handle_cont_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "effect get_local() -> i32;\neffect pause(catch k: builtin.Continuation) -> i32;\n\nfn worker() -> #[pause, get_local] i32 {\n    let x = pause()#;\n    x + get_local()#\n}\n\nfn steal() -> builtin.Continuation {\n    var local: i32 = 42;\n    do {\n        do {\n            let _ = worker();\n            let d: builtin.Continuation = builtin.control.runtime_abort();\n            d\n        }# {\n            pause(k) => k,\n        }\n    }# {\n        get_local() => local,\n    }\n}\n\npub fn main() -> i32 {\n    let _ = steal();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0135_d_diverging_handle_cont_escape)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0136_a_unannotated_null_handle_ptr_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "effect ping(catch k: builtin.Continuation) -> i32;\n\nfn dangling_opt() -> ?*i32 {\n    var local: i32 = 42;\n    let res = do {\n        let _ = ping()#;\n        null\n    }# {\n        ping(k) => {\n            let _ = k;\n            local.ref\n        },\n    };\n    res\n}\n\npub fn main() -> i32 {\n    dangling_opt() match {\n        p? => p.*,\n        null => 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0136_a_unannotated_null_handle_ptr_escape)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0136_b_unannotated_null_handle_cont_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "effect get_local() -> i32;\neffect pause(catch k: builtin.Continuation) -> i32;\n\nfn worker() -> #[pause, get_local] i32 {\n    let x = pause()#;\n    x + get_local()#\n}\n\nfn steal_ret_res() -> ?builtin.Continuation {\n    var local: i32 = 42;\n    let res = do {\n        do {\n            let _ = worker();\n            null\n        }# {\n            pause(k) => k,\n        }\n    }# {\n        get_local() => local,\n    };\n    return res;\n}\n\npub fn main() -> i32 {\n    let _ = steal_ret_res();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0136_b_unannotated_null_handle_cont_escape)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0138_parameterized_specialization_assoc_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Wrap where T { x: T }\n\ntrait OutTy {\n    assoc Out: Type;\n    fn make(*self) -> Self.Out;\n}\n\nimpl OutTy for Wrap<T> where T {\n    assoc Out: Type = i32;\n    fn make(*self) -> i32 = 10;\n}\n\nimpl OutTy for Wrap<u64> {\n    assoc Out: Type = u64;\n    fn make(*self) -> u64 = 42u64;\n}\n\nfn bad(w: Wrap<T>) -> i32 where T {\n    var ww = w;\n    let v: i32 = ww.as(OutTy).make();\n    v\n}\n\npub fn main() -> i32 {\n    bad<u64>(Wrap<u64> { x: 0u64 })\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0138_parameterized_specialization_assoc_type)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0140_a_verified_callee_requires_const_false",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "verified fn need_pos(x: i32) -> result: i32\nwhere\n    requires x > 0,\n    ensures result > 0,\n{\n    x\n}\n\nverified fn bad_caller() -> i32 {\n    need_pos(-5)\n}\n\npub fn main() -> i32 { bad_caller() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0140_a_verified_callee_requires_const_false)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0140_b_verified_callee_div_pos_zero",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "verified fn div_pos(x: i32) -> i32 where requires x > 0 {\n    100 / x\n}\n\nverified fn caller() -> i32 {\n    div_pos(0)\n}\n\npub fn main() -> i32 {\n    let _ = caller();\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0140_b_verified_callee_div_pos_zero)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0140_c_verified_callee_unproven_param",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "verified fn need_pos(x: i32) -> result: i32\nwhere\n    requires x > 0,\n    ensures result > 0,\n{\n    x\n}\n\nverified fn bad_unproven(x: i32) -> i32 {\n    need_pos(x)\n}\n\npub fn main() -> i32 { bad_unproven(1) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0140_c_verified_callee_unproven_param)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0141_b_vecdeque_swap_invalidates_as_slices",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse std.collections.VecDeque;\n\npub fn main() -> i32 {\n    var dq = VecDeque<i32>.new();\n    dq.push_back(10);\n    dq.push_back(20);\n    let sl = dq.as_slices();\n    let _ = dq.swap(0usize, 1usize);\n    sl.get(0usize) match {\n        v? => v,\n        null => 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0141_b_vecdeque_swap_invalidates_as_slices)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0142_a_pub_fn_grow_vec_hides_kill",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\npub fn grow_vec(v: *Vec<i32>) {\n    var i: i32 = 0;\n    while i < 64 { v.push(i); i = i + 1; }\n}\n\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(10);\n    v.push(20);\n    let sl = v.as_slice();\n    grow_vec(v.ref);\n    sl[0usize].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0142_a_pub_fn_grow_vec_hides_kill)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0142_b_pub_fn_grow_str_hides_kill",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\npub fn grow_str(s: *String) {\n    s.push_str(\"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\");\n}\n\npub fn main() -> i32 {\n    var s = String.from_str(\"ABCD\");\n    let view = s.as_str();\n    grow_str(s.ref);\n    let copy = String.from_str(view);\n    copy.as_bytes()[0usize].*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0142_b_pub_fn_grow_str_hides_kill)."
+    },
+    {
+      "id": "soundness_wave8_e2e::wave8_compile_time_rejections::0143_cowstr_ptr_requires_unsafe",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse std.string.CowStr;\n\npub fn main() -> i32 {\n    let c = CowStr.from_string(String.from_str(\"ABCD\"));\n    c.ptr().* = 0xFFu8;\n    let s: str = c.as_str();\n    let owned = String.from_str(s);\n    owned.as_bytes()[0usize].*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 8 compile-time soundness rejection (0143_cowstr_ptr_requires_unsafe)."
+    }
+  ]
+}

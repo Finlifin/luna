@@ -149,8 +149,8 @@ pub fn plain_scalar(x: i32) -> i32 {
 }
 
 pub fn main() -> i32 {
-    let r = hot_vector_step(2.0f32, 3.0f32, 4.0f32);
-    let c = crc_step(1u32);
+    let r = unsafe { hot_vector_step(2.0f32, 3.0f32, 4.0f32) };
+    let c = unsafe { crc_step(1u32) };
     let p = plain_scalar(3i32);
     if r > 9.5f32 and c == 2u32 and p == 5i32 {
         0i32

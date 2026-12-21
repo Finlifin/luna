@@ -51,7 +51,7 @@ fn lane_bits(t: TermId) -> ?u32 {
     }
 }
 
-fn vector(pool: *SemanticPool<>, storage: DeclId, ty: TypeRef, symbolic: bool) -> ?Vector {
+fn vector(pool: *SemanticPool, storage: DeclId, ty: TypeRef, symbolic: bool) -> ?Vector {
     let core = ty.core;
     return null while ty.has_runtime_env()
         or not pool.contains(core)
@@ -122,7 +122,7 @@ impl SimdSignature {
     -- validation is the default and requires concrete supported widths.
     pub fn accepts(
         self,
-        pool: *SemanticPool<>,
+        pool: *SemanticPool,
         storage: DeclId,
         args: Slice<TypeRef>,
         output: TypeRef,
@@ -173,7 +173,7 @@ impl SimdSignature {
 }
 
 test vector_signatures_preserve_storage_identity_and_lane_constraints {
-    var p = SemanticPool<>.new();
+    var p = SemanticPool.new();
     let storage = DeclId.new(3u32).unwrap();
     let other = DeclId.new(5u32).unwrap();
     let n = p.alloc_term(RawTermTag.val_int, 4u32);

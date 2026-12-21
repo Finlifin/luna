@@ -1,7 +1,7 @@
 # Issue 0298: `flow_behavior` Evaluates Call Preconditions & Self-Recursion `decreases` in Post-All-Args `env` — Infinite Recursion Certified `verified` + `P5` (`O0=139` Stack Overflow vs `O2=0` `willreturn` UB) & `verified` P5 Div-by-Zero Trap (`O0/O2=132`)
 
 - **Severity**: **Sev-0** (Soundness collapse of BOTH the `verified fn` / `decreases` termination prover AND callee `requires` precondition verification: certifies infinite recursion as `^attrs.purity.p5` `TERMINATES` + LLVM `willreturn`, causing stack overflow at `-O0` and LLVM `willreturn` UB deletion at `-O2`; certifies division-by-zero in a `verified fn` + `^attrs.purity.p5` `NO_TRAP_OR_UNWIND` function -> `SIGILL` `132`)
-- **Status**: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121`, `--sysroot library-s1-astra3`)
+- **Status**: Resolved on `swarm/fix-verify` (`fcu_verify/src/{arith_prover.rs,flow_behavior.rs}`: freeze per-argument `ARG_SNAP_BASE` snapshots at argument evaluation order for `Call`, `CallSimple`, `DynCall`, and `BitSelection::Window`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/flow_behavior.rs:2876-2955` (`ExprView::Call` & `ExprView::CallSimple` walk all arguments mutating `env`, then pass post-all-args `env` and raw `arg_exprs` to `check_direct_self_call` and `check_callee_preconditions`)
   - `compiler/fcu_verify/src/flow_behavior.rs:1705-1845` (`check_callee_body_preconditions` & `check_direct_self_call` re-evaluate `arg_exprs[i]` in the final `env` instead of using each argument's `ArithVal` captured when `arg_i` was evaluated)

@@ -1,7 +1,7 @@
 # Issue 0264: `AssignLocal` and `AssignPlace` Omit `invalidate_layout` for Structs and Arrays Containing Enums — 100%-Safe Enum Type-Confusion `SIGSEGV`
 
 - **Severity**: Sev-0 (Missing `E7303` layout-invalidation check enabling 100%-safe enum payload type confusion and `SIGSEGV` at both `-O0` and `-O2`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `b965adfe`. Originally: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:3661-3676` (`ExprView::AssignLocal` only calls `state.invalidate_layout(nid, expr)` when `state.nodes[nid].is_enum` is true)
   - `compiler/fcu_verify/src/memory_effects.rs:3727-3736` (`ExprView::AssignPlace` only calls `state.invalidate_layout(nid, expr)` when `state.nodes[nid].is_enum || type_is_enum(self.pt.fcu, val_ty)` is true)

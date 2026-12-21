@@ -433,12 +433,25 @@ impl Parser<'_> {
 
     fn try_path_component(&mut self, member: bool) -> ParseResult {
         self.scoped(|p| {
-            let mut anchors = Vec::new();
-            while matches!(p.peek_next_token().kind, TokenKind::At | TokenKind::Dot) {
-                anchors.push(p.peek_next_token().kind);
-                p.eat_tokens(1);
+            if p.peek_next_token().kind == TokenKind::At {
+                return Err(ParseError::invalid_syntax(
+                    "`@` is reserved for macros and cannot be used as a package path prefix; use a normal lexical path or leading `.` for parent scopes".to_string(),
+                    TokenKind::At,
+                    p.next_token_span(),
+                ));
             }
-            let mut left = if member || anchors.last() == Some(&TokenKind::Dot) {
+            let mut dot_count = 0usize;
+            while p.eat_token(TokenKind::Dot) {
+                dot_count += 1;
+            }
+            if p.peek_next_token().kind == TokenKind::At {
+                return Err(ParseError::invalid_syntax(
+                    "`@` is reserved for macros and cannot be used in paths".to_string(),
+                    TokenKind::At,
+                    p.next_token_span(),
+                ));
+            }
+            let mut left = if member || dot_count > 0 {
                 p.try_member_id()?
             } else {
                 p.try_id()?
@@ -541,13 +554,8 @@ impl Parser<'_> {
                     .add_single_child(alias)
                     .build(&mut p.ast);
             }
-            for anchor in anchors.into_iter().rev() {
-                let kind = if anchor == TokenKind::At {
-                    NodeKind::PackagePath
-                } else {
-                    NodeKind::SuperPath
-                };
-                left = NodeBuilder::new(kind, p.current_span())
+            for _ in 0..dot_count {
+                left = NodeBuilder::new(NodeKind::SuperPath, p.current_span())
                     .add_single_child(left)
                     .build(&mut p.ast);
             }
@@ -574,20 +582,11 @@ impl Parser<'_> {
                         .add_single_child(sub_path)
                         .build(&mut p.ast))
                 }
-                TokenKind::At => {
-                    p.eat_tokens(1);
-                    let sub_path = p.try_prefix_path()?;
-                    if sub_path == 0 {
-                        return Err(ParseError::invalid_syntax(
-                            "Expected a sub-path after '@'".to_string(),
-                            p.peek_next_token().kind,
-                            p.next_token_span(),
-                        ));
-                    }
-                    Ok(NodeBuilder::new(NodeKind::PackagePath, p.current_span())
-                        .add_single_child(sub_path)
-                        .build(&mut p.ast))
-                }
+                TokenKind::At => Err(ParseError::invalid_syntax(
+                    "`@` is reserved for macros and cannot be used as a package path prefix; use a normal lexical path or leading `.` for parent scopes".to_string(),
+                    TokenKind::At,
+                    p.next_token_span(),
+                )),
                 _ => Ok(0),
             }
         })

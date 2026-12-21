@@ -1,8 +1,7 @@
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 pure comptime fn Bits<N: Int> -> Type {
-    .BitVec'builtin<N>
+    BitVec<N>
 }
 
 pure comptime fn Tagged<T: Type, N: Int> -> Type {
@@ -29,13 +28,13 @@ fn generic(value: Tagged<T, 8>) -> Tagged<T, 8> where T {
 }
 
 comptime fn Observed() -> Type {
-    Tagged<.u8'builtin, 18446744073709551616>
+    Tagged<u8, 18446744073709551616>
 }
 
 comptime fn Negative() -> Type {
     Bits<-1>
 }
 
-fn forwarded(value: Tagged<.u8'builtin, 8>) -> Tagged<.u8'builtin, 8> {
-    generic<.u8'builtin>(value)
+fn forwarded(value: Tagged<u8, 8>) -> Tagged<u8, 8> {
+    generic<u8>(value)
 }

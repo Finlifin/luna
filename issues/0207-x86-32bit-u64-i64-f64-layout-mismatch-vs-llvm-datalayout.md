@@ -1,7 +1,7 @@
 # Issue 0207: 32-bit x86 (`--build-target x86 linux 32`) `i64`/`u64`/`f64` Alignment Hardcoded to 8 vs LLVM `i686` 4-Byte ABI Alignment
 
 - **Severity**: Sev-0 (Total struct layout, field offset, array stride, and C ABI mismatch between Flurry layout engine and LLVM codegen on 32-bit x86 targets)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved — `semantic_pool::TargetData` now carries target-aware `i64_align`/`f64_align`/`i128_align` (`for_arch_os`/`for_triple`, giving 4-byte `i64`/`u64`/`f64` alignment on System V i386 `i686-*-linux-*`), wired across `semantic_pool/src/layout.rs`, `comptime_vm/src/world.rs`, `fcu_iir/src/{lower.rs,llvm_emit.rs,c_abi.rs}`, and `luna/src/host/tools.rs`, with unit and `i686-unknown-linux-gnu` LLVM IR parity regression tests.
 - **Affected Subsystem**:
   - `compiler/semantic_pool/src/layout.rs:868-874` (`Primitive::I64 | Primitive::U64 | Primitive::F64` hardcoded to `align: 8`, `I128 | U128` hardcoded to `align: 16`)
   - `compiler/fcu_iir/src/llvm_emit.rs` (emits LLVM `{ i8, i64 }` / `{ i8, double }` structs under `i686-unknown-linux-gnu` datalayout `f64:32:64`, default `i64:32:64`)

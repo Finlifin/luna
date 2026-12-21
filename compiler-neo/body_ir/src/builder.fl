@@ -55,10 +55,10 @@ where
 {
     pub body: BodyIr<.A = A, .allocator = allocator>,
 
-    impl use @operands.operands;
-    impl use @expressions.expr_builder;
-    impl use @patterns.pat_builder;
-    impl use @matrix.matrix;
+    impl use operands.operands;
+    impl use expressions.expr_builder;
+    impl use patterns.pat_builder;
+    impl use matrix.matrix;
 }
 
 impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {

@@ -5,7 +5,7 @@ use std.prelude.*;
 use term_ids.{RawTermTag, RuntimeEnvId, TermId}
 
 struct ArgumentScope {
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     seen: HashSet<u64>,
     env: RuntimeEnvId = RuntimeEnvId.empty,
 }
@@ -52,16 +52,12 @@ impl ArgumentScope {
 
 -- A quote needs only the identity. Unlike an ordinary comptime
 -- argument, a global runtime term need not supply a runtime value.
-pub fn closed_identity(
-    pool: *SemanticPool<>,
-    term: TermId,
-    .env: RuntimeEnvId = RuntimeEnvId.empty,
-) -> bool {
+pub fn closed_identity(pool: *SemanticPool, term: TermId, .env: RuntimeEnvId = RuntimeEnvId.empty) -> bool {
     var scope = ArgumentScope { pool: pool, seen: HashSet<u64>.new(), env: env }
     scope.ref.closed(term, 0u32, 0u32)
 }
 
-pub fn all_closed(pool: *SemanticPool<>, terms: Slice<TermId>) -> bool {
+pub fn all_closed(pool: *SemanticPool, terms: Slice<TermId>) -> bool {
     var scope = ArgumentScope { pool: pool, seen: HashSet<u64>.new() }
     for i in 0usize..terms.len() {
         return false while pool.sort(terms[i].*) == .runtime_val

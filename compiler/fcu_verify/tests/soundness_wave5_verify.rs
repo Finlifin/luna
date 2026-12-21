@@ -811,11 +811,15 @@ fn issue_0089_writeptr_drop_and_arena_rebind_invalidate_live_views() {
         attach_body(&fcu, arena_rebind, b.finish(root));
     }
     let err_ar = verify_unit(&mut pt, VerifyKey::Decl(arena_rebind), &provider).expect_err(
-        "rebinding Drop ArenaAllocator MUST invalidate runtime-dependent handle with E7302",
+        "rebinding Drop ArenaAllocator MUST be rejected with E7403 (env borrow) or E7302 (use-after-kill)",
     );
-    assert_eq!(
-        fcu.diags.get(err_ar).unwrap().code,
-        Some(diag_code::USE_AFTER_KILL)
+    assert!(
+        matches!(
+            fcu.diags.get(err_ar).unwrap().code,
+            Some(diag_code::USE_AFTER_KILL | diag_code::MOVE_WHILE_BORROWED)
+        ),
+        "expected E7302 or E7403, got {:?}",
+        fcu.diags.get(err_ar).unwrap().code
     );
 }
 

@@ -1,7 +1,6 @@
 -- Actual library Tuple/meta.List identities, with a computed pattern in a quote contract.
 -- Resource-checked native compilation currently rejects the observation of this affine Tuple.
 -- Requires tuples -> meta package dependency, Tuple/meta.List bindings, and resources Copy/Drop.
-use tuples.Tuple;
 
 trait Checked {
     quote fn keep(self, pair: Tuple<bool, bool>) -> bool

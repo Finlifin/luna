@@ -1,8 +1,8 @@
 -- Fixed-mask representation exercised by the source execution test.
 -- Registers deliberately use BitVec<5>; arbitrary-width integer u5 remains
 -- a separate compiler/library prerequisite of the full documentation example.
-typealias Word = .u32'builtin;
-typealias RegisterBits = .BitVec'builtin<5>;
+typealias Word = u32;
+typealias RegisterBits = BitVec<5>;
 
 ^attrs.layout.base_type(Word)
 ^attrs.layout.width(32)

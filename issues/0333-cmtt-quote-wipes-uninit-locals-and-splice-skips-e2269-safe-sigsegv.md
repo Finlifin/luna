@@ -1,7 +1,7 @@
 # Issue 0333: CMTT `quote` (`'(...)`) Wipes `elab.uninit_locals` While Mirroring Outer Locals and Splice Skips `E2269` — 100% Safe Uninitialized-Pointer `SIGSEGV`
 
 - **Severity**: Sev-0 (100% safe dereference of uninitialized `undefined` pointer -> `SIGSEGV` at `-O0` and LLVM `undef` miscompilation at `-O2`)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/cmtt_elab.rs:192-234` (`elaborate_code_quote` mirrors outer runtime locals as `default_caller_local` ports while swapping `elab.uninit_locals` with an EMPTY `frag_uninit = FxHashSet::default()`)
   - `compiler/fcu_elab/src/cmtt_elab.rs:508-525` (`elaborate_code_splice` verifies `is_local_in_active_scope(dl)` for `default_caller_local` ports but NEVER calls `elab.check_local_initialized(dl, span)?`!)

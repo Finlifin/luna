@@ -1,3 +1,11 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
+{-
+    Composes the Silver layout, window, graphics and text packages.
+    See THIRD_PARTY_NOTICES.md for sources and credits.
+-}
+
 {-
     `silver_gui` — Top-level Flurry-native GUI framework integrating:
     - `silver_i18n` (BCP-47 locales, CLDR plurals, RTL, direct-passing `#locale_ctx`)
@@ -15,6 +23,14 @@
 -}
 pub use silver_draw.{Ease, Motion, Pose, Transition}
 
+pub mod overlay;
+
+pub use overlay.Overlay;
+
+pub mod interaction;
+
+pub use interaction.{Action, ActionGroup, Interaction, KeyResponse, Phase, Role, SemanticNode, Shortcut}
+
 pub mod app;
 pub mod fixed;
 pub mod mounting;
@@ -24,7 +40,7 @@ pub use mounting.{BindingSet, CellEffect, Handle, MountableView, MountedState}
 pub mod control_chain;
 pub mod motion;
 
-pub use motion.InteractionSprings;
+pub use motion.{InteractionSprings, Reflow, Tween}
 
 pub mod dsl;
 pub mod runtime;
@@ -38,7 +54,7 @@ mod controls;
 pub mod desktop;
 mod window_frame;
 
-pub use silver_window.native.WindowDecoration;
+pub use silver_window.native.{FileDialog, WindowDecoration}
 
 pub mod viewport;
 pub mod scroll;
@@ -47,7 +63,7 @@ pub use scroll.{ScrollAxis, ScrollBar, ScrollGeometry, ScrollInput, ScrollState,
 
 pub mod canvas_view;
 
-pub use canvas_view.{CanvasConfig, CanvasEvent, CanvasFrame, CanvasSurface, CanvasView}
+pub use canvas_view.{CanvasConfig, CanvasEvent, CanvasFrame, CanvasSurface, CanvasView, Image, ImageFit}
 pub use viewport.Viewport;
 
 pub use desktop.{DesktopController, DesktopSession}
@@ -61,7 +77,7 @@ pub use style.{Appearance, StyleSheet}
 
 mod tests;
 
-pub use app.{GuiErr, SilverApp}
+pub use app.{GuiErr, SilverApp, SvgIcon}
 pub use colors.{Accent, ColorScheme, SchemeMode}
 pub use control_chain.{
     ActiveAnimGuard,
@@ -93,25 +109,33 @@ pub use dsl.{
     UiNodeKind,
     UiProps,
     Visual,
+    WideTrack,
     branch,
     button,
     canvas,
     card,
     components,
     each,
+    flow,
     framebuffer,
     grid,
     hbox,
     label,
     panel,
+    positioned,
     progress,
     repeat,
     secondary_button,
     show_if,
     slider,
     spacer,
+    stack,
+    svg_button,
+    svg_image,
     toggle_button,
     vbox,
+    wide_progress,
+    wide_slider,
 }
 pub use runtime.{
     CoroutineStep,
@@ -127,9 +151,10 @@ pub use runtime.{
     pull_event,
     widget_wait,
 }
-pub use theme.{Theme, theme_ctx}
+pub use theme.{Density, Theme, theme_ctx}
 
 -- Convenient top-level re-exports from independent Silver packages
+pub use silver_draw.BezierPrimitive;
 pub use silver_draw.{BackendKind, DualRenderBackend, FrameSubmission, PresentationState, SpringProperty, SpringTrack}
 pub use silver_i18n.{Direction, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx}
 pub use silver_layout.{
@@ -147,8 +172,26 @@ pub use silver_layout.{
     Vec2,
     layout_style,
 }
-pub use silver_raster.{FillStyle, OklchColor}
+pub use silver_raster.{BackdropFilter, FillStyle, LumaPaint, MeshGradient, Monochrome, OklchColor}
 pub use silver_text.{GlyphAtlas, TextRope, TextShaper, TextStyle}
 pub use silver_window.{KeyCode, KeyModifiers, PlatformKind, PointerButton, WindowConfig, WindowEvent, WindowId, WindowManager, window_config}
 
 pub use wgpu_kit.LinearColor;
+
+pub mod workspace;
+
+pub use workspace.{DocumentTabs, MasterDetail, PageStack, ResponsiveLayout, Splitter}
+
+pub mod model;
+
+pub use model.{ColumnHeader, EditableModel, Expansion, ItemModel, Record, RowMap, Select, SelectionModel, SortColumn}
+
+pub mod feedback;
+
+pub use feedback.DragGesture;
+
+pub use silver_draw.{PathStroke, StrokePattern}
+
+pub mod material;
+
+pub use material.{FloatingPanel, GlassPanel, ImageBackground, Material}

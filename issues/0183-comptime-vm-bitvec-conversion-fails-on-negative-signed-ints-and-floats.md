@@ -1,7 +1,7 @@
 # Issue 0183: `comptime_vm` `'bitvec` Conversion (`UnaryConvOp::TakeBits` / `BitConvert`) Rejects Negative Signed Integers (`i8`–`i128`) and Floats (`f16`/`bf16`/`f32`/`f64`)
 
 - **Severity**: **Sev-2 (Comptime vs Runtime Semantic Divergence on Builtin `'bitvec` Conversions)**
-- **Status**: Open (verified on `sound/fixes@5836c08d`, `luna-s1-wave16`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@5836c08d`, `luna-s1-wave16`)
 - **Affected Subsystems**:
   - `compiler/comptime_vm/src/ops_kernel.rs:656-680` (`eval_unary_conv` for `UnaryConvOp::BitConvert | UnaryConvOp::TakeBits` into `Primitive::BitVec(width)`)
   - `compiler/comptime_vm/src/vm.rs:2633-2641` & `8344` (`try_pack_val_to_bitvec`)

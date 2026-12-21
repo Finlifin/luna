@@ -1,7 +1,7 @@
 # Issue 0284: `memory_effects` Direct, Indirect, and `dyn Trait` Calls Omit Layout Invalidation for Structs/Aggregates Containing Enums — Safe `SIGSEGV`
 
 - **Severity**: Sev-0 (100%-safe enum payload type-confusion `SIGSEGV` at both `-O0` and `-O2` across direct function calls, indirect calls, and `dyn Trait` calls taking `*Wrap` where `Wrap` contains an enum)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:815, 836` (`TwoGraphState::new` sets `node.is_enum` via shallow `type_is_enum` instead of recursive `type_may_contain_enum`)
   - `compiler/fcu_verify/src/memory_effects.rs:5070` (`ExprView::DynCall` `may_own_interior` checks shallow `type_is_enum(pointee)`)

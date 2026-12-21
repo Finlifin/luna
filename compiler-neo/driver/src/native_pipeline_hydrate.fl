@@ -1,0 +1,424 @@
+{-
+    `luna_driver.native_pipeline_hydrate` — Hydration and artifact publishing stage of
+    the Proposal 0013 native pipeline: `HydrationGraph` construction, atomic file
+    publishing, `.flprod` + `HydrationManifest` emission, and Path 1 (`.flpatch` warm
+    `pwrite`) / Path 2 (zero-roundtrip parallel) / Path 3 (bounded streaming) ELF64
+    hydration.
+-}
+use luna_base.{Digest256, SymId, str_as_bytes}
+use luna_fcu.Fcu;
+use luna_hydrate.{
+    DirtyCguPatch,
+    HOTPATCH_MAX_DIRTY_PCT,
+    HotpatchCguEntry,
+    HotpatchState,
+    LinkConfig,
+    SlackBlock,
+    StreamingLinkConfig,
+    atomic_publish_file,
+    compute_global_link_plan,
+    deserialize_hotpatch_state,
+    encode_flprod,
+    link_path_parallel_products,
+    link_path_streaming_to_file,
+    patch_elf_file_in_place,
+    serialize_hotpatch_state,
+    sort_indices_by_cgu_key,
+}
+use luna_pipeline.{
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    DomainId,
+    EmitSubOutput,
+    HydrateFormat,
+    HydrateGroupId,
+    HydrateNodeId,
+    HydrateOp,
+    HydrationGraph,
+    HydrationManifest,
+    HydrationManifestDisplay,
+    ManifestEntry,
+    SectionKind,
+}
+use native_attrs.intern_str;
+use requests.{BackendKind, DriverErr, HydrateMode, SessionOptions}
+use std.path.Path;
+use std.prelude.*;
+
+pure fn is_text_section_kind(kind: SectionKind) -> bool =
+    kind matches .text_hot or .text_normal or .text_cold;
+
+fn build_hydration_graph(
+    fc: *Fcu,
+    domain: DomainId,
+    format: HydrateFormat,
+    out_label: str,
+    opts: SessionOptions,
+) -> !DriverErr HydrationGraph {
+    var graph = HydrationGraph.new();
+    let lbl = intern_str(fc, out_label)!;
+    let node = graph
+        .add_node(
+            HydrateOp.merge,
+            domain,
+            HydrateGroupId.primary,
+            format,
+            Slice<HydrateNodeId>.empty(),
+            lbl,
+            .separate_debug = opts.separate_debug,
+            .streaming_budget_bytes = opts.hydrate_mem_budget,
+        )! {
+        _ => return error DriverErr.LinkFailed,
+    }
+    graph.add_emit(node, EmitSubOutput.primary, lbl)! {
+        _ => return error DriverErr.LinkFailed,
+    }
+    graph.verify_dag()! {
+        _ => return error DriverErr.LinkFailed,
+    }
+    graph
+}
+
+fn publish_file_atomic(
+    output_path: str,
+    bytes: Slice<u8>,
+    executable: bool,
+    .durability_fsync: bool = false,
+) -> !DriverErr void {
+    let parent = Path.new(output_path).parent().unwrap_or(Path.new("."));
+    let parent_str = if parent.is_empty() { "." } else { parent.as_str() }
+    let tmp = std.fmt.format("{}/.luna-p13-{}.tmp", parent_str, std.process.id());
+    atomic_publish_file(
+        output_path,
+        tmp.as_str(),
+        bytes,
+        executable,
+        .durability_fsync = durability_fsync,
+    )! {
+        _ => error DriverErr.IoFailed,
+    }
+}
+
+{-
+    Build a canonical Path-1 `HotpatchState` whose per-CGU `(vaddr, file_off, alloc_cap)`
+    entries are rebased onto the exact ELF64 `GlobalLinkPlan` offsets emitted by
+    `link_path_parallel_products`.
+-}
+fn build_rebased_hotpatch_state(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    order: Slice<usize>,
+    link_cfg: LinkConfig,
+) -> !DriverErr HotpatchState
+where
+    requires separated(fc, products),
+{
+    let n = order.len();
+    var sorted_hdrs = Vec<*CguProductHeader>.with_capacity(n);
+    for si in 0usize..n {
+        let orig_i = order[si].*;
+        sorted_hdrs.push(products.get_ref(orig_i).unwrap().header);
+    }
+
+    let plan = compute_global_link_plan(sorted_hdrs.as_slice(), fc.strings, link_cfg)! {
+        _ => return error DriverErr.LinkFailed,
+    }
+
+    var entries = Vec<HotpatchCguEntry>.with_capacity(n);
+    var total_alloc: u64 = 0u64;
+    for si in 0usize..n {
+        let orig_i = order[si].*;
+        let p = products.get_ref(orig_i).unwrap();
+        let exp_sym = if not p.header.exports.is_empty() {
+            p.header.exports.get(0usize).unwrap().name
+        } else {
+            SymId.empty
+        }
+        let pwire = p.header.wire.*;
+        let ipra = p.header.ipra.*;
+        let bound_val: ?u32 = if ipra.certified_bound_bytes > 0u32 {
+            ipra.certified_bound_bytes
+        } else {
+            null
+        }
+        var vaddr: u64 = 0u64;
+        var file_off: u64 = 0u64;
+        var alloc_cap: u64 = 0u64;
+        var text_len: u64 = 0u64;
+        let base_sec = plan.cgu_sec_base.get(si).unwrap();
+        if not p.header.section_tocs.is_empty() and base_sec < plan.placed_sections.len() {
+            let placed = plan.placed_sections.get(base_sec).unwrap();
+            if placed.alive and is_text_section_kind(placed.kind) and placed.file_off > 0u64 {
+                vaddr = placed.vaddr;
+                file_off = placed.file_off;
+                alloc_cap = placed.byte_len.as(u64);
+                text_len = placed.byte_len.as(u64);
+                total_alloc += alloc_cap;
+            }
+        }
+        entries
+            .push(
+                HotpatchCguEntry {
+                    key: p.header.key.*,
+                    export_sym: exp_sym,
+                    interface_hash: pwire.interface_hash,
+                    digest: pwire.cgu_digest,
+                    vaddr: vaddr,
+                    file_off: file_off,
+                    alloc_cap: alloc_cap,
+                    text_len: text_len,
+                    plt_slot_idx: si.as(u32),
+                    certified_max_frame: bound_val,
+                },
+            );
+    }
+
+    HotpatchState {
+        plt_base_vaddr: plan.elf_layout.text_vaddr,
+        plt_base_file_off: plan.elf_layout.text_file_off,
+        entries: entries,
+        global_slack_cursor_vaddr: plan.elf_layout.text_vaddr + plan.elf_layout.text_size,
+        global_slack_cursor_off: plan.elf_layout.text_file_off + plan.elf_layout.text_size,
+        global_slack_remaining: 0u64,
+        free_list: Vec<SlackBlock>.new(),
+        total_allocated_bytes: total_alloc,
+        wasted_slack_bytes: 0u64,
+        patch_generation: 0u32,
+    }
+}
+
+fn product_fits_hotpatch_slot(p: *CguProduct, alloc_cap: u64) -> bool {
+    p.payload match {
+        .native_sections { sections, relocs, debug_bytes: _ } => {
+            return false while sections.len() != 1usize or not relocs.is_empty();
+            let s0 = sections.get_ref(0usize).unwrap();
+            is_text_section_kind(s0.toc.*.kind) and s0.bytes.len().as(u64) <= alloc_cap
+        },
+        _ => false,
+    }
+}
+
+fn try_warm_hotpatch_elf(output_path: str, products: *Vec<CguProduct>, order: Slice<usize>) -> bool {
+    let hp_path = std.fmt.format("{}.flpatch", output_path);
+    return false while not std.fs.path_exists(output_path) or not std.fs.path_exists(hp_path.as_str());
+
+    let hp_bytes = std.fs.read_str(hp_path.as_str())! {
+        _ => return false,
+    }
+    var state = deserialize_hotpatch_state(hp_bytes.as_slice())! {
+        _ => return false,
+    }
+    let n = order.len();
+    return false while state.entries.len() != n;
+
+    -- Pass 1: Pre-validate EVERY CGU before touching `output_path`.
+    var dirty_indices = Vec<usize>.new();
+    for si in 0usize..n {
+        let orig_i = order[si].*;
+        let p = products.get_ref(orig_i).unwrap();
+        let e = state.entries.get(si).unwrap();
+        let pwire = p.header.wire.*;
+        return false while e.key != p.header.key.* or e.interface_hash != pwire.interface_hash;
+        continue while e.digest == pwire.cgu_digest;
+
+        return false while p.header.key.*.kind != .fn_unit or e.file_off == 0u64 or e.alloc_cap == 0u64;
+        if e.certified_max_frame is bound? do {
+            return false while p.header.ipra.*.actual_frame_bytes > bound;
+        }
+        return false while not product_fits_hotpatch_slot(p, e.alloc_cap);
+        dirty_indices.push(si);
+    }
+
+    return true while dirty_indices.is_empty();
+
+    let dirty_count = dirty_indices.len();
+    return false while n >= 10usize and dirty_count * 100usize > n * HOTPATCH_MAX_DIRTY_PCT;
+
+    -- Pass 2: Apply true in-place `pwrite` for each dirty CGU via `patch_elf_file_in_place`.
+    var empty_relocs = Vec<CompactReloc>.new();
+    var empty_slots = Vec<u32>.new();
+    for di in 0usize..dirty_count {
+        let si = dirty_indices.get(di).unwrap();
+        let orig_i = order[si].*;
+        let p = products.get_ref(orig_i).unwrap();
+        let .native_sections { sections, relocs: _, debug_bytes: _ } = p.payload else { return false; }
+        return false while sections.is_empty();
+        let code_slice = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        let out = patch_elf_file_in_place(
+            output_path,
+            state.ref,
+            DirtyCguPatch {
+                cgu_idx: si,
+                new_interface_hash: p.header.wire.*.interface_hash,
+                new_digest: p.header.wire.*.cgu_digest,
+                new_code: code_slice,
+                new_frame_bytes: p.header.ipra.*.actual_frame_bytes,
+                outbound_relocs: empty_relocs.as_slice(),
+                outbound_target_plt_slots: empty_slots.as_slice(),
+            },
+            dirty_count,
+        )! {
+            _ => return false,
+        }
+        let ok = out match {
+            .patched_in_place { cgu_idx: _, bytes_written: _ } => true,
+            _ => false,
+        }
+        return false while not ok;
+    }
+
+    let next_hp = serialize_hotpatch_state(state.ref)! {
+        _ => return false,
+    }
+    publish_file_atomic(hp_path.as_str(), next_hp.as_slice(), false)! {
+        _ => return false,
+    }
+    true
+}
+
+fn hydrate_streaming_elf64(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    link_cfg: LinkConfig,
+    opts: SessionOptions,
+    output_path: str,
+) -> !DriverErr void
+where
+    requires separated(fc, products),
+{
+    var encoded = Vec<Vec<u8>>.with_capacity(products.len());
+    for i in 0usize..products.len() {
+        let raw = encode_flprod(products.get_ref(i).unwrap(), fc.strings)! {
+            _ => return error DriverErr.LinkFailed,
+        }
+        encoded.push(raw);
+    }
+    var slices = Vec<Slice<u8>>.with_capacity(encoded.len());
+    for i in 0usize..encoded.len() {
+        slices.push(encoded.get_ref(i).unwrap().as_slice());
+    }
+    let budget_bytes = if opts.hydrate_mem_budget > 0u64 {
+        opts.hydrate_mem_budget.as(usize)
+    } else {
+        67_108_864usize
+    }
+    let scfg = StreamingLinkConfig {
+        link: link_cfg,
+        mem_budget_bytes: budget_bytes,
+        max_chunk_bytes: budget_bytes.min(16_777_216usize),
+        separate_debug: opts.separate_debug,
+    }
+    let _stream_out = link_path_streaming_to_file(slices.as_slice(), fc.strings, output_path, scfg)! {
+        _ => return error DriverErr.LinkFailed,
+    }
+}
+
+fn hydrate_and_publish_elf64(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    backend: BackendKind,
+    opts: SessionOptions,
+    output_path: str,
+) -> !DriverErr void
+where
+    requires separated(fc, products),
+{
+    let eff_mode = opts.hydrate_mode match {
+        .auto_mode =>
+            if opts.hydrate_mem_budget > 0u64 { HydrateMode.streaming } else { HydrateMode.parallel },
+        m => m,
+    }
+    let link_cfg = if backend == .tpde or eff_mode == .hotpatch {
+        LinkConfig.default_debug()
+    } else {
+        LinkConfig.default_exec()
+    }
+
+    if eff_mode == .streaming {
+        return hydrate_streaming_elf64(fc, products, link_cfg, opts, output_path);
+    }
+
+    -- Path 1: Try warm in-place `pwrite` hot-patch BEFORE doing any full ELF64 link.
+    var keys = Vec<CguAtomKey>.with_capacity(products.len());
+    for i in 0usize..products.len() {
+        keys.push(products.get_ref(i).unwrap().header.key.*);
+    }
+    let order = sort_indices_by_cgu_key(keys.as_slice())! {
+        _ => return error DriverErr.LinkFailed,
+    }
+    if eff_mode == .hotpatch {
+        return while try_warm_hotpatch_elf(output_path, products, order.as_slice());
+    }
+
+    -- Path 2 (and Path 1 cold build / safe fallback): Zero-roundtrip `link_path_parallel_products`.
+    var prod_ptrs = Vec<*CguProduct>.with_capacity(products.len());
+    for i in 0usize..products.len() {
+        prod_ptrs.push(products.get_ref(i).unwrap());
+    }
+    let out = link_path_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg)! {
+        _ => return error DriverErr.LinkFailed,
+    }
+    publish_file_atomic(output_path, out.bytes.as_slice(), true)!;
+
+    if eff_mode == .hotpatch {
+        let hp_state = build_rebased_hotpatch_state(fc, products, order.as_slice(), link_cfg)!;
+        let hp_blob = serialize_hotpatch_state(hp_state.ref)! {
+            _ => return error DriverErr.LinkFailed,
+        }
+        let hp_path = std.fmt.format("{}.flpatch", output_path);
+        publish_file_atomic(hp_path.as_str(), hp_blob.as_slice(), false)!;
+    }
+}
+
+-- Emit ALL `.flprod` CGU products + sealed `HydrationManifest` sidecar.
+fn emit_all_flprod_artifacts(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    primary_out_path: str,
+) -> !DriverErr void {
+    return error DriverErr.CompilationFailed while products.is_empty();
+
+    var manifest = HydrationManifest.new();
+    let src_node = HydrateNodeId.from_index(0usize).unwrap();
+
+    for i in 0usize..products.len() {
+        let p = products[i];
+        let encoded = encode_flprod(p, fc.strings)! {
+            _ => return error DriverErr.LinkFailed,
+        }
+        let target_path = if i == 0usize {
+            String.from_str(primary_out_path)
+        } else {
+            let sym_name = if not p.header.exports.is_empty() {
+                fc.strings.get(p.header.exports.get(0usize).unwrap().name).unwrap_or("cgu")
+            } else {
+                "cgu"
+            }
+            std.fmt.format("{}.{}.{}.flprod", primary_out_path, i, sym_name)
+        }
+        publish_file_atomic(target_path.as_str(), encoded.as_slice(), false)!;
+
+        let path_sym = intern_str(fc, target_path.as_str())!;
+        manifest
+            .push_entry(
+                ManifestEntry {
+                    rel_path: path_sym,
+                    format: HydrateFormat.llvm_linked_object,
+                    sha256: Digest256.blake3_bytes(encoded.as_slice()),
+                    byte_len: encoded.len().as(u64),
+                    source_node: src_node,
+                },
+            );
+    }
+
+    if products.len() > 1usize {
+        let _ = manifest.seal(fc.strings);
+        var rendered = String.new();
+        let disp = HydrationManifestDisplay { manifest: manifest.ref, strings: fc.strings }
+        std.fmt.format_into(rendered.ref, "{}\n", disp);
+        let manifest_path = std.fmt.format("{}.manifest", primary_out_path);
+        publish_file_atomic(manifest_path.as_str(), str_as_bytes(rendered.as_str()), false)!;
+    }
+}

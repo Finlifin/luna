@@ -73,9 +73,9 @@ impl Node {
 }
 
 struct Graph {
-    impl use @umbrella.workspace_graph;
+    impl use umbrella.workspace_graph;
 
-    strings: StringPool<>,
+    strings: StringPool,
     nodes: Vec<Node>,
     roots: OrderedMap<SymId, usize>,
     members: OrderedMap<SymId, usize>,
@@ -85,13 +85,13 @@ struct Graph {
     manifest_only: bool = false,
     sysroot_count: usize,
     pending: Vec<usize>,
-    disk: Vfs<>,
+    disk: Vfs,
 }
 
 impl Graph {
     fn new() -> Self {
         Self {
-            strings: StringPool<>.new(),
+            strings: StringPool.new(),
             nodes: Vec<Node>.new(),
             roots: OrderedMap<SymId, usize>.new(),
             members: OrderedMap<SymId, usize>.new(),
@@ -99,7 +99,7 @@ impl Graph {
             umbrella: null,
             sysroot_count: 0usize,
             pending: Vec<usize>.new(),
-            disk: Vfs<>.new(),
+            disk: Vfs.new(),
         }
     }
 
@@ -116,7 +116,7 @@ impl Graph {
         self.intern(s.as_str())!
     }
 
-    fn request(*self, dep: DepSpec<>, dev: bool) -> !ManifestErr Request {
+    fn request(*self, dep: DepSpec, dev: bool) -> !ManifestErr Request {
         Request {
             alias: self.intern(dep.ref.alias.as_str())!,
             name: self.intern(dep.ref.package_name.as_str())!,
@@ -175,7 +175,7 @@ impl Graph {
         self.register_package(key, pkg)
     }
 
-    fn register_package(*self, key: SymId, pkg: PackageManifest<>) -> !ManifestErr usize {
+    fn register_package(*self, key: SymId, pkg: PackageManifest) -> !ManifestErr usize {
         let entry = join_paths(self.text(key), pkg.ref.entry.as_str());
         var node = Node.new(self.intern(pkg.ref.name.as_str())!, key, self.intern(entry.as_str())!);
         node.version = self.take_text(pkg.version)!;

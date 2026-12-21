@@ -1,7 +1,7 @@
 # Issue 0350 · `std.collections.Vec.eq` and `VecDeque.eq` short-circuit `addr_a == addr_b` to `true`, violating IEEE-754 `NaN != NaN` and `Eq` referential transparency
 
 - **Severity**: Sev-1 (Standard library semantic bug breaking `Eq` contract for `NaN` / non-reflexive element types in `Vec` and `VecDeque`)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
 - **Affected Subsystem**:
   - `library/std/collections/vec.fl:943-956` (`impl Eq for Vec<T, ...>`)
   - `library/std/collections/vec_deque.fl:514-531` (`impl Eq for VecDeque<T, ...>`)

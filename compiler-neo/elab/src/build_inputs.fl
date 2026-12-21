@@ -17,7 +17,7 @@ pub struct BuildInputs {
 }
 
 impl BuildInputs {
-    pub fn capture(fc: *Fcu<>, mode: BuildMode) -> !ElabErr Self
+    pub fn capture(fc: *Fcu, mode: BuildMode) -> !ElabErr Self
     where
         outcomes
             modify(fc)
@@ -40,7 +40,7 @@ impl BuildInputs {
         Self { mode: mode, mode_symbol: symbol, arch: arch, os: os }
     }
 
-    fn value(self, fc: *Fcu<>, operation: str, signature: TermId) -> !ElabErr TermId {
+    fn value(self, fc: *Fcu, operation: str, signature: TermId) -> !ElabErr TermId {
         if operation == "build_mode" {
             return error ElabErr.InvalidType while signature != TermId.ty_symbol;
             return fc.pool.alloc_term(RawTermTag.val_symbol, self.mode_symbol.raw_u32());
@@ -87,7 +87,7 @@ test build_values_follow_the_compilation_target_and_profile {
     target.arch = .wasm32;
     target.os = .wasi;
     target.pointer_bits = 32u8;
-    var fc = Fcu<>.new(target);
+    var fc = Fcu.new(target);
     let file =
         expr_tests
             .frontend(

@@ -1,0 +1,344 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_abi_round3_comptime_packed_cont_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0027_comptime_self_value_reference_writeback_and_immutable_rejection::c27_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime trait Bump {\n    comptime fn bump(self);\n}\n\nstruct Counter {\n    n: i32,\n    comptime fn inc(self) -> i32 {\n        self.n = self.n + 1i32;\n        self.n\n    }\n    comptime fn get(self) -> i32 {\n        self.n\n    }\n    comptime fn reset(self, v: i32) {\n        self = Counter { n: v };\n    }\n    comptime fn forward_reset(self, v: i32) {\n        self.reset(v);\n    }\n}\n\ncomptime impl Bump for Counter {\n    comptime fn bump(self) {\n        self.n = self.n + 5i32;\n    }\n}\n\nstruct Inner { v: i32 }\n\nstruct Outer {\n    inner: Inner,\n    sub: Counter,\n    comptime fn set_inner(self, x: i32) {\n        self.inner.v = x;\n    }\n    comptime fn inc_sub(self) -> i32 {\n        self.sub.inc()\n    }\n}\n\nconst C27_A1: i32 = comptime {\n    var c = Counter { n: 10i32 };\n    let _ = c.inc();\n    let _ = c.inc();\n    c.n\n};\n\nconst C27_A2: i32 = comptime {\n    var c = Counter { n: 10i32 };\n    let r1 = c.inc();\n    let r2 = c.inc();\n    (r1 * 100i32 + r2) % 256i32\n};\n\nconst C27_B: i32 = comptime {\n    var c = Counter { n: 10i32 };\n    c.bump();\n    c.n\n};\n\nconst C27_C: i32 = comptime {\n    var o = Outer { inner: Inner { v: 1i32 }, sub: Counter { n: 30i32 } };\n    o.set_inner(42i32);\n    let _ = o.inc_sub();\n    let _ = o.inc_sub();\n    o.inner.v + o.sub.n\n};\n\nconst C27_VAR_REBIND: i32 = comptime {\n    var c = Counter { n: 10i32 };\n    c.forward_reset(55i32);\n    c.n\n};\n\n-- Per `docs/comptime/index.md` & `docs/resource-management/bindings.md`, `let` permits\n-- in-place field mutation (writing back to the slot!) while forbidding whole-binding rebind.\nconst C27_LET_FIELD_MUT: i32 = comptime {\n    let c = Counter { n: 10i32 };\n    let _ = c.inc();\n    c.n\n};\n\nconst FROZEN_COUNTER: Counter = Counter { n: 17i32 };\nconst C27_CONST_READ: i32 = comptime {\n    FROZEN_COUNTER.get()\n};\n\npub fn main() -> i32 {\n    if C27_A1 != 12i32 { return 1i32; }\n    if C27_A2 != 88i32 { return 2i32; }\n    if C27_B != 15i32 { return 3i32; }\n    if C27_C != 74i32 { return 4i32; }\n    if C27_VAR_REBIND != 55i32 { return 5i32; }\n    if C27_LET_FIELD_MUT != 11i32 { return 6i32; }\n    if C27_CONST_READ != 17i32 { return 7i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0027: Comptime `self` Value-Reference Writeback & Immutable Rejection ──"
+    },
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0027_comptime_self_value_reference_writeback_and_immutable_rejection::c27_d_let_rebind",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Counter {\n    n: i32,\n    comptime fn reset(self, v: i32) {\n        self = Counter { n: v };\n    }\n    comptime fn forward_reset(self, v: i32) {\n        self.reset(v);\n    }\n}\nconst BAD: i32 = comptime {\n    let c = Counter { n: 10i32 };\n    c.forward_reset(99i32);\n    c.n\n};\npub fn main() -> i32 { BAD }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0027: Comptime `self` Value-Reference Writeback & Immutable Rejection ──"
+    },
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0027_comptime_self_value_reference_writeback_and_immutable_rejection::c27_d_const_mut",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Counter {\n    n: i32,\n    comptime fn inc(self) -> i32 {\n        self.n = self.n + 1i32;\n        self.n\n    }\n}\nconst FROZEN: Counter = Counter { n: 10i32 };\nconst BAD: i32 = comptime {\n    FROZEN.inc()\n};\npub fn main() -> i32 { BAD }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0027: Comptime `self` Value-Reference Writeback & Immutable Rejection ──"
+    },
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0027_comptime_self_value_reference_writeback_and_immutable_rejection::c27_ctrl_e2210",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nconst BAD: i32 = comptime {\n    var x = 10i32;\n    let p = x.ref;\n    p.*\n};\npub fn main() -> i32 { BAD }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2210"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0027: Comptime `self` Value-Reference Writeback & Immutable Rejection ──"
+    },
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0044_packed_auto_ref_nested_ref_e2211_and_aligned_drop_glue::i0044_f5_1a",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Inner {\n    v: i64,\n    fn get_ptr(*self) -> &self *i64 { self.v }\n}\n^attrs.packed.byte\nstruct Packed {\n    pad: u8,\n    inner: Inner,\n}\npub fn main() -> i32 {\n    let p = Packed { pad: 1u8, inner: Inner { v: 42i64 } };\n    let ptr: *i64 = p.inner.get_ptr();\n    ptr.*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2211"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0044: Packed Struct Auto-Ref `E2211` & Aligned Drop Glue ──"
+    },
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0044_packed_auto_ref_nested_ref_e2211_and_aligned_drop_glue::i0044_f4_3a",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Inner {\n    v: i64,\n    fn read(*self) -> i32 { self.v.*.as(i32) }\n}\n^attrs.packed.byte\nstruct Packed {\n    pad: u8,\n    inner: Inner,\n}\npub fn main() -> i32 {\n    let p = Packed { pad: 1u8, inner: Inner { v: 42i64 } };\n    p.inner.read()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2211"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0044: Packed Struct Auto-Ref `E2211` & Aligned Drop Glue ──"
+    },
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0044_packed_auto_ref_nested_ref_e2211_and_aligned_drop_glue::i0044_f6_4e",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Inner { v: i64 }\n^attrs.packed.byte\nstruct Packed {\n    pad: u8,\n    inner: Inner,\n}\npub fn main() -> i32 {\n    let p = Packed { pad: 1u8, inner: Inner { v: 42i64 } };\n    let ptr: *i64 = p.inner.v.ref;\n    ptr.*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2211"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0044: Packed Struct Auto-Ref `E2211` & Aligned Drop Glue ──"
+    },
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0044_packed_auto_ref_nested_ref_e2211_and_aligned_drop_glue::i0044_f5_1b",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.packed.bit\nstruct Inner {\n    flag: bool,\n    code: u3,\n    fn read_code(*self) -> i32 { self.code.*.as(i32) }\n}\n^attrs.packed.bit\nstruct Outer {\n    pad: u3,\n    inner: Inner,\n}\npub fn main() -> i32 {\n    let o = Outer { pad: 5u3, inner: Inner { flag: true, code: 6u3 } };\n    o.inner.read_code()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2211"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0044: Packed Struct Auto-Ref `E2211` & Aligned Drop Glue ──"
+    },
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0044_packed_auto_ref_nested_ref_e2211_and_aligned_drop_glue::i0044_whole_ctrl",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Inner {\n    v: i64,\n    fn read(*self) -> i32 { self.v.*.as(i32) }\n}\n^attrs.packed.byte\nstruct Packed {\n    pad: u8,\n    inner: Inner,\n    fn whole_pad(*self) -> i32 { self.pad.*.as(i32) }\n}\npub fn main() -> i32 {\n    let p = Packed { pad: 3u8, inner: Inner { v: 39i64 } };\n    let pad_v = p.whole_pad();\n    let copy_inner = p.inner;\n    let sum = pad_v + copy_inner.read();\n    if sum == 42i32 { 0i32 } else { sum }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0044: Packed Struct Auto-Ref `E2211` & Aligned Drop Glue ──"
+    },
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0044_packed_auto_ref_nested_ref_e2211_and_aligned_drop_glue::i0044_f4_3c",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Trace { id: i64, log: *i32 }\nimpl Drop for Trace {\n    fn drop(*self) {\n        let cur = self.log.*.*;\n        self.log.*.* = cur + self.id.*.as(i32);\n    }\n}\n\n^attrs.packed.byte\nstruct PackedDrop {\n    pad: u8,\n    t: Trace,\n}\n\npub fn main() -> i32 {\n    var log = 0i32;\n    do {\n        let p = PackedDrop { pad: 1u8, t: Trace { id: 7i64, log: log.ref } };\n        let _ = p.pad;\n    };\n    if log == 7i32 { 0i32 } else { log }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0044: Packed Struct Auto-Ref `E2211` & Aligned Drop Glue ──"
+    },
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0044_packed_auto_ref_nested_ref_e2211_and_aligned_drop_glue::i0044_f4_3c_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nstruct Trace { id: i64, log: *i32 }\nimpl Drop for Trace {\n    fn drop(*self) {\n        let cur = self.log.*.*;\n        self.log.*.* = cur + self.id.*.as(i32);\n    }\n}\n\n^attrs.packed.byte\nstruct PackedDrop {\n    pad: u8,\n    t: Trace,\n}\n\npub fn main() -> i32 {\n    var log = 0i32;\n    do {\n        let p = PackedDrop { pad: 1u8, t: Trace { id: 7i64, log: log.ref } };\n        let _ = p.pad;\n    };\n    if log == 7i32 { 0i32 } else { log }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "packed_load",
+          "align 1"
+        ],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0044: Packed Struct Auto-Ref `E2211` & Aligned Drop Glue ──"
+    },
+    {
+      "id": "fcu_abi_round3_comptime_packed_cont_e2e::issue_0043_capturing_tail_resume_runs_arm_drops_and_cont_needs_drop",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\neffect ask(catch k: builtin.Continuation) -> i32;\n\nstruct Trace { id: i32, log: *i32 }\nimpl Drop for Trace {\n    fn drop(*self) {\n        let cur = self.log.*.*;\n        self.log.*.* = cur * 10i32 + self.id.*;\n    }\n}\n\nfn body(log: *i32) -> #[ask] i32 {\n    let x = ask()#;\n    let after = Trace { id: 2i32, log: log };\n    x + after.id\n}\n\nconst CONT_NEEDS_DROP_CT: bool = builtin.Type.needs_drop(builtin.Continuation);\n\npub fn main() -> i32 {\n    if not CONT_NEEDS_DROP_CT { return 90i32; }\n    if not builtin.Type.needs_drop(builtin.Continuation) { return 91i32; }\n    var log = 0i32;\n    let res = body(log.ref)# {\n        ask(k) => {\n            let arm_local = Trace { id: 1i32, log: log.ref };\n            let _ = arm_local.id;\n            resume 10i32;\n        },\n    };\n    if res != 12i32 { return 92i32; }\n    if log != 12i32 { return log; }\n\n    -- Nested arm scopes must drop in strict LIFO order (inner=3, then outer=1) before after=2.\n    var log2 = 0i32;\n    let res2 = body(log2.ref)# {\n        ask(k) => {\n            let outer_arm = Trace { id: 1i32, log: log2.ref };\n            let _ = outer_arm.id;\n            do {\n                let inner_arm = Trace { id: 3i32, log: log2.ref };\n                let _ = inner_arm.id;\n                resume 10i32;\n            };\n        },\n    };\n    if res2 != 12i32 { return 93i32; }\n    if log2 != 312i32 { return log2 % 256i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0043 (Backend): Tail `resume` Arm Cleanup & `Continuation` `needs_drop` ──"
+    }
+  ]
+}

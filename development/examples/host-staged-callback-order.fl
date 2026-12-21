@@ -1,11 +1,3 @@
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 typealias Callback = fn(comptime bool, bool) -> bool;
 
 fn keep(comptime flag: bool, value: bool) -> bool {

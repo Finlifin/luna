@@ -42,7 +42,7 @@ fn operation(symbol: str) -> ?Projection {
 
 -- Only an unmodified forwarding binding can be replaced at the caller.
 -- In particular an ordinary function with the same spelling is opaque.
-fn binding(fc: *Fcu<>, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
+fn binding(fc: *Fcu, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
     let h = file.hir;
     return null while item.lexical_parent.is_some()
         or item.item_tag != .fn_def
@@ -183,7 +183,7 @@ fn argument(args: Slice<Argument>, index: usize) -> !ElabErr ExprId {
     error ElabErr.InvalidCall
 }
 
-fn constant(fc: *Fcu<>, body: *luna_body_ir.BodyIr<>, id: ExprId, expected: RawTermTag) -> ?u32 {
+fn constant(fc: *Fcu, body: *luna_body_ir.BodyIr, id: ExprId, expected: RawTermTag) -> ?u32 {
     -- Each immutable local is initialized before the read. Moving to an
     -- earlier initializer also bounds alias chains and excludes later writes.
     var current = id;
@@ -216,13 +216,30 @@ fn ordinal(state: *Expressions<fc, Phase>, id: ExprId) -> ?usize where quote fc:
 -- Any by itself is not evidence of a product. The only unknown
 -- sources admitted here are typed splice holes and dependent product
 -- operations that must be replayed when the fragment is copied.
-fn deferred(body: *luna_body_ir.BodyIr<>, id: ExprId) -> bool {
+fn deferred(body: *luna_body_ir.BodyIr, id: ExprId) -> bool {
     return false while body.ty_of(id) != ty(TermId.ty_any);
-    let view = BodyExprView<.body = body> { id: id }
-    view match {
-        .splice(_) or .reflection(.binary { op: .tuple_append, ... }) => true,
-        _ => false,
+    var current = id;
+    for _ in 0usize..64usize {
+        if body.op_of(current) == RawOp.unsafe_scope {
+            if body.raw_data_of(current) is raw? do {
+                if ExprId.new(raw.as(u32)) is inner? do {
+                    current = inner;
+                    continue;
+                }
+            }
+            return false;
+        }
+        let view = BodyExprView<.body = body> { id: current }
+        view match {
+            .splice(_) or .reflection(.binary { op: .tuple_append, ... }) => return true,
+            .control_flow(.block { op: _, statements: _, result }) => {
+                let tail? = result else { return false; }
+                current = tail;
+            },
+            _ => return false,
+        }
     }
+    false
 }
 
 fn defer_inputs(
@@ -329,7 +346,7 @@ fn captured_selector(
 
 fn replay(
     state: *Expressions<fc, Phase>,
-    dest: *luna_body_ir.BodyIrBuilder<>,
+    dest: *luna_body_ir.BodyIrBuilder,
     span: luna_base.ItemRelSpan,
     ptr: ExprId,
     selector: ExprId,
@@ -355,7 +372,7 @@ fn replay(
 
 fn position(
     state: *Expressions<fc, Phase>,
-    body: *luna_body_ir.BodyIr<>,
+    body: *luna_body_ir.BodyIr,
     owner: TypeRef,
     op: Projection,
     selector: ExprId,
@@ -393,17 +410,17 @@ fn position(
             var cases = Vec<HirNodeId>.new();
             infra_headers.leaves(source, row.node, cases.ref, 0u32)!;
             let member = cases.get(i.as(usize)).ok_or(ElabErr.InvalidCall)!;
-            let payload = infra_headers.variant_payload(source, member)!;
+            let payload = infra_headers.variant_payload_for(fc, source, decl, i.as(usize), member)!;
             index = j.as(usize);
             state.payload_field(owner, decl, payload.ref, index)!
         },
     }
     let result = state.operand_type(out).ok_or(ElabErr.InvalidType)!;
 
-    -- The observation uses a symbolic alias shared with the method
-    -- signature. Revisit the projection in the selected branch, where
-    -- the same field must pass the exact pointee check below.
-    if state.observing_inline.* {
+    -- Inline observation and deferred open inline control use a symbolic alias
+    -- shared with the method signature. Revisit the projection when specialized,
+    -- where the same field must pass the exact pointee check below.
+    if state.checking_inline.* {
         if state.pointee(result) is target? do {
             return null while state.observed_types.contains(target.core);
         }

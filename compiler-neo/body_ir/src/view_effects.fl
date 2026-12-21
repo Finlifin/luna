@@ -26,6 +26,7 @@ use view_types.{
 }
 
 impl:compound Reader {
+    ^attrs.compilation.inline_always
     fn call_witness(*self) -> ?WitnessCall {
         let w = WitnessIdx.new(self.x.*)?;
         return null while w.index() >= self.witnesses.*;
@@ -56,6 +57,7 @@ impl:compound Reader {
         range
     }
 
+    ^attrs.compilation.inline_always
     fn call(*self) -> ?CallExpr {
         let x = self.x.*;
         let y = self.y.*;
@@ -167,6 +169,7 @@ impl:compound Reader {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn error_op(*self) -> ?ErrorExpr {
         let x = self.x.*;
         return .convert {

@@ -1,6 +1,3 @@
-use optional.OptionalOps;
-use resources.Drop;
-
 struct State {
     called: *bool,
     retired: *bool,

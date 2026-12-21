@@ -645,6 +645,7 @@ where
     pub fn for_each_in_order(*self, f: %c fn(*K, *V))
     where
         c: Type.vars.Closure,
+        requires repeatable(f),
         outcomes modify(self, f'cell) and read(.external) and write(.external) and kill(self.nodes.buffer()) and kill(.external) and system(),
     {
         return while self.root.* == NO_NODE;

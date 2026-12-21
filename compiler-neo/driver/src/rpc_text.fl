@@ -11,7 +11,7 @@ use source_map.{FileId, SourceMap}
 use std.path.Path;
 use std.prelude.*;
 
-fn path(uri: str) -> ?String<> {
+fn path(uri: str) -> ?String {
     let encoded = uri.strip_prefix("file://")?;
     let local = encoded.strip_prefix("localhost").unwrap_or(encoded);
     return null while not local.starts_with("/") or local.contains("?") or local.contains("#");
@@ -32,12 +32,12 @@ fn path(uri: str) -> ?String<> {
         return null while value == 0u8;
         bytes.push(value);
     }
-    let decoded = String<>.from_utf8_vec(bytes).ok()?;
+    let decoded = String.from_utf8_vec(bytes).ok()?;
     Path.new(decoded.as_str()).normalize().into_string()
 }
 
-fn uri(file: str) -> String<> {
-    var out = String<>.from_str("file://");
+fn uri(file: str) -> String {
+    var out = String.from_str("file://");
     let bytes = str_as_bytes(file);
     for i in 0usize..bytes.len() {
         let b = bytes[i].*;
@@ -82,7 +82,7 @@ derive Clone, Copy, Eq, Debug for Position;
 
 fn units(ch: char) -> usize = if ch.as_u32() > 0xffffu32 { 2usize } else { 1usize }
 
-fn byte_to_utf16(map: *SourceMap<>, file: FileId, byte: usize) -> ?Position {
+fn byte_to_utf16(map: *SourceMap, file: FileId, byte: usize) -> ?Position {
     let line = map.byte_line_index(file, byte)?;
     let start = map.line(file, line)?.byte_start;
     let text = map.slice_bytes(file, start, byte)?;
@@ -94,7 +94,7 @@ fn byte_to_utf16(map: *SourceMap<>, file: FileId, byte: usize) -> ?Position {
     Position { line: line, column: n }
 }
 
-fn utf16_to_byte(map: *SourceMap<>, file: FileId, pos: Position) -> ?usize {
+fn utf16_to_byte(map: *SourceMap, file: FileId, pos: Position) -> ?usize {
     let text = map.line_text(file, pos.line)?;
     var byte = map.line(file, pos.line)?.byte_start;
     var n = 0usize;
@@ -117,12 +117,12 @@ pub fn query_offset(text: str, line: usize, column: usize) -> ?usize {
 }
 
 fn offset(text: str, position: Position) -> ?usize {
-    var map = SourceMap<>.new(.line_breaks = .editor);
+    var map = SourceMap.new(.line_breaks = .editor);
     let file = map.add("editor", text);
     utf16_to_byte(map.ref, file, position)
 }
 
-fn edits(json: *Json, changes: usize, original: String<>) -> !RpcErr String<> {
+fn edits(json: *Json, changes: usize, original: String) -> !RpcErr String {
     return error RpcErr.InvalidParams while json.kind(changes) != .array or json.first(changes).is_none();
     var current = original;
     var item = json.first(changes);
@@ -132,7 +132,7 @@ fn edits(json: *Json, changes: usize, original: String<>) -> !RpcErr String<> {
         item = json.next(changes, i);
 
         let range? = json.field(i, "range") else {
-            current = String<>.from_str(insert);
+            current = String.from_str(insert);
             continue;
         }
 
@@ -142,7 +142,7 @@ fn edits(json: *Json, changes: usize, original: String<>) -> !RpcErr String<> {
         let end =
             position(json, json.field(range, "end").ok_or(RpcErr.InvalidParams)!)
                 .ok_or(RpcErr.InvalidParams)!;
-        var map = SourceMap<>.new(.line_breaks = .editor);
+        var map = SourceMap.new(.line_breaks = .editor);
         let file = map.add("editor", current.as_str());
         let left = utf16_to_byte(map.ref, file, begin).ok_or(RpcErr.InvalidParams)!;
         let right = utf16_to_byte(map.ref, file, end).ok_or(RpcErr.InvalidParams)!;
@@ -159,7 +159,7 @@ fn edits(json: *Json, changes: usize, original: String<>) -> !RpcErr String<> {
 
             return error RpcErr.InvalidParams while count != n;
         }
-        var next = String<>.from_str(s.slice(0u64, left.as(u64)).unwrap());
+        var next = String.from_str(s.slice(0u64, left.as(u64)).unwrap());
         next.push_str(insert);
         next.push_str(s.slice(right.as(u64), s.byte_length()).unwrap());
         current = next;
@@ -167,7 +167,7 @@ fn edits(json: *Json, changes: usize, original: String<>) -> !RpcErr String<> {
     current
 }
 
-fn point(out: *String<>, p: Position) {
+fn point(out: *String, p: Position) {
     out.push_str("{\"line\":");
     std.fmt.format_into(out, "{}", p.line);
     out.push_str(",\"character\":");
@@ -175,7 +175,7 @@ fn point(out: *String<>, p: Position) {
     out.push_str("}");
 }
 
-fn range(out: *String<>, start: Position, end: Position) {
+fn range(out: *String, start: Position, end: Position) {
     out.push_str("{\"start\":");
     point(out, start);
     out.push_str(",\"end\":");
@@ -185,8 +185,8 @@ fn range(out: *String<>, start: Position, end: Position) {
 
 fn origin() -> Position = Position { line: 0usize, column: 0usize }
 
-fn diagnostics(reply: *DriverResponse<>, only_file: ?str, limit: usize) -> String<> {
-    var out = String<>.from_str("[");
+fn diagnostics(reply: *DriverResponse, only_file: ?str, limit: usize) -> String {
+    var out = String.from_str("[");
     var count = 0usize;
     let map = reply.sources;
 
@@ -289,7 +289,7 @@ test rpc_edits_are_sequential_and_respect_utf16 {
                 "\"character\":3},\"end\":{\"line\":0,\"character\":3}},\"text\":\"!\"}]",
             )
             .unwrap();
-    let s = edits(changed.ref, 0usize, String<>.from_str("a😃\r\nb")).unwrap();
+    let s = edits(changed.ref, 0usize, String.from_str("a😃\r\nb")).unwrap();
     std.panic.assert_eq(s.as_str(), "ahi!\r\nb");
     std.panic.assert(offset("a😃", Position { line: 0usize, column: 2usize }).is_none());
     std.panic.assert_eq(path(uri("/dir/中文 x%.fl").as_str()).unwrap().as_str(), "/dir/中文 x%.fl");
@@ -297,20 +297,20 @@ test rpc_edits_are_sequential_and_respect_utf16 {
 }
 
 test diagnostics_keep_secondary_files_byte_offsets_and_utf16_ranges {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let a = map.add("/a.fl", "let");
     let b = map.add("/b B.fl", "a😃x");
     let span = luna_base.DiagSpan.new(a, 0u32, 3u32);
     let related = luna_base.DiagSpan.new(b, 5u32, 1u32, .expansion = luna_base.ExpansionId.new(3u32));
-    var d = luna_base.CompilerDiag<>.new(luna_base.diag_codes.E4007, .error_sev, span, "conflict");
+    var d = luna_base.CompilerDiag.new(luna_base.diag_codes.E4007, .error_sev, span, "conflict");
     d.try_add_label(span, "primary", .is_primary = true).unwrap();
     d.try_add_suggestion(related, "fresh", "rename it").unwrap();
     d.try_add_label(related, "the \"other\" name").unwrap();
     d.try_add_note("a\nb").unwrap();
     d.try_add_help("choose another name").unwrap();
-    var ds = Vec<luna_base.CompilerDiag<>>.new();
+    var ds = Vec<luna_base.CompilerDiag>.new();
     ds.push(d);
-    let reply = DriverResponse<> { exit_code: 1i32, sources: map, diagnostics: ds, payload: String<>.new() }
+    let reply = DriverResponse { exit_code: 1i32, sources: map, diagnostics: ds, payload: String.new() }
     let wire = diagnostics(reply.ref, "/a.fl", 1usize);
     std.panic.assert(Json.parse(wire.as_str()).is_some());
     std.panic.assert(wire.as_str().contains("\"replacement\":\"fresh\""));

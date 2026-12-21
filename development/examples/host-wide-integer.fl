@@ -1,5 +1,5 @@
 -- The result crosses the host machine word boundary without truncation.
-typealias Wide = .u128'builtin;
+typealias Wide = u128;
 
 fn double(value: Wide) -> Wide
 where

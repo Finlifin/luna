@@ -1,6 +1,3 @@
-typealias Type = .Type'builtin;
-typealias char = .char'builtin;
-
 -- An omitted second type uses the first; a named input overrides it.
 struct Pair where T, .U: Type = T {
     first: T,

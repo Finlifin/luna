@@ -3,7 +3,7 @@ use luna_resolve.{DepSpec, NamedTarget}
 use pkg_model.{Project, copy_text, version}
 use std.prelude.*;
 
-fn string(out: *String<>, value: *?String<>) {
+fn string(out: *String, value: *?String) {
     if copy_text(value) is v? do {
         json_quote(out, v.as_str());
     } else {
@@ -11,13 +11,13 @@ fn string(out: *String<>, value: *?String<>) {
     }
 }
 
-fn comma(out: *String<>, index: usize) {
+fn comma(out: *String, index: usize) {
     if index > 0usize {
         out.push_str(", ");
     }
 }
 
-fn list(out: *String<>, items: *Vec<String<>>) {
+fn list(out: *String, items: *Vec<String>) {
     out.push_str("[");
     for i in 0usize..items.len() {
         comma(out, i);
@@ -26,7 +26,7 @@ fn list(out: *String<>, items: *Vec<String<>>) {
     out.push_str("]");
 }
 
-fn targets(out: *String<>, values: *Vec<NamedTarget<>>) {
+fn targets(out: *String, values: *Vec<NamedTarget>) {
     out.push_str("{");
     for i in 0usize..values.len() {
         comma(out, i);
@@ -37,30 +37,26 @@ fn targets(out: *String<>, values: *Vec<NamedTarget<>>) {
     out.push_str("}");
 }
 
-fn dependencies(
-    project: *Project,
-    package: usize,
-    deps: *Vec<DepSpec<>>,
-    dev: bool,
-    json: bool,
-) -> String<> {
-    var buffer = String<>.new();
+fn dependencies(project: *Project, package: usize, deps: *Vec<DepSpec>, dev: bool, json: bool) -> String {
+    var buffer = String.new();
     do {
         let out = buffer.ref;
-        var aliases = Vec<str>.new();
+        var order = Vec<usize>.new();
 
         for j in 0usize..deps.len() {
-            aliases.push(deps[j].alias.as_str());
+            order.push(j);
         }
 
-        aliases.as_slice().sort_unstable_by(|a, b| pkg_model.compare(a.*, b.*));
+        order
+            .as_slice()
+            .sort_unstable_by(|a, b| pkg_model.compare(deps[a.*].alias.as_str(), deps[b.*].alias.as_str()));
         if json {
             out.push_str("[");
         }
 
-        for j in 0usize..aliases.len() {
+        for j in 0usize..order.len() {
             comma(out, j);
-            let name = aliases[j].*;
+            let name = deps[order[j].*].alias.as_str();
 
             if not json {
                 out.push_str(name);
@@ -111,8 +107,8 @@ fn dependencies(
     buffer
 }
 
-fn package_json(p: *Project, i: usize) -> String<> {
-    var buffer = String<>.new();
+fn package_json(p: *Project, i: usize) -> String {
+    var buffer = String.new();
     do {
         let out = buffer.ref;
         let m = p.manifests[i];
@@ -174,8 +170,8 @@ fn package_json(p: *Project, i: usize) -> String<> {
     buffer
 }
 
-fn members(p: *Project, defaults: bool, json: bool) -> String<> {
-    var buffer = String<>.new();
+fn members(p: *Project, defaults: bool, json: bool) -> String {
+    var buffer = String.new();
     do {
         let out = buffer.ref;
         out.push_str("[");
@@ -196,8 +192,8 @@ fn members(p: *Project, defaults: bool, json: bool) -> String<> {
     buffer
 }
 
-fn json(p: *Project) -> String<> {
-    var out = String<>.from_str("{\"format_version\": 1, \"workspace_root\": ");
+fn json(p: *Project) -> String {
+    var out = String.from_str("{\"format_version\": 1, \"workspace_root\": ");
     json_quote(out.ref, p.root.as_str());
     out.push_str(", \"workspace_name\": ");
     if p.name.is_empty() {
@@ -220,7 +216,7 @@ fn json(p: *Project) -> String<> {
     out
 }
 
-fn text(p: *Project) -> String<> {
+fn text(p: *Project) -> String {
     var out = std.fmt.format("workspace_root: {}\n", p.root.as_str());
     if not p.name.is_empty() {
         std.fmt.format_into(out.ref, "workspace_name: {}\n", p.name.as_str());

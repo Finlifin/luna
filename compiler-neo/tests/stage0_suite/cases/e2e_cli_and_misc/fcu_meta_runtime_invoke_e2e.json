@@ -1,0 +1,35 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_meta_runtime_invoke_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_meta_runtime_invoke_e2e::meta_runtime_invoke_fn_flat_codec_and_host_command_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse meta.runtime.{\n    HostCapability,\n    HostInvokeErr,\n    HostInvocationPolicy,\n    cache_key,\n    decode_flat,\n    encode_flat,\n    invoke_fn,\n    invoke_host_command,\n};\n\nstruct PassInput {\n    base: i32,\n    scale: i32,\n    bias: i32,\n}\n\n-- Ordinary RUNTIME function (NOT `comptime fn`) invoked via Proposal 0002 Tier-1 sandbox.\nfn runtime_affine_pass(inp: PassInput) -> i32 {\n    var acc: i32 = inp.base;\n    var i: i32 = 0i32;\n    while i < inp.scale {\n        acc = acc + inp.bias;\n        i = i + 1i32;\n    }\n    acc\n}\n\nfn runtime_heavy_loop(n: i32) -> i32 {\n    var acc: i32 = 0i32;\n    var i: i32 = 0i32;\n    while i < n {\n        acc = acc + 1i32;\n        i = i + 1i32;\n    }\n    acc\n}\n\ncomptime fn verify_all_proposal_0002() -> i32 {\n    -- 1. FLV1 flat binary encode / decode round-trip + corruption rejection\n    let encoded = encode_flat(PassInput { base: 10i32, scale: 4i32, bias: 8i32 });\n    if encoded.len() < 6 {\n        return 1i32;\n    }\n    -- Magic header \"FLV1\" = [70, 76, 86, 49]\n    if encoded[0] != 70u8 or encoded[1] != 76u8 or encoded[2] != 86u8 or encoded[3] != 49u8 {\n        return 2i32;\n    }\n    let decoded = decode_flat(PassInput, encoded)! {\n        _ => return 3i32,\n    };\n    if decoded.base != 10i32 or decoded.scale != 4i32 or decoded.bias != 8i32 {\n        return 4i32;\n    }\n    -- Corrupt magic byte must be rejected with InvalidArtifact\n    let corrupted: meta.List<u8> = [0u8, 76u8, 86u8, 49u8, 1u8, 0u8, 0u8];\n    let corrupt_rejected = decode_flat(PassInput, corrupted) match {\n        _! => false,\n        error HostInvokeErr.InvalidArtifact => true,\n        error _ => false,\n    };\n    if not corrupt_rejected {\n        return 5i32;\n    }\n\n    -- 2. Deterministic SHA-256 content-addressed cache key\n    let k1 = cache_key(\"runtime_affine_pass\", encoded);\n    let k2 = cache_key(\"runtime_affine_pass\", encoded);\n    let k3 = cache_key(\"other_pass\", encoded);\n    if k1 != k2 or k1 == k3 {\n        return 6i32;\n    }\n\n    -- 3. Tier 1 sandboxed invocation of runtime function (10 + 4 * 8 = 42)\n    let r1 = invoke_fn(\n        runtime_affine_pass,\n        PassInput { base: 10i32, scale: 4i32, bias: 8i32 },\n        i32,\n    )! {\n        _ => return 7i32,\n    };\n    if r1 != 42i32 {\n        return 8i32;\n    }\n    -- Second call hits SHA-256 Early Cutoff cache with identical output\n    let r2 = invoke_fn(\n        runtime_affine_pass,\n        PassInput { base: 10i32, scale: 4i32, bias: 8i32 },\n        i32,\n    )! {\n        _ => return 9i32,\n    };\n    if r2 != 42i32 {\n        return 10i32;\n    }\n\n    -- 4. Tier 1 fuel limit enforcement\n    let fuel_hit = invoke_fn(runtime_heavy_loop, 50000i32, i32, .max_fuel = 15) match {\n        _! => false,\n        error HostInvokeErr.TimeoutExceeded => true,\n        error _ => false,\n    };\n    if not fuel_hit {\n        return 11i32;\n    }\n\n    -- 5. Tier 2 host command: default-deny policy must reject\n    let deny = HostInvocationPolicy.deny_all();\n    let denied_ok = invoke_host_command(\"echo\", [\"hello\"], deny, HostCapability.process) match {\n        _! => false,\n        error HostInvokeErr.CapabilityDenied => true,\n        error _ => false,\n    };\n    if not denied_ok {\n        return 12i32;\n    }\n\n    -- 6. Tier 2 host command: explicit Process capability captures stdout\n    let allow_proc = HostInvocationPolicy.deny_all().allow(HostCapability.process);\n    let out = invoke_host_command(\"echo\", [\"flurry-p0002\"], allow_proc, HostCapability.process)! {\n        _ => return 13i32,\n    };\n    if out.exit_code() != 0isize {\n        return 14i32;\n    }\n    if out.stdout() != \"flurry-p0002\\n\" {\n        return 16i32;\n    }\n\n    -- 7. Tier 2 host command: max_output_bytes limit enforced\n    let tiny = allow_proc.with_limits(4, 5000);\n    let too_large = invoke_host_command(\"echo\", [\"exceeds-four-bytes\"], tiny, HostCapability.process) match {\n        _! => false,\n        error HostInvokeErr.OutputTooLarge => true,\n        error _ => false,\n    };\n    if not too_large {\n        return 15i32;\n    }\n\n    0i32\n}\n\nconst VERIFIED_CODE: i32 = verify_all_proposal_0002();\n\npub fn main() -> i32 {\n    VERIFIED_CODE\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Proposal 0002 meta.runtime.{encode_flat,decode_flat,cache_key,invoke_fn,invoke_host_command} E2E."
+    }
+  ]
+}

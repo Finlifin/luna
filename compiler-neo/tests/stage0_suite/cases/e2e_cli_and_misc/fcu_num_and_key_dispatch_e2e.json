@@ -1,0 +1,317 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_num_and_key_dispatch_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_num_and_key_dispatch_e2e::static_string_key_dispatch_ir_native_and_fallback::llvm_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\npub fn dispatch_match(k: str, allow_admin: bool) -> i32 {\n    k match {\n        \"\" => 1i32,\n        \"a\" => 2i32,\n        \"id\" => 3i32,\n        \"age\" => 4i32,\n        \"name\" => 5i32,\n        \"email\" => 6i32,\n        \"status\" => 7i32,\n        \"states\" => 8i32,\n        \"static\" => 9i32,\n        \"stater\" => 10i32,\n        \"country\" => 11i32,\n        \"username\" => 12i32,\n        \"created_at_ts\" => 13i32,\n        \"sixteen_byte_key\" => 14i32,\n        \"twenty_four_byte_key_xyz\" => 15i32,\n        \"yes\" or \"true\" or \"on\" => 16i32,\n        \"admin\" if allow_admin => 17i32,\n        \"admin\" => 18i32,\n        other => 100i32 + other.len().as(i32),\n    }\n}\n\npub fn dispatch_if_chain(k: str) -> i32 {\n    if k == \"alpha\" {\n        10i32\n    } else if k == \"beta\" {\n        20i32\n    } else if k == \"gamma\" {\n        30i32\n    } else if k == \"delta\" {\n        40i32\n    } else {\n        -1i32\n    }\n}\n\npub fn dispatch_matched_run(k: str) -> i32 {\n    var out: i32 = 0i32;\n    var matched = false;\n    if not matched and k == \"id\" {\n        matched = true;\n        out = 101i32;\n    }\n    if not matched and k == \"name\" {\n        matched = true;\n        out = 102i32;\n    }\n    if not matched and k == \"status\" {\n        matched = true;\n        out = 103i32;\n    }\n    if not matched and k == \"states\" {\n        matched = true;\n        out = 104i32;\n    }\n    if not matched and k == \"created_at\" {\n        matched = true;\n        out = 105i32;\n    }\n    if not matched {\n        out = -99i32;\n    }\n    out\n}\n\nstruct DemoRecord {\n    lat: f64,\n    lon: f64,\n    label: str,\n}\n\nfn dispatch_inline_for_reflection(key_s: str) -> i32 {\n    const field_names = meta.reflection.struct_field_names(DemoRecord);\n    const field_count = field_names.len();\n    var matched = false;\n    var out = -1i32;\n    inline for i in 0..field_count {\n        const sym: Symbol = field_names[i];\n        inline if Type.predicates.has_field(DemoRecord, sym) {\n            const key_name: str = sym'tag_name;\n            if not matched and key_s == key_name {\n                matched = true;\n                out = i.as(i32).wrapping_add(10i32);\n            }\n        }\n    }\n    out\n}\n\npub fn main() -> i32 {\n    if dispatch_match(\"\", false) != 1i32 { return 1i32; }\n    if dispatch_match(\"a\", false) != 2i32 { return 2i32; }\n    if dispatch_match(\"b\", false) != 101i32 { return 3i32; }\n    if dispatch_match(\"id\", false) != 3i32 { return 4i32; }\n    if dispatch_match(\"age\", false) != 4i32 { return 5i32; }\n    if dispatch_match(\"name\", false) != 5i32 { return 6i32; }\n    if dispatch_match(\"email\", false) != 6i32 { return 7i32; }\n    if dispatch_match(\"status\", false) != 7i32 { return 8i32; }\n    if dispatch_match(\"states\", false) != 8i32 { return 9i32; }\n    if dispatch_match(\"static\", false) != 9i32 { return 10i32; }\n    if dispatch_match(\"stater\", false) != 10i32 { return 11i32; }\n    if dispatch_match(\"statut\", false) != 106i32 { return 12i32; }\n    if dispatch_match(\"country\", false) != 11i32 { return 13i32; }\n    if dispatch_match(\"username\", false) != 12i32 { return 14i32; }\n    if dispatch_match(\"created_at_ts\", false) != 13i32 { return 15i32; }\n    if dispatch_match(\"sixteen_byte_key\", false) != 14i32 { return 16i32; }\n    if dispatch_match(\"sixteen_byte_kez\", false) != 116i32 { return 17i32; }\n    if dispatch_match(\"twenty_four_byte_key_xyz\", false) != 15i32 { return 18i32; }\n    if dispatch_match(\"twenty_four_byte_key_xyw\", false) != 124i32 { return 19i32; }\n    if dispatch_match(\"yes\", false) != 16i32 { return 20i32; }\n    if dispatch_match(\"true\", false) != 16i32 { return 21i32; }\n    if dispatch_match(\"on\", false) != 16i32 { return 22i32; }\n    if dispatch_match(\"admin\", true) != 17i32 { return 23i32; }\n    if dispatch_match(\"admin\", false) != 18i32 { return 24i32; }\n\n    if dispatch_if_chain(\"alpha\") != 10i32 { return 30i32; }\n    if dispatch_if_chain(\"beta\") != 20i32 { return 31i32; }\n    if dispatch_if_chain(\"gamma\") != 30i32 { return 32i32; }\n    if dispatch_if_chain(\"delta\") != 40i32 { return 33i32; }\n    if dispatch_if_chain(\"omega\") != -1i32 { return 34i32; }\n\n    if dispatch_matched_run(\"id\") != 101i32 { return 40i32; }\n    if dispatch_matched_run(\"name\") != 102i32 { return 41i32; }\n    if dispatch_matched_run(\"status\") != 103i32 { return 42i32; }\n    if dispatch_matched_run(\"states\") != 104i32 { return 43i32; }\n    if dispatch_matched_run(\"created_at\") != 105i32 { return 44i32; }\n    if dispatch_matched_run(\"unknown\") != -99i32 { return 45i32; }\n\n    if dispatch_inline_for_reflection(\"lat\") != 10i32 { return 50i32; }\n    if dispatch_inline_for_reflection(\"lon\") != 11i32 { return 51i32; }\n    if dispatch_inline_for_reflection(\"label\") != 12i32 { return 52i32; }\n    if dispatch_inline_for_reflection(\"other\") != -1i32 { return 53i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "switch i64",
+          "switch i8",
+          "load i64, ptr",
+          "load i32, ptr",
+          "load i16, ptr"
+        ],
+        "ir_absent": [
+          "@memcmp"
+        ]
+      },
+      "notes": "Proposal 0007 §6.4 string key dispatch DAG IR check at -O0."
+    },
+    {
+      "id": "fcu_num_and_key_dispatch_e2e::static_string_key_dispatch_ir_native_and_fallback::native",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npub fn dispatch_match(k: str, allow_admin: bool) -> i32 {\n    k match {\n        \"\" => 1i32,\n        \"a\" => 2i32,\n        \"id\" => 3i32,\n        \"age\" => 4i32,\n        \"name\" => 5i32,\n        \"email\" => 6i32,\n        \"status\" => 7i32,\n        \"states\" => 8i32,\n        \"static\" => 9i32,\n        \"stater\" => 10i32,\n        \"country\" => 11i32,\n        \"username\" => 12i32,\n        \"created_at_ts\" => 13i32,\n        \"sixteen_byte_key\" => 14i32,\n        \"twenty_four_byte_key_xyz\" => 15i32,\n        \"yes\" or \"true\" or \"on\" => 16i32,\n        \"admin\" if allow_admin => 17i32,\n        \"admin\" => 18i32,\n        other => 100i32 + other.len().as(i32),\n    }\n}\n\npub fn dispatch_if_chain(k: str) -> i32 {\n    if k == \"alpha\" {\n        10i32\n    } else if k == \"beta\" {\n        20i32\n    } else if k == \"gamma\" {\n        30i32\n    } else if k == \"delta\" {\n        40i32\n    } else {\n        -1i32\n    }\n}\n\npub fn dispatch_matched_run(k: str) -> i32 {\n    var out: i32 = 0i32;\n    var matched = false;\n    if not matched and k == \"id\" {\n        matched = true;\n        out = 101i32;\n    }\n    if not matched and k == \"name\" {\n        matched = true;\n        out = 102i32;\n    }\n    if not matched and k == \"status\" {\n        matched = true;\n        out = 103i32;\n    }\n    if not matched and k == \"states\" {\n        matched = true;\n        out = 104i32;\n    }\n    if not matched and k == \"created_at\" {\n        matched = true;\n        out = 105i32;\n    }\n    if not matched {\n        out = -99i32;\n    }\n    out\n}\n\nstruct DemoRecord {\n    lat: f64,\n    lon: f64,\n    label: str,\n}\n\nfn dispatch_inline_for_reflection(key_s: str) -> i32 {\n    const field_names = meta.reflection.struct_field_names(DemoRecord);\n    const field_count = field_names.len();\n    var matched = false;\n    var out = -1i32;\n    inline for i in 0..field_count {\n        const sym: Symbol = field_names[i];\n        inline if Type.predicates.has_field(DemoRecord, sym) {\n            const key_name: str = sym'tag_name;\n            if not matched and key_s == key_name {\n                matched = true;\n                out = i.as(i32).wrapping_add(10i32);\n            }\n        }\n    }\n    out\n}\n\npub fn main() -> i32 {\n    if dispatch_match(\"\", false) != 1i32 { return 1i32; }\n    if dispatch_match(\"a\", false) != 2i32 { return 2i32; }\n    if dispatch_match(\"b\", false) != 101i32 { return 3i32; }\n    if dispatch_match(\"id\", false) != 3i32 { return 4i32; }\n    if dispatch_match(\"age\", false) != 4i32 { return 5i32; }\n    if dispatch_match(\"name\", false) != 5i32 { return 6i32; }\n    if dispatch_match(\"email\", false) != 6i32 { return 7i32; }\n    if dispatch_match(\"status\", false) != 7i32 { return 8i32; }\n    if dispatch_match(\"states\", false) != 8i32 { return 9i32; }\n    if dispatch_match(\"static\", false) != 9i32 { return 10i32; }\n    if dispatch_match(\"stater\", false) != 10i32 { return 11i32; }\n    if dispatch_match(\"statut\", false) != 106i32 { return 12i32; }\n    if dispatch_match(\"country\", false) != 11i32 { return 13i32; }\n    if dispatch_match(\"username\", false) != 12i32 { return 14i32; }\n    if dispatch_match(\"created_at_ts\", false) != 13i32 { return 15i32; }\n    if dispatch_match(\"sixteen_byte_key\", false) != 14i32 { return 16i32; }\n    if dispatch_match(\"sixteen_byte_kez\", false) != 116i32 { return 17i32; }\n    if dispatch_match(\"twenty_four_byte_key_xyz\", false) != 15i32 { return 18i32; }\n    if dispatch_match(\"twenty_four_byte_key_xyw\", false) != 124i32 { return 19i32; }\n    if dispatch_match(\"yes\", false) != 16i32 { return 20i32; }\n    if dispatch_match(\"true\", false) != 16i32 { return 21i32; }\n    if dispatch_match(\"on\", false) != 16i32 { return 22i32; }\n    if dispatch_match(\"admin\", true) != 17i32 { return 23i32; }\n    if dispatch_match(\"admin\", false) != 18i32 { return 24i32; }\n\n    if dispatch_if_chain(\"alpha\") != 10i32 { return 30i32; }\n    if dispatch_if_chain(\"beta\") != 20i32 { return 31i32; }\n    if dispatch_if_chain(\"gamma\") != 30i32 { return 32i32; }\n    if dispatch_if_chain(\"delta\") != 40i32 { return 33i32; }\n    if dispatch_if_chain(\"omega\") != -1i32 { return 34i32; }\n\n    if dispatch_matched_run(\"id\") != 101i32 { return 40i32; }\n    if dispatch_matched_run(\"name\") != 102i32 { return 41i32; }\n    if dispatch_matched_run(\"status\") != 103i32 { return 42i32; }\n    if dispatch_matched_run(\"states\") != 104i32 { return 43i32; }\n    if dispatch_matched_run(\"created_at\") != 105i32 { return 44i32; }\n    if dispatch_matched_run(\"unknown\") != -99i32 { return 45i32; }\n\n    if dispatch_inline_for_reflection(\"lat\") != 10i32 { return 50i32; }\n    if dispatch_inline_for_reflection(\"lon\") != 11i32 { return 51i32; }\n    if dispatch_inline_for_reflection(\"label\") != 12i32 { return 52i32; }\n    if dispatch_inline_for_reflection(\"other\") != -1i32 { return 53i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_num_and_key_dispatch_e2e::decimal_chunks_use_the_llvm_module_byte_order",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\npub fn parse_u64_wrap_ptr(s: str) -> Tuple<u64, usize> {\n    let start = unsafe { s.ptr() };\n    var p = start;\n    let e = unsafe { start.padding_add(s.len()) };\n    var acc: u64 = 0u64;\n    while unsafe { e.byte_diff(p) } > 0usize {\n        let b = unsafe { p.* };\n        if b < 48u8 or b > 57u8 {\n            break;\n        }\n        acc = acc.wrapping_mul(10u64).wrapping_add((b - 48u8).as(u64));\n        p = unsafe { p.padding_add(1usize) };\n    }\n    (acc, unsafe { p.byte_diff(start) })\n}\n\npub fn parse_u64_checked_idx(s: str, limit: u64) -> Tuple<u64, bool> {\n    let base = unsafe { s.ptr() };\n    let len = s.len();\n    var i: usize = 0usize;\n    var acc: u64 = 0u64;\n    while i < len {\n        let b = unsafe { base.padding_add(i).* };\n        if b < 48u8 or b > 57u8 {\n            break;\n        }\n        let d: u64 = (b - 48u8).as(u64);\n        if acc > (limit - d) / 10u64 {\n            return (acc, true);\n        }\n        acc = acc * 10u64 + d;\n        i = i + 1usize;\n    }\n    (acc, false)\n}\n\npub fn parse_u128_checked_idx(s: str, limit: u128) -> Tuple<u128, bool> {\n    let base = unsafe { s.ptr() };\n    let len = s.len();\n    var i: usize = 0usize;\n    var acc: u128 = 0u128;\n    while i < len {\n        let b = unsafe { base.padding_add(i).* };\n        if b < 48u8 or b > 57u8 {\n            break;\n        }\n        let d: u128 = (b - 48u8)'bitvec.as(u128);\n        if acc > (limit - d) / 10u128 {\n            return (acc, true);\n        }\n        acc = acc * 10u128 + d;\n        i = i + 1usize;\n    }\n    (acc, false)\n}\n\npub fn main() -> i32 {\n    -- Empty & short (< 8 digits)\n    let (v0, n0) = parse_u64_wrap_ptr(\"\");\n    if v0 != 0u64 or n0 != 0usize { return 1i32; }\n    let (v7, n7) = parse_u64_wrap_ptr(\"1234567\");\n    if v7 != 1234567u64 or n7 != 7usize { return 2i32; }\n\n    -- Exact 8, 9, 16, 19, 20 digits (hits 1x and 2x 8-digit SWAR chunks + scalar tail!)\n    let (v8, n8) = parse_u64_wrap_ptr(\"12345678\");\n    if v8 != 12345678u64 or n8 != 8usize { return 3i32; }\n    let (v9, n9) = parse_u64_wrap_ptr(\"987654321\");\n    if v9 != 987654321u64 or n9 != 9usize { return 4i32; }\n    let (v16, n16) = parse_u64_wrap_ptr(\"1234567890123456\");\n    if v16 != 1234567890123456u64 or n16 != 16usize { return 5i32; }\n    let (v20, n20) = parse_u64_wrap_ptr(\"18446744073709551615\");\n    if v20 != 18446744073709551615u64 or n20 != 20usize { return 6i32; }\n\n    -- Non-digit stops at every lane position 0..=8 (including `:` = 0x3A and `/` = 0x2F!)\n    let (s0, k0) = parse_u64_wrap_ptr(\"x12345678\");\n    if s0 != 0u64 or k0 != 0usize { return 10i32; }\n    let (s1, k1) = parse_u64_wrap_ptr(\"1/2345678\");\n    if s1 != 1u64 or k1 != 1usize { return 11i32; }\n    let (s2, k2) = parse_u64_wrap_ptr(\"12:345678\");\n    if s2 != 12u64 or k2 != 2usize { return 12i32; }\n    let (s7, k7) = parse_u64_wrap_ptr(\"1234567.89\");\n    if s7 != 1234567u64 or k7 != 7usize { return 13i32; }\n    let (s8, k8) = parse_u64_wrap_ptr(\"12345678:90123456\");\n    if s8 != 12345678u64 or k8 != 8usize { return 14i32; }\n    let (s11, k11) = parse_u64_wrap_ptr(\"12345678901,99999999\");\n    if s11 != 12345678901u64 or k11 != 11usize { return 15i32; }\n\n    -- Checked u64: exact u64::MAX, exact u64::MAX + 1 overflow, exact i64::MAX / i64::MIN mag\n    let u64_max: u64 = 18446744073709551615u64;\n    let (c1, ov1) = parse_u64_checked_idx(\"18446744073709551615\", u64_max);\n    if c1 != u64_max or ov1 { return 20i32; }\n    let (_, ov2) = parse_u64_checked_idx(\"18446744073709551616\", u64_max);\n    if not ov2 { return 21i32; }\n    let (_, ov3) = parse_u64_checked_idx(\"99999999999999999999999999\", u64_max);\n    if not ov3 { return 22i32; }\n\n    let i64_min_mag: u64 = 9223372036854775808u64;\n    let (c4, ov4) = parse_u64_checked_idx(\"9223372036854775808\", i64_min_mag);\n    if c4 != i64_min_mag or ov4 { return 23i32; }\n    let (_, ov5) = parse_u64_checked_idx(\"9223372036854775809\", i64_min_mag);\n    if not ov5 { return 24i32; }\n\n    -- Checked u128: 39 digits exact u128::MAX and overflow at 39th digit!\n    let u128_max: u128 = 340282366920938463463374607431768211455u128;\n    let (u1, uov1) = parse_u128_checked_idx(\"340282366920938463463374607431768211455\", u128_max);\n    if u1 != u128_max or uov1 { return 30i32; }\n    let (_, uov2) = parse_u128_checked_idx(\"340282366920938463463374607431768211456\", u128_max);\n    if not uov2 { return 31i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "aarch64_be-unknown-linux-gnu"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "target datalayout = \"E"
+        ],
+        "ir_absent": [
+          "digit_chunk_hdr"
+        ]
+      },
+      "notes": "Issue 0221: big-endian aarch64_be must NOT emit little-endian SWAR digit_chunk_hdr."
+    },
+    {
+      "id": "fcu_num_and_key_dispatch_e2e::byte_scan_saturation_uses_the_lane_signedness::llvm_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\n^attrs.compilation.inline_never\nfn scan_ceiling(sl: Slice<u8>) -> usize {\n    let len = sl.len();\n    var i = 0usize;\n    while i < len {\n        let b = sl.get(i) match { v? => v, null => break, };\n        if builtin.math.saturating_add(b.as(i8), 50i8) == 127i8 { break; }\n        i = i + 1usize;\n    }\n    i\n}\n\n^attrs.compilation.inline_never\nfn scan_floor(sl: Slice<u8>) -> usize {\n    let len = sl.len();\n    var i = 0usize;\n    while i < len {\n        let b = sl.get(i) match { v? => v, null => break, };\n        if builtin.math.saturating_sub(-100i8, b.as(i8)) == -128i8 { break; }\n        i = i + 1usize;\n    }\n    i\n}\n\n^attrs.compilation.inline_never\nfn scan_negative(sl: Slice<u8>) -> usize {\n    let len = sl.len();\n    var i = 0usize;\n    while i < len {\n        let b = sl.get(i) match { v? => v, null => break, };\n        if builtin.math.saturating_sub(0i8, b.as(i8)) < -10i8 { break; }\n        i = i + 1usize;\n    }\n    i\n}\n\n^attrs.compilation.inline_never\nfn scan_unsigned(sl: Slice<u8>) -> usize {\n    let len = sl.len();\n    var i = 0usize;\n    while i < len {\n        let b = sl.get(i) match { v? => v, null => break, };\n        if builtin.math.saturating_add(200u8, b) == 255u8 { break; }\n        i = i + 1usize;\n    }\n    i\n}\n\nfn probe(at: usize) -> i32 {\n    var v = Vec<u8>.new();\n    var i = 0usize;\n    while i < at {\n        v.push(1u8);\n        i = i + 1usize;\n    }\n    v.push(100u8);\n    if scan_ceiling(v.as_slice()) != at { return 1i32; }\nif scan_floor(v.as_slice()) != at { return 1i32; }\nif scan_negative(v.as_slice()) != at { return 1i32; }\nif scan_unsigned(v.as_slice()) != at { return 1i32; }\n\n    0i32\n}\nfn main() -> i32 {\n    probe(0usize) + probe(7usize) + probe(15usize) + probe(16usize) + probe(31usize)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "simd_scan_vec",
+          "sc_tail_b"
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_num_and_key_dispatch_e2e::byte_scan_saturation_uses_the_lane_signedness::native",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\n^attrs.compilation.inline_never\nfn scan_ceiling(sl: Slice<u8>) -> usize {\n    let len = sl.len();\n    var i = 0usize;\n    while i < len {\n        let b = sl.get(i) match { v? => v, null => break, };\n        if builtin.math.saturating_add(b.as(i8), 50i8) == 127i8 { break; }\n        i = i + 1usize;\n    }\n    i\n}\n\n^attrs.compilation.inline_never\nfn scan_floor(sl: Slice<u8>) -> usize {\n    let len = sl.len();\n    var i = 0usize;\n    while i < len {\n        let b = sl.get(i) match { v? => v, null => break, };\n        if builtin.math.saturating_sub(-100i8, b.as(i8)) == -128i8 { break; }\n        i = i + 1usize;\n    }\n    i\n}\n\n^attrs.compilation.inline_never\nfn scan_negative(sl: Slice<u8>) -> usize {\n    let len = sl.len();\n    var i = 0usize;\n    while i < len {\n        let b = sl.get(i) match { v? => v, null => break, };\n        if builtin.math.saturating_sub(0i8, b.as(i8)) < -10i8 { break; }\n        i = i + 1usize;\n    }\n    i\n}\n\n^attrs.compilation.inline_never\nfn scan_unsigned(sl: Slice<u8>) -> usize {\n    let len = sl.len();\n    var i = 0usize;\n    while i < len {\n        let b = sl.get(i) match { v? => v, null => break, };\n        if builtin.math.saturating_add(200u8, b) == 255u8 { break; }\n        i = i + 1usize;\n    }\n    i\n}\n\nfn probe(at: usize) -> i32 {\n    var v = Vec<u8>.new();\n    var i = 0usize;\n    while i < at {\n        v.push(1u8);\n        i = i + 1usize;\n    }\n    v.push(100u8);\n    if scan_ceiling(v.as_slice()) != at { return 1i32; }\nif scan_floor(v.as_slice()) != at { return 1i32; }\nif scan_negative(v.as_slice()) != at { return 1i32; }\nif scan_unsigned(v.as_slice()) != at { return 1i32; }\n\n    0i32\n}\nfn main() -> i32 {\n    probe(0usize) + probe(7usize) + probe(15usize) + probe(16usize) + probe(31usize)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_num_and_key_dispatch_e2e::decimal_chunk_signed_guards_match_scalar_execution::llvm_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.compilation.inline_never\nfn parse_negative_dividend(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if (-11i32 / 2i32) < 0i32 { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\n\n^attrs.compilation.inline_never\nfn parse_negative_divisor(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if (11i16 / -2i16) != -5i16 { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\n\n^attrs.compilation.inline_never\nfn parse_negative_rem(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if (-7i32 % 4i32) < 0i32 { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\n\n^attrs.compilation.inline_never\nfn parse_wrapped_min(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if ((-127i8 - 1i8) /% -1i8) != (-127i8 - 1i8) { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\n\n^attrs.compilation.inline_never\nfn parse_trapping_rem(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if ((b.as(i8) - 88i8 - 88i8) % -1i8) < 0i8 { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\n\n^attrs.compilation.inline_never\nfn parse_trapping_div(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if ((b.as(i8) - 88i8 - 88i8) / -1i8) == 0i8 { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\nfn main() -> i32 {\nif parse_negative_dividend(\"0000017\") != 0u32 { return 1i32; }\nif parse_negative_dividend(\"00000017\") != 0u32 { return 1i32; }\nif parse_negative_dividend(\"000000017\") != 0u32 { return 1i32; }\nif parse_negative_divisor(\"0000017\") != 17u32 { return 1i32; }\nif parse_negative_divisor(\"00000017\") != 17u32 { return 1i32; }\nif parse_negative_divisor(\"000000017\") != 17u32 { return 1i32; }\nif parse_negative_rem(\"0000017\") != 0u32 { return 1i32; }\nif parse_negative_rem(\"00000017\") != 0u32 { return 1i32; }\nif parse_negative_rem(\"000000017\") != 0u32 { return 1i32; }\nif parse_wrapped_min(\"0000017\") != 17u32 { return 1i32; }\nif parse_wrapped_min(\"00000017\") != 17u32 { return 1i32; }\nif parse_wrapped_min(\"000000017\") != 17u32 { return 1i32; }\nif parse_trapping_rem(\"x\") != 0u32 { return 3i32; }\nif parse_trapping_div(\"x\") != 0u32 { return 3i32; }\n0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "digit_chunk_hdr",
+          "llvm.trap"
+        ],
+        "ir_absent": []
+      },
+      "notes": "parse_negative_divisor & parse_wrapped_min use digit_chunk_hdr; parse_trapping_{div,rem} retain llvm.trap without digit_chunk_hdr."
+    },
+    {
+      "id": "fcu_num_and_key_dispatch_e2e::decimal_chunk_signed_guards_match_scalar_execution::native",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.compilation.inline_never\nfn parse_negative_dividend(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if (-11i32 / 2i32) < 0i32 { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\n\n^attrs.compilation.inline_never\nfn parse_negative_divisor(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if (11i16 / -2i16) != -5i16 { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\n\n^attrs.compilation.inline_never\nfn parse_negative_rem(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if (-7i32 % 4i32) < 0i32 { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\n\n^attrs.compilation.inline_never\nfn parse_wrapped_min(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if ((-127i8 - 1i8) /% -1i8) != (-127i8 - 1i8) { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\n\n^attrs.compilation.inline_never\nfn parse_trapping_rem(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if ((b.as(i8) - 88i8 - 88i8) % -1i8) < 0i8 { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\n\n^attrs.compilation.inline_never\nfn parse_trapping_div(s: str) -> u32 {\n    let len = s.len().as(u64);\n    var acc = 0u32;\n    var i = 0u64;\n    while i < len {\n        let b = s.byte(i) match { v? => v, null => break, };\n        if b < 48u8 or b > 57u8 { break; }\n        if ((b.as(i8) - 88i8 - 88i8) / -1i8) == 0i8 { break; }\n        acc = acc * 10u32 + (b - 48u8).as(u32);\n        i = i + 1u64;\n    }\n    acc\n}\nfn main() -> i32 {\nif parse_negative_dividend(\"0000017\") != 0u32 { return 1i32; }\nif parse_negative_dividend(\"00000017\") != 0u32 { return 1i32; }\nif parse_negative_dividend(\"000000017\") != 0u32 { return 1i32; }\nif parse_negative_divisor(\"0000017\") != 17u32 { return 1i32; }\nif parse_negative_divisor(\"00000017\") != 17u32 { return 1i32; }\nif parse_negative_divisor(\"000000017\") != 17u32 { return 1i32; }\nif parse_negative_rem(\"0000017\") != 0u32 { return 1i32; }\nif parse_negative_rem(\"00000017\") != 0u32 { return 1i32; }\nif parse_negative_rem(\"000000017\") != 0u32 { return 1i32; }\nif parse_wrapped_min(\"0000017\") != 17u32 { return 1i32; }\nif parse_wrapped_min(\"00000017\") != 17u32 { return 1i32; }\nif parse_wrapped_min(\"000000017\") != 17u32 { return 1i32; }\nif parse_trapping_rem(\"x\") != 0u32 { return 3i32; }\nif parse_trapping_div(\"x\") != 0u32 { return 3i32; }\n0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_num_and_key_dispatch_e2e::decimal_chunked_multiply_add_ir_native_and_fallback::llvm_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\npub fn parse_u64_wrap_ptr(s: str) -> Tuple<u64, usize> {\n    let start = unsafe { s.ptr() };\n    var p = start;\n    let e = unsafe { start.padding_add(s.len()) };\n    var acc: u64 = 0u64;\n    while unsafe { e.byte_diff(p) } > 0usize {\n        let b = unsafe { p.* };\n        if b < 48u8 or b > 57u8 {\n            break;\n        }\n        acc = acc.wrapping_mul(10u64).wrapping_add((b - 48u8).as(u64));\n        p = unsafe { p.padding_add(1usize) };\n    }\n    (acc, unsafe { p.byte_diff(start) })\n}\n\npub fn parse_u64_checked_idx(s: str, limit: u64) -> Tuple<u64, bool> {\n    let base = unsafe { s.ptr() };\n    let len = s.len();\n    var i: usize = 0usize;\n    var acc: u64 = 0u64;\n    while i < len {\n        let b = unsafe { base.padding_add(i).* };\n        if b < 48u8 or b > 57u8 {\n            break;\n        }\n        let d: u64 = (b - 48u8).as(u64);\n        if acc > (limit - d) / 10u64 {\n            return (acc, true);\n        }\n        acc = acc * 10u64 + d;\n        i = i + 1usize;\n    }\n    (acc, false)\n}\n\npub fn parse_u128_checked_idx(s: str, limit: u128) -> Tuple<u128, bool> {\n    let base = unsafe { s.ptr() };\n    let len = s.len();\n    var i: usize = 0usize;\n    var acc: u128 = 0u128;\n    while i < len {\n        let b = unsafe { base.padding_add(i).* };\n        if b < 48u8 or b > 57u8 {\n            break;\n        }\n        let d: u128 = (b - 48u8)'bitvec.as(u128);\n        if acc > (limit - d) / 10u128 {\n            return (acc, true);\n        }\n        acc = acc * 10u128 + d;\n        i = i + 1usize;\n    }\n    (acc, false)\n}\n\npub fn main() -> i32 {\n    -- Empty & short (< 8 digits)\n    let (v0, n0) = parse_u64_wrap_ptr(\"\");\n    if v0 != 0u64 or n0 != 0usize { return 1i32; }\n    let (v7, n7) = parse_u64_wrap_ptr(\"1234567\");\n    if v7 != 1234567u64 or n7 != 7usize { return 2i32; }\n\n    -- Exact 8, 9, 16, 19, 20 digits (hits 1x and 2x 8-digit SWAR chunks + scalar tail!)\n    let (v8, n8) = parse_u64_wrap_ptr(\"12345678\");\n    if v8 != 12345678u64 or n8 != 8usize { return 3i32; }\n    let (v9, n9) = parse_u64_wrap_ptr(\"987654321\");\n    if v9 != 987654321u64 or n9 != 9usize { return 4i32; }\n    let (v16, n16) = parse_u64_wrap_ptr(\"1234567890123456\");\n    if v16 != 1234567890123456u64 or n16 != 16usize { return 5i32; }\n    let (v20, n20) = parse_u64_wrap_ptr(\"18446744073709551615\");\n    if v20 != 18446744073709551615u64 or n20 != 20usize { return 6i32; }\n\n    -- Non-digit stops at every lane position 0..=8 (including `:` = 0x3A and `/` = 0x2F!)\n    let (s0, k0) = parse_u64_wrap_ptr(\"x12345678\");\n    if s0 != 0u64 or k0 != 0usize { return 10i32; }\n    let (s1, k1) = parse_u64_wrap_ptr(\"1/2345678\");\n    if s1 != 1u64 or k1 != 1usize { return 11i32; }\n    let (s2, k2) = parse_u64_wrap_ptr(\"12:345678\");\n    if s2 != 12u64 or k2 != 2usize { return 12i32; }\n    let (s7, k7) = parse_u64_wrap_ptr(\"1234567.89\");\n    if s7 != 1234567u64 or k7 != 7usize { return 13i32; }\n    let (s8, k8) = parse_u64_wrap_ptr(\"12345678:90123456\");\n    if s8 != 12345678u64 or k8 != 8usize { return 14i32; }\n    let (s11, k11) = parse_u64_wrap_ptr(\"12345678901,99999999\");\n    if s11 != 12345678901u64 or k11 != 11usize { return 15i32; }\n\n    -- Checked u64: exact u64::MAX, exact u64::MAX + 1 overflow, exact i64::MAX / i64::MIN mag\n    let u64_max: u64 = 18446744073709551615u64;\n    let (c1, ov1) = parse_u64_checked_idx(\"18446744073709551615\", u64_max);\n    if c1 != u64_max or ov1 { return 20i32; }\n    let (_, ov2) = parse_u64_checked_idx(\"18446744073709551616\", u64_max);\n    if not ov2 { return 21i32; }\n    let (_, ov3) = parse_u64_checked_idx(\"99999999999999999999999999\", u64_max);\n    if not ov3 { return 22i32; }\n\n    let i64_min_mag: u64 = 9223372036854775808u64;\n    let (c4, ov4) = parse_u64_checked_idx(\"9223372036854775808\", i64_min_mag);\n    if c4 != i64_min_mag or ov4 { return 23i32; }\n    let (_, ov5) = parse_u64_checked_idx(\"9223372036854775809\", i64_min_mag);\n    if not ov5 { return 24i32; }\n\n    -- Checked u128: 39 digits exact u128::MAX and overflow at 39th digit!\n    let u128_max: u128 = 340282366920938463463374607431768211455u128;\n    let (u1, uov1) = parse_u128_checked_idx(\"340282366920938463463374607431768211455\", u128_max);\n    if u1 != u128_max or uov1 { return 30i32; }\n    let (_, uov2) = parse_u128_checked_idx(\"340282366920938463463374607431768211456\", u128_max);\n    if not uov2 { return 31i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "digit_chunk_hdr",
+          "load i64, ptr",
+          "100000000",
+          "digit_chunk_tail"
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_num_and_key_dispatch_e2e::decimal_chunked_multiply_add_ir_native_and_fallback::native",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npub fn parse_u64_wrap_ptr(s: str) -> Tuple<u64, usize> {\n    let start = unsafe { s.ptr() };\n    var p = start;\n    let e = unsafe { start.padding_add(s.len()) };\n    var acc: u64 = 0u64;\n    while unsafe { e.byte_diff(p) } > 0usize {\n        let b = unsafe { p.* };\n        if b < 48u8 or b > 57u8 {\n            break;\n        }\n        acc = acc.wrapping_mul(10u64).wrapping_add((b - 48u8).as(u64));\n        p = unsafe { p.padding_add(1usize) };\n    }\n    (acc, unsafe { p.byte_diff(start) })\n}\n\npub fn parse_u64_checked_idx(s: str, limit: u64) -> Tuple<u64, bool> {\n    let base = unsafe { s.ptr() };\n    let len = s.len();\n    var i: usize = 0usize;\n    var acc: u64 = 0u64;\n    while i < len {\n        let b = unsafe { base.padding_add(i).* };\n        if b < 48u8 or b > 57u8 {\n            break;\n        }\n        let d: u64 = (b - 48u8).as(u64);\n        if acc > (limit - d) / 10u64 {\n            return (acc, true);\n        }\n        acc = acc * 10u64 + d;\n        i = i + 1usize;\n    }\n    (acc, false)\n}\n\npub fn parse_u128_checked_idx(s: str, limit: u128) -> Tuple<u128, bool> {\n    let base = unsafe { s.ptr() };\n    let len = s.len();\n    var i: usize = 0usize;\n    var acc: u128 = 0u128;\n    while i < len {\n        let b = unsafe { base.padding_add(i).* };\n        if b < 48u8 or b > 57u8 {\n            break;\n        }\n        let d: u128 = (b - 48u8)'bitvec.as(u128);\n        if acc > (limit - d) / 10u128 {\n            return (acc, true);\n        }\n        acc = acc * 10u128 + d;\n        i = i + 1usize;\n    }\n    (acc, false)\n}\n\npub fn main() -> i32 {\n    -- Empty & short (< 8 digits)\n    let (v0, n0) = parse_u64_wrap_ptr(\"\");\n    if v0 != 0u64 or n0 != 0usize { return 1i32; }\n    let (v7, n7) = parse_u64_wrap_ptr(\"1234567\");\n    if v7 != 1234567u64 or n7 != 7usize { return 2i32; }\n\n    -- Exact 8, 9, 16, 19, 20 digits (hits 1x and 2x 8-digit SWAR chunks + scalar tail!)\n    let (v8, n8) = parse_u64_wrap_ptr(\"12345678\");\n    if v8 != 12345678u64 or n8 != 8usize { return 3i32; }\n    let (v9, n9) = parse_u64_wrap_ptr(\"987654321\");\n    if v9 != 987654321u64 or n9 != 9usize { return 4i32; }\n    let (v16, n16) = parse_u64_wrap_ptr(\"1234567890123456\");\n    if v16 != 1234567890123456u64 or n16 != 16usize { return 5i32; }\n    let (v20, n20) = parse_u64_wrap_ptr(\"18446744073709551615\");\n    if v20 != 18446744073709551615u64 or n20 != 20usize { return 6i32; }\n\n    -- Non-digit stops at every lane position 0..=8 (including `:` = 0x3A and `/` = 0x2F!)\n    let (s0, k0) = parse_u64_wrap_ptr(\"x12345678\");\n    if s0 != 0u64 or k0 != 0usize { return 10i32; }\n    let (s1, k1) = parse_u64_wrap_ptr(\"1/2345678\");\n    if s1 != 1u64 or k1 != 1usize { return 11i32; }\n    let (s2, k2) = parse_u64_wrap_ptr(\"12:345678\");\n    if s2 != 12u64 or k2 != 2usize { return 12i32; }\n    let (s7, k7) = parse_u64_wrap_ptr(\"1234567.89\");\n    if s7 != 1234567u64 or k7 != 7usize { return 13i32; }\n    let (s8, k8) = parse_u64_wrap_ptr(\"12345678:90123456\");\n    if s8 != 12345678u64 or k8 != 8usize { return 14i32; }\n    let (s11, k11) = parse_u64_wrap_ptr(\"12345678901,99999999\");\n    if s11 != 12345678901u64 or k11 != 11usize { return 15i32; }\n\n    -- Checked u64: exact u64::MAX, exact u64::MAX + 1 overflow, exact i64::MAX / i64::MIN mag\n    let u64_max: u64 = 18446744073709551615u64;\n    let (c1, ov1) = parse_u64_checked_idx(\"18446744073709551615\", u64_max);\n    if c1 != u64_max or ov1 { return 20i32; }\n    let (_, ov2) = parse_u64_checked_idx(\"18446744073709551616\", u64_max);\n    if not ov2 { return 21i32; }\n    let (_, ov3) = parse_u64_checked_idx(\"99999999999999999999999999\", u64_max);\n    if not ov3 { return 22i32; }\n\n    let i64_min_mag: u64 = 9223372036854775808u64;\n    let (c4, ov4) = parse_u64_checked_idx(\"9223372036854775808\", i64_min_mag);\n    if c4 != i64_min_mag or ov4 { return 23i32; }\n    let (_, ov5) = parse_u64_checked_idx(\"9223372036854775809\", i64_min_mag);\n    if not ov5 { return 24i32; }\n\n    -- Checked u128: 39 digits exact u128::MAX and overflow at 39th digit!\n    let u128_max: u128 = 340282366920938463463374607431768211455u128;\n    let (u1, uov1) = parse_u128_checked_idx(\"340282366920938463463374607431768211455\", u128_max);\n    if u1 != u128_max or uov1 { return 30i32; }\n    let (_, uov2) = parse_u128_checked_idx(\"340282366920938463463374607431768211456\", u128_max);\n    if not uov2 { return 31i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_num_and_key_dispatch_e2e::exact_ieee754_parse_f64_and_f32_differential_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use builtin.text.{parse_f64, parse_f32};\n\npub fn main() -> i32 {\n    let b64_0: u64 = parse_f64(\"0\") match { v! => v'bitvec.as(u64), error _ => return 1i32 };\n    if b64_0 != 0u64 { return 1i32; }\n    let b64_1: u64 = parse_f64(\"-0\") match { v! => v'bitvec.as(u64), error _ => return 2i32 };\n    if b64_1 != 9223372036854775808u64 { return 2i32; }\n    let b64_2: u64 = parse_f64(\"0.0\") match { v! => v'bitvec.as(u64), error _ => return 3i32 };\n    if b64_2 != 0u64 { return 3i32; }\n    let b64_3: u64 = parse_f64(\"-0.0\") match { v! => v'bitvec.as(u64), error _ => return 4i32 };\n    if b64_3 != 9223372036854775808u64 { return 4i32; }\n    let b64_4: u64 = parse_f64(\"-0e0\") match { v! => v'bitvec.as(u64), error _ => return 5i32 };\n    if b64_4 != 9223372036854775808u64 { return 5i32; }\n    let b64_5: u64 = parse_f64(\"1\") match { v! => v'bitvec.as(u64), error _ => return 6i32 };\n    if b64_5 != 4607182418800017408u64 { return 6i32; }\n    let b64_6: u64 = parse_f64(\"-1\") match { v! => v'bitvec.as(u64), error _ => return 7i32 };\n    if b64_6 != 13830554455654793216u64 { return 7i32; }\n    let b64_7: u64 = parse_f64(\"0.1\") match { v! => v'bitvec.as(u64), error _ => return 8i32 };\n    if b64_7 != 4591870180066957722u64 { return 8i32; }\n    let b64_8: u64 = parse_f64(\"0.2\") match { v! => v'bitvec.as(u64), error _ => return 9i32 };\n    if b64_8 != 4596373779694328218u64 { return 9i32; }\n    let b64_9: u64 = parse_f64(\"0.3\") match { v! => v'bitvec.as(u64), error _ => return 10i32 };\n    if b64_9 != 4599075939470750515u64 { return 10i32; }\n    let b64_10: u64 = parse_f64(\"3.141592653589793\") match { v! => v'bitvec.as(u64), error _ => return 11i32 };\n    if b64_10 != 4614256656552045848u64 { return 11i32; }\n    let b64_11: u64 = parse_f64(\"1.00000000000000011101\") match { v! => v'bitvec.as(u64), error _ => return 12i32 };\n    if b64_11 != 4607182418800017408u64 { return 12i32; }\n    let b64_12: u64 = parse_f64(\"1.00000000000000011103\") match { v! => v'bitvec.as(u64), error _ => return 13i32 };\n    if b64_12 != 4607182418800017409u64 { return 13i32; }\n    let b64_13: u64 = parse_f64(\"1.00000000000000011102230246251565404236316680908203125\") match { v! => v'bitvec.as(u64), error _ => return 14i32 };\n    if b64_13 != 4607182418800017408u64 { return 14i32; }\n    let b64_14: u64 = parse_f64(\"1.00000000000000033306690738754696212708950042724609375\") match { v! => v'bitvec.as(u64), error _ => return 15i32 };\n    if b64_14 != 4607182418800017410u64 { return 15i32; }\n    let b64_15: u64 = parse_f64(\"1.000000000000000111022302462515654042363166809082031250000000000000001\") match { v! => v'bitvec.as(u64), error _ => return 16i32 };\n    if b64_15 != 4607182418800017409u64 { return 16i32; }\n    let b64_16: u64 = parse_f64(\"5e-324\") match { v! => v'bitvec.as(u64), error _ => return 17i32 };\n    if b64_16 != 1u64 { return 17i32; }\n    let b64_17: u64 = parse_f64(\"-5e-324\") match { v! => v'bitvec.as(u64), error _ => return 18i32 };\n    if b64_17 != 9223372036854775809u64 { return 18i32; }\n    let b64_18: u64 = parse_f64(\"2.4703282292062327e-324\") match { v! => v'bitvec.as(u64), error _ => return 19i32 };\n    if b64_18 != 0u64 { return 19i32; }\n    let b64_19: u64 = parse_f64(\"2.4703282292062328e-324\") match { v! => v'bitvec.as(u64), error _ => return 20i32 };\n    if b64_19 != 1u64 { return 20i32; }\n    let b64_20: u64 = parse_f64(\"2.2250738585072009e-308\") match { v! => v'bitvec.as(u64), error _ => return 21i32 };\n    if b64_20 != 4503599627370495u64 { return 21i32; }\n    let b64_21: u64 = parse_f64(\"2.2250738585072011e-308\") match { v! => v'bitvec.as(u64), error _ => return 22i32 };\n    if b64_21 != 4503599627370495u64 { return 22i32; }\n    let b64_22: u64 = parse_f64(\"2.2250738585072014e-308\") match { v! => v'bitvec.as(u64), error _ => return 23i32 };\n    if b64_22 != 4503599627370496u64 { return 23i32; }\n    let b64_23: u64 = parse_f64(\"100000000000000000000000000000000000000000000000000e-360\") match { v! => v'bitvec.as(u64), error _ => return 24i32 };\n    if b64_23 != 20240225330731u64 { return 24i32; }\n    let b64_24: u64 = parse_f64(\"1.7976931348623157e308\") match { v! => v'bitvec.as(u64), error _ => return 25i32 };\n    if b64_24 != 9218868437227405311u64 { return 25i32; }\n    let b64_25: u64 = parse_f64(\"1.7976931348623158e308\") match { v! => v'bitvec.as(u64), error _ => return 26i32 };\n    if b64_25 != 9218868437227405311u64 { return 26i32; }\n    let b64_26: u64 = parse_f64(\"1.7976931348623159e308\") match { v! => v'bitvec.as(u64), error _ => return 27i32 };\n    if b64_26 != 9218868437227405312u64 { return 27i32; }\n    let b64_27: u64 = parse_f64(\"-1.7976931348623159e308\") match { v! => v'bitvec.as(u64), error _ => return 28i32 };\n    if b64_27 != 18442240474082181120u64 { return 28i32; }\n    let b64_28: u64 = parse_f64(\"1e-400\") match { v! => v'bitvec.as(u64), error _ => return 29i32 };\n    if b64_28 != 0u64 { return 29i32; }\n    let b64_29: u64 = parse_f64(\"-1e-400\") match { v! => v'bitvec.as(u64), error _ => return 30i32 };\n    if b64_29 != 9223372036854775808u64 { return 30i32; }\n    let b64_30: u64 = parse_f64(\"1e400\") match { v! => v'bitvec.as(u64), error _ => return 31i32 };\n    if b64_30 != 9218868437227405312u64 { return 31i32; }\n    let b64_31: u64 = parse_f64(\"-1e400\") match { v! => v'bitvec.as(u64), error _ => return 32i32 };\n    if b64_31 != 18442240474082181120u64 { return 32i32; }\n    let b64_32: u64 = parse_f64(\"9007199254740993\") match { v! => v'bitvec.as(u64), error _ => return 33i32 };\n    if b64_32 != 4845873199050653696u64 { return 33i32; }\n    let b64_33: u64 = parse_f64(\"9007199254740994\") match { v! => v'bitvec.as(u64), error _ => return 34i32 };\n    if b64_33 != 4845873199050653697u64 { return 34i32; }\n    let b64_34: u64 = parse_f64(\"9007199254740995\") match { v! => v'bitvec.as(u64), error _ => return 35i32 };\n    if b64_34 != 4845873199050653698u64 { return 35i32; }\n    let b64_35: u64 = parse_f64(\"18446744073709551615\") match { v! => v'bitvec.as(u64), error _ => return 36i32 };\n    if b64_35 != 4895412794951729152u64 { return 36i32; }\n    let b64_36: u64 = parse_f64(\"inf\") match { v! => v'bitvec.as(u64), error _ => return 37i32 };\n    if b64_36 != 9218868437227405312u64 { return 37i32; }\n    let b64_37: u64 = parse_f64(\"-inf\") match { v! => v'bitvec.as(u64), error _ => return 38i32 };\n    if b64_37 != 18442240474082181120u64 { return 38i32; }\n    let b64_sticky: u64 = parse_f64(\"1.00000000000000011102230246251565404236316680908203125000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001\") match { v! => v'bitvec.as(u64), error _ => return 99i32 };\n    if b64_sticky != 4607182418800017409u64 { return 99i32; }\n    let b32_0: u32 = parse_f32(\"0.0\") match { v! => v'bitvec.as(u32), error _ => return 101i32 };\n    if b32_0 != 0u32 { return 101i32; }\n    let b32_1: u32 = parse_f32(\"-0.0\") match { v! => v'bitvec.as(u32), error _ => return 102i32 };\n    if b32_1 != 2147483648u32 { return 102i32; }\n    let b32_2: u32 = parse_f32(\"1.0\") match { v! => v'bitvec.as(u32), error _ => return 103i32 };\n    if b32_2 != 1065353216u32 { return 103i32; }\n    let b32_3: u32 = parse_f32(\"1.000000059604644775390625\") match { v! => v'bitvec.as(u32), error _ => return 104i32 };\n    if b32_3 != 1065353216u32 { return 104i32; }\n    let b32_4: u32 = parse_f32(\"1.0000000596046447753906250000001\") match { v! => v'bitvec.as(u32), error _ => return 105i32 };\n    if b32_4 != 1065353217u32 { return 105i32; }\n    let b32_5: u32 = parse_f32(\"1.000000178813934326171875\") match { v! => v'bitvec.as(u32), error _ => return 106i32 };\n    if b32_5 != 1065353218u32 { return 106i32; }\n    let b32_6: u32 = parse_f32(\"7.038531e-26\") match { v! => v'bitvec.as(u32), error _ => return 107i32 };\n    if b32_6 != 363742205u32 { return 107i32; }\n    let b32_7: u32 = parse_f32(\"1.4e-45\") match { v! => v'bitvec.as(u32), error _ => return 108i32 };\n    if b32_7 != 1u32 { return 108i32; }\n    let b32_8: u32 = parse_f32(\"7.006492321624085e-46\") match { v! => v'bitvec.as(u32), error _ => return 109i32 };\n    if b32_8 != 0u32 { return 109i32; }\n    let b32_9: u32 = parse_f32(\"7.006492321624086e-46\") match { v! => v'bitvec.as(u32), error _ => return 110i32 };\n    if b32_9 != 1u32 { return 110i32; }\n    let b32_10: u32 = parse_f32(\"1.1754942e-38\") match { v! => v'bitvec.as(u32), error _ => return 111i32 };\n    if b32_10 != 8388607u32 { return 111i32; }\n    let b32_11: u32 = parse_f32(\"1.1754944e-38\") match { v! => v'bitvec.as(u32), error _ => return 112i32 };\n    if b32_11 != 8388608u32 { return 112i32; }\n    let b32_12: u32 = parse_f32(\"3.4028234663852886e38\") match { v! => v'bitvec.as(u32), error _ => return 113i32 };\n    if b32_12 != 2139095039u32 { return 113i32; }\n    let b32_13: u32 = parse_f32(\"3.4028235677973366e38\") match { v! => v'bitvec.as(u32), error _ => return 114i32 };\n    if b32_13 != 2139095039u32 { return 114i32; }\n    let b32_14: u32 = parse_f32(\"3.4028236e38\") match { v! => v'bitvec.as(u32), error _ => return 115i32 };\n    if b32_14 != 2139095040u32 { return 115i32; }\n    let b32_15: u32 = parse_f32(\"-3.4028236e38\") match { v! => v'bitvec.as(u32), error _ => return 116i32 };\n    if b32_15 != 4286578688u32 { return 116i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Exact IEEE-754 parse_f64 (39 cases + >768-digit sticky tie) & parse_f32 (16 cases incl. double-rounding traps) at -O0 and -O2."
+    }
+  ]
+}

@@ -354,7 +354,7 @@ fn companion() -> Vec<u8> {
         "struct Triple combine(struct Triple a) { struct Triple r = { a.x + a.y + a.z, a.x, a.y }; "
         "return r; }\n";
     std.fs.write_slice(source.as_str(), luna_base.str_as_bytes(code)).unwrap();
-    var cc = Command<>.new("cc");
+    var cc = Command.new("cc");
     let _ = cc.arg("-c");
     let _ = cc.arg(source.as_str());
     let _ = cc.arg("-o");
@@ -373,7 +373,7 @@ test large_c_aggregate_crosses_both_byval_and_sret_boundaries {
 }
 
 fn check_c_call(obj: Slice<u8>, indirect: bool) {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
@@ -392,7 +392,7 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
 
     info.declarations.push(decl);
     info.declarations.push(decl);
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let raw = TermId.ty_u64.raw_u32();
     let fields = [3u32, 0u32, raw, 1u32, raw, 2u32, raw];
     let t = pool.intern(RawTermTag.record, 0u32, fields.as_slice());
@@ -434,7 +434,7 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
     let cast = u.encode(values.as_slice(), conv.as_slice());
     u.root = u.append(RawIirOp.unary_conv, cast, u.return_ty, mut, span);
 
-    var units = Vec<IirUnit<>>.new();
+    var units = Vec<IirUnit>.new();
     units.push(u);
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info.ref;
@@ -450,7 +450,7 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
 
 test c_register_pair_after_odd_scalar_and_reordered_fields {
     let obj = companion();
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
@@ -467,7 +467,7 @@ test c_register_pair_after_odd_scalar_and_reordered_fields {
     }
     info.declarations.push(decl);
     info.declarations.push(decl);
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let raw = TermId.ty_u64.raw_u32();
     let fields = [2u32, 0u32, raw, 1u32, raw];
     let t = pool.intern(RawTermTag.record, 0u32, fields.as_slice());
@@ -499,7 +499,7 @@ test c_register_pair_after_odd_scalar_and_reordered_fields {
     let conv = [6u32];
     let cast = u.encode(values.as_slice(), conv.as_slice());
     u.root = u.append(RawIirOp.unary_conv, cast, u.return_ty, e, span);
-    var units = Vec<IirUnit<>>.new();
+    var units = Vec<IirUnit>.new();
     units.push(u);
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info.ref;
@@ -520,14 +520,14 @@ test homogeneous_half_and_bfloat_unions_share_their_largest_member {
     for i in 0usize..2usize {
         let scalar = if i == 0usize { TermId.ty_f16 } else { TermId.ty_bf16 }
         let lane = if i == 0usize { llvm_kit.FloatKind.half } else { llvm_kit.FloatKind.bfloat }
-        var pool = SemanticPool<>.new();
+        var pool = SemanticPool.new();
         let mut = luna_base.DeclId.new(0u32).unwrap();
         let pair = [2u32, 0u32, scalar.raw_u32(), 1u32, scalar.raw_u32()];
         let fields = [scalar, pool.intern(RawTermTag.record, 0u32, pair.as_slice())];
         let core = pool.alloc_term(RawTermTag.nominal_nullary, mut.raw_u32());
-        var world = luna_pool.PoolLayoutWorld<>.new(pool.ref);
+        var world = luna_pool.PoolLayoutWorld.new(pool.ref);
         world.register(mut, .shared_storage, fields.as_slice());
-        var strings = StringPool<>.new();
+        var strings = StringPool.new();
         var info = CodegenInfo {
             strings: strings.ref,
             declarations: Vec<CodegenDecl>.new(),

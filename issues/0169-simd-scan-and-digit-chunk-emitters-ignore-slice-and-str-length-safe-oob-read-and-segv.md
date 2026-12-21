@@ -1,7 +1,7 @@
 # Issue 0169: SIMD Byte-Scan (`scan_loop_emit`) & SWAR Digit-Chunk (`digit_chunk_emit`) Lifters Ignore `Slice<u8>`/`str` Length — 100%-Safe Out-of-Bounds Memory Read, Secret Leak & `SIGSEGV`
 
 - **Severity**: **Sev-0** (100%-Safe Memory Safety Violation: Arbitrary Out-of-Bounds Stack/Heap Read, Bounds-Check Elimination, Secret Leakage & `SIGSEGV` at `-O0` and `-O2`)
-- **Status**: `Open` on `sound/fixes@24b55826` (`luna-s1-wave13`, `--sysroot library-s1-wave13`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@24b55826` (`luna-s1-wave13`, `--sysroot library-s1-wave13`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/scan_loop_emit.rs`:
     - `build_probe_env` (`lines 2684-2720`) — blindly seeds **every** `Slice<u8>` local's length field as `EvalVal::RemMinus(0)` (aliasing it with the loop bound `l_loc`), without proving `l_loc <= s.raw_len`!

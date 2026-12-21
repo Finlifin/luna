@@ -137,7 +137,7 @@ use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId}
 
 fn vector_call(
     info: *CodegenInfo,
-    u: *IirUnit<>,
+    u: *IirUnit,
     op: IntrinsicOperation,
     ty: TypeId,
     args: Slice<IirInstId>,
@@ -151,7 +151,7 @@ fn vector_call(
     u.append(RawIirOp.intrinsic_op, packet, ty, RuntimeEnvId.empty, origin)
 }
 
-fn vector_info(strings: *StringPool<>) -> &strings CodegenInfo {
+fn vector_info(strings: *StringPool) -> &strings CodegenInfo {
     var info = CodegenInfo {
         strings: strings,
         declarations: Vec<CodegenDecl>.new(),
@@ -172,7 +172,7 @@ fn vector_info(strings: *StringPool<>) -> &strings CodegenInfo {
     info
 }
 
-fn vector_type(pool: *SemanticPool<>, lane: TermId) -> TypeId {
+fn vector_type(pool: *SemanticPool, lane: TermId) -> TypeId {
     let storage = DeclId.new(0u32).unwrap();
     let dims = [lane, pool.alloc_term(RawTermTag.val_int, 4u32)];
     let core = pool.application(RawTermTag.normal_form_type, storage, dims.as_slice());
@@ -180,8 +180,8 @@ fn vector_type(pool: *SemanticPool<>, lane: TermId) -> TypeId {
 }
 
 test native_vectors_guard_inactive_addresses_and_apply_lane_masks {
-    var pool = SemanticPool<>.new();
-    var strings = StringPool<>.new();
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
     var info = vector_info(strings.ref);
     let vector = vector_type(pool.ref, TermId.ty_u32);
     let mask = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
@@ -207,8 +207,8 @@ test native_vectors_guard_inactive_addresses_and_apply_lane_masks {
 }
 
 test native_vectors_cast_out_of_range_and_nan_before_integer_conversion {
-    var pool = SemanticPool<>.new();
-    var strings = StringPool<>.new();
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
     var info = vector_info(strings.ref);
     let ints = vector_type(pool.ref, TermId.ty_u32);
     let floats = vector_type(pool.ref, TermId.ty_f32);
@@ -232,8 +232,8 @@ test native_vectors_cast_out_of_range_and_nan_before_integer_conversion {
 }
 
 test native_vectors_bound_shift_counts_and_preserve_mask_lane_order {
-    var pool = SemanticPool<>.new();
-    var strings = StringPool<>.new();
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
     var info = vector_info(strings.ref);
     let vector = vector_type(pool.ref, TermId.ty_u32);
     let word = TypeId.from_term(pool.ref, TermId.ty_usize).unwrap();

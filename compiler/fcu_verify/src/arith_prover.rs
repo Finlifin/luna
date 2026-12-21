@@ -994,6 +994,31 @@ impl ArithEnv {
         self.add_diff_upper(orig, snap, 0);
     }
 
+    /// Build an `ArithVal` referencing an existing frozen snapshot local `snap`.
+    pub fn snapshot_val(&self, snap: LocalIdx) -> ArithVal {
+        ArithVal {
+            interval: self.interval_of(snap),
+            lin: Some(LinExpr::var(snap)),
+            bool_val: self.bool_of(snap),
+            is_nonzero: self.is_local_nonzero(snap),
+            is_not_neg_one: self.is_local_not_neg_one(snap),
+            strict_less_than: None,
+        }
+    }
+
+    /// Completely remove a temporary snapshot local from the environment after use.
+    pub fn forget_snapshot(&mut self, snap: LocalIdx) {
+        self.intervals.remove(&snap);
+        self.type_domains.remove(&snap);
+        self.bool_vals.remove(&snap);
+        self.non_zero.remove(&snap);
+        self.not_neg_one.remove(&snap);
+        self.diff_upper.retain(|&(u, v), _| u != snap && v != snap);
+        self.dbm_vars.remove(&snap);
+        self.lin_eqs.remove(&snap);
+        self.lin_eqs.retain(|_, expr| !expr.mentions(snap));
+    }
+
     /// Reset all mutable facts about `local` back to its type domain (sound havoc).
     pub fn havoc_local(&mut self, local: LocalIdx) {
         let dom = self

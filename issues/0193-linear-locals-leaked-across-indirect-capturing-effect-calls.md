@@ -1,7 +1,7 @@
 # Issue 0193: Live `Linear` Locals Are Silently Leaked Across Indirect Capturing Effect Calls (Helper `fn`, Function Pointer, and `dyn Trait`)
 
 - **Severity**: Sev-1 (Soundness violation of Flurry's `Linear` exact-once resource contract: wrapping a capturing effect request `bail()#` in a 1-line helper function, function pointer, or `dyn Trait` method completely bypasses `E7409`, allowing aborting handlers to drop live `Linear` obligations unconsumed)
-- **Status**: Open (verified on `sound/fixes@caae69a5`, `luna-s1-wave17`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`affine_cleanup::check_call_effects` enforces `Linear` consumption (`E7409`) across `Call`, `CallSimple`, and `DynCall` whenever the callee's effect row or `HAS_NON_DIRECT_EFFECT` flag indicates a potentially aborting non-`DirectPassing` effect).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:2208-2214` (`ExprView::Call`: checks `HAS_NON_DIRECT_EFFECT` for `mark_live_drops_across_unwind`, but never checks live `Linear` locals via `record_exit_cleanup_roots`)
   - `compiler/fcu_verify/src/affine_cleanup.rs:2455-2600` (`ExprView::DynCall`: same omission when trait method has non-direct/capturing effect row)

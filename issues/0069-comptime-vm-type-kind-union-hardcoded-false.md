@@ -1,7 +1,7 @@
 # Issue 0069: `comptime_vm` `eval_type_kind` Hardcodes `TypeKindQuery::Union => false` (Diverging from `fcu_ptc` & Reflection Spec)
 
 - **Severity**: Medium-High (Comptime vs PTC Semantic Divergence / Broken `Type.predicates.is_union` in Comptime VM)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/reflection.rs` (`eval_type_kind` L1297-1308)
 - **Authoritative `docs/` Citations**:

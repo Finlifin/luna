@@ -2,9 +2,6 @@
   Assemble metadata from independent fragments, then replace a domain and
   remove an entry before selecting runtime code. Earlier snapshots stay intact.
 -}
-use primitives.Symbol;
-use primitives.Type;
-use primitives.u8;
 
 comptime fn configured() -> < |- bool > {
     let original = { enabled: true, .example }

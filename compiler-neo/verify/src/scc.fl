@@ -45,7 +45,7 @@ impl Search {
         self.frames.push(Frame { node: node });
     }
 
-    fn component(*self, graph: *Csr<>, root: usize, owners: Slice<DeclId>) -> Component {
+    fn component(*self, graph: *Csr, root: usize, owners: Slice<DeclId>) -> Component {
         var members = Vec<usize>.new();
         while self.stack.pop() is x? do {
             self.pending.set(x, false);
@@ -68,7 +68,7 @@ impl Search {
     }
 }
 
-fn components(graph: *Csr<>, owners: Slice<DeclId>) -> Vec<Component> {
+fn components(graph: *Csr, owners: Slice<DeclId>) -> Vec<Component> {
     var dfs = Search {}
     var result = Vec<Component>.new();
     for _ in 0usize..graph.len() {
@@ -117,11 +117,7 @@ struct PrivateGroup {
 
 -- Recovery only. Include nested and unreachable calls conservatively
 -- because the caller has no verified CFG yet.
-pub fn uses_local_summary(
-    fc: *Fcu<>,
-    owner: DeclId,
-    .unavailable: ?Slice<usize> = null,
-) -> !VerifyErr bool {
+pub fn uses_local_summary(fc: *Fcu, owner: DeclId, .unavailable: ?Slice<usize> = null) -> !VerifyErr bool {
     let guard = fc.decls.body(owner).ok_or(VerifyErr.CfgMalformed)!;
     let body = guard.view();
     let module = fc.decls.metadata(body.owner.*).ok_or(VerifyErr.CfgMalformed)!.module;
@@ -140,7 +136,7 @@ pub fn uses_local_summary(
     false
 }
 
-fn private_group(fc: *Fcu<>, bodies: Slice<*BodyIr<>>, graphs: Slice<*Cfg>) -> !VerifyErr PrivateGroup {
+fn private_group(fc: *Fcu, bodies: Slice<*BodyIr>, graphs: Slice<*Cfg>) -> !VerifyErr PrivateGroup {
     var indices = HashMap<DeclId, usize>.new();
     var graph = Graph<DeclId, ExprId>.new();
     var owners = Vec<DeclId>.new();

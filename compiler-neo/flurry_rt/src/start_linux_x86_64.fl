@@ -1,0 +1,734 @@
+{-
+    `flurry_rt.start_linux_x86_64` — Zero-libc / zero-crt Linux x86-64 startup,
+    auxiliary vector parsing, stack probing, CPU feature publishing, zero-libc
+    syscall entrypoints (`write`, `mmap`, `munmap`, `mprotect`, `exit_group`,
+    `gettid`), and runtime abort.
+
+    All OS syscalls route strictly through `std.os.linux` (never raw `'intrinsic`).
+    Zero TLS is used anywhere: the root `TaskContext` lives on the OS main stack.
+-}
+use abi_types.TaskContext;
+use std.os.linux;
+use std.prelude.*;
+
+pub const AT_NULL: u64 = 0u64;
+pub const AT_PHDR: u64 = 3u64;
+pub const AT_PHENT: u64 = 4u64;
+pub const AT_PHNUM: u64 = 5u64;
+pub const AT_PAGESZ: u64 = 6u64;
+pub const AT_BASE: u64 = 7u64;
+pub const AT_RANDOM: u64 = 25u64;
+pub const AT_SYSINFO_EHDR: u64 = 33u64;
+
+pub const DEFAULT_PAGE_SIZE: usize = 4096usize;
+pub const STACK_PROBE_STRIDE: usize = 4096usize;
+pub const EXIT_CODE_ABORT: i32 = 134i32;
+
+-- CPU feature bit flags published once at process startup into `__flurry_cpu_features`.
+pub const CPU_FEAT_SSE2: u64 = 1u64;
+pub const CPU_FEAT_SSSE3: u64 = 2u64;
+pub const CPU_FEAT_SSE4_2: u64 = 4u64;
+pub const CPU_FEAT_PCLMUL: u64 = 8u64;
+pub const CPU_FEAT_POPCNT: u64 = 16u64;
+pub const CPU_FEAT_BMI1: u64 = 32u64;
+pub const CPU_FEAT_BMI2: u64 = 64u64;
+pub const CPU_FEAT_AVX2: u64 = 128u64;
+pub const CPU_FEAT_AVX512F: u64 = 256u64;
+pub const CPU_FEAT_AVX512BW: u64 = 512u64;
+pub const CPU_FEAT_ERMS: u64 = 1024u64;
+
+const ATOMIC_RELAXED: u8 = 0u8;
+const ATOMIC_ACQUIRE: u8 = 1u8;
+const ATOMIC_RELEASE: u8 = 2u8;
+
+static var flurry_page_size_slot: usize = DEFAULT_PAGE_SIZE;
+static var flurry_cpu_features_slot: u64 = CPU_FEAT_SSE2;
+static var flurry_argc_slot: usize = 0usize;
+static var flurry_argv_slot: usize = 0usize;
+static var flurry_envp_slot: usize = 0usize;
+
+pub struct AuxvInfo {
+    pub page_size: usize,
+    pub phdr: u64,
+    pub phent: u64,
+    pub phnum: u64,
+    pub base: u64,
+    pub random_addr: u64,
+    pub vdso_ehdr: u64,
+}
+
+derive Clone, Copy, Eq, Debug for AuxvInfo;
+
+impl AuxvInfo {
+    pub pure fn default_info() -> Self {
+        Self {
+            page_size: DEFAULT_PAGE_SIZE,
+            phdr: 0u64,
+            phent: 0u64,
+            phnum: 0u64,
+            base: 0u64,
+            random_addr: 0u64,
+            vdso_ehdr: 0u64,
+        }
+    }
+}
+
+pub struct StartEnv {
+    pub argc: usize,
+    pub argv_addr: usize,
+    pub envp_addr: usize,
+    pub auxv: AuxvInfo,
+}
+
+derive Clone, Copy, Eq, Debug for StartEnv;
+
+pub fn flurry_page_size() -> usize {
+    let ps = unsafe { builtin.atomics.atomic_load(flurry_page_size_slot.ref, ATOMIC_ACQUIRE) }
+    if ps == 0usize { DEFAULT_PAGE_SIZE } else { ps }
+}
+
+pub fn flurry_set_page_size(page_size: usize) {
+    let sanitized = if
+        page_size >= 4096usize and builtin.math.bit_and(page_size, page_size - 1usize) == 0usize
+    {
+        page_size
+    } else {
+        DEFAULT_PAGE_SIZE
+    }
+    unsafe {
+        builtin.atomics.atomic_store(flurry_page_size_slot.ref, sanitized, ATOMIC_RELEASE);
+    }
+}
+
+pub fn flurry_cpu_features() -> u64 {
+    unsafe { builtin.atomics.atomic_load(flurry_cpu_features_slot.ref, ATOMIC_ACQUIRE) }
+}
+
+pub fn flurry_set_cpu_features(mask: u64) {
+    unsafe {
+        builtin.atomics.atomic_store(flurry_cpu_features_slot.ref, mask, ATOMIC_RELEASE);
+    }
+}
+
+pub pure fn compile_time_cpu_features() -> u64 {
+    var mask: u64 = 0u64;
+    inline if std.simd.has_sse2() {
+        mask = builtin.math.bit_or(mask, CPU_FEAT_SSE2);
+    }
+    inline if std.simd.has_ssse3() {
+        mask = builtin.math.bit_or(mask, CPU_FEAT_SSSE3);
+    }
+    inline if std.simd.has_sse4_2() {
+        mask = builtin.math.bit_or(mask, CPU_FEAT_SSE4_2);
+    }
+    inline if std.simd.has_pclmulqdq() {
+        mask = builtin.math.bit_or(mask, CPU_FEAT_PCLMUL);
+    }
+    inline if std.simd.has_bmi1() {
+        mask = builtin.math.bit_or(mask, CPU_FEAT_BMI1);
+    }
+    inline if std.simd.has_bmi2() {
+        mask = builtin.math.bit_or(mask, CPU_FEAT_BMI2);
+    }
+    inline if std.simd.has_avx2() {
+        mask = builtin.math.bit_or(mask, CPU_FEAT_AVX2);
+    }
+    inline if std.simd.has_avx512f() {
+        mask = builtin.math.bit_or(mask, CPU_FEAT_AVX512F);
+    }
+    inline if std.simd.has_avx512bw() {
+        mask = builtin.math.bit_or(mask, CPU_FEAT_AVX512BW);
+    }
+    mask
+}
+
+{-
+    Parse a Linux x86-64 `Elf64_auxv_t` `(type: u64, val: u64)` sequence stored in `words`.
+    Pure and safe over a slice so both `_start` and unit tests share identical logic.
+-}
+pub fn parse_auxv_words(words: Slice<u64>) -> AuxvInfo {
+    var info = AuxvInfo.default_info();
+    let pairs = words.len() / 2usize;
+    for p in 0usize..pairs {
+        let i = p * 2usize;
+        let tag = words[i].*;
+        let val = words[i + 1usize].*;
+        break while tag == AT_NULL;
+        when {
+            tag == AT_PHDR => info.phdr = val,
+            tag == AT_PHENT => info.phent = val,
+            tag == AT_PHNUM => info.phnum = val,
+            tag == AT_PAGESZ => {
+                if val >= 4096u64 and val <= 1073741824u64 {
+                    info.page_size = val.as(usize);
+                }
+            },
+            tag == AT_BASE => info.base = val,
+            tag == AT_RANDOM => info.random_addr = val,
+            tag == AT_SYSINFO_EHDR => info.vdso_ehdr = val,
+            else => {},
+        }
+    }
+    info
+}
+
+{-
+    Parse the initial Linux x86-64 process stack frame (`argc`, `argv[]`, NULL, `envp[]`, NULL, `auxv[]`)
+    from an array of 64-bit stack words.
+-}
+pub fn parse_initial_stack_words(stack_words: Slice<u64>, base_addr: usize) -> ?StartEnv {
+    return null while stack_words.is_empty();
+    let argc_u64 = stack_words[0usize].*;
+    return null while argc_u64 > (stack_words.len() - 1usize).as(u64);
+    let argc = argc_u64.as(usize);
+    let argv_word_idx = 1usize;
+    let argv_null_idx = argv_word_idx + argc;
+    return null while argv_null_idx >= stack_words.len();
+    return null while stack_words[argv_null_idx].* != 0u64;
+
+    let envp_word_idx = argv_null_idx + 1usize;
+    var env_cursor = envp_word_idx;
+    while env_cursor < stack_words.len() and stack_words[env_cursor].* != 0u64 {
+        env_cursor += 1usize;
+    }
+    return null while env_cursor >= stack_words.len();
+
+    let auxv_start = env_cursor + 1usize;
+    let auxv = if auxv_start < stack_words.len() {
+        let aux_slice = stack_words.slice(auxv_start, stack_words.len()).unwrap_or(Slice<u64>.empty());
+        parse_auxv_words(aux_slice)
+    } else {
+        AuxvInfo.default_info()
+    }
+    StartEnv {
+        argc: argc,
+        argv_addr: builtin.math.wrapping_add(base_addr, argv_word_idx * 8usize),
+        envp_addr: builtin.math.wrapping_add(base_addr, envp_word_idx * 8usize),
+        auxv: auxv,
+    }
+}
+
+{-
+    Initialize global zero-TLS runtime state from `argc`, `argv`, `envp` passed by `_start`.
+    Safety: `envp_addr` must point to a valid NULL-terminated array of pointers followed by `auxv`.
+-}
+pub unsafe fn flurry_rt_init_from_env(argc: usize, argv_addr: usize, envp_addr: usize) -> AuxvInfo {
+    builtin.atomics.atomic_store(flurry_argc_slot.ref, argc, ATOMIC_RELAXED);
+    builtin.atomics.atomic_store(flurry_argv_slot.ref, argv_addr, ATOMIC_RELAXED);
+    builtin.atomics.atomic_store(flurry_envp_slot.ref, envp_addr, ATOMIC_RELAXED);
+
+    var info = AuxvInfo.default_info();
+    if envp_addr != 0usize {
+        var cur = envp_addr;
+        for _ in 0usize..65536usize {
+            let entry = builtin.mem.raw_read(u64, cur);
+            cur = builtin.math.wrapping_add(cur, 8usize);
+            break while entry == 0u64;
+        }
+        for _ in 0usize..512usize {
+            let tag = builtin.mem.raw_read(u64, cur);
+            let val = builtin.mem.raw_read(u64, builtin.math.wrapping_add(cur, 8usize));
+            break while tag == AT_NULL;
+            when {
+                tag == AT_PHDR => info.phdr = val,
+                tag == AT_PHENT => info.phent = val,
+                tag == AT_PHNUM => info.phnum = val,
+                tag == AT_PAGESZ => {
+                    if val >= 4096u64 and val <= 1073741824u64 {
+                        info.page_size = val.as(usize);
+                    }
+                },
+                tag == AT_BASE => info.base = val,
+                tag == AT_RANDOM => info.random_addr = val,
+                tag == AT_SYSINFO_EHDR => info.vdso_ehdr = val,
+                else => {},
+            }
+            cur = builtin.math.wrapping_add(cur, 16usize);
+        }
+    }
+    flurry_set_page_size(info.page_size);
+    flurry_set_cpu_features(compile_time_cpu_features());
+    info
+}
+
+{-
+    Zero-TLS pure-Flurry runtime entry called by the 36-byte `_start` stub.
+    Constructs the root `TaskContext` directly on the main OS stack and invokes `main_fn`.
+-}
+pub fn flurry_rt_entry(
+    argc: usize,
+    argv_addr: usize,
+    envp_addr: usize,
+    main_fn: %c fn(*TaskContext) -> i32,
+) -> i32 where c: Type.vars.Closure {
+    let _aux = unsafe { flurry_rt_init_from_env(argc, argv_addr, envp_addr) }
+    var root_ctx = TaskContext.zeroed();
+    let tid = linux.gettid();
+    root_ctx.task_id = if tid > 0i64 { tid.as(u64) } else { 1u64 }
+    main_fn(root_ctx.ref)
+}
+
+{-
+    Touch one byte per 4 KiB page across `[sp_low .. sp_high)` so large stack frames
+    (`> 4096B`) cannot jump over the OS guard page.
+    Safety: Caller must supply a valid writable stack range `[sp_low, sp_high)`.
+-}
+pub unsafe fn flurry_stack_probe_range(sp_high: usize, frame_bytes: usize) -> usize {
+    return 0usize while frame_bytes <= STACK_PROBE_STRIDE;
+    var touched: usize = 0usize;
+    var offset: usize = STACK_PROBE_STRIDE;
+    while offset < frame_bytes {
+        let probe_addr = builtin.math.wrapping_sub(sp_high, offset);
+        let b = builtin.mem.raw_read(u8, probe_addr);
+        builtin.mem.raw_write(probe_addr, b);
+        touched += 1usize;
+        offset += STACK_PROBE_STRIDE;
+    }
+    let bottom = builtin.math.wrapping_sub(sp_high, frame_bytes);
+    let last = builtin.mem.raw_read(u8, bottom);
+    builtin.mem.raw_write(bottom, last);
+    touched + 1usize
+}
+
+{-
+    Zero-libc fatal abort primitive backing `DefaultAllocator` OOM and runtime traps.
+    Writes a short diagnostic to stderr (fd 2) via `std.os.linux.write_raw`
+    and terminates all threads with `SYS_exit_group(134)`.
+-}
+pub fn flurry_runtime_abort(message: str) {
+    if not message.is_empty() {
+        let _ = unsafe { flurry_rt_write_all(2i32, message.ptr().addr(), message.len()) }
+    }
+    let _ = linux.write_byte(2i32, 10u8);
+    linux.exit_group(EXIT_CODE_ABORT);
+}
+
+pub const LINUX_EINTR: i64 = -4i64;
+
+{-
+    EINTR-resilient zero-libc `SYS_write` loop writing all `len` bytes to `fd`.
+    Returns total bytes written on success, or negative Linux errno on fatal error.
+-}
+pub unsafe fn flurry_rt_write_all(fd: i32, buf_addr: usize, len: usize) -> i64 {
+    var written: usize = 0usize;
+    while written < len {
+        let cur = builtin.math.wrapping_add(buf_addr, written);
+        let rem = (len - written).as(u64);
+        let rc = linux.write_raw(fd, cur, rem);
+        continue while rc == LINUX_EINTR;
+        return rc while rc < 0i64;
+        return written.as(i64) while rc == 0i64;
+        written += rc.as(usize);
+    }
+    written.as(i64)
+}
+
+{-
+    Zero-libc stdout string writer (`fd = 1`), suitable for standalone benchmarks.
+-}
+pub fn flurry_rt_write_stdout(message: str) -> i64 {
+    return 0i64 while message.is_empty();
+    unsafe { flurry_rt_write_all(1i32, message.ptr().addr(), message.len()) }
+}
+
+{-
+    Zero-allocation stack-buffered decimal `u64` writer to `fd` (used by zero-libc
+    standalone benchmarks printing deterministic checksums).
+-}
+pub fn flurry_rt_write_u64_dec(fd: i32, value: u64) -> i64 {
+    var buf = Array<u8, 24usize>.from_repeat(0u8);
+    var pos: usize = 24usize;
+    var v = value;
+    if v == 0u64 {
+        pos -= 1usize;
+        buf[pos].* = 48u8;
+    } else {
+        while v > 0u64 {
+            pos -= 1usize;
+            buf[pos].* = (48u64 + (v % 10u64)).as(u8);
+            v /= 10u64;
+        }
+    }
+    let full = buf.as_slice();
+    let slice = full.slice(pos, 24usize).unwrap();
+    unsafe { flurry_rt_write_all(fd, slice.ptr().addr(), slice.len()) }
+}
+
+{-
+    Zero-libc anonymous RW page allocation via Linux `SYS_mmap`.
+    Returns mapped virtual address (> 0) or negative Linux errno.
+-}
+pub unsafe fn flurry_rt_mmap_anon(len: usize) -> i64 {
+    return -22i64 while len == 0usize; -- EINVAL
+    let prot = builtin.math.bit_or(linux.PROT_READ, linux.PROT_WRITE);
+    let flags = builtin.math.bit_or(linux.MAP_PRIVATE, linux.MAP_ANONYMOUS);
+    linux.mmap(0usize, len, prot, flags, -1i32, 0i64)
+}
+
+{-
+    Zero-libc anonymous region release via Linux `SYS_munmap`.
+-}
+pub unsafe fn flurry_rt_munmap_anon(addr: usize, len: usize) -> i64 {
+    return 0i64 while addr == 0usize or len == 0usize;
+    linux.munmap(addr, len)
+}
+
+{-
+    Zero-libc process termination via Linux `SYS_exit_group`.
+-}
+pub fn flurry_rt_exit_group(code: i32) {
+    linux.exit_group(code);
+}
+
+{-
+    Exact 36-byte Linux x86-64 `_start` entry machine code (Paper §5.4):
+      00: 31 ed                xor ebp, ebp
+      02: 48 8b 3c 24          mov rdi, [rsp]
+      06: 48 8d 74 24 08       lea rsi, [rsp + 8]
+      0b: 48 8d 54 fe 08       lea rdx, [rsi + rdi*8 + 8]
+      10: 48 83 e4 f0          and rsp, -16
+      14: e8 00 00 00 00       call rel32 (__flurry_rt_entry / main, reloc @ +0x15, addend -4)
+      19: 89 c7                mov edi, eax
+      1b: b8 e7 00 00 00       mov eax, 231 (SYS_exit_group)
+      20: 0f 05                syscall
+      22: 0f 0b                ud2
+-}
+pub const START_STUB_CALL_RELOC_OFF: u32 = 21u32;
+
+pub pure fn flurry_start_stub_bytes() -> Array<u8, 36usize> {
+    [
+        0x31u8,
+        0xEDu8,
+        0x48u8,
+        0x8Bu8,
+        0x3Cu8,
+        0x24u8,
+        0x48u8,
+        0x8Du8,
+        0x74u8,
+        0x24u8,
+        0x08u8,
+        0x48u8,
+        0x8Du8,
+        0x54u8,
+        0xFEu8,
+        0x08u8,
+        0x48u8,
+        0x83u8,
+        0xE4u8,
+        0xF0u8,
+        0xE8u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x89u8,
+        0xC7u8,
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+        0x0Fu8,
+        0x0Bu8,
+    ]
+}
+
+{-
+    Exact 14-byte EINTR-safe Linux x86-64 `flurry_sys_write(rdi=fd, rsi=buf, rdx=len) -> rax`:
+      00: b8 01 00 00 00       mov eax, 1 (SYS_write)
+      05: 0f 05                syscall
+      07: 48 83 f8 fc          cmp rax, -4 (EINTR)
+      0b: 74 f3                je -13 (0x00)
+      0d: c3                   ret
+-}
+pub pure fn flurry_sys_write_x86_64_bytes() -> Array<u8, 14usize> {
+    [
+        0xB8u8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+        0x48u8,
+        0x83u8,
+        0xF8u8,
+        0xFCu8,
+        0x74u8,
+        0xF3u8,
+        0xC3u8,
+    ]
+}
+
+{-
+    Exact 11-byte Linux x86-64 `flurry_sys_mmap(rdi, rsi, rdx, rcx, r8, r9) -> rax`:
+      00: 49 89 ca             mov r10, rcx
+      03: b8 09 00 00 00       mov eax, 9 (SYS_mmap)
+      08: 0f 05                syscall
+      0a: c3                   ret
+-}
+pub pure fn flurry_sys_mmap_x86_64_bytes() -> Array<u8, 11usize> {
+    [0x49u8, 0x89u8, 0xCAu8, 0xB8u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x05u8, 0xC3u8]
+}
+
+{-
+    Exact 8-byte Linux x86-64 `flurry_sys_munmap(rdi=addr, rsi=len) -> rax`:
+      00: b8 0b 00 00 00       mov eax, 11 (SYS_munmap)
+      05: 0f 05                syscall
+      07: c3                   ret
+-}
+pub pure fn flurry_sys_munmap_x86_64_bytes() -> Array<u8, 8usize> {
+    [0xB8u8, 0x0Bu8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x05u8, 0xC3u8]
+}
+
+{-
+    Exact 8-byte Linux x86-64 `flurry_sys_mprotect(rdi=addr, rsi=len, rdx=prot) -> rax`:
+      00: b8 0a 00 00 00       mov eax, 10 (SYS_mprotect)
+      05: 0f 05                syscall
+      07: c3                   ret
+-}
+pub pure fn flurry_sys_mprotect_x86_64_bytes() -> Array<u8, 8usize> {
+    [0xB8u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x05u8, 0xC3u8]
+}
+
+{-
+    Exact 9-byte Linux x86-64 `flurry_sys_exit_group(rdi=code) -> noreturn`:
+      00: b8 e7 00 00 00       mov eax, 231 (SYS_exit_group)
+      05: 0f 05                syscall
+      07: 0f 0b                ud2
+-}
+pub pure fn flurry_sys_exit_group_x86_64_bytes() -> Array<u8, 9usize> {
+    [0xB8u8, 0xE7u8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x05u8, 0x0Fu8, 0x0Bu8]
+}
+
+{-
+    Exact 8-byte Linux x86-64 `flurry_sys_gettid() -> rax`:
+      00: b8 ba 00 00 00       mov eax, 186 (SYS_gettid)
+      05: 0f 05                syscall
+      07: c3                   ret
+-}
+pub pure fn flurry_sys_gettid_x86_64_bytes() -> Array<u8, 8usize> {
+    [0xB8u8, 0xBAu8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x05u8, 0xC3u8]
+}
+
+{-
+    Exact 14-byte Linux x86-64 `flurry_runtime_abort() -> noreturn`:
+      00: bf 86 00 00 00       mov edi, 134 (EXIT_CODE_ABORT)
+      05: b8 e7 00 00 00       mov eax, 231 (SYS_exit_group)
+      0a: 0f 05                syscall
+      0c: 0f 0b                ud2
+-}
+pub pure fn flurry_runtime_abort_x86_64_bytes() -> Array<u8, 14usize> {
+    [
+        0xBFu8,
+        0x86u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+        0x0Fu8,
+        0x0Bu8,
+    ]
+}
+
+{-
+    Generic Linux x86-64 `flurry_syscall0..flurry_syscall6` CGU stubs under the
+    7-argument `FlurryFast` ABI (`[rdi=nr, rsi=a1, rdx=a2, rcx=a3, r8=a4, r9=a5, r10=a6] -> rax`).
+    Linux kernel `syscall` expects `[rax=nr, rdi=a1, rsi=a2, rdx=a3, r10=a4, r8=a5, r9=a6]`
+    and clobbers `rcx`/`r11` (both caller-saved in `FlurryFast` & `SysV64`).
+-}
+
+-- `flurry_syscall0(rdi=nr) -> rax` (6B): `mov rax, rdi; syscall; ret`
+pub pure fn flurry_syscall0_x86_64_bytes() -> Array<u8, 6usize> {
+    [0x48u8, 0x89u8, 0xF8u8, 0x0Fu8, 0x05u8, 0xC3u8]
+}
+
+-- `flurry_syscall1(rdi=nr, rsi=a1) -> rax` (9B)
+pub pure fn flurry_syscall1_x86_64_bytes() -> Array<u8, 9usize> {
+    [0x48u8, 0x89u8, 0xF8u8, 0x48u8, 0x89u8, 0xF7u8, 0x0Fu8, 0x05u8, 0xC3u8]
+}
+
+-- `flurry_syscall2(rdi=nr, rsi=a1, rdx=a2) -> rax` (12B)
+pub pure fn flurry_syscall2_x86_64_bytes() -> Array<u8, 12usize> {
+    [0x48u8, 0x89u8, 0xF8u8, 0x48u8, 0x89u8, 0xF7u8, 0x48u8, 0x89u8, 0xD6u8, 0x0Fu8, 0x05u8, 0xC3u8]
+}
+
+-- `flurry_syscall3(rdi=nr, rsi=a1, rdx=a2, rcx=a3) -> rax` (15B)
+pub pure fn flurry_syscall3_x86_64_bytes() -> Array<u8, 15usize> {
+    [
+        0x48u8,
+        0x89u8,
+        0xF8u8,
+        0x48u8,
+        0x89u8,
+        0xF7u8,
+        0x48u8,
+        0x89u8,
+        0xD6u8,
+        0x48u8,
+        0x89u8,
+        0xCAu8,
+        0x0Fu8,
+        0x05u8,
+        0xC3u8,
+    ]
+}
+
+-- `flurry_syscall4(rdi=nr, rsi=a1, rdx=a2, rcx=a3, r8=a4) -> rax` (18B)
+pub pure fn flurry_syscall4_x86_64_bytes() -> Array<u8, 18usize> {
+    [
+        0x48u8,
+        0x89u8,
+        0xF8u8,
+        0x48u8,
+        0x89u8,
+        0xF7u8,
+        0x48u8,
+        0x89u8,
+        0xD6u8,
+        0x48u8,
+        0x89u8,
+        0xCAu8,
+        0x4Du8,
+        0x89u8,
+        0xC2u8,
+        0x0Fu8,
+        0x05u8,
+        0xC3u8,
+    ]
+}
+
+-- `flurry_syscall5(rdi=nr, rsi=a1, rdx=a2, rcx=a3, r8=a4, r9=a5) -> rax` (21B)
+pub pure fn flurry_syscall5_x86_64_bytes() -> Array<u8, 21usize> {
+    [
+        0x48u8,
+        0x89u8,
+        0xF8u8,
+        0x48u8,
+        0x89u8,
+        0xF7u8,
+        0x48u8,
+        0x89u8,
+        0xD6u8,
+        0x48u8,
+        0x89u8,
+        0xCAu8,
+        0x4Du8,
+        0x89u8,
+        0xC2u8,
+        0x4Du8,
+        0x89u8,
+        0xC8u8,
+        0x0Fu8,
+        0x05u8,
+        0xC3u8,
+    ]
+}
+
+{-
+    `flurry_syscall6(rdi=nr, rsi=a1, rdx=a2, rcx=a3, r8=a4, r9=a5, r10=a6) -> rax` (27B):
+      mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx;
+      mov r11, r10; mov r10, r8; mov r8, r9; mov r9, r11; syscall; ret
+-}
+pub pure fn flurry_syscall6_x86_64_bytes() -> Array<u8, 27usize> {
+    [
+        0x48u8,
+        0x89u8,
+        0xF8u8, -- mov rax, rdi
+        0x48u8,
+        0x89u8,
+        0xF7u8, -- mov rdi, rsi
+        0x48u8,
+        0x89u8,
+        0xD6u8, -- mov rsi, rdx
+        0x48u8,
+        0x89u8,
+        0xCAu8, -- mov rdx, rcx
+        0x4Du8,
+        0x89u8,
+        0xD3u8, -- mov r11, r10
+        0x4Du8,
+        0x89u8,
+        0xC2u8, -- mov r10, r8
+        0x4Du8,
+        0x89u8,
+        0xC8u8, -- mov r8, r9
+        0x4Du8,
+        0x89u8,
+        0xD9u8, -- mov r9, r11
+        0x0Fu8,
+        0x05u8, -- syscall
+        0xC3u8, -- ret
+    ]
+}
+
+{-
+    Exact 42-byte Linux x86-64 `flurry_stack_probe(rdi=frame_bytes)` machine code:
+    Touches one qword per 4 KiB page below `rsp` so frames > 4096B cannot skip guard pages.
+      00: 48 89 e0                mov rax, rsp
+      03: 48 89 f9                mov rcx, rdi
+      06: 48 81 f9 00 10 00 00    cmp rcx, 0x1000
+      0d: 76 13                   jbe +19 (0x22)
+      0f: 48 2d 00 10 00 00       sub rax, 0x1000
+      15: 48 83 08 00             or qword ptr [rax], 0
+      19: 48 81 e9 00 10 00 00    sub rcx, 0x1000
+      20: eb e4                   jmp -28 (0x06)
+      22: 48 29 c8                sub rax, rcx
+      25: 48 83 08 00             or qword ptr [rax], 0
+      29: c3                      ret
+-}
+pub pure fn flurry_stack_probe_x86_64_bytes() -> Array<u8, 42usize> {
+    [
+        0x48u8,
+        0x89u8,
+        0xE0u8,
+        0x48u8,
+        0x89u8,
+        0xF9u8,
+        0x48u8,
+        0x81u8,
+        0xF9u8,
+        0x00u8,
+        0x10u8,
+        0x00u8,
+        0x00u8,
+        0x76u8,
+        0x13u8,
+        0x48u8,
+        0x2Du8,
+        0x00u8,
+        0x10u8,
+        0x00u8,
+        0x00u8,
+        0x48u8,
+        0x83u8,
+        0x08u8,
+        0x00u8,
+        0x48u8,
+        0x81u8,
+        0xE9u8,
+        0x00u8,
+        0x10u8,
+        0x00u8,
+        0x00u8,
+        0xEBu8,
+        0xE4u8,
+        0x48u8,
+        0x29u8,
+        0xC8u8,
+        0x48u8,
+        0x83u8,
+        0x08u8,
+        0x00u8,
+        0xC3u8,
+    ]
+}

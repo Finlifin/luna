@@ -1,6 +1,8 @@
 # Issue 0022 · 跨函数/闭包回调/效应处理器的指针写入缺失 `connect` 传播与逃逸校验，安全代码可直接窃取并解引用悬垂栈指针
 
-**待修复 · 严重度：Critical（Safe Soundness / Cross-Boundary Stack UAF & Use-After-Drop）。** 在纯安全代码（零 `unsafe`）中，两张图验证器仅在单函数内直接写 `out.* = local.ref` 时报告 `E7306`，却对跨边界指针来源传递（`connect(src, dst)`）完全失明：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（Safe Soundness / Cross-Boundary Stack UAF & Use-After-Drop）。** 在纯安全代码（零 `unsafe`）中，两张图验证器仅在单函数内直接写 `out.* = local.ref` 时报告 `E7306`，却对跨边界指针来源传递（`connect(src, dst)`）完全失明：
 1. **效应处理器窃取局部栈指针**：`effect stash(p: *T)` 收到局部地址 `x.ref` 后，handler 分支执行 `stolen = p` 写入外层变量，或 `effect leak(p: *i32) -> *i32` 直接返回 `p` 经 `sender()` 逃逸。`check` 零报错通过，O0/O2 结果分歧（`42` vs `1`）或确定性读取已析构对象（`99`）。
 2. **高阶闭包回调窃取局部栈指针**：`sender(|p: *Boxed| { st.* = p; })` 将实参 `p` 写入外层捕获槽 `st.*`，`sender` 传入局部 `b.ref` 后返回，调用方解引用 `stolen.*.v` 稳定读出已析构值 `99`。
 3. **跨函数双指针辅助函数窃取局部栈指针**：无论是 `pub fn stash(out: **Boxed, p: *Boxed) { out.* = p; }` 还是私有 `fn stash`，通过一跳调用 `stash(out, b.ref)` 即可完全绕过 `E7306`，在安全代码中产生确定性 Use-After-Drop（`99`）。

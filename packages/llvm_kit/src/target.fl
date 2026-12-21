@@ -31,7 +31,7 @@ pub struct AbiLayout {
 derive Clone, Copy for AbiLayout;
 
 pub struct TargetMachine {
-    impl use @machine.machine;
+    impl use machine.machine;
 
     api: *Llvm,
     raw: Handle,

@@ -65,7 +65,9 @@ where
     quote backing: lift *Backing,
 {
     fn drop(*self) {
-        self.reset();
+        unsafe {
+            self.reset();
+        }
     }
 }
 
@@ -126,7 +128,7 @@ where
         Retain the head (largest) slab while releasing older slabs back to
         `backing`, resetting the bump cursor with zero syscalls on reuse.
     -}
-    pub fn reset_retain(*self) {
+    pub unsafe fn reset_retain(*self) {
         let head = self.slab_head.*;
         if head == 0 {
             self.reset();
@@ -165,7 +167,7 @@ where
         }
     }
 
-    pub fn reset(*self) {
+    pub unsafe fn reset(*self) {
         var cur = self.slab_head.*;
         self.free_head.* = 0;
         self.bump_ptr.* = 0;
@@ -319,7 +321,7 @@ where
     }
 }
 
-impl Allocator for PoolAllocator<T, .Backing = Backing, .backing = backing>
+unsafe impl Allocator for PoolAllocator<T, .Backing = Backing, .backing = backing>
 where
     T,
     Backing: Type,

@@ -12,7 +12,7 @@ use std.collections.HashMap;
 use std.prelude.*;
 use unit_elab.UnitElab;
 
-pub fn ingest_file(fc: *Fcu<>, hir: *FileHir<>) -> ExtraSlice
+pub fn ingest_file(fc: *Fcu, hir: *FileHir) -> ExtraSlice
 where
     outcomes
         modify(fc, hir)
@@ -41,7 +41,7 @@ fn trusted(input: UnitInput, pkg: PackageId) -> bool {
     builtin_package(input) == pkg
 }
 
-fn symbol_of(hir: *FileHir<>, owner: luna_hir.HirOwnerRecord) -> ?SymId {
+fn symbol_of(hir: *FileHir, owner: luna_hir.HirOwnerRecord) -> ?SymId {
     return null while owner.lexical_parent.is_some()
         or not (owner.item_tag matches .const_def or .typealias_def);
     let body = owner.body?;
@@ -56,7 +56,7 @@ pub fn compiler_symbol(input: UnitInput, id: DeclId) -> ?SymId {
     symbol_of(file.hir, file.owner(id)?)
 }
 
-fn builtin_binding(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
+fn builtin_binding(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
     let symbol = fc.strings.lookup(name)?;
     if input.language_items is index? do {
         return index.symbols.get(symbol)?;
@@ -102,7 +102,7 @@ impl LanguageItems {
         }
     }
 
-    pub fn collect(fc: *Fcu<>, input: UnitInput) -> Self {
+    pub fn collect(fc: *Fcu, input: UnitInput) -> Self {
         var result = Self.new();
         let pkg? = builtin_package(input) else { return result; }
         result.standalone = false;
@@ -161,7 +161,7 @@ impl LanguageItems {
         result
     }
 
-    fn bind(*self, overlay: *ImplOverlay<>) {
+    fn bind(*self, overlay: *ImplOverlay) {
         if self.standalone.* {
             overlay.use_standalone_primitives();
         }
@@ -172,7 +172,7 @@ impl LanguageItems {
     }
 }
 
-fn builtin_record(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
+fn builtin_record(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
     let key = fc.strings.lookup(name)?;
     if input.language_items is index? do {
         return index.records.get(key)?;
@@ -181,7 +181,7 @@ fn builtin_record(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
     catalog.records.get(key)?
 }
 
-fn builtin_trait(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
+fn builtin_trait(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
     let key = fc.strings.lookup(name)?;
     if input.language_items is index? do {
         return index.runtime.get(key)?;
@@ -226,17 +226,17 @@ fn protocol(name: str) -> ?Protocol {
     }
 }
 
-fn register_protocols(input: UnitInput, unit: *UnitElab<>) where quote fc: *Fcu {
+fn register_protocols(input: UnitInput, unit: *UnitElab) where quote fc: *Fcu {
     bind_protocols<fc>(input, unit.overlay);
 }
 
-pub fn protocol_overlay(input: UnitInput) -> ImplOverlay<> where quote fc: *Fcu {
-    var overlay = ImplOverlay<>.new();
+pub fn protocol_overlay(input: UnitInput) -> ImplOverlay where quote fc: *Fcu {
+    var overlay = ImplOverlay.new();
     bind_protocols<fc>(input, overlay.ref);
     overlay
 }
 
-fn bind_protocols(input: UnitInput, overlay: *ImplOverlay<>) where quote fc: *Fcu {
+fn bind_protocols(input: UnitInput, overlay: *ImplOverlay) where quote fc: *Fcu {
     if input.language_items is index? do {
         return index.bind(overlay);
     }
@@ -245,7 +245,7 @@ fn bind_protocols(input: UnitInput, overlay: *ImplOverlay<>) where quote fc: *Fc
 }
 
 test language_item_identity_uses_the_rooted_binding_not_a_same_named_declaration {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -261,7 +261,7 @@ test language_item_identity_uses_the_rooted_binding_not_a_same_named_declaration
 }
 
 test protocol_catalog_uses_the_rooted_pair_and_ignores_nested_names {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(

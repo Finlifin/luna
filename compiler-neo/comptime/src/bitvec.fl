@@ -67,7 +67,7 @@ impl:bitvec Vm {
             self.require_width(i.ty, n)!;
             return left while n == 0usize;
 
-            let fixed = APInt<>.from_int(n, x.ref)! {
+            let fixed = APInt.from_int(n, x.ref)! {
                 _ => return error ComptimeErr.InvalidValue,
             }
 
@@ -95,11 +95,11 @@ impl:bitvec Vm {
         self.require_width(i.ty, n)!;
         return left while n == 0usize;
 
-        let a = APInt<>.from_int(n, x.ref)! {
+        let a = APInt.from_int(n, x.ref)! {
             _ => return error ComptimeErr.InvalidValue,
         }
 
-        let b = APInt<>.from_int(n, y.ref)! {
+        let b = APInt.from_int(n, y.ref)! {
             _ => return error ComptimeErr.InvalidValue,
         }
 
@@ -178,9 +178,9 @@ impl:write_bits tier0.Walk<A, a> where A :- std.mem.Allocator, quote a: lift *A 
     }
 }
 
-fn lower_bits(n: *BigInt<>, width: usize) -> !ComptimeErr BigInt<> {
-    return BigInt<>.zero() while width == 0usize;
-    let bounded = APInt<>.from_int(width, n)! {
+fn lower_bits(n: *BigInt, width: usize) -> !ComptimeErr BigInt {
+    return BigInt.zero() while width == 0usize;
+    let bounded = APInt.from_int(width, n)! {
         _ => return error ComptimeErr.InvalidValue,
     }
     bounded.unsigned().try_clone()! {
@@ -280,7 +280,7 @@ impl:updates Vm {
 
         let saved = if prim is shape? do {
             if shape.signed {
-                let bits = APInt<>.from_int(n, updated.ref)! {
+                let bits = APInt.from_int(n, updated.ref)! {
                     _ => return error ComptimeErr.InvalidValue,
                 }
 

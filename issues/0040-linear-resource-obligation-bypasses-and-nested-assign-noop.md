@@ -1,5 +1,6 @@
 # Issue 0040: Multiple Safe `Linear` Resource Bypasses, Nested Field Assignment Silently Dropped as No-Op, and False `E7409` Across `direct_passing`
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
 - **Severity**: Critical (Safe Destruction of `Linear` Resources Without `E7409` & Silent Data Loss on All Nested Struct Field Assignments `o.inner.x = v`)
 - **Category**: Resource Verification (`affine_cleanup`) / Elaboration (`Assign` & `Linear` Generic Boundary) / Bit-Packed Layout
 - **Baseline Binary**: `/home/fin/luna/tmp/formals/row-layout-consistency/temp/luna`

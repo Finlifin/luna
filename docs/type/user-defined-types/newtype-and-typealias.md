@@ -10,7 +10,7 @@ typealias 给已有类型另一个名字。newtype 建立需要独立区分的�
 
 ~~~text
 typealias_def -> typealias id (<parameter*>)? = expr
-newtype_def -> newtype id (<parameter*>)? = expr
+newtype_def -> newtype id (<parameter*>)? = pub? expr
 as_expr -> expr.as(expr)
 ~~~
 
@@ -22,7 +22,7 @@ typealias 不增加类型身份。参数化 alias 的目标仍按其表达式的
 
 newtype 与底层类型及其他 newtype 声明具有不同身份；保持底层本体的大小、对齐和合法值编码。这个保证不推广为任意同大小类型可以互转。
 
-newtype 不继承底层字段使用、构造、方法或 trait 实现。构造先得到底层值再 cast；使用底层接口先 cast 回底层。独立定义的新接口与资源操作遵循自己的契约。
+newtype 不继承底层字段使用、构造、方法或 trait 实现。底层表示默认仅在定义模块及其子模块内可通过 `.as(...)` 包装或拆包；若需跨模块暴露透明强类型表示转换，须显式声明 `newtype Name = pub Underlying`。对实现 `Linear` 的 newtype，包装与拆包仅限定义模块内执行，外部模块须通过公开接口构造与消费；对实现 `Drop` 的 newtype，安全区禁止用 `g.as(Underlying)` 静默跳过 `Drop.drop`。独立定义的新接口与资源操作遵循自己的契约。
 
 纯类型工厂的重复调用沿用缓存及结果复用规则，alias 不额外改变该模型。
 

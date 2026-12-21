@@ -1,0 +1,149 @@
+use document.{Editor, Selection}
+use std.prelude.*;
+
+test history {
+    var ed = Editor.new("A水\nb");
+    ed.navigate(.right);
+    ed.erase(.backward = false)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(ed.contents().equals_str("A\nb"));
+    assert(ed.undo() and not ed.dirty());
+}
+
+test grapheme_crlf_and_columns {
+    var ed = Editor.new("é👩‍💻\t水\r\nX\n123456789");
+    ed.navigate(.right);
+    assert(ed.selection().caret == 3usize);
+    ed.navigate(.right);
+    assert(ed.selection().caret == 14usize);
+    ed.navigate(.end);
+    assert(ed.position().column == 6usize);
+    ed.navigate(.down);
+    assert(ed.position().column == 1usize);
+    ed.navigate(.down);
+    assert(ed.position().column == 6usize);
+    ed.navigate(.up);
+    ed.navigate(.home);
+    ed.erase()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(ed.line_count() == 2usize and ed.line(0usize).unwrap().equals_str("é👩‍💻\t水X"));
+    assert(ed.undo() and ed.position().line == 1usize and ed.position().column == 0usize);
+}
+
+test transactional_edits {
+    var ed = Editor.new("x水xx");
+    var ranges = Vec<Selection>.new();
+    ranges.push(Selection { anchor: 0usize, caret: 1usize });
+    ranges.push(Selection { anchor: 5usize, caret: 4usize });
+    ed.replace_ranges(ranges.as_slice(), "test")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(ed.contents().equals_str("test水testx"));
+    ed.mark_saved();
+    assert(ed.undo() and ed.dirty() and ed.contents().equals_str("x水xx"));
+    assert(ed.redo() and not ed.dirty());
+    assert(ed.undo());
+    ranges.push(Selection { anchor: 3usize, caret: 6usize });
+    assert(ed.replace_ranges(ranges.as_slice(), "z") matches error _);
+    assert(ed.contents().equals_str("x水xx") and ed.redo());
+    assert(ed.undo());
+    ed.insert("start\n")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(not ed.redo());
+    ed.compact();
+    assert(not ed.undo() and ed.contents().equals_str("start\nx水xx"));
+}
+
+test search_across_boundaries {
+    var text = String.new();
+    for _ in 0usize..8191usize {
+        text.push_str("a");
+    }
+    text.push_str("1水\n2");
+    var ed = Editor.new(text.as_str());
+    assert(ed.find_next("1水\n2"));
+    assert(ed.selected().equals_str("1水\n2"));
+    assert(not ed.find_next("a", .wrap = false) and ed.find_next("aa"));
+    assert(ed.selection().anchor == 0usize);
+}
+
+test word_editing {
+    var doc = Editor.new("foo_bar éxy\r\n水 z");
+    doc.navigate(.word_right);
+    assert(doc.selection().caret == 8usize);
+    doc.navigate(.word_right);
+    assert(doc.position().column == 11usize);
+    doc.erase(.word = true)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("foo_bar \r\n水 z"));
+    assert(doc.undo() and doc.selection().caret == 13usize);
+    doc.navigate(.word_right);
+    assert(doc.position().line == 1usize and doc.position().column == 0usize);
+}
+
+test multiline_commands {
+    var doc = Editor.new("a\r\n水\r\nlast");
+    assert(doc.line_ending() == "\r\n");
+    let _ = doc.select(8usize, 0usize);
+    doc.edit_lines(.indent)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("    a\r\n    水\r\nlast") and doc.selection().caret == 0usize);
+    doc.edit_lines(.outdent)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    doc.edit_lines(.toggle_comment)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("-- a\r\n-- 水\r\nlast"));
+    doc.edit_lines(.toggle_comment)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("a\r\n水\r\nlast"));
+    doc.navigate(.last);
+    doc.edit_lines(.duplicate)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("a\r\n水\r\nlast\r\nlast"));
+    doc.edit_lines(.remove)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("a\r\n水\r\nlast") and doc.undo() and doc.redo());
+}
+
+test sparse_display_boundaries {
+    var text = String.new();
+    for _ in 0usize..5120usize {
+        text.push_str("a");
+    }
+    text.push_str("\t水é\r\nb");
+    var doc = Editor.from_string(text);
+    let slice = doc.viewport(0usize, 5125usize, 8usize).unwrap();
+    assert(slice.clipped and slice.text.len() < 1024usize);
+    assert(doc.hit(0usize, 5125usize) == 5121usize);
+    assert(doc.hit(0usize, usize.MAX) == 5127usize);
+    assert(doc.move_to(5120usize, false));
+    doc.navigate(.left);
+    assert(doc.position().column == 5119usize);
+    doc.navigate(.right);
+    doc.insert("́")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.position().column == 5120usize);
+    doc.navigate(.left);
+    assert(doc.selection().caret == 5119usize);
+    doc.navigate(.right);
+    assert(doc.selection().caret == 5122usize);
+    assert(doc.undo() and doc.hit(0usize, 5120usize) == 5120usize);
+    assert(doc.redo() and doc.hit(0usize, 5120usize) == 5122usize);
+    assert(doc.move_to(3usize, false));
+    doc.insert("\n")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.hit(1usize, 5117usize) == 5123usize);
+    assert(doc.undo() and doc.hit(0usize, 5120usize) == 5122usize);
+}

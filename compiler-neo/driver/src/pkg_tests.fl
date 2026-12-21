@@ -4,12 +4,7 @@ use requests.{DriverErr, PkgOpKind, SemanticRequest, SessionOptions}
 use std.path.join_paths;
 use std.prelude.*;
 
-fn command(
-    engine: *DriverEngine<>,
-    kind: PkgOpKind,
-    path: str,
-    opts: PackageOptions,
-) -> !DriverErr String<> {
+fn command(engine: *DriverEngine, kind: PkgOpKind, path: str, opts: PackageOptions) -> !DriverErr String {
     let response =
         engine.execute_semantic(.pkg_op_cmd(kind), SemanticRequest { path: path, package: opts })!;
     return error DriverErr.LockDriftDetected while response.exit_code != 0i32;
@@ -36,7 +31,7 @@ test package_workspace_edits_and_lock_v1 {
     let root = dir.as_str();
     let app = join_paths(root, "app");
     let lib = join_paths(root, "wire-protocol");
-    var d = DriverEngine<>.new(SessionOptions.default_options());
+    var d = DriverEngine.new(SessionOptions.default_options());
     let plain = PackageOptions {}
     let _ = command(d.ref, .new_pkg, root, PackageOptions { kind: .umbrella, name: "sample" }).unwrap();
     let _ = command(d.ref, .new_pkg, lib.as_str(), plain).unwrap();
@@ -100,7 +95,7 @@ test package_workspace_edits_and_lock_v1 {
 test package_single_manifest_and_clean_preserve_unrelated_files {
     let dir = std.fmt.format("/tmp/luna-single-{}", std.process.id());
     let root = dir.as_str();
-    var d = DriverEngine<>.new(SessionOptions.default_options());
+    var d = DriverEngine.new(SessionOptions.default_options());
     let plain = PackageOptions {}
     let _ = command(d.ref, .new_pkg, root, plain).unwrap();
     let _ = command(d.ref, .lock_file, root, plain).unwrap();

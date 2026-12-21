@@ -1,7 +1,7 @@
 # Issue 0281: `affine_cleanup` Adds One-Shot Closure Captures to Scope *After* Checking Body — Early `return` Silently Bypasses `Linear` (`E7404`) and Leaks All Captured `Drop` Values
 
 - **Severity**: Sev-0 (100%-safe `Linear` resource obligation bypass with zero `E7404` diagnostics + silent 0-drop resource/memory leak of all unmoved captured `Drop` locals on early `return` inside one-shot closures at both `-O0` and `-O2`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on `swarm/fix-verify` (`fcu_verify/src/affine_cleanup.rs`: probe one-shot status before body check and declare captures in `scopes[0]` before early returns)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:3073-3111` (`ExprView::Closure` runs `self.check_expr(&mut closure_state, body)` at line 3080 *before* calling `closure_state.declare_in_scope(cap.binding)` at lines 3101–3103)
 

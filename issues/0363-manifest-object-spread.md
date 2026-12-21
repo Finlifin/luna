@@ -1,5 +1,7 @@
 # 0363 Stage-0 把清单对象里的展开解析为 RangeTo
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `8df016d2`
+
 在 `dev` 的 `5de2d0341` 上，从仓库根目录运行以下命令。三个输入只改变对象字段，使用相同的包入口。
 
 ```sh

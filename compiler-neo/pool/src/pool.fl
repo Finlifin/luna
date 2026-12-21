@@ -3,7 +3,19 @@
     handle chooses the append lane only. Readers never enter the shard
     table and no lane pointer is retained across a query.
 -}
-use encoding.{Info, PoolErr, Roles, Word, data_is_term, reserved, reserved_id, role, valid_shape}
+use encoding.{
+    Info,
+    PoolErr,
+    Roles,
+    Word,
+    data_is_term,
+    reserved,
+    reserved_data,
+    reserved_id,
+    reserved_tag,
+    role,
+    valid_shape,
+}
 use luna_base.{DeclId, ExtraSlice, StableHasher, SymId}
 use readonly.ReadonlyLane;
 use runtime_env.{OpenInstanceKey, RuntimeAtom}
@@ -11,7 +23,7 @@ use slice_table.SliceTable;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
-use std.sync.{AtomicU64, Mutex, RwLock, Send, Sync}
+use std.sync.{AtomicU64, AtomicUsize, Mutex, RwLock, Send, Sync}
 use storage.{Lane, Shard}
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
 
@@ -45,6 +57,7 @@ where
     lanes: Vec<Lane<A, allocator>, .A = A, .allocator = allocator>,
     shards: Vec<Shard<A, allocator>, .A = A, .allocator = allocator>,
     mounted: Vec<ReadonlyLane, .A = A, .allocator = allocator>,
+    mounted_count: AtomicUsize,
     mount_index: Array<u8, 127usize>,
     mounts: RwLock<usize>,
     env_lock: RwLock<usize>,
@@ -52,10 +65,10 @@ where
     key_lock: Mutex<usize>,
     keys: SliceTable<u32, A, allocator>,
 
-    impl use @constructors.constructors;
-    impl use @layout.products;
-    impl use @environments.environments;
-    impl use @substitute.substitutions;
+    impl use constructors.constructors;
+    impl use layout.products;
+    impl use environments.environments;
+    impl use substitute.substitutions;
 }
 
 impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
@@ -82,6 +95,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             lanes: lanes,
             shards: shards,
             mounted: Vec<ReadonlyLane, .A = A, .allocator = alloc>.new(),
+            mounted_count: AtomicUsize.new(0usize),
             mount_index: Array<u8, 127usize>.from_repeat(255u8),
             mounts: RwLock<usize>.new(0usize),
             env_lock: RwLock<usize>.new(0usize),
@@ -146,6 +160,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         let idx = self.mounted.len().as(u8);
         self.mounted.try_push(image)!;
         self.mount_index[slot].* = idx;
+        self.mounted_count.store(self.mounted.len(), .release);
     }
 
     -- Images are installed between compilations. Only the small structural
@@ -189,7 +204,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             return null while roles.step(i, w) == .term and TermId.from_raw(w).unwrap().lane() == current;
         }
         let hash = self.hash_key(tag, data, words);
-        let shard = self.shards.get_ref((hash % 64u64).as(usize)).unwrap();
+        let shard = self.shards.get_ref(builtin.math.bit_and(hash, 63u64).as(usize)).unwrap();
 
         -- install_lane owns this shard for the whole prefix.
         var cursor = shard.heads.get(hash);
@@ -200,12 +215,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         self.mounted_term(tag, data, words)
     }
 
-    fn lookup(*self, id: TermId) -> ?Info {
-        return reserved(id.raw_u32()) while id.is_preinterned();
-        let lane = id.lane();
-        if lane < 128u8 {
-            return self.lanes.get_ref(lane.as(usize)).unwrap().lookup(id);
-        }
+    fn lookup_mounted(*self, id: TermId, lane: u8) -> ?Info {
         let guard = self.mounts.read();
         let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
         let image? = self.mounted.get_ref(index) else { return null; }
@@ -215,16 +225,67 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         image.lookup(id)
     }
 
-    pub fn contains(*self, id: TermId) -> bool = self.lookup(id).is_some();
+    ^attrs.compilation.inline_always
+    fn lookup(*self, id: TermId) -> ?Info {
+        return reserved(id.raw_u32()) while id.is_preinterned();
+        let lane = id.lane();
+        if lane < 128u8 {
+            return self.lanes.get_ref(lane.as(usize)).unwrap().lookup(id);
+        }
+        self.lookup_mounted(id, lane)
+    }
 
-    pub fn tag_of(*self, id: TermId) -> RawTermTag = self.lookup(id).unwrap().tag;
+    ^attrs.compilation.inline_always
+    pub fn contains(*self, id: TermId) -> bool {
+        return true while id.is_preinterned();
+        let lane = id.lane();
+        if lane < 128u8 {
+            return self.lanes.get_ref(lane.as(usize)).unwrap().contains(id);
+        }
+        self.lookup_mounted(id, lane).is_some()
+    }
 
-    pub fn data_of(*self, id: TermId) -> u32 = self.lookup(id).unwrap().data;
+    ^attrs.compilation.inline_always
+    pub fn tag_of(*self, id: TermId) -> RawTermTag {
+        return reserved_tag(id.raw_u32()) while id.is_preinterned();
+        let lane = id.lane();
+        if lane < 128u8 {
+            return self.lanes.get_ref(lane.as(usize)).unwrap().tag_of(id);
+        }
+        self.lookup_mounted(id, lane).unwrap().tag
+    }
 
-    pub fn content_hash(*self, id: TermId) -> u64 = self.lookup(id).unwrap().hash;
+    ^attrs.compilation.inline_always
+    pub fn data_of(*self, id: TermId) -> u32 {
+        return reserved_data(id.raw_u32()) while id.is_preinterned();
+        let lane = id.lane();
+        if lane < 128u8 {
+            return self.lanes.get_ref(lane.as(usize)).unwrap().data_of(id);
+        }
+        self.lookup_mounted(id, lane).unwrap().data
+    }
 
-    pub fn extra_slice(*self, id: TermId) -> ExtraSlice = self.lookup(id).unwrap().range();
+    ^attrs.compilation.inline_always
+    pub fn content_hash(*self, id: TermId) -> u64 {
+        return id.raw_u32().as(u64) while id.is_preinterned();
+        let lane = id.lane();
+        if lane < 128u8 {
+            return self.lanes.get_ref(lane.as(usize)).unwrap().content_hash(id);
+        }
+        self.lookup_mounted(id, lane).unwrap().hash
+    }
 
+    ^attrs.compilation.inline_always
+    pub fn extra_slice(*self, id: TermId) -> ExtraSlice {
+        return ExtraSlice.EMPTY while id.is_preinterned();
+        let lane = id.lane();
+        if lane < 128u8 {
+            return self.lanes.get_ref(lane.as(usize)).unwrap().extra_slice(id);
+        }
+        self.lookup_mounted(id, lane).unwrap().range()
+    }
+
+    ^attrs.compilation.inline_always
     fn read_word(*self, id: TermId, r: Info, index: usize, kind: Word) -> ?u32 {
         return null while index >= r.len.as(usize);
         let lane = id.lane();
@@ -266,8 +327,14 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         self.word_role(id, r, index) == .decl
     }
 
+    ^attrs.compilation.inline_always
     pub fn extra_word(*self, id: TermId, index: usize) -> ?u32 {
-        let r? = self.lookup(id) else { return null; }
+        return null while id.is_preinterned();
+        let lane = id.lane();
+        if lane < 128u8 {
+            return self.lanes.get_ref(lane.as(usize)).unwrap().extra_word(id, index);
+        }
+        let r? = self.lookup_mounted(id, lane) else { return null; }
         self.read_word(id, r, index, self.word_role(id, r, index))
     }
 
@@ -324,6 +391,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     }
 
     fn mounted_term(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr ?TermId {
+        return null while self.mounted_count.load(.acquire) == 0usize;
         let guard = self.mounts.read();
         return null while self.mounted.is_empty();
         for i in 0usize..127usize {
@@ -338,7 +406,14 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         null
     }
 
+    ^attrs.compilation.inline_always
     fn matches_key(*self, id: TermId, tag: RawTermTag, data: u32, words: Slice<u32>) -> bool {
+        if not id.is_preinterned() {
+            let lane = id.lane();
+            if lane < 128u8 {
+                return self.lanes.get_ref(lane.as(usize)).unwrap().matches_local(id, tag, data, words);
+            }
+        }
         let r = self.lookup(id).unwrap();
         return false while tag != r.tag or words.len() != r.len.as(usize);
         return data == r.data while words.is_empty();
@@ -400,7 +475,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             }
         }
         let hash = self.hash_key(tag, data, words);
-        let shard = self.shards.get_ref((hash % 64u64).as(usize)).unwrap();
+        let shard = self.shards.get_ref(builtin.math.bit_and(hash, 63u64).as(usize)).unwrap();
         let guard = shard.lock.lock();
         let head = shard.heads.get(hash);
         var cursor = head;
@@ -428,9 +503,9 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         deliver_alloc<alloc>(self.try_intern(tag, data, words, .local = local))
     }
 
+    ^attrs.compilation.inline_always
     pub fn try_alloc_term(*self, tag: RawTermTag, payload: u32) -> !AllocErr TermId {
-        let empty = Vec<u32, .A = A, .allocator = alloc>.new();
-        self.try_intern(tag, payload, empty.as_slice())
+        self.try_intern(tag, payload, Slice<u32>.empty())
     }
 
     pub fn alloc_term(*self, tag: RawTermTag, payload: u32) -> !DecideAllocErr(alloc) TermId {
@@ -463,4 +538,58 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     ) -> !DecideAllocErr(alloc) TermId {
         deliver_alloc<alloc>(self.try_application(tag, head, args))
     }
+
+    pub fn code_expr_is_unsafe(*self, id: TermId) -> bool {
+        return false while self.tag_of(id) != RawTermTag.contextual_code;
+        let word = self.extra_word(id, 1usize).unwrap_or(0u32);
+        builtin.math.bit_and(word, CODE_EXPR_UNSAFE_BIT) != 0u32
+    }
+
+    pub fn code_port_count(*self, id: TermId) -> usize {
+        let word = self.extra_word(id, 1usize).unwrap_or(0u32);
+        if self.tag_of(id) == RawTermTag.contextual_code {
+            word'bitvec[0..31].as(usize)
+        } else {
+            word.as(usize)
+        }
+    }
+
+    pub fn code_expr_assignable(*self, actual: TermId, expected: TermId) -> bool {
+        return true while actual == expected;
+        return false while self.tag_of(actual) != RawTermTag.contextual_code
+            or self.tag_of(expected) != RawTermTag.contextual_code;
+        return false while self.code_expr_is_unsafe(actual) and not self.code_expr_is_unsafe(expected);
+        let n = self.extra_slice(actual).len_usize();
+        return false while n != self.extra_slice(expected).len_usize()
+            or self.code_port_count(actual) != self.code_port_count(expected);
+        for i in 0usize..n {
+            continue while i == 1usize;
+            return false while self.extra_word(actual, i) != self.extra_word(expected, i);
+        }
+        true
+    }
+
+    pub fn try_code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !AllocErr TermId {
+        return id while self.tag_of(id) != RawTermTag.contextual_code
+            or self.code_expr_is_unsafe(id) == is_unsafe;
+        let n = self.extra_slice(id).len_usize();
+        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            let raw = self.extra_word(id, i).unwrap_or(0u32);
+            let w = if i == 1usize {
+                let count = raw'bitvec[0..31].as(u32);
+                if is_unsafe { builtin.math.bit_or(count, CODE_EXPR_UNSAFE_BIT) } else { count }
+            } else {
+                raw
+            }
+            words.try_push(w)!;
+        }
+        self.try_intern(RawTermTag.contextual_code, 0u32, words.as_slice())
+    }
+
+    pub fn code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !DecideAllocErr(alloc) TermId {
+        deliver_alloc<alloc>(self.try_code_expr_with_safety(id, is_unsafe))
+    }
 }
+
+pub const CODE_EXPR_UNSAFE_BIT: u32 = 0x8000_0000u32;

@@ -16,23 +16,113 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TargetData {
     pointer_bits: u32,
+    i64_align: u32,
+    f64_align: u32,
+    i128_align: u32,
 }
 
 impl TargetData {
-    /// Construct validated target data (byte-aligned `8..=128` pointer width).
+    /// Construct validated target data (byte-aligned `8..=128` pointer width) with
+    /// default scalar ABI alignments (`i64 = 8`, `f64 = 8`, `i128 = 16`).
     pub fn new(pointer_bits: u32) -> Result<Self, &'static str> {
+        Self::with_scalar_aligns(pointer_bits, 8, 8, 16)
+    }
+
+    /// Construct validated target data with explicit ABI alignments (in bytes) for
+    /// 64-bit integers, 64-bit floats, and 128-bit integers.
+    pub fn with_scalar_aligns(
+        pointer_bits: u32,
+        i64_align: u32,
+        f64_align: u32,
+        i128_align: u32,
+    ) -> Result<Self, &'static str> {
         if pointer_bits == 0 || pointer_bits > 128 || pointer_bits % 8 != 0 {
             return Err("unsupported target pointer width (expected byte-aligned 8..=128 bits)");
         }
-        Ok(Self { pointer_bits })
+        if !i64_align.is_power_of_two()
+            || !f64_align.is_power_of_two()
+            || !i128_align.is_power_of_two()
+        {
+            return Err("target scalar alignments must be powers of two");
+        }
+        Ok(Self {
+            pointer_bits,
+            i64_align,
+            f64_align,
+            i128_align,
+        })
+    }
+
+    /// Derive ABI scalar alignments from Flurry/LLVM `(arch, os, pointer_bits)` matching
+    /// LLVM's target `DataLayout` (e.g. System V i386 Linux/BSD/macOS uses 4-byte ABI
+    /// alignment for `i64`/`u64`/`f64`, while Win32 and 64-bit targets use 8-byte; #0207).
+    pub fn for_arch_os(arch: &str, os: &str, pointer_bits: u32) -> Result<Self, &'static str> {
+        let a = arch.to_ascii_lowercase();
+        let o = os.to_ascii_lowercase();
+        let is_x86_32 = pointer_bits == 32
+            && matches!(a.as_str(), "x86" | "i386" | "i486" | "i586" | "i686");
+        let is_windows = o.contains("windows") || o.contains("msvc") || o.contains("mingw");
+        if is_x86_32 && !is_windows {
+            // LLVM `i686-unknown-linux-gnu` DataLayout: `i128:128-f64:32:64` + default `i64:32:64`.
+            Self::with_scalar_aligns(32, 4, 4, 16)
+        } else {
+            Self::new(pointer_bits)
+        }
+    }
+
+    /// Derive ABI scalar alignments from an LLVM target triple (e.g. `i686-unknown-linux-gnu`).
+    pub fn for_triple(triple: &str) -> Result<Self, &'static str> {
+        let lower = triple.to_ascii_lowercase();
+        let arch = lower.split('-').next().unwrap_or("");
+        let pointer_bits = if matches!(
+            arch,
+            "x86"
+                | "i386"
+                | "i486"
+                | "i586"
+                | "i686"
+                | "wasm32"
+                | "arm"
+                | "armv7"
+                | "armv7a"
+                | "thumbv7m"
+                | "riscv32"
+                | "mips"
+                | "mipsel"
+                | "powerpc"
+        ) {
+            32
+        } else {
+            64
+        };
+        Self::for_arch_os(arch, &lower, pointer_bits)
     }
 
     pub const fn x86_64() -> Self {
-        Self { pointer_bits: 64 }
+        Self {
+            pointer_bits: 64,
+            i64_align: 8,
+            f64_align: 8,
+            i128_align: 16,
+        }
+    }
+
+    pub const fn i686_linux() -> Self {
+        Self {
+            pointer_bits: 32,
+            i64_align: 4,
+            f64_align: 4,
+            i128_align: 16,
+        }
     }
 
     pub const fn wasm32() -> Self {
-        Self { pointer_bits: 32 }
+        Self {
+            pointer_bits: 32,
+            i64_align: 8,
+            f64_align: 8,
+            i128_align: 16,
+        }
     }
 
     #[inline(always)]
@@ -43,6 +133,21 @@ impl TargetData {
     #[inline(always)]
     pub const fn pointer_bytes(self) -> u64 {
         (self.pointer_bits / 8) as u64
+    }
+
+    #[inline(always)]
+    pub const fn i64_align(self) -> u64 {
+        self.i64_align as u64
+    }
+
+    #[inline(always)]
+    pub const fn f64_align(self) -> u64 {
+        self.f64_align as u64
+    }
+
+    #[inline(always)]
+    pub const fn i128_align(self) -> u64 {
+        self.i128_align as u64
     }
 
     /// `(signed, bit_width)` for machine integer primitives including `isize` / `usize`.
@@ -57,7 +162,15 @@ impl TargetData {
 
 impl fmt::Display for TargetData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "(target-data (pointer-bits {}))", self.pointer_bits)
+        if self.i64_align == 8 && self.f64_align == 8 && self.i128_align == 16 {
+            write!(f, "(target-data (pointer-bits {}))", self.pointer_bits)
+        } else {
+            write!(
+                f,
+                "(target-data (pointer-bits {}) (i64-align {}) (f64-align {}) (i128-align {}))",
+                self.pointer_bits, self.i64_align, self.f64_align, self.i128_align
+            )
+        }
     }
 }
 

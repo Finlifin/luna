@@ -19,7 +19,7 @@ struct Induction {
 
 fn induction(
     unit: *IirUnit<.A = A, .allocator = alloc>,
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     step: IirInstId,
 ) -> ?Induction where A :- Allocator, quote alloc: lift *A {
     let assignment = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: step }
@@ -36,7 +36,7 @@ fn induction(
 
 fn recognizes(
     unit: *IirUnit<.A = A, .allocator = alloc>,
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     cycle: Loop,
 ) -> bool where A :- Allocator, quote alloc: lift *A {
     let body = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cycle.body }
@@ -103,7 +103,7 @@ fn recognizes(
     offset == idx and buffer != idx
 }
 
-pub fn mark_byte_scans(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>) -> usize
+pub fn mark_byte_scans(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool) -> usize
 where
     A :- Allocator,
     quote alloc: lift *A,

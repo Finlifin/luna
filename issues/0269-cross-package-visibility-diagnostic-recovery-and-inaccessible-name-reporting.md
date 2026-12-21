@@ -1,7 +1,7 @@
 # Issue 0269: Cross-Package Package-Private Field & Item Access Emits Misleading `unresolved identifier` / `cannot find` Diagnostics and Lacks `E2271` Recovery & Explain Entry
 
 - **Severity**: Sev-2 (Diagnostic Quality & Error Recovery — misleading `E2201` / `E4005` diagnostics obscure the true visibility error)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:1557-1559, 20602-20668` (`OwnedExprKind::Let` aborts without poisoning/binding the local on `init_res` failure; `check_struct_field_visibility` emits `E2271` without help text)
   - `compiler/fcu_elab/src/patterns.rs:1798-1805` (`OwnedPatternKind::Struct` aborts on `E2271` without binding error-typed locals for downstream recovery)

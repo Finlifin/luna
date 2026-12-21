@@ -5,7 +5,7 @@ use std.prelude.*;
 fn fail() -> NoReturn = std.process.abort();
 
 test equivalent_automata {
-    var n = Nfa<>.new();
+    var n = Nfa.new();
     let s = n.add_state();
     let loop_state = n.add_state();
     let a = n.add_state(.accepting = true);
@@ -45,7 +45,7 @@ test equivalent_automata {
 }
 
 test merged_ranges_and_unicode_columns {
-    var set = CharSet<>.new();
+    var set = CharSet.new();
     set.add_range('d', 'h')! {
         _ => fail(),
     }
@@ -63,7 +63,7 @@ test merged_ranges_and_unicode_columns {
     }
     std.panic.assert(set.range_count() == 3usize and set.contains('g') and not set.contains('i'));
     std.panic.assert(set.add_range('z', 'a') matches error AutomatonErr.InvalidRange);
-    var n = Nfa<>.new();
+    var n = Nfa.new();
     let start = n.add_state();
     let end = n.add_state(.accepting = true);
     n.on_set(start, set.ref, end)! {
@@ -83,7 +83,7 @@ test merged_ranges_and_unicode_columns {
 }
 
 test epsilon_only {
-    var n = Nfa<>.new();
+    var n = Nfa.new();
     let start = n.add_state();
     var previous = start;
     for i in 0usize..100usize {

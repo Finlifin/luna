@@ -6,10 +6,10 @@
 use exprs.{Expressions, ty}
 use input.UnitInput;
 use luna_base.{DeclId, ExtraSlice, SymId, emit_diag}
-use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp, pack2, pack_sub}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, ImplFrame, RawOp, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId, HirOwnerRecord}
-use luna_pool.{RawTermTag, TermId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -32,7 +32,7 @@ fn contract_origin(b: *sigs.Binder, value: TermId) -> !ElabErr TermId {
 -- Rebase the returned field chain of a single-receiver spec on the
 -- caller's receiver. Never transfer a result from an unrelated formal.
 fn on_receiver(
-    fc: *Fcu<>,
+    fc: *Fcu,
     path: TermId,
     receiver: TermId,
     depth: u32,
@@ -66,21 +66,23 @@ fn on_receiver(
 -- A nominal value can denote one specific storage projection. Ask the
 -- same solver as target-guided AsCell conversion. Abstract declarations
 -- and opaque implementations provide no concrete path.
-fn cell_view(
+fn cell_view_roots(
     pt: *luna_fcu.PerThread<fc>,
     binder: *sigs.Binder,
     actual: TermId,
     ty: TermId,
     fuel: u32,
-) -> ?TermId where quote fc: *Fcu {
+    out: *Vec<TermId>,
+) -> bool where quote fc: *Fcu {
+    return false while fuel == 0u32;
     let input = binder.input.*;
-    let iface = ingest.builtin_trait(fc, input, "AsCell")?;
-    let name = fc.strings.lookup("as_cell")?;
+    let iface? = ingest.builtin_trait(fc, input, "AsCell") else { return false; }
+    let name? = fc.strings.lookup("as_cell") else { return false; }
     let decl = binder.decl.*;
-    var unit = unit_elab.UnitElab<>.new(decl);
+    var unit = unit_elab.UnitElab.new(decl);
     ingest.register_protocols<fc>(input, unit.ref);
     infra_contracts.bind<fc>(unit.ref, input, decl)! {
-        _ => return null,
+        _ => return false,
     }
 
     let outcome =
@@ -95,33 +97,63 @@ fn cell_view(
                 unit.ref.inf,
                 unit.ref.ptc,
             );
-    let .selected(witness) = outcome else { return null; }
+    let .selected(witness) = outcome else { return false; }
     let selected = witness.kind match {
         .frozen_impl(d) or .mounted_named_impl(d) => d,
-        _ => return null,
+        _ => return false,
     }
-    let member = binder.member(selected, name)?;
-    let file = input.for_decl(member)?;
-    if transparent_path(pt, file, member, fuel) is path? do {
+    let member? = binder.member(selected, name) else { return false; }
+    let file? = input.for_decl(member) else { return false; }
+    let member_roots = transparent_view_roots_with_fuel(pt, file, member, fuel - 1u32);
+    if not member_roots.is_empty() {
         let nominal = fc.pool.tag_of(ty) matches .nominal or .nominal_nullary;
-        return on_receiver(fc, path, actual, 0u32, .value_receiver = nominal);
+        let mark = out.len();
+        for i in 0usize..member_roots.len() {
+            let mapped? = on_receiver(
+                fc,
+                member_roots.get(i).unwrap(),
+                actual,
+                0u32,
+                .value_receiver = nominal,
+            ) else {
+                out.truncate(mark);
+                return false;
+            }
+            out.push(mapped);
+        }
+        return true;
     }
 
     -- A selector denotes only a subset of a cell. Never erase it to a
     -- raw pointer or the entire receiver. Two invocations of the same
     -- selected spec on the same value do denote the same subset.
-    return null while not (fc.pool.tag_of(ty) matches .nominal or .nominal_nullary);
-    let definition = file.owner(member)?;
-    return null while not definition.modifiers.is_spec;
-    let root = single_expression(file, definition.body?)?;
-    let op = file.hir.node(root)?;
-    let .expr(e) = op.element else { return null; }
-    return null while file.hir.expr_tag(e) != .take_view
-        or op.view?.kind != .take_ref_cell
+    return false while not (fc.pool.tag_of(ty) matches .nominal or .nominal_nullary);
+    let definition? = file.owner(member) else { return false; }
+    return false while not definition.modifiers.is_spec;
+    let body? = definition.body else { return false; }
+    let root? = single_expression(file, body) else { return false; }
+    let op? = file.hir.node(root) else { return false; }
+    let .expr(e) = op.element else { return false; }
+    let view? = op.view else { return false; }
+    return false while file.hir.expr_tag(e) != .take_view
+        or view.kind != .take_ref_cell
         or op.children.len != 2u32;
     let call =
         [member.raw_u32(), TermId.ty_memory_view.raw_u32(), 1u32, 1u32, ty.raw_u32(), actual.raw_u32()];
-    fc.pool.intern(RawTermTag.comptime_call, 0u32, call.as_slice())
+    out.push(fc.pool.intern(RawTermTag.comptime_call, 0u32, call.as_slice()));
+    true
+}
+
+fn cell_view(
+    pt: *luna_fcu.PerThread<fc>,
+    binder: *sigs.Binder,
+    actual: TermId,
+    ty: TermId,
+    fuel: u32,
+) -> ?TermId where quote fc: *Fcu {
+    var roots = Vec<TermId>.new();
+    return null while not cell_view_roots(pt, binder, actual, ty, fuel, roots.ref) or roots.len() != 1usize;
+    roots.get(0usize)
 }
 
 -- Single direct return qualifiers use the same target-guided AsCell
@@ -286,7 +318,7 @@ fn free_view_call(b: *sigs.Binder, id: HirNodeId, path: TermId) -> ?TermId {
 -- An unknown specification and a checked empty view have different
 -- meanings. Follow only closed, argument-free calls through spec
 -- declarations, stopping at the authenticated memory operation.
-fn empty_projection(fc: *Fcu<>, input: UnitInput, expression: HirNodeId) -> ?TermId {
+fn empty_projection(fc: *Fcu, input: UnitInput, expression: HirNodeId) -> ?TermId {
     var file = input;
     var id = expression;
     for _ in 0usize..128usize {
@@ -420,7 +452,7 @@ fn single_expression(input: UnitInput, body: HirNodeId) -> ?HirNodeId {
 -- A variadic MemoryView parameter is the union of its actual views.
 -- Recognize an identity wrapper only by its checked formal and body,
 -- including a call to the trusted memory union intrinsic.
-fn identity_pack(fc: *Fcu<>, file: UnitInput, decl: DeclId) -> ?SymId {
+fn identity_pack(fc: *Fcu, file: UnitInput, decl: DeclId) -> ?SymId {
     let owner = file.owner(decl)?;
     return null while not owner.modifiers.is_spec;
     let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
@@ -450,7 +482,7 @@ fn identity_pack(fc: *Fcu<>, file: UnitInput, decl: DeclId) -> ?SymId {
     null
 }
 
-fn is_pack_call(fc: *Fcu<>, input: UnitInput, id: HirNodeId) -> bool {
+fn is_pack_call(fc: *Fcu, input: UnitInput, id: HirNodeId) -> bool {
     let h = input.hir;
     let row = h.node(id).unwrap();
     let .expr(e) = row.element else { return false; }
@@ -520,7 +552,7 @@ fn inherited_view(
     let (_, ordinal, sort) = pool.bound_parts(actual);
     return null while ordinal != 0u32 or sort != 2u32;
 
-    var unit = unit_elab.UnitElab<>.new(parent);
+    var unit = unit_elab.UnitElab.new(parent);
     ingest.register_protocols<fc>(input, unit.ref);
     infra_contracts.bind<fc>(unit.ref, input, parent)! {
         _ => return null,
@@ -550,7 +582,7 @@ fn inherited_view(
 pub fn view_decision(
     pt: *luna_fcu.PerThread<fc>,
     input: UnitInput,
-    unit: *unit_elab.UnitElab<>,
+    unit: *unit_elab.UnitElab,
 ) -> ?ExprId where quote fc: *Fcu {
     let decl = unit.owner.*;
     let owner = input.owner(decl)?;
@@ -559,10 +591,19 @@ pub fn view_decision(
     let .expr(e)? = input.hir.element(root) else { return null; }
     let kind = input.hir.expr_tag(e)?;
 
-    -- A direct call can resolve to a concrete implementation only when
-    -- checked. Run it through the same typed view analysis as a block
-    -- containing that call. Opaque calls still produce no certificate.
-    return null while not (kind matches .match_expr or .inline_control or .block_expr or .call);
+    -- A direct call or AsCell-adapted receiver can resolve to a concrete
+    -- implementation only when checked. Run it through the same typed view
+    -- analysis as a block containing that call. Opaque calls still produce
+    -- no certificate.
+    return null while not (kind
+        matches .match_expr
+        or .inline_control
+        or .block_expr
+        or .call
+        or .self_value
+        or .resolved_param
+        or .projection
+        or .deref);
     let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
     return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
 
@@ -594,7 +635,17 @@ pub fn transparent_view_roots(
     input: UnitInput,
     decl: DeclId,
 ) -> Vec<TermId> where quote fc: *Fcu {
+    transparent_view_roots_with_fuel(pt, input, decl, 16u32)
+}
+
+fn transparent_view_roots_with_fuel(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+    fuel: u32,
+) -> Vec<TermId> where quote fc: *Fcu {
     var roots = Vec<TermId>.new();
+    return roots while fuel == 0u32;
     let owner? = input.owner(decl) else { return roots; }
     let body? = owner.body else { return roots; }
     let root? = single_expression(input, body) else { return roots; }
@@ -612,13 +663,85 @@ pub fn transparent_view_roots(
         }
 
         -- A partial union cannot serve as the caller's full footprint.
-        let path? = transparent_path(pt, input, decl, 16u32, .operand = id) else {
-            return Vec<TermId>.new();
-        }
-
-        roots.push(path);
+        return Vec<TermId>.new() while not transparent_paths(pt, input, decl, fuel, id, roots.ref);
     }
     roots
+}
+
+fn transparent_paths(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+    fuel: u32,
+    operand: HirNodeId,
+    out: *Vec<TermId>,
+) -> bool where quote fc: *Fcu {
+    return false while fuel == 0u32;
+    let owner? = input.owner(decl) else { return false; }
+    return false while not owner.modifiers.is_spec;
+    let sig_saved? = fc.decls.signature(decl) else { return false; }
+    let sig? = sigs.function_core(fc, sig_saved.term()) else { return false; }
+    return false while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
+    var binder = sigs.Binder.open(fc, input, decl)! {
+        _ => return false,
+    }
+    let h = input.hir;
+    var id = operand;
+    var cell = false;
+    for _ in 0usize..128usize {
+        let row? = h.node(id) else { return false; }
+        let .expr(e) = row.element else { return false; }
+        let tag? = h.expr_tag(e) else { return false; }
+        tag match {
+            .block_expr or .return_expr => {},
+            .take_view => {
+                let view? = row.view else { return false; }
+                if not cell and view.kind == .take_reach {
+                    let reached = binder.ref.reach(id)! {
+                        _ => return false,
+                    }
+                    out.push(reached);
+                    return true;
+                }
+                return false while cell or view.kind != .take_ref_cell;
+                cell = true;
+            },
+            .match_expr if not cell => {
+                let opt? = optional_view(binder.ref, id) else { return false; }
+                out.push(opt);
+                return true;
+            },
+            .call => {
+                let fwd? = forwarded_view(pt, input, owner, binder.ref, id, cell, fuel - 1u32) else {
+                    return false;
+                }
+                out.push(fwd);
+                return true;
+            },
+            .self_value or .resolved_param or .projection or .deref => {
+                let (path, ty) = binder.reach_path(id, 0u32)! {
+                    _ => return false,
+                }
+                let pointer = fc.pool.tag_of(ty) == RawTermTag.pointer;
+                if pointer and (cell or input.builtin_root.is_none()) {
+                    out.push(path);
+                    return true;
+                }
+                return false while cell;
+                if ty == TermId.ty_memory_view {
+                    out.push(path);
+                    return true;
+                }
+                return cell_view_roots(pt, binder.ref, path, ty, fuel - 1u32, out);
+            },
+            _ => return false,
+        }
+
+        return false while row.children.len != 1u32;
+        let next? = h.child(id, 0usize) else { return false; }
+        id = next;
+    }
+    false
 }
 
 fn transparent_path(
@@ -628,55 +751,12 @@ fn transparent_path(
     fuel: u32,
     .operand: ?HirNodeId = null,
 ) -> ?TermId where quote fc: *Fcu {
-    return null while fuel == 0u32;
     let owner = input.owner(decl)?;
-    return null while not owner.modifiers.is_spec;
-    let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
-    return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
-    var binder = sigs.Binder.open(fc, input, decl)! {
-        _ => return null,
-    }
-    let h = input.hir;
-    var id = operand.unwrap_or(owner.body?);
-    var cell = false;
-    for _ in 0usize..128usize {
-        let row = h.node(id)?;
-        let .expr(e) = row.element else { return null; }
-        h.expr_tag(e)? match {
-            .block_expr or .return_expr => {},
-            .take_view => {
-                if not cell and row.view?.kind == .take_reach {
-                    -- Preserve field and dereference steps in the selected
-                    -- result bound, just as for carried_view(value).
-                    return binder.ref.reach(id)! {
-                        _ => return null,
-                    }
-                }
-                return null while cell or row.view?.kind != .take_ref_cell;
-                cell = true;
-            },
-            .match_expr if not cell => return optional_view(binder.ref, id),
-            .call => return forwarded_view(pt, input, owner, binder.ref, id, cell, fuel - 1u32),
-            .self_value or .resolved_param or .projection or .deref => {
-                let (path, ty) = binder.reach_path(id, 0u32)! {
-                    _ => return null,
-                }
-
-                -- Explicit refcell selects its target. An implicit
-                -- conversion, even on a pointer, can select a field.
-                let pointer = fc.pool.tag_of(ty) == RawTermTag.pointer;
-                return path while pointer and (cell or input.builtin_root.is_none());
-                return null while cell;
-                return path while ty == TermId.ty_memory_view;
-                return cell_view(pt, binder.ref, path, ty, fuel - 1u32);
-            },
-            _ => return null,
-        }
-
-        return null while row.children.len != 1u32;
-        id = h.child(id, 0usize)?;
-    }
-    null
+    let target = operand.unwrap_or(owner.body?);
+    var roots = Vec<TermId>.new();
+    return null while not transparent_paths(pt, input, decl, fuel, target, roots.ref)
+        or roots.len() != 1usize;
+    roots.get(0usize)
 }
 
 struct Invocation {
@@ -689,7 +769,7 @@ struct Invocation {
 
 derive Clone, Copy for Invocation;
 
-fn invocation(body: *BodyIr<>, id: ExprId) -> ?Invocation {
+fn invocation(body: *BodyIr, id: ExprId) -> ?Invocation {
     let call = BodyExprView<.body = body> { id: id }
     let (target, args, indexed) = call match {
         .call_witness(w) => {
@@ -711,7 +791,7 @@ fn invocation(body: *BodyIr<>, id: ExprId) -> ?Invocation {
     Invocation { target: target, func: decl, args: args, indexed: indexed }
 }
 
-fn argument(body: *BodyIr<>, call: Invocation, slot: usize) -> ?ExprId {
+fn argument(body: *BodyIr, call: Invocation, slot: usize) -> ?ExprId {
     let words = body.extra_slice();
     let args = call.args;
     if not call.indexed {
@@ -734,6 +814,7 @@ enum Step {
     address,
     text,
     cell,
+    value_cell,
 }
 
 derive Clone, Copy for Step;
@@ -757,7 +838,7 @@ struct Path {
 
 -- Collect from result to input. A wrapper may forward any one of its
 -- parameters. Branches and computations require the full spec evaluator.
-fn trace(fc: *Fcu<>, file: UnitInput, owner: HirOwnerRecord, id: HirNodeId, path: *Path) -> ?usize {
+fn trace(fc: *Fcu, file: UnitInput, owner: HirOwnerRecord, id: HirNodeId, path: *Path) -> ?usize {
     return null while path.fuel.* == 0u32;
     path.fuel.* -= 1u32;
     let h = file.hir;
@@ -771,8 +852,13 @@ fn trace(fc: *Fcu<>, file: UnitInput, owner: HirOwnerRecord, id: HirNodeId, path
         .projection => path.steps.push(.field(n.name?, file.relocate(owner.decl_id)?, id)),
         .deref => path.steps.push(.deref),
         .take_view => {
-            return null while n.view?.kind != .take_ref_cell;
-            path.steps.push(.cell);
+            if n.view?.kind == .take_ref_cell {
+                path.steps.push(.cell);
+            } else if n.view?.kind == .take_cell {
+                path.steps.push(.value_cell);
+            } else {
+                return null;
+            }
         },
 
         .call => {
@@ -851,7 +937,8 @@ fn forward(
 }
 
 -- A trait's formal still owns the original local and its source location.
--- Reuse that expression, substituting only this application's rigid Self.
+-- Reuse that expression, substituting this application's rigid Self and
+-- instantiated trait arguments under any method-level binder frame.
 fn projected_argument(
     state: *Expressions<fc, OwnerPhase>,
     call: Invocation,
@@ -865,11 +952,30 @@ fn projected_argument(
     let file = state.input.*.for_decl(selected).ok_or(ElabErr.InvalidDeclaration)!;
     var scope = sigs.Binder.open(fc, file, selected)!;
     let subject = ty(scope.ref.subject()!);
+    var trait_args = Vec<TypeRef>.new();
+    if fc.impl_index.unique_row(selected) is row? do {
+        let entry = fc.impl_index.entry(row).ok_or(ElabErr.InvalidDeclaration)!;
+        for i in entry.args.start_usize()..entry.args.end_usize() {
+            let arg = fc.impl_index.term(i).ok_or(ElabErr.InvalidDeclaration)!;
+            trait_args.push(ty(arg));
+        }
+    } else if scope.ref.expression(scope.owner.node, 0usize) is edge? do {
+        var raw = Vec<TermId>.new();
+        let _ = infra_impls.trait_head(scope.ref, edge, raw.ref, .subject = subject.core)!;
+        for i in 0usize..raw.len() {
+            trait_args.push(ty(raw[i].*));
+        }
+    }
+    var depth = 0u32;
+    if state.input.*.for_decl(unit.owner.*) is owner_file? do {
+        var method_scope = sigs.Binder.open(fc, owner_file, unit.owner.*)!;
+        depth = method_scope.ref.has_method_frame().select(1u32, 0u32);
+    }
     let initial = state.value_type(original);
     let concrete =
         fc
             .pool
-            .try_instantiate(initial, Slice<luna_pool.TypeRef>.empty(), .receiver = (iface, subject))
+            .try_instantiate(initial, trait_args.as_slice(), .receiver = (iface, subject), .under = depth)
             .unwrap();
     return original while initial == concrete;
     unit.body.block(Slice<ExprId>.empty(), original, concrete, .span = n.span)! {
@@ -899,21 +1005,24 @@ fn actual(
 fn applied_spec(
     state: *Expressions<fc, OwnerPhase>,
     resolved: Invocation,
-) -> !ElabErr Invocation where quote fc: *Fcu, OwnerPhase: Type {
-    let instance? = state.unit.*.spec_instance.* else { return resolved; }
+) -> !ElabErr Tuple<Invocation, bool> where quote fc: *Fcu, OwnerPhase: Type {
+    let instance? = state.unit.*.spec_instance.* else { return (resolved, false); }
     let (iface, implementation) = instance;
     let body = state.unit.*.body.body;
     let target = BodyExprView<.body = body> { id: resolved.target }
     let .call(.method { iface: protocol, subject, interface_arguments, ... }) = target else {
-        return resolved;
+        return (resolved, false);
     }
-    return resolved while protocol != iface
+    return (
+        resolved,
+        false,
+    ) while protocol != iface
         or subject.has_runtime_env()
         or fc.pool.tag_of(subject.core) != RawTermTag.rigid_type
         or fc.pool.data_of(subject.core) != iface.raw_u32();
     let source = state.input.*.for_decl(resolved.func).ok_or(ElabErr.InvalidDeclaration)!;
     let required = source.owner(resolved.func).ok_or(ElabErr.InvalidDeclaration)!;
-    return resolved while not required.modifiers.is_spec;
+    return (resolved, false) while not required.modifiers.is_spec;
     let caller = state.unit.*.owner.*;
     var binder =
         sigs.Binder.open(fc, state.input.*.for_decl(caller).ok_or(ElabErr.InvalidDeclaration)!, caller)!;
@@ -921,14 +1030,23 @@ fn applied_spec(
     scope.frames = binder.ref.outer_frames();
     let application = scope.ref.nominal(iface)!;
     let count = fc.pool.extra_slice(application).len_usize().saturating_sub(2usize);
-    return resolved while interface_arguments.len_usize() != 2usize * count;
+    return (resolved, false) while interface_arguments.len_usize() != 2usize * count;
     for i in 0usize..count {
         let at = interface_arguments.start_usize() + i * 2usize;
-        return resolved while fc.pool.extra_word(application, i + 2usize) != body.extra_slice()[at].*
+        return (
+            resolved,
+            false,
+        ) while fc.pool.extra_word(application, i + 2usize) != body.extra_slice()[at].*
             or body.extra_slice()[at + 1usize].* != luna_pool.RuntimeEnvId.empty.raw_u32();
     }
 
-    let selected? = binder.ref.member(implementation, required.name) else { return resolved; }
+    let selected? = binder.ref.member(implementation, required.name) else {
+        if required.body.is_some() {
+            state.unit.*.used_spec_override.* = true;
+            return (resolved, true);
+        }
+        return (resolved, false);
+    }
     let file = state.input.*.for_decl(selected).ok_or(ElabErr.InvalidDeclaration)!;
     let supplied = file.owner(selected).ok_or(ElabErr.InvalidDeclaration)!;
     return error ElabErr.InvalidDeclaration while not supplied.modifiers.is_spec or supplied.body.is_none();
@@ -936,7 +1054,32 @@ fn applied_spec(
     call.func = selected;
     call.implementation = implementation;
     state.unit.*.used_spec_override.* = true;
-    call
+    (call, true)
+}
+
+-- Parameterized impl methods read their enclosing type and comptime
+-- arguments from `unit.subst` via `impl_frame`. Inherited trait defaults
+-- belong to the trait declaration itself and do not use the impl frame.
+fn witness_impl_frame(fc: *Fcu, file: UnitInput, func: DeclId, impl_decl: DeclId) -> !ElabErr ?ImplFrame {
+    var binder = sigs.Binder.open(fc, file, func)!;
+    let parent? = binder.ref.parent() else { return null; }
+    return null while parent != impl_decl;
+    let outer? = file.owner(parent) else { return null; }
+    return null while not (outer.item_tag matches .impl_def or .impl_trait_def);
+    let hir = file.hir;
+    var frame = ImplFrame { ordinary: 0u32, quotes: 0u32, nested: binder.ref.has_method_frame() }
+    let count = hir.node(outer.node).unwrap().children.len_usize();
+    for i in 0usize..count {
+        let n = hir.node(hir.child(outer.node, i).unwrap()).unwrap();
+        continue while not (n.element matches .clause(.clause_parameter));
+        if infra_binders.has(n.flags, 1u16) {
+            frame.quotes += 1u32;
+        } else {
+            frame.ordinary += 1u32;
+        }
+    }
+    return null while frame.prefix() == 0usize;
+    frame
 }
 
 -- The invocation already identifies the selected member, including an
@@ -945,23 +1088,58 @@ fn effect_result(
     state: *Expressions<fc, OwnerPhase>,
     value: ExprId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    let resolved? = invocation(state.unit.*.body.body, value) else { return value; }
-    let call = applied_spec(state, resolved)!;
+    let body = state.unit.*.body.body;
+    let resolved? = invocation(body, value) else { return value; }
+    let (call, bound_to_instance) = applied_spec(state, resolved)!;
     let file? = state.input.*.for_decl(call.func) else { return value; }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
     let root? = owner.body else { return value; }
-    expand(state, file, call, root, value)
+    var impl_frame: ?ImplFrame = null;
+    var impl_args = Vec<TypeRef>.new();
+    if not bound_to_instance {
+        let site = BodyExprView<.body = body> { id: value }
+        if site is .call_witness(w) do {
+            let witness = body.witness_of(w.witness).ok_or(ElabErr.InvalidCall)!;
+            if
+                (witness.kind matches .caller_assumption(_))
+                    and not luna_pool
+                        .closed_identity(fc.pool, witness.subject.core, .env = witness.subject.env)
+            {
+                return value;
+            }
+            let impl_decl: ?DeclId = witness.kind match {
+                .frozen_impl(d) or .mounted_named_impl(d) => d,
+                _ => null,
+            }
+            if impl_decl is target? do {
+                if witness_impl_frame(fc, file, call.func, target)! is frame? do {
+                    -- `Binder.formal_term` projects pure cores only; keep
+                    -- runtime-env-carrying or method-generic witness calls unexpanded.
+                    return value while frame.nested
+                        or frame.quotes != 0u32
+                        or witness.subject.has_runtime_env();
+                    impl_args = expr_methods.type_arguments(body, witness.impl_subst)!;
+                    return value while impl_args.len() < frame.prefix();
+                    for i in 0usize..frame.prefix() {
+                        return value while impl_args.get(i).unwrap().has_runtime_env();
+                    }
+                    impl_frame = frame;
+                }
+            }
+        }
+    }
+    expand(state, file, call, root, value, .impl_frame = impl_frame, .impl_args = impl_args.as_slice())
 }
 
-fn scalar_observation(pool: *luna_pool.SemanticPool<>, kind: TermId) -> bool {
+fn scalar_observation(pool: *luna_pool.SemanticPool, kind: TermId) -> bool {
     (kind matches .ty_usize or .ty_isize or .ty_bool) or pool.integer_shape(kind).is_some()
 }
 
 -- A scalar method is identified by its declaration and receiver only
 -- if there are no further inputs. In particular, an omitted implicit
 -- argument or a method-specific quote is still part of call identity.
-fn receiver_spec(fc: *Fcu<>, file: UnitInput, owner: HirOwnerRecord) -> bool {
+fn receiver_spec(fc: *Fcu, file: UnitInput, owner: HirOwnerRecord) -> bool {
     let local? = owner.lexical_parent else { return false; }
     let enclosing? = file.relocate(local) else { return false; }
     let parent? = file.owner(enclosing) else { return false; }
@@ -982,7 +1160,7 @@ fn receiver_spec(fc: *Fcu<>, file: UnitInput, owner: HirOwnerRecord) -> bool {
 -- Restrict conditional expansion to the original implementation
 -- binder. Reusing a slot from another generic implementation would
 -- give layout queries an unrelated argument of the same ordinal.
-fn order_choice(fc: *Fcu<>, file: UnitInput, branch: HirNodeId) -> bool {
+fn order_choice(fc: *Fcu, file: UnitInput, branch: HirNodeId) -> bool {
     let h = file.hir;
     let node? = h.node(branch) else { return false; }
     return false while node.children.len != 3u32;
@@ -1002,7 +1180,7 @@ fn order_choice(fc: *Fcu<>, file: UnitInput, branch: HirNodeId) -> bool {
     op == ">" or op == "<" or op == ">=" or op == "<="
 }
 
-fn conditional_body(fc: *Fcu<>, file: UnitInput, root: HirNodeId) -> bool {
+fn conditional_body(fc: *Fcu, file: UnitInput, root: HirNodeId) -> bool {
     let h = file.hir;
     let node? = h.node(root) else { return false; }
     let .expr(e) = node.element else { return false; }
@@ -1083,16 +1261,35 @@ fn expand(
     call: Invocation,
     root: HirNodeId,
     original: ExprId,
+    .impl_frame: ?ImplFrame = null,
+    .impl_args: Slice<TypeRef> = Slice<TypeRef>.empty(),
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let implementation? = call.implementation else {
-        return expand_body(state, file, call, root, original);
+        return expand_body(
+            state,
+            file,
+            call,
+            root,
+            original,
+            .impl_frame = impl_frame,
+            .impl_args = impl_args,
+        );
     }
     let unit = state.unit.*;
     let overlay = unit.overlay.checkpoint();
     let mark = unit.ptc.checkpoint();
     let bound = infra_contracts.bind<fc>(unit, file, implementation);
     let checked = bound match {
-        _! => expand_body(state, file, call, root, original),
+        _! =>
+            expand_body(
+                state,
+                file,
+                call,
+                root,
+                original,
+                .impl_frame = impl_frame,
+                .impl_args = impl_args,
+            ),
         error err => error err,
     }
     unit.ptc.rollback(mark);
@@ -1108,6 +1305,8 @@ fn expand_body(
     call: Invocation,
     root: HirNodeId,
     original: ExprId,
+    .impl_frame: ?ImplFrame = null,
+    .impl_args: Slice<TypeRef> = Slice<TypeRef>.empty(),
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let kind = state.value_type(original).core;
     let scalar = scalar_observation(fc.pool, kind);
@@ -1124,7 +1323,13 @@ fn expand_body(
         }
         break while scalar and (tag matches .deref or .call or .if_expr or .block_expr);
         if kind == TermId.ty_memory_effect {
-            return original while not (tag matches .call or .binary or .resolved_param);
+            return original while not (tag
+                matches .call
+                or .binary
+                or .resolved_param
+                or .match_expr
+                or .inline_control
+                or .block_expr);
             break;
         }
         return original while not ((tag == .take_view and row.children.len == 2u32)
@@ -1133,11 +1338,27 @@ fn expand_body(
         break;
     }
     return error ElabErr.BudgetExhausted while state.spec_depth.* >= 64u32;
+    let checkpoint = state.unit.*.body.checkpoint();
+    let before = state.unit.*.body.body.expr_count();
     let previous = state.input.*;
     let bound = state.spec_call.*;
     let site = state.site.*;
     let mark = state.scope_start.*;
     let slots = state.unit.*.slots.len();
+    let unit = state.unit.*;
+    let prev_owner = unit.owner.*;
+    let prev_frame = unit.body.body.impl_frame.*;
+    let prev_instance = unit.spec_instance.*;
+    var prev_subst = Vec<TypeRef>.new();
+    let bind_impl = impl_frame.is_some();
+    if bind_impl {
+        prev_subst.extend_from_slice(unit.subst.as_slice());
+        unit.owner.* = call.func;
+        unit.body.body.impl_frame.* = impl_frame;
+        unit.spec_instance.* = null;
+        unit.subst.clear();
+        unit.subst.extend_from_slice(impl_args);
+    }
     state.input.* = file;
     state.input.default_owner.* = call.func;
     state.scope_start.* = slots;
@@ -1154,6 +1375,24 @@ fn expand_body(
     state.unit.*.slots.truncate(slots);
     state.input.* = previous;
     state.site.* = site;
+    if bind_impl {
+        unit.owner.* = prev_owner;
+        unit.body.body.impl_frame.* = prev_frame;
+        unit.spec_instance.* = prev_instance;
+        unit.subst.clear();
+        unit.subst.extend_from_slice(prev_subst.as_slice());
+    }
+    if kind == TermId.ty_memory_effect {
+        if result is _! do {
+            let ops = state.unit.*.body.body.ops_slice();
+            for i in before..ops.len() {
+                if ops[i].* == RawOp.inline_control {
+                    state.unit.*.body.rollback(checkpoint);
+                    return original;
+                }
+            }
+        }
+    }
     result
 }
 
@@ -1163,7 +1402,7 @@ fn referent(
     value: ExprId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let resolved? = invocation(state.unit.*.body.body, value) else { return value; }
-    let call = applied_spec(state, resolved)!;
+    let (call, _) = applied_spec(state, resolved)!;
     let file? = state.input.*.for_decl(call.func) else { return value; }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
@@ -1275,12 +1514,44 @@ fn referent(
                             ty(TermId.ty_memory_view),
                         );
             },
+            .value_cell => {
+                let body = state.unit.*.body.body;
+                let expr = BodyExprView<.body = body> { id: result }
+                if body.op_of(result) == RawOp.ptr_field or body.op_of(result) == RawOp.ptr_anon_field {
+                    result =
+                        state
+                            .emit(
+                                n,
+                                RawOp.mem_ref_cell_view,
+                                pack2(result.raw_u32(), u32.MAX),
+                                ty(TermId.ty_memory_view),
+                            );
+                } else if expr is .memory(.unary { op: .read_ptr, value: ptr }) do {
+                    result =
+                        state
+                            .emit(
+                                n,
+                                RawOp.mem_ref_cell_view,
+                                pack2(ptr.raw_u32(), u32.MAX),
+                                ty(TermId.ty_memory_view),
+                            );
+                } else {
+                    result =
+                        state
+                            .emit(
+                                n,
+                                RawOp.mem_spec_unary,
+                                pack_sub(0u8, result.raw_u32()),
+                                ty(TermId.ty_memory_view),
+                            );
+                }
+            },
         }
     }
 
     -- A transparent return has the same implicit AsCell conversion as
     -- the checked body. Resolve it on the substituted actual exactly once.
-    return result while state.value_type(result) == output;
+    return result while state.value_operand(state.value_type(result)) == state.value_operand(output);
     return error ElabErr.TypeMismatch while output.core != TermId.ty_memory_view;
     return error ElabErr.BudgetExhausted while state.spec_depth.* >= 64u32;
     state.spec_depth.* += 1u32;
@@ -1321,7 +1592,7 @@ test transparent_spec_results_apply_the_declared_view_conversion {
     std.panic.assert_eq(code, 0u16);
 }
 
-fn assert_selected_cell(body: *BodyIr<>, id: ExprId) {
+fn assert_selected_cell(body: *BodyIr, id: ExprId) {
     let cell = BodyExprView<.body = body> { id: id }
     let .spec_op(.cell { target, ... }) = cell else { std.panic.panic("missing cell projection"); }
     let field = BodyExprView<.body = body> { id: target }
@@ -1409,7 +1680,7 @@ test recursive_view_forwarding_leaves_the_original_call_opaque {
 }
 
 test generic_method_contract_uses_the_impl_quote_slot {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
         "static g: u8 = 0u8; struct Owner where T, quote .state: lift *u8 = g.ref {} "
         "impl Owner<T, .state = p> where T, quote p: lift *u8 { "
@@ -1493,7 +1764,7 @@ test transparent_effect_helper_keeps_its_argument_and_join {
 }
 
 test published_spec_union_preserves_all_and_only_forwarded_inputs {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
         "pub const combine = .mem_union_view'builtin; "
         "spec fn bundle(...xs:MemoryView) -> MemoryView { combine(xs) } "
@@ -1503,6 +1774,7 @@ test published_spec_union_preserves_all_and_only_forwarded_inputs {
     let file = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
     infra_tests.register(input, pt.ref);
     let both = infra_tests.find(fc.ref, input, "both");
@@ -1517,7 +1789,7 @@ test published_spec_union_preserves_all_and_only_forwarded_inputs {
 }
 
 test nominal_view_uses_the_selected_cell_projection {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
         "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "pub struct Pair { left:*u8, right:*u8, } "
@@ -1528,6 +1800,7 @@ test nominal_view_uses_the_selected_cell_projection {
     let file = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     do {
         var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
         infra_tests.register(input, declarations.ref);
@@ -1567,7 +1840,7 @@ test effect_conjunction_in_an_independent_spec_body_is_not_boolean {
 }
 
 test direct_and_inherited_nominal_selectors_keep_the_same_cell_recipe {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
         "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "pub struct Window where T { base:*T, len:usize, } "
@@ -1578,6 +1851,7 @@ test direct_and_inherited_nominal_selectors_keep_the_same_cell_recipe {
     let file = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     do {
         var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
         infra_tests.register(input, declarations.ref);
@@ -1599,7 +1873,7 @@ test direct_and_inherited_nominal_selectors_keep_the_same_cell_recipe {
 }
 
 test only_a_trusted_closed_empty_view_chain_proves_no_inputs {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
         "pub const nothing = .mem_empty_view'builtin; "
         "spec fn wrapped() -> MemoryView { nothing() } "
@@ -1609,6 +1883,7 @@ test only_a_trusted_closed_empty_view_chain_proves_no_inputs {
     let file = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
     infra_tests.register(input, pt.ref);
     let known = infra_tests.find(fc.ref, input, "known");
@@ -1622,7 +1897,7 @@ test only_a_trusted_closed_empty_view_chain_proves_no_inputs {
 }
 
 test optional_projection_requires_a_borrowed_payload_and_empty_alternative {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
         "pub const nothing = .mem_empty_view'builtin; "
         "spec fn empty() -> MemoryView { nothing() } "
@@ -1639,6 +1914,7 @@ test optional_projection_requires_a_borrowed_payload_and_empty_alternative {
     let file = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
     infra_tests.register(input, pt.ref);
     let present = infra_tests.find(fc.ref, input, "present");
@@ -1682,4 +1958,625 @@ test forwarded_abstract_cells_keep_the_callers_witness {
     let view = BodyExprView<.body = body.ref> { id: cell }
     let .call_witness(call) = view else { std.panic.panic("missing witness"); }
     std.panic.assert(body.witness_of(call.witness).unwrap().kind matches .caller_assumption(_));
+}
+
+test cell_spec_views_expand_and_trait_default_outcomes_substitute_trait_params {
+    var code = 0u16;
+    let cell_source =
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub spec fn write(...views:MemoryView) -> MemoryEffect; "
+        "struct Boxed { inner: u32, } "
+        "impl Boxed { "
+        "    spec fn state_view(*self) -> MemoryView = self.inner'cell; "
+        "    fn bump(*self) where outcomes write(self.state_view()) { self.inner.* = self.inner.* + 1u32; } "
+        "}";
+    let body = expr_tests.program(cell_source, code.ref, .builtin_protocols = true, .nested_owner = true)! {
+        err => std.panic.panic("cell_source failed {} {}", code, err'tag_name),
+    }
+    if not expr_tests.contains(body.ref, RawOp.mem_ref_cell_view) {
+        std.panic.panic("cell_source missing mem_ref_cell_view");
+    }
+
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let eq_source =
+        "pub const nothing = .mem_empty_view'builtin; "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub spec fn empty() -> MemoryEffect; "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect = read(self'refcell, other'refcell); "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "impl Eq for ?T where T: Type, requires T :- Eq { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        read(self'refcell) and read(other'refcell) and self match { "
+        "            lhs? => other match { "
+        "                rhs? => T.as(Eq).eq_effect(lhs, rhs), "
+        "                null => empty(), "
+        "            }, "
+        "            null => empty(), "
+        "        } "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "}";
+    let file = expr_tests.frontend(eq_source, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let impl_decl = fc.ref.impl_index.entry(0usize).unwrap().impl_decl;
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+    var unit = unit_elab.UnitElab.new(eq_method);
+    unit.spec_instance = (iface, impl_decl);
+    let checked = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+        emit_diag(d) => std.panic.panic("eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    checked! {
+        err => std.panic.panic("eq contract err {}", err'tag_name),
+    }
+    if not unit.used_spec_override {
+        std.panic.panic("eq contract did not set used_spec_override");
+    }
+}
+
+test unoverridden_default_spec_fn_marks_used_spec_override_and_expands {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect = read(self'refcell, other'refcell); "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "struct Pair { a: u32, } "
+        "impl Eq for Pair { "
+        "    fn eq(*self, other: *Self) -> bool { self.a.* == other.a.* } "
+        "}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let impl_decl = fc.ref.impl_index.entry(0usize).unwrap().impl_decl;
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+    var unit = unit_elab.UnitElab.new(eq_method);
+    unit.spec_instance = (iface, impl_decl);
+    let checked = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+        emit_diag(
+            d,
+        ) => std.panic.panic("default eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    checked.unwrap();
+    std.panic.assert(unit.used_spec_override);
+    std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_ref_cell_view));
+}
+
+test inline_control_and_block_eq_effect_expands_and_preserves_deferred_inline_loops {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub spec fn none() -> MemoryEffect; "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "enum Flag { off, on, } "
+        "impl Eq for Flag { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        inline if true { "
+        "            var acc: MemoryEffect = none(); "
+        "            acc = acc and read(self'refcell, other'refcell); "
+        "            acc "
+        "        } else { none() } "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { self.* == other.* } "
+        "} "
+        "struct Open where N: usize {} "
+        "impl Eq for Open<N> where N: usize { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        var acc: MemoryEffect = none(); "
+        "        inline for _ in 0usize..N { acc = acc and read(self'refcell); } "
+        "        acc "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+
+    let concrete_impl = fc.ref.impl_index.entry(0usize).unwrap().impl_decl;
+    var concrete_unit = unit_elab.UnitElab.new(eq_method);
+    concrete_unit.spec_instance = (iface, concrete_impl);
+    let concrete = exprs.elaborate_contract(pt.ref, input, concrete_unit.ref)# {
+        emit_diag(
+            d,
+        ) => std.panic.panic("concrete eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    concrete.unwrap();
+    std.panic.assert(concrete_unit.used_spec_override);
+    std.panic.assert(expr_tests.contains(concrete_unit.ref.body.body, RawOp.mem_ref_cell_view));
+    std.panic.assert(not expr_tests.contains(concrete_unit.ref.body.body, RawOp.inline_control));
+
+    let open_impl = fc.ref.impl_index.entry(1usize).unwrap().impl_decl;
+    var open_unit = unit_elab.UnitElab.new(eq_method);
+    open_unit.spec_instance = (iface, open_impl);
+    let open = exprs.elaborate_contract(pt.ref, input, open_unit.ref)# {
+        emit_diag(d) => std.panic.panic("open eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    open.unwrap();
+    std.panic.assert(open_unit.used_spec_override);
+    std.panic.assert(not expr_tests.contains(open_unit.ref.body.body, RawOp.inline_control));
+}
+
+test expanded_spec_eq_effect_resolves_const_type_locals_and_rolls_back_open_inline_for {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub spec fn none() -> MemoryEffect; "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub pure comptime fn Pick(i: usize) -> Type { u32 } "
+        "pub spec fn ptr_of(comptime i: usize) -> *Pick(i); "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "impl Eq for u32 { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { read(self'refcell, other'refcell) } "
+        "    fn eq(*self, other: *Self) -> bool { self.* == other.* } "
+        "} "
+        "enum Flag { off, on, } "
+        "impl Eq for Flag { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        inline if false { "
+        "            var acc: MemoryEffect = none(); "
+        "            inline for i in 0usize..1usize { "
+        "                const Elem: Type = Pick(i); "
+        "                acc = acc and Elem.as(Eq).eq_effect(ptr_of(i), ptr_of(i)); "
+        "            } "
+        "            acc "
+        "        } else { "
+        "            var acc: MemoryEffect = read(self'refcell) and read(other'refcell); "
+        "            acc "
+        "        } "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { self.* == other.* } "
+        "} "
+        "struct Open where N: usize {} "
+        "impl Eq for Open<N> where N: usize { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        var acc: MemoryEffect = read(self'refcell) and read(other'refcell); "
+        "        inline for i in 0usize..N { "
+        "            const Elem: Type = Pick(i); "
+        "            acc = acc and Elem.as(Eq).eq_effect(ptr_of(i), ptr_of(i)); "
+        "        } "
+        "        acc "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+
+    -- Flag's eq_effect expands its taken enum branch while observe_type checks
+    -- the untaken branch containing `const Elem: Type = Pick(i); Elem.as(Eq)...`.
+    let flag_impl = fc.ref.impl_index.entry(1usize).unwrap().impl_decl;
+    var flag_unit = unit_elab.UnitElab.new(eq_method);
+    flag_unit.spec_instance = (iface, flag_impl);
+    let flag_res = exprs.elaborate_contract(pt.ref, input, flag_unit.ref)# {
+        emit_diag(d) => std.panic.panic("flag eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    flag_res.unwrap();
+    std.panic.assert(flag_unit.used_spec_override);
+    std.panic.assert(expr_tests.contains(flag_unit.ref.body.body, RawOp.mem_ref_cell_view));
+    std.panic.assert(not expr_tests.contains(flag_unit.ref.body.body, RawOp.inline_control));
+
+    -- Open<N>'s eq_effect checks `const Elem: Type = Pick(i); Elem.as(Eq)...`
+    -- inside a deferred `inline for` and rolls back to the opaque witness call.
+    let open_impl = fc.ref.impl_index.entry(2usize).unwrap().impl_decl;
+    var open_unit = unit_elab.UnitElab.new(eq_method);
+    open_unit.spec_instance = (iface, open_impl);
+    let open_res = exprs.elaborate_contract(pt.ref, input, open_unit.ref)# {
+        emit_diag(d) => std.panic.panic("open eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    open_res.unwrap();
+    std.panic.assert(open_unit.used_spec_override);
+    std.panic.assert(not expr_tests.contains(open_unit.ref.body.body, RawOp.inline_control));
+}
+
+test expanded_spec_clears_spec_call_for_default_comptime_arguments {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub pure comptime fn Repr(T: Type) -> Type { u32 } "
+        "impl *T where T: Type { "
+        "    pub unsafe fn cast_ptr(self, comptime Dst: Type, comptime .align: usize = Type.align_of(Dst)) "
+        "        -> &self *Dst { self.cast_ptr(Dst, .align = align) } "
+        "} "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "impl Eq for u32 { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { read(self'refcell, other'refcell) } "
+        "    fn eq(*self, other: *Self) -> bool { self.* == other.* } "
+        "} "
+        "struct Stamp { raw: u32, } "
+        "newtype Handle = u32; "
+        "impl Eq for Stamp { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        inline if Type.predicates.is_struct(Self) { "
+        "            read(self'refcell) and read(other'refcell) "
+        "        } else { "
+        "            inline if Type.predicates.is_newtype(Self) { "
+        "                const inner = Repr(Self); "
+        "                read(self'refcell) and read(other'refcell) and "
+        "                    inner.as(Eq).eq_effect(unsafe { self.cast_ptr(inner) }, unsafe { other.cast_ptr(inner) }) "
+        "            } else { "
+        "                read(self'refcell) and read(other'refcell) "
+        "            } "
+        "        } "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { self.raw.* == other.raw.* } "
+        "} "
+        "impl Eq for Handle { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        inline if Type.predicates.is_newtype(Self) { "
+        "            const inner = Repr(Self); "
+        "            read(self'refcell) and read(other'refcell) and "
+        "                inner.as(Eq).eq_effect(unsafe { self.cast_ptr(inner) }, unsafe { other.cast_ptr(inner) }) "
+        "        } else { "
+        "            read(self'refcell) and read(other'refcell) "
+        "        } "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+
+    -- Both Stamp (struct: untaken is_newtype branch observed) and Handle
+    -- (newtype: taken branch) must resolve cast_ptr's default `Type.align_of(Dst)`
+    -- against cast_ptr's parameter rather than eq_effect's active `spec_call`.
+    var checked = 0usize;
+    for idx in 0usize..fc.ref.impl_index.len() {
+        let entry = fc.ref.impl_index.entry(idx).unwrap();
+        continue while entry.inherent or entry.trait_decl != iface or entry.subject == TermId.ty_u32;
+        var unit = unit_elab.UnitElab.new(eq_method);
+        unit.spec_instance = (iface, entry.impl_decl);
+        let res = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+            emit_diag(
+                d,
+            ) =>
+                std
+                    .panic
+                    .panic("expanded spec default arg failed {} {}", d.code.number, d.message.as_str()),
+        }
+        res.unwrap();
+        std.panic.assert(unit.used_spec_override);
+        std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_ref_cell_view));
+        std.panic.assert(not expr_tests.contains(unit.ref.body.body, RawOp.inline_control));
+        checked += 1usize;
+    }
+    std.panic.assert_eq(checked, 2usize);
+}
+
+test expanded_block_eq_effect_lowers_nested_protocol_calls_without_call_simple {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "pub spec fn read(...views: MemoryView) -> MemoryEffect; "
+        "pub spec fn empty_effect() -> MemoryEffect; "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "impl Eq for u32 { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { read(self) and read(other) } "
+        "    fn eq(*self, other: *Self) -> bool { self.* == other.* } "
+        "} "
+        "enum Choice { none, one(u32) } "
+        "impl Eq for Choice { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        var acc: MemoryEffect = read(self) and read(other); "
+        "        let lopt: ?*u32 = null; "
+        "        let ropt: ?*u32 = null; "
+        "        acc = acc and (lopt match { "
+        "            lp? => ropt match { "
+        "                rp? => u32.as(Eq).eq_effect(lp, rp), "
+        "                null => empty_effect(), "
+        "            }, "
+        "            null => empty_effect(), "
+        "        }); "
+        "        acc "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+    var checked = 0usize;
+    for idx in 0usize..fc.ref.impl_index.len() {
+        let entry = fc.ref.impl_index.entry(idx).unwrap();
+        continue while entry.inherent or entry.trait_decl != iface or entry.subject == TermId.ty_u32;
+        var unit = unit_elab.UnitElab.new(eq_method);
+        unit.spec_instance = (iface, entry.impl_decl);
+        let res = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+            emit_diag(
+                d,
+            ) =>
+                std.panic.panic("expanded block eq_effect failed {} {}", d.code.number, d.message.as_str()),
+        }
+        res.unwrap();
+        std.panic.assert(unit.used_spec_override);
+        std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_effect_atomic));
+        std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_effect_join));
+        std.panic.assert(not expr_tests.contains(unit.ref.body.body, RawOp.call_simple));
+        var atomic_count = 0usize;
+        let ops = unit.ref.body.body.ops_slice();
+        for k in 0usize..ops.len() {
+            if ops[k].* == RawOp.mem_effect_atomic {
+                atomic_count += 1usize;
+            }
+        }
+        std.panic.assert_eq(atomic_count, 6usize);
+        checked += 1usize;
+    }
+    std.panic.assert_eq(checked, 1usize);
+
+    -- Negative control: `or` on `MemoryEffect` inside a block body is rejected with E2269.
+    var bad_code = 0u16;
+    let bad =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "pub spec fn read(...views: MemoryView) -> MemoryEffect; "
+        "spec fn invalid(a: *u32, b: *u32) -> MemoryEffect { var acc = read(a) or read(b); acc }";
+    std.panic.assert(expr_tests.program(bad, bad_code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(bad_code, 2269u16);
+}
+
+test nested_parameterized_impl_eq_effect_binds_witness_impl_subst {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "pub spec fn read(...views: MemoryView) -> MemoryEffect; "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "impl Eq for u8 { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { read(self) and read(other) } "
+        "    fn eq(*self, other: *Self) -> bool { self.* == other.* } "
+        "} "
+        "struct Fixed where T, N: usize { value: T } "
+        "impl Fixed<T, N> where T, N: usize { "
+        "    pub unsafe fn as_ptr(*self) -> &self *T { self.value } "
+        "} "
+        "impl Eq for Fixed<T, N> where T :- Eq, N: usize { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        read(self) and read(other) and T.as(Eq).eq_effect(unsafe { self.as_ptr() }, unsafe { other.as_ptr() }) "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "} "
+        "struct Addr { octets: Fixed<u8, 4usize> } "
+        "impl Eq for Addr { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        read(self) and read(other) and Fixed<u8, 4usize>.as(Eq).eq_effect(self.octets, other.octets) "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "} "
+        "struct Wrap where U { items: Fixed<U, 4usize> } "
+        "impl Eq for Wrap<U> where U :- Eq { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        read(self) and read(other) and Fixed<U, 4usize>.as(Eq).eq_effect(self.items, other.items) "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+    var checked_addr = 0usize;
+    var checked_wrap = 0usize;
+    var checked_fixed = 0usize;
+    for idx in 0usize..fc.ref.impl_index.len() {
+        let entry = fc.ref.impl_index.entry(idx).unwrap();
+        continue while entry.inherent or entry.trait_decl != iface or entry.subject == TermId.ty_u8;
+        var unit = unit_elab.UnitElab.new(eq_method);
+        unit.spec_instance = (iface, entry.impl_decl);
+        let res = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+            emit_diag(
+                d,
+            ) =>
+                std
+                    .panic
+                    .panic(
+                        "nested parameterized eq_effect failed {} {}",
+                        d.code.number,
+                        d.message.as_str(),
+                    ),
+        }
+        res.unwrap();
+        std.panic.assert(unit.used_spec_override);
+        let body = unit.ref.body.body;
+        var work = Vec<ExprId>.new();
+        let roots = body.contracts.outcomes_exprs;
+        let extra = body.extra_slice();
+        for pos in roots.start_usize()..roots.end_usize() {
+            work.push(ExprId.new(extra[pos].*).unwrap());
+        }
+        var atomic_count = 0usize;
+        var witness_count = 0usize;
+        while work.pop() is expr? do {
+            BodyExprView<.body = body> { id: expr } match {
+                .spec_op(.atomic_effect { ... }) => atomic_count += 1usize,
+                .spec_op(.binary { left, right, ... }) => {
+                    work.push(left);
+                    work.push(right);
+                },
+                .call_witness(_) => witness_count += 1usize,
+                .control_flow(.block { result: tail?, ... }) => work.push(tail),
+                _ => {},
+            }
+        }
+        entry.params match {
+            0u32 => {
+                std.panic.assert_eq(atomic_count, 6usize);
+                std.panic.assert_eq(witness_count, 0usize);
+                checked_addr += 1usize;
+            },
+            1u32 => {
+                std.panic.assert_eq(atomic_count, 4usize);
+                std.panic.assert_eq(witness_count, 1usize);
+                checked_wrap += 1usize;
+            },
+            2u32 => {
+                std.panic.assert_eq(atomic_count, 2usize);
+                std.panic.assert_eq(witness_count, 1usize);
+                checked_fixed += 1usize;
+            },
+            _ => std.panic.panic("unexpected impl arity"),
+        }
+    }
+    std.panic.assert_eq(checked_addr, 1usize);
+    std.panic.assert_eq(checked_wrap, 1usize);
+    std.panic.assert_eq(checked_fixed, 1usize);
+}
+
+test multi_root_as_cell_propagates_all_fields_and_rejects_partial_union {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "pub const text_view = .mem_str_view'builtin; "
+        "pub const join_views = .mem_union_view'builtin; "
+        "pub spec fn union_view(...views: MemoryView) -> MemoryView { join_views(views) } "
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for str { spec fn as_cell(self) -> MemoryView { text_view(self) } } "
+        "pub struct SchemaField { wire_name: str, required: bool, type_name: str, } "
+        "impl AsCell for SchemaField { "
+        "    spec fn as_cell(self) -> MemoryView { union_view(self.wire_name, self.type_name) } "
+        "} "
+        "spec fn wire_view(self: SchemaField) -> MemoryView { self } "
+        "spec fn opaque_view() -> MemoryView; "
+        "pub struct Partial { name: str, } "
+        "impl AsCell for Partial { "
+        "    spec fn as_cell(self) -> MemoryView { union_view(self.name, opaque_view()) } "
+        "} "
+        "spec fn partial_view(self: Partial) -> MemoryView { self }";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+
+    let wire = infra_tests.find(fc.ref, input, "wire_view");
+    let roots = transparent_view_roots(pt.ref, input, wire);
+    std.panic.assert_eq(roots.len(), 2usize);
+    let pool = fc.ref.pool;
+    std.panic.assert_eq(pool.tag_of(roots.get(0usize).unwrap()), RawTermTag.runtime_field);
+    std.panic.assert_eq(pool.extra_word(roots.get(0usize).unwrap(), 1usize), 0u32);
+    std.panic.assert_eq(pool.tag_of(roots.get(1usize).unwrap()), RawTermTag.runtime_field);
+    std.panic.assert_eq(pool.extra_word(roots.get(1usize).unwrap(), 1usize), 2u32);
+
+    -- Negative: a partial union mixing a valid field with an opaque view must fail closed.
+    let partial = infra_tests.find(fc.ref, input, "partial_view");
+    std.panic.assert(transparent_view_roots(pt.ref, input, partial).is_empty());
 }

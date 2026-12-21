@@ -136,7 +136,7 @@ where
 
     pub fn default_expr_table_raw() -> !AllocErr Self {
         -- The built-in table contains unique (tag, fixity) pairs.
-        let defaults: Array<OpRule, 20> =
+        let defaults: Array<OpRule, 19> =
             [
                 OpRule.infix(OP_QUESTION, 1, .associativity = Assoc.right),
                 OpRule.infix(OP_OR, 2),

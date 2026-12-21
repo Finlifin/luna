@@ -58,6 +58,6 @@ pub use page.{
     unmap_pages,
 }
 pub use pool.PoolAllocator;
-pub use rc.Rc;
+pub use rc.{Rc, RcRef}
 pub use scratch.{ScratchAllocator, ScratchMark}
 pub use slab.{MimAllocator, SlabAllocator}

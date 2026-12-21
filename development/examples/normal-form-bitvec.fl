@@ -1,25 +1,23 @@
-typealias Type = .Type'builtin;
-
-pure comptime fn Mask<value: .BitVec'builtin<8>> -> Type {
-    .u8'builtin
+pure comptime fn Mask<value: BitVec<8>> -> Type {
+    u8
 }
 
 pure comptime fn Tagged<T: Type, value: T> -> Type {
     T
 }
 
-pure comptime fn Checked<T: Type, value: .BitVec'builtin<8>> -> Type
+pure comptime fn Checked<T: Type, value: BitVec<8>> -> Type
 where
     requires T == Mask<value>,
 {
     T
 }
 
-comptime fn Build(value: .BitVec'builtin<8>) -> Type {
+comptime fn Build(value: BitVec<8>) -> Type {
     Mask<not value>
 }
 
-comptime fn Verified(value: .BitVec'builtin<8>) -> Type {
+comptime fn Verified(value: BitVec<8>) -> Type {
     Checked<Mask<value>, value>
 }
 
@@ -38,5 +36,5 @@ fn same(value: First) -> Second {
     value
 }
 
-typealias Byte = Typed(.BitVec'builtin<8>);
-typealias Zero = Empty(.BitVec'builtin<0>);
+typealias Byte = Typed(BitVec<8>);
+typealias Zero = Empty(BitVec<0>);

@@ -240,23 +240,23 @@ where quote store: lift *Storage, quote sc: lift *Scale
     fn read_plus(*self, delta: i32) -> i32 = store.value.* * sc.factor.* + self.bias.* + delta;
 }
 
-fn read_bare(r: dyn Reading) -> i32 = r.read();
+fn read_bare(r: *dyn Reading) -> i32 = r.read();
 
-fn read_bare_plus(r: dyn Reading, d: i32) -> i32 = r.read_plus(d);
+fn read_bare_plus(r: *dyn Reading, d: i32) -> i32 = r.read_plus(d);
 
-fn relay_reading(r: %c dyn Reading) -> %c dyn Reading
+fn relay_reading(r: %c *dyn Reading) -> %c *dyn Reading
 where c: Type.vars.Closure
 {
     r
 }
 
-fn read_contextual(r: %c dyn Reading) -> i32
+fn read_contextual(r: %c *dyn Reading) -> i32
 where c: Type.vars.Closure
 {
     r.read()
 }
 
-fn read_contextual_plus(r: %c dyn Reading, d: i32) -> i32
+fn read_contextual_plus(r: %c *dyn Reading, d: i32) -> i32
 where c: Type.vars.Closure
 {
     r.read_plus(d)
@@ -380,7 +380,7 @@ where quote b: lift *Bias
     }
 }
 
-fn call_eval(e: %c dyn Eval, k: i32) -> i32
+fn call_eval(e: %c *dyn Eval, k: i32) -> i32
 where c: Type.vars.Closure
 {
     e.eval(k)

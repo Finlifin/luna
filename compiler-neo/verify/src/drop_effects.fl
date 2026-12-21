@@ -14,7 +14,7 @@ use passes.{CleanupSite, VerifyErr}
 use places.{Fact, Place}
 use std.prelude.*;
 
-fn delivery_origin(body: *BodyIr<>, source: EnvDeliverySource) -> !VerifyErr ?Place {
+fn delivery_origin(body: *BodyIr, source: EnvDeliverySource) -> !VerifyErr ?Place {
     source match {
         .omitted_default_global => null,
         .from_env_param(k) => Place { root: .env_param, ordinal: k.as(u32) },
@@ -24,7 +24,7 @@ fn delivery_origin(body: *BodyIr<>, source: EnvDeliverySource) -> !VerifyErr ?Pl
     }
 }
 
-fn atom_origin(body: *BodyIr<>, atom: RuntimeAtom, id: ExprId) -> !VerifyErr ?Place {
+fn atom_origin(body: *BodyIr, atom: RuntimeAtom, id: ExprId) -> !VerifyErr ?Place {
     atom.kind match {
         .global_singleton => Place { root: .global, ordinal: atom.payload_a },
         .rigid_param => Place { root: .env_param, ordinal: atom.payload_b },
@@ -37,7 +37,7 @@ fn atom_origin(body: *BodyIr<>, atom: RuntimeAtom, id: ExprId) -> !VerifyErr ?Pl
     }
 }
 
-fn witness_env(body: *BodyIr<>, w: BodyWitnessRecord, ordinal: u32) -> !VerifyErr ?EnvDeliverySource {
+fn witness_env(body: *BodyIr, w: BodyWitnessRecord, ordinal: u32) -> !VerifyErr ?EnvDeliverySource {
     let list = body.deliveries_slice();
     return error VerifyErr.CfgMalformed while w.env_deliveries.end_usize() > list.len();
     for i in w.env_deliveries.start_usize()..w.env_deliveries.end_usize() {
@@ -56,7 +56,7 @@ struct DropTarget {
 derive Clone, Copy for DropTarget;
 
 impl DropTarget {
-    fn relocate(self, body: *BodyIr<>, pool: *SemanticPool<>, p: Place) -> !VerifyErr ?Place {
+    fn relocate(self, body: *BodyIr, pool: *SemanticPool, p: Place) -> !VerifyErr ?Place {
         if p.root == .param {
             return error VerifyErr.MissingWitness while p.ordinal != 0u32;
 
@@ -101,8 +101,8 @@ impl DropTarget {
 
     fn paths(
         self,
-        body: *BodyIr<>,
-        pool: *SemanticPool<>,
+        body: *BodyIr,
+        pool: *SemanticPool,
         deps: *DependencyGraph,
         p: Place,
     ) -> !VerifyErr Vec<Place> {
@@ -156,12 +156,12 @@ impl DropTarget {
 
     fn apply(
         self,
-        body: *BodyIr<>,
-        pool: *SemanticPool<>,
+        body: *BodyIr,
+        pool: *SemanticPool,
         resources: *ResourceGraph,
         deps: *DependencyGraph,
         fact: Fact,
-        .fc: ?*Fcu<> = null,
+        .fc: ?*Fcu = null,
         .projected: bool = false,
     ) -> !VerifyErr void {
         let source = self.paths(body, pool, deps, fact.place)!;
@@ -192,7 +192,7 @@ impl DropTarget {
     }
 }
 
-pub fn drop_method(fc: *Fcu<>, w: BodyWitnessRecord) -> !VerifyErr ?DeclId {
+pub fn drop_method(fc: *Fcu, w: BodyWitnessRecord) -> !VerifyErr ?DeclId {
     let impl_id = w.kind match {
         .frozen_impl(d) or .mounted_named_impl(d) => d,
         .builtin_canonical(_) => return null,
@@ -250,8 +250,8 @@ fn opaque_drop(
 }
 
 fn implicit_drop(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     oracle: *Oracle,
     resources: *ResourceGraph,
     deps: *DependencyGraph,
@@ -324,7 +324,7 @@ use luna_pool.{TermId, TypeRef}
 
 test implicit_drop_relocates_env_not_receiver {
     let decl = DeclId.new(0u32).unwrap();
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let formal = LocalMeta {
         name: SymId.empty,
         ty: TypeRef.pure_core(TermId.ty_u8),
@@ -346,7 +346,7 @@ test implicit_drop_relocates_env_not_receiver {
             )
             .unwrap();
     let body = b.finish(expr).unwrap();
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let w = BodyWitnessRecord {
         kind: .frozen_impl(decl),
         trait_decl: decl,
@@ -410,7 +410,7 @@ use luna_body_ir.RuntimeDelivery;
 use memory_effects.verify_memory_effects;
 
 test frozen_drop_maps_self_to_temporary_and_environment_to_parameter_field {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let owner = fc.decls.add();
     let iface = fc.decls.add();
@@ -431,7 +431,7 @@ test frozen_drop_maps_self_to_temporary_and_environment_to_parameter_field {
     let atoms = [RuntimeAtom { kind: .field_proj, payload_a: 0u32, payload_b: 2u32 }];
     let env = fc.pool.intern_env(atoms.as_slice());
     let t = TypeRef.with_env(TermId.ty_u32, env);
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let a =
         b
             .push_local(
@@ -480,7 +480,7 @@ test frozen_drop_maps_self_to_temporary_and_environment_to_parameter_field {
 
 -- A move between immutable locals transfers the same cleanup
 -- obligation. Never reuse provenance across a mutable assignment.
-fn aliases(body: *BodyIr<>, graph: *cfg.Cfg) -> Vec<?LocalIdx> {
+fn aliases(body: *BodyIr, graph: *cfg.Cfg) -> Vec<?LocalIdx> {
     let locals = body.locals_slice();
     var sources = Vec<?LocalIdx>.new();
     for i in 0usize..body.expr_count() {
@@ -503,8 +503,8 @@ fn aliases(body: *BodyIr<>, graph: *cfg.Cfg) -> Vec<?LocalIdx> {
 -- named in a signature. An optional has one payload slot in storage,
 -- while its public projection is the present arm followed by field zero.
 fn owned_place(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     site: CleanupSite,
     paths: Slice<u32>,
     bindings: Slice<contracts.Binding>,
@@ -568,8 +568,8 @@ fn owned_place(
 }
 
 fn permission(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     graph: *cfg.Cfg,
     site: CleanupSite,
     paths: Slice<u32>,
@@ -632,7 +632,7 @@ impl DropCalls {
     }
 }
 
-fn subject(fc: *Fcu<>, base: TypeRef, path: Place) -> !VerifyErr ?TypeRef {
+fn subject(fc: *Fcu, base: TypeRef, path: Place) -> !VerifyErr ?TypeRef {
     var ty = base;
     var left = path.depth;
     while left > 0u32 {

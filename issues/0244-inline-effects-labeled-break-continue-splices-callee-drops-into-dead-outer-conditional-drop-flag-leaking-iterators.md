@@ -1,7 +1,7 @@
 # Issue 0244 · `inline_effects` splices live callee drops inside dead outer `if %drop_flag` on labeled `break`/`continue`, silently leaking `VecIter`/`VecDequeIter`/`HashMapIter` and all remaining elements on every `for` loop early exit
 
 - **Severity**: **Sev-0** (Silent `Drop` skipping & heap memory leak on EVERY labeled `break outer` and `continue outer` inside `for item in collection` over `Vec`, `VecDeque`, `HashMap`, or any consuming `Iterator` / inlined direct-passing effect handler)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Resolved (fixed in `2844f1d1` by splicing `callee_drops` at top-level `CleanupScope.drops` boundary via `is_outer_drop_inst`; regression-tested at O0/O2 in `fcu_inline_effects_soundness_e2e`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/inline_effects.rs:2557-2604` (`UnitCloner::clone_inst` for `IirInstView::Block` ending in outer `Break`/`Continue`)
   - `compiler/fcu_iir/src/inline_effects.rs:3174-3204` (`UnitCloner::clone_inst` for `IirInstView::DropCall` checking `self.pending_callee_drops_for_break`)

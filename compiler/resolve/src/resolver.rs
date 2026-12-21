@@ -472,7 +472,7 @@ impl<'a> Resolver<'a> {
         self.resolve_member_inner(container, name, requester, span, true)
     }
 
-    /// Resolve an anchored static module path (`a.b.c`, `@a.b`, `.a.b`) from
+    /// Resolve an anchored static module path (`a.b.c`, `.a.b`) from
     /// `requester` without creating any lexical binding in `requester`.
     pub fn resolve_anchored_path(
         &self,
@@ -528,37 +528,6 @@ impl<'a> Resolver<'a> {
                         name: first.to_string(),
                         span,
                         suggestion: self.suggest_in_single_scope(first.as_str(), sid, requester),
-                    }
-                })?;
-                binding.check_access(self.scope_tree(), requester, first, span)?;
-                Resolution::from_binding(&binding)
-            }
-            PathAnchor::Package => {
-                let pkg_scope = self
-                    .scope_tree()
-                    .ancestors(requester)
-                    .find(|scope| scope.kind == ScopeKind::Package)
-                    .map(|scope| scope.id)
-                    .ok_or_else(|| ResolveError::ModuleNotFound {
-                        message: "current package root is unavailable".into(),
-                        span,
-                    })?;
-                if self
-                    .scope_tree()
-                    .get(pkg_scope)
-                    .is_some_and(|s| s.items.ambiguous_glob(first))
-                {
-                    return Err(self.ambiguous_trait_glob(first, pkg_scope, span));
-                }
-                let binding = self.lookup_in_scope(first, pkg_scope).ok_or_else(|| {
-                    ResolveError::UnresolvedIdentifier {
-                        name: first.to_string(),
-                        span,
-                        suggestion: self.suggest_in_single_scope(
-                            first.as_str(),
-                            pkg_scope,
-                            requester,
-                        ),
                     }
                 })?;
                 binding.check_access(self.scope_tree(), requester, first, span)?;

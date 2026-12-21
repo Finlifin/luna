@@ -1,7 +1,7 @@
 # Issue 0185: Equality & `null` Comparison (`==` / `!=`) Silently Moves Affine/`Linear` Locals and Drops Zero Times for Locals & Temporaries
 
 - **Severity**: Sev-0 (Unsoundness: breaks `Linear` type safety by silently discharging unconsumed `Linear` obligations, leaks `Drop` resources including permanent `std.sync.Mutex` lock leaks/deadlocks in 100%-safe code, and falsely rejects valid occurrence-typed uses after `if o != null`)
-- **Status**: Open (verified on `sound/fixes@caae69a5`, `luna-s1-wave17`)
+- **Status**: Resolved — `fcu_verify` borrow-on-comparison & temporary `Linear`/`Drop` checks (`c0053164`) + `fcu_iir::lower` rvalue-only comparison temporary drop hoisting (`6c915073`, `42519a57`) landed on `dev` with O0/O2 E2E regression tests.
 - **Affected Subsystems**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:3157-3204` (`ExprView::IntBinary` / `ExprView::ScalarEq` / `ExprView::TemplateEq`)
   - `compiler/fcu_iir/src/lower.rs:8708-8723` (`lower_cmp` missing temporary `Drop` cleanup)

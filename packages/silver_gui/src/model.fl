@@ -1,0 +1,268 @@
+-- Persistent keys identify records. Source indices and reusable visual slots
+-- are transient and never stored as selection identities.
+use scheduler.VirtualWindow;
+use std.collections.HashSet;
+use std.prelude.*;
+use virtual_grid.GridCell;
+
+pub trait ItemModel {
+    fn rows(*self) -> usize;
+    fn columns(*self) -> usize = 1usize;
+    fn key(*self, row: usize) -> u64;
+    fn cell(*self, row: usize, column: usize) -> &self ?str;
+    fn revision(*self) -> u64;
+
+    -- Trees are depth-first, with roots at level zero.
+    fn depth(*self, row: usize) -> usize = 0usize;
+}
+
+pub trait EditableModel {
+    fn set_cell(*self, row: usize, column: usize, value: str) -> bool
+    where
+        outcomes modify(self) and kill(self) and read(value) and read(.heap) and write(.heap) and kill(.heap) and system();
+}
+
+pub struct Record {
+    pub key: u64,
+    pub source: usize,
+    pub depth: usize,
+}
+
+derive Clone, Copy, Eq for Record;
+
+pub struct SortColumn {
+    pub index: usize,
+    pub descending: bool = false,
+}
+
+derive Clone, Copy, Eq for SortColumn;
+
+pub struct ColumnHeader {
+    pub index: usize,
+    pub width: f32,
+    pub minimum: f32 = 24.0f32,
+}
+
+derive Clone, Copy for ColumnHeader;
+
+impl ColumnHeader {
+    pub fn resize(*self, delta: f32) {
+        if delta.is_finite() {
+            self.width.* = (self.width.* + delta).max(self.minimum.*);
+        }
+    }
+
+    pub pure fn sort(self, current: ?SortColumn) -> SortColumn {
+        let reverse = current match {
+            old? => old.index == self.index and not old.descending,
+            null => false,
+        }
+        SortColumn { index: self.index, descending: reverse }
+    }
+}
+
+pub enum Select {
+    replace,
+    toggle,
+    range,
+}
+
+derive Clone, Copy, Eq for Select;
+
+pub struct SelectionModel {
+    keys: HashSet<u64>,
+    anchor: ?u64 = null,
+    pub current: ?u64 = null,
+}
+
+impl SelectionModel {
+    pub fn new() -> Self = SelectionModel { keys: HashSet<u64>.new() }
+    pub fn contains(*self, key: u64) -> bool = self.keys.contains(key);
+    pub fn len(*self) -> usize = self.keys.len();
+
+    pub fn clear(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.keys.buffer()) and kill(.heap) and system(),
+    {
+        self.keys.clear();
+        self.current.* = null;
+        self.anchor.* = null;
+    }
+
+    pub fn select(*self, map: *RowMap, visible: usize, mode: Select) -> bool
+    where
+        outcomes modify(self) and modify(map) and read(.heap) and write(.heap) and kill(self.keys.buffer()) and kill(.heap) and system(),
+    {
+        let row? = map.row(visible) else { return false; }
+        if mode == .range {
+            if self.anchor.* is key? do {
+                if map.index(key) is start? do {
+                    var selected = HashSet<u64>.new();
+                    for i in start.min(visible)..(start.max(visible) + 1usize) {
+                        let _ = selected.insert(map.rows[i].key.*);
+                    }
+                    self.keys.* = selected;
+                    self.current.* = row.key;
+                    return true;
+                }
+            }
+        }
+        if mode != .toggle {
+            self.keys.clear();
+        }
+        self.current.* = row.key;
+        self.anchor.* = row.key;
+        if mode == .toggle and self.keys.remove(row.key) {
+            return true;
+        }
+        self.keys.insert(row.key)
+    }
+}
+
+pub struct Expansion {
+    open: HashSet<u64>,
+}
+
+impl Expansion {
+    pub fn new() -> Self = Expansion { open: HashSet<u64>.new() }
+    pub fn expanded(*self, key: u64) -> bool = self.open.contains(key);
+
+    pub fn toggle(*self, key: u64) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.open.buffer()) and kill(.heap) and system(),
+    {
+        return false while self.open.remove(key);
+        self.open.insert(key)
+    }
+}
+
+pub struct RowMap {
+    rows: Vec<Record>,
+    revision: u64,
+}
+
+impl RowMap {
+    pub fn len(*self) -> usize = self.rows.len();
+    pub fn row(*self, i: usize) -> ?Record = self.rows.get(i);
+
+    pub fn index(*self, key: u64) -> ?usize {
+        for i in 0usize..self.len() {
+            return i while self.rows[i].key.* == key;
+        }
+        null
+    }
+
+    pub fn window(*self, first: usize, visible: usize, .overscan: usize = 0usize) -> VirtualWindow {
+        VirtualWindow.fit(self.len(), first, visible, overscan)
+    }
+
+    pub fn stale(*self, source: *T) -> bool
+    where
+        T,
+        requires T :- ItemModel,
+    {
+        self.revision.* != source.revision()
+    }
+
+    -- A null map means a direct virtual projection without an O(rows)
+    -- allocation. Invalid or stale slots must never read a replacement row.
+    pub fn cell(source: *T, grid: *virtual_grid.VirtualGrid, slot: GridCell, .mapping: ?*Self = null) -> &source ?str
+    where
+        T,
+        requires T :- ItemModel,
+    {
+        return null while not grid.current(slot);
+        var row = slot.row;
+        if mapping is map? do {
+            return null while map.stale(source);
+            let record? = map.row(row) else { return null; }
+            row = record.source;
+        }
+        return null while row >= source.rows() or slot.column >= source.columns();
+        source.cell(row, slot.column)
+    }
+
+    fn before(left: str, right: str, reverse: bool) -> bool {
+        for i in 0u64..left.byte_length().min(right.byte_length()) {
+            let a = left.byte(i).unwrap();
+            let b = right.byte(i).unwrap();
+            if a != b {
+                return if reverse { a > b } else { a < b }
+            }
+        }
+        if reverse { left.byte_length() >= right.byte_length() } else { left.byte_length() <= right.byte_length() }
+    }
+
+    pub fn flat(source: *T, .filter: str = "", .column: usize = 0usize, .sort: ?SortColumn = null) -> ?Self
+    where
+        T,
+        requires T :- ItemModel,
+    {
+        return null while column >= source.columns();
+        var ids = HashSet<u64>.new();
+        var rows = Vec<Record>.new();
+        for i in 0usize..source.rows() {
+            let key = source.key(i);
+            return null while not ids.insert(key);
+            continue while filter != "" and not source.cell(i, column).unwrap_or("").contains(filter);
+            rows.push(Record { key: key, source: i, depth: 0usize });
+        }
+        if sort is order? do {
+            return null while order.index >= source.columns();
+            var width = 1usize;
+            var scratch = Vec<Record>.with_capacity(rows.len());
+            while width < rows.len() {
+                var lo = 0usize;
+                while lo < rows.len() {
+                    let mid = (lo + width).min(rows.len());
+                    let end = (mid + width).min(rows.len());
+                    var a = lo;
+                    var b = mid;
+                    while a < mid or b < end {
+                        var take = b == end;
+                        if a < mid and b < end {
+                            let left = source.cell(rows[a].source.*, order.index).unwrap_or("");
+                            let right = source.cell(rows[b].source.*, order.index).unwrap_or("");
+                            take = Self.before(left, right, order.descending);
+                        }
+                        if take {
+                            scratch.push(rows[a].*);
+                            a += 1usize;
+                        } else {
+                            scratch.push(rows[b].*);
+                            b += 1usize;
+                        }
+                    }
+                    lo = end;
+                }
+                let previous = rows;
+                rows = scratch;
+                scratch = previous;
+                scratch.clear();
+                width *= 2usize;
+            }
+        }
+        RowMap { rows: rows, revision: source.revision() }
+    }
+
+    pub fn tree(source: *T, state: *Expansion) -> ?Self
+    where
+        T,
+        requires T :- ItemModel,
+    {
+        var result = Vec<Record>.new();
+        var ids = HashSet<u64>.new();
+        var visible_depth = 0usize;
+        var allowed = 0usize;
+        for i in 0usize..source.rows() {
+            let level = source.depth(i);
+            let key = source.key(i);
+            return null while level > allowed or not ids.insert(key);
+            allowed = level + 1usize;
+            continue while level > visible_depth;
+            result.push(Record { key: key, source: i, depth: level });
+            visible_depth = if state.expanded(key) { allowed } else { level }
+        }
+        RowMap { rows: result, revision: source.revision() }
+    }
+}

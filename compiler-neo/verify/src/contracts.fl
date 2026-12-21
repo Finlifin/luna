@@ -10,7 +10,7 @@ use passes.VerifyErr;
 use places.{Action, Fact, Place, Root}
 use std.prelude.*;
 
-pub fn boundary(fc: *Fcu<>, decl: DeclId) -> bool {
+pub fn boundary(fc: *Fcu, decl: DeclId) -> bool {
     let meta? = fc.decls.metadata(decl) else { return true; }
     return true while meta.exported;
     let source? = fc.decls.source(decl) else { return false; }
@@ -21,7 +21,7 @@ pub fn boundary(fc: *Fcu<>, decl: DeclId) -> bool {
     owner.lexical_parent.is_some() and not meta.inherent_member
 }
 
-fn extra_expr(body: *BodyIr<>, range: ExtraSlice, i: usize) -> !VerifyErr ExprId {
+fn extra_expr(body: *BodyIr, range: ExtraSlice, i: usize) -> !VerifyErr ExprId {
     return error VerifyErr.CfgMalformed while i >= range.len_usize()
         or range.end_usize() > body.extra_slice().len();
     let id = ExprId.new(body.extra_slice()[range.start_usize() + i].*).ok_or(VerifyErr.CfgMalformed)!;
@@ -34,18 +34,45 @@ struct Binding {
 
     -- A bound empty view differs from an unbound local.
     origin: ?Place,
+
+    -- True when bound from a synthetic optional pointer projection (such as
+    -- `enum_variant_field_ptr`), whose outer `optional_present` unwraps the
+    -- computed `?*T` without projecting a stored `.payload(1, 0)`.
+    synthetic_optional: bool = false,
 }
 
 derive Clone, Copy for Binding;
 
+fn is_synthetic_optional(body: *BodyIr, id: ExprId, bindings: Slice<Binding>, .depth: u32 = 0u32) -> bool {
+    return false while depth >= 32u32;
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .reflection(.projection { op: .enum_variant_field_ptr, ... }) => true,
+        .control_flow(
+            .scope { op: .unsafe_scope, child },
+        ) => is_synthetic_optional(body, child, bindings, .depth = depth + 1u32),
+        .control_flow(.block { statements, result: child?, ... })
+            if statements.is_empty() => is_synthetic_optional(body, child, bindings, .depth = depth + 1u32),
+        .local_read(local) => {
+            for i in 0usize..bindings.len() {
+                let entry = bindings[i].*;
+                return true while entry.local == local and entry.synthetic_optional;
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
 -- The decision plan owns projections. Pattern locals are unique in a
 -- frozen body. An or-pattern can give one local several possible paths.
 fn projected(
-    body: *BodyIr<>,
+    body: *BodyIr,
     plan: luna_body_ir.CompactMatchPlan,
     base: Slice<Place>,
     id: ExprId,
     entries: *Vec<Binding>,
+    .unwrap_outer_optional: bool = false,
 ) -> !VerifyErr void {
     for i in plan.nodes.start_usize()..plan.nodes.end_usize() {
         let step = body.decisions_slice()[i].*;
@@ -59,6 +86,10 @@ fn projected(
             while at < step.path.len_usize() {
                 let part = body.projection(step.path, at).ok_or(VerifyErr.CfgMalformed)!;
                 return error VerifyErr.CfgMalformed while part.op == .then_op;
+                if at == 0usize and unwrap_outer_optional and part.op == .optional_present {
+                    at += part.width();
+                    continue;
+                }
                 path = if part.op == .error_result {
                     path.payload((part.tag == u32.MAX).select(0u32, 1u32), part.field, id)!
                 } else if part.op == .optional_present or part.op == .variant_op {
@@ -77,8 +108,8 @@ fn projected(
 -- A trait assumption selects a view at instantiation. A physical place
 -- alone would also authorize every other view of the same receiver.
 fn abstract_view(
-    pool: *SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     out: *Vec<Place>,
     depth: u32,
@@ -88,8 +119,12 @@ fn abstract_view(
     let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
     let witness =
         body.witness_of(call.witness.ok_or(VerifyErr.CfgMalformed)!).ok_or(VerifyErr.CfgMalformed)!;
-    return error VerifyErr.CfgMalformed while not (witness.kind matches .caller_assumption(_))
-        or call.count() != 1usize
+    let concrete_impl: ?DeclId = witness.kind match {
+        .caller_assumption(_) => null,
+        .frozen_impl(d) or .mounted_named_impl(d) if symbolic.is_some() => d,
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    return error VerifyErr.CfgMalformed while call.count() != 1usize
         or not call.environments.is_empty()
         or body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core != TermId.ty_memory_view;
     let head = BodyExprView<.body = body> { id: call.function.ok_or(VerifyErr.CfgMalformed)! }
@@ -100,48 +135,74 @@ fn abstract_view(
     -- Inside a trait declaration Self is rigid and names that exact
     -- interface. Its default view can still be overridden at the call.
     let own_receiver =
-        symbolic.is_none()
+        concrete_impl.is_none()
+            and symbolic.is_none()
             and pool.tag_of(subject.core) == luna_pool.RawTermTag.rigid_type
             and pool.data_of(subject.core) == iface.raw_u32();
+    let valid_subject = if concrete_impl.is_some() {
+        calls.witness_is_ground(pool, body, witness)
+    } else {
+        own_receiver or (pool.tag_of(subject.core) matches .bound or .bound_large)
+    }
     return error VerifyErr.CfgMalformed while subject != witness.subject
         or iface != witness.trait_decl
         or subject.has_runtime_env()
-        or (not own_receiver and not (pool.tag_of(subject.core) matches .bound or .bound_large))
+        or not valid_subject
         or not interface_arguments.is_empty()
         or not method_arguments.ok_or(VerifyErr.CfgMalformed)!.is_empty();
     let receiver = call.argument(body, 0usize)!;
     let ty = body.ty_of(receiver).ok_or(VerifyErr.CfgMalformed)!;
-    return error VerifyErr.CfgMalformed while pool.tag_of(ty.core) != luna_pool.RawTermTag.pointer
-        or pool.data_of(ty.core) != subject.core.raw_u32();
+    let carrier = memory_flow.argument_carrier(pool, ty.core)!;
+    return error VerifyErr.CfgMalformed while pool.tag_of(carrier) != luna_pool.RawTermTag.pointer
+        or pool.data_of(carrier) != subject.core.raw_u32();
 
     var paths = Vec<Place>.new();
     views(pool, body, receiver, paths.ref, depth + 1u32, .bindings = bindings)!;
     return error VerifyErr.CfgMalformed while paths.len() != 1usize;
     var path = paths.get(0usize).unwrap();
     return error VerifyErr.CfgMalformed while path.projection.is_some() or path.carried;
-    path.projection = member;
-    if (path.root matches .param or .impl_quote or .env_param) and symbolic.is_none() {
+    path.projection = concrete_impl.unwrap_or(member);
+    if
+        concrete_impl.is_none()
+            and (path.root matches .param or .impl_quote or .env_param)
+            and symbolic.is_none()
+    {
         out.push(path);
         return;
     }
     let recipes = symbolic.ok_or(VerifyErr.CfgMalformed)!;
     return error VerifyErr.MemoryBudgetExceeded(id) while recipes.len() >= 65536usize;
     let actual = receiver_term(pool, path)!;
-    let args =
-        [
-            member.raw_u32(),
-            TermId.ty_memory_view.raw_u32(),
-            1u32,
-            1u32,
-            subject.core.raw_u32(),
-            actual.raw_u32(),
-        ];
-    recipes.push(pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice()));
+    if concrete_impl is impl_decl? do {
+        let impl_term = pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, impl_decl.raw_u32());
+        let args =
+            [
+                member.raw_u32(),
+                TermId.ty_memory_view.raw_u32(),
+                2u32,
+                1u32,
+                subject.core.raw_u32(),
+                impl_term.raw_u32(),
+                actual.raw_u32(),
+            ];
+        recipes.push(pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice()));
+    } else {
+        let args =
+            [
+                member.raw_u32(),
+                TermId.ty_memory_view.raw_u32(),
+                1u32,
+                1u32,
+                subject.core.raw_u32(),
+                actual.raw_u32(),
+            ];
+        recipes.push(pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice()));
+    }
     out.push(path);
 }
 
 -- Inverse of signatures.return_root for a single-receiver spec.
-fn receiver_term(pool: *SemanticPool<>, path: Place) -> !VerifyErr TermId {
+fn receiver_term(pool: *SemanticPool, path: Place) -> !VerifyErr TermId {
     return error VerifyErr.CfgMalformed while path.ordinal != 0u32 or path.root != .param or path.carried;
     var actual = pool.try_bound(0u32, path.ordinal, 2u32)! {
         _ => return error VerifyErr.CfgMalformed,
@@ -159,11 +220,15 @@ fn receiver_term(pool: *SemanticPool<>, path: Place) -> !VerifyErr TermId {
 
 -- Only recipes still present in the final view may be published.
 -- Physical facts intentionally omit local projection identities.
-fn view_recipe(pool: *SemanticPool<>, path: Place, symbolic: Slice<TermId>) -> !VerifyErr ?TermId {
+fn view_recipe(pool: *SemanticPool, path: Place, symbolic: Slice<TermId>) -> !VerifyErr ?TermId {
     return receiver_term(pool, path)! while path.projection.is_none();
     for i in 0usize..symbolic.len() {
         let term = symbolic[i].*;
         return term while (signatures.projection(pool, term)!) == path;
+        if (signatures.concrete_projection(pool, term)!) is found? do {
+            let (p, _, _) = found;
+            return term while p == path;
+        }
     }
     null
 }
@@ -173,8 +238,8 @@ fn view_recipe(pool: *SemanticPool<>, path: Place, symbolic: Slice<TermId>) -> !
 -- in the previous scope before replacing that local, including when
 -- the new value is empty. An opaque step invalidates the entire proof.
 fn view_step(
-    pool: ?*SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     scope: *Vec<Binding>,
     depth: u32,
@@ -183,6 +248,10 @@ fn view_step(
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let node = BodyExprView<.body = body> { id: id }
     node match {
+        .unit_val => {},
+        .control_flow(
+            .scope { op: .unsafe_scope, child },
+        ) => view_step(pool, body, child, scope, depth + 1u32, symbolic)!,
         .control_flow(.block { statements, result, ... }) => {
             for i in 0usize..statements.len_usize() {
                 view_step(pool, body, extra_expr(body, statements, i)!, scope, depth + 1u32, symbolic)!;
@@ -195,13 +264,17 @@ fn view_step(
             let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while meta.is_param or meta.is_env_param;
             if meta.is_comptime {
-                let init = BodyExprView<.body = body> { id: value }
-                if init is .constant(_) do {
-                    return;
-                }
-                return error VerifyErr.CfgMalformed;
+                return;
             }
-            return error VerifyErr.CfgMalformed while meta.ty.core != TermId.ty_memory_view;
+            let pointer_carrier = if pool is store? do {
+                is_pointer_carrier(store, meta.ty.core)!
+            } else {
+                false
+            }
+            return error VerifyErr.CfgMalformed while meta.ty.core != TermId.ty_memory_view
+                and meta.ty.core != TermId.ty_str
+                and not pointer_carrier;
+            let synth_opt = is_synthetic_optional(body, value, scope.as_slice());
             var paths = Vec<Place>.new();
             views(
                 pool,
@@ -221,19 +294,28 @@ fn view_step(
             }
             return error VerifyErr.MemoryBudgetExceeded(id) while scope.len() + paths.len() >= 65536usize;
             if paths.is_empty() {
-                scope.push(Binding { local: local, origin: null });
+                scope.push(Binding { local: local, origin: null, synthetic_optional: synth_opt });
             }
             for j in 0usize..paths.len() {
-                scope.push(Binding { local: local, origin: paths.get(j) });
+                scope.push(Binding { local: local, origin: paths.get(j), synthetic_optional: synth_opt });
             }
         },
         _ => return error VerifyErr.CfgMalformed,
     }
 }
 
+fn is_pointer_carrier(store: *SemanticPool, ty: TermId) -> !VerifyErr bool {
+    var current = memory_flow.argument_carrier(store, ty)!;
+    if store.tag_of(current) == luna_pool.RawTermTag.optional {
+        let inner = TermId.from_raw(store.data_of(current)).ok_or(VerifyErr.CfgMalformed)!;
+        current = memory_flow.argument_carrier(store, inner)!;
+    }
+    store.tag_of(current) == luna_pool.RawTermTag.pointer
+}
+
 fn views(
-    pool: ?*SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     out: *Vec<Place>,
     depth: u32,
@@ -249,6 +331,45 @@ fn views(
         .call_witness(
             _,
         ) => abstract_view(pool.ok_or(VerifyErr.CfgMalformed)!, body, id, out, depth, bindings, symbolic)!,
+        .call(.simple { ... }) or .call(.general { ... }) or .call(.planned { ... })
+            if symbolic.is_none() => {
+            let out_ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core;
+            let out_is_pointer = if pool is store? do { is_pointer_carrier(store, out_ty)! } else { false }
+            return error VerifyErr.CfgMalformed while out_ty != TermId.ty_memory_view
+                and not out_is_pointer;
+            let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while call.count() == 0usize;
+            var matched = false;
+            for i in 0usize..call.count() {
+                let arg = call.argument(body, i)!;
+                let arg_ty = body.ty_of(arg).ok_or(VerifyErr.CfgMalformed)!.core;
+                let is_pointer = if pool is store? do { is_pointer_carrier(store, arg_ty)! } else { false }
+                if
+                    arg_ty == TermId.ty_memory_view
+                        or arg_ty == TermId.ty_str
+                        or is_pointer
+                        or call.count() == 1usize
+                {
+                    matched = true;
+                    views(pool, body, arg, out, depth + 1u32, .bindings = bindings, .symbolic = symbolic)!;
+                }
+            }
+            return error VerifyErr.CfgMalformed while not matched;
+        },
+        .control_flow(
+            .scope { op: .unsafe_scope, child },
+        ) =>
+            views(
+                pool,
+                body,
+                child,
+                out,
+                depth + 1u32,
+                .bindings = bindings,
+                .slot = slot,
+                .symbolic = symbolic,
+                .connecting = connecting,
+            )!,
         .control_flow(.block { statements, result: operand?, ... }) => {
             -- Only a complete spec body can introduce an accumulator.
             -- Never ignore a mutation inside a nested operand.
@@ -277,7 +398,14 @@ fn views(
             views(pool, body, scrutinee, base.ref, depth + 1u32, .bindings = bindings)!;
             var scope = Vec<Binding>.new();
             scope.extend_from_slice(bindings);
-            projected(body, p, base.as_slice(), id, scope.ref)!;
+            projected(
+                body,
+                p,
+                base.as_slice(),
+                id,
+                scope.ref,
+                .unwrap_outer_optional = is_synthetic_optional(body, scrutinee, bindings),
+            )!;
             for i in p.arms.start_usize()..p.arms.end_usize() {
                 let arm = body.arms_slice()[i].*;
                 continue while not arm.reachable;
@@ -418,6 +546,18 @@ fn views(
                 out.set(i, out.get(i).unwrap().project(index, id)!);
             }
         },
+        .reflection(.projection { op: .enum_variant_field_ptr, subject, variant: _, field }) => {
+            let first = out.len();
+            views(pool, body, subject, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
+            if memory_effects.field_index(body, field) is index? do {
+                for i in first..out.len() {
+                    out.set(i, out.get(i).unwrap().project(index, id)!);
+                }
+            }
+        },
+        .arithmetic(.convert { value: x, ... }) => {
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
+        },
         .aggregate(.field { op: _, value: x, index }) or .memory(.field { op: _, pointer: x, index }) => {
             let first = out.len();
             views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
@@ -437,8 +577,8 @@ fn views(
 -- certificate proves emptiness. Opaque expressions and nonempty
 -- concrete paths (already encoded in words) need no such certificate.
 pub fn append_view_decision(
-    pool: *luna_pool.SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *luna_pool.SemanticPool,
+    body: *BodyIr,
     root: ExprId,
     words: *Vec<u32>,
 ) -> !VerifyErr ?Vec<TermId> {
@@ -481,8 +621,8 @@ pub fn append_view_decision(
 }
 
 fn action(
-    pool: ?*SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     kind: Action,
     a: ?ExprId,
@@ -540,8 +680,8 @@ fn action(
 }
 
 fn formal_path(
-    pool: ?*SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     bindings: Slice<Binding>,
 ) -> !VerifyErr Place {
@@ -553,19 +693,167 @@ fn formal_path(
     path
 }
 
+struct EffectBinding {
+    local: luna_body_ir.LocalIdx,
+    facts: Vec<Fact>,
+}
+
+fn effect_step(
+    pool: ?*SemanticPool,
+    body: *BodyIr,
+    id: ExprId,
+    scope: *Vec<EffectBinding>,
+    depth: u32,
+    bindings: *Vec<Binding>,
+    choices: ?Slice<Place>,
+) -> !VerifyErr void {
+    return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
+    let node = BodyExprView<.body = body> { id: id }
+    node match {
+        .unit_val => {},
+        .control_flow(
+            .scope { op: .unsafe_scope, child },
+        ) => effect_step(pool, body, child, scope, depth + 1u32, bindings, choices)!,
+        .control_flow(.block { statements, result, ... }) => {
+            for i in 0usize..statements.len_usize() {
+                effect_step(
+                    pool,
+                    body,
+                    extra_expr(body, statements, i)!,
+                    scope,
+                    depth + 1u32,
+                    bindings,
+                    choices,
+                )!;
+            }
+            if result is last? do {
+                effect_step(pool, body, last, scope, depth + 1u32, bindings, choices)!;
+            }
+        },
+        .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
+            let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while meta.is_param or meta.is_env_param;
+            if meta.is_comptime {
+                return;
+            }
+            if meta.ty.core != TermId.ty_memory_effect {
+                let synth_opt = is_synthetic_optional(body, value, bindings.as_slice());
+                var paths = Vec<Place>.new();
+                views(pool, body, value, paths.ref, depth + 1u32, .bindings = bindings.as_slice())!;
+                var i = bindings.len();
+                while i > 0usize {
+                    i -= 1usize;
+                    if bindings.get(i).unwrap().local == local {
+                        let _ = bindings.swap_remove(i);
+                    }
+                }
+                return error VerifyErr
+                    .MemoryBudgetExceeded(id) while bindings.len() + paths.len() >= 65536usize;
+                if paths.is_empty() {
+                    bindings.push(Binding { local: local, origin: null, synthetic_optional: synth_opt });
+                }
+                for j in 0usize..paths.len() {
+                    bindings
+                        .push(
+                            Binding { local: local, origin: paths.get(j), synthetic_optional: synth_opt },
+                        );
+                }
+                return;
+            }
+            var next = Vec<Fact>.new();
+            collect(
+                pool,
+                body,
+                value,
+                next.ref,
+                depth + 1u32,
+                false,
+                .bindings = bindings.as_slice(),
+                .choices = choices,
+                .effect_bindings = scope.as_slice(),
+            )!;
+            for i in 0usize..scope.len() {
+                if scope.get_ref(i).unwrap().local.* == local {
+                    scope.get_ref(i).unwrap().facts.* = next;
+                    return;
+                }
+            }
+            scope.push(EffectBinding { local: local, facts: next });
+        },
+        _ => return error VerifyErr.CfgMalformed,
+    }
+}
+
 fn collect(
-    pool: ?*SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     out: *Vec<Fact>,
     depth: u32,
     requirement: bool,
     .bindings: Slice<Binding> = Slice<Binding>.empty(),
     .choices: ?Slice<Place> = null,
+    .effect_bindings: Slice<EffectBinding> = Slice<EffectBinding>.empty(),
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let v = BodyExprView<.body = body> { id: id }
     v match {
+        .control_flow(.block { statements, result: operand?, ... }) if not requirement => {
+            if statements.is_empty() {
+                collect(
+                    pool,
+                    body,
+                    operand,
+                    out,
+                    depth + 1u32,
+                    false,
+                    .bindings = bindings,
+                    .choices = choices,
+                    .effect_bindings = effect_bindings,
+                )!;
+                return;
+            }
+            var view_scope = Vec<Binding>.new();
+            view_scope.extend_from_slice(bindings);
+            var scope = Vec<EffectBinding>.new();
+            for i in 0usize..effect_bindings.len() {
+                var copied = Vec<Fact>.new();
+                copied.extend_from_slice(effect_bindings[i].facts.as_slice());
+                scope.push(EffectBinding { local: effect_bindings[i].local.*, facts: copied });
+            }
+            for i in 0usize..statements.len_usize() {
+                effect_step(
+                    pool,
+                    body,
+                    extra_expr(body, statements, i)!,
+                    scope.ref,
+                    depth + 1u32,
+                    view_scope.ref,
+                    choices,
+                )!;
+            }
+            collect(
+                pool,
+                body,
+                operand,
+                out,
+                depth + 1u32,
+                false,
+                .bindings = view_scope.as_slice(),
+                .choices = choices,
+                .effect_bindings = scope.as_slice(),
+            )!;
+        },
+        .local_read(local) if not requirement => {
+            var found = false;
+            for i in 0usize..effect_bindings.len() {
+                continue while effect_bindings[i].local.* != local;
+                out.extend_from_slice(effect_bindings[i].facts.as_slice());
+                found = true;
+                break;
+            }
+            return error VerifyErr.CfgMalformed while not found;
+        },
         .control_flow(.select_arm { scrutinee, plan, ... }) if not requirement => {
             let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while not p.is_exhaustive or not body.validate_plan(p);
@@ -573,7 +861,14 @@ fn collect(
             views(pool, body, scrutinee, base.ref, depth + 1u32, .bindings = bindings)!;
             var scope = Vec<Binding>.new();
             scope.extend_from_slice(bindings);
-            projected(body, p, base.as_slice(), id, scope.ref)!;
+            projected(
+                body,
+                p,
+                base.as_slice(),
+                id,
+                scope.ref,
+                .unwrap_outer_optional = is_synthetic_optional(body, scrutinee, bindings),
+            )!;
             let mark = out.len();
             var restrict = false;
             for i in p.arms.start_usize()..p.arms.end_usize() {
@@ -626,6 +921,39 @@ fn collect(
                 out.push(Fact { action: .call_argument, place: function, target: path });
             }
         },
+        .control_flow(.scope { op: .unsafe_scope, child }) if not requirement => {
+            collect(
+                pool,
+                body,
+                child,
+                out,
+                depth + 1u32,
+                false,
+                .bindings = bindings,
+                .choices = choices,
+                .effect_bindings = effect_bindings,
+            )!;
+        },
+        .call_witness(w) if not requirement => {
+            let ty? = body.ty_of(id) else { return error VerifyErr.CfgMalformed; }
+            return error VerifyErr.CfgMalformed while ty.core != luna_pool.TermId.ty_memory_effect;
+            let record = body.witness_of(w.witness).ok_or(VerifyErr.MissingWitness)!;
+            let site = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
+            let member = site.callee.ok_or(VerifyErr.CfgMalformed)!;
+            var place = Place { root: .global, ordinal: record.trait_decl.raw_u32() }
+            if site.count() > 0usize {
+                let first = site.argument(body, 0usize)!;
+                place = formal_path(pool, body, first, bindings)!;
+            }
+            out
+                .push(
+                    Fact {
+                        action: .trait_effect,
+                        place: place,
+                        target: Place { root: .global, ordinal: member.raw_u32() },
+                    },
+                );
+        },
         .control_flow(.branch { ... })
             if not requirement => outcome_cases.collect(pool, body, id, out, depth)!,
         .spec_op(.atomic_effect { kind, view, target }) if not requirement => {
@@ -665,6 +993,7 @@ fn collect(
                 requirement,
                 .bindings = bindings,
                 .choices = choices,
+                .effect_bindings = effect_bindings,
             )!;
             collect(
                 pool,
@@ -675,6 +1004,7 @@ fn collect(
                 requirement,
                 .bindings = bindings,
                 .choices = choices,
+                .effect_bindings = effect_bindings,
             )!;
         },
 
@@ -683,7 +1013,7 @@ fn collect(
     }
 }
 
-fn declared(body: *BodyIr<>, .pool: ?*SemanticPool<> = null) -> !VerifyErr Vec<Fact> {
+fn declared(body: *BodyIr, .pool: ?*SemanticPool = null) -> !VerifyErr Vec<Fact> {
     var facts = Vec<Fact>.new();
     let requires_range = body.contracts.requires_exprs.*;
     for i in 0usize..requires_range.len_usize() {
@@ -702,26 +1032,26 @@ fn declared(body: *BodyIr<>, .pool: ?*SemanticPool<> = null) -> !VerifyErr Vec<F
 
 -- Report only at the declaration barrier. Speculative verifications
 -- use the fallible decoder directly and do not publish diagnostics.
-pub fn checked_public_contract(body: *BodyIr<>) -> #emit_diag !VerifyErr Vec<u32> where quote fc: *Fcu {
+pub fn checked_public_contract(body: *BodyIr) -> #emit_diag !VerifyErr Vec<u32> where quote fc: *Fcu {
     public_contract(body, .pool = fc.pool)! {
         err => return error verify_diagnostics.diagnostic(fc, body, err, null)#,
     }
 }
 
-pub fn public_contract(body: *BodyIr<>, .pool: ?*SemanticPool<> = null) -> !VerifyErr Vec<u32> {
+pub fn public_contract(body: *BodyIr, .pool: ?*SemanticPool = null) -> !VerifyErr Vec<u32> {
     let (words, _) = contract_data(body, pool)!;
     words
 }
 
 pub fn checked_contract_data(
-    body: *BodyIr<>,
+    body: *BodyIr,
 ) -> #emit_diag !VerifyErr Tuple<Vec<u32>, Vec<u32>> where quote fc: *Fcu {
     contract_data(body, fc.pool)! {
         err => return error verify_diagnostics.diagnostic(fc, body, err, null)#,
     }
 }
 
-fn contract_data(body: *BodyIr<>, pool: ?*SemanticPool<>) -> !VerifyErr Tuple<Vec<u32>, Vec<u32>> {
+fn contract_data(body: *BodyIr, pool: ?*SemanticPool) -> !VerifyErr Tuple<Vec<u32>, Vec<u32>> {
     var views = Vec<u32>.new();
     var facts = declared(body, .pool = pool)!;
     let evidence = callbacks.declared(body)!;
@@ -769,7 +1099,7 @@ use luna_body_ir.{BodyContracts, BodyIrBuilder, BodyOperand, LocalMeta, pack2}
 use luna_pool.{SemanticPool, TermId, TypeRef}
 
 test explicit_write_contract_decodes_formal_and_separation {
-    var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+    var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
     let parameter = LocalMeta {
         name: SymId.empty,
         ty: TypeRef.pure_core(TermId.ty_u8),
@@ -838,7 +1168,7 @@ test explicit_write_contract_decodes_formal_and_separation {
 test contract_match_relocates_payload_views_to_the_scrutinee {
     let owner = DeclId.new(3u32).unwrap();
     let tag = DeclId.new(7u32).unwrap();
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let t = TypeRef.pure_core(TermId.ty_ptr_u8);
     let m = TypeRef.pure_core(TermId.ty_memory_view);
     let input = b.push_local(memory_tests.param(t)).unwrap();
@@ -876,4 +1206,130 @@ test contract_match_relocates_payload_views_to_the_scrutinee {
             places.get(1usize).unwrap(),
             source.project(1u32, root).unwrap().project(1u32, root).unwrap(),
         );
+}
+
+test opaque_inherent_memory_view_spec_call_resolves_pointer_arguments {
+    var pool = luna_pool.SemanticPool.new();
+    let owner = DeclId.new(3u32).unwrap();
+    let helper = DeclId.new(9u32).unwrap();
+    var b = BodyIrBuilder.new(owner);
+    let ptr_ty = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let count_ty = TypeRef.pure_core(TermId.ty_usize);
+    let m = TypeRef.pure_core(TermId.ty_memory_view);
+    let recv = b.push_local(memory_tests.param(ptr_ty)).unwrap();
+    let recv_expr = b.local_read(recv).unwrap();
+    let count = b.push_expr(RawOp.lit_u64, 4u64, count_ty);
+    let callee = b.push_expr(RawOp.function, helper.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_unit));
+    let args = [recv_expr, count];
+    let call = b.call(callee, args.as_slice(), m).unwrap();
+    let words = [BodyOperand.expr(call), .word(u32.MAX)];
+    let read_eff =
+        b
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(0u32),
+                words.as_slice(),
+                TypeRef.pure_core(TermId.ty_memory_effect),
+            )
+            .unwrap();
+    let reads = [read_eff];
+    var contract = BodyContracts.EMPTY;
+    contract.outcomes_exprs = b.push_exprs(reads.as_slice()).unwrap();
+    b.set_contracts(contract).unwrap();
+    let body = b.finish(call).unwrap();
+
+    let facts = declared(body.ref, .pool = pool.ref).unwrap();
+    std.panic.assert_eq(facts.len(), 1usize);
+    std
+        .panic
+        .assert_eq(
+            facts.get(0usize).unwrap(),
+            Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } },
+        );
+
+    -- Opaque inherent spec body must NOT publish a partial forwarding certificate.
+    var view_words = Vec<u32>.new();
+    let cert = append_view_decision(pool.ref, body.ref, call, view_words.ref).unwrap();
+    std.panic.assert(cert.is_none());
+    std.panic.assert(view_words.is_empty());
+}
+
+test unsafe_pointer_projection_call_in_trait_effect_resolves_receiver {
+    var pool = luna_pool.SemanticPool.new();
+    let owner = DeclId.new(3u32).unwrap();
+    let as_ptr = DeclId.new(9u32).unwrap();
+    var b = BodyIrBuilder.new(owner);
+    let ptr_ty = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let formal = pool.ref.try_bound(0u32, 0u32, 2u32).unwrap();
+    let reach_words = [TermId.ty_ptr_u8.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
+    let reach_ptr =
+        TypeRef.pure_core(pool.ref.intern(luna_pool.RawTermTag.refinement, 0u32, reach_words.as_slice()));
+    let recv = b.push_local(memory_tests.param(ptr_ty)).unwrap();
+    let recv_expr = b.local_read(recv).unwrap();
+    let callee = b.push_expr(RawOp.function, as_ptr.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_unit));
+    let args = [recv_expr];
+    let proj = b.call(callee, args.as_slice(), reach_ptr).unwrap();
+    let unsafe_expr = b.push_expr(RawOp.unsafe_scope, proj.raw_u32().as(u64), reach_ptr);
+    let body = b.finish(unsafe_expr).unwrap();
+
+    let resolved = formal_path(pool.ref, body.ref, unsafe_expr, Slice<Binding>.empty()).unwrap();
+    std.panic.assert_eq(resolved, Place { root: .param, ordinal: 0u32 });
+}
+
+test memory_effect_block_accumulator_collects_joined_facts {
+    var pool = luna_pool.SemanticPool.new();
+    let owner = DeclId.new(4u32).unwrap();
+    var b = BodyIrBuilder.new(owner);
+    let ptr_ty = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let eff_ty = TypeRef.pure_core(TermId.ty_memory_effect);
+    let void_ty = TypeRef.pure_core(TermId.ty_unit);
+    let p0 = b.push_local(memory_tests.param(ptr_ty)).unwrap();
+    let p1 = b.push_local(memory_tests.param(ptr_ty)).unwrap();
+    let acc =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: eff_ty,
+                    is_mutable: true,
+                    is_param: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let r0 = b.local_read(p0).unwrap();
+    let r1 = b.local_read(p1).unwrap();
+    let e0 =
+        b
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(0u32),
+                [BodyOperand.expr(r0), .word(u32.MAX)].as_slice(),
+                eff_ty,
+            )
+            .unwrap();
+    let e1 =
+        b
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(0u32),
+                [BodyOperand.expr(r1), .word(u32.MAX)].as_slice(),
+                eff_ty,
+            )
+            .unwrap();
+    let bind_acc = b.push_expr(RawOp.let_op, pack2(acc.raw_u32(), e0.raw_u32()), void_ty);
+    let read_acc = b.local_read(acc).unwrap();
+    let joined = b.push_expr(RawOp.mem_effect_join, pack2(read_acc.raw_u32(), e1.raw_u32()), eff_ty);
+    let assign_acc = b.push_expr(RawOp.assign_local, pack2(acc.raw_u32(), joined.raw_u32()), void_ty);
+    let final_acc = b.local_read(acc).unwrap();
+    let stmts = [bind_acc, assign_acc];
+    let root = b.block(stmts.as_slice(), final_acc, eff_ty).unwrap();
+    let body = b.finish(root).unwrap();
+
+    var facts = Vec<Fact>.new();
+    collect(pool.ref, body.ref, root, facts.ref, 0u32, false).unwrap();
+    std.panic.assert_eq(facts.len(), 2usize);
+    std.panic.assert_eq(facts.get(0usize).unwrap().place, Place { root: .param, ordinal: 0u32 });
+    std.panic.assert_eq(facts.get(1usize).unwrap().place, Place { root: .param, ordinal: 1u32 });
 }

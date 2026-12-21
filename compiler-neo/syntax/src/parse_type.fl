@@ -5,6 +5,7 @@
 -}
 use ast.{AstTag, Header}
 use cursor.Cursor;
+use luna_base.FnModifiers;
 use luna_lex.TokenKind;
 use parser.{ParseBoundary, ParseCheckpoint}
 use source_map.{FileId, SourceMap}
@@ -34,7 +35,11 @@ where
             .kw_refines => AstTag.expr_ty_refined,
             .kw_for => AstTag.expr_ty_for,
             .kw_forall or .kw_exists => return self.quantifier(cp, b),
-            .sep_lt or .punct_lt => return self.contextual(cp),
+            .sep_lt or .punct_lt => return self.contextual(cp, false),
+            .kw_unsafe if self.ahead(1usize) matches .sep_lt or .punct_lt => {
+                self.bump();
+                return self.contextual(cp, true);
+            },
             _ => return self.fn_type(cp, b),
         }
 
@@ -115,7 +120,7 @@ where
         self.require(.punct_gt)
     }
 
-    fn contextual(*self, cp: ParseCheckpoint) -> !AllocErr void {
+    fn contextual(*self, cp: ParseCheckpoint, is_unsafe: bool) -> !AllocErr void {
         let empty_context = self.text() == "<|-";
         self.bump();
         let bindings = self.peek() == TokenKind.ident and self.ahead(1usize) == TokenKind.punct_colon;
@@ -131,7 +136,16 @@ where
 
             self.expr(0u8, .stop_before_angle)!;
             self.angle_end()!;
+            if is_unsafe {
+                var mods = FnModifiers.NONE;
+                mods.is_unsafe = true;
+                return self.finish(cp, .expr_ty_ctx_expr, .header = Header.new(.package, mods));
+            }
             return self.finish(cp, .expr_ty_ctx_expr);
+        }
+
+        if is_unsafe {
+            self.complain("unsafe is only allowed on contextual expression code types")!;
         }
 
         self.expr(0u8, .stop_before_turnstile)!;

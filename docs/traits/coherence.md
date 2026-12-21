@@ -11,10 +11,10 @@
 ## 语法
 
 ~~~text
-impl_trait_def -> comptime? impl (':' id)? expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 impl_def -> comptime? impl (':' id)? expr clauses? { (definition | statement)* }
 impl_use_def -> impl use use_path ';'?
-newtype_def -> newtype id(<parameter*>)? = expr
+newtype_def -> newtype id(<parameter*>)? = pub? expr
 typealias_def -> typealias id(<parameter*>)? = expr
 ~~~
 
@@ -49,13 +49,15 @@ Inherent implementation 属于主体名义类型的定义包。Trait implementat
 
 同一主体和完整接口实例的同精度实现，必须证明共同适用范围为空。无法证明互斥时，不能以“尚未找到反例”接受最终实现世界。不同精度按[实现选择](implementation-resolution.md)处理。两个 phase 参与共同的一致性关系，具体规则见[两相](../comptime/the-comptime-phases-of-traits.md)。
 
+显式负实现（`impl not C for T where ...`，DR-0013 A1）遵守与正向 `impl` 完全相同的定义归属与有序本地身份规则，且参与一致性重叠检查：同一主体与接口实例上，负实现与任何正向实现（不限于同精度）均不得存在共同适用实例。借此，标准库对 `*T`、`Rc<T>`、`MutexGuard<T>`、`Continuation`、`Slice<T>` 等类型声明的 `impl not Send` / `impl not Sync`（DR-0014）能够静态封锁下游包通过本地类型参数为外部非线程安全包装（如 `Rc<Local>`、`*Local`、`MutexGuard<Local>`）注入正向 `Send` / `Sync` 实现。当且仅当当前包同时拥有 `T` 与 `C` 的定义归属权（本地闭合对）时，局部不存在正向实现才可作为开放世界稳定的否定依据；其余跨包开放对必须依赖显式负实现或内建排除规则。
+
 派生产物执行同样的归属和冲突检查。默认方法属于同一份实现，不作为第二份实现参与竞争。
 
 静态定义和 loose 中生成的定义仍遵守各自可见性与最终检查边界。已经交付的实现证据不能通过另一次名称导入被换成其他实现。
 
 ### 具名实现的显式挂载（`impl use`）
 
-同包内可将不带 `pub` 的包私有具名实现（`impl:name`、`comptime impl:name`、`derive:name`）通过 `impl use path;`（支持 `@`、`.` 相对路径及分组 `impl use @m.{a, b}`）显式挂载到合法的规范实现位置（模块作用域，或直接写在 `struct` / `enum` 定义体内）：
+同包内可将不带 `pub` 的包私有具名实现（`impl:name`、`comptime impl:name`、`derive:name`）通过 `impl use path;`（支持普通词法路径、前导 `.` 父级相对路径及分组 `impl use m.{a, b}`）显式挂载到合法的规范实现位置（模块作用域，或直接写在 `struct` / `enum` 定义体内）：
 
 1. **只挂载不绑定名称**：`impl use` 不在挂载作用域引入任何词法名称，不支持通配符 `*`、别名 `as`、可见性修饰（`pub` / `private`）或 `comptime` 前缀，且不得出现在函数体或 `trait`/`impl` 体内。
 2. **不再单独导出**：被挂载的目标必须来自同一包且不可声明为 `pub`，防止同一份实现既随类型/trait 规范导出又以具名视图单独对外导出；挂载后的实现不可再通过 `.as(name)` 显式选中。

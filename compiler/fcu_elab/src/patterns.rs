@@ -693,7 +693,12 @@ pub fn elaborate_pattern(
         )),
         OwnedPatternKind::Binding { by_ref, name, sub } => {
             let inner = match sub {
-                Some(sp) => elaborate_pattern(exec, elab, file, *sp, scrutinee_ty, mutable)?,
+                Some(sp) => {
+                    elab.pattern_whole_binding_depth += 1;
+                    let res = elaborate_pattern(exec, elab, file, *sp, scrutinee_ty, mutable);
+                    elab.pattern_whole_binding_depth -= 1;
+                    res?
+                }
                 None => ElabPattern::exact(elab.body.pat_wild(span), PaPattern::Wild),
             };
             let bind_ty = if *by_ref {
@@ -751,11 +756,13 @@ pub fn elaborate_pattern(
             })
         }
         OwnedPatternKind::ErrorOk(inner_id) => {
-            let ok_ty = match elab.pool().view(scrutinee_ty.core) {
+            let (core, indirect) = match elab.pool().view(scrutinee_ty.core) {
+                TermData::Pointer(inner) => (inner, true),
+                _ => (scrutinee_ty.core, false),
+            };
+            let payload = match elab.pool().view(core) {
                 TermData::ErrorResult { result, .. }
-                | TermData::DeferredErrorResult { result, .. } => {
-                    TypeRef::new(result, scrutinee_ty.env)
-                }
+                | TermData::DeferredErrorResult { result, .. } => result,
                 _ => {
                     let diag = elab.emit_error(
                         pat.span,
@@ -765,6 +772,13 @@ pub fn elaborate_pattern(
                     return Err(ElabError::Failed(diag));
                 }
             };
+            let ok_core = if indirect {
+                elab.pool()
+                    .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(payload))
+            } else {
+                payload
+            };
+            let ok_ty = TypeRef::new(ok_core, scrutinee_ty.env);
             let inner = with_place_step(elab, PaPlaceStep::ErrorOkInner, |elab| {
                 elaborate_pattern(exec, elab, file, *inner_id, ok_ty, mutable)
             })?;
@@ -773,15 +787,19 @@ pub fn elaborate_pattern(
                     .body
                     .pat_error_result(OptTermId::NONE, inner.pat_id, span),
                 pa_pat: PaPattern::ErrorOk(Box::new(inner.pa_pat)),
-                structural_exact: inner.structural_exact,
+                structural_exact: !indirect && inner.structural_exact,
             })
         }
         OwnedPatternKind::ErrorErr(inner_id) => {
+            let (core, indirect) = match elab.pool().view(scrutinee_ty.core) {
+                TermData::Pointer(inner) => (inner, true),
+                _ => (scrutinee_ty.core, false),
+            };
             let is_catch_all_err = matches!(
                 file.pat(*inner_id).kind,
                 OwnedPatternKind::Wild | OwnedPatternKind::Binding { sub: None, .. }
             );
-            let err_list: SmallVec<[TermId; 4]> = match elab.pool().view(scrutinee_ty.core) {
+            let err_list: SmallVec<[TermId; 4]> = match elab.pool().view(core) {
                 TermData::ErrorResult { errors, .. } => errors.into_iter().collect(),
                 TermData::DeferredErrorResult { .. } if is_catch_all_err => SmallVec::new(),
                 _ => {
@@ -811,6 +829,14 @@ pub fn elaborate_pattern(
                 err_list.first().copied()
             };
             let inner_ty = if is_catch_all_err && err_list.len() > 1 {
+                if indirect && !matches!(file.pat(*inner_id).kind, OwnedPatternKind::Wild) {
+                    let diag = elab.emit_error(
+                        pat.span,
+                        Some(2236),
+                        "cannot borrow a multi-error catch-all union in place; match specific error types or dereference the scrutinee",
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
                 let err_union = elab.pool().intern_term(
                     elab.tid(),
                     &semantic_pool::TermKey::ErrorResult {
@@ -821,7 +847,15 @@ pub fn elaborate_pattern(
                 TypeRef::new(err_union, scrutinee_ty.env)
             } else {
                 matched_err
-                    .map(|e| TypeRef::new(e, scrutinee_ty.env))
+                    .map(|e| {
+                        let e_core = if indirect {
+                            elab.pool()
+                                .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(e))
+                        } else {
+                            e
+                        };
+                        TypeRef::new(e_core, scrutinee_ty.env)
+                    })
                     .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE))
             };
             let inner = with_place_step(elab, PaPlaceStep::ErrorErrInner, |elab| {
@@ -848,7 +882,8 @@ pub fn elaborate_pattern(
                     tag,
                     inner: Box::new(inner.pa_pat),
                 },
-                structural_exact: !err_list.is_empty()
+                structural_exact: !indirect
+                    && !err_list.is_empty()
                     && inner.structural_exact
                     && (is_catch_all_err || matched_err.is_some()),
             })
@@ -980,13 +1015,7 @@ pub fn elaborate_pattern(
                     } else if let Ok(s128) = i128::try_from(mag) {
                         (PaPattern::signed(s128), true)
                     } else {
-                        (
-                            PaPattern::EnumVariant {
-                                tag: VariantTag::named(format!("u128:{mag}")),
-                                payload: VariantPayloadPattern::Unit,
-                            },
-                            false,
-                        )
+                        (PaPattern::unsigned(mag), true)
                     };
                     Ok(ElabPattern {
                         pat_id: pat_ir,
@@ -2069,16 +2098,30 @@ pub fn elaborate_pattern(
                     fields,
                     pat.span,
                 )?;
+                check_volatile_ptr_struct_pattern(
+                    exec,
+                    elab,
+                    file,
+                    scrutinee_ty.core,
+                    enum_decl,
+                    fields,
+                )?;
+            }
+            if !is_enum && let Some(sdecl) = enum_decl {
+                check_struct_pattern_access(
+                    exec,
+                    elab,
+                    sdecl,
+                    scrutinee_ty,
+                    &ordered_fields,
+                    fields,
+                    *has_rest,
+                    pat.span,
+                )?;
             }
             if !elab.undo.in_speculative_probe() && (!ordered_fields.is_empty() || is_enum) {
                 for fp in fields {
-                    if let Some(pos) = ordered_fields.iter().position(|(n, _)| n == &fp.name) {
-                        if !is_enum && let Some(sdecl) = enum_decl {
-                            crate::exprs::check_struct_field_visibility(
-                                exec, elab, sdecl, pos, &fp.name, fp.span,
-                            )?;
-                        }
-                    } else {
+                    if ordered_fields.iter().all(|(n, _)| n != &fp.name) {
                         let target_desc = if is_enum {
                             format!("variant `{vname}`")
                         } else {
@@ -2478,15 +2521,27 @@ pub fn elaborate_pattern(
                     },
                 ));
             }
-            let parse_int = |id| match literal_bound(id)? {
-                (false, OwnedLit::Integer(s)) => parse_int_pattern_literal(s),
-                (false, OwnedLit::Char(c)) => Some(*c as i128),
-                (true, OwnedLit::Integer(s)) => {
-                    let magnitude = parse_uint_pattern_literal(s)?;
-                    (magnitude <= i128::MIN.unsigned_abs())
-                        .then(|| magnitude.wrapping_neg() as i128)
+            let parse_int = |id| -> Option<pattern_automata::IntLit> {
+                match literal_bound(id)? {
+                    (false, OwnedLit::Integer(s)) => {
+                        let mag = parse_uint_pattern_literal(s)?;
+                        if let Ok(v) = i128::try_from(mag) {
+                            Some(pattern_automata::IntLit::Signed(v))
+                        } else {
+                            Some(pattern_automata::IntLit::Unsigned(mag))
+                        }
+                    }
+                    (false, OwnedLit::Char(c)) => {
+                        Some(pattern_automata::IntLit::Signed(*c as i128))
+                    }
+                    (true, OwnedLit::Integer(s)) => {
+                        let magnitude = parse_uint_pattern_literal(s)?;
+                        (magnitude <= i128::MIN.unsigned_abs()).then(|| {
+                            pattern_automata::IntLit::Signed(magnitude.wrapping_neg() as i128)
+                        })
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
             let lo = parse_int(*start);
             let hi = parse_int(*end);
@@ -2501,15 +2556,20 @@ pub fn elaborate_pattern(
                 && (lo.is_some() || hi.is_some())
             {
                 if is_char_scrut {
+                    let lit_to_char = |lit: pattern_automata::IntLit| match lit {
+                        pattern_automata::IntLit::Signed(v) => {
+                            u32::try_from(v).ok().and_then(char::from_u32)
+                        }
+                        pattern_automata::IntLit::Unsigned(v) => {
+                            u32::try_from(v).ok().and_then(char::from_u32)
+                        }
+                    };
                     let s_char = match lo {
-                        Some(v) => u32::try_from(v)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .map(pattern_automata::RangeBound::Inclusive),
+                        Some(v) => lit_to_char(v).map(pattern_automata::RangeBound::Inclusive),
                         None => Some(pattern_automata::RangeBound::Unbounded),
                     };
                     let e_char = match hi {
-                        Some(v) => u32::try_from(v).ok().and_then(char::from_u32).map(|c| {
+                        Some(v) => lit_to_char(v).map(|c| {
                             if *inclusive {
                                 pattern_automata::RangeBound::Inclusive(c)
                             } else {
@@ -2533,18 +2593,12 @@ pub fn elaborate_pattern(
                     }
                 } else {
                     let s_bound = match lo {
-                        Some(v) => pattern_automata::RangeBound::Inclusive(
-                            pattern_automata::IntLit::Signed(v),
-                        ),
+                        Some(v) => pattern_automata::RangeBound::Inclusive(v),
                         None => pattern_automata::RangeBound::Unbounded,
                     };
                     let e_bound = match hi {
-                        Some(v) if *inclusive => pattern_automata::RangeBound::Inclusive(
-                            pattern_automata::IntLit::Signed(v),
-                        ),
-                        Some(v) => pattern_automata::RangeBound::Exclusive(
-                            pattern_automata::IntLit::Signed(v),
-                        ),
+                        Some(v) if *inclusive => pattern_automata::RangeBound::Inclusive(v),
+                        Some(v) => pattern_automata::RangeBound::Exclusive(v),
                         None => pattern_automata::RangeBound::Unbounded,
                     };
                     PaPattern::IntRange {
@@ -2597,10 +2651,48 @@ pub fn elaborate_pattern(
         }
         OwnedPatternKind::Then(p1, expr_id, p2) => {
             let e1 = elaborate_pattern(exec, elab, file, *p1, scrutinee_ty, mutable)?;
-            let (ir_e, next_ty) = elaborate_expr(exec, elab, file, *expr_id, None)?;
-            let e2 = elaborate_pattern(exec, elab, file, *p2, next_ty, mutable)?;
-            let pat_ir = elab.body.pat_then(e1.pat_id, ir_e, e2.pat_id, span);
-            Ok(ElabPattern::approx(pat_ir, e1.pa_pat))
+            // The computed expression and subsequent sub-pattern operate on a fresh value,
+            // never on an outer `as whole` observational scrutinee (DR-0020).
+            let prev_whole = std::mem::replace(&mut elab.pattern_whole_binding_depth, 0);
+            let then_res = (|| -> ElabResult<ElabPattern> {
+                let (ir_e, next_ty) = elaborate_expr(exec, elab, file, *expr_id, None)?;
+                let (val_ty, req_ops, _) =
+                    crate::exprs::collect_computation_effects_and_result(elab.pool(), next_ty);
+                if !req_ops.is_empty()
+                    && !(elab.expected_return_ty.is_none() && !elab.captures.is_empty())
+                {
+                    crate::exprs::check_effect_ops_allowed(
+                        elab,
+                        &req_ops,
+                        file.expr(*expr_id).span,
+                    )?;
+                }
+                let saved_collector = elab.match_view_collector.replace(Default::default());
+                let e2_res = elaborate_pattern(exec, elab, file, *p2, val_ty, mutable);
+                let e2_collector = elab.match_view_collector.take().unwrap_or_default();
+                elab.match_view_collector = saved_collector;
+                let e2 = e2_res?;
+                let pat_ir = elab.body.pat_then(e1.pat_id, ir_e, e2.pat_id, span);
+                let pa_pat = if is_pa_pattern_irrefutable(
+                    exec,
+                    elab,
+                    val_ty,
+                    &e2.pa_pat,
+                    Some(&e2_collector),
+                ) {
+                    e1.pa_pat
+                } else {
+                    PaPattern::Case {
+                        id: 0x5000_0000 | (pat_id.0 & 0x0FFF_FFFF),
+                        is_predicate: true,
+                        payload_ty: None,
+                        payload: Box::new(PaPattern::Wild),
+                    }
+                };
+                Ok(ElabPattern::approx(pat_ir, pa_pat))
+            })();
+            elab.pattern_whole_binding_depth = prev_whole;
+            then_res
         }
         OwnedPatternKind::Not(inner_id) => {
             let tmp_loc = elab.alloc_local(
@@ -2611,7 +2703,9 @@ pub fn elaborate_pattern(
             );
             elab.locals.push_scope();
             let outer = elab.or_pat_bindings.take();
+            elab.pattern_whole_binding_depth += 1;
             let inner_res = elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, false);
+            elab.pattern_whole_binding_depth -= 1;
             elab.or_pat_bindings = outer;
             elab.locals.pop_scope();
             let inner = inner_res?;
@@ -2978,13 +3072,37 @@ pub fn elaborate_pattern(
         OwnedPatternKind::Guard(inner_id, guard_expr) => {
             let inner = elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, mutable)?;
             let boolean = TypeRef::from_closed(TermId::BOOL);
-            let (g_expr, guard_ty) = elaborate_expr(exec, elab, file, *guard_expr, Some(boolean))?;
-            let value_ty = crate::exprs::unwrap_computation(elab.pool(), guard_ty);
-            crate::exprs::unify_expected(elab, value_ty, boolean, file.expr(*guard_expr).span)?;
-            Ok(ElabPattern::approx(
-                elab.body.pat_guard(inner.pat_id, g_expr, span),
-                inner.pa_pat,
-            ))
+            let prev_whole = std::mem::replace(&mut elab.pattern_whole_binding_depth, 0);
+            let guard_res = (|| -> ElabResult<ElabPattern> {
+                let (g_expr, guard_ty) =
+                    elaborate_expr(exec, elab, file, *guard_expr, Some(boolean))?;
+                let (value_ty, req_ops, _) =
+                    crate::exprs::collect_computation_effects_and_result(elab.pool(), guard_ty);
+                if !req_ops.is_empty()
+                    && !(elab.expected_return_ty.is_none() && !elab.captures.is_empty())
+                {
+                    crate::exprs::check_effect_ops_allowed(
+                        elab,
+                        &req_ops,
+                        file.expr(*guard_expr).span,
+                    )?;
+                }
+                crate::exprs::unify_expected(elab, value_ty, boolean, file.expr(*guard_expr).span)?;
+                // A guarded sub-pattern may fail at runtime and must never be counted as
+                // covering its enclosing domain in exhaustiveness or irrefutability checks.
+                let pa_pat = PaPattern::Case {
+                    id: 0x6000_0000 | (pat_id.0 & 0x0FFF_FFFF),
+                    is_predicate: true,
+                    payload_ty: None,
+                    payload: Box::new(PaPattern::Wild),
+                };
+                Ok(ElabPattern::approx(
+                    elab.body.pat_guard(inner.pat_id, g_expr, span),
+                    pa_pat,
+                ))
+            })();
+            elab.pattern_whole_binding_depth = prev_whole;
+            guard_res
         }
         OwnedPatternKind::Ref(inner_id) => {
             let pointee = ref_pattern_pointee(exec, elab, scrutinee_ty, pat.span)?;
@@ -3055,7 +3173,7 @@ pub fn elaborate_pattern(
                                 Some((_, dst, hl)) => (elab.intern_sym(dst), *hl),
                                 None => (src_sym, crate::locals::NO_HIR_LOCAL),
                             };
-                            bind_output(
+                            let local = bind_output(
                                 elab,
                                 bind_sym,
                                 hir_loc,
@@ -3064,6 +3182,10 @@ pub fn elaborate_pattern(
                                 false,
                                 pat.span,
                             )?;
+                            if mapped.is_none_or(|(src_n, dst_n, _)| src_n == dst_n) {
+                                elab.locals.slots[local.index()].flags |=
+                                    LocalSlotFlags::CONTEXT_PORT;
+                            }
                         }
                         return Ok(ElabPattern::approx(
                             elab.body.pat_wild(span),
@@ -3120,13 +3242,16 @@ pub fn elaborate_pattern(
                 let mut destinations = SmallVec::<[body_ir::LocalIdx; 4]>::new();
                 for out in &pfrag.outputs {
                     let src = elab.pool().sym_str(out.name).to_string();
-                    let (sym, hir) = match outputs.iter().find(|(name, _, _)| name == &src) {
+                    let mapped = outputs.iter().find(|(name, _, _)| name == &src);
+                    let (sym, hir) = match mapped {
                         Some((_, dst, hir)) => (elab.intern_sym(dst), *hir),
                         None => (out.name, crate::locals::NO_HIR_LOCAL),
                     };
-                    destinations.push(bind_output(
-                        elab, sym, hir, out.ty, mutable, false, pat.span,
-                    )?);
+                    let local = bind_output(elab, sym, hir, out.ty, mutable, false, pat.span)?;
+                    if mapped.is_none_or(|(src_n, dst_n, _)| src_n == dst_n) {
+                        elab.locals.slots[local.index()].flags |= LocalSlotFlags::CONTEXT_PORT;
+                    }
+                    destinations.push(local);
                 }
                 match comptime_vm::cmtt::splice_pattern_into_bindings(
                     &mut elab.body,
@@ -3143,15 +3268,18 @@ pub fn elaborate_pattern(
                                 OptSymId::NONE,
                             ));
                         }
-                        return Ok(ElabPattern::approx(
-                            spliced_pat,
+                        let pa_pat = if spliced_body_pat_is_irrefutable(&elab.body, spliced_pat, 0)
+                        {
+                            PaPattern::Wild
+                        } else {
                             PaPattern::Case {
                                 id: 0x4000_0000 | (pat_id.0 & 0x3FFF_FFFF),
                                 is_predicate: false,
                                 payload_ty: None,
                                 payload: Box::new(PaPattern::Wild),
-                            },
-                        ));
+                            }
+                        };
+                        return Ok(ElabPattern::approx(spliced_pat, pa_pat));
                     }
                     Err(vm_err) => {
                         let diag = elab.emit_error(
@@ -3700,7 +3828,9 @@ fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
 fn pa_pattern_has_synthetic_splice(p: &PaPattern) -> bool {
     match p {
         PaPattern::Case { id, payload, .. } => {
-            (*id & 0xC000_0000) == 0x4000_0000 || pa_pattern_has_synthetic_splice(payload)
+            (*id & 0xC000_0000) == 0x4000_0000
+                || matches!(*id & 0xF000_0000, 0xD000_0000 | 0xE000_0000)
+                || pa_pattern_has_synthetic_splice(payload)
         }
         PaPattern::Or(ps) | PaPattern::Tuple(ps) => ps.iter().any(pa_pattern_has_synthetic_splice),
         PaPattern::List { prefix, rest } => {
@@ -3721,6 +3851,188 @@ fn pa_pattern_has_synthetic_splice(p: &PaPattern) -> bool {
         },
         _ => false,
     }
+}
+
+fn is_trivially_irrefutable_pa_pat(pat: &PaPattern) -> bool {
+    match pat {
+        PaPattern::Wild => true,
+        PaPattern::Bind { subpattern, .. } => is_trivially_irrefutable_pa_pat(subpattern),
+        PaPattern::Tuple(elems) => elems.iter().all(is_trivially_irrefutable_pa_pat),
+        PaPattern::Record(fields) => fields.values().all(is_trivially_irrefutable_pa_pat),
+        _ => false,
+    }
+}
+
+fn pa_pattern_contains_predicate_case(pat: &PaPattern) -> bool {
+    match pat {
+        PaPattern::Case {
+            is_predicate: true, ..
+        } => true,
+        PaPattern::Case { payload, .. } => pa_pattern_contains_predicate_case(payload),
+        PaPattern::Or(ps) | PaPattern::Tuple(ps) => {
+            ps.iter().any(pa_pattern_contains_predicate_case)
+        }
+        PaPattern::List { prefix, rest } => {
+            prefix.iter().any(pa_pattern_contains_predicate_case)
+                || rest
+                    .as_deref()
+                    .is_some_and(pa_pattern_contains_predicate_case)
+        }
+        PaPattern::Record(fs) => fs.values().any(pa_pattern_contains_predicate_case),
+        PaPattern::Bind { subpattern, .. }
+        | PaPattern::OptionalPresent(subpattern)
+        | PaPattern::ErrorOk(subpattern)
+        | PaPattern::ErrorErr {
+            inner: subpattern, ..
+        } => pa_pattern_contains_predicate_case(subpattern),
+        PaPattern::EnumVariant { payload, .. } => match payload {
+            VariantPayloadPattern::Unit => false,
+            VariantPayloadPattern::Tuple(ps) => ps.iter().any(pa_pattern_contains_predicate_case),
+            VariantPayloadPattern::Record(fs) => {
+                fs.values().any(pa_pattern_contains_predicate_case)
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Returns `true` iff a concretely spliced `body_ir` pattern is structurally irrefutable
+/// (matches every inhabitant of its subject type without runtime failure). Used so irrefutable
+/// CMTT pattern splices (`let ~<pat> = value;` and exhaustive `match` arms) are not falsely
+/// treated as refutable cases (`docs/cmtt/patterns-and-arms.md:16-22,478-483`), while genuinely
+/// refutable spliced patterns (literals, guards, variants, optionals, error branches) still
+/// require an `else` block in `let` and fallback arms in `match`.
+fn spliced_body_pat_is_irrefutable(
+    body: &body_ir::BodyIrBuilder,
+    pat: body_ir::PatId,
+    depth: u32,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if pat.is_none() {
+        return true;
+    }
+    match body.pat_view(pat) {
+        body_ir::PatView::Wild | body_ir::PatView::Unit => true,
+        body_ir::PatView::Binding { inner, .. } | body_ir::PatView::Observe { inner, .. } => {
+            inner.is_none() || spliced_body_pat_is_irrefutable(body, inner, depth + 1)
+        }
+        body_ir::PatView::Remap { pattern, .. } => {
+            spliced_body_pat_is_irrefutable(body, pattern, depth + 1)
+        }
+        body_ir::PatView::Tuple(elems) | body_ir::PatView::Record { fields: elems, .. } => elems
+            .iter()
+            .all(|sub| spliced_body_pat_is_irrefutable(body, sub, depth + 1)),
+        body_ir::PatView::AnonRecord(fields) => fields
+            .iter()
+            .all(|(_, sub)| spliced_body_pat_is_irrefutable(body, sub, depth + 1)),
+        body_ir::PatView::Or(alts) => alts
+            .iter()
+            .any(|alt| spliced_body_pat_is_irrefutable(body, alt, depth + 1)),
+        body_ir::PatView::Then { first, next, .. } => {
+            spliced_body_pat_is_irrefutable(body, first, depth + 1)
+                && spliced_body_pat_is_irrefutable(body, next, depth + 1)
+        }
+        body_ir::PatView::OptionalAbsent
+        | body_ir::PatView::OptionalPresent(_)
+        | body_ir::PatView::ErrorResult { .. }
+        | body_ir::PatView::LitInline(_)
+        | body_ir::PatView::LitTerm(_)
+        | body_ir::PatView::LitPending { .. }
+        | body_ir::PatView::VariantUnit { .. }
+        | body_ir::PatView::Variant { .. }
+        | body_ir::PatView::TypeTuple(_)
+        | body_ir::PatView::NominalType { .. }
+        | body_ir::PatView::NormalForm { .. }
+        | body_ir::PatView::Guard { .. }
+        | body_ir::PatView::CodeEvidence(_)
+        | body_ir::PatView::Unknown(_, _) => false,
+    }
+}
+
+/// Returns `true` iff `pat` is provably irrefutable for `scrutinee_ty` using `pattern_automata`.
+pub(crate) fn is_pa_pattern_irrefutable(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    scrutinee_ty: TypeRef,
+    pat: &PaPattern,
+    collector: Option<&MatchViewCollector>,
+) -> bool {
+    if is_trivially_irrefutable_pa_pat(pat) {
+        return true;
+    }
+    if pa_pattern_contains_predicate_case(pat) {
+        return false;
+    }
+    let scrut_is_symbolic = scrutinee_ty.core == TermId::ANY_TYPE
+        || fcu_tyres::contains_symbolic_param(elab.pool(), scrutinee_ty.core)
+        || matches!(
+            elab.pool().view(scrutinee_ty.core),
+            TermData::AssociatedType { .. }
+                | TermData::FieldType { .. }
+                | TermData::ComptimeCall { .. }
+        );
+    if scrut_is_symbolic {
+        return false;
+    }
+    let Ok(arm) = PaMatchArm::new(0, pat.clone(), false) else {
+        return false;
+    };
+    let type_desc = term_to_type_desc_with_views(exec, elab, scrutinee_ty.core, collector);
+    matches!(
+        compile_arms(type_desc, vec![arm], CompileBudget::default()),
+        Ok(output) if output.is_exhaustive
+    )
+}
+
+/// Enforce irrefutability on a `let`/`var` pattern without an `else` branch, reusing the
+/// same `pattern_automata` coverage checker as `match` (`docs/control-flow/pattern-matching/index.md`).
+pub(crate) fn check_let_pattern_irrefutable(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    scrutinee_ty: TypeRef,
+    pat: &PaPattern,
+    collector: Option<&MatchViewCollector>,
+    span: SourceSpan,
+) -> ElabResult<()> {
+    if elab.undo.in_speculative_probe()
+        || elab.in_symbolic_inline_fallback
+        || is_trivially_irrefutable_pa_pat(pat)
+    {
+        return Ok(());
+    }
+    if pa_pattern_contains_predicate_case(pat) {
+        let diag = elab.emit_error(
+            span,
+            Some(2301),
+            "refutable pattern in `let` binding requires an `else` block",
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    if scrutinee_ty.core == TermId::ANY_TYPE {
+        return Ok(());
+    }
+    let Ok(arm) = PaMatchArm::new(0, pat.clone(), false) else {
+        return Ok(());
+    };
+    let type_desc = term_to_type_desc_with_views(exec, elab, scrutinee_ty.core, collector);
+    if let Ok(output) = compile_arms(type_desc, vec![arm], CompileBudget::default())
+        && !output.is_exhaustive
+    {
+        let missing = output
+            .missing_witnesses
+            .first()
+            .map(|w| w.to_string())
+            .unwrap_or_else(|| "_".to_string());
+        let diag = elab.emit_error(
+            span,
+            Some(2301),
+            format!("refutable pattern in `let` binding requires an `else` block: pattern `{missing}` not covered"),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    Ok(())
 }
 
 /// Open enums used for literal coverage cannot be dispatched as runtime
@@ -4336,6 +4648,11 @@ fn term_to_type_desc_inner(
         TermData::Primitive(Primitive::BitVec(w)) => TypeDesc::BitVec(w),
         TermData::Pointer(inner) => {
             if matches!(
+                elab.pool().view(inner),
+                TermData::Optional(_)
+                    | TermData::ErrorResult { .. }
+                    | TermData::DeferredErrorResult { .. }
+            ) || matches!(
                 elab.pool().view(inner),
                 TermData::Nominal { decl, .. }
                     if elab.pt.fcu.decls.meta(decl).is_some_and(|m| matches!(
@@ -5090,6 +5407,86 @@ fn resolve_enum_variant_named_fields(
     (Some(decl), None, Vec::new())
 }
 
+/// Enforce struct/union pattern access rules (DR-0020 Option A, issues 0342, 0273, 0247):
+/// - Reading any field of a `union` in a pattern requires an `unsafe` block or function (`E2272`).
+/// - Every explicitly written field must be visible at the pattern site (`E2271`).
+/// - For owning by-value struct destructuring (not under `as whole` / `not` and not `*S`):
+///   all physical fields (including omitted ones) must be visible (`E2271`), and `Linear`
+///   structs must list every field explicitly without `...` or silent omission (`E7409`).
+#[allow(clippy::too_many_arguments)]
+fn check_struct_pattern_access(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    sdecl: DeclId,
+    scrutinee_ty: TypeRef,
+    ordered_fields: &[(String, TermId)],
+    fields: &[crate::hir_repr::OwnedFieldPat],
+    has_rest: bool,
+    pat_span: SourceSpan,
+) -> ElabResult<()> {
+    if elab.undo.in_speculative_probe() {
+        return Ok(());
+    }
+    for fp in fields {
+        if let Some(pos) = ordered_fields.iter().position(|(n, _)| n == &fp.name) {
+            crate::exprs::check_union_access(elab, sdecl, Some(&fp.name), fp.span)?;
+            crate::exprs::check_struct_field_visibility(exec, elab, sdecl, pos, &fp.name, fp.span)?;
+        }
+    }
+    let is_observational = elab.pattern_whole_binding_depth > 0
+        || matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_));
+    if is_observational {
+        return Ok(());
+    }
+    for (pos, (fname, _)) in ordered_fields.iter().enumerate() {
+        if !fields.iter().any(|fp| fp.name == *fname) {
+            crate::exprs::check_struct_field_visibility(exec, elab, sdecl, pos, fname, pat_span)?;
+        }
+    }
+    elab.pt
+        .ensure_protocol_impl_headers_for_term(scrutinee_ty.core, exec);
+    let is_linear = crate::sigs::is_type_linear(elab.pt.fcu, scrutinee_ty.core, 0)
+        || elab.pt.fcu.protocols.linear_trait.is_some_and(|lt| {
+            !elab
+                .local_impl_overlay
+                .candidates(lt, fcu::TypeHeadKey::nominal(sdecl))
+                .is_empty()
+        });
+    if is_linear {
+        let sname = elab
+            .pt
+            .fcu
+            .decls
+            .meta(sdecl)
+            .map(|m| elab.pool().sym_str(m.name).to_string())
+            .unwrap_or_else(|| elab.format_type_ref(scrutinee_ty));
+        if has_rest {
+            let diag = elab.emit_error(
+                pat_span,
+                Some(7409),
+                format!(
+                    "cannot use `...` to destructure `Linear` struct `{sname}`; all fields must be explicitly listed"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+        if let Some((missing, _)) = ordered_fields
+            .iter()
+            .find(|(fname, _)| !fields.iter().any(|fp| fp.name == *fname))
+        {
+            let diag = elab.emit_error(
+                pat_span,
+                Some(7409),
+                format!(
+                    "cannot omit field `{missing}` when destructuring `Linear` struct `{sname}`; all fields must be explicitly listed"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    }
+    Ok(())
+}
+
 /// Enforce `E2211` when pattern-destructuring through `*PackedStruct` (`^attrs.packed.byte`
 /// or `^attrs.packed.bit`), preventing aligned `*Field` pointers to misaligned byte-packed
 /// fields or invalid LLVM GEP on bit-packed integer storage.
@@ -5131,6 +5528,89 @@ fn check_packed_ptr_struct_pattern(
                 fp.span,
                 Some(2211),
                 "cannot take an aligned pointer to a field of a packed struct",
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    }
+    Ok(())
+}
+
+/// Enforce `E2263` when pattern-destructuring binds a plain pointer (`*T`) to a
+/// `^attrs.mem.volatile` field or field of a `^attrs.mem.volatile` struct whose field type
+/// is not itself `^attrs.mem.volatile` outside an `unsafe` block or function (DR-0015).
+fn check_volatile_ptr_struct_pattern(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    scrutinee_core: TermId,
+    nom_decl: Option<DeclId>,
+    fields: &[crate::hir_repr::OwnedFieldPat],
+) -> ElabResult<()> {
+    if elab.undo.in_speculative_probe() || crate::exprs::is_in_unsafe_or_exempt(elab) {
+        return Ok(());
+    }
+    let is_ptr = matches!(elab.pool().view(scrutinee_core), TermData::Pointer(_));
+    let Some(sdecl) = nom_decl else {
+        return Ok(());
+    };
+    let Ok(hdr) = elab.pt.ensure_nominal_header(sdecl, exec).copied() else {
+        return Ok(());
+    };
+    let struct_volatile = elab.pt.fcu.decls.is_nominal_volatile(sdecl);
+    let inner_core = match elab.pool().view(scrutinee_core) {
+        TermData::Pointer(inner) => inner,
+        _ => scrutinee_core,
+    };
+    let type_args: SmallVec<[TermId; 4]> = match elab.pool().view(inner_core) {
+        TermData::Nominal { args, .. } => args,
+        _ => SmallVec::new(),
+    };
+    let decl_fields = comptime_vm::decode_nominal_fields(elab.pool(), hdr.fields);
+    for fp in fields {
+        let takes_plain_ptr = if is_ptr {
+            !matches!(
+                file.pat(fp.pat).kind,
+                OwnedPatternKind::Wild | OwnedPatternKind::Ref(_)
+            )
+        } else {
+            matches!(
+                file.pat(fp.pat).kind,
+                OwnedPatternKind::Binding { by_ref: true, .. }
+            )
+        };
+        if !takes_plain_ptr {
+            continue;
+        }
+        let field_sym = elab.intern_sym(&fp.name);
+        let Some((fi, df)) = decl_fields
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.name == field_sym)
+        else {
+            continue;
+        };
+        let field_volatile = struct_volatile
+            || elab
+                .pt
+                .fcu
+                .decls
+                .is_field_volatile(elab.pool(), sdecl, fi as u32);
+        if !field_volatile {
+            continue;
+        }
+        let fty = if type_args.is_empty() {
+            df.ty
+        } else {
+            semantic_pool::subst_term(elab.pool(), elab.tid(), df.ty, 0, &type_args)
+        };
+        if !crate::exprs::is_type_self_volatile(exec, elab, fty) {
+            let diag = elab.emit_error(
+                fp.span,
+                Some(2263),
+                format!(
+                    "cannot take a plain pointer to volatile field `{}` in pattern outside an `unsafe` block or function",
+                    fp.name
+                ),
             );
             return Err(ElabError::Failed(diag));
         }
@@ -5334,6 +5814,9 @@ fn find_protocol_impl(
     }
     let mut fallback: Option<(DeclId, fcu::ImplHeaderData, SmallVec<[TermId; 8]>, DeclId)> = None;
     for impl_decl in cands {
+        if elab.pt.fcu.decls.is_negative_impl(impl_decl) {
+            continue;
+        }
         let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec).copied() else {
             continue;
         };
@@ -5383,6 +5866,9 @@ fn has_marker_trait_impl(
     let mut cands = elab.pt.fcu.impl_index.lookup_bucket(tr, head);
     cands.extend(elab.pt.fcu.impl_index.lookup_blankets(tr));
     for impl_decl in cands {
+        if elab.pt.fcu.decls.is_negative_impl(impl_decl) {
+            continue;
+        }
         let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec).copied() else {
             continue;
         };
@@ -6908,6 +7394,22 @@ fn elaborate_struct_payload_fields(
             view_ty.core,
             nom_decl,
             fields,
+            pat_span,
+        )?;
+        check_volatile_ptr_struct_pattern(exec, elab, file, view_ty.core, nom_decl, fields)?;
+    }
+    if !is_enum
+        && let Some(sdecl) = nom_decl
+        && !ordered_fields.is_empty()
+    {
+        check_struct_pattern_access(
+            exec,
+            elab,
+            sdecl,
+            view_ty,
+            &ordered_fields,
+            fields,
+            has_rest,
             pat_span,
         )?;
     }

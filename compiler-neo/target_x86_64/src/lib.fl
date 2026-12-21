@@ -1,0 +1,62 @@
+{-
+    `luna_target_x86_64` — explicit public API re-exports (no wildcard `pub use`).
+-}
+pub use abi.{AbiRegSpec, CallingConv, OsdcContextLayout, gp_mask_2, gp_mask_6}
+pub use crocus_rules.{BUILTIN_CROCUS_RULE_COUNT, CrocusRule, builtin_crocus_rules, count_enabled_rules}
+pub use emit_mach.{EmitMachConfig, EmitMachOutput, emit_mach_func_x86, try_emit_mach_func_x86}
+pub use encode.{CodeBuffer, CodeBufferDisplay}
+pub use errors.{X86CodegenErr, X86EncodeErr}
+pub use fixup.{
+    CodeReloc,
+    FixupKind,
+    FixupTable,
+    FixupTableDisplay,
+    LabelEntry,
+    LabelFixup,
+    LabelId,
+    RelocKind,
+}
+pub use isa.{
+    EncodedMem,
+    EvexMask,
+    EvexP0,
+    EvexP1,
+    EvexP2,
+    IsaFeatureMask,
+    ModRmByte,
+    RexByte,
+    SibByte,
+    VecLen,
+    Vex2Byte1,
+    Vex3Byte1,
+    Vex3Byte2,
+    VexMap,
+    VexPp,
+    encode_mem_operand,
+    fits_i8,
+}
+pub use isel.{
+    IselConfig,
+    X86MachOp,
+    lower_flow_to_mach_x86,
+    try_lower_flow_to_mach_x86,
+    x86_opcode_mnemonic,
+}
+pub use regs.{CondCode, Gpr64, KMaskReg, MemAddr, RegWidth, Scale, XmmReg, YmmReg, ZmmReg}
+pub use tpde.{
+    TPDE_FLAG_IS_CONST_INT,
+    TPDE_FLAG_IS_STACK_ADDR,
+    TPDE_FLAG_LOCAL_ONLY,
+    TPDE_FLAG_LOOP_FIXED,
+    TPDE_FLAG_TRIVIALLY_RECOMP,
+    TpdeConfig,
+    TpdeOutput,
+    TpdePartSlot,
+    TpdeRegLock,
+    TpdeValueSlot,
+    compile_flow_tpde,
+    compute_canonical_section_digest,
+    try_compile_flow_tpde,
+}
+
+use tests;

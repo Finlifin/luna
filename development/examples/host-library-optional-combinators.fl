@@ -2,13 +2,12 @@
     Optional combinators preserve ownership and observe only the outer layer.
     The test harness supplies the real optional and resources packages.
 -}
-use optional.OptionalOps;
 
 struct Token {
     dropped: *bool,
 }
 
-impl resources.Drop for Token {
+impl Drop for Token {
     fn drop(*self) {
         assumes not self.dropped.*.*;
         self.dropped.*.* = true;

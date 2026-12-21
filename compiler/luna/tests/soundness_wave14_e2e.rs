@@ -131,7 +131,10 @@ impl Drop for Tracked {
 }
 
 struct TrackAlloc {}
-impl Allocator for TrackAlloc {
+unsafe impl Allocator for TrackAlloc {
+    spec fn alloc_state_view(*self) -> MemoryView {
+        DEALLOCS'cell
+    }
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }
@@ -377,7 +380,7 @@ fn rwlock_read_return(rw: *RwLock<i32>) -> i32 {
     }# {
         ping() => {
             let r2 = rw.read();
-            return r2.as_ptr().*;
+            return r2.get();
         },
     }
 }
@@ -438,7 +441,7 @@ fn main() -> i32 {
         error _ => true,
     };
     if not write_blocked { return 2; }
-    if r1.as_ptr().* != 42 { return 3; }
+    if r1.get() != 42 { return 3; }
 
     -- Repro 2 (w40_60): single arm local dropped exact once.
     DROPS.store(0u64, AtomicOrdering.seq_cst);
@@ -747,7 +750,10 @@ impl Drop for Tracked {
 }
 
 struct TrackAlloc {}
-impl Allocator for TrackAlloc {
+unsafe impl Allocator for TrackAlloc {
+    spec fn alloc_state_view(*self) -> MemoryView {
+        DEALLOCS'cell
+    }
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }

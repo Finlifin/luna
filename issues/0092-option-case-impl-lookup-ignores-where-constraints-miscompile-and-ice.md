@@ -1,7 +1,7 @@
 # Issue 0092: `OptionCase` Impl Lookup Ignores `where` Constraints, Causing Silent Niche Miscompilation (`Some` → `null`) and LLVM Emission ICE
 
 - **Severity**: Critical (Type-System Unsoundness, Silent Data Corruption, Backend ICE)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - `compiler/fcu/src/fcu.rs:406-495` (`Fcu::resolve_option_case_impl`, `Fcu::has_option_case_impl`)
   - `compiler/fcu_iir/src/llvm_emit.rs:1138-1174` (`has_option_case_in_env`)

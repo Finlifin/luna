@@ -1,0 +1,1239 @@
+{-
+    `luna_egraph.bridge_materialize` — `FlowGraph <-> EGraph` 规范子操映射、安全摄入门禁、递归实体化与原地 Packet 回写。
+
+    核心职责：
+    - 统一 `FlowIntBinOp` (`0..=30`) 与 `AeSubOp` 双向映射；
+    - 守护 `checked_trap` 除余安全摄入与无陷阱纯实体化门禁（严禁将 `may_trap` 子操盖章为 `PURE_PACKET`）；
+    - 提供 `try_materialize_const_node` / `try_materialize_binary_node`、`try_rewrite_{binary,unary}_packet` 与全局值传递重映射。
+-}
+use aegraph.{AeSubOp, bit_width_of_ty}
+use builtin.math.{bit_and, bit_or, bit_xor}
+use errors.EGraphErr;
+use ids.AeNodeId;
+use luna_base.ItemRelSpan;
+use luna_flow_ir.{
+    FlowGraph,
+    FlowIntBinOp,
+    FlowNodeColdRow,
+    FlowNodeFlags,
+    FlowNodeHotRow,
+    FlowNodeId,
+    FlowOpKind,
+    FlowPacket,
+    FlowRegionId,
+    FlowValId,
+    OverflowMode,
+    StateChainId,
+}
+use luna_pool.{RuntimeEnvId, TermId, TypeId}
+use slotted.AppliedId;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct FlowRewriteStats {
+    pub regions_visited: u32,
+    pub nodes_ingested: u32,
+    pub nodes_rewritten: u32,
+    pub nodes_folded_const: u32,
+    pub nodes_elided_identity: u32,
+    pub sat_iters: u16,
+    pub sat_unions: u32,
+    pub used_reference_fallback: bool,
+}
+
+derive Clone, Copy, Eq, Debug for FlowRewriteStats;
+
+unsafe impl Send for FlowRewriteStats {}
+
+unsafe impl Sync for FlowRewriteStats {}
+
+impl FlowRewriteStats {
+    pub const ZERO: Self = Self {
+        regions_visited: 0u32,
+        nodes_ingested: 0u32,
+        nodes_rewritten: 0u32,
+        nodes_folded_const: 0u32,
+        nodes_elided_identity: 0u32,
+        sat_iters: 0u16,
+        sat_unions: 0u32,
+        used_reference_fallback: false,
+    }
+}
+
+-- 全仓统一 `FlowIntBinOp` (0..=30) -> `AeSubOp` 映射
+pub pure fn flow_subop_from_aux(code: u32) -> AeSubOp {
+    let op? = FlowIntBinOp.from_code(code) else { return .none; }
+    op match {
+        .int_add => .int_add,
+        .int_sub => .int_sub,
+        .int_mul => .int_mul,
+        .bit_and => .bit_and,
+        .bit_or => .bit_or,
+        .bit_xor => .bit_xor,
+        .bit_shl => .bit_shl,
+        .bit_shr => .bit_shr,
+        .bit_sar => .bit_sar,
+        .int_sdiv => .int_sdiv,
+        .int_udiv => .int_udiv,
+        .int_srem => .int_srem,
+        .int_urem => .int_urem,
+        .bit_rotl => .bit_rotl,
+        .bit_rotr => .bit_rotr,
+        .bit_andn => .bit_andn,
+        .bit_bextr => .bit_bextr,
+        .bit_blsr => .bit_blsr,
+        .bit_blsi => .bit_blsi,
+        .bit_popcnt => .bit_popcnt,
+        .bit_tzcnt => .bit_tzcnt,
+        .bit_lzcnt => .bit_lzcnt,
+        .bit_pext => .bit_pext,
+        .simd_byte_lut => .simd_byte_lut,
+        .simd_prefix_xor => .simd_prefix_xor,
+        .cmov_select => .cmov_select,
+        .bit_pdep => .bit_pdep,
+        .int_mulhi_u => .int_mulhi_u,
+        .int_mulhi_s => .int_mulhi_s,
+        .int_mulhi_u32 => .int_mulhi_u32,
+        .int_mulhi_s32 => .int_mulhi_s32,
+    }
+}
+
+pub pure fn ae_subop_to_flow_aux(sub: AeSubOp) -> ?u32 {
+    sub match {
+        .int_add => FlowIntBinOp.int_add.code(),
+        .int_sub => FlowIntBinOp.int_sub.code(),
+        .int_mul => FlowIntBinOp.int_mul.code(),
+        .bit_and => FlowIntBinOp.bit_and.code(),
+        .bit_or => FlowIntBinOp.bit_or.code(),
+        .bit_xor => FlowIntBinOp.bit_xor.code(),
+        .bit_shl => FlowIntBinOp.bit_shl.code(),
+        .bit_shr => FlowIntBinOp.bit_shr.code(),
+        .bit_sar => FlowIntBinOp.bit_sar.code(),
+        .int_sdiv => FlowIntBinOp.int_sdiv.code(),
+        .int_udiv => FlowIntBinOp.int_udiv.code(),
+        .int_srem => FlowIntBinOp.int_srem.code(),
+        .int_urem => FlowIntBinOp.int_urem.code(),
+        .bit_rotl => FlowIntBinOp.bit_rotl.code(),
+        .bit_rotr => FlowIntBinOp.bit_rotr.code(),
+        .bit_andn => FlowIntBinOp.bit_andn.code(),
+        .bit_bextr => FlowIntBinOp.bit_bextr.code(),
+        .bit_blsr => FlowIntBinOp.bit_blsr.code(),
+        .bit_blsi => FlowIntBinOp.bit_blsi.code(),
+        .bit_popcnt => FlowIntBinOp.bit_popcnt.code(),
+        .bit_tzcnt => FlowIntBinOp.bit_tzcnt.code(),
+        .bit_lzcnt => FlowIntBinOp.bit_lzcnt.code(),
+        .bit_pext => FlowIntBinOp.bit_pext.code(),
+        .simd_byte_lut => FlowIntBinOp.simd_byte_lut.code(),
+        .simd_prefix_xor => FlowIntBinOp.simd_prefix_xor.code(),
+        .cmov_select => FlowIntBinOp.cmov_select.code(),
+        .bit_pdep => FlowIntBinOp.bit_pdep.code(),
+        .int_mulhi_u => FlowIntBinOp.int_mulhi_u.code(),
+        .int_mulhi_s => FlowIntBinOp.int_mulhi_s.code(),
+        .int_mulhi_u32 => FlowIntBinOp.int_mulhi_u32.code(),
+        .int_mulhi_s32 => FlowIntBinOp.int_mulhi_s32.code(),
+        _ => null,
+    }
+}
+
+pure fn pack_extra_u64(start: u32, len: u32) -> u64 {
+    bit_or(start.as(u64), len.as(u64).wrapping_shl(32u32))
+}
+
+fn is_non_trapping_binary(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    hot: FlowNodeHotRow,
+    pkt: FlowPacket,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return false while not hot.flags.no_trap;
+    if pkt.aux.len_usize() >= 2usize {
+        if graph.packet_aux(pkt, 1usize) is mode_code? do {
+            return false while mode_code == OverflowMode.checked_trap.code()
+                or mode_code == OverflowMode.saturating.code();
+        }
+    }
+    true
+}
+
+fn is_safe_to_ingest_binary(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    hot: FlowNodeHotRow,
+    pkt: FlowPacket,
+    sub: AeSubOp,
+    rhs_const: ?u64,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return true while is_non_trapping_binary(graph, hot, pkt);
+
+    -- 无符号 udiv / urem 当右操作数为已证非零常量时永不除零且永不溢出，可安全摄入改写
+    if sub.code() == AeSubOp.int_udiv.code() or sub.code() == AeSubOp.int_urem.code() {
+        if rhs_const is rv? do {
+            return rv != 0u64;
+        }
+    }
+
+    -- 有符号 sdiv / srem 当右操作数为已证非 0 且非 -1（且非 MIN）常量时永不除零且永不溢出，可安全摄入改写
+    if sub.code() == AeSubOp.int_sdiv.code() or sub.code() == AeSubOp.int_srem.code() {
+        if rhs_const is rv? do {
+            if bit_width_of_ty(hot.result_ty) is bw? do {
+                if bw == 32u32 {
+                    let d32 = rv.as(u32)'bitvec.as(i32);
+                    return d32 != 0i32 and d32 != -1i32 and d32 != i32.MIN;
+                }
+                if bw == 64u32 {
+                    let d64 = rv'bitvec.as(i64);
+                    return d64 != 0i64 and d64 != -1i64 and d64 != i64.MIN;
+                }
+            }
+        }
+    }
+    false
+}
+
+pure fn hash_u32_key(k: u32) -> usize {
+    var z = k.as(u64).wrapping_add(0x9E37_79B9_7F4A_7C15u64);
+    z = bit_xor(z, z.wrapping_shr(30u32)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+    z = bit_xor(z, z.wrapping_shr(27u32)).wrapping_mul(0x94D0_49BB_1331_11EBu64);
+    bit_xor(z, z.wrapping_shr(31u32)).as(usize)
+}
+
+-- O(1) 密集数组映射（索引为 AeNodeId.index() / EClassId.index()），带作用域回滚栈（O(writes) pop）
+struct ScopedDenseU32Map
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    vals: Vec<u32, .A = A, .allocator = allocator>,
+    undo: Vec<Tuple<u32, u32>, .A = A, .allocator = allocator>,
+    scope_marks: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl ScopedDenseU32Map<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn vals_view(*self) -> MemoryView = self.vals.buffer();
+
+    spec fn undo_view(*self) -> MemoryView = self.undo.buffer();
+
+    spec fn scope_view(*self) -> MemoryView = self.scope_marks.buffer();
+
+    fn new() -> Self {
+        Self {
+            vals: Vec<u32, .A = A, .allocator = alloc>.new(),
+            undo: Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new(),
+            scope_marks: Vec<usize, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn get(*self, idx: usize) -> ?u32 {
+        return null while idx >= self.vals.len();
+        let v = self.vals.get(idx).unwrap_or(u32.MAX);
+        if v == u32.MAX { null } else { v }
+    }
+
+    fn try_push_scope(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.scope_view(), .heap)
+                and system(),
+    {
+        self.scope_marks.try_push(self.undo.len())
+    }
+
+    fn pop_scope(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.vals_view(), self.undo_view(), self.scope_view(), .heap)
+                and system(),
+    {
+        if self.scope_marks.pop() is mark? do {
+            while self.undo.len() > mark {
+                let (idx_u32, prev) = self.undo.pop().unwrap();
+                let idx = idx_u32.as(usize);
+                if idx < self.vals.len() {
+                    self.vals.set(idx, prev);
+                }
+            }
+        }
+    }
+
+    fn try_set(*self, idx: usize, val: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.vals_view(), self.undo_view(), .heap)
+                and system(),
+    {
+        if idx >= self.vals.len() {
+            let need = idx + 1usize - self.vals.len();
+            self.vals.try_reserve(need)!;
+            for _ in 0usize..need {
+                self.vals.try_push(u32.MAX)!;
+            }
+        }
+        let prev = self.vals.get(idx).unwrap_or(u32.MAX);
+        return while prev == val;
+        if not self.scope_marks.is_empty() {
+            self.undo.try_push((idx.as(u32), prev))!;
+        }
+        self.vals.set(idx, val);
+    }
+
+    fn try_set_if_absent(*self, idx: usize, val: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.vals_view(), self.undo_view(), .heap)
+                and system(),
+    {
+        return while self.get(idx).is_some();
+        self.try_set(idx, val)
+    }
+}
+
+struct U32ToU32Entry {
+    key: u32,
+    val: u32,
+    prev: u32,
+}
+
+derive Clone, Copy, Eq, Debug for U32ToU32Entry;
+
+-- O(1) 侵入式桶链哈希映射 `u32 -> u32`（支持精确 LIFO 作用域弹出与 O(hops) 传递重映射）
+struct ScopedU32ToU32Map
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    buckets: Vec<u32, .A = A, .allocator = allocator>,
+    entries: Vec<U32ToU32Entry, .A = A, .allocator = allocator>,
+    scope_marks: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl ScopedU32ToU32Map<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+
+    spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
+
+    spec fn scope_view(*self) -> MemoryView = self.scope_marks.buffer();
+
+    fn new() -> Self {
+        Self {
+            buckets: Vec<u32, .A = A, .allocator = alloc>.new(),
+            entries: Vec<U32ToU32Entry, .A = A, .allocator = alloc>.new(),
+            scope_marks: Vec<usize, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn is_empty(*self) -> bool = self.entries.is_empty();
+
+    fn len(*self) -> usize = self.entries.len();
+
+    fn entry_at(*self, idx: usize) -> ?Tuple<u32, u32> {
+        return null while idx >= self.entries.len();
+        let e = self.entries[idx].*;
+        (e.key, e.val)
+    }
+
+    fn get(*self, key: u32) -> ?u32 {
+        let cap = self.buckets.len();
+        return null while cap == 0usize;
+        let b = bit_and(hash_u32_key(key), cap - 1usize);
+        var cur = self.buckets.get(b).unwrap_or(0u32);
+        while cur != 0u32 {
+            let e = self.entries[(cur - 1u32).as(usize)].*;
+            return e.val while e.key == key;
+            cur = e.prev;
+        }
+        null
+    }
+
+    fn resolve_transitive(*self, raw_val: u32) -> u32 {
+        return raw_val while self.entries.is_empty();
+        var cur = raw_val;
+        var hops: usize = 0usize;
+        let limit = self.entries.len();
+        while hops <= limit {
+            if self.get(cur) is next_v? do {
+                break while next_v == cur;
+                cur = next_v;
+                hops += 1usize;
+            } else {
+                break;
+            }
+        }
+        cur
+    }
+
+    fn try_rehash(*self, target_cap: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and system(),
+    {
+        var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
+        for _ in 0usize..target_cap {
+            nb.try_push(0u32)!;
+        }
+        let mask = target_cap - 1usize;
+        for i in 0usize..self.entries.len() {
+            var e = self.entries[i].*;
+            let b = bit_and(hash_u32_key(e.key), mask);
+            e.prev = nb.get(b).unwrap_or(0u32);
+            self.entries.set(i, e);
+            nb.set(b, (i + 1usize).as(u32));
+        }
+        self.buckets.* = nb;
+    }
+
+    fn try_insert(*self, key: u32, val: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and system(),
+    {
+        let cap = self.buckets.len();
+        if cap == 0usize {
+            self.try_rehash(64usize)!;
+        } else if (self.entries.len() + 1usize) * 4usize > cap * 3usize {
+            self.try_rehash(cap * 2usize)!;
+        }
+        let b = bit_and(hash_u32_key(key), self.buckets.len() - 1usize);
+        let prev = self.buckets.get(b).unwrap_or(0u32);
+        let idx = self.entries.len();
+        self.entries.try_push(U32ToU32Entry { key: key, val: val, prev: prev })!;
+        self.buckets.set(b, (idx + 1usize).as(u32));
+    }
+
+    fn try_push_scope(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.scope_view(), .heap)
+                and system(),
+    {
+        self.scope_marks.try_push(self.entries.len())
+    }
+
+    fn pop_scope(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buckets_view(), self.entries_view(), self.scope_view(), .heap)
+                and system(),
+    {
+        if self.scope_marks.pop() is mark? do {
+            let cap = self.buckets.len();
+            while self.entries.len() > mark {
+                let e = self.entries.pop().unwrap();
+                if cap > 0usize {
+                    let b = bit_and(hash_u32_key(e.key), cap - 1usize);
+                    self.buckets.set(b, e.prev);
+                }
+            }
+        }
+    }
+}
+
+struct U32ToU64Entry {
+    key: u32,
+    val: u64,
+    prev: u32,
+}
+
+derive Clone, Copy, Eq, Debug for U32ToU64Entry;
+
+struct ScopedU32ToU64Map
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    buckets: Vec<u32, .A = A, .allocator = allocator>,
+    entries: Vec<U32ToU64Entry, .A = A, .allocator = allocator>,
+    scope_marks: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl ScopedU32ToU64Map<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+
+    spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
+
+    spec fn scope_view(*self) -> MemoryView = self.scope_marks.buffer();
+
+    fn new() -> Self {
+        Self {
+            buckets: Vec<u32, .A = A, .allocator = alloc>.new(),
+            entries: Vec<U32ToU64Entry, .A = A, .allocator = alloc>.new(),
+            scope_marks: Vec<usize, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn get(*self, key: u32) -> ?u64 {
+        let cap = self.buckets.len();
+        return null while cap == 0usize;
+        let b = bit_and(hash_u32_key(key), cap - 1usize);
+        var cur = self.buckets.get(b).unwrap_or(0u32);
+        while cur != 0u32 {
+            let e = self.entries[(cur - 1u32).as(usize)].*;
+            return e.val while e.key == key;
+            cur = e.prev;
+        }
+        null
+    }
+
+    fn try_rehash(*self, target_cap: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and system(),
+    {
+        var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
+        for _ in 0usize..target_cap {
+            nb.try_push(0u32)!;
+        }
+        let mask = target_cap - 1usize;
+        for i in 0usize..self.entries.len() {
+            var e = self.entries[i].*;
+            let b = bit_and(hash_u32_key(e.key), mask);
+            e.prev = nb.get(b).unwrap_or(0u32);
+            self.entries.set(i, e);
+            nb.set(b, (i + 1usize).as(u32));
+        }
+        self.buckets.* = nb;
+    }
+
+    fn try_insert(*self, key: u32, val: u64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and system(),
+    {
+        let cap = self.buckets.len();
+        if cap == 0usize {
+            self.try_rehash(64usize)!;
+        } else if (self.entries.len() + 1usize) * 4usize > cap * 3usize {
+            self.try_rehash(cap * 2usize)!;
+        }
+        let b = bit_and(hash_u32_key(key), self.buckets.len() - 1usize);
+        let prev = self.buckets.get(b).unwrap_or(0u32);
+        let idx = self.entries.len();
+        self.entries.try_push(U32ToU64Entry { key: key, val: val, prev: prev })!;
+        self.buckets.set(b, (idx + 1usize).as(u32));
+    }
+
+    fn try_push_scope(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.scope_view(), .heap)
+                and system(),
+    {
+        self.scope_marks.try_push(self.entries.len())
+    }
+
+    fn pop_scope(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buckets_view(), self.entries_view(), self.scope_view(), .heap)
+                and system(),
+    {
+        if self.scope_marks.pop() is mark? do {
+            let cap = self.buckets.len();
+            while self.entries.len() > mark {
+                let e = self.entries.pop().unwrap();
+                if cap > 0usize {
+                    let b = bit_and(hash_u32_key(e.key), cap - 1usize);
+                    self.buckets.set(b, e.prev);
+                }
+            }
+        }
+    }
+}
+
+struct U32ToAeEntry {
+    key: u32,
+    val: AeNodeId,
+    prev: u32,
+}
+
+derive Clone, Copy, Eq, Debug for U32ToAeEntry;
+
+struct ScopedU32ToAeMap
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    buckets: Vec<u32, .A = A, .allocator = allocator>,
+    entries: Vec<U32ToAeEntry, .A = A, .allocator = allocator>,
+    scope_marks: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl ScopedU32ToAeMap<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+
+    spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
+
+    spec fn scope_view(*self) -> MemoryView = self.scope_marks.buffer();
+
+    fn new() -> Self {
+        Self {
+            buckets: Vec<u32, .A = A, .allocator = alloc>.new(),
+            entries: Vec<U32ToAeEntry, .A = A, .allocator = alloc>.new(),
+            scope_marks: Vec<usize, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn get(*self, key: u32) -> ?AeNodeId {
+        let cap = self.buckets.len();
+        return null while cap == 0usize;
+        let b = bit_and(hash_u32_key(key), cap - 1usize);
+        var cur = self.buckets.get(b).unwrap_or(0u32);
+        while cur != 0u32 {
+            let e = self.entries[(cur - 1u32).as(usize)].*;
+            return e.val while e.key == key;
+            cur = e.prev;
+        }
+        null
+    }
+
+    fn try_rehash(*self, target_cap: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and system(),
+    {
+        var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
+        for _ in 0usize..target_cap {
+            nb.try_push(0u32)!;
+        }
+        let mask = target_cap - 1usize;
+        for i in 0usize..self.entries.len() {
+            var e = self.entries[i].*;
+            let b = bit_and(hash_u32_key(e.key), mask);
+            e.prev = nb.get(b).unwrap_or(0u32);
+            self.entries.set(i, e);
+            nb.set(b, (i + 1usize).as(u32));
+        }
+        self.buckets.* = nb;
+    }
+
+    fn try_insert(*self, key: u32, val: AeNodeId) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and system(),
+    {
+        let cap = self.buckets.len();
+        if cap == 0usize {
+            self.try_rehash(64usize)!;
+        } else if (self.entries.len() + 1usize) * 4usize > cap * 3usize {
+            self.try_rehash(cap * 2usize)!;
+        }
+        let b = bit_and(hash_u32_key(key), self.buckets.len() - 1usize);
+        let prev = self.buckets.get(b).unwrap_or(0u32);
+        let idx = self.entries.len();
+        self.entries.try_push(U32ToAeEntry { key: key, val: val, prev: prev })!;
+        self.buckets.set(b, (idx + 1usize).as(u32));
+    }
+
+    fn try_push_scope(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.scope_view(), .heap)
+                and system(),
+    {
+        self.scope_marks.try_push(self.entries.len())
+    }
+
+    fn pop_scope(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buckets_view(), self.entries_view(), self.scope_view(), .heap)
+                and system(),
+    {
+        if self.scope_marks.pop() is mark? do {
+            let cap = self.buckets.len();
+            while self.entries.len() > mark {
+                let e = self.entries.pop().unwrap();
+                if cap > 0usize {
+                    let b = bit_and(hash_u32_key(e.key), cap - 1usize);
+                    self.buckets.set(b, e.prev);
+                }
+            }
+        }
+    }
+}
+
+struct U32ToAppEntry {
+    key: u32,
+    val: AppliedId,
+    prev: u32,
+}
+
+derive Clone, Copy, Eq, Debug for U32ToAppEntry;
+
+struct U32ToAppMap
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    buckets: Vec<u32, .A = A, .allocator = allocator>,
+    entries: Vec<U32ToAppEntry, .A = A, .allocator = allocator>,
+}
+
+impl U32ToAppMap<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+
+    spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
+
+    fn new() -> Self {
+        Self {
+            buckets: Vec<u32, .A = A, .allocator = alloc>.new(),
+            entries: Vec<U32ToAppEntry, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn get(*self, key: u32) -> ?AppliedId {
+        let cap = self.buckets.len();
+        return null while cap == 0usize;
+        let b = bit_and(hash_u32_key(key), cap - 1usize);
+        var cur = self.buckets.get(b).unwrap_or(0u32);
+        while cur != 0u32 {
+            let e = self.entries[(cur - 1u32).as(usize)].*;
+            return e.val while e.key == key;
+            cur = e.prev;
+        }
+        null
+    }
+
+    fn try_rehash(*self, target_cap: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and system(),
+    {
+        var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
+        for _ in 0usize..target_cap {
+            nb.try_push(0u32)!;
+        }
+        let mask = target_cap - 1usize;
+        for i in 0usize..self.entries.len() {
+            var e = self.entries[i].*;
+            let b = bit_and(hash_u32_key(e.key), mask);
+            e.prev = nb.get(b).unwrap_or(0u32);
+            self.entries.set(i, e);
+            nb.set(b, (i + 1usize).as(u32));
+        }
+        self.buckets.* = nb;
+    }
+
+    fn try_insert(*self, key: u32, val: AppliedId) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and system(),
+    {
+        let cap = self.buckets.len();
+        if cap == 0usize {
+            self.try_rehash(64usize)!;
+        } else if (self.entries.len() + 1usize) * 4usize > cap * 3usize {
+            self.try_rehash(cap * 2usize)!;
+        }
+        let b = bit_and(hash_u32_key(key), self.buckets.len() - 1usize);
+        let prev = self.buckets.get(b).unwrap_or(0u32);
+        let idx = self.entries.len();
+        self.entries.try_push(U32ToAppEntry { key: key, val: val, prev: prev })!;
+        self.buckets.set(b, (idx + 1usize).as(u32));
+    }
+}
+
+pure fn is_float_ty(ty: TypeId) -> bool {
+    let raw = ty.term().raw_u32();
+    raw == TermId.ty_f16.raw_u32()
+        or raw == TermId.ty_bf16.raw_u32()
+        or raw == TermId.ty_f32.raw_u32()
+        or raw == TermId.ty_f64.raw_u32()
+}
+
+fn pack_simd_aux_u64(graph: *FlowGraph<.A = A, .allocator = alloc>, pkt: FlowPacket) -> ?u64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while pkt.aux.len_usize() != 4usize;
+    let a0 = graph.packet_aux(pkt, 0usize)?;
+    let a1 = graph.packet_aux(pkt, 1usize)?;
+    let a2 = graph.packet_aux(pkt, 2usize)?;
+    let a3 = graph.packet_aux(pkt, 3usize)?;
+    return null while a0 > 0xFFFFu32 or a1 > 0xFFFFu32 or a2 > 0xFFFFu32 or a3 > 0xFFFFu32;
+    bit_or(
+        bit_or(a0.as(u64), a1.as(u64).wrapping_shl(16u32)),
+        bit_or(a2.as(u64).wrapping_shl(32u32), a3.as(u64).wrapping_shl(48u32)),
+    )
+}
+
+fn try_rewrite_ptr_field_packet(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    hot: FlowNodeHotRow,
+    new_base: FlowValId,
+    new_off_u32: u32,
+) -> ![AllocErr, EGraphErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(graph.extra_view(), graph.undo_view(), .heap)
+            and system(),
+{
+    let start = hot.data'bitvec[0..32].as(u32).as(usize);
+    let len = hot.data'bitvec[32..64].as(u32).as(usize);
+    return error EGraphErr.InvalidNodeId while len < 4usize;
+
+    var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(len)!;
+    for j in 0usize..len {
+        let w = graph.extra_word(start + j).ok_or(EGraphErr.InvalidNodeId)!;
+        words.try_push(w)!;
+    }
+    let n_vin = words.get(0usize).unwrap().as(usize);
+    let n_sin = words.get(1usize).unwrap().as(usize);
+    let n_vout = words.get(2usize).unwrap().as(usize);
+    let n_sout = words.get(3usize).unwrap().as(usize);
+    let aux_off = 4usize + n_vin + n_sin + n_vout + n_sout;
+    return error EGraphErr.InvalidNodeId while n_vin < 1usize or aux_off >= words.len();
+
+    words.set(4usize, new_base.raw_u32());
+    words.set(aux_off, new_off_u32);
+    let es = graph.try_push_extra_words(words.as_slice())!;
+    var next_hot = hot;
+    next_hot.data = pack_extra_u64(es.start, es.len);
+    graph.try_update_hot_row(nid, next_hot)! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return error EGraphErr.InvalidNodeId,
+    }
+}
+
+const MAX_MATERIALIZE_DEPTH: usize = 10usize;
+
+-- 防御性纯化门禁：递归实体化仅允许绝对无陷阱/无访存子操（严禁把 may_trap 子操盖章为 PURE_PACKET）
+pure fn is_safe_pure_materialize_aux(aux0: u32) -> bool {
+    let op? = FlowIntBinOp.from_code(aux0) else { return false; }
+    not op.may_trap()
+}
+
+fn try_materialize_const_node(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    ty: TypeId,
+    val: u64,
+    pre_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, EGraphErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, pre_nodes, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(graph.hot_view(), graph.cold_view(), graph.env_view(), pre_nodes.buffer(), .heap)
+            and system(),
+{
+    let nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: region,
+                    result_ty: ty,
+                    data: val,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            )!;
+    pre_nodes.try_push(nid.raw_u32())!;
+    FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)
+}
+
+fn try_materialize_binary_node(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    ty: TypeId,
+    aux0: u32,
+    lhs: FlowValId,
+    rhs: ?FlowValId,
+    pre_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, EGraphErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, pre_nodes, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.extra_view(),
+                graph.env_view(),
+                pre_nodes.buffer(),
+                .heap,
+            )
+            and system(),
+{
+    let aux = [aux0, OverflowMode.wrapping.code()];
+    let out_tys = [ty];
+    let data = if rhs is rv? do {
+        let vin2 = [lhs, rv];
+        graph
+            .try_encode_packet(
+                vin2.as_slice(),
+                Slice<StateChainId>.empty(),
+                out_tys.as_slice(),
+                Slice<StateChainId>.empty(),
+                aux.as_slice(),
+            )!
+    } else {
+        let vin1 = [lhs];
+        graph
+            .try_encode_packet(
+                vin1.as_slice(),
+                Slice<StateChainId>.empty(),
+                out_tys.as_slice(),
+                Slice<StateChainId>.empty(),
+                aux.as_slice(),
+            )!
+    }
+    let nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: region,
+                    result_ty: ty,
+                    data: data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            )!;
+    pre_nodes.try_push(nid.raw_u32())!;
+    FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)
+}
+
+fn try_rewrite_binary_packet(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    hot: FlowNodeHotRow,
+    new_lhs: FlowValId,
+    new_rhs: FlowValId,
+    new_aux0: u32,
+    force_wrapping_no_trap: bool,
+) -> ![AllocErr, EGraphErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(graph.extra_view(), graph.undo_view(), .heap)
+            and system(),
+{
+    let start = hot.data'bitvec[0..32].as(u32).as(usize);
+    let len = hot.data'bitvec[32..64].as(u32).as(usize);
+    return error EGraphErr.InvalidNodeId while len < 4usize;
+
+    var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(len)!;
+    for j in 0usize..len {
+        let w = graph.extra_word(start + j).ok_or(EGraphErr.InvalidNodeId)!;
+        words.try_push(w)!;
+    }
+    let n_vin = words.get(0usize).unwrap().as(usize);
+    let n_sin = words.get(1usize).unwrap().as(usize);
+    let n_vout = words.get(2usize).unwrap().as(usize);
+    let n_sout = words.get(3usize).unwrap().as(usize);
+    let aux_off = 4usize + n_vin + n_sin + n_vout + n_sout;
+    return error EGraphErr.InvalidNodeId while n_vin < 2usize or aux_off >= words.len();
+
+    words.set(4usize, new_lhs.raw_u32());
+    words.set(5usize, new_rhs.raw_u32());
+    words.set(aux_off, new_aux0);
+    let clear_trap = if FlowIntBinOp.from_code(new_aux0) is bin_op? do {
+        let never_trapping = bin_op match {
+            .int_add or .int_sub or .int_mul => false,
+            _ => not bin_op.is_div_rem(),
+        }
+        never_trapping or (force_wrapping_no_trap and not bin_op.is_div_rem())
+    } else {
+        false
+    }
+    if clear_trap and aux_off + 1usize < words.len() {
+        if words.get(aux_off + 1usize).unwrap() == OverflowMode.checked_trap.code() {
+            words.set(aux_off + 1usize, OverflowMode.wrapping.code());
+        }
+    }
+
+    let es = graph.try_push_extra_words(words.as_slice())!;
+    var next_hot = hot;
+    next_hot.data = pack_extra_u64(es.start, es.len);
+    if clear_trap {
+        next_hot.flags.no_trap = true;
+    }
+    graph.try_update_hot_row(nid, next_hot)! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return error EGraphErr.InvalidNodeId,
+    }
+}
+
+-- 真 1 输入 Packet 重写（用于 bit_blsr / bit_blsi / bit_popcnt / bit_tzcnt / bit_lzcnt，保留 state_in/val_out_tys/state_out/aux[1..]）
+fn try_rewrite_unary_packet(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    hot: FlowNodeHotRow,
+    new_lhs: FlowValId,
+    new_aux0: u32,
+) -> ![AllocErr, EGraphErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(graph.extra_view(), graph.undo_view(), .heap)
+            and system(),
+{
+    let start = hot.data'bitvec[0..32].as(u32).as(usize);
+    let len = hot.data'bitvec[32..64].as(u32).as(usize);
+    return error EGraphErr.InvalidNodeId while len < 4usize;
+
+    let n_vin = graph.extra_word(start).ok_or(EGraphErr.InvalidNodeId)!.as(usize);
+    let n_sin = graph.extra_word(start + 1usize).ok_or(EGraphErr.InvalidNodeId)!.as(usize);
+    let n_vout = graph.extra_word(start + 2usize).ok_or(EGraphErr.InvalidNodeId)!.as(usize);
+    let n_sout = graph.extra_word(start + 3usize).ok_or(EGraphErr.InvalidNodeId)!.as(usize);
+    let old_aux_off = 4usize + n_vin + n_sin + n_vout + n_sout;
+    return error EGraphErr.InvalidNodeId while old_aux_off >= len;
+
+    let tail_start = 4usize + n_vin;
+    let new_len = 5usize + (len - tail_start);
+    var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(new_len)!;
+    words.try_push(1u32)!;
+    words.try_push(n_sin.as(u32))!;
+    words.try_push(n_vout.as(u32))!;
+    words.try_push(n_sout.as(u32))!;
+    words.try_push(new_lhs.raw_u32())!;
+    for j in tail_start..len {
+        let w = graph.extra_word(start + j).ok_or(EGraphErr.InvalidNodeId)!;
+        if j == old_aux_off {
+            words.try_push(new_aux0)!;
+        } else {
+            words.try_push(w)!;
+        }
+    }
+
+    let es = graph.try_push_extra_words(words.as_slice())!;
+    var next_hot = hot;
+    next_hot.data = pack_extra_u64(es.start, es.len);
+    graph.try_update_hot_row(nid, next_hot)! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return error EGraphErr.InvalidNodeId,
+    }
+}
+
+-- 将全部被恒等消去/GVN/Load-CSE/SLF 替换的旧 FlowValId 在全图节点 val_in 与区域 results 中 O(1) 哈希统一重写
+fn try_patch_global_val_remap_map(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    val_remap: *ScopedU32ToU32Map<.A = A, .allocator = alloc>,
+) -> ![AllocErr, EGraphErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, val_remap, A.as(Allocator).alloc_state_view(alloc))
+            and read(val_remap.buckets_view(), val_remap.entries_view(), .heap)
+            and write(.heap)
+            and kill(graph.extra_view(), graph.undo_view(), .heap)
+            and system(),
+{
+    return while val_remap.is_empty();
+
+    for i in 0usize..graph.node_count() {
+        let nid = FlowNodeId.from_index(i).ok_or(EGraphErr.InvalidNodeId)!;
+        let hot = graph.hot_row(nid).ok_or(EGraphErr.InvalidNodeId)!;
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let start = hot.data'bitvec[0..32].as(u32).as(usize);
+        let len = hot.data'bitvec[32..64].as(u32).as(usize);
+        continue while len < 4usize;
+        let n_vin = graph.extra_word(start).unwrap_or(0u32).as(usize);
+        continue while n_vin == 0usize or 4usize + n_vin > len;
+
+        var changed = false;
+        for j in 0usize..n_vin {
+            let old_v = graph.extra_word(start + 4usize + j).unwrap_or(0u32);
+            let new_v = val_remap.resolve_transitive(old_v);
+            if new_v != old_v {
+                changed = true;
+                break;
+            }
+        }
+        continue while not changed;
+
+        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(len)!;
+        for j in 0usize..len {
+            words.try_push(graph.extra_word(start + j).unwrap_or(0u32))!;
+        }
+        for j in 0usize..n_vin {
+            let old_v = words.get(4usize + j).unwrap();
+            words.set(4usize + j, val_remap.resolve_transitive(old_v));
+        }
+        let es = graph.try_push_extra_words(words.as_slice())!;
+        var next_hot = hot;
+        next_hot.data = pack_extra_u64(es.start, es.len);
+        graph.try_update_hot_row(nid, next_hot)! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => return error EGraphErr.InvalidNodeId,
+        }
+    }
+
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).ok_or(EGraphErr.InvalidNodeId)!;
+        let rrow = graph.region_row(rid).ok_or(EGraphErr.InvalidNodeId)!;
+        continue while rrow.results.len == 0u32;
+
+        let rs = rrow.results.start_usize();
+        let rl = rrow.results.len_usize();
+        var changed = false;
+        for j in 0usize..rl {
+            let old_v = graph.extra_word(rs + j).unwrap_or(0u32);
+            if val_remap.resolve_transitive(old_v) != old_v {
+                changed = true;
+                break;
+            }
+        }
+        continue while not changed;
+
+        var res_words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rl)!;
+        for j in 0usize..rl {
+            let old_v = graph.extra_word(rs + j).unwrap_or(0u32);
+            res_words.try_push(val_remap.resolve_transitive(old_v))!;
+        }
+        var next_rrow = rrow;
+        next_rrow.results = graph.try_push_extra_words(res_words.as_slice())!;
+        graph.try_update_region_row(rid, next_rrow)! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => return error EGraphErr.InvalidNodeId,
+        }
+    }
+}

@@ -45,35 +45,101 @@ impl Pattern {
     }
 
     fn digits(*self, text: str, start: u64) -> !ElabErr void {
+        let radix = 1u32.wrapping_shl(self.step.*);
         var at = start;
         while at < text.byte_length() {
             let byte = text.byte(at).unwrap();
             at += 1u64;
             continue while byte == 95u8;
+            if byte == 120u8 or byte == 88u8 or byte == 63u8 {
+                self.segment(self.step.*, null)!;
+                continue;
+            }
             let digit = byte match {
                 48u8..=57u8 => byte - 48u8,
                 65u8..=70u8 => byte - 55u8,
                 97u8..=102u8 => byte - 87u8,
                 _ => return error ElabErr.InvalidPattern,
             }
+            return error ElabErr.InvalidPattern while digit.as(u32) >= radix;
             self.segment(self.step.*, digit.as(u128))!;
         }
     }
 }
 
-fn leaf(b: *Binder, id: HirNodeId, width: u32) -> !ElabErr BitEncoding {
+fn pattern_unsigned(b: *Binder, id: HirNodeId) -> !ElabErr u128 {
     let h = b.input.hir.*;
-    let variant = h.node(id).unwrap();
-    let root = h.child(id, 0usize).ok_or(ElabErr.InvalidPattern)!;
-    if variant.flags == 5u16 {
-        return BitEncoding.fixed(width, unsigned(b, root)!).ok_or(ElabErr.InvalidPattern);
+    let node = h.node(id).unwrap();
+    if node.element is .pattern(pat) do {
+        let tag = h.pat_tag(pat).ok_or(ElabErr.InvalidPattern)!;
+        if tag == .const_pat or (tag == .bitvec_pat and node.children.is_empty()) {
+            let token = node.token.ok_or(ElabErr.InvalidPattern)!;
+            let text = b.fc.*.strings.get(token).ok_or(ElabErr.InvalidPattern)!;
+            return literals.integer(text)!;
+        }
     }
-    return error ElabErr.InvalidPattern while variant.flags != 4u16;
+    unsigned(b, id)
+}
+
+fn range_leaf(b: *Binder, id: HirNodeId, width: u32, bound: bool) -> !ElabErr BitEncoding {
+    let h = b.input.hir.*;
+    let range = h.node(id).unwrap();
+    let max_val = if width == 128u32 { u128.MAX } else { 1u128.wrapping_shl(width) - 1u128 }
+    let has_lo = range.flags % 2u16 != 0u16;
+    let inclusive = range.flags >= 2u16;
+    let lo = if has_lo {
+        pattern_unsigned(b, h.child(id, 0usize).ok_or(ElabErr.InvalidPattern)!)!
+    } else {
+        0u128
+    }
+    let hi_idx = has_lo.select(1usize, 0usize);
+    let hi = if hi_idx < range.children.len_usize() {
+        let raw_hi = pattern_unsigned(b, h.child(id, hi_idx).ok_or(ElabErr.InvalidPattern)!)!;
+        if inclusive {
+            raw_hi
+        } else {
+            return error ElabErr.InvalidPattern while raw_hi == 0u128;
+            raw_hi - 1u128
+        }
+    } else {
+        max_val
+    }
+    if lo == hi and not bound {
+        return BitEncoding.fixed(width, lo).ok_or(ElabErr.InvalidPattern);
+    }
+    let captures = if bound { max_val } else { 0u128 }
+    BitEncoding.range(width, lo, hi, .captures = captures).ok_or(ElabErr.InvalidPattern)
+}
+
+fn has_wild_digit(text: str, start: u64) -> bool {
+    var at = start;
+    while at < text.byte_length() {
+        let byte = text.byte(at).unwrap();
+        return true while byte == 120u8 or byte == 88u8 or byte == 63u8;
+        at += 1u64;
+    }
+    false
+}
+
+fn bitvec_leaf(
+    b: *Binder,
+    root: HirNodeId,
+    width: u32,
+    base: TermId,
+    allow_scalar: bool,
+) -> !ElabErr BitEncoding {
+    let h = b.input.hir.*;
     let node = h.node(root).unwrap();
-    let .pattern(pat) = node.element else { return error ElabErr.InvalidPattern; }
-    return error ElabErr.InvalidPattern while h.pat_tag(pat) != .bitvec_pat;
     let strings = b.fc.*.strings;
     let token = strings.get(node.token.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.InvalidPattern)!;
+    if
+        allow_scalar
+            and node.children.is_empty()
+            and b.fc.*.pool.tag_of(base) != RawTermTag.primitive_bitvec
+            and not has_wild_digit(token, 2u64)
+    {
+        return BitEncoding.fixed(width, literals.integer(token)!).ok_or(ElabErr.InvalidPattern);
+    }
     let step = token.byte(1u64).ok_or(ElabErr.InvalidPattern)! match {
         98u8 or 66u8 => 1u32,
         111u8 or 79u8 => 3u32,
@@ -90,12 +156,12 @@ fn leaf(b: *Binder, id: HirNodeId, width: u32) -> !ElabErr BitEncoding {
             .typed_pat => {
                 let field = b.resolve(b.child(edge, 1usize)!)!;
                 return error ElabErr.InvalidPattern while b.fc.*.pool.tag_of(field) != .primitive_bitvec;
-                let width = width_of(b, field)!;
-                result.ref.segment(width, null)!;
+                let seg_width = width_of(b, field)!;
+                result.ref.segment(seg_width, null)!;
                 let key = h.node(b.child(edge, 0usize)!).unwrap();
                 let .pattern(binding) = key.element else { return error ElabErr.InvalidPattern; }
                 if h.pat_tag(binding) == .binding {
-                    let bits = BitEncoding.fixed(width, 0u128).unwrap();
+                    let bits = BitEncoding.fixed(seg_width, 0u128).unwrap();
                     result.captures += bits.mask.wrapping_shl(result.remaining);
                 }
             },
@@ -110,6 +176,52 @@ fn leaf(b: *Binder, id: HirNodeId, width: u32) -> !ElabErr BitEncoding {
     BitEncoding { mask: result.mask, value: result.value, captures: result.captures }
 }
 
+fn leaf(b: *Binder, id: HirNodeId, width: u32, base: TermId) -> !ElabErr BitEncoding {
+    let h = b.input.hir.*;
+    let variant = h.node(id).unwrap();
+    let root = h.child(id, 0usize).ok_or(ElabErr.InvalidPattern)!;
+    if variant.flags == 5u16 {
+        return BitEncoding.fixed(width, unsigned(b, root)!).ok_or(ElabErr.InvalidPattern);
+    }
+    return error ElabErr.InvalidPattern while variant.flags != 4u16;
+    let node = h.node(root).unwrap();
+    let .pattern(pat) = node.element else { return error ElabErr.InvalidPattern; }
+    let ptag = h.pat_tag(pat).ok_or(ElabErr.InvalidPattern)!;
+    if ptag == .as_bind {
+        let inner = h.child(root, 0usize).ok_or(ElabErr.InvalidPattern)!;
+        let inner_node = h.node(inner).unwrap();
+        let .pattern(inner_pat) = inner_node.element else { return error ElabErr.InvalidPattern; }
+        let inner_tag = h.pat_tag(inner_pat).ok_or(ElabErr.InvalidPattern)!;
+        if inner_tag == .range_pat {
+            return range_leaf(b, inner, width, true);
+        }
+        if inner_tag == .wild {
+            let max_val = if width == 128u32 { u128.MAX } else { 1u128.wrapping_shl(width) - 1u128 }
+            return BitEncoding
+                .range(width, 0u128, max_val, .captures = max_val)
+                .ok_or(ElabErr.InvalidPattern);
+        }
+        if inner_tag == .bitvec_pat {
+            let enc = bitvec_leaf(b, inner, width, base, false)!;
+            return error ElabErr.InvalidPattern while enc.captures != 0u128;
+            return enc;
+        }
+        return error ElabErr.InvalidPattern;
+    }
+    if ptag == .range_pat {
+        return range_leaf(b, root, width, false);
+    }
+    if ptag == .const_pat {
+        return BitEncoding.fixed(width, pattern_unsigned(b, root)!).ok_or(ElabErr.InvalidPattern);
+    }
+    if ptag == .wild {
+        let max_val = if width == 128u32 { u128.MAX } else { 1u128.wrapping_shl(width) - 1u128 }
+        return BitEncoding.range(width, 0u128, max_val).ok_or(ElabErr.InvalidPattern);
+    }
+    return error ElabErr.InvalidPattern while ptag != .bitvec_pat;
+    bitvec_leaf(b, root, width, base, true)
+}
+
 fn analyze(b: *Binder, base_type: ?TermId, declared_width: ?u32) -> !ElabErr EncodingTable {
     let base = base_type.ok_or(ElabErr.InvalidType)!;
     let width = width_of(b, base)!;
@@ -118,14 +230,14 @@ fn analyze(b: *Binder, base_type: ?TermId, declared_width: ?u32) -> !ElabErr Enc
     var variants = Vec<HirNodeId>.new();
     infra_headers.leaves(b.input.*, b.owner.node.*, variants.ref, 0u32)!;
     for i in 0usize..variants.len() {
-        let item = leaf(b, variants.get(i).unwrap(), width)!;
+        let item = leaf(b, variants.get(i).unwrap(), width, base)!;
         return error ElabErr.InvalidPattern while not table.append(item);
     }
     table
 }
 
 fn inspect(source: str) -> !ElabErr EncodingTable {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let prefix =
         "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; "
         "pub pure comptime fn storage(t:Type) -> Object = { __flurry_enum_base_type:t } "
@@ -167,5 +279,58 @@ test representation_preserves_segment_order_and_requires_disjoint_coverage {
             _ => continue,
         }
         std.panic.panic("invalid representation accepted");
+    }
+}
+
+test discrete_range_variants_support_hex_bounds_and_reject_overlaps {
+    var full = inspect("zero = 0, rest: (1..=255) as val,").unwrap();
+    std.panic.assert(full.exhaustive());
+    std.panic.assert(full.entries()[1usize].is_range.*);
+    std.panic.assert_eq(full.entries()[1usize].range_lo.*, 1u128);
+    std.panic.assert_eq(full.entries()[1usize].range_hi.*, 255u128);
+    std.panic.assert_eq(full.entries()[1usize].captures.*, 255u128);
+
+    var sym = inspect("empty = 0, at: (1..0x80) as index,").unwrap();
+    std.panic.assert(not sym.exhaustive());
+    let at = sym.entries()[1usize].*;
+    std.panic.assert(at.accepts(1u128) and at.accepts(0x7Fu128));
+    std.panic.assert(not at.accepts(0u128) and not at.accepts(0x80u128));
+
+    -- Singleton hex literal, singleton range, bindingless range, outer `as` on bitvec, and bitvec wildcards.
+    var mixed =
+        inspect(
+            "invalid: 0xFF, only: 5..=5, even: 0b0000_000x, low_raw: 0b0001xxxx as raw, at: 0x20..0xFF,",
+        )
+            .unwrap();
+    std.panic.assert(not mixed.exhaustive());
+    std.panic.assert(mixed.entries()[0usize].is_singleton(8u32));
+    std.panic.assert(mixed.entries()[1usize].is_singleton(8u32));
+    std.panic.assert(not mixed.entries()[2usize].is_singleton(8u32));
+    std.panic.assert(mixed.entries()[2usize].accepts(0u128) and mixed.entries()[2usize].accepts(1u128));
+    std.panic.assert(not mixed.entries()[2usize].accepts(2u128));
+    std.panic.assert(not mixed.entries()[3usize].is_singleton(8u32));
+    std.panic.assert_eq(mixed.entries()[3usize].captures.*, 0u128);
+    std
+        .panic
+        .assert(mixed.entries()[3usize].accepts(0x10u128) and mixed.entries()[3usize].accepts(0x1Fu128));
+    std.panic.assert(not mixed.entries()[3usize].accepts(0x20u128));
+    std.panic.assert(not mixed.entries()[4usize].is_singleton(8u32));
+    std
+        .panic
+        .assert(mixed.entries()[4usize].accepts(0x20u128) and mixed.entries()[4usize].accepts(0xFEu128));
+
+    let bad =
+        [
+            "a: (0..=10) as x, b: (10..=20) as y,",
+            "a: 0b0 (x: Bits<7>), b: (100..=200) as y,",
+            "a: (0..0) as x,",
+            "a: (10..5) as x,",
+            "a: 0b0001 (x: Bits<4>) as raw,",
+        ];
+    for i in 0usize..bad.len() {
+        let _ = inspect(bad[i].*)! {
+            _ => continue,
+        }
+        std.panic.panic("invalid range discrete representation accepted");
     }
 }

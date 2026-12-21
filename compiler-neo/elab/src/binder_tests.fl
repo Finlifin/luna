@@ -9,7 +9,7 @@ use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 
 test family_sugar_has_the_same_binder_and_sort_as_explicit_nf {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "typealias Short = for<S: Type> S; typealias Long = pure comptime fn<S: Type> -> S;",
@@ -25,7 +25,7 @@ test family_sugar_has_the_same_binder_and_sort_as_explicit_nf {
 }
 
 test nested_signatures_inherit_receiver_supertraits_and_outer_bounds {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Base {} trait Next :- Base { fn adapt(self) -> Wrapped<Self>; } struct Wrapped "
@@ -47,7 +47,7 @@ test method_argument_cannot_borrow_the_receivers_trait_evidence {
             "where T :- Bound { fn extract(self,x:U) -> Checked<T> where U; }",
         ];
     for i in 0usize..examples.len() {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(examples[i].*, fc.ref.strings);
         let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
         var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
@@ -74,7 +74,7 @@ test method_argument_cannot_borrow_the_receivers_trait_evidence {
 }
 
 test associated_value_specializes_a_function_without_binding_its_ordinary_arguments {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Read { assoc Get: pure comptime fn(Symbol) -> Type; } struct Boxed where A {} pure "
@@ -101,7 +101,7 @@ test associated_value_specializes_a_function_without_binding_its_ordinary_argume
 }
 
 test builtin_overloads_keep_decl_identity_and_type_constants_keep_their_sort {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Opaque: Type = .Any'builtin; const narrow: pure fn(u32) -> ?u8 = "
@@ -133,7 +133,7 @@ test builtin_overloads_keep_decl_identity_and_type_constants_keep_their_sort {
 }
 
 test inferred_compiler_signatures_use_bound_symbols_and_preserve_optional_results {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "const at = .str_byte'builtin; const length = .str_byte_length'builtin; const link = "
@@ -170,8 +170,8 @@ test inferred_compiler_signatures_use_bound_symbols_and_preserve_optional_result
 }
 
 test dense_name_index_matches_lexical_and_export_lookup {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    var files = Vec<luna_hir.FileHir<>>.new();
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir>.new();
     files.push(frontend("struct Local {} struct Nested { const hidden = 4; }", fc.ref.strings));
     files.push(frontend("pub struct Remote {} pub struct Local {} struct Neighbor {}", fc.ref.strings));
     var ranges = Vec<luna_base.ExtraSlice>.new();
@@ -196,8 +196,8 @@ test dense_name_index_matches_lexical_and_export_lookup {
 }
 
 test method_index_keeps_distinct_traits_and_excludes_inherent_members {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    var files = Vec<luna_hir.FileHir<>>.new();
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir>.new();
     files
         .push(
             frontend(
@@ -225,7 +225,7 @@ test method_index_keeps_distinct_traits_and_excludes_inherent_members {
 }
 
 test nominal_and_alias_bindings_shadow_primitive_spellings {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Float { bits:f64, } typealias Integer = u32; typealias Wrapped = Float; typealias "

@@ -1,18 +1,9 @@
--- Build run with --discard-result --copy-protocol Duplicate --drop-protocol Retire.
 -- The entry delivers an owned success/error payload; the host adapter retires it.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 struct Ticket {
     ready: bool,
 }
 
-impl Retire for Ticket {
+impl Drop for Ticket {
     fn drop(*self) {
         assumes self.ready.*;
         self.ready.* = false;
@@ -21,7 +12,7 @@ impl Retire for Ticket {
 
 newtype Envelope = Ticket;
 
-impl Retire for Envelope {
+impl Drop for Envelope {
     fn drop(*self) {}
 }
 

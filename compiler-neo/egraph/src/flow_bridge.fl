@@ -1,0 +1,11 @@
+{-
+    `luna_egraph.flow_bridge` — `FlowGraph <-> EGraph` 真实原地重写桥接公开门面。
+
+    子模块划分：
+    - `bridge_materialize`：规范 `FlowIntBinOp` 映射、安全摄入门禁、递归实体化与原地 Packet 重写；
+    - `bridge_ae`：`-O1` 单遍 `AeGraph` 原地改写通道；
+    - `bridge_statewalk`：`max-opt` 有界 `egglog + SlottedEGraph + Statewalk DP` 原地改写通道。
+-}
+pub use bridge_ae.{apply_aegraph_to_flow, try_apply_aegraph_to_flow}
+pub use bridge_materialize.{FlowRewriteStats, ae_subop_to_flow_aux, flow_subop_from_aux}
+pub use bridge_statewalk.{apply_statewalk_extraction_to_flow, try_apply_statewalk_extraction_to_flow}

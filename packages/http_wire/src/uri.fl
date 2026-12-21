@@ -206,7 +206,7 @@ fn parse_ipv6_authority(auth: str, base: *u8, host_start: usize, len: usize, use
 
 fn parse_authority(auth: str) -> &auth !WireErr AuthorityParts {
     let len = auth.len();
-    let base = auth.ptr();
+    let base = unsafe { auth.ptr() };
     var host_start: usize = 0usize;
     var userinfo: ?str = null;
 
@@ -264,7 +264,7 @@ pub fn parse_uri(input: str) -> &input !WireErr ParsedUri {
     if len == 0usize {
         return error WireErr.InvalidUri;
     }
-    let base = input.ptr();
+    let base = unsafe { input.ptr() };
     var vi: usize = 0usize;
     while vi < len {
         if not is_valid_uri_byte(unsafe { base.read_padding(vi, u8) }) {
@@ -480,7 +480,7 @@ where
     if len == 0usize {
         return QueryView<.A = A, .allocator = allocator> { spans: spans }
     }
-    let base = query.ptr();
+    let base = unsafe { query.ptr() };
     var start: usize = 0usize;
     while start <= len {
         let seg_end = unsafe { find_byte_range_raw(base, start, len, 38u8) }
@@ -504,7 +504,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let len = input.len();
-    let base = input.ptr();
+    let base = unsafe { input.ptr() };
     var out = String<.A = A, .allocator = allocator>.new();
     if len > 0usize {
         out.ref.reserve(len)!;
@@ -550,7 +550,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let len = input.len();
-    let base = input.ptr();
+    let base = unsafe { input.ptr() };
     var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(len)!;
     var pos: usize = 0usize;
     while pos < len {

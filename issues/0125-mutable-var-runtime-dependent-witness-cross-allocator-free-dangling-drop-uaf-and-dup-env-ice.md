@@ -1,7 +1,7 @@
 # Issue 0125: Mutable `var` Witness in Runtime-Dependent Types Enables Safe Cross-Allocator Deallocation & Dangling-Allocator UAF on `Drop`, and Duplicate Immutable Witness Crashes `fcu_iir`
 
 - **Severity**: Sev-0 (100% Safe Cross-Allocator Free / Heap Corruption + Safe Dangling-Allocator UAF at `Drop` + Compiler ICE on Valid `requires Id<x> == Id<y>`)
-- **Status**: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs` (`RuntimeAtomKind::Local { owner, slot }` accepts mutable `var` locals without immutability / freeze enforcement)
   - `compiler/fcu_verify/src/memory_effects.rs` (`exit_top_scope_with_dropck` does not reject reassignment of locals referenced as live runtime-dependent type witnesses AND does not validate runtime-env pointer liveness when executing hidden `Drop` env delivery!)

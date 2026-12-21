@@ -33,18 +33,19 @@ const ALL_DATA_PAGES_MASK: u32 = 4294967294; -- 0xFFFF_FFFE (bits 1..31)
 const SEGMENT_MAGIC: u32 = 1296649521; -- "MIM1"
 
 const NUM_BINS: usize = 40;
-const MAX_SMALL_SIZE: usize = 32768;       -- 32 KiB
-const BIN_STRIDE: usize = 64;              -- 1 cache line per bin
-const SEG_POOL_OFFSET: usize = 2560;       -- 40 * 64
-const LARGE_CACHE_OFFSET: usize = 2624;    -- 2560 + 64 (inside same 4 KiB GlobalHeap page)
+const MAX_SMALL_SIZE: usize = 32768;         -- 32 KiB (40 slab bins)
+const MAX_MEDIUM_SIZE: usize = 524288;       -- 512 KiB (1..=8 contiguous 64 KiB slices in 2 MiB segments)
+const BIN_STRIDE: usize = 64;                -- 1 cache line per bin
+const SEG_POOL_OFFSET: usize = 2560;         -- 40 * 64
+const LARGE_CACHE_OFFSET: usize = 2624;      -- 2560 + 64 (inside same 4 KiB GlobalHeap page)
 const LARGE_CACHE_ENTRIES_OFFSET: usize = 2656; -- 2624 + 32
 const LARGE_CACHE_ENTRY_STRIDE: usize = 24;
 const MAX_LARGE_CACHE_ENTRIES: usize = 32; -- 32 * 24 = 768 B (ends at 3424 <= 4096)
-const MAX_LARGE_CACHE_BLOCK: usize = 4194304; -- 4 MiB max single cached large block
-const MAX_LARGE_CACHE_BYTES: usize = 16777216; -- 16 MiB total cached large-block RSS cap
-const PAGE_META_BASE_OFFSET: usize = 64;   -- after SegmentHeader
-const PAGE_META_STRIDE: usize = 64;        -- 1 cache line per PageMeta
-const MAX_CACHED_EMPTY_SEGS: usize = 2;
+const MAX_LARGE_CACHE_BLOCK: usize = 4194304; -- 4 MiB max single cached jumbo block
+const MAX_LARGE_CACHE_BYTES: usize = 16777216; -- 16 MiB total cached jumbo-block RSS cap
+const PAGE_META_BASE_OFFSET: usize = 64;     -- after SegmentHeader
+const PAGE_META_STRIDE: usize = 64;          -- 1 cache line per PageMeta
+const MAX_CACHED_EMPTY_SEGS: usize = 4;
 
 -- Atomic ordering tags matching `builtin.atomics`:
 -- 0 = relaxed, 1 = acquire, 2 = release
@@ -190,6 +191,39 @@ pub pure fn layout_to_bin(size: usize, align: usize) -> ?usize {
         return b;
     }
     size_to_bin(next_pow2_usize(eff))
+}
+
+pure fn is_medium_layout(size: usize, align: usize) -> bool {
+    size > 0 and size <= MAX_MEDIUM_SIZE and align <= SLAB_PAGE_SIZE and (size > MAX_SMALL_SIZE or align > MAX_SMALL_SIZE)
+}
+
+pure fn medium_run_pages(size: usize) -> usize {
+    let rounded = builtin.math.wrapping_add(size, SLAB_PAGE_SIZE - 1);
+    let pages = builtin.math.wrapping_shr(rounded, SLAB_PAGE_SHIFT);
+    if pages == 0 { 1 } else { pages }
+}
+
+pure fn run_bitmask(start_idx: usize, run_pages: usize) -> u32 {
+    let width_mask = builtin.math.wrapping_sub(builtin.math.wrapping_shl(1u32, usize_to_u32_raw(run_pages)), 1u32);
+    builtin.math.wrapping_shl(width_mask, usize_to_u32_raw(start_idx))
+}
+
+-- Find lowest slice index `1..=(32 - run_pages)` whose contiguous `run_pages` bits are all 1.
+pure fn find_contiguous_run(free_mask: u32, run_pages: usize) -> ?usize {
+    if run_pages == 0 or run_pages > 31 {
+        return null;
+    }
+    let max_start = 32 - run_pages;
+    let base_mask = builtin.math.wrapping_sub(builtin.math.wrapping_shl(1u32, usize_to_u32_raw(run_pages)), 1u32);
+    var s: usize = 1;
+    while s <= max_start {
+        let m = builtin.math.wrapping_shl(base_mask, usize_to_u32_raw(s));
+        if builtin.math.bit_and(free_mask, m) == m {
+            return s;
+        }
+        s = s + 1;
+    }
+    null
 }
 
 -- ── Lightweight Atomic TTAS Spinlock ─────────────────────────────────────────
@@ -443,6 +477,197 @@ unsafe fn release_slab_page(heap_addr: usize, seg_addr: usize, page_idx: usize) 
     if unmap_seg != 0 {
         page.unmap_pages(unmap_seg, SEGMENT_SIZE);
     }
+}
+
+-- Acquire `run_pages` (1..=8) contiguous 64 KiB slices from a 2 MiB segment, avoiding
+-- per-allocation `SYS_mmap` VMAs for medium (`32 KiB .. 512 KiB`) allocations!
+-- Returns `(data_addr, freshly_mapped)`.
+unsafe fn acquire_slab_run(heap_addr: usize, run_pages: usize) -> !AllocErr Tuple<usize, bool> {
+    let pool_addr = builtin.math.wrapping_add(heap_addr, SEG_POOL_OFFSET);
+    spin_lock_addr(pool_addr);
+    let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
+
+    -- 1. First-fit across partial 2 MiB segments
+    var scan = pool.partial_head.*;
+    while scan != 0 {
+        let hdr = builtin.mem.raw_ptr(SegmentHeader, scan);
+        find_contiguous_run(hdr.free_page_mask.*, run_pages) match {
+            start_idx? => {
+                let bits = run_bitmask(start_idx, run_pages);
+                let new_mask = builtin.math.bit_xor(hdr.free_page_mask.*, bits);
+                hdr.free_page_mask.* = new_mask;
+                hdr.used_pages.* = hdr.used_pages.* + usize_to_u32_raw(run_pages);
+                if new_mask == 0 {
+                    seg_pool_unlink_partial(pool, scan);
+                }
+                spin_unlock_addr(pool_addr);
+                return (page_data_addr_of(scan, start_idx), false);
+            },
+            null => {
+                scan = hdr.next_seg.*;
+            },
+        }
+    }
+
+    -- 2. Reuse a cached empty 2 MiB segment if available
+    let cached = pool.empty_head.*;
+    if cached != 0 {
+        let cached_hdr = builtin.mem.raw_ptr(SegmentHeader, cached);
+        pool.empty_head.* = cached_hdr.next_seg.*;
+        if pool.empty_count.* > 0 {
+            pool.empty_count.* = pool.empty_count.* - 1;
+        }
+        let bits = run_bitmask(1, run_pages);
+        cached_hdr.free_page_mask.* = builtin.math.bit_xor(ALL_DATA_PAGES_MASK, bits);
+        cached_hdr.used_pages.* = usize_to_u32_raw(run_pages);
+        cached_hdr.magic.* = SEGMENT_MAGIC;
+        if cached_hdr.free_page_mask.* != 0 {
+            seg_pool_link_partial(pool, cached);
+        }
+        spin_unlock_addr(pool_addr);
+        return (page_data_addr_of(cached, 1), false);
+    }
+
+    -- 3. Map one fresh 2 MiB naturally aligned segment outside the lock (1 VMA for 31 x 64 KiB slices)
+    spin_unlock_addr(pool_addr);
+    let fresh_seg = page.map_aligned_region(SEGMENT_SIZE, SEGMENT_SIZE)!;
+    let fresh_hdr = builtin.mem.raw_ptr(SegmentHeader, fresh_seg);
+    let bits = run_bitmask(1, run_pages);
+    fresh_hdr.next_seg.* = 0;
+    fresh_hdr.prev_seg.* = 0;
+    fresh_hdr.free_page_mask.* = builtin.math.bit_xor(ALL_DATA_PAGES_MASK, bits);
+    fresh_hdr.used_pages.* = usize_to_u32_raw(run_pages);
+    fresh_hdr.in_partial_list.* = 0;
+    fresh_hdr.magic.* = SEGMENT_MAGIC;
+
+    spin_lock_addr(pool_addr);
+    if fresh_hdr.free_page_mask.* != 0 {
+        seg_pool_link_partial(pool, fresh_seg);
+    }
+    spin_unlock_addr(pool_addr);
+    (page_data_addr_of(fresh_seg, 1), true)
+}
+
+-- Release `run_pages` contiguous 64 KiB slices back to their owning 2 MiB segment.
+-- Returns physical RAM via `MADV_DONTNEED` WITHOUT splitting the 2 MiB VMA!
+unsafe fn release_slab_run(heap_addr: usize, seg_addr: usize, start_idx: usize, run_pages: usize) {
+    let data_addr = page_data_addr_of(seg_addr, start_idx);
+    page.advise_dontneed(data_addr, run_pages * SLAB_PAGE_SIZE);
+
+    let pool_addr = builtin.math.wrapping_add(heap_addr, SEG_POOL_OFFSET);
+    spin_lock_addr(pool_addr);
+    let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg_addr);
+
+    let bits = run_bitmask(start_idx, run_pages);
+    hdr.free_page_mask.* = builtin.math.bit_or(hdr.free_page_mask.*, bits);
+    let delta = usize_to_u32_raw(run_pages);
+    let new_used = if hdr.used_pages.* >= delta { hdr.used_pages.* - delta } else { 0 }
+    hdr.used_pages.* = new_used;
+
+    var unmap_seg: usize = 0;
+    if new_used == 0 {
+        if hdr.in_partial_list.* != 0 {
+            seg_pool_unlink_partial(pool, seg_addr);
+        }
+        if pool.empty_count.* < MAX_CACHED_EMPTY_SEGS {
+            hdr.next_seg.* = pool.empty_head.*;
+            hdr.prev_seg.* = 0;
+            pool.empty_head.* = seg_addr;
+            pool.empty_count.* = pool.empty_count.* + 1;
+        } else {
+            unmap_seg = seg_addr;
+        }
+    } else if hdr.in_partial_list.* == 0 {
+        seg_pool_link_partial(pool, seg_addr);
+    }
+    spin_unlock_addr(pool_addr);
+
+    if unmap_seg != 0 {
+        page.unmap_pages(unmap_seg, SEGMENT_SIZE);
+    }
+}
+
+-- Try to extend a live medium run in-place by claiming adjacent free slices in the same 2 MiB segment.
+unsafe fn try_extend_slab_run(heap_addr: usize, seg_addr: usize, start_idx: usize, old_pages: usize, new_pages: usize) -> bool {
+    if new_pages <= old_pages or start_idx + new_pages > 32 {
+        return false;
+    }
+    let extra_start = start_idx + old_pages;
+    let extra_pages = new_pages - old_pages;
+    let extra_bits = run_bitmask(extra_start, extra_pages);
+
+    let pool_addr = builtin.math.wrapping_add(heap_addr, SEG_POOL_OFFSET);
+    spin_lock_addr(pool_addr);
+    let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg_addr);
+    if builtin.math.bit_and(hdr.free_page_mask.*, extra_bits) != extra_bits {
+        spin_unlock_addr(pool_addr);
+        return false;
+    }
+    let new_mask = builtin.math.bit_xor(hdr.free_page_mask.*, extra_bits);
+    hdr.free_page_mask.* = new_mask;
+    hdr.used_pages.* = hdr.used_pages.* + usize_to_u32_raw(extra_pages);
+    if new_mask == 0 and hdr.in_partial_list.* != 0 {
+        seg_pool_unlink_partial(pool, seg_addr);
+    }
+    spin_unlock_addr(pool_addr);
+    true
+}
+
+fn mim_medium_allocate(layout: Layout, size: usize, zero_needed: bool) -> !AllocErr RawBlock {
+    let heap_addr = ensure_global_heap()!;
+    let run_pages = medium_run_pages(size);
+    let (addr, fresh) = unsafe { acquire_slab_run(heap_addr, run_pages) }!;
+    if zero_needed and size > 0 {
+        let already_zeroed = inline if build.target.is_linux() and build.target.is_arch(.x86_64) { fresh } else { false }
+        if not already_zeroed {
+            unsafe {
+                builtin.mem.set_bytes(addr, 0, size);
+            }
+        }
+    }
+    unsafe { RawBlock.from_raw_parts(addr, layout) }
+}
+
+unsafe fn mim_medium_deallocate(addr: usize, size: usize) {
+    let heap_u64 = mim_heap_addr.load(AtomicOrdering.acquire);
+    if heap_u64 == 0 {
+        return;
+    }
+    let heap_addr = u64_to_usize_raw(heap_u64);
+    let seg_addr = segment_of(addr);
+    let start_idx = page_index_of(addr, seg_addr);
+    release_slab_run(heap_addr, seg_addr, start_idx, medium_run_pages(size));
+}
+
+unsafe fn mim_medium_reallocate(block: RawBlock, new_layout: Layout, old_size: usize, new_size: usize) -> !AllocErr RawBlock {
+    let addr = block.address();
+    let old_pages = medium_run_pages(old_size);
+    let new_pages = medium_run_pages(new_size);
+    if old_pages == new_pages {
+        return RawBlock.from_raw_parts(addr, new_layout);
+    }
+    let heap_u64 = mim_heap_addr.load(AtomicOrdering.acquire);
+    if heap_u64 != 0 {
+        let heap_addr = u64_to_usize_raw(heap_u64);
+        let seg_addr = segment_of(addr);
+        let start_idx = page_index_of(addr, seg_addr);
+        if new_pages < old_pages {
+            release_slab_run(heap_addr, seg_addr, start_idx + new_pages, old_pages - new_pages);
+            return RawBlock.from_raw_parts(addr, new_layout);
+        }
+        if try_extend_slab_run(heap_addr, seg_addr, start_idx, old_pages, new_pages) {
+            return RawBlock.from_raw_parts(addr, new_layout);
+        }
+    }
+    let fresh = mim_medium_allocate(new_layout, new_size, false)!;
+    let copy_count = if old_size < new_size { old_size } else { new_size }
+    if copy_count > 0 {
+        builtin.mem.copy_bytes_nonoverlapping(fresh.address(), addr, copy_count);
+    }
+    mim_medium_deallocate(addr, old_size);
+    fresh
 }
 
 -- ── Large-Block Reuse Cache (32 KiB .. 4 MiB, Coalescing + Splitting) ────────
@@ -781,7 +1006,12 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
     } else {
         layout_to_bin(size, align) match {
             b? => b,
-            null => return mim_large_allocate(layout, size, align, false),
+            null => {
+                if is_medium_layout(size, align) {
+                    return mim_medium_allocate(layout, size, false);
+                }
+                return mim_large_allocate(layout, size, align, false);
+            },
         }
     }
     let heap_addr = ensure_global_heap()!;
@@ -864,6 +1094,9 @@ pub fn mim_allocate_zeroed(layout: Layout) -> !AllocErr RawBlock {
         }
     }
     if size > MAX_SMALL_SIZE or align > MAX_SMALL_SIZE {
+        if is_medium_layout(size, align) {
+            return mim_medium_allocate(layout, size, true);
+        }
         return mim_large_allocate(layout, size, align, true);
     }
     let block = mim_allocate(layout)!;
@@ -883,6 +1116,10 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
         return;
     }
     if size > MAX_SMALL_SIZE or align > MAX_SMALL_SIZE {
+        if is_medium_layout(size, align) {
+            mim_medium_deallocate(addr, size);
+            return;
+        }
         mim_large_deallocate(block, size);
         return;
     }
@@ -1022,10 +1259,19 @@ pub unsafe fn mim_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr R
             }
         },
         null => {
-            -- Fast path 2: Huge -> Huge -> LargeCache in-place/warm reuse or mremap!
+            -- Fast path 2: Medium -> Medium or Huge -> Huge!
             new_bin_opt match {
                 _? => {},
-                null => return mim_large_reallocate(block, new_layout, old_size, new_size, new_align),
+                null => {
+                    let old_med = is_medium_layout(old_size, old_align);
+                    let new_med = is_medium_layout(new_size, new_align);
+                    if old_med and new_med {
+                        return mim_medium_reallocate(block, new_layout, old_size, new_size);
+                    }
+                    if not old_med and not new_med {
+                        return mim_large_reallocate(block, new_layout, old_size, new_size, new_align);
+                    }
+                },
             }
         },
     }
@@ -1064,7 +1310,7 @@ impl Splice for MimAllocator {
 
 pub typealias SlabAllocator = MimAllocator;
 
-impl Allocator for MimAllocator {
+unsafe impl Allocator for MimAllocator {
     spec fn alloc_state_view(*self) -> MemoryView {
         empty_view()
     }

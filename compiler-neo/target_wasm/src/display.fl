@@ -1,0 +1,191 @@
+{-
+    WAT-style pure Lisp S-expression `Display` renderer for `WasmModule`
+    (`AGENTS.md` §5: balanced parentheses, escaped strings, zero raw pointers).
+-}
+use builtin.fmt.{ByteWriter, Display}
+use luna_base.ExtraSlice;
+use module.{WasmImportDesc, WasmModule}
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+
+pure fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+pub fn write_wasm_sexpr_bytes(
+    output: *W,
+    slab: Slice<u8>,
+    slice: ExtraSlice,
+) -> !W.Err void where W :- ByteWriter {
+    output.write_str("\"")!;
+    let start = slice.start_usize();
+    let end = slice.end_usize();
+    for i in start..end {
+        let b = slab[i].*;
+        b match {
+            34u8 => output.write_str("\\\"")!,
+            92u8 => output.write_str("\\\\")!,
+            10u8 => output.write_str("\\n")!,
+            13u8 => output.write_str("\\r")!,
+            9u8 => output.write_str("\\t")!,
+            32u8..=126u8 => output.write_byte(b)!,
+            _ => {
+                output.write_str("\\x")!;
+                output.write_byte(hex_nibble(b'bitvec[4..8].as(u8)))!;
+                output.write_byte(hex_nibble(b'bitvec[0..4].as(u8)))!;
+            },
+        }
+    }
+    output.write_str("\"")
+}
+
+pub fn write_wasm_module_sexpr(module: *WasmModule<.A = A, .allocator = alloc>, output: *W) -> !W.Err void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    let str_slab = module.str_bytes_slice();
+    output.write_str("(wasm-module")!;
+
+    -- Types
+    for i in 0usize..module.type_count() {
+        let ft = module.type_at(i).unwrap();
+        let hdr = std.fmt.format("\n  (type (id {}) (func", i);
+        output.write_str(hdr.as_str())!;
+        if ft.params.len > 0u32 {
+            output.write_str(" (param")!;
+            for j in ft.params.start_usize()..ft.params.end_usize() {
+                output.write_str(" ")!;
+                output.write_str(module.val_type_at(j).unwrap().name())!;
+            }
+            output.write_str(")")!;
+        }
+        if ft.results.len > 0u32 {
+            output.write_str(" (result")!;
+            for j in ft.results.start_usize()..ft.results.end_usize() {
+                output.write_str(" ")!;
+                output.write_str(module.val_type_at(j).unwrap().name())!;
+            }
+            output.write_str(")")!;
+        }
+        output.write_str("))")!;
+    }
+
+    -- Imports
+    for i in 0usize..module.import_count() {
+        let imp = module.import_at(i).unwrap();
+        output.write_str("\n  (import ")!;
+        write_wasm_sexpr_bytes(output, str_slab, imp.module_name)!;
+        output.write_str(" ")!;
+        write_wasm_sexpr_bytes(output, str_slab, imp.field_name)!;
+        imp.desc match {
+            .func(tid) => {
+                let s = std.fmt.format(" (func (type {}))", tid.raw_u32());
+                output.write_str(s.as_str())!;
+            },
+            .memory(lim) => {
+                let s = std.fmt.format(" (memory {})", lim.min);
+                output.write_str(s.as_str())!;
+            },
+            .table { elem_ty, limits } => {
+                let s = std.fmt.format(" (table {} {})", limits.min, elem_ty.name());
+                output.write_str(s.as_str())!;
+            },
+            .global { ty, mutable } => {
+                let mut_tag = if mutable { "mut" } else { "const" }
+                let s = std.fmt.format(" (global ({} {}))", mut_tag, ty.name());
+                output.write_str(s.as_str())!;
+            },
+        }
+        output.write_str(")")!;
+    }
+
+    -- Memories
+    for i in 0usize..module.memory_count() {
+        let lim = module.memory_at(i).unwrap();
+        if lim.max is max_p? do {
+            let s = std.fmt.format("\n  (memory (id {}) (min {}) (max {}))", i, lim.min, max_p);
+            output.write_str(s.as_str())!;
+        } else {
+            let s = std.fmt.format("\n  (memory (id {}) (min {}))", i, lim.min);
+            output.write_str(s.as_str())!;
+        }
+    }
+
+    -- Globals
+    for i in 0usize..module.global_count() {
+        let g = module.global_at(i).unwrap();
+        let mut_tag = if g.mutable { "mut" } else { "const" }
+        let s =
+            std.fmt.format("\n  (global (id {}) ({} {}) (init {}))", i, mut_tag, g.ty.name(), g.init_i64);
+        output.write_str(s.as_str())!;
+    }
+
+    -- Exports
+    for i in 0usize..module.export_count() {
+        let exp = module.export_at(i).unwrap();
+        output.write_str("\n  (export ")!;
+        write_wasm_sexpr_bytes(output, str_slab, exp.name)!;
+        let s = std.fmt.format(" ({} {}))", exp.kind.name(), exp.index);
+        output.write_str(s.as_str())!;
+    }
+
+    -- Start function
+    if module.start_func_id() is sf? do {
+        let s = std.fmt.format("\n  (start {})", sf.raw_u32());
+        output.write_str(s.as_str())!;
+    }
+
+    -- Defined functions
+    let imp_funcs = module.imported_func_count().as(usize);
+    for i in 0usize..module.defined_func_count() {
+        let tid = module.func_type_at(i).unwrap();
+        let body = module.code_at(i).unwrap();
+        let s =
+            std
+                .fmt
+                .format(
+                    "\n  (func (id {}) (type {}) (locals {}) (code-bytes {}))",
+                    imp_funcs + i,
+                    tid.raw_u32(),
+                    body.total_locals.*,
+                    body.code_len(),
+                );
+        output.write_str(s.as_str())!;
+    }
+
+    output.write_str(")")
+}
+
+pub struct WasmModuleDisplay
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub module: *WasmModule<.A = A, .allocator = allocator>,
+}
+
+impl Display for WasmModuleDisplay<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        write_wasm_module_sexpr<.A = A, .alloc = alloc, .W = W>(self.module.*, output)
+    }
+}
+
+pub fn dump_wasm_module(module: *WasmModule<.A = A, .allocator = alloc>) -> String
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var out = String.new();
+    let _ = write_wasm_module_sexpr<.A = A, .alloc = alloc>(module, out.ref);
+    out
+}

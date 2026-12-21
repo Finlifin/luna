@@ -172,7 +172,7 @@ impl:data Writer {
     fn string_image(*self, ty: LlvmTypeKind, s: SymId) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
-        let owner = String<>.from_str(info.strings.*.get(s).ok_or(LlvmBackendErr.VerificationFailed)!);
+        let owner = String.from_str(info.strings.*.get(s).ok_or(LlvmBackendErr.VerificationFailed)!);
         let text = owner.as_str();
         let bytes = luna_base.str_as_bytes(text);
         let addr = self.ir.keep(.pointer, self.ir.f.*.global_bytes(text));
@@ -187,9 +187,9 @@ use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan}
 use luna_iir.{CguPlan, IirUnit, MonoKey, PhysicalCodegenKey, RawIirOp, RuntimeEnvShapeId}
 use luna_pool.{RuntimeEnvId, SemanticPool, TypeId}
 
-fn test_unit(pool: *SemanticPool<>) -> IirUnit<> {
+fn test_unit(pool: *SemanticPool) -> IirUnit {
     let id = DeclId.new(0u32).unwrap();
-    IirUnit<>
+    IirUnit
         .new(
             MonoKey { decl: id, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
             PhysicalCodegenKey {
@@ -202,11 +202,11 @@ fn test_unit(pool: *SemanticPool<>) -> IirUnit<> {
         )
 }
 
-fn execute(pool: *SemanticPool<>, unit: IirUnit<>, expected: i32, .info: ?*luna_iir.CodegenInfo = null) {
+fn execute(pool: *SemanticPool, unit: IirUnit, expected: i32, .info: ?*luna_iir.CodegenInfo = null) {
     let backend = LlvmBackend.open().unwrap();
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info;
-    var units = Vec<IirUnit<>>.new();
+    var units = Vec<IirUnit>.new();
     units.push(unit);
     let plan = CguPlan.build(units, cfg, pool);
     for i in 0u8..2u8 {
@@ -217,7 +217,7 @@ fn execute(pool: *SemanticPool<>, unit: IirUnit<>, expected: i32, .info: ?*luna_
 }
 
 test record_field_uses_padded_offset {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let fields = [2u32, 0u32, TermId.ty_u8.raw_u32(), 1u32, TermId.ty_u32.raw_u32()];
     let row = pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let mut = TypeId.from_term(pool.ref, row).unwrap();
@@ -303,7 +303,7 @@ use luna_base.{Digest256, StringPool}
 use luna_iir.{CodegenDecl, CodegenInfo}
 
 test indexed_assignment_uses_array_layout_and_runtime_index {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var metadata = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
@@ -321,7 +321,7 @@ test indexed_assignment_uses_array_layout_and_runtime_index {
                 value: null,
             },
         );
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let dims = [TermId.ty_u32, pool.alloc_term(RawTermTag.val_int, 2u32)];
     let core = pool.application(RawTermTag.normal_form_type, DeclId.new(0u32).unwrap(), dims.as_slice());
     let a = TypeId.from_term(pool.ref, core).unwrap();

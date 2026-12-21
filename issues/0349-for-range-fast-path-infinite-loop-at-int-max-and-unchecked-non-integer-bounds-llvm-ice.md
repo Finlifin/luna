@@ -1,7 +1,7 @@
 # Issue 0349 · `for pat in start..=end` fast path loops infinitely at `T.MAX` (`u8::MAX`/`i8::MAX`) and `for pat in start..end` accepts non-integer (`*i32`/`str`) and mismatched literal bounds
 
 - **Severity**: Sev-0 (Silent runtime miscompilation / infinite loop & signed-overflow UB on valid inclusive integer ranges `..=T.MAX`, plus `CHECK=0` LLVM pre-opt verifier ICEs on non-integer ranges)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs:27223-27342` (`elaborate_for_impl` `OwnedExprKind::Range` fast path)
 - **Authoritative Spec**:
   - `docs/control-flow/basic.md` & `library/builtin/range.fl`: an inclusive range `a..=b` over fixed-width integers (including `b == u8.MAX`, `i8.MAX`, `u32.MAX`, `i32.MAX`, `usize.MAX`) must yield `a, a+1, ..., b` and terminate cleanly after yielding `b`; non-integer ranges must either use the `IntoIterator`/`Iterator` protocol or be rejected with a type error.

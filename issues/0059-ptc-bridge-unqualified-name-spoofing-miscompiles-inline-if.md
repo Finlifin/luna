@@ -1,7 +1,7 @@
 # Issue 0059: `fcu_elab` `ptc_bridge` Unqualified Name/Suffix Spoofing Hijacks User Comptime Calls in `inline if` / PTC
 
 - **Severity**: High (Silent Miscompilation of User-Defined Comptime Functions and Methods in `inline if` / PTC Propositions)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/ptc_bridge.rs` (`eval_ptc_value_term` L215-257, `extract_bit_width_of_arg` L264-281, `lower_hir_expr_to_ptc_formula` L713-720)
 - **Authoritative `docs/` Citations**:

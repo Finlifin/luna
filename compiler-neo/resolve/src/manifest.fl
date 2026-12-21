@@ -140,7 +140,7 @@ where
 }
 
 impl WorkspaceGraph<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    pub fn canonical_path(path: str) -> !ManifestErr String<> = paths.canonical(path);
+    pub fn canonical_path(path: str) -> !ManifestErr String = paths.canonical(path);
 }
 
 -- 6 个内置包的规范加载拓扑序（attrs < verification < builtin < meta < build < std）

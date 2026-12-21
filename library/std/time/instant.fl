@@ -142,6 +142,6 @@ impl Debug for Instant {
     }
 }
 
-impl Send for Instant {}
+unsafe impl Send for Instant {}
 
-impl Sync for Instant {}
+unsafe impl Sync for Instant {}

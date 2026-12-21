@@ -542,6 +542,7 @@ impl FrameScheduler {
     pub fn reconcile(*self, list: ListId, keys: Slice<u64>, build: %c fn(u64) -> StackInstance) -> bool
     where
         c: Type.vars.Closure,
+        requires repeatable(build),
         outcomes
             modify(self)
                 and read(keys'cell)
@@ -589,6 +590,7 @@ impl FrameScheduler {
     pub fn virtual_list(*self, list: ListId, window: VirtualWindow, build: %c fn(u64) -> StackInstance) -> bool
     where
         c: Type.vars.Closure,
+        requires repeatable(build),
         outcomes
             modify(self)
                 and read(.heap)

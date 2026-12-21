@@ -1,0 +1,1164 @@
+{-
+    `luna_target_x86_64.isel_state` — Track-2 ISel state, block builder cursor,
+    low-level `MachFunc` emission primitives, and flat RVSDG region dispatch.
+
+    Invariants:
+    - `FlowValId.region_arg(k)` and `FlowValId.node_out(k)` share numeric slot
+      indices and therefore live in disjoint `arg_to_vreg` / `node_to_vreg` tables.
+    - Root region entry parameters enter via `fixed_def_reg` + SSA copy rather than
+      `params`, preserving strict single-definition SSA with zero CFG predecessors.
+    - Every `FlowOpKind` category delegates to its `impl:name` submodule (`arith`,
+      `mulhi`, `mem`, `control`, `simd`).
+-}
+use abi.AbiRegSpec;
+use errors.X86CodegenErr;
+use isa.IsaFeatureMask;
+use isel.X86MachOp;
+use luna_flow_ir.{
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowCmpKind,
+    FlowGraph,
+    FlowNodeId,
+    FlowRegionId,
+    FlowRegionRow,
+    FlowValId,
+}
+use luna_mach_ir.{
+    MachBlockId,
+    MachFunc,
+    MachInstFlags,
+    MachInstId,
+    MachOperand,
+    PReg,
+    RegClass,
+    SpillSlotDesc,
+    SpillSlotKind,
+    SplKind,
+    SplNodeId,
+    VReg,
+}
+use luna_pool.{TermId, TypeId}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+pub pure fn scalar_int_bit_width(ty: TypeId) -> ?u32 {
+    let raw = ty.term().raw_u32();
+    when {
+        raw == TermId.ty_i8.raw_u32() or raw == TermId.ty_u8.raw_u32() => 8u32,
+        raw == TermId.ty_i16.raw_u32() or raw == TermId.ty_u16.raw_u32() => 16u32,
+        raw == TermId.ty_i32.raw_u32() or raw == TermId.ty_u32.raw_u32() => 32u32,
+        raw == TermId.ty_i64.raw_u32()
+            or raw == TermId.ty_u64.raw_u32()
+            or raw == TermId.ty_isize.raw_u32()
+            or raw == TermId.ty_usize.raw_u32() => 64u32,
+        else => null,
+    }
+}
+
+pure fn pow2_shift_i32(imm: i32) -> ?u8 {
+    return null while imm <= 1i32;
+    let u = imm.as(u32);
+    return null while builtin.math.bit_and(u, u - 1u32) != 0u32;
+    var sh: u8 = 0u8;
+    var cur = u;
+    while cur > 1u32 {
+        cur = builtin.math.wrapping_shr(cur, 1u32);
+        sh += 1u8;
+    }
+    sh
+}
+
+pure fn checked_add_disp(a: i32, b: i32) -> ?i32 {
+    let sum = a.as(i64) + b.as(i64);
+    return null while sum < i32.MIN.as(i64) or sum > i32.MAX.as(i64);
+    sum.as(i32)
+}
+
+fn try_add_block_pred(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    bid: MachBlockId,
+    new_pred: MachBlockId,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+    let is_s = func.block_inst_slice(bid);
+    for i in 0usize..is_s.len() {
+        insts.try_push(is_s[i].*)!;
+    }
+    var params = Vec<VReg, .A = A, .allocator = alloc>.new();
+    let ps = func.block_param_slice(bid);
+    for i in 0usize..ps.len() {
+        params.try_push(ps[i].*)!;
+    }
+    var succs = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
+    let ss = func.block_succ_slice(bid);
+    for i in 0usize..ss.len() {
+        succs.try_push(ss[i].*)!;
+    }
+    var preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
+    let prs = func.block_pred_slice(bid);
+    for i in 0usize..prs.len() {
+        preds.try_push(prs[i].*)!;
+    }
+    preds.try_push(new_pred)!;
+    var edge_args = Vec<VReg, .A = A, .allocator = alloc>.new();
+    if func.blocks.get(bid.index()) is bmeta? do {
+        let ea_start = bmeta.edge_args.start_usize();
+        let ea_end = bmeta.edge_args.end_usize();
+        for k in ea_start..ea_end {
+            if func.edge_args.get(k) is ev? do {
+                edge_args.try_push(ev)!;
+            }
+        }
+    }
+    func
+        .try_set_block_contents(
+            bid,
+            insts.as_slice(),
+            params.as_slice(),
+            succs.as_slice(),
+            preds.as_slice(),
+            edge_args.as_slice(),
+        )! {
+        _ => return error X86CodegenErr.MachIrFailure,
+    }
+}
+
+fn block_has_terminator(func: *MachFunc<.A = A, .allocator = alloc>, bid: MachBlockId) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let is_s = func.block_inst_slice(bid);
+    return false while is_s.is_empty();
+    let last_id = is_s[is_s.len() - 1usize].*;
+    func.inst_row(last_id).map(|r| r.flags.is_terminator).unwrap_or(false)
+}
+
+fn try_patch_block_tail(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    bid: MachBlockId,
+    extra_insts: Slice<MachInstId>,
+    new_succs: Slice<MachBlockId>,
+    new_edge_args: Slice<VReg>,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+    let is_s = func.block_inst_slice(bid);
+    for i in 0usize..is_s.len() {
+        insts.try_push(is_s[i].*)!;
+    }
+    for i in 0usize..extra_insts.len() {
+        insts.try_push(extra_insts[i].*)!;
+    }
+    var params = Vec<VReg, .A = A, .allocator = alloc>.new();
+    let ps = func.block_param_slice(bid);
+    for i in 0usize..ps.len() {
+        params.try_push(ps[i].*)!;
+    }
+    var preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
+    let prs = func.block_pred_slice(bid);
+    for i in 0usize..prs.len() {
+        preds.try_push(prs[i].*)!;
+    }
+    func
+        .try_set_block_contents(
+            bid,
+            insts.as_slice(),
+            params.as_slice(),
+            new_succs,
+            preds.as_slice(),
+            new_edge_args,
+        )! {
+        _ => return error X86CodegenErr.MachIrFailure,
+    }
+}
+
+{- Mutable open-block cursor threaded across CFG-splitting control ops inside a region. -}
+struct IselBlockBuilder
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    cur_bb: MachBlockId,
+    insts: Vec<MachInstId, .A = A, .allocator = alloc>,
+    params: Vec<VReg, .A = A, .allocator = alloc>,
+    succs: Vec<MachBlockId, .A = A, .allocator = alloc>,
+    preds: Vec<MachBlockId, .A = A, .allocator = alloc>,
+    edge_args: Vec<VReg, .A = A, .allocator = alloc>,
+    has_terminator: bool,
+    spl_id: SplNodeId,
+    exec_w: u32,
+    loop_depth: u16,
+    is_cold: bool,
+}
+
+struct IselState
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    func: MachFunc<.A = A, .allocator = alloc>,
+    abi: AbiRegSpec,
+    features: IsaFeatureMask,
+
+    -- Partitioned value tables: `FlowValId.region_arg(k)` and `FlowValId.node_out(k)`
+    -- share numeric `slot_index()` values, so they MUST live in disjoint tables!
+    arg_to_vreg: Vec<?VReg, .A = A, .allocator = alloc>,
+    arg_is_sext32: Vec<bool, .A = A, .allocator = alloc>,
+    arg_is_zext32: Vec<bool, .A = A, .allocator = alloc>,
+    arg_bit_width: Vec<u8, .A = A, .allocator = alloc>,
+    node_to_vreg: Vec<?VReg, .A = A, .allocator = alloc>,
+    node_const_imm: Vec<?i32, .A = A, .allocator = alloc>,
+    node_const_u64: Vec<?u64, .A = A, .allocator = alloc>,
+    node_shl32_src: Vec<?FlowValId, .A = A, .allocator = alloc>,
+    node_is_sext32: Vec<bool, .A = A, .allocator = alloc>,
+    node_is_zext32: Vec<bool, .A = A, .allocator = alloc>,
+    node_ptr_field_base: Vec<?VReg, .A = A, .allocator = alloc>,
+    node_ptr_field_disp: Vec<i32, .A = A, .allocator = alloc>,
+
+    -- SIB addressing-mode folding (`ptr_elem` / `int_add(base, scaled)` -> `[base + idx * scale + disp]`).
+    node_sib_base: Vec<?VReg, .A = A, .allocator = alloc>,
+    node_sib_idx: Vec<?VReg, .A = A, .allocator = alloc>,
+    node_sib_scale: Vec<u8, .A = A, .allocator = alloc>,
+    node_sib_disp: Vec<i32, .A = A, .allocator = alloc>,
+    node_scaled_src: Vec<?VReg, .A = A, .allocator = alloc>,
+    node_scaled_factor: Vec<u8, .A = A, .allocator = alloc>,
+
+    -- Compare-and-branch macro-fusion (`scalar_cmp`/`bit_eq` -> fused `cmp + jcc_cc` / `cmovcc`).
+    node_cmp_lhs: Vec<?VReg, .A = A, .allocator = alloc>,
+    node_cmp_rhs: Vec<?VReg, .A = A, .allocator = alloc>,
+    node_cmp_imm: Vec<?i32, .A = A, .allocator = alloc>,
+    node_cmp_cc: Vec<u8, .A = A, .allocator = alloc>,
+    node_cmp_active: Vec<bool, .A = A, .allocator = alloc>,
+    node_cmp_is_w32: Vec<bool, .A = A, .allocator = alloc>,
+
+    -- Per-block `movsxd_rr` / `mov_rr32` CSE cache (strictly cleared on every block/region transition).
+    block_sext32_vals: Vec<u32, .A = A, .allocator = alloc>,
+    block_sext32_vregs: Vec<VReg, .A = A, .allocator = alloc>,
+    block_zext32_vals: Vec<u32, .A = A, .allocator = alloc>,
+    block_zext32_vregs: Vec<VReg, .A = A, .allocator = alloc>,
+
+    -- Pre-analysis: branch-only `scalar_cmp` elision, single-use `shl 32` / `mask32` / `scaled` / `addr` fusion, and `region_out`.
+    node_use_count: Vec<u32, .A = A, .allocator = alloc>,
+    node_branch_use_count: Vec<u32, .A = A, .allocator = alloc>,
+    node_shl32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>,
+    node_mask32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>,
+    node_scaled_fold_use_count: Vec<u32, .A = A, .allocator = alloc>,
+    node_addr_fold_use_count: Vec<u32, .A = A, .allocator = alloc>,
+    node_max_region_out: Vec<u32, .A = A, .allocator = alloc>,
+    region_extra_owner: Vec<usize, .A = A, .allocator = alloc>,
+    region_extra_idx: Vec<usize, .A = A, .allocator = alloc>,
+    region_extra_vreg: Vec<VReg, .A = A, .allocator = alloc>,
+
+    -- Whole-function local-stack-address taint & escape tracking + active `handle_scope` nesting depth
+    -- for sound sibling tail-call gating.
+    arg_is_local_stack_addr: Vec<bool, .A = A, .allocator = alloc>,
+    node_is_local_stack_addr: Vec<bool, .A = A, .allocator = alloc>,
+    has_escaped_local_stack: bool,
+    handle_scope_depth: u32,
+
+    impl use isel_preanalyze.preanalyze;
+    impl use isel_arith.arith;
+    impl use isel_mulhi.mulhi;
+    impl use isel_mem.mem;
+    impl use isel_control.control;
+    impl use isel_simd.simd;
+}
+
+impl IselState<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_ensure_arg(*self, idx: usize) -> !AllocErr void {
+        if idx >= self.arg_to_vreg.len() {
+            let need = idx + 1usize - self.arg_to_vreg.len();
+            self.arg_to_vreg.try_reserve(need)!;
+            for _ in 0usize..need {
+                self.arg_to_vreg.try_push(null)!;
+            }
+        }
+        if idx >= self.arg_is_sext32.len() {
+            let need = idx + 1usize - self.arg_is_sext32.len();
+            self.arg_is_sext32.try_reserve(need)!;
+            self.arg_is_zext32.try_reserve(need)!;
+            for _ in 0usize..need {
+                self.arg_is_sext32.try_push(false)!;
+                self.arg_is_zext32.try_push(false)!;
+            }
+        }
+        if idx >= self.arg_bit_width.len() {
+            let need = idx + 1usize - self.arg_bit_width.len();
+            self.arg_bit_width.try_reserve(need)!;
+            for _ in 0usize..need {
+                self.arg_bit_width.try_push(0u8)!;
+            }
+        }
+    }
+
+    fn try_ensure_node(*self, idx: usize) -> !AllocErr void {
+        if idx >= self.node_to_vreg.len() {
+            let need = idx + 1usize - self.node_to_vreg.len();
+            self.node_to_vreg.try_reserve(need)!;
+            self.node_const_imm.try_reserve(need)!;
+            self.node_const_u64.try_reserve(need)!;
+            self.node_shl32_src.try_reserve(need)!;
+            self.node_ptr_field_base.try_reserve(need)!;
+            self.node_ptr_field_disp.try_reserve(need)!;
+            self.node_sib_base.try_reserve(need)!;
+            self.node_sib_idx.try_reserve(need)!;
+            self.node_sib_scale.try_reserve(need)!;
+            self.node_sib_disp.try_reserve(need)!;
+            self.node_scaled_src.try_reserve(need)!;
+            self.node_scaled_factor.try_reserve(need)!;
+            self.node_cmp_lhs.try_reserve(need)!;
+            self.node_cmp_rhs.try_reserve(need)!;
+            self.node_cmp_imm.try_reserve(need)!;
+            self.node_cmp_cc.try_reserve(need)!;
+            self.node_cmp_active.try_reserve(need)!;
+            self.node_cmp_is_w32.try_reserve(need)!;
+            for _ in 0usize..need {
+                self.node_to_vreg.try_push(null)!;
+                self.node_const_imm.try_push(null)!;
+                self.node_const_u64.try_push(null)!;
+                self.node_shl32_src.try_push(null)!;
+                self.node_ptr_field_base.try_push(null)!;
+                self.node_ptr_field_disp.try_push(0i32)!;
+                self.node_sib_base.try_push(null)!;
+                self.node_sib_idx.try_push(null)!;
+                self.node_sib_scale.try_push(0u8)!;
+                self.node_sib_disp.try_push(0i32)!;
+                self.node_scaled_src.try_push(null)!;
+                self.node_scaled_factor.try_push(0u8)!;
+                self.node_cmp_lhs.try_push(null)!;
+                self.node_cmp_rhs.try_push(null)!;
+                self.node_cmp_imm.try_push(null)!;
+                self.node_cmp_cc.try_push(FlowCmpKind.eq.code_u8())!;
+                self.node_cmp_active.try_push(false)!;
+                self.node_cmp_is_w32.try_push(false)!;
+            }
+        }
+        if idx >= self.node_is_sext32.len() {
+            let need = idx + 1usize - self.node_is_sext32.len();
+            self.node_is_sext32.try_reserve(need)!;
+            self.node_is_zext32.try_reserve(need)!;
+            for _ in 0usize..need {
+                self.node_is_sext32.try_push(false)!;
+                self.node_is_zext32.try_push(false)!;
+            }
+        }
+    }
+
+    fn try_get_arg_vreg(*self, slot: usize, cls: RegClass) -> ![AllocErr, X86CodegenErr] VReg {
+        self.try_ensure_arg(slot)!;
+        if self.arg_to_vreg.get(slot).unwrap() is existing? do {
+            return existing;
+        }
+        let v = self.func.try_new_vreg(cls)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        self.arg_to_vreg.set(slot, v);
+        v
+    }
+
+    fn try_get_node_vreg(*self, slot: usize, cls: RegClass) -> ![AllocErr, X86CodegenErr] VReg {
+        self.try_ensure_node(slot)!;
+        if self.node_to_vreg.get(slot).unwrap() is existing? do {
+            return existing;
+        }
+        let v = self.func.try_new_vreg(cls)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        self.node_to_vreg.set(slot, v);
+        v
+    }
+
+    fn try_get_val_vreg(*self, fv: FlowValId, cls: RegClass) -> ![AllocErr, X86CodegenErr] VReg {
+        if fv.is_region_arg() {
+            self.try_get_arg_vreg(fv.slot_index(), cls)
+        } else {
+            self.try_get_node_vreg(fv.slot_index(), cls)
+        }
+    }
+
+    fn lookup_existing_val_vreg(*self, fv: FlowValId) -> ?VReg {
+        let idx = fv.slot_index();
+        if fv.is_region_arg() {
+            return null while idx >= self.arg_to_vreg.len();
+            self.arg_to_vreg.get(idx).unwrap()
+        } else {
+            return null while idx >= self.node_to_vreg.len();
+            self.node_to_vreg.get(idx).unwrap()
+        }
+    }
+
+    fn infer_flow_val_bit_width(*self, graph: *FlowGraph<.A = FA, .allocator = fa>, fv: FlowValId) -> ?u32
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let idx = fv.slot_index();
+        if fv.is_region_arg() {
+            return null while idx >= self.arg_bit_width.len();
+            let bw = self.arg_bit_width.get(idx).unwrap();
+            return if bw == 0u8 { null } else { bw.as(u32) }
+        }
+        let nid? = FlowNodeId.from_index(idx) else { return null; }
+        let ty? = graph.result_ty_of(nid) else { return null; }
+        scalar_int_bit_width(ty)
+    }
+
+    fn clear_block_ext32_cache(*self) {
+        self.block_sext32_vals.clear();
+        self.block_sext32_vregs.clear();
+        self.block_zext32_vals.clear();
+        self.block_zext32_vregs.clear();
+    }
+
+    fn lookup_block_sext32(*self, fv: FlowValId) -> ?VReg {
+        let key = fv.raw_u32();
+        for i in 0usize..self.block_sext32_vals.len() {
+            if self.block_sext32_vals.get(i).unwrap() == key {
+                return self.block_sext32_vregs.get(i).unwrap();
+            }
+        }
+        null
+    }
+
+    fn try_record_block_sext32(*self, fv: FlowValId, vreg: VReg) -> !AllocErr void {
+        let key = fv.raw_u32();
+        for i in 0usize..self.block_sext32_vals.len() {
+            if self.block_sext32_vals.get(i).unwrap() == key {
+                self.block_sext32_vregs.set(i, vreg);
+                return;
+            }
+        }
+        self.block_sext32_vals.try_push(key)!;
+        self.block_sext32_vregs.try_push(vreg)!;
+    }
+
+    fn lookup_block_zext32(*self, fv: FlowValId) -> ?VReg {
+        let key = fv.raw_u32();
+        for i in 0usize..self.block_zext32_vals.len() {
+            if self.block_zext32_vals.get(i).unwrap() == key {
+                return self.block_zext32_vregs.get(i).unwrap();
+            }
+        }
+        null
+    }
+
+    fn try_record_block_zext32(*self, fv: FlowValId, vreg: VReg) -> !AllocErr void {
+        let key = fv.raw_u32();
+        for i in 0usize..self.block_zext32_vals.len() {
+            if self.block_zext32_vals.get(i).unwrap() == key {
+                self.block_zext32_vregs.set(i, vreg);
+                return;
+            }
+        }
+        self.block_zext32_vals.try_push(key)!;
+        self.block_zext32_vregs.try_push(vreg)!;
+    }
+
+    fn try_get_or_emit_ext32(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        fv: FlowValId,
+        raw_r: VReg,
+        is_signed: bool,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        let already = if is_signed { self.is_sext32_val(fv) } else { self.is_zext32_val(fv) }
+        if already {
+            return raw_r;
+        }
+        let cached = if is_signed { self.lookup_block_sext32(fv) } else { self.lookup_block_zext32(fv) }
+        if cached is hit? do {
+            return hit;
+        }
+        let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let ext_op = if is_signed { X86MachOp.movsxd_rr } else { X86MachOp.mov_rr32 }
+        let eid = self
+            .func
+            .try_push_inst(
+                ext_op.code(),
+                [MachOperand.def_reg(tmp, RegClass.gpr64), MachOperand.use_reg(raw_r, RegClass.gpr64)]
+                    .as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(eid)!;
+        if is_signed {
+            self.try_record_block_sext32(fv, tmp)!;
+        } else {
+            self.try_record_block_zext32(fv, tmp)!;
+        }
+        tmp
+    }
+
+    {- Coerce a `FlowValId` to `RegClass.vec256`, reloading from a GPR64 16B/32B slot pointer if needed. -}
+    fn try_get_val_as_vec256(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        fv: FlowValId,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        let v = self.try_get_val_vreg(fv, RegClass.vec256)!;
+        if self.func.vreg_class(v) == RegClass.vec256 {
+            return v;
+        }
+        let vec_v = self.func.try_new_vreg(RegClass.vec256)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var rf = MachInstFlags.empty();
+        rf.has_mem_read = true;
+        let id = self
+            .func
+            .try_push_inst(
+                X86MachOp.vmovdqu_ym.code(),
+                [
+                    MachOperand.def_reg(vec_v, RegClass.vec256),
+                    MachOperand.use_reg(v, RegClass.gpr64),
+                    MachOperand.imm_i32(0i32),
+                ]
+                    .as_slice(),
+                .flags = rf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+        vec_v
+    }
+
+    {- Coerce a `FlowValId` to `RegClass.gpr64`, spilling a `vec256` into a 32B stack slot and yielding its pointer if needed. -}
+    fn try_get_val_as_gpr64_or_vec_slot(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        fv: FlowValId,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        let v = self.try_get_val_vreg(fv, RegClass.gpr64)!;
+        if self.func.vreg_class(v) == RegClass.gpr64 {
+            return v;
+        }
+        let slot_id = self
+            .func
+            .try_add_spill_slot(
+                SpillSlotDesc { size_bytes: 32u32, align_bytes: 16u32, kind: SpillSlotKind.local_var },
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let ptr_v = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let lid = self
+            .func
+            .try_push_inst(
+                X86MachOp.lea_disp.code(),
+                [MachOperand.def_reg(ptr_v, RegClass.gpr64), MachOperand.slot_ref(slot_id, RegClass.gpr64)]
+                    .as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(lid)!;
+        var wf = MachInstFlags.empty();
+        wf.has_mem_write = true;
+        let sid = self
+            .func
+            .try_push_inst(
+                X86MachOp.vmovdqu_my.code(),
+                [
+                    MachOperand.use_reg(ptr_v, RegClass.gpr64),
+                    MachOperand.use_reg(v, RegClass.vec256),
+                    MachOperand.imm_i32(0i32),
+                ]
+                    .as_slice(),
+                .flags = wf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(sid)!;
+        ptr_v
+    }
+
+    fn node_const_of(*self, fv: FlowValId) -> ?i32 {
+        return null while fv.is_region_arg();
+        let idx = fv.slot_index();
+        return null while idx >= self.node_const_imm.len();
+        self.node_const_imm.get(idx).unwrap()
+    }
+
+    fn node_const_u64_of(*self, fv: FlowValId) -> ?u64 {
+        return null while fv.is_region_arg();
+        let idx = fv.slot_index();
+        return null while idx >= self.node_const_u64.len();
+        self.node_const_u64.get(idx).unwrap()
+    }
+
+    fn shl32_src_of(*self, fv: FlowValId) -> ?FlowValId {
+        return null while fv.is_region_arg();
+        let idx = fv.slot_index();
+        return null while idx >= self.node_shl32_src.len();
+        self.node_shl32_src.get(idx).unwrap()
+    }
+
+    fn is_sext32_val(*self, fv: FlowValId) -> bool {
+        let idx = fv.slot_index();
+        if fv.is_region_arg() {
+            return false while idx >= self.arg_is_sext32.len();
+            return self.arg_is_sext32.get(idx).unwrap();
+        }
+        return false while idx >= self.node_is_sext32.len();
+        self.node_is_sext32.get(idx).unwrap()
+    }
+
+    fn is_zext32_val(*self, fv: FlowValId) -> bool {
+        let idx = fv.slot_index();
+        if fv.is_region_arg() {
+            return false while idx >= self.arg_is_zext32.len();
+            return self.arg_is_zext32.get(idx).unwrap();
+        }
+        return false while idx >= self.node_is_zext32.len();
+        self.node_is_zext32.get(idx).unwrap()
+    }
+
+    fn is_mask32_only_fused(*self, slot: usize) -> bool {
+        return false while slot >= self.node_use_count.len()
+            or slot >= self.node_mask32_fusible_use_count.len();
+        let u = self.node_use_count.get(slot).unwrap();
+        let f = self.node_mask32_fusible_use_count.get(slot).unwrap();
+        u == 1u32 and f == 1u32
+    }
+
+    fn is_scaled_only_fused(*self, slot: usize) -> bool {
+        return false while slot >= self.node_use_count.len()
+            or slot >= self.node_scaled_fold_use_count.len();
+        let u = self.node_use_count.get(slot).unwrap();
+        let f = self.node_scaled_fold_use_count.get(slot).unwrap();
+        u > 0u32 and u == f
+    }
+
+    fn is_addr_only_fused(*self, slot: usize) -> bool {
+        return false while slot >= self.node_use_count.len() or slot >= self.node_addr_fold_use_count.len();
+        let u = self.node_use_count.get(slot).unwrap();
+        let f = self.node_addr_fold_use_count.get(slot).unwrap();
+        u > 0u32 and u == f
+    }
+
+    fn try_emit_lea_sib_op(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        dst: VReg,
+        base: VReg,
+        idx: VReg,
+        scale: i32,
+        disp: i32,
+        is_w32: bool,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let op = if is_w32 { X86MachOp.lea_sib32 } else { X86MachOp.lea_sib }
+        let ops =
+            [
+                MachOperand.def_reg(dst, RegClass.gpr64),
+                MachOperand.use_reg(base, RegClass.gpr64),
+                MachOperand.use_reg(idx, RegClass.gpr64),
+                MachOperand.imm_i32(scale),
+                MachOperand.imm_i32(disp),
+            ];
+        let id = self.func.try_push_inst(op.code(), ops.as_slice())! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_record_node_const_val(*self, slot: usize, val: u64) -> !AllocErr void {
+        self.try_ensure_node(slot)!;
+        self.node_const_u64.set(slot, val);
+        if val <= 0x7FFF_FFFFu64 or val >= 0xFFFF_FFFF_8000_0000u64 {
+            self.node_const_imm.set(slot, val'bitvec[0..32].as(i32));
+            self.node_is_sext32.set(slot, true);
+        }
+        if val <= 0xFFFF_FFFFu64 {
+            self.node_is_zext32.set(slot, true);
+        }
+    }
+
+    fn is_branch_only_cmp(*self, slot: usize) -> bool {
+        return false while slot >= self.node_use_count.len() or slot >= self.node_branch_use_count.len();
+        let u = self.node_use_count.get(slot).unwrap();
+        let b = self.node_branch_use_count.get(slot).unwrap();
+        u > 0u32 and u == b
+    }
+
+    fn is_shl32_only_fused(*self, slot: usize) -> bool {
+        return false while slot >= self.node_use_count.len()
+            or slot >= self.node_shl32_fusible_use_count.len();
+        let u = self.node_use_count.get(slot).unwrap();
+        let f = self.node_shl32_fusible_use_count.get(slot).unwrap();
+        u == 1u32 and f == 1u32
+    }
+
+    fn sib_base_of(*self, fv: FlowValId) -> ?VReg {
+        return null while fv.is_region_arg();
+        let slot = fv.slot_index();
+        return null while slot >= self.node_sib_base.len();
+        self.node_sib_base.get(slot).unwrap()
+    }
+
+    fn ptr_field_base_of(*self, fv: FlowValId) -> ?VReg {
+        return null while fv.is_region_arg();
+        let slot = fv.slot_index();
+        return null while slot >= self.node_ptr_field_base.len();
+        self.node_ptr_field_base.get(slot).unwrap()
+    }
+
+    fn max_region_out_of(*self, owner_slot: usize) -> usize {
+        return 0usize while owner_slot >= self.node_max_region_out.len();
+        self.node_max_region_out.get(owner_slot).unwrap().as(usize)
+    }
+
+    fn try_record_region_extra_out(*self, owner_slot: usize, out_idx: usize, v: VReg) -> !AllocErr void {
+        self.region_extra_owner.try_push(owner_slot)!;
+        self.region_extra_idx.try_push(out_idx)!;
+        self.region_extra_vreg.try_push(v)!;
+    }
+
+    fn lookup_region_extra_out(*self, owner_slot: usize, out_idx: usize) -> ?VReg {
+        for i in 0usize..self.region_extra_owner.len() {
+            if
+                self.region_extra_owner.get(i).unwrap() == owner_slot
+                    and self.region_extra_idx.get(i).unwrap() == out_idx
+            {
+                return self.region_extra_vreg.get(i).unwrap();
+            }
+        }
+        null
+    }
+
+    fn try_copy_gpr(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        src: VReg,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var cflags = MachInstFlags.empty();
+        cflags.is_copy = true;
+        let cid = self
+            .func
+            .try_push_inst(
+                X86MachOp.mov_rr64.code(),
+                [MachOperand.def_reg(tmp, RegClass.gpr64), MachOperand.use_reg(src, RegClass.gpr64)]
+                    .as_slice(),
+                .flags = cflags,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(cid)!;
+        tmp
+    }
+
+    fn try_emit_load_imm64_into(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        dst: VReg,
+        val: u64,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        var flags = MachInstFlags.empty();
+        flags.is_remat = true;
+
+        -- `mov r32, imm32` (`B8+rd id`) zero-extends ALL `u32` values `0..=0xFFFF_FFFF` to 64 bits in 5B!
+        if val <= 0xFFFF_FFFFu64 {
+            let id = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_ri32.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.imm_i32(val'bitvec[0..32].as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        } else {
+            let pool_idx = self.func.imm64_pool.len().as(u32);
+            self.func.imm64_pool.try_push(val)!;
+            let id = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_ri64.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand {
+                            role: .imm64_idx,
+                            reg_class: .gpr64,
+                            aux_u8: 0u8,
+                            flags: 0u8,
+                            payload: pool_idx,
+                        },
+                    ]
+                        .as_slice(),
+                    .flags = flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        }
+    }
+
+    fn try_emit_load_imm64(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        val: u64,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        let dst = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        self.try_emit_load_imm64_into(insts, dst, val)!;
+        dst
+    }
+
+    {- Determine if node `nid` at index `ni` in `row` is strictly in tail-return position, returning its expected return ABI. -}
+    fn node_tail_return_abi(
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        row: FlowRegionRow,
+        ni: usize,
+        nid: FlowNodeId,
+        in_tail_pos: bool,
+    ) -> ?u32
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return null while row.kind == .handle;
+
+        -- Walk ALL enclosing ancestor regions: never permit sibling tail calls inside any `.handle` scope.
+        var anc_opt = row.parent;
+        for _depth in 0usize..64usize {
+            let anc_id? = anc_opt else { break; }
+            let anc_row? = graph.region_row(anc_id) else { return null; }
+            return null while anc_row.kind == .handle;
+            anc_opt = anc_row.parent;
+        }
+        return null while anc_opt.is_some();
+
+        let out_fv? = FlowValId.out_at(nid.raw_u32()) else { return null; }
+        var next_live: ?FlowNodeId = null;
+        for k in (ni + 1usize)..row.nodes.len_usize() {
+            let rk? = graph.extra_word(row.nodes.start_usize() + k) else { continue; }
+            let nk? = FlowNodeId.new(rk) else { continue; }
+            let hk? = graph.hot_row(nk) else { continue; }
+            continue while hk.flags.is_dead;
+            if next_live.is_some() {
+                return null;
+            }
+            next_live = nk;
+        }
+        if next_live is exit_nid? do {
+            let eh? = graph.hot_row(exit_nid) else { return null; }
+            return null while eh.op != .early_exit;
+            let epkt? = graph.decode_packet(exit_nid) else { return null; }
+            return null while epkt.val_in.len_usize() != 1usize;
+            let rv? = graph.packet_val_in(epkt, 0usize) else { return null; }
+            return null while rv != out_fv;
+            let exit_ret_abi = graph.packet_aux(epkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR);
+            return null while exit_ret_abi == FLOW_RET_ABI_SRET;
+            return exit_ret_abi;
+        }
+        return null while not in_tail_pos or row.kind == .theta;
+        let n_res = row.results.len_usize();
+        return null while n_res > 1usize;
+        if n_res == 1usize {
+            let rw? = graph.extra_word(row.results.start_usize()) else { return null; }
+            let rfv? = FlowValId.new(rw) else { return null; }
+            return null while rfv != out_fv;
+        }
+        FLOW_RET_ABI_SCALAR
+    }
+
+    {- Flat region dispatcher: binds entry args and delegates each FlowOpKind to its submodule. -}
+    fn try_lower_region_to_mach(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        region_id: FlowRegionId,
+        loop_depth: u16,
+        is_cold: bool,
+        .in_tail_pos: bool = false,
+    ) -> ![AllocErr, X86CodegenErr] Tuple<MachBlockId, MachBlockId, SplNodeId>
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let row? = graph.region_row(region_id) else { return error X86CodegenErr.MalformedFlowGraph; }
+
+        let exec_w = when {
+            is_cold => 1u32,
+            loop_depth >= 2u16 => 64u32,
+            loop_depth == 1u16 => 16u32,
+            else => 4u32,
+        }
+        let entry_bb = self
+            .func
+            .try_add_block(
+                .exec_weight = exec_w,
+                .loop_depth = loop_depth,
+                .is_cold = is_cold,
+                .is_loop_header = row.kind == .theta,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let init_spl = self.func.try_add_spl(SplKind.leaf_block(entry_bb))! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        self.clear_block_ext32_cache();
+
+        var bb = IselBlockBuilder<A, alloc> {
+            cur_bb: entry_bb,
+            insts: Vec<MachInstId, .A = A, .allocator = alloc>.new(),
+            params: Vec<VReg, .A = A, .allocator = alloc>.new(),
+            succs: Vec<MachBlockId, .A = A, .allocator = alloc>.new(),
+            preds: Vec<MachBlockId, .A = A, .allocator = alloc>.new(),
+            edge_args: Vec<VReg, .A = A, .allocator = alloc>.new(),
+            has_terminator: false,
+            spl_id: init_spl,
+            exec_w: exec_w,
+            loop_depth: loop_depth,
+            is_cold: is_cold,
+        }
+
+        -- Root entry has no CFG predecessors, so ABI register args enter via `fixed_def_reg`
+        -- and overflow stack args (`ai >= gp_arg_count`) load via `load_stack_arg`;
+        -- nested child regions receive SSA values via CFG `params`.
+        -- Strictly two-pass for root entry: emit ALL register-arg `nop [fixed_def_reg]`
+        -- contiguously at `b0[0..k]` FIRST so every incoming ABI register is live
+        -- simultaneously and forms one contiguous pinned prefix for `ddg.fl`, then emit
+        -- all `mov_rr64 [is_copy]` copies and `load_stack_arg` loads right after.
+        let gp_cap = self.abi.gp_arg_count.*.as(usize);
+        if row.parent.is_none() {
+            var pending_arg_copies = Vec<Tuple<VReg, VReg>, .A = A, .allocator = alloc>.new();
+            var pending_stack_args = Vec<Tuple<VReg, i32>, .A = A, .allocator = alloc>.new();
+            for ai in 0usize..row.args.len_usize() {
+                if graph.extra_word(row.args.start_usize() + ai) is raw_v? do {
+                    if FlowValId.new(raw_v) is fv? do {
+                        let v = self.try_get_val_vreg(fv, RegClass.gpr64)!;
+                        if ai < gp_cap {
+                            let arg_hw = self.abi.gp_args[ai].*.raw_u8();
+                            let arg_preg = PReg.gp(arg_hw).unwrap();
+                            let raw_arg = self.func.try_new_vreg(RegClass.gpr64)! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            let ops = [MachOperand.fixed_def_reg(raw_arg, RegClass.gpr64, arg_preg)];
+                            let id = self.func.try_push_inst(X86MachOp.nop.code(), ops.as_slice())! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            bb.insts.try_push(id)!;
+                            pending_arg_copies.try_push((v, raw_arg))!;
+                        } else {
+                            let stack_idx = (ai - gp_cap).as(i32);
+                            pending_stack_args.try_push((v, stack_idx))!;
+                        }
+                    }
+                }
+            }
+            var copy_flags = MachInstFlags.empty();
+            copy_flags.is_copy = true;
+            for ci in 0usize..pending_arg_copies.len() {
+                let (v, raw_arg) = pending_arg_copies.get(ci).unwrap();
+                let cid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rr64.code(),
+                        [
+                            MachOperand.def_reg(v, RegClass.gpr64),
+                            MachOperand.use_reg(raw_arg, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = copy_flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                bb.insts.try_push(cid)!;
+            }
+            var rf = MachInstFlags.empty();
+            rf.has_mem_read = true;
+            for si in 0usize..pending_stack_args.len() {
+                let (v, stack_idx) = pending_stack_args.get(si).unwrap();
+                let lid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.load_stack_arg.code(),
+                        [MachOperand.def_reg(v, RegClass.gpr64), MachOperand.imm_i32(stack_idx)].as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                bb.insts.try_push(lid)!;
+            }
+        } else {
+            for ai in 0usize..row.args.len_usize() {
+                if graph.extra_word(row.args.start_usize() + ai) is raw_v? do {
+                    if FlowValId.new(raw_v) is fv? do {
+                        let v = self.try_get_val_vreg(fv, RegClass.gpr64)!;
+                        bb.params.try_push(v)!;
+                    }
+                }
+            }
+        }
+
+        for ni in 0usize..row.nodes.len_usize() {
+            let raw_nid? = graph.extra_word(row.nodes.start_usize() + ni) else { continue; }
+            let nid? = FlowNodeId.new(raw_nid) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let out_slot = nid.index();
+
+            hot.op match {
+                .const_int
+                or .const_unit
+                or .opt_none
+                or .const_float
+                or .const_sym
+                or .const_term => self.try_lower_const(bb.insts.ref, hot, out_slot)!,
+                .const_str => self.try_lower_const_str(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .fn_addr
+                or .static_addr
+                or .const_addr => self.try_lower_sym_addr(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .stack_slot => self.try_lower_stack_slot(bb.insts.ref, hot, out_slot)!,
+                .osdc_drop_node => self.try_lower_osdc_drop(bb.insts.ref, out_slot)!,
+                .ptr_field => self.try_lower_ptr_field(graph, bb.insts.ref, nid, out_slot)!,
+                .ptr_elem => self.try_lower_ptr_elem(graph, bb.insts.ref, nid, out_slot)!,
+                .int_binary => self.try_lower_int_binary(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .int_unary => self.try_lower_int_unary(graph, bb.insts.ref, nid, out_slot)!,
+                .bool_logic => self.try_lower_bool_logic(graph, bb.insts.ref, nid, out_slot)!,
+                .scalar_conv
+                or .opt_some
+                or .dyn_cast => self.try_lower_scalar_conv(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .field_get
+                or .enum_tag_get => self.try_lower_field_get(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .bit_index
+                or .bit_slice
+                or .bit_window => self.try_lower_bit_extract(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .bit_concat => self.try_lower_bit_concat(graph, bb.insts.ref, nid, out_slot)!,
+                .bit_update => self.try_lower_bit_update(graph, bb.insts.ref, nid, out_slot)!,
+                .scalar_cmp or .bit_eq => self.try_lower_scalar_cmp(graph, bb.insts.ref, nid, out_slot)!,
+                .region_out => self.try_lower_region_out(graph, bb.insts.ref, nid, out_slot)!,
+                .mem_load => self.try_lower_mem_load(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .mem_store or .bit_mem_write => self.try_lower_mem_store(graph, bb.insts.ref, nid, hot)!,
+                .simd_op => self.try_lower_simd_op(graph, bb.insts.ref, nid, out_slot)!,
+                .simd_mem => self.try_lower_simd_mem(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .byte_scan_vec => self.try_lower_byte_scan_vec(graph, bb.insts.ref, nid, out_slot)!,
+                .apply_direct
+                or .osdc_drop_call
+                or .eff_request
+                or .eff_resume
+                or .eff_stack_pool
+                or .intrinsic_call => {
+                    let tail_abi = if hot.op == .apply_direct {
+                        Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos)
+                    } else {
+                        null
+                    }
+                    self.try_lower_apply_direct(graph, bb.ref, nid, hot, out_slot, tail_abi)!;
+                },
+                .apply_indirect or .apply_dyn => {
+                    let tail_abi = if hot.op == .apply_indirect {
+                        Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos)
+                    } else {
+                        null
+                    }
+                    self.try_lower_apply_indirect(graph, bb.ref, nid, hot, out_slot, tail_abi)!;
+                },
+                .err_wrap => self.try_lower_err_wrap(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .err_elim => {
+                    self.try_lower_err_elim(graph, bb.ref, nid, hot, out_slot)!;
+                    self.clear_block_ext32_cache();
+                },
+                .tuple_make
+                or .array_make
+                or .record_make
+                or .variant_make
+                or .union_make => self.try_lower_agg_make(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .atomic_op => self.try_lower_atomic_op(graph, bb.insts.ref, nid, out_slot)!,
+                .cpu_hint => self.try_lower_cpu_hint(graph, bb.insts.ref, nid)!,
+                .seq_node or .handle_scope => {
+                    let is_handle = hot.op == .handle_scope;
+                    let child_tail =
+                        not is_handle
+                            and Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos)
+                                == FLOW_RET_ABI_SCALAR;
+                    if is_handle {
+                        self.handle_scope_depth.* += 1u32;
+                    }
+                    self.try_lower_seq_node(graph, bb.ref, nid, .in_tail_pos = child_tail)!;
+                    if is_handle {
+                        self.handle_scope_depth.* -= 1u32;
+                    }
+                    self.clear_block_ext32_cache();
+                },
+                .gamma_branch => {
+                    let arm_tail =
+                        Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos) == FLOW_RET_ABI_SCALAR;
+                    self.try_lower_gamma_branch(graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail)!;
+                    self.clear_block_ext32_cache();
+                },
+                .gamma_switch => {
+                    let arm_tail =
+                        Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos) == FLOW_RET_ABI_SCALAR;
+                    self.try_lower_gamma_switch(graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail)!;
+                    self.clear_block_ext32_cache();
+                },
+                .theta_loop => {
+                    self.try_lower_theta_loop(graph, bb.ref, nid, out_slot)!;
+                    self.clear_block_ext32_cache();
+                },
+                .early_exit => self.try_lower_early_exit(graph, bb.ref, nid)!,
+                .runtime_trap => self.try_lower_runtime_trap(bb.ref)!,
+                _ => return error X86CodegenErr.UnsupportedFlowOp,
+            }
+            break while bb.has_terminator;
+        }
+
+        if not bb.has_terminator and row.parent.is_none() {
+            var ret_flags = MachInstFlags.empty();
+            ret_flags.is_terminator = true;
+            let id = self
+                .func
+                .try_push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = ret_flags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb.insts.try_push(id)!;
+        }
+
+        self
+            .func
+            .try_set_block_contents(
+                bb.cur_bb,
+                bb.insts.as_slice(),
+                bb.params.as_slice(),
+                bb.succs.as_slice(),
+                bb.preds.as_slice(),
+                bb.edge_args.as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        return (entry_bb, bb.cur_bb, bb.spl_id);
+    }
+}

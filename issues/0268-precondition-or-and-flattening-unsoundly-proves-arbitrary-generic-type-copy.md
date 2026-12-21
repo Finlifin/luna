@@ -1,7 +1,7 @@
 # Issue 0268: `collect_copy_rigids_from_precondition` Unsoundly Marks Arbitrary Generic `T` as `Copy` Under `Or(And(T == i32, ...), ...)` — Universal Safe Non-`Copy` Duplication, Double-Drop, and Heap UAF
 
 - **Severity**: Sev-0 (5-line universal safe `Copy` forgery for ANY non-`Copy` `Drop`-owning type — `Track`, `Vec<u64>`, `Box<u64>`, `String`, `MutexGuard`, etc. — causing double-drop, heap use-after-free, and double-free at `-O0` and `-O2`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on `swarm/fix-verify` (`fcu_verify/src/affine_cleanup.rs`: recursive `And`-union / `Or`-intersection lattice in `collect_copy_rigids_from_precondition`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:6641-6715` (`collect_copy_rigids_from_precondition`)
 

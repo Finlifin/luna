@@ -1,7 +1,7 @@
 # Issue 0252 · `flow_behavior` omits `havoc_address_taken` on implicit `Drop` (block exit / reassignment), causing stale `ArithEnv` facts to elide `assumes`, checked `i64` overflow traps, and `assumes false` via `ex falso` (`O0=42 | O2=42`)
 
 - **Severity**: **Sev-0** (Verifier soundness collapse — implicit `Drop` mutating an address-taken local leaves stale pre-`Drop` facts in `ArithEnv`, causing silent deletion of runtime `assumes` checks, silent deletion of checked integer overflow traps, and `ex falso` contradiction on reachable branches)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`flow_behavior` collects scheduled drop sites from `affine.cleanup_sites` and havocs address-taken locals and active handler locals at every implicit drop site, `Discard`, and wildcard `LetPattern`).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/flow_behavior.rs:2111-2151, 3299-3318` (`ExprView::Block`, `ExprView::Let`, `ExprView::AssignLocal`, `ExprView::AssignPlace` never call `self.havoc_address_taken(env)` when implicit `Drop` executes)
 

@@ -39,7 +39,7 @@ struct Changes {
 }
 
 impl Changes {
-    fn publish(self, map: *SourceMap<>, strings: *StringPool<>, tree: *ModuleTree<>) -> !ResolveErr FileId {
+    fn publish(self, map: *SourceMap, strings: *StringPool, tree: *ModuleTree) -> !ResolveErr FileId {
         let output = map.add(self.path.as_str(), self.source.as_str());
         var records = Vec<ExpansionRecord>.new();
         for change in self.replacements {
@@ -64,7 +64,7 @@ fn expand_file(
     tokens: *TokenStream<map, file>,
     trace: Slice<ExpansionRecord>,
     module: ModuleId,
-    strings: *StringPool<>,
+    strings: *StringPool,
     depth: usize,
     budget: *MacroBudget,
     registry: *MacroRegistry,
@@ -305,6 +305,6 @@ fn expand_file(
     Changes { path: String.from_str(path), source: output, replacements: replacements }
 }
 
-fn request_expansion(call: MacroCallSite) -> #expand_macro !MacroErr MacroExpansion<> {
+fn request_expansion(call: MacroCallSite) -> #expand_macro !MacroErr MacroExpansion {
     expand_macro(call)#
 }

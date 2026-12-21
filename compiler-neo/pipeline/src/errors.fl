@@ -1,0 +1,214 @@
+{-
+    `luna_pipeline.errors` — Domain error enums (`PascalCaseErr` + `PascalCase` variants),
+    canonical E8300-series diagnostic code mapping, and reusable `HandleError` adapters.
+-}
+use luna_base.{DiagCode, diag_codes}
+use std.prelude.*;
+
+pub enum PipelineErr {
+    UnknownDomain,
+    ConflictingRoute,
+    InvalidPassAnchor,
+    InvalidProfileMode,
+    InvalidJointRaMode,
+    InvalidSectionName,
+    InvalidSectionAlign,
+    InvalidFrameBound,
+    RelaxedFrameBound,
+    DuplicateScalarAttr,
+    CyclicPassDag,
+    DuplicatePassNode,
+    StageMismatch,
+    PassExecutionFailed,
+    PluginSandboxTrap,
+    PluginFuelExhausted,
+    PluginMemoryExceeded,
+    PluginTierUnauthorized,
+    InterfaceHashMutated,
+    MissingProofCert,
+}
+
+derive Clone, Copy, Eq, Debug for PipelineErr;
+
+pub enum ComplianceErr {
+    UnsupportedIntrinsic,
+    ForbiddenHostOperation,
+    HostLayoutLeaked,
+    UnsupportedTargetFeature,
+    CrossFeatureInlineForbidden,
+    UnsupportedPointerWidth,
+    UnsupportedAddressSpace,
+}
+
+derive Clone, Copy, Eq, Debug for ComplianceErr;
+
+pub enum ReflectErr {
+    CyclicReflection,
+    MissingTargetAtom,
+    UnboundedRecursion,
+    UnboundedDynamicCall,
+    UnboundedExternCall,
+    BoundExceeded,
+    CertifiedBoundViolated,
+    BackendFactsUnavailable,
+}
+
+derive Clone, Copy, Eq, Debug for ReflectErr;
+
+pub enum HydrateGraphErr {
+    CyclicHydrationGraph,
+    InvalidNodeHandle,
+    DanglingImportSymbol,
+    DuplicateExportSymbol,
+    DuplicateEmitPath,
+    InterfaceContractMismatch,
+    CertifiedBoundViolated,
+    LayoutContractMismatch,
+    TargetFeatureGateFailed,
+    DomainFormatMismatch,
+    EmptyEmitManifest,
+    AtomicPublishFailed,
+}
+
+derive Clone, Copy, Eq, Debug for HydrateGraphErr;
+
+pure fn err_code(number: u16) -> DiagCode = DiagCode { prefix: .error_code, number: number }
+
+impl PipelineErr {
+    pub pure fn diagnostic_code(self) -> DiagCode {
+        self match {
+            .ConflictingRoute or .UnknownDomain => err_code(8301u16),
+            .InvalidPassAnchor => err_code(8302u16),
+            .InvalidProfileMode or .InvalidJointRaMode => err_code(8303u16),
+            .InvalidSectionName => err_code(8304u16),
+            .InvalidSectionAlign => err_code(8305u16),
+            .InvalidFrameBound or .RelaxedFrameBound => err_code(8306u16),
+            .DuplicateScalarAttr => err_code(8308u16),
+            .CyclicPassDag or .DuplicatePassNode or .StageMismatch => err_code(8320u16),
+            .InterfaceHashMutated => err_code(8321u16),
+            .PluginSandboxTrap
+            or .PluginFuelExhausted
+            or .PluginMemoryExceeded
+            or .PassExecutionFailed => err_code(8322u16),
+            .PluginTierUnauthorized => err_code(8323u16),
+            .MissingProofCert => err_code(8324u16),
+        }
+    }
+
+    pub pure fn description(self) -> str {
+        self match {
+            .UnknownDomain => "pipeline projection references an unregistered target domain",
+            .ConflictingRoute => "declaration carries mutually exclusive pipeline projection routes",
+            .InvalidPassAnchor => "custom pipeline pass specifies an unknown Pass DAG anchor",
+            .InvalidProfileMode => "unsupported optimization profile attribute value",
+            .InvalidJointRaMode => "unsupported joint register-allocation and scheduling mode",
+            .InvalidSectionName => "section attribute requires a valid non-empty section name",
+            .InvalidSectionAlign => "section alignment must be a power of two at most 2^29 bytes",
+            .InvalidFrameBound => "max_frame bound must be a positive non-zero byte count",
+            .RelaxedFrameBound => "item max_frame bound cannot relax an enclosing module max_frame limit",
+            .DuplicateScalarAttr =>
+                "conflicting duplicate scalar pipeline attribute on the same declaration",
+            .CyclicPassDag => "Pass DAG contains a dependency cycle",
+            .DuplicatePassNode => "Pass DAG already contains a node with the same identity",
+            .StageMismatch => "Pass DAG edge connects incompatible IR stages",
+            .PassExecutionFailed => "pipeline pass failed during single-atom transformation",
+            .PluginSandboxTrap => "Tier-1 WASM plugin trapped during execution",
+            .PluginFuelExhausted => "Tier-1 WASM plugin exhausted its fuel budget",
+            .PluginMemoryExceeded => "Tier-1 WASM plugin exceeded its linear memory budget",
+            .PluginTierUnauthorized =>
+                "Tier-2 host plugin process is not authorized by package configuration",
+            .InterfaceHashMutated => "pipeline plugin attempted to mutate the frozen interface hash",
+            .MissingProofCert => "transformation on a verified function requires a valid ProofCert",
+        }
+    }
+}
+
+impl ComplianceErr {
+    pub pure fn diagnostic_code(self) -> DiagCode {
+        self match {
+            .UnsupportedIntrinsic => err_code(8310u16),
+            .ForbiddenHostOperation => err_code(8311u16),
+            .HostLayoutLeaked => err_code(8312u16),
+            .UnsupportedTargetFeature => err_code(8313u16),
+            .CrossFeatureInlineForbidden => err_code(8314u16),
+            .UnsupportedPointerWidth or .UnsupportedAddressSpace => err_code(8315u16),
+        }
+    }
+
+    pub pure fn description(self) -> str {
+        self match {
+            .UnsupportedIntrinsic => "target domain does not support the requested intrinsic operation",
+            .ForbiddenHostOperation =>
+                "operation requires a host capability forbidden in this target domain",
+            .HostLayoutLeaked => "host byte layout leaked before target domain materialization",
+            .UnsupportedTargetFeature => "requested target ISA feature is not allowed by this domain",
+            .CrossFeatureInlineForbidden =>
+                "inline_always cannot be combined with extra target_feature requirements",
+            .UnsupportedPointerWidth => "target domain pointer width is incompatible with this atom",
+            .UnsupportedAddressSpace => "target domain does not support the requested address space",
+        }
+    }
+}
+
+impl ReflectErr {
+    pub pure fn diagnostic_code(self) -> DiagCode {
+        self match {
+            .CyclicReflection => diag_codes.E9001,
+            .BoundExceeded => err_code(8331u16),
+            .CertifiedBoundViolated => err_code(8332u16),
+            .UnboundedRecursion
+            or .UnboundedDynamicCall
+            or .UnboundedExternCall
+            or .MissingTargetAtom
+            or .BackendFactsUnavailable => err_code(8333u16),
+        }
+    }
+
+    pub pure fn description(self) -> str {
+        self match {
+            .CyclicReflection => "cyclic dependency between compile-time reflection and backend facts",
+            .MissingTargetAtom => "requested reflection target has no compiled atomic CGU",
+            .UnboundedRecursion => "static call closure contains recursion and has no bounded stack depth",
+            .UnboundedDynamicCall => "static call closure contains an unbounded dynamic call",
+            .UnboundedExternCall => "static call closure calls an extern C function without a stack bound",
+            .BoundExceeded => "actual machine stack frame exceeds the declared max_frame budget",
+            .CertifiedBoundViolated =>
+                "downstream pass or hydration optimization violated an issued CertifiedBound",
+            .BackendFactsUnavailable => "backend metrics for this atomic CGU are not yet available",
+        }
+    }
+}
+
+impl HydrateGraphErr {
+    pub pure fn diagnostic_code(self) -> DiagCode {
+        self match {
+            .CyclicHydrationGraph or .InvalidNodeHandle => err_code(8340u16),
+            .DanglingImportSymbol or .DuplicateExportSymbol => err_code(8341u16),
+            .InterfaceContractMismatch
+            or .CertifiedBoundViolated
+            or .LayoutContractMismatch
+            or .TargetFeatureGateFailed => err_code(8342u16),
+            .DomainFormatMismatch
+            or .DuplicateEmitPath
+            or .EmptyEmitManifest
+            or .AtomicPublishFailed => err_code(8343u16),
+        }
+    }
+
+    pub pure fn description(self) -> str {
+        self match {
+            .CyclicHydrationGraph => "HydrationGraph contains a dependency cycle",
+            .InvalidNodeHandle => "HydrationGraph references an invalid or out-of-range node handle",
+            .DanglingImportSymbol => "hydrated product has an unresolved imported symbol",
+            .DuplicateExportSymbol => "conflicting duplicate exported symbol in hydration merge group",
+            .DuplicateEmitPath => "multiple hydration emit slots target the same output path",
+            .InterfaceContractMismatch => "hydrated symbol failed interface_hash contract verification",
+            .CertifiedBoundViolated => "hydrated CGU exceeded its issued certified_max_frame bound",
+            .LayoutContractMismatch => "hydrated CGU failed type layout contract verification",
+            .TargetFeatureGateFailed => "hydrated CGU requires unsupported target ISA features",
+            .DomainFormatMismatch => "hydration node output format is incompatible with target domain",
+            .EmptyEmitManifest => "HydrationGraph defines zero emit output slots",
+            .AtomicPublishFailed => "failed to atomically publish hydrated artifact",
+        }
+    }
+}

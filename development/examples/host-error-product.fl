@@ -1,11 +1,3 @@
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 enum Failure where T {
     Bad(T),
 }
@@ -14,9 +6,9 @@ enum Other {
     Bad,
 }
 
-impl Duplicate for Failure<bool> {}
+derive Clone, Copy for Failure<T> where T :- Clone + Copy;
 
-impl Duplicate for Other {}
+derive Clone, Copy for Other;
 
 fn record(...fields: T) -> T where T {
     fields

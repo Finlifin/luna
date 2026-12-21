@@ -312,12 +312,12 @@ where
     pub contracts: BodyContracts,
     spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
 
-    impl use @wire.write_body;
-    impl use @wire_tags.wire_tags;
-    impl use @columns.columns;
-    impl use @plan_check.plan_check;
-    impl use @projection.projections;
-    impl use @transaction.transaction;
+    impl use wire.write_body;
+    impl use wire_tags.wire_tags;
+    impl use columns.columns;
+    impl use plan_check.plan_check;
+    impl use projection.projections;
+    impl use transaction.transaction;
 }
 
 impl BodyIr<.A = A, .allocator = alloc>
@@ -357,7 +357,7 @@ where
     -- depths. Both replay and lowering must discharge them in this order.
     pub fn instance_type(
         *self,
-        pool: *luna_pool.SemanticPool<>,
+        pool: *luna_pool.SemanticPool,
         ty: TypeRef,
         args: Slice<TypeRef>,
         .receiver: ?Tuple<DeclId, TypeRef> = null,
@@ -382,14 +382,19 @@ where
         pool.try_instantiate(ty, args, .receiver = receiver).unwrap()
     }
 
+    ^attrs.compilation.inline_always
     pub fn expr_count(*self) -> usize = self.hot.len();
 
+    ^attrs.compilation.inline_always
     pub fn ops_slice(*self) -> &self.hot_view() Slice<RawOp> = self.hot.col(.op);
 
+    ^attrs.compilation.inline_always
     pub fn op_of(*self, id: ExprId) -> ?RawOp = self.hot.col_get(.op, id.index());
 
+    ^attrs.compilation.inline_always
     pub fn raw_data_of(*self, id: ExprId) -> ?u64 = self.hot.col_get(.data, id.index());
 
+    ^attrs.compilation.inline_always
     pub fn ty_of(*self, id: ExprId) -> ?TypeRef {
         let idx = id.index();
         let core? = self.hot.col_get(.core_ty, idx) else { return null; }
@@ -401,6 +406,7 @@ where
         TypeRef.with_env(core, env)
     }
 
+    ^attrs.compilation.inline_always
     pub fn witness_of(*self, idx: WitnessIdx) -> ?BodyWitnessRecord = self.witnesses.get(idx.index());
 
     pub fn try_push_expr(*self, op: RawOp, data: u64, ty: TypeRef, span: ItemRelSpan) -> !AllocErr ExprId

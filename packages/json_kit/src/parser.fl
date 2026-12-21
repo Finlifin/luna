@@ -172,7 +172,7 @@ fn match_expected_codepoint(expected: str, ei: *u64, cp: u32) -> bool {
 -}
 pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
     let raw_len = raw.len();
-    let raw_ptr = raw.ptr();
+    let raw_ptr = unsafe { raw.ptr() };
     let bs_pos = unsafe { find_byte_fast(raw_ptr, raw_len, 92) }
     if bs_pos >= raw_len {
         let exp_len = expected.len();

@@ -1,7 +1,7 @@
 # Issue 0355: Anonymous `impl` Module-Subtree Locality (`check_anonymous_subtree_locality`) Never Wired & Non-Literal Associated Constants Skip Type Checking (`missing linked function reference 0` ICE)
 
 - **Severity**: **Sev-1** (Coherence / incremental-locality contract unenforced across sibling & package-root child modules; unchecked associated constant initializers pass `luna check` and crash LLVM codegen)
-- **Status**: `Open` on `luna-s1-astra4` (`dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `a68d3be2`. Originally: `Open` on `luna-s1-astra4` (`dev@f9e2bf73`)
 - **Affected Subsystem**:
   - `compiler/fcu_tyres/src/coherence.rs:197-279` (`check_anonymous_subtree_locality` is implemented and unit-tested, but **never called anywhere in `compiler/fcu_elab/`**)
   - `compiler/fcu_elab/src/sigs.rs:6630-6651` (calls `check_inherent_ownership` / `check_impl_ownership` only, never `check_anonymous_subtree_locality`)

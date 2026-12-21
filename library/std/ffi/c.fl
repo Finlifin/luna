@@ -330,9 +330,29 @@ pub pure comptime fn EffectiveReturnType(raw_ret: Type, .non_null_return: bool =
 }
 
 -- ============================================================================
--- Runtime POSIX Dynamic Loader (`dlopen` / `dlsym` / `dlclose`)
+-- Runtime shared library loader
 -- ============================================================================
 mod dl {
+    ^attrs.abi(.system)
+    pub unsafe fn LoadLibraryW(path: usize) -> usize;
+    ^attrs.abi(.system)
+    pub unsafe fn GetProcAddress(handle: usize, name: usize) -> usize;
+    ^attrs.abi(.system)
+    pub unsafe fn FreeLibrary(handle: usize) -> i32;
+    ^attrs.abi(.system)
+    pub unsafe fn MultiByteToWideChar(page: u32, flags: u32, src: usize, len: i32, dst: usize, cap: i32) -> i32;
+
+    -- The input is a checked NUL-terminated UTF-8 path. Include the
+    -- terminator in both calls. Only LoadLibraryW observes the output.
+    pub unsafe fn open_windows(path: usize) -> usize {
+        let count = MultiByteToWideChar(65001u32, 8u32, path, -1i32, 0usize, 0i32);
+        return 0usize while count <= 0i32;
+        let wide = collections.Vec<u16>.with_capacity(count.as(usize));
+        let addr = wide.as_addr();
+        return 0usize while MultiByteToWideChar(65001u32, 8u32, path, -1i32, addr, count) != count;
+        LoadLibraryW(addr)
+    }
+
     ^attrs.abi(.c)
     pub unsafe fn dlopen(filename: usize, flags: i32) -> usize;
 
@@ -347,7 +367,7 @@ const RTLD_NOW: i32 = 2;
 const RTLD_LOCAL: i32 = 0;
 
 {-
-    Owned runtime handle to a dynamically loaded shared library (`dlopen`).
+    Owned runtime handle to a dynamically loaded shared library.
     Automatically closes the handle on `Drop`.
 -}
 pub struct DynamicLib {
@@ -359,7 +379,11 @@ impl Drop for DynamicLib {
         let h = self.handle.*;
         return while h == 0usize;
         self.handle.* = 0usize;
-        let _ = unsafe { dl.dlclose(h) }
+        inline if build.target.is_windows() {
+            let _ = unsafe { dl.FreeLibrary(h) }
+        } else {
+            let _ = unsafe { dl.dlclose(h) }
+        }
     }
 }
 
@@ -369,7 +393,7 @@ impl DynamicLib {
         let handle = with_cstr(
             path,
             |cpath| {
-                unsafe { dl.dlopen(cpath.addr(), RTLD_NOW + RTLD_LOCAL) }
+                inline if build.target.is_windows() { unsafe { dl.open_windows(cpath.addr()) } } else { unsafe { dl.dlopen(cpath.addr(), RTLD_NOW + RTLD_LOCAL) } }
             },
         ) match {
             h! => h,
@@ -386,7 +410,7 @@ impl DynamicLib {
         let addr = with_cstr(
             name,
             |cname| {
-                unsafe { dl.dlsym(h, cname.addr()) }
+                inline if build.target.is_windows() { unsafe { dl.GetProcAddress(h, cname.addr()) } } else { unsafe { dl.dlsym(h, cname.addr()) } }
             },
         ) match {
             a! => a,

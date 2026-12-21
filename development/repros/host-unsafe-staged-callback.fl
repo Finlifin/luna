@@ -3,13 +3,13 @@
 typealias Raw = unsafe fn(bool) -> bool;
 
 trait Splice {
-    assoc RuntimeTarget: .Type'builtin;
+    assoc RuntimeTarget: Type;
 
     fn splice(comptime data: Self) -> RuntimeTarget;
 }
 
 impl Splice for Raw {
-    assoc RuntimeTarget: .Type'builtin = Raw;
+    assoc RuntimeTarget: Type = Raw;
 
     fn splice(comptime data: Raw) -> Raw {
         data

@@ -1,7 +1,7 @@
 # Issue 0332: CMTT Implicit Splice Port Binding (`~<code>`) Skips Type Checking and `E2269` Init Checking — 100% Safe `u64 -> *i32` `SIGSEGV` and `Linear` Forgery
 
 - **Severity**: Sev-0 (100% safe arbitrary type confusion — transmutes `u64` into `*i32` for arbitrary-address dereference `SIGSEGV` at both `-O0` and `-O2`, and transmutes `i32` into a `Linear` resource without constructing it!)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/cmtt_elab.rs:502-541` (`elaborate_code_splice` implicit port lookup at line `525`: `else if let Some(cur_loc) = elab.locals.lookup_name(port.name)` binds ANY in-scope local matching `port.name` WITHOUT unifying `cur_loc`'s type against the declared port type in `expected_ctx` / `frag.context`, WITHOUT checking `check_local_initialized(cur_loc)`, and WITHOUT verifying that a valid default correspondence exists!)
 

@@ -1,7 +1,7 @@
 # Issue 0078: Safe NULL Pointer Dereference, One-Past-the-End OOB Write, `.rodata` Write `SIGSEGV`, and `String` UTF-8 Corruption via `Vec.as_ptr`, `Slice.{ptr, as_ptr, as_ptr_range}`, `str.ptr`, and `CowStr.ptr`
 
 - **Severity**: Critical (Sev-0 Memory Safety & O0/O2 UB Divergence)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `977ff545`, merged to `dev@59fa191b`) — gated `Slice.{ptr, as_ptr, as_ptr_range}`, `Vec.as_ptr`, and `str.ptr` behind `pub unsafe fn`.
 - **Affected Subsystem**:
   - `library/std/collections/vec.fl` (`Vec.as_ptr`, `L148–150`)
   - `library/builtin/mem/slice.fl` (`Slice.ptr` `L431–433`, `Slice.as_ptr` `L495–497`, `Slice.as_ptr_range` `L499–504`)

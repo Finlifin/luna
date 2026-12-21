@@ -18,14 +18,14 @@ pub trait ErrorResultOps where T, E {
         outcomes
             self match {
                 value! => pred(value)'call_outcomes,
-                error _ => empty_effect(),
+                error failure => failure'drop_outcomes and pred'drop_outcomes,
             };
     fn is_err_and(self, pred: %c fn(E) -> bool) -> bool
     where
         c: Type.vars.Closure,
         outcomes
             self match {
-                _! => empty_effect(),
+                value! => value'drop_outcomes and pred'drop_outcomes,
                 error failure => pred(failure)'call_outcomes,
             };
     fn contains(self, expected: T) -> bool
@@ -50,7 +50,7 @@ pub trait ErrorResultOps where T, E {
         c: Type.vars.Closure,
         outcomes
             self match {
-                _! => empty_effect(),
+                _! => fallback'drop_outcomes,
                 error failure => fallback(failure)'call_outcomes,
             };
     fn unwrap_or_default(self) -> T
@@ -69,7 +69,7 @@ pub trait ErrorResultOps where T, E {
         outcomes
             self match {
                 value! => f(value)'call_outcomes,
-                error _ => empty_effect(),
+                error _ => f'drop_outcomes,
             };
     fn map_err(
         self,
@@ -82,7 +82,7 @@ pub trait ErrorResultOps where T, E {
         F, c: Type.vars.Closure,
         outcomes
             self match {
-                _! => empty_effect(),
+                _! => f'drop_outcomes,
                 error failure => f(failure)'call_outcomes,
             };
     fn map_or(
@@ -97,8 +97,8 @@ pub trait ErrorResultOps where T, E {
         U, c: Type.vars.Closure,
         outcomes
             self match {
-                value! => f(value)'call_outcomes,
-                error _ => empty_effect(),
+                value! => f(value)'call_outcomes and default_val'drop_outcomes,
+                error failure => failure'drop_outcomes and f'drop_outcomes,
             };
     fn map_or_else(
         self,
@@ -112,8 +112,8 @@ pub trait ErrorResultOps where T, E {
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
             self match {
-                value! => f(value)'call_outcomes,
-                error failure => fallback(failure)'call_outcomes,
+                value! => f(value)'call_outcomes and fallback'drop_outcomes,
+                error failure => fallback(failure)'call_outcomes and f'drop_outcomes,
             };
 
     fn and_then(
@@ -128,7 +128,7 @@ pub trait ErrorResultOps where T, E {
         outcomes
             self match {
                 value! => f(value)'call_outcomes,
-                error _ => empty_effect(),
+                error _ => f'drop_outcomes,
             };
     fn or_else(
         self,
@@ -141,7 +141,7 @@ pub trait ErrorResultOps where T, E {
         F, c: Type.vars.Closure,
         outcomes
             self match {
-                _! => empty_effect(),
+                _! => f'drop_outcomes,
                 error failure => f(failure)'call_outcomes,
             };
     fn inspect(self, observer: %c fn(*T)) -> !E T
@@ -201,7 +201,7 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         outcomes
             self match {
                 value! => pred(value)'call_outcomes,
-                error _ => empty_effect(),
+                error failure => failure'drop_outcomes and pred'drop_outcomes,
             },
     =
         self match {
@@ -214,7 +214,7 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         c: Type.vars.Closure,
         outcomes
             self match {
-                _! => empty_effect(),
+                value! => value'drop_outcomes and pred'drop_outcomes,
                 error failure => pred(failure)'call_outcomes,
             },
     =
@@ -268,7 +268,7 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         c: Type.vars.Closure,
         outcomes
             self match {
-                _! => empty_effect(),
+                _! => fallback'drop_outcomes,
                 error failure => fallback(failure)'call_outcomes,
             },
     =
@@ -321,7 +321,7 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         outcomes
             self match {
                 value! => f(value)'call_outcomes,
-                error _ => empty_effect(),
+                error _ => f'drop_outcomes,
             },
     =
         self match {
@@ -340,7 +340,7 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         F, c: Type.vars.Closure,
         outcomes
             self match {
-                _! => empty_effect(),
+                _! => f'drop_outcomes,
                 error failure => f(failure)'call_outcomes,
             },
     =
@@ -361,8 +361,8 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         U, c: Type.vars.Closure,
         outcomes
             self match {
-                value! => f(value)'call_outcomes,
-                error _ => empty_effect(),
+                value! => f(value)'call_outcomes and default_val'drop_outcomes,
+                error failure => failure'drop_outcomes and f'drop_outcomes,
             },
     =
         self match {
@@ -382,8 +382,8 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
             self match {
-                value! => f(value)'call_outcomes,
-                error failure => fallback(failure)'call_outcomes,
+                value! => f(value)'call_outcomes and fallback'drop_outcomes,
+                error failure => fallback(failure)'call_outcomes and f'drop_outcomes,
             },
     {
         self match {
@@ -404,7 +404,7 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         outcomes
             self match {
                 value! => f(value)'call_outcomes,
-                error _ => empty_effect(),
+                error _ => f'drop_outcomes,
             },
     =
         self match {
@@ -423,7 +423,7 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         F, c: Type.vars.Closure,
         outcomes
             self match {
-                _! => empty_effect(),
+                _! => f'drop_outcomes,
                 error failure => f(failure)'call_outcomes,
             },
     =

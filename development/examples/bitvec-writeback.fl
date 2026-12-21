@@ -1,13 +1,4 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Word = .u16'builtin;
+typealias Word = u16;
 
 fn overlap() -> Word {
     var word: Word = 0x1234;
@@ -43,8 +34,8 @@ fn rhs_update() -> Tuple<Word, Word> {
     (packet.word, packet.other)
 }
 
-fn sign() -> .i8'builtin {
-    var value: .i8'builtin = 0;
+fn sign() -> i8 {
+    var value: i8 = 0;
     value'bitvec[7] = 1;
     value
 }

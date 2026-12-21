@@ -1,7 +1,7 @@
 # Issue 0113: `ErrorResult` Wildcard Match Arms (`error _ =>` and `_! =>`) Skip `Drop` Cleanup (Resource Leak) and Completely Bypass `Linear` Obligation Checking (`E7409`)
 
 - **Severity**: Sev-0 (`Linear` obligation safety completely bypassed on both `error _ =>` and `_! =>`, plus silent `Drop` resource leaks on both temporary and local `ErrorResult` matches at `-O0` and `-O2`)
-- **Status**: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:3260-3320` (`pattern_drops_linear_payload` completely omits `PatView::ErrorResult`, falling through to `_ => false`!)
   - `compiler/fcu_verify/src/affine_cleanup.rs:4876-4883` (`check_pattern_wild_discards_linear` only handles `label.is_none()` and completely ignores `label.is_some()` for `error _ =>`!)

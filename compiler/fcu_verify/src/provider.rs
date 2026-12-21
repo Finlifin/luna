@@ -169,7 +169,17 @@ impl CalleeContractView {
                 SignatureGuarantee::ReadView(..) | SignatureGuarantee::WriteView(..)
             )
         });
+        let has_poly_outcomes = SignatureGuarantee::decode(guarantees).any(|g| {
+            matches!(
+                g,
+                SignatureGuarantee::CallOutcomesParam(..)
+                    | SignatureGuarantee::DropOutcomesParam(..)
+            )
+        });
+        let has_trait_effect = SignatureGuarantee::decode(guarantees)
+            .any(|g| matches!(g, SignatureGuarantee::TraitEffect(_)));
         let precise_accesses = abstract_views
+            || has_poly_outcomes
             || SignatureGuarantee::decode(guarantees).any(|g| {
                 matches!(
                     g,
@@ -179,7 +189,6 @@ impl CalleeContractView {
                         | SignatureGuarantee::WriteRegion(_)
                         | SignatureGuarantee::ReadEnv(_)
                         | SignatureGuarantee::WriteEnv(_)
-                        | SignatureGuarantee::CallOutcomesParam(..)
                 )
             });
         let mut footprint = Vec::new();
@@ -330,10 +339,13 @@ impl CalleeContractView {
             });
             (PurityTier::P0, MemoryEffect::Unknown)
         } else if sig_declares_empty {
-            flags = flags.with(VerifyFlags::IS_PURE);
+            flags = flags
+                .with(VerifyFlags::IS_PURE)
+                .with(VerifyFlags::NO_SYNC)
+                .with(VerifyFlags::NO_FREE);
             footprint.clear();
             (PurityTier::P4, MemoryEffect::None)
-        } else if precise_accesses || has_explicit_outcomes {
+        } else if (precise_accesses || has_explicit_outcomes) && !has_trait_effect {
             // Only emit `ArgMemRead`/`ArgMemReadWrite` when every non-connect footprint
             // directly accesses a flat pointer parameter (no nested pointer deref, no
             // interior buffer kill, and no non-param root; Issue 0032).
@@ -352,10 +364,14 @@ impl CalleeContractView {
                             }))
                 });
             let all_reads = precise_accesses
+                && !has_poly_outcomes
                 && footprint
                     .iter()
                     .all(|fp| matches!(fp.kind, FootprintKind::Read));
             let mem = if all_reads {
+                // Explicit read-only `outcomes` (no `system()`, no `write`, no `kill`, no
+                // volatile access) soundly guarantees `NO_SYNC` and `NO_FREE`.
+                flags = flags.with(VerifyFlags::NO_SYNC).with(VerifyFlags::NO_FREE);
                 if all_direct_param_mem && has_ptr_param {
                     MemoryEffect::ArgMemRead
                 } else {
@@ -458,6 +474,11 @@ pub(crate) fn overridable_trait_impl_method_target(
     meta: Option<DeclMeta>,
 ) -> Option<DeclId> {
     let m = meta?;
+    // DR-0013 (#0120): a trait method declaration (including default method bodies) is always
+    // overridable by concrete impls; never inline its private/SCC draft body summary.
+    if m.boundary == ContractBoundary::TraitMethod {
+        return Some(callee);
+    }
     let parent = m.parent.get()?;
     let imp = fcu.decls.impls.get(parent.0)?;
     let trait_decl = imp.trait_decl;
@@ -486,6 +507,39 @@ pub(crate) fn overridable_trait_impl_method_target(
         }
     }
     Some(callee)
+}
+
+/// Reconcile an overridable generic/blanket trait impl's interface view against the trait
+/// declaration's contract so callers never inherit stronger behavioral guarantees (`pure`,
+/// `memory(none)`, `willreturn`, empty footprint, or stricter `PointerParamAttrs`) from a
+/// blanket impl that a specialization may override (DR-0013 / Issue 0120).
+pub(crate) fn reconcile_overridable_trait_contract(
+    view: &mut CalleeContractView,
+    iface_view: &CalleeContractView,
+) {
+    view.flags = VerifyFlags(view.flags.0 & iface_view.flags.0);
+    view.purity_tier = crate::codec::join_purity_tier(view.purity_tier, iface_view.purity_tier);
+    view.memory_effect =
+        crate::codec::join_memory_effect(view.memory_effect, iface_view.memory_effect);
+    view.stack_bound_kind =
+        crate::codec::join_stack_bound_kind(view.stack_bound_kind, iface_view.stack_bound_kind);
+    for fp in &iface_view.footprint {
+        if !view.footprint.contains(fp) {
+            view.footprint.push(fp.clone());
+        }
+    }
+    for (dst, src) in view
+        .param_contracts
+        .iter_mut()
+        .zip(iface_view.param_contracts.iter())
+    {
+        dst.ptr_attrs &= src.ptr_attrs;
+    }
+    for pair in &iface_view.separated_pairs {
+        if !view.separated_pairs.contains(pair) {
+            view.separated_pairs.push(*pair);
+        }
+    }
 }
 
 fn term_contains_type_var(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
@@ -524,6 +578,184 @@ fn term_contains_type_var(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         }
         _ => false,
     }
+}
+
+/// Fail-closed check whether `ty` is completely ground (contains no type variables, holes,
+/// domain markers, or unevaluated projections) so static trait dispatch to a concrete impl
+/// cannot be overridden by a specialization at monomorphization time.
+pub(crate) fn term_is_ground_for_trait_dispatch(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+    if depth > 12 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Primitive(_)
+        | TermData::ValUnit
+        | TermData::ValBool(_)
+        | TermData::ValChar(_)
+        | TermData::ValFloat16(_)
+        | TermData::ValBFloat16(_)
+        | TermData::ValFloat32(_)
+        | TermData::ValFloat64(_)
+        | TermData::ValInt(_)
+        | TermData::ValDecimal(_)
+        | TermData::ValBitVec(_)
+        | TermData::ValString(_)
+        | TermData::ValSymbol(_)
+        | TermData::RuntimeGlobal(_) => true,
+        TermData::Pointer(inner)
+        | TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::ComptimeFunction(inner)
+        | TermData::UnsafeFunction(inner)
+        | TermData::PureFunction(inner)
+        | TermData::AbiFunction { inner, .. }
+        | TermData::NormalFormFunction { inner, .. }
+        | TermData::RefinedCallback { base: inner, .. } => {
+            term_is_ground_for_trait_dispatch(fcu, inner, depth + 1)
+        }
+        TermData::Nominal { args, .. }
+        | TermData::NormalForm { args, .. }
+        | TermData::TraitObject { args, .. } => args
+            .iter()
+            .all(|&a| term_is_ground_for_trait_dispatch(fcu, a, depth + 1)),
+        TermData::RefinedTrait { base, args, .. } => {
+            term_is_ground_for_trait_dispatch(fcu, base, depth + 1)
+                && args
+                    .iter()
+                    .all(|&a| term_is_ground_for_trait_dispatch(fcu, a, depth + 1))
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
+            .iter()
+            .all(|&e| term_is_ground_for_trait_dispatch(fcu, e, depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .all(|&(_, ft)| term_is_ground_for_trait_dispatch(fcu, ft, depth + 1)),
+        TermData::ValNominal { ty, fields, .. } => {
+            term_is_ground_for_trait_dispatch(fcu, ty, depth + 1)
+                && fields
+                    .iter()
+                    .all(|&f| term_is_ground_for_trait_dispatch(fcu, f, depth + 1))
+        }
+        TermData::ValListConcat { ty, parts } => {
+            term_is_ground_for_trait_dispatch(fcu, ty, depth + 1)
+                && parts
+                    .iter()
+                    .all(|&p| term_is_ground_for_trait_dispatch(fcu, p, depth + 1))
+        }
+        TermData::ValOptional { ty, value } => {
+            term_is_ground_for_trait_dispatch(fcu, ty, depth + 1)
+                && value.is_none_or(|v| term_is_ground_for_trait_dispatch(fcu, v, depth + 1))
+        }
+        TermData::ErrorResult { errors, result } => {
+            term_is_ground_for_trait_dispatch(fcu, result, depth + 1)
+                && errors
+                    .iter()
+                    .all(|&e| term_is_ground_for_trait_dispatch(fcu, e, depth + 1))
+        }
+        TermData::Function { params, result } => {
+            term_is_ground_for_trait_dispatch(fcu, result, depth + 1)
+                && params
+                    .iter()
+                    .all(|p| term_is_ground_for_trait_dispatch(fcu, p.ty, depth + 1))
+        }
+        TermData::TypeCore { holes, body } => {
+            holes.is_empty() && term_is_ground_for_trait_dispatch(fcu, body, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `callee_expr` is a fully ground `FunctionInstance` calling a method of a
+/// parameterized trait `impl` (e.g. `impl Index<usize> for Array<T, N>` instantiated at
+/// `Array<u32, 4>`). At such ground call sites, the impl method's own declared interface contract
+/// (`DeclSig` / `ContractData`, e.g. `where outcomes read(self)`) is authoritative and need not
+/// be downgraded to the unannotated trait declaration.
+pub(crate) fn callee_callsite_is_ground_trait_impl(
+    fcu: &Fcu,
+    body: BodyIrRef<'_>,
+    callee_expr: ExprId,
+    callee_decl: DeclId,
+) -> bool {
+    if callee_expr.is_none() || callee_expr.index() >= body.node_count() {
+        return false;
+    }
+    let Some(meta) = fcu.decls.meta(callee_decl).copied() else {
+        return false;
+    };
+    if meta.boundary == ContractBoundary::TraitMethod {
+        return false;
+    }
+    if overridable_trait_impl_method_target(fcu, callee_decl, Some(meta)).is_none() {
+        return false;
+    }
+    match body.expr_view(callee_expr) {
+        ExprView::FunctionInstance {
+            declaration,
+            arguments,
+        } if declaration == callee_decl => {
+            let args = fcu.pool.term_slice(arguments);
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|&a| term_is_ground_for_trait_dispatch(fcu, a, 0))
+        }
+        _ => false,
+    }
+}
+
+/// If `callee_expr` is an `ExprView::TraitMethod` whose subject and interface/method arguments are
+/// all ground, resolve the most specific matching trait `impl` method declaration so verification
+/// can consult that concrete impl method's declared interface contract.
+pub(crate) fn resolve_ground_trait_method_impl(
+    fcu: &Fcu,
+    body: BodyIrRef<'_>,
+    callee_expr: ExprId,
+) -> Option<DeclId> {
+    if callee_expr.is_none() || callee_expr.index() >= body.node_count() {
+        return None;
+    }
+    let ExprView::TraitMethod {
+        interface,
+        member,
+        interface_arguments,
+        method_arguments,
+        subject,
+    } = body.expr_view(callee_expr)
+    else {
+        return None;
+    };
+    if !term_is_ground_for_trait_dispatch(fcu, subject.core, 0) {
+        return None;
+    }
+    let iface_args = fcu.pool.term_slice(interface_arguments);
+    if !iface_args
+        .iter()
+        .all(|&a| term_is_ground_for_trait_dispatch(fcu, a, 0))
+    {
+        return None;
+    }
+    let meth_args = fcu.pool.term_slice(method_arguments);
+    if !meth_args
+        .iter()
+        .all(|&a| term_is_ground_for_trait_dispatch(fcu, a, 0))
+    {
+        return None;
+    }
+    let imp_decl =
+        fcu.find_matching_trait_impl_with_args(interface, subject.core, &iface_args, &[], &[])?;
+    let member_name = fcu.decls.meta(member)?.name;
+    let imp = fcu.decls.impls.get(imp_decl.0)?;
+    for &w in fcu.pool.extra_slice(imp.methods) {
+        let override_decl = DeclId(w);
+        if fcu
+            .decls
+            .meta(override_decl)
+            .is_some_and(|m| m.name == member_name)
+        {
+            return Some(override_decl);
+        }
+    }
+    None
 }
 
 /// Returns `true` if `ty` (or a directly-pointed nominal) itself carries nominal-level
@@ -671,6 +903,383 @@ fn type_contains_volatile_env(
     }
 }
 
+/// Returns `true` iff `ty` may contain interior-mutable or opaque/volatile storage that can
+/// change behind an immutable `static` binding (DR-0016, Issue 0182).
+///
+/// Without a language-level interior-mutability marker, only primitives, function pointers,
+/// and structural aggregates composed strictly of them (fixed `Array`, `Tuple`, anonymous
+/// `Record`, `Optional`, `ErrorResult`) are provably free of interior mutability; all nominal
+/// types (including `Atomic*`, `Mutex`, `OnceLock`, and user structs) fail closed (`true`).
+pub(crate) fn type_has_interior_mutability(fcu: &Fcu, ty: TermId) -> bool {
+    type_has_interior_mutability_env(fcu, ty, None, 0)
+}
+
+fn type_has_interior_mutability_env(
+    fcu: &Fcu,
+    ty: TermId,
+    env: Option<&BoundEnv<'_>>,
+    depth: u32,
+) -> bool {
+    if depth > 12 {
+        return true;
+    }
+    let (ty, env) = resolve_bound_in_env(fcu, ty, env);
+    match fcu.pool.view(ty) {
+        TermData::Primitive(
+            semantic_pool::Primitive::Bool
+            | semantic_pool::Primitive::I8
+            | semantic_pool::Primitive::I16
+            | semantic_pool::Primitive::I32
+            | semantic_pool::Primitive::I64
+            | semantic_pool::Primitive::I128
+            | semantic_pool::Primitive::Isize
+            | semantic_pool::Primitive::U8
+            | semantic_pool::Primitive::U16
+            | semantic_pool::Primitive::U32
+            | semantic_pool::Primitive::U64
+            | semantic_pool::Primitive::U128
+            | semantic_pool::Primitive::Usize
+            | semantic_pool::Primitive::F16
+            | semantic_pool::Primitive::Bf16
+            | semantic_pool::Primitive::F32
+            | semantic_pool::Primitive::F64
+            | semantic_pool::Primitive::BitVec(_)
+            | semantic_pool::Primitive::SizedInt { .. }
+            | semantic_pool::Primitive::Char
+            | semantic_pool::Primitive::Str
+            | semantic_pool::Primitive::Symbol
+            | semantic_pool::Primitive::Unit
+            | semantic_pool::Primitive::Void
+            | semantic_pool::Primitive::Never
+            | semantic_pool::Primitive::Type,
+        )
+        | TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. }
+        | TermData::AbiFunction { .. }
+        | TermData::ValUnit
+        | TermData::ValBool(_)
+        | TermData::ValChar(_)
+        | TermData::ValFloat16(_)
+        | TermData::ValBFloat16(_)
+        | TermData::ValFloat32(_)
+        | TermData::ValFloat64(_)
+        | TermData::ValInt(_)
+        | TermData::ValDecimal(_)
+        | TermData::ValBitVec(_)
+        | TermData::ValString(_)
+        | TermData::ValSymbol(_) => false,
+
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. }
+        | TermData::RefinedCallback { base: inner, .. } => {
+            type_has_interior_mutability_env(fcu, inner, env, depth + 1)
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
+            .iter()
+            .any(|&e| type_has_interior_mutability_env(fcu, e, env, depth + 1)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&e| type_has_interior_mutability_env(fcu, e, env, depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_has_interior_mutability_env(fcu, fty, env, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            type_has_interior_mutability_env(fcu, result, env, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| type_has_interior_mutability_env(fcu, e, env, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_has_interior_mutability_env(fcu, result, env, depth + 1)
+                || type_has_interior_mutability_env(fcu, errors, env, depth + 1)
+        }
+        TermData::NormalForm { head, args, .. }
+            if fcu.protocols.array_nf_decl == Some(head)
+                || fcu.protocols.tuple_nf_decl == Some(head) =>
+        {
+            args.iter()
+                .any(|&a| type_has_interior_mutability_env(fcu, a, env, depth + 1))
+        }
+        // Fail closed on all nominals (Atomic*, Mutex, OnceLock, user structs), opaque
+        // normal forms, pointers, closures, trait objects, continuations, rigids/bounds, etc.
+        _ => true,
+    }
+}
+
+/// Issue #0413 & #0423: returns `true` iff values of type `ty` are statically proven to carry
+/// zero external memory/storage dependencies (`value'reach == empty_view()`).
+///
+/// Covers concrete non-borrowing scalars, plain function pointers, tuples/records/arrays/optionals/
+/// error-results/non-capturing closures over non-carrying types, and concrete `struct`/`enum`/`union`/
+/// `newtype` nominals (with no `quote` runtime parameters) whose fields and variant payloads are
+/// all recursively non-carrying. Fails closed (`false`) on pointers, `str`, `MemoryView`, opaque or
+/// recursive nominals, nominals with `quote` runtime parameters, trait objects, abstract type/closure
+/// variables, and unknown normal forms.
+pub(crate) fn type_is_proven_noncarrying(fcu: &Fcu, ty: semantic_pool::TypeRef) -> bool {
+    if !ty.env.is_empty() {
+        return false;
+    }
+    let mut visiting = SmallVec::<[DeclId; 8]>::new();
+    type_is_proven_noncarrying_env(fcu, ty.core, None, &mut visiting, 0)
+}
+
+fn error_row_term_is_proven_noncarrying_env(
+    fcu: &Fcu,
+    errors: TermId,
+    env: Option<&BoundEnv<'_>>,
+    visiting: &mut SmallVec<[DeclId; 8]>,
+    depth: u32,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let (errors, env) = resolve_bound_in_env(fcu, errors, env);
+    match fcu.pool.view(errors) {
+        TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+            .iter()
+            .all(|&e| type_is_proven_noncarrying_env(fcu, e, env, visiting, depth + 1)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .all(|&p| error_row_term_is_proven_noncarrying_env(fcu, p, env, visiting, depth + 1)),
+        TermData::ValNominal {
+            variant: None,
+            fields,
+            ..
+        } => fields
+            .iter()
+            .all(|&e| type_is_proven_noncarrying_env(fcu, e, env, visiting, depth + 1)),
+        _ => false,
+    }
+}
+
+fn type_is_proven_noncarrying_env(
+    fcu: &Fcu,
+    ty: TermId,
+    env: Option<&BoundEnv<'_>>,
+    visiting: &mut SmallVec<[DeclId; 8]>,
+    depth: u32,
+) -> bool {
+    if depth > 16 || ty == TermId::ANY_TYPE {
+        return false;
+    }
+    let (ty, env) = resolve_bound_in_env(fcu, ty, env);
+    match fcu.pool.view(ty) {
+        TermData::Primitive(p) => matches!(
+            p,
+            Primitive::Bool
+                | Primitive::Char
+                | Primitive::Integer
+                | Primitive::Float
+                | Primitive::Unit
+                | Primitive::Void
+                | Primitive::Never
+                | Primitive::Symbol
+                | Primitive::I8
+                | Primitive::I16
+                | Primitive::I32
+                | Primitive::I64
+                | Primitive::I128
+                | Primitive::Isize
+                | Primitive::U8
+                | Primitive::U16
+                | Primitive::U32
+                | Primitive::U64
+                | Primitive::U128
+                | Primitive::Usize
+                | Primitive::F16
+                | Primitive::Bf16
+                | Primitive::F32
+                | Primitive::F64
+                | Primitive::BitVec(_)
+                | Primitive::SizedInt { .. }
+        ),
+        TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::ComptimeFunction(_)
+        | TermData::AbiFunction { .. }
+        | TermData::NormalFormFunction { .. } => true,
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::RefinedCallback { base: inner, .. } => {
+            type_is_proven_noncarrying_env(fcu, inner, env, visiting, depth + 1)
+        }
+        TermData::TypeCore { holes, body } => {
+            holes.is_empty() && type_is_proven_noncarrying_env(fcu, body, env, visiting, depth + 1)
+        }
+        TermData::Tuple(elems) | TermData::ClosureContextValue(elems) => elems
+            .iter()
+            .all(|&e| type_is_proven_noncarrying_env(fcu, e, env, visiting, depth + 1)),
+        TermData::Record(fields) => fields
+            .iter()
+            .all(|&(_, fty)| type_is_proven_noncarrying_env(fcu, fty, env, visiting, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            type_is_proven_noncarrying_env(fcu, result, env, visiting, depth + 1)
+                && errors
+                    .iter()
+                    .all(|&e| type_is_proven_noncarrying_env(fcu, e, env, visiting, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_is_proven_noncarrying_env(fcu, result, env, visiting, depth + 1)
+                && error_row_term_is_proven_noncarrying_env(fcu, errors, env, visiting, depth + 1)
+        }
+        TermData::Closure { environment, .. } => environment
+            .iter()
+            .all(|&e| type_is_proven_noncarrying_env(fcu, e, env, visiting, depth + 1)),
+        TermData::ContextualClosure { signature, context } => {
+            let (sig_res, _) = resolve_bound_in_env(fcu, signature, env);
+            let is_fn_sig = matches!(
+                fcu.pool.view(sig_res),
+                TermData::Function { .. }
+                    | TermData::PureFunction(_)
+                    | TermData::UnsafeFunction(_)
+                    | TermData::ComptimeFunction(_)
+                    | TermData::AbiFunction { .. }
+                    | TermData::NormalFormFunction { .. }
+                    | TermData::RefinedCallback { .. }
+            );
+            if !is_fn_sig {
+                return false;
+            }
+            let (ctx_res, ctx_env) = resolve_bound_in_env(fcu, context, env);
+            match fcu.pool.view(ctx_res) {
+                TermData::Primitive(Primitive::Unit) => true,
+                TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
+                    .iter()
+                    .all(|&e| type_is_proven_noncarrying_env(fcu, e, ctx_env, visiting, depth + 1)),
+                _ => false,
+            }
+        }
+        TermData::NormalForm { head, args, .. } => {
+            if fcu.protocols.array_nf_decl == Some(head) {
+                let &[elem, count] = args.as_slice() else {
+                    return false;
+                };
+                let (count, _) = resolve_bound_in_env(fcu, count, env);
+                if matches!(
+                    semantic_pool::layout::extract_array_nf(&fcu.pool, &[elem, count]),
+                    Some((_, 0))
+                ) {
+                    return true;
+                }
+                type_is_proven_noncarrying_env(fcu, elem, env, visiting, depth + 1)
+            } else if fcu.protocols.tuple_nf_decl == Some(head) {
+                let resolved;
+                let (targs, tenv) = if let &[arg] = args.as_slice() {
+                    let (arg, outer) = resolve_bound_in_env(fcu, arg, env);
+                    resolved = [arg];
+                    (resolved.as_slice(), outer)
+                } else {
+                    (args.as_slice(), env)
+                };
+                if let &[arg] = targs
+                    && let TermData::ValTuple(items) = fcu.pool.view(arg)
+                {
+                    return items.iter().all(|&e| {
+                        type_is_proven_noncarrying_env(fcu, e, tenv, visiting, depth + 1)
+                    });
+                }
+                let Some(fields) = semantic_pool::layout::tuple_storage_fields(
+                    &mut PublishedLayoutWorld(fcu),
+                    targs,
+                ) else {
+                    return false;
+                };
+                fields
+                    .iter()
+                    .all(|&e| type_is_proven_noncarrying_env(fcu, e, tenv, visiting, depth + 1))
+            } else {
+                false
+            }
+        }
+        TermData::Nominal { decl, args } => {
+            if visiting.contains(&decl) {
+                return false;
+            }
+            let Some(nh) = fcu.decls.nominals.get(decl.0) else {
+                return false;
+            };
+            if fcu_tyres::decode_param_decls(&fcu.pool, nh.type_params)
+                .iter()
+                .any(|p| p.sort == fcu::Sort::Runtime)
+            {
+                return false;
+            }
+            let child_env = if args.is_empty() {
+                None
+            } else {
+                Some(BoundEnv {
+                    args: &args,
+                    parent: env,
+                })
+            };
+            visiting.push(decl);
+            let ok = match nh.kind {
+                DeclKind::Struct
+                | DeclKind::SyntheticStruct
+                | DeclKind::Newtype
+                | DeclKind::Union => {
+                    let words = fcu.pool.extra_slice(nh.fields);
+                    words.len() % 2 == 0
+                        && words.chunks_exact(2).all(|pair| {
+                            type_is_proven_noncarrying_env(
+                                fcu,
+                                TermId(pair[1]),
+                                child_env.as_ref(),
+                                visiting,
+                                depth + 1,
+                            )
+                        })
+                }
+                DeclKind::Enum | DeclKind::SyntheticEnum => {
+                    let words = fcu.pool.extra_slice(nh.variants);
+                    let mut all_ok = !words.is_empty();
+                    if all_ok {
+                        let count = words[0] as usize;
+                        let mut cursor = 1usize;
+                        'variants: for _ in 0..count {
+                            if cursor + 3 > words.len() {
+                                all_ok = false;
+                                break;
+                            }
+                            let field_count = words[cursor + 2] as usize;
+                            cursor += 3;
+                            for _ in 0..field_count {
+                                if cursor + 2 > words.len() {
+                                    all_ok = false;
+                                    break 'variants;
+                                }
+                                let fty = TermId(words[cursor + 1]);
+                                cursor += 2;
+                                if !type_is_proven_noncarrying_env(
+                                    fcu,
+                                    fty,
+                                    child_env.as_ref(),
+                                    visiting,
+                                    depth + 1,
+                                ) {
+                                    all_ok = false;
+                                    break 'variants;
+                                }
+                            }
+                        }
+                    }
+                    all_ok
+                }
+                _ => false,
+            };
+            visiting.pop();
+            ok
+        }
+        _ => false,
+    }
+}
+
 /// Extract the unwrapped value return type from a function signature `TermId`.
 pub(crate) fn inspect_fn_signature_return_ty(fcu: &Fcu, mut sig: TermId) -> Option<TermId> {
     loop {
@@ -707,6 +1316,18 @@ pub trait CalleeOracle {
         caller_module: fcu::ModuleId,
         callee: DeclId,
     ) -> Result<CalleeContractView, DiagId>;
+
+    /// Resolve the declared interface contract (`DeclSig` / `ContractData`) of a concrete trait
+    /// `impl` method dispatched at a fully ground call site, without weakening it against an
+    /// unannotated trait declaration and without inlining any private body summary.
+    fn resolve_concrete_trait_impl_callee(
+        &mut self,
+        pt: &mut PerThread<'_>,
+        caller_module: fcu::ModuleId,
+        callee: DeclId,
+    ) -> Result<CalleeContractView, DiagId> {
+        self.resolve_callee(pt, caller_module, callee)
+    }
 
     /// Verify or fetch the `DropGlue(ty)` summary for a non-Copy type requiring cleanup.
     fn resolve_drop_glue(
@@ -767,6 +1388,19 @@ pub trait VerifyBodyProvider: Sync {
             }
             VerifyKey::Instance(_) | VerifyKey::DropGlue(_) => None,
         }
+    }
+
+    /// Elaborate or fetch a specialized `BodyIr` for a generic or `derive fn` `spec fn`
+    /// instantiated at ground `type_args` (used to evaluate trait `spec fn` effect contracts
+    /// such as `Self.as(Eq).eq_effect(self, other)`).
+    fn specialized_spec_body(
+        &self,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        type_args: &[TermId],
+    ) -> Option<Arc<BodyIr>> {
+        let _ = (pt, decl, type_args);
+        None
     }
 
     /// Verification options (`check_mode`, bounded iteration caps).
@@ -1575,12 +2209,16 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, dep
             if matches!(fcu.pool.view(sig_res), TermData::TraitObject { .. }) {
                 return true;
             }
+            if matches!(fcu.pool.view(sig_res), TermData::PureFunction(_)) {
+                return false;
+            }
             let (ctx_res, ctx_env) = resolve_bound_in_env(fcu, context, env);
             match fcu.pool.view(ctx_res) {
+                TermData::Primitive(Primitive::Unit) => false,
                 TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
                     .iter()
                     .any(|&e| default_needs_drop_rec(fcu, e, ctx_env, depth + 1)),
-                _ => false,
+                _ => true,
             }
         }
         TermData::NormalForm { head, args, .. } => {
@@ -1782,13 +2420,17 @@ fn default_needs_drop_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) ->
             if matches!(fcu.pool.view(signature), TermData::TraitObject { .. }) {
                 return true;
             }
+            if matches!(fcu.pool.view(signature), TermData::PureFunction(_)) {
+                return false;
+            }
             match fcu.pool.view(context) {
+                TermData::Primitive(Primitive::Unit) => false,
                 TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => {
                     let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
                     es.into_iter()
                         .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
                 }
-                _ => false,
+                _ => true,
             }
         }
         TermData::NormalForm { head, args, .. } => {
@@ -1807,7 +2449,8 @@ pub fn type_is_pointer(fcu: &Fcu, ty: TermId) -> bool {
     matches!(fcu.pool.view(ty), TermData::Pointer(_))
 }
 
-/// Returns `true` if `ty` is a nominal `enum` declaration (for `LayoutStable` tracking).
+/// Returns `true` if `ty` is a tagged/niche sum type (`enum`, `?T`, or `!E T`)
+/// whose payload views require `LayoutStable` tracking (Issue 0251).
 #[inline]
 pub fn type_is_enum(fcu: &Fcu, ty: TermId) -> bool {
     match fcu.pool.view(ty) {
@@ -1820,6 +2463,8 @@ pub fn type_is_enum(fcu: &Fcu, ty: TermId) -> bool {
                 false
             }
         }
+        TermData::Optional(_) | TermData::DeferredErrorResult { .. } => true,
+        TermData::ErrorResult { errors, .. } => !errors.is_empty(),
         _ => false,
     }
 }

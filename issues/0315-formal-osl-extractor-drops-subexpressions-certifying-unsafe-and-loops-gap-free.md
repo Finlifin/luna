@@ -1,7 +1,7 @@
 # Issue 0315: Lean 4 OSL Certificate Extractor (`formal_osl.rs`) Silently Drops Conditions, Scrutinees, Guards, Write Values, and Aggregate Subexpressions, Certifying Arbitrary `unsafe`/`Loop`/`Call` as Gap-Free (`is_complete() == true`)
 
 - **Severity**: Sev-0 (Formal verification soundness breach: `extract_osl_certificate` violates its core boundary invariant by silently erasing unmodeled `unsafe` blocks, `Loop`s, `Call`s, `Closure`s, and `WritePtr`s inside subexpressions and emitting a 100% gap-free `is_complete() == true` Lean 4 OSL certificate)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `a68d3be2`. Originally: Open on `luna-s1-upstream1` (`dev@6db02240`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/formal_osl.rs:1050-1080` (`ExprView::WritePtr` drops `value` subexpression whenever it is not a literal)
   - `compiler/fcu_verify/src/formal_osl.rs:1106-1153` (`ExprView::If` drops `condition`; `ExprView::Match` drops `scrutinee` and every arm's `guard`; `ExprView::AssignPlace` drops `place` and emits no `Write`/`WritePermission`)

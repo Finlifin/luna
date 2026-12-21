@@ -1,0 +1,876 @@
+{-
+    `luna_mach_ir.ddg` — Two-pass counting-sort flat CSR Data Dependence Graph
+    with HO-DOSL sparse memory chain refinement and Shobaki CC '22 optimality-
+    preserving DDG graph transformations.
+-}
+use errors.SchedErr;
+use ids.{MachBlockId, MachInstId, PReg, VReg}
+use ir.{EditMove, MachFunc, MachOperand, OperandRole, RegTargetConfig}
+use luna_base.deliver_domain_alloc;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum DepKind {
+    data_true = 0,
+    anti_war = 1,
+    output_waw = 2,
+    ho_dosl_mem = 3,
+    effect_barrier = 4,
+    macro_fuse = 5,
+}
+
+derive Clone, Copy, Eq, Debug for DepKind;
+
+-- Naturally aligned zero-padding 8B in-memory CSR edge.
+pub struct DdgEdge {
+    pub to_local: u16,
+    pub latency: u16,
+    pub kind: DepKind,
+    pub weight: u8,
+    pub _pad: u16,
+}
+
+derive Clone, Copy, Eq, Debug for DdgEdge;
+
+struct RawArc {
+    from: u16,
+    edge: DdgEdge,
+}
+
+derive Clone, Copy, Eq, Debug for RawArc;
+
+pub struct MachDdg
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub node_count: usize,
+    pub offsets: Vec<u32, .A = A, .allocator = allocator>,
+    pub edges: Vec<DdgEdge, .A = A, .allocator = allocator>,
+    pub in_degree: Vec<u16, .A = A, .allocator = allocator>,
+    pub height: Vec<u16, .A = A, .allocator = allocator>,
+    pub sethi_ullman: Vec<u16, .A = A, .allocator = allocator>,
+}
+
+impl MachDdg<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub spec fn edges_view(*self) -> MemoryView = self.edges.buffer();
+
+    pub spec fn state_view(*self) -> MemoryView {
+        union_view(
+            self.offsets.buffer(),
+            self.edges.buffer(),
+            self.in_degree.buffer(),
+            self.height.buffer(),
+            self.sethi_ullman.buffer(),
+        )
+    }
+
+    pub fn outgoing(*self, local_idx: usize) -> &self.edges_view() Slice<DdgEdge> {
+        return Slice<DdgEdge>.empty() while local_idx >= self.node_count.*;
+        let start = self.offsets.get(local_idx).unwrap_or(0u32).as(usize);
+        let end = self.offsets.get(local_idx + 1usize).unwrap_or(0u32).as(usize);
+        let all = self.edges.as_slice();
+        all.slice(start, end).unwrap_or(Slice<DdgEdge>.empty())
+    }
+
+    pub fn edge_count(*self) -> usize = self.edges.len();
+
+    pub fn has_edge(*self, from: usize, to: usize) -> bool {
+        let out = self.outgoing(from);
+        for i in 0usize..out.len() {
+            return true while out[i].*.to_local.as(usize) == to;
+        }
+        false
+    }
+}
+
+fn push_arc(arcs: *Vec<RawArc>, from: usize, to: usize, lat: u16, kind: DepKind, weight: u8) {
+    return while from >= to;
+    for i in 0usize..arcs.len() {
+        let cur = arcs.get(i).unwrap();
+        if cur.from.as(usize) == from and cur.edge.to_local.as(usize) == to {
+            if cur.edge.kind == .macro_fuse {
+                return;
+            }
+            let promote_fuse = kind == .macro_fuse and cur.edge.kind != .macro_fuse;
+            if lat > cur.edge.latency or promote_fuse or weight > cur.edge.weight {
+                let updated = RawArc {
+                    from: cur.from,
+                    edge: DdgEdge {
+                        to_local: cur.edge.to_local,
+                        latency: if promote_fuse { 0u16 } else { cur.edge.latency.max(lat) },
+                        kind: if promote_fuse { .macro_fuse } else { cur.edge.kind },
+                        weight: cur.edge.weight.max(weight),
+                        _pad: 0u16,
+                    },
+                }
+                arcs.set(i, updated);
+            }
+            return;
+        }
+    }
+    arcs
+        .push(
+            RawArc {
+                from: from.as(u16),
+                edge: DdgEdge {
+                    to_local: to.as(u16),
+                    latency: lat,
+                    kind: kind,
+                    weight: weight,
+                    _pad: 0u16,
+                },
+            },
+        );
+}
+
+fn assemble_csr(node_count: usize, arcs: Slice<RawArc>) -> !SchedErr MachDdg {
+    var offsets = Vec<u32>.new();
+    var in_degree = Vec<u16>.new();
+    var height = Vec<u16>.new();
+    var su = Vec<u16>.new();
+
+    for _ in 0usize..(node_count + 1usize) {
+        offsets.push(0u32);
+    }
+    for _ in 0usize..node_count {
+        in_degree.push(0u16);
+        height.push(0u16);
+        su.push(1u16);
+    }
+
+    -- Pass 1: count out-degrees and in-degrees.
+    for i in 0usize..arcs.len() {
+        let a = arcs[i].*;
+        let f = a.from.as(usize);
+        let t = a.edge.to_local.as(usize);
+        return error SchedErr.InvalidDdgEdge while f >= node_count or t >= node_count;
+        offsets.set(f + 1usize, offsets.get(f + 1usize).unwrap() + 1u32);
+        in_degree.set(t, in_degree.get(t).unwrap() + 1u16);
+    }
+
+    -- Prefix sums.
+    for i in 1usize..(node_count + 1usize) {
+        let sum = offsets.get(i - 1usize).unwrap() + offsets.get(i).unwrap();
+        offsets.set(i, sum);
+    }
+
+    var cursor = Vec<u32>.new();
+    for i in 0usize..node_count {
+        cursor.push(offsets.get(i).unwrap());
+    }
+
+    let empty_edge = DdgEdge { to_local: 0u16, latency: 0u16, kind: .data_true, weight: 0u8, _pad: 0u16 }
+    var edges = Vec<DdgEdge>.new();
+    for _ in 0usize..arcs.len() {
+        edges.push(empty_edge);
+    }
+
+    -- Pass 2: scatter edges into CSR slots.
+    for i in 0usize..arcs.len() {
+        let a = arcs[i].*;
+        let f = a.from.as(usize);
+        let pos = cursor.get(f).unwrap().as(usize);
+        edges.set(pos, a.edge);
+        cursor.set(f, pos.as(u32) + 1u32);
+    }
+
+    var ddg = MachDdg {
+        node_count: node_count,
+        offsets: offsets,
+        edges: edges,
+        in_degree: in_degree,
+        height: height,
+        sethi_ullman: su,
+    }
+    compute_heights_and_verify_acyclic(ddg.ref)!;
+    ddg
+}
+
+fn compute_heights_and_verify_acyclic(ddg: *MachDdg) -> !SchedErr void {
+    let n = ddg.node_count.*;
+    var rem_in = Vec<u16>.new();
+    var queue = Vec<usize>.new();
+    var topo = Vec<usize>.new();
+    for i in 0usize..n {
+        let deg = ddg.in_degree.get(i).unwrap();
+        rem_in.push(deg);
+        if deg == 0u16 {
+            queue.push(i);
+        }
+    }
+    var head = 0usize;
+    while head < queue.len() {
+        let u = queue.get(head).unwrap();
+        head += 1usize;
+        topo.push(u);
+        let out = ddg.outgoing(u);
+        for i in 0usize..out.len() {
+            let v = out[i].*.to_local.as(usize);
+            let next_deg = rem_in.get(v).unwrap() - 1u16;
+            rem_in.set(v, next_deg);
+            if next_deg == 0u16 {
+                queue.push(v);
+            }
+        }
+    }
+    return error SchedErr.DdgCycleDetected while topo.len() != n;
+
+    -- Reverse topological pass for critical-path height and Sethi-Ullman number.
+    var rev = n;
+    while rev > 0usize {
+        rev -= 1usize;
+        let u = topo.get(rev).unwrap();
+        let out = ddg.outgoing(u);
+        var best_h = 0u16;
+        var max_child_su = 0u16;
+        var count_max = 0u16;
+        for i in 0usize..out.len() {
+            let e = out[i].*;
+            let v = e.to_local.as(usize);
+            let cand_h = ddg.height.get(v).unwrap() + e.latency;
+            if cand_h > best_h {
+                best_h = cand_h;
+            }
+            let csu = ddg.sethi_ullman.get(v).unwrap();
+            if csu > max_child_su {
+                max_child_su = csu;
+                count_max = 1u16;
+            } else if csu == max_child_su {
+                count_max += 1u16;
+            }
+        }
+        ddg.height.set(u, best_h);
+        let su_val = if max_child_su == 0u16 {
+            1u16
+        } else if count_max > 1u16 {
+            max_child_su + 1u16
+        } else {
+            max_child_su
+        }
+        ddg.sethi_ullman.set(u, su_val);
+    }
+}
+
+fn record_preg_write(
+    arcs: *Vec<RawArc>,
+    preg_last_def: *Array<?u16, 73usize>,
+    preg_readers: *Vec<Vec<u16>>,
+    pf: usize,
+    i: usize,
+) {
+    if preg_readers.get_ref(pf) is pr? do {
+        for ri in 0usize..pr.len() {
+            push_arc(arcs, pr.get(ri).unwrap().as(usize), i, 0u16, .anti_war, 1u8);
+        }
+        pr.clear();
+    }
+    if preg_last_def[pf].* is pd? do {
+        push_arc(arcs, pd.as(usize), i, 1u16, .output_waw, 1u8);
+    }
+    preg_last_def[pf].* = i.as(u16);
+}
+
+fn record_call_caller_saved_clobbers(
+    arcs: *Vec<RawArc>,
+    preg_last_def: *Array<?u16, 73usize>,
+    preg_readers: *Vec<Vec<u16>>,
+    target: RegTargetConfig,
+    i: usize,
+) {
+    for hw in 0u8..32u8 {
+        let bit = 1u32.wrapping_shl(hw.as(u32));
+        if builtin.math.bit_and(target.gpr_caller_saved_mask, bit) != 0u32 {
+            if PReg.gp(hw) is p? do {
+                record_preg_write(arcs, preg_last_def, preg_readers, p.flat_index(), i);
+            }
+        }
+        if builtin.math.bit_and(target.vec_caller_saved_mask, bit) != 0u32 {
+            if PReg.vec_reg(hw) is p? do {
+                record_preg_write(arcs, preg_last_def, preg_readers, p.flat_index(), i);
+            }
+        }
+    }
+    for hw in 0u8..8u8 {
+        if PReg.kmask_reg(hw) is p? do {
+            record_preg_write(arcs, preg_last_def, preg_readers, p.flat_index(), i);
+        }
+    }
+}
+
+fn spill_slots_alias(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    s1: usize,
+    s2: usize,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    return true while s1 == s2;
+    if func.spill_slots.get(s1) is d1? do {
+        if func.spill_slots.get(s2) is d2? do {
+            if d1.rbp_offset != 0i32 and d2.rbp_offset != 0i32 {
+                let sz1 = if d1.size_bytes == 0u32 { 8i32 } else { d1.size_bytes.as(i32) }
+                let sz2 = if d2.size_bytes == 0u32 { 8i32 } else { d2.size_bytes.as(i32) }
+                return d1.rbp_offset < d2.rbp_offset + sz2 and d2.rbp_offset < d1.rbp_offset + sz1;
+            }
+        }
+    }
+    false
+}
+
+fn record_edit_move_deps(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    arcs: *Vec<RawArc>,
+    preg_last_def: *Array<?u16, 73usize>,
+    preg_readers: *Vec<Vec<u16>>,
+    slot_last_write: *Vec<?u16>,
+    slot_readers: *Vec<Vec<u16>>,
+    latencies: Slice<u16>,
+    ed: EditMove,
+    i: usize,
+) where A :- Allocator, quote alloc: lift *A {
+    let slot_count = slot_last_write.len();
+    if ed.src.as_stack_slot() is src_raw? do {
+        let src_s = src_raw.as(usize);
+        if src_s < slot_count {
+            for s in 0usize..slot_count {
+                if spill_slots_alias(func, s, src_s) {
+                    if slot_last_write.get(s).unwrap() is w? do {
+                        push_arc(arcs, w.as(usize), i, 2u16, .ho_dosl_mem, 1u8);
+                    }
+                }
+            }
+            if slot_readers.get_ref(src_s) is sr? do {
+                sr.push(i.as(u16));
+            }
+        }
+    }
+    if ed.src.as_reg() is sp? do {
+        let pf = sp.flat_index();
+        if preg_last_def[pf].* is pd? do {
+            push_arc(arcs, pd.as(usize), i, latencies[pd.as(usize)].*, .data_true, 1u8);
+        }
+        if preg_readers.get_ref(pf) is pr? do {
+            pr.push(i.as(u16));
+        }
+    }
+    if ed.dst.as_stack_slot() is dst_raw? do {
+        let dst_s = dst_raw.as(usize);
+        if dst_s < slot_count {
+            for s in 0usize..slot_count {
+                if spill_slots_alias(func, s, dst_s) {
+                    if slot_readers.get_ref(s) is sr? do {
+                        for ri in 0usize..sr.len() {
+                            push_arc(arcs, sr.get(ri).unwrap().as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+                        }
+                        if s == dst_s {
+                            sr.clear();
+                        }
+                    }
+                    if slot_last_write.get(s).unwrap() is w? do {
+                        push_arc(arcs, w.as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+                    }
+                }
+            }
+            slot_last_write.set(dst_s, i.as(u16));
+        }
+    }
+    if ed.dst.as_reg() is dp? do {
+        record_preg_write(arcs, preg_last_def, preg_readers, dp.flat_index(), i);
+    }
+}
+
+-- Build CSR DDG for a single basic block using precomputed per-instruction latencies.
+-- Disjoint HO-DOSL `mem_chain` values emit ZERO memory dependence edges.
+pub fn build_block_ddg_latencies(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+    latencies: Slice<u16>,
+    .post_ra: bool = false,
+    .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
+) -> !SchedErr MachDdg where A :- Allocator, quote alloc: lift *A {
+    let insts = func.block_inst_slice(block);
+    let n = insts.len();
+    return error SchedErr.BlockTooLarge while n > 65535usize;
+    return error SchedErr.InvalidDdgEdge while latencies.len() < n;
+
+    var arcs = Vec<RawArc>.new();
+    let vcount = func.vreg_count();
+
+    -- Track local defining instruction index per VReg for SSA RAW edges.
+    var vreg_def_local = Vec<?u16>.new();
+    for _ in 0usize..vcount {
+        vreg_def_local.push(null);
+    }
+
+    -- Track last writer / ALL active readers per physical register (for fixed regs & Post-RA WAR/WAW).
+    var preg_last_def = Array<?u16, 73usize>.from_repeat(null);
+    var preg_readers = Vec<Vec<u16>>.new();
+    for _ in 0usize..73usize {
+        preg_readers.push(Vec<u16>.new());
+    }
+
+    -- Track last writer / ALL active readers per HO-DOSL memory chain.
+    -- Slot 0 is the conservative alias-all memory barrier (used when mem_chain == 0u16 with mem flags);
+    -- slots 1..64 are annotated disjoint HO-DOSL chains.
+    var chain_last_write = Array<?u16, 64usize>.from_repeat(null);
+    var chain_readers = Vec<Vec<u16>>.new();
+    for _ in 0usize..64usize {
+        chain_readers.push(Vec<u16>.new());
+    }
+    var last_barrier: ?u16 = null;
+
+    -- Collect Post-RA `EditMove`s attached to `block` so stack-slot (and reused `rbp_offset`)
+    -- RAW/WAR/WAW dependencies are strictly enforced in Post-RA DDGs.
+    var block_edits = Vec<EditMove>.new();
+    if post_ra {
+        for ei in 0usize..func.edits.len() {
+            let ed = func.edits.get(ei).unwrap();
+            if ed.block == block and ed.pos_in_block.as(usize) < n {
+                block_edits.push(ed);
+            }
+        }
+    }
+    var slot_last_write = Vec<?u16>.new();
+    var slot_readers = Vec<Vec<u16>>.new();
+    if not block_edits.is_empty() {
+        for _ in 0usize..func.spill_slots.len() {
+            slot_last_write.push(null);
+            slot_readers.push(Vec<u16>.new());
+        }
+    }
+
+    for i in 0usize..n {
+        let id = insts[i].*;
+        let row = func.inst_row(id).unwrap();
+        let ops = func.inst_operands(id);
+        let lat = latencies[i].*;
+
+        -- 1. Barrier dependencies (calls / side effects / terminators).
+        let is_barrier = row.flags.is_call or row.flags.has_side_effect;
+        if last_barrier is prev_b? do {
+            if is_barrier or row.flags.has_mem_read or row.flags.has_mem_write or row.flags.is_terminator {
+                push_arc(arcs.ref, prev_b.as(usize), i, 1u16, .effect_barrier, 1u8);
+            }
+        }
+        if is_barrier {
+            for c in 0usize..64usize {
+                if chain_last_write[c].* is w? do {
+                    push_arc(arcs.ref, w.as(usize), i, 1u16, .effect_barrier, 1u8);
+                }
+                if chain_readers.get_ref(c) is cr? do {
+                    for ri in 0usize..cr.len() {
+                        push_arc(arcs.ref, cr.get(ri).unwrap().as(usize), i, 1u16, .effect_barrier, 1u8);
+                    }
+                    cr.clear();
+                }
+            }
+            last_barrier = i.as(u16);
+        }
+
+        -- 2. HO-DOSL sparse memory chain edges:
+        --    - Annotated disjoint chains (`mem_chain != 0`) emit ZERO edges between each other.
+        --    - Unannotated memory ops (`mem_chain == 0` with read/write flags) act as conservative
+        --      alias-all memory ops against slot 0 and every annotated chain `1..64`.
+        if row.flags.has_mem_read or row.flags.has_mem_write {
+            if row.mem_chain == 0u16 {
+                for c in 0usize..64usize {
+                    if chain_last_write[c].* is prev_w? do {
+                        push_arc(arcs.ref, prev_w.as(usize), i, 2u16, .ho_dosl_mem, 1u8);
+                    }
+                }
+                if row.flags.has_mem_write {
+                    for c in 0usize..64usize {
+                        if chain_readers.get_ref(c) is cr? do {
+                            for ri in 0usize..cr.len() {
+                                push_arc(
+                                    arcs.ref,
+                                    cr.get(ri).unwrap().as(usize),
+                                    i,
+                                    1u16,
+                                    .ho_dosl_mem,
+                                    1u8,
+                                );
+                            }
+                            cr.clear();
+                        }
+                    }
+                    chain_last_write[0usize].* = i.as(u16);
+                } else {
+                    if chain_readers.get_ref(0usize) is cr0? do {
+                        cr0.push(i.as(u16));
+                    }
+                }
+            } else {
+                let slot = (row.mem_chain.as(usize) % 63usize) + 1usize;
+
+                -- Serialize against any conservative alias-all writer on slot 0 and same-chain writer.
+                if chain_last_write[0usize].* is prev_w0? do {
+                    push_arc(arcs.ref, prev_w0.as(usize), i, 2u16, .ho_dosl_mem, 1u8);
+                }
+                if chain_last_write[slot].* is prev_w? do {
+                    push_arc(arcs.ref, prev_w.as(usize), i, 2u16, .ho_dosl_mem, 1u8);
+                }
+                if row.flags.has_mem_write {
+                    if chain_readers.get_ref(0usize) is cr0? do {
+                        for ri in 0usize..cr0.len() {
+                            push_arc(arcs.ref, cr0.get(ri).unwrap().as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+                        }
+                    }
+                    if chain_readers.get_ref(slot) is crs? do {
+                        for ri in 0usize..crs.len() {
+                            push_arc(arcs.ref, crs.get(ri).unwrap().as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+                        }
+                        crs.clear();
+                    }
+                    chain_last_write[slot].* = i.as(u16);
+                } else {
+                    if chain_readers.get_ref(slot) is crs? do {
+                        crs.push(i.as(u16));
+                    }
+                }
+            }
+        }
+
+        -- 3. SSA data RAW edges + fixed/Post-RA physical register RAW/WAR/WAW edges
+        --    + implicit RFLAGS (`defs_flags` / `uses_flags` / `is_macro_fusible` / `is_call`) edges.
+        if not block_edits.is_empty() {
+            for ei in 0usize..block_edits.len() {
+                let ed = block_edits.get(ei).unwrap();
+                if ed.pos_in_block.as(usize) == i and ed.before_inst {
+                    record_edit_move_deps(
+                        func,
+                        arcs.ref,
+                        preg_last_def.ref,
+                        preg_readers.ref,
+                        slot_last_write.ref,
+                        slot_readers.ref,
+                        latencies,
+                        ed,
+                        i,
+                    );
+                }
+            }
+        }
+        let flags_pf = PReg.flags_reg().flat_index();
+        var explicit_flags_use = false;
+        var explicit_flags_def = false;
+        for k in 0usize..ops.len() {
+            let op = ops[k].*;
+            if op.is_use() {
+                if op.as_vreg() is v? do {
+                    if vreg_def_local.get(v.index()).unwrap() is def_i? do {
+                        let def_row = func.inst_row(insts[def_i.as(usize)].*).unwrap();
+                        let edge_lat = latencies[def_i.as(usize)].*;
+                        let is_fuse =
+                            def_row.flags.is_macro_fusible
+                                and row.flags.is_terminator
+                                and (op.reg_class == .flags or row.flags.uses_flags);
+                        push_arc(
+                            arcs.ref,
+                            def_i.as(usize),
+                            i,
+                            if is_fuse { 0u16 } else { edge_lat },
+                            if is_fuse { .macro_fuse } else { .data_true },
+                            if is_fuse { 8u8 } else { 1u8 },
+                        );
+                    }
+                    if op.reg_class == .flags {
+                        explicit_flags_use = true;
+                        if preg_last_def[flags_pf].* is pd? do {
+                            let def_row = func.inst_row(insts[pd.as(usize)].*).unwrap();
+                            let is_fuse = def_row.flags.is_macro_fusible and row.flags.is_terminator;
+                            push_arc(
+                                arcs.ref,
+                                pd.as(usize),
+                                i,
+                                if is_fuse { 0u16 } else { latencies[pd.as(usize)].* },
+                                if is_fuse { .macro_fuse } else { .data_true },
+                                if is_fuse { 8u8 } else { 1u8 },
+                            );
+                        }
+                        if preg_readers.get_ref(flags_pf) is pr? do {
+                            pr.push(i.as(u16));
+                        }
+                    } else if post_ra {
+                        if func.assigned_loc(v) is loc? do {
+                            if loc.as_reg() is p? do {
+                                let pf = p.flat_index();
+                                if pf == flags_pf {
+                                    explicit_flags_use = true;
+                                }
+                                if preg_last_def[pf].* is pd? do {
+                                    push_arc(
+                                        arcs.ref,
+                                        pd.as(usize),
+                                        i,
+                                        latencies[pd.as(usize)].*,
+                                        .data_true,
+                                        1u8,
+                                    );
+                                }
+                                if preg_readers.get_ref(pf) is pr? do {
+                                    pr.push(i.as(u16));
+                                }
+                            }
+                        }
+                    }
+                }
+                if op.as_fixed_preg() is fp? do {
+                    let pf = fp.flat_index();
+                    if pf == flags_pf {
+                        explicit_flags_use = true;
+                    }
+                    if preg_last_def[pf].* is pd? do {
+                        push_arc(arcs.ref, pd.as(usize), i, 1u16, .data_true, 1u8);
+                    }
+                    if preg_readers.get_ref(pf) is pr? do {
+                        pr.push(i.as(u16));
+                    }
+                }
+            }
+        }
+
+        if row.flags.uses_flags and not explicit_flags_use {
+            if preg_last_def[flags_pf].* is pd? do {
+                let def_row = func.inst_row(insts[pd.as(usize)].*).unwrap();
+                let is_fuse = def_row.flags.is_macro_fusible and row.flags.is_terminator;
+                push_arc(
+                    arcs.ref,
+                    pd.as(usize),
+                    i,
+                    if is_fuse { 0u16 } else { latencies[pd.as(usize)].* },
+                    if is_fuse { .macro_fuse } else { .data_true },
+                    if is_fuse { 8u8 } else { 1u8 },
+                );
+            }
+            if preg_readers.get_ref(flags_pf) is pr? do {
+                pr.push(i.as(u16));
+            }
+        }
+
+        for k in 0usize..ops.len() {
+            let op = ops[k].*;
+            if op.is_def() {
+                if op.as_vreg() is v? do {
+                    vreg_def_local.set(v.index(), i.as(u16));
+                    if op.reg_class == .flags {
+                        explicit_flags_def = true;
+                        record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, flags_pf, i);
+                    } else if post_ra {
+                        if func.assigned_loc(v) is loc? do {
+                            if loc.as_reg() is p? do {
+                                let pf = p.flat_index();
+                                if pf == flags_pf {
+                                    explicit_flags_def = true;
+                                }
+                                record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
+                            }
+                        }
+                    }
+                }
+                if op.as_fixed_preg() is fp? do {
+                    let pf = fp.flat_index();
+                    if pf == flags_pf {
+                        explicit_flags_def = true;
+                    }
+                    record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
+                }
+            } else if op.role == .clobber_preg {
+                if op.as_fixed_preg() is cp? do {
+                    let pf = cp.flat_index();
+                    if pf == flags_pf {
+                        explicit_flags_def = true;
+                    }
+                    record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
+                }
+            }
+        }
+
+        let writes_flags = row.flags.defs_flags or row.flags.is_macro_fusible or row.flags.is_call;
+        if writes_flags and not explicit_flags_def {
+            record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, flags_pf, i);
+        }
+
+        -- Implicit ABI caller-saved physical-register clobbers on `is_call` (matching `ra_verify`).
+        if row.flags.is_call {
+            record_call_caller_saved_clobbers(arcs.ref, preg_last_def.ref, preg_readers.ref, target, i);
+        }
+
+        if not block_edits.is_empty() {
+            for ei in 0usize..block_edits.len() {
+                let ed = block_edits.get(ei).unwrap();
+                if ed.pos_in_block.as(usize) == i and not ed.before_inst {
+                    record_edit_move_deps(
+                        func,
+                        arcs.ref,
+                        preg_last_def.ref,
+                        preg_readers.ref,
+                        slot_last_write.ref,
+                        slot_readers.ref,
+                        latencies,
+                        ed,
+                        i,
+                    );
+                }
+            }
+        }
+
+        -- 4. Pin terminator at the very end of the block.
+        if row.flags.is_terminator {
+            let term_reads_flags = row.flags.uses_flags or explicit_flags_use;
+            for prev in 0usize..i {
+                let prev_row = func.inst_row(insts[prev].*).unwrap();
+                let is_fuse = prev_row.flags.is_macro_fusible and prev + 1usize == i and term_reads_flags;
+                push_arc(
+                    arcs.ref,
+                    prev,
+                    i,
+                    if is_fuse { 0u16 } else { 1u16 },
+                    if is_fuse { .macro_fuse } else { .effect_barrier },
+                    if is_fuse { 8u8 } else { 1u8 },
+                );
+            }
+        }
+
+        let _ = lat;
+    }
+
+    -- 5. Pin leading entry-block ABI parameter `fixed_def`-only instructions (`0..entry_end`)
+    --    at the very top of `b0` so neither `schedule_pre_ra` nor `schedule_post_ra` can sink
+    --    live or unused incoming ABI-arg `nop [fixed_def]` instructions past body instructions.
+    if block.index() == 0usize {
+        var entry_end = 0usize;
+        while entry_end < n {
+            let e_id = insts[entry_end].*;
+            let e_row = func.inst_row(e_id).unwrap();
+            break while e_row.flags.is_call or e_row.flags.is_terminator;
+            let e_ops = func.inst_operands(e_id);
+            var has_fixed_def = false;
+            var has_use = false;
+            for ek in 0usize..e_ops.len() {
+                let eop = e_ops[ek].*;
+                if eop.role == .fixed_def {
+                    has_fixed_def = true;
+                } else if eop.is_use() {
+                    has_use = true;
+                    break;
+                }
+            }
+            break while not has_fixed_def or has_use;
+            entry_end += 1usize;
+        }
+        for e in 0usize..entry_end {
+            for j in entry_end..n {
+                push_arc(arcs.ref, e, j, 0u16, .effect_barrier, 1u8);
+            }
+        }
+    }
+
+    assemble_csr(n, arcs.as_slice())
+}
+
+pub fn build_block_ddg(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+    lat_of: fn(u16) -> u16,
+    .post_ra: bool = false,
+    .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
+) -> !SchedErr MachDdg where A :- Allocator, quote alloc: lift *A {
+    let insts = func.block_inst_slice(block);
+    var lats = Vec<u16>.new();
+    for i in 0usize..insts.len() {
+        let op = func.inst_row(insts[i].*).unwrap().opcode;
+        lats.push(lat_of(op));
+    }
+    build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = post_ra, .target = target)
+}
+
+-- Shobaki CC '22 optimality-preserving DDG graph transformations:
+-- 1. Superior-node ordering among independent roots (higher height & <= pressure delta first).
+-- 2. Sethi-Ullman ordering for independent high-pressure subtrees to avoid pressure doubling.
+pub fn apply_cc22_reductions(
+    ddg: *MachDdg,
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+) -> !SchedErr usize
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(ddg, func, .heap) and kill(ddg.state_view(), .heap) and system(),
+{
+    let n = ddg.node_count.*;
+    return 0usize while n <= 2usize;
+
+    let insts = func.block_inst_slice(block);
+    var delta_p = Vec<i32>.new();
+    for i in 0usize..n {
+        let ops = func.inst_operands(insts[i].*);
+        var defs = 0i32;
+        var kills = 0i32;
+        for k in 0usize..ops.len() {
+            let op = ops[k].*;
+            if op.is_def() {
+                defs += 1i32;
+            }
+            if op.is_use() and op.is_kill() {
+                kills += 1i32;
+            }
+        }
+        delta_p.push(defs - kills);
+    }
+
+    -- Collect existing arcs + safe tightening edges between independent root nodes.
+    var arcs = Vec<RawArc>.new();
+    for u in 0usize..n {
+        let out = ddg.outgoing(u);
+        for j in 0usize..out.len() {
+            arcs.push(RawArc { from: u.as(u16), edge: out[j].* });
+        }
+    }
+
+    var roots = Vec<usize>.new();
+    for u in 0usize..n {
+        if ddg.in_degree.get(u).unwrap() == 0u16 {
+            roots.push(u);
+        }
+    }
+
+    var added = 0usize;
+    if roots.len() >= 2usize {
+        for i in 0usize..(roots.len() - 1usize) {
+            let u = roots.get(i).unwrap();
+            let v = roots.get(i + 1usize).unwrap();
+            let hu = ddg.height.get(u).unwrap();
+            let hv = ddg.height.get(v).unwrap();
+            let du = delta_p.get(u).unwrap();
+            let dv = delta_p.get(v).unwrap();
+            let su_u = ddg.sethi_ullman.get(u).unwrap();
+            let su_v = ddg.sethi_ullman.get(v).unwrap();
+
+            -- Never force a macro-fusible flag producer before an independent sibling root.
+            let u_fusible = func.inst_row(insts[u].*).unwrap().flags.is_macro_fusible;
+
+            -- Superior dominance: u strictly dominates v if du <= dv and hu >= hv and su_u >= su_v.
+            if
+                not u_fusible
+                    and du <= dv
+                    and hu >= hv
+                    and su_u >= su_v
+                    and not ddg.has_edge(u, v)
+                    and u < v
+            {
+                push_arc(arcs.ref, u, v, 0u16, .data_true, 0u8);
+                added += 1usize;
+            }
+        }
+    }
+
+    if added > 0usize {
+        let rebuilt = assemble_csr(n, arcs.as_slice())!;
+        ddg.* = rebuilt;
+    }
+    added
+}

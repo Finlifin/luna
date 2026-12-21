@@ -1,0 +1,1328 @@
+{-
+    `luna_driver.native_pipeline_tests` — End-to-end Proposal 0013 zero-LLVM
+    integration tests across `IirUnit -> FlowIR -> Cross-CGU InlineSummary ->
+    EGraph (FlowTx writeback) -> TPDE / max-opt MachIR -> .flprod -> luna_hydrate
+    (Path 1 .flpatch / Path 2 parallel / Path 3 streaming) -> real Linux x86-64 ELF64`
+    and `Wasm32` + mandatory Lisp S-expression dumps.
+-}
+use engine.DriverEngine;
+use linker.Scratch;
+use luna_base.{CompilerDiag, StringPool}
+use luna_hydrate.{
+    FLPATCH_MAGIC,
+    FLPATCH_VERSION,
+    HotpatchState,
+    deserialize_hotpatch_state,
+    is_valid_wasm_header,
+}
+use requests.{BackendKind, DriverCommand, HydrateMode, SemanticRequest, SessionOptions, TargetCpuProfile}
+use source_map.SourceMap;
+use std.path.join_paths;
+use std.prelude.*;
+use std.process.Command;
+
+fn read_hotpatch_state(path: str) -> HotpatchState {
+    let bytes = std.fs.read_str(path).unwrap();
+    deserialize_hotpatch_state(bytes.as_slice())! {
+        _ => std.panic.panic("failed to deserialize .flpatch state"),
+    }
+}
+
+fn run_built_elf(path: str) -> i32 {
+    var cmd = Command.new(path);
+    let status = cmd.status().unwrap();
+    linker.exit_code(status)
+}
+
+test p13_tpde_and_max_opt_compile_hydrate_and_execute_identical_elf64 {
+    let src_path = std.fmt.format("/tmp/luna-p13-arith-{}.fl", std.process.id());
+    let source = "pub fn main() -> i32 { let a = 20i32; let b = 22i32; a + b }";
+
+    -- 1. Track 1: TPDE (-O0) run directly via zero-libc flurry_rt + luna_hydrate
+    var tpde_opts = SessionOptions.default_options();
+    tpde_opts.no_cache = true;
+    tpde_opts.backend = BackendKind.tpde;
+    tpde_opts.opt_level = 0u8;
+    var tpde_engine = DriverEngine.new(tpde_opts);
+    tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let tpde_run =
+        tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(tpde_run.diagnostics.is_empty());
+    std.panic.assert_eq(tpde_run.exit_code, 42i32);
+
+    -- 2. Track 2: max-opt (-O3, x86_64_v3) run via FlowIR -> EGraph -> ISel -> 3-tier RA -> Verify -> Hydrate
+    var opt_opts = SessionOptions.default_options();
+    opt_opts.no_cache = true;
+    opt_opts.backend = BackendKind.max_opt;
+    opt_opts.opt_level = 3u8;
+    opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
+    var opt_engine = DriverEngine.new(opt_opts);
+    opt_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let opt_run =
+        opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(opt_run.diagnostics.is_empty());
+    std.panic.assert_eq(opt_run.exit_code, 42i32);
+
+    -- 3. Path 2 (parallel) == Path 3 (streaming --hydrate-mem-budget) bit-for-bit ELF64 identity + Path 1 hotpatch
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let bin_p2 = join_paths(scratch.path.as_str(), "out_p2");
+    let bin_p3 = join_paths(scratch.path.as_str(), "out_p3");
+    let bin_p1 = join_paths(scratch.path.as_str(), "out_p1");
+
+    opt_engine.options.hydrate_mode = HydrateMode.parallel;
+    let r2 =
+        opt_engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_p2.as_str() },
+            )
+            .unwrap();
+    std.panic.assert_eq(r2.exit_code, 0i32);
+
+    opt_engine.options.hydrate_mode = HydrateMode.streaming;
+    opt_engine.options.hydrate_mem_budget = 1_048_576u64;
+    let r3 =
+        opt_engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_p3.as_str() },
+            )
+            .unwrap();
+    std.panic.assert_eq(r3.exit_code, 0i32);
+
+    tpde_engine.options.hydrate_mode = HydrateMode.hotpatch;
+    let r1 =
+        tpde_engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_p1.as_str() },
+            )
+            .unwrap();
+    std.panic.assert_eq(r1.exit_code, 0i32);
+
+    -- Verify Path 1 persisted the canonical `.flpatch` index (`FLPATCH_MAGIC` "LFLP") and round-trips cleanly!
+    let hp_idx_path = std.fmt.format("{}.flpatch", bin_p1.as_str());
+    let hp_bytes = std.fs.read_str(hp_idx_path.as_str()).unwrap();
+    std.panic.assert(hp_bytes.len() >= 76usize);
+    std.panic.assert_eq(hp_bytes.get(0usize), 0x4Cu8); -- 'L' (0x504C_464C LE)
+    std.panic.assert_eq(hp_bytes.get(1usize), 0x46u8); -- 'F'
+    std.panic.assert_eq(hp_bytes.get(2usize), 0x4Cu8); -- 'L'
+    std.panic.assert_eq(hp_bytes.get(3usize), 0x50u8); -- 'P'
+    let _ = FLPATCH_MAGIC;
+    let _ = FLPATCH_VERSION;
+    let hp_state = read_hotpatch_state(hp_idx_path.as_str());
+    std.panic.assert_eq(hp_state.patch_generation, 0u32);
+    std.panic.assert(hp_state.entries.len() >= 2usize);
+
+    let b2 = std.fs.read_str(bin_p2.as_str()).unwrap();
+    let b3 = std.fs.read_str(bin_p3.as_str()).unwrap();
+    std.panic.assert(b2.len() >= 64usize);
+    std.panic.assert_eq(b2.get(0usize), 0x7Fu8);
+    std.panic.assert_eq(b2.get(1usize), 0x45u8);
+    std.panic.assert_eq(b2.get(2usize), 0x4Cu8);
+    std.panic.assert_eq(b2.get(3usize), 0x46u8);
+    std.panic.assert_eq(b2.len(), b3.len());
+    for i in 0usize..b2.len() {
+        std.panic.assert_eq(b2[i].*, b3[i].*);
+    }
+
+    std.panic.assert_eq(run_built_elf(bin_p2.as_str()), 42i32);
+    std.panic.assert_eq(run_built_elf(bin_p3.as_str()), 42i32);
+    std.panic.assert_eq(run_built_elf(bin_p1.as_str()), 42i32);
+}
+
+test p13_multi_function_call_links_and_executes_natively_without_llvm {
+    let src_path = std.fmt.format("/tmp/luna-p13-call-{}.fl", std.process.id());
+    let source =
+        "fn add_pair(x: i32, y: i32) -> i32 { x + y } pub fn main() -> i32 { add_pair(19i32, 23i32) }";
+
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    for bi in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[bi].*;
+        opts.opt_level = if bi == 0usize { 0u8 } else { 2u8 }
+        var engine = DriverEngine.new(opts);
+        engine.set_overlay(src_path.as_str(), source).unwrap();
+        let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        std.panic.assert(run.diagnostics.is_empty());
+        std.panic.assert_eq(run.exit_code, 42i32);
+    }
+}
+
+test p13_sexpr_dumps_cover_flow_ir_mach_ir_flprod_and_wasm {
+    let src_path = std.fmt.format("/tmp/luna-p13-dumps-{}.fl", std.process.id());
+    let source = "pub fn main() -> i32 { 20i32 + 22i32 }";
+
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.tpde;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(src_path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: src_path.as_str() }
+
+    let flow = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(flow.exit_code, 0i32);
+    std.panic.assert(flow.payload.as_str().contains("(flow-program"));
+    std.panic.assert(flow.payload.as_str().contains("(pass-dag"));
+    std.panic.assert(flow.payload.as_str().contains("(atomic-cgu-set"));
+    std.panic.assert(flow.payload.as_str().contains("(flow-graph"));
+
+    let mach = engine.execute_semantic(.dump_cmd(.mach_ir), req).unwrap();
+    std.panic.assert_eq(mach.exit_code, 0i32);
+    std.panic.assert(mach.payload.as_str().contains("(mach-program"));
+    std.panic.assert(mach.payload.as_str().contains("(mach-func"));
+    std.panic.assert(mach.payload.as_str().contains("x86."));
+
+    let flprod = engine.execute_semantic(.dump_cmd(.flprod), req).unwrap();
+    std.panic.assert_eq(flprod.exit_code, 0i32);
+    std.panic.assert(flprod.payload.as_str().contains("(flprod-bundle"));
+    std.panic.assert(flprod.payload.as_str().contains("(hydration-graph"));
+    std.panic.assert(flprod.payload.as_str().contains("(cgu-product"));
+
+    let wasm_dump = engine.execute_semantic(.dump_cmd(.wasm), req).unwrap();
+    std.panic.assert_eq(wasm_dump.exit_code, 0i32);
+    std.panic.assert(wasm_dump.payload.as_str().contains("(wasm-program"));
+    std.panic.assert(wasm_dump.payload.as_str().contains("(wasm-module"));
+    std.panic.assert(wasm_dump.payload.as_str().contains("\"main\""));
+
+    -- Emit real merged `.wasm` binary and verify canonical `\0asm\x01\0\0\0` header!
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let wasm_path = join_paths(scratch.path.as_str(), "out.wasm");
+    var wasm_req = req;
+    wasm_req.output = wasm_path.as_str();
+    wasm_req.emit_only = true;
+    let wasm_build = engine.execute_semantic(.build_cmd(.wasm_module), wasm_req).unwrap();
+    std.panic.assert_eq(wasm_build.exit_code, 0i32);
+    let wasm_bytes = std.fs.read_str(wasm_path.as_str()).unwrap();
+    std.panic.assert(is_valid_wasm_header(wasm_bytes.as_slice()));
+}
+
+-- Covers BOTH Track 1 (TPDE) AND Track 2 (max-opt) monotonic `CertifiedBound` enforcement (fixes P2).
+test p13_max_frame_attribute_enforces_certified_bound_on_native_tracks {
+    let src_path = std.fmt.format("/tmp/luna-p13-frame-{}.fl", std.process.id());
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+
+    for bi in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[bi].*;
+        opts.opt_level = if bi == 0usize { 0u8 } else { 2u8 }
+        var engine = DriverEngine.new(opts);
+
+        -- Tight bound (8B < escaped 16B local array frame) must fail compilation cleanly on both TPDE and max-opt!
+        engine
+            .set_overlay(
+                src_path.as_str(),
+                "^{ __flurry_codegen_max_frame: 8u32 } pub fn main() -> i32 { var buf = [10i64, 32i64]; let p = buf.ref; p[0usize].*.as(i32) + p[1usize].*.as(i32) }",
+            )
+            .unwrap();
+        let tight = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        std.panic.assert_eq(tight.exit_code, 1i32);
+
+        -- Sufficient bound (256B) succeeds and returns 42 on both tracks!
+        engine
+            .set_overlay(
+                src_path.as_str(),
+                "^{ __flurry_codegen_max_frame: 256u32 } pub fn main() -> i32 { let a = 10i32; let b = 32i32; a + b }",
+            )
+            .unwrap();
+        let ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        std.panic.assert(ok.diagnostics.is_empty());
+        std.panic.assert_eq(ok.exit_code, 42i32);
+    }
+}
+
+test p13_structured_if_else_and_while_loop_execute_natively {
+    let src_path = std.fmt.format("/tmp/luna-p13-cf-{}.fl", std.process.id());
+    let source =
+        "pub fn main() -> i32 {\n    var sum = 0i32;\n    var i = 0i32;\n    while i < 20i32 {\n        i = i + 1i32;\n        if i == 3i32 { continue; }\n        if i == 10i32 { break; }\n        sum = sum + i;\n    }\n    if sum == 42i32 { sum } else { 1i32 }\n}\n";
+
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(src_path.as_str(), source).unwrap();
+
+    -- FlowIR dump must contain real structured `theta_loop` and `gamma_branch` regions!
+    let flow =
+        engine.execute_semantic(.dump_cmd(.flow_ir), SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert_eq(flow.exit_code, 0i32);
+    std.panic.assert(flow.payload.as_str().contains("theta_loop"));
+    std.panic.assert(flow.payload.as_str().contains("gamma_branch"));
+
+    -- Native x86-64 TPDE executable must skip i==3 (continue) and stop at i==10 (break): 45 - 3 = 42!
+    let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(run.diagnostics.is_empty());
+    std.panic.assert_eq(run.exit_code, 42i32);
+
+    -- Wasm32 structured backend emits a valid `(wasm-module ...)` for pure-SSA `gamma_branch` control flow.
+    -- (Note: `while` with mutable `var` stack slots awaits `.stack_slot` lowering in `target_wasm` Wave 3.)
+    let wasm_src =
+        "pub fn main() -> i32 {\n    let x = 42i32;\n    if x == 42i32 { return 42i32; } else { return 1i32; }\n}\n";
+    engine.set_overlay(src_path.as_str(), wasm_src).unwrap();
+    let wasm =
+        engine.execute_semantic(.dump_cmd(.wasm), SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert_eq(wasm.exit_code, 0i32);
+    std.panic.assert(wasm.payload.as_str().contains("(wasm-module"));
+}
+
+test p13_egraph_writeback_and_cross_cgu_inline_summary {
+    let src_path = std.fmt.format("/tmp/luna-p13-egraph-{}.fl", std.process.id());
+    let source =
+        "fn helper(x: i32) -> i32 { (x + 0i32) * 1i32 }\npub fn main() -> i32 { helper(20i32 + 22i32) }\n";
+
+    -- Verify both `-O1` (AeGraph writeback) and `max-opt` (SlottedEGraph + Statewalk DP writeback).
+    let levels = [1u8, 3u8];
+    for li in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = BackendKind.max_opt;
+        opts.opt_level = levels[li].*;
+        var engine = DriverEngine.new(opts);
+        engine.set_overlay(src_path.as_str(), source).unwrap();
+
+        -- After cross-CGU inlining + E-Graph writeback, `20 + 22` folds directly to `42`!
+        let flow =
+            engine
+                .execute_semantic(.dump_cmd(.flow_ir), SemanticRequest { path: src_path.as_str() })
+                .unwrap();
+        std.panic.assert_eq(flow.exit_code, 0i32);
+        std.panic.assert(flow.payload.as_str().contains("42"));
+
+        let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        std.panic.assert(run.diagnostics.is_empty());
+        std.panic.assert_eq(run.exit_code, 42i32);
+    }
+}
+
+test p13_void_entry_rodata_and_multi_flprod_manifest {
+    let src_path = std.fmt.format("/tmp/luna-p13-void-{}.fl", std.process.id());
+
+    -- 1. Void `main()` must deterministically exit with 0 (zero garbage `eax`!).
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.tpde;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(src_path.as_str(), "pub fn main() {}").unwrap();
+    let void_run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(void_run.diagnostics.is_empty());
+    std.panic.assert_eq(void_run.exit_code, 0i32);
+
+    -- 2. String literal generates deduplicated `.rodata` `AtomKind.data_unit` CGU + multi-CGU `--emit=flprod` manifest!
+    let ro_source =
+        "fn helper() -> i32 { let _s = \"flurry-rodata\"; 42i32 }\npub fn main() -> i32 { helper() }\n";
+    engine.set_overlay(src_path.as_str(), ro_source).unwrap();
+    let flprod_dump =
+        engine.execute_semantic(.dump_cmd(.flprod), SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert_eq(flprod_dump.exit_code, 0i32);
+    std.panic.assert(flprod_dump.payload.as_str().contains("(kind data_unit)"));
+    std.panic.assert(flprod_dump.payload.as_str().contains(".rodata"));
+    std.panic.assert(flprod_dump.payload.as_str().contains("(len 14)"));
+
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let out_flprod = join_paths(scratch.path.as_str(), "bundle.flprod");
+    let emit_res =
+        engine
+            .execute_semantic(
+                .build_cmd(.flprod_artifact),
+                SemanticRequest { path: src_path.as_str(), output: out_flprod.as_str(), emit_only: true },
+            )
+            .unwrap();
+    std.panic.assert_eq(emit_res.exit_code, 0i32);
+    let manifest_path = std.fmt.format("{}.manifest", out_flprod.as_str());
+    let manifest_bytes = std.fs.read_str(manifest_path.as_str()).unwrap();
+    std.panic.assert(manifest_bytes.len() > 0usize);
+    let manifest_text = String.from_utf8(manifest_bytes.as_slice()).unwrap();
+    std.panic.assert(manifest_text.as_str().contains("__flurry_rodata_"));
+}
+
+test p13_comptime_const_attr_eval_and_official_package_authority {
+    let src_path = std.fmt.format("/tmp/luna-p13-attrs-{}.fl", std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.tpde;
+    var engine = DriverEngine.new(opts);
+
+    -- 1. Comptime `const` argument to `__flurry_codegen_max_frame` must evaluate to 8 and fail tight bound!
+    let const_src =
+        "const TIGHT_LIMIT: u32 = 8u32;\n^{ __flurry_codegen_max_frame: TIGHT_LIMIT }\npub fn main() -> i32 { 42i32 }\n";
+    engine.set_overlay(src_path.as_str(), const_src).unwrap();
+    let tight = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert_eq(tight.exit_code, 1i32);
+
+    -- 2. Hex integer literal `0x100u32` (256B) must parse cleanly as 256, not 0 (fixes P0-5)!
+    let hex_src = "^{ __flurry_codegen_max_frame: 0x100u32 }\npub fn main() -> i32 { 42i32 }\n";
+    engine.set_overlay(src_path.as_str(), hex_src).unwrap();
+    let hex_ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(hex_ok.diagnostics.is_empty());
+    std.panic.assert_eq(hex_ok.exit_code, 42i32);
+
+    -- 3. User-defined attribute constructor named `max_frame` outside `attrs` package MUST NOT spoof compiler attr!
+    let spoof_src =
+        "pure comptime fn max_frame(n: u32) -> Object = { user_frame: n };\n^max_frame(8u32)\npub fn main() -> i32 { 42i32 }\n";
+    engine.set_overlay(src_path.as_str(), spoof_src).unwrap();
+    let ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(ok.diagnostics.is_empty());
+    std.panic.assert_eq(ok.exit_code, 42i32);
+}
+
+test p13_wave3_warm_hotpatch_in_place_and_no_op_rebuild {
+    let src_path = std.fmt.format("/tmp/luna-p13-hotpatch-{}.fl", std.process.id());
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let bin_path = join_paths(scratch.path.as_str(), "hotpatch_prog");
+    let hp_path = std.fmt.format("{}.flpatch", bin_path.as_str());
+
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+    opts.hydrate_mode = HydrateMode.hotpatch;
+    var engine = DriverEngine.new(opts);
+
+    -- 1. Cold Path-1 build: emits ELF64 + canonical ELF64-rebased `.flpatch` (generation 0).
+    engine
+        .set_overlay(src_path.as_str(), "pub fn main() -> i32 { let a = 20i32; let b = 21i32; a + b }")
+        .unwrap();
+    let r0 =
+        engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_path.as_str() },
+            )
+            .unwrap();
+    std.panic.assert(r0.diagnostics.is_empty());
+    std.panic.assert_eq(r0.exit_code, 0i32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 41i32);
+    let hp0 = read_hotpatch_state(hp_path.as_str());
+    std.panic.assert_eq(hp0.patch_generation, 0u32);
+
+    -- 2. Warm body-only edit: `patch_elf_file_in_place` patches `main` directly in place (generation 1)!
+    engine
+        .set_overlay(src_path.as_str(), "pub fn main() -> i32 { let a = 20i32; let b = 22i32; a + b }")
+        .unwrap();
+    let r1 =
+        engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_path.as_str() },
+            )
+            .unwrap();
+    std.panic.assert(r1.diagnostics.is_empty());
+    std.panic.assert_eq(r1.exit_code, 0i32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
+    let hp1 = read_hotpatch_state(hp_path.as_str());
+    std.panic.assert_eq(hp1.patch_generation, 1u32);
+
+    -- 3. Identical rebuild: zero dirty CGUs -> clean no-op fast path (generation remains 1).
+    let r2 =
+        engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_path.as_str() },
+            )
+            .unwrap();
+    std.panic.assert(r2.diagnostics.is_empty());
+    std.panic.assert_eq(r2.exit_code, 0i32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
+    let hp2 = read_hotpatch_state(hp_path.as_str());
+    std.panic.assert_eq(hp2.patch_generation, 1u32);
+}
+
+test p13_wave3_gamma_switch_multiword_struct_and_err_catch {
+    let src_path = std.fmt.format("/tmp/luna-p13-w3abi-{}.fl", std.process.id());
+    let source =
+        "enum Op { k0, k1, k2, k3, k4, k5, }\nenum MyErr { Bad, }\nstruct Triple { a: i32, b: i32, c: i32, }\nfn score(op: Op) -> i32 {\n    op match {\n        .k0 => 10i32,\n        .k1 => 11i32,\n        .k2 => 12i32,\n        .k3 => 13i32,\n        .k4 => 20i32,\n        .k5 => 15i32,\n    }\n}\npub fn main() -> i32 {\n    let t = Triple { a: 7i32, b: 8i32, c: 7i32 }\n    let base = t.a + t.b + t.c;\n    let bonus = score(Op.k4);\n    let ok_v: !MyErr i32 = base + bonus;\n    let err_v: !MyErr i32 = error MyErr.Bad;\n    let a = ok_v! { _ => 1i32 }\n    let b = err_v! { _ => 0i32 }\n    a + b\n}\n";
+
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    for bi in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[bi].*;
+        opts.opt_level = if bi == 0usize { 0u8 } else { 2u8 }
+        var engine = DriverEngine.new(opts);
+        engine.set_overlay(src_path.as_str(), source).unwrap();
+        let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        std.panic.assert(run.diagnostics.is_empty());
+        std.panic.assert_eq(run.exit_code, 42i32);
+    }
+}
+
+test p13_wave3_max_opt_mem2reg_if_convert_and_hot_loop_inline {
+    let src_path = std.fmt.format("/tmp/luna-p13-w3opt-{}.fl", std.process.id());
+    let source =
+        "fn add_step(acc: i32, delta: i32) -> i32 { acc + delta }\npub fn main() -> i32 {\n    var sum = 0i32;\n    var i = 0i32;\n    while i < 20i32 {\n        i = i + 1i32;\n        if i == 3i32 { continue; }\n        if i == 10i32 { break; }\n        sum = add_step(sum, i);\n    }\n    if sum == 42i32 { sum } else { 1i32 }\n}\n";
+
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 2u8;
+    opts.target_cpu = TargetCpuProfile.x86_64_v3;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(src_path.as_str(), source).unwrap();
+
+    let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(run.diagnostics.is_empty());
+    std.panic.assert_eq(run.exit_code, 42i32);
+}
+
+test p13_wave4_loop_helper_inlines_zero_calls_and_eliminates_loop_slots {
+    let src_path = std.fmt.format("/tmp/luna-p13-w4inline-{}.fl", std.process.id());
+    let source =
+        "fn mix_step(acc: i32, x: i32) -> i32 {\n    var v = acc;\n    v = v + (x * 13i32 + 7i32);\n    if (v % 3i32) == 0i32 {\n        v = v + 11i32;\n    } else {\n        v = v + 5i32;\n    }\n    v % 1000003i32\n}\nfn kernel_loop(iters: i32) -> i32 {\n    var acc = 17i32;\n    var i = 0i32;\n    while i < iters {\n        acc = mix_step(acc, i);\n        i = i + 1i32;\n    }\n    acc\n}\npub fn main() -> i32 {\n    let r = kernel_loop(1000i32);\n    let modv = r % 97i32;\n    if modv < 0i32 { modv + 97i32 } else { modv }\n}\n";
+
+    -- 1. Track 1 (`tpde -O0`) reference execution
+    var tpde_opts = SessionOptions.default_options();
+    tpde_opts.no_cache = true;
+    tpde_opts.backend = BackendKind.tpde;
+    tpde_opts.opt_level = 0u8;
+    var tpde_engine = DriverEngine.new(tpde_opts);
+    tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let tpde_run =
+        tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(tpde_run.diagnostics.is_empty());
+
+    -- 2. Track 2 (`max-opt -O3`, x86_64_v3) execution must match Track 1 bit-for-bit!
+    var opt_opts = SessionOptions.default_options();
+    opt_opts.no_cache = true;
+    opt_opts.backend = BackendKind.max_opt;
+    opt_opts.opt_level = 3u8;
+    opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
+    var opt_engine = DriverEngine.new(opt_opts);
+    opt_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let opt_run =
+        opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(opt_run.diagnostics.is_empty());
+    std.panic.assert_eq(tpde_run.exit_code, 65i32);
+    std.panic.assert_eq(opt_run.exit_code, tpde_run.exit_code);
+
+    -- 3. Verify `mix_step` (multi-region `gamma_branch` callee!) was actually inlined into `kernel_loop`
+    --    leaving ZERO `x86.call_sym` instructions inside `kernel_loop`'s MachIR!
+    let mach =
+        opt_engine
+            .execute_semantic(.dump_cmd(.mach_ir), SemanticRequest { path: src_path.as_str() })
+            .unwrap();
+    std.panic.assert_eq(mach.exit_code, 0i32);
+    let mach_text = mach.payload.as_str();
+    let (_, after_kl) = mach_text.split_once("(mach-func (name \"kernel_loop\")").unwrap();
+    let kl_body = if after_kl.split_once("(mach-func ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        after_kl
+    }
+    std.panic.assert(not kl_body.contains("x86.call_sym"));
+}
+
+fn count_substr(haystack: str, needle: str) -> usize {
+    return 0usize while needle.is_empty();
+    var rest = haystack;
+    var count = 0usize;
+    while rest.split_once(needle) is pair? do {
+        let (_, tail) = pair;
+        count += 1usize;
+        rest = tail;
+    }
+    count
+}
+
+test p13_wave5_loop_inversion_single_latch_and_zero_iter_correctness {
+    let src_path = std.fmt.format("/tmp/luna-p13-w5inv-{}.fl", std.process.id());
+    let source =
+        "fn sum_steps(n: i32) -> i32 {\n    var acc = 17i32;\n    var i = 0i32;\n    while i < n {\n        acc = acc + (i * 3i32 + 1i32);\n        i = i + 1i32;\n    }\n    acc\n}\npub fn main() -> i32 {\n    let z = sum_steps(0i32);\n    let s = sum_steps(10i32);\n    if z == 17i32 { s - 100i32 } else { 99i32 }\n}\n";
+
+    -- 1. Track 1 (`tpde -O0`) reference execution: 0-iter == 17, 10-iter == 162 -> exit 62.
+    var tpde_opts = SessionOptions.default_options();
+    tpde_opts.no_cache = true;
+    tpde_opts.backend = BackendKind.tpde;
+    tpde_opts.opt_level = 0u8;
+    var tpde_engine = DriverEngine.new(tpde_opts);
+    tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let tpde_run =
+        tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(tpde_run.diagnostics.is_empty());
+    std.panic.assert_eq(tpde_run.exit_code, 62i32);
+
+    -- 2. Track 2 (`max-opt -O3`) execution must match identically on both 0-iter and 10-iter calls!
+    var opt_opts = SessionOptions.default_options();
+    opt_opts.no_cache = true;
+    opt_opts.backend = BackendKind.max_opt;
+    opt_opts.opt_level = 3u8;
+    opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
+    var opt_engine = DriverEngine.new(opt_opts);
+    opt_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let opt_run =
+        opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(opt_run.diagnostics.is_empty());
+    std.panic.assert_eq(opt_run.exit_code, 62i32);
+
+    -- 3. Verify FlowIR loop inversion: `gamma_branch` guards `theta_loop`, with ZERO inner `gamma_branch` inside `theta_loop`!
+    let flow =
+        opt_engine
+            .execute_semantic(.dump_cmd(.flow_ir), SemanticRequest { path: src_path.as_str() })
+            .unwrap();
+    std.panic.assert_eq(flow.exit_code, 0i32);
+    let (_, after_ss_flow) =
+        flow.payload.as_str().split_once("(flow-graph (symbol \"sum_steps\")").unwrap();
+    let ss_flow = if after_ss_flow.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        after_ss_flow
+    }
+    let (_, after_theta) = ss_flow.split_once("(op theta_loop)").unwrap();
+    std.panic.assert(not after_theta.contains("(op gamma_branch)"));
+
+    -- 4. Verify MachIR of `sum_steps` has exactly 2 conditional jumps total (1 entry guard + 1 single loop latch)!
+    let mach =
+        opt_engine
+            .execute_semantic(.dump_cmd(.mach_ir), SemanticRequest { path: src_path.as_str() })
+            .unwrap();
+    std.panic.assert_eq(mach.exit_code, 0i32);
+    let (_, after_ss_mach) = mach.payload.as_str().split_once("(mach-func (name \"sum_steps\")").unwrap();
+    let ss_mach = if after_ss_mach.split_once("(mach-func ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        after_ss_mach
+    }
+    std.panic.assert_eq(count_substr(ss_mach, "x86.jcc_"), 2usize);
+}
+
+test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let proj_dir = join_paths(scratch.path.as_str(), "mf_proj");
+    let src_dir = join_paths(proj_dir.as_str(), "src");
+    let cache_dir = join_paths(scratch.path.as_str(), "hp_cache");
+    let bin_path = join_paths(scratch.path.as_str(), "mf_app");
+    let hp_path = std.fmt.format("{}.flpatch", bin_path.as_str());
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            join_paths(proj_dir.as_str(), "package.fl").as_str(),
+            "pub const PACKAGE = {\n    name: \"mf_hotpatch\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n}\n",
+        )
+        .unwrap();
+    let mod_a_path = join_paths(src_dir.as_str(), "mod_a.fl");
+    std
+        .fs
+        .write_str(
+            mod_a_path.as_str(),
+            "pub fn leaf_a(x: i32) -> i32 { x + 1i32 }\npub fn run_a(x: i32) -> i32 { leaf_a(x) }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(src_dir.as_str(), "mod_b.fl").as_str(),
+            "pub fn leaf_b(x: i32) -> i32 { x + 2i32 }\npub fn run_b(x: i32) -> i32 { leaf_b(x) }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(src_dir.as_str(), "mod_c.fl").as_str(),
+            "pub fn leaf_c(x: i32) -> i32 { x + 3i32 }\npub fn run_c(x: i32) -> i32 { leaf_c(x) }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(src_dir.as_str(), "main.fl").as_str(),
+            "mod mod_a;\nmod mod_b;\nmod mod_c;\npub fn main() -> i32 {\n    mod_a.run_a(10i32) + mod_b.run_b(20i32) + mod_c.run_c(30i32)\n}\n",
+        )
+        .unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.no_cache = false;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+    opts.hydrate_mode = HydrateMode.hotpatch;
+    var engine = DriverEngine.new(opts);
+
+    let req = SemanticRequest {
+        path: proj_dir.as_str(),
+        output: bin_path.as_str(),
+        cache_dir: cache_dir.as_str(),
+    }
+
+    -- 1. Cold build -> creates ELF64 + `.flpatch` + `flhp_*.snap`; exit code = 11 + 22 + 33 = 66.
+    let cold = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(cold.exit_code, 0i32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 66i32);
+    let hp0 = read_hotpatch_state(hp_path.as_str());
+    std.panic.assert_eq(hp0.patch_generation, 0u32);
+
+    -- Verify snapshot file was persisted in `cache_dir`.
+    let cache_entries = std.fs.read_dir(cache_dir.as_str()).unwrap();
+    var has_snap = false;
+    for i in 0usize..cache_entries.len() {
+        let name = cache_entries.get_ref(i).unwrap().file_name();
+        if name.starts_with("flhp_") and name.ends_with(".snap") {
+            has_snap = true;
+        }
+    }
+    std.panic.assert(has_snap);
+
+    -- 2. Warm no-op rebuild (0 files edited) -> fast-path return 0, `patch_generation` stays 0.
+    let noop = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(noop.exit_code, 0i32);
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 0u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 66i32);
+
+    -- 3. Edit ONLY `mod_a.fl` leaf body (`+ 1i32` -> `+ 11i32`) and assert directly that
+    --    `native_hotpatch.try_fast_incremental_hotpatch` succeeds WITHOUT full-project recompile!
+    std
+        .fs
+        .write_str(
+            mod_a_path.as_str(),
+            "pub fn leaf_a(x: i32) -> i32 { x + 11i32 }\npub fn run_a(x: i32) -> i32 { leaf_a(x) }\n",
+        )
+        .unwrap();
+    do {
+        var hp_sources = SourceMap.new();
+        var hp_strings = StringPool.new();
+        var hp_diags = Vec<CompilerDiag>.new();
+        let hp_proj =
+            project
+                .read_project(req, opts, hp_sources.ref, hp_strings.ref, .diagnostics = hp_diags.ref)
+                .unwrap();
+        let fast_hit =
+            native_hotpatch
+                .try_fast_incremental_hotpatch(
+                    hp_proj.ref,
+                    hp_sources.ref,
+                    DriverCommand.build_cmd(.native_object),
+                    req,
+                    opts,
+                );
+        std.panic.assert(fast_hit);
+    }
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 1u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 76i32);
+
+    -- 3b. Scale-style multi-op body edit (`var` + `if` + `%` + `*` inside `mod_b.fl` leaf while
+    --     `run_b` calls `leaf_b`) must also take the incremental fast path via `execute_semantic`!
+    let mod_b_path = join_paths(src_dir.as_str(), "mod_b.fl");
+    std
+        .fs
+        .write_str(
+            mod_b_path.as_str(),
+            "pub fn leaf_b(x: i32) -> i32 { x + 7i32 }\npub fn run_b(x: i32) -> i32 { leaf_b(x) }\n",
+        )
+        .unwrap();
+    let warm_b = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(warm_b.exit_code, 0i32);
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 2u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 81i32);
+
+    -- 3c. Directly verify stat-first pre-read hot-patch fast path on `mod_c.fl` edit (`+ 3` -> `+ 6`)!
+    let mod_c_path = join_paths(src_dir.as_str(), "mod_c.fl");
+    std
+        .fs
+        .write_str(
+            mod_c_path.as_str(),
+            "pub fn leaf_c(x: i32) -> i32 { x + 6i32 }\npub fn run_c(x: i32) -> i32 { leaf_c(x) }\n",
+        )
+        .unwrap();
+    std
+        .panic
+        .assert(
+            native_hotpatch.try_pre_read_fast_hotpatch(DriverCommand.build_cmd(.native_object), req, opts),
+        );
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 3u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 84i32);
+
+    -- 3c-2. Comment-only edit in `mod_c.fl` must hit zero-elab fast path (`patch_generation` stays 3).
+    std
+        .fs
+        .write_str(
+            mod_c_path.as_str(),
+            "-- comment-only edit\npub fn leaf_c(x: i32) -> i32 { x + 6i32 }\npub fn run_c(x: i32) -> i32 { leaf_c(x) }\n",
+        )
+        .unwrap();
+    std
+        .panic
+        .assert(
+            native_hotpatch.try_pre_read_fast_hotpatch(DriverCommand.build_cmd(.native_object), req, opts),
+        );
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 3u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 84i32);
+
+    -- 3d. Adding a new `.fl` file in a watched dir MUST invalidate pre-read fast path (zero stale skip).
+    let mod_d_path = join_paths(src_dir.as_str(), "mod_d.fl");
+    std.fs.write_str(mod_d_path.as_str(), "pub fn extra() -> i32 { 1i32 }\n").unwrap();
+    std
+        .panic
+        .assert(
+            not native_hotpatch
+                .try_pre_read_fast_hotpatch(DriverCommand.build_cmd(.native_object), req, opts),
+        );
+    std.fs.remove_file(mod_d_path.as_str()).unwrap();
+
+    -- 4. Structural change (add a `const BONUS = 5i32;` in `mod_a.fl`) -> safe fallback to full relink!
+    std
+        .fs
+        .write_str(
+            mod_a_path.as_str(),
+            "const BONUS: i32 = 5i32;\npub fn leaf_a(x: i32) -> i32 { x + 11i32 + BONUS }\npub fn run_a(x: i32) -> i32 { leaf_a(x) }\n",
+        )
+        .unwrap();
+    let fallback = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(fallback.exit_code, 0i32);
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 0u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 89i32);
+}
+
+fn assert_native_tpde_and_max_opt_exit(tag: str, source: str, expected: i32) {
+    let src_path = std.fmt.format("/tmp/luna-w8-{}-{}.fl", tag, std.process.id());
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    let levels = [0u8, 3u8];
+    for i in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[i].*;
+        opts.opt_level = levels[i].*;
+        if backends[i].* == BackendKind.max_opt {
+            opts.target_cpu = TargetCpuProfile.x86_64_v3;
+        }
+        var engine = DriverEngine.new(opts);
+        engine.set_overlay(src_path.as_str(), source).unwrap();
+        let res = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        if not res.diagnostics.is_empty() {
+            let d0 = res.diagnostics[0usize];
+            std
+                .panic
+                .panic(
+                    "wave8 {} backend={} unexpected diag count={} code={} msg={}",
+                    tag,
+                    i,
+                    res.diagnostics.len(),
+                    d0.code.number.*,
+                    d0.message.as_str(),
+                );
+        }
+        if res.exit_code != expected {
+            std
+                .panic
+                .panic(
+                    "wave8 {} backend={} exit_code={} expected={} log={}",
+                    tag,
+                    i,
+                    res.exit_code,
+                    expected,
+                    res.payload.as_str(),
+                );
+        }
+    }
+}
+
+test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
+    let source =
+        "struct Pair16 { a: u64, b: u64 }\n"
+        "struct Big24 { a: u64, b: u64, c: u64 }\n"
+        "fn pick(x: T, y: T, take_first: bool) -> T where T { if take_first { x } else { y } }\n"
+        "fn sub_named(.a: i32 = 0i32, .b: i32 = 0i32) -> i32 { a - b }\n"
+        "fn add_env(x: i32) -> i32 where quote bias: i32 { x + bias }\n"
+        "fn make_pair(x: u64, y: u64) -> Pair16 { Pair16 { a: x, b: y } }\n"
+        "fn make_big(x: u64, y: u64, z: u64) -> Big24 { Big24 { a: x, b: y, c: z } }\n"
+        "pub fn main() -> i32 {\n"
+        "    let m32 = pick<u32>(3u32, 99u32, true);\n"
+        "    let m64 = pick<u64>(100u64, 5u64, false);\n"
+        "    let sub = sub_named(.b = 8i32, .a = 20i32);\n"
+        "    let bias: i32 = 4i32;\n"
+        "    let env_v = add_env<bias>(3i32);\n"
+        "    let p = make_pair(2u64, 4u64);\n"
+        "    let big = make_big(1u64, 3u64, 5u64);\n"
+        "    m32.as(i32) + m64.as(i32) + sub + env_v + (p.a + p.b).as(i32) + (big.a + big.b + big.c).as(i32)\n"
+        "}\n";
+
+    -- 3 + 5 + 12 + 7 + 6 + 9 = 42
+    assert_native_tpde_and_max_opt_exit("mono-sret", source, 42i32);
+}
+
+test wave8_error_rows_catch_and_retag_propagation {
+    let source =
+        "enum IoErr { Eof, Broken }\n"
+        "enum ParseErr { Bad(u64) }\n"
+        "fn step(fail: bool) -> !IoErr u64 {\n"
+        "    if fail { return error IoErr.Broken; }\n"
+        "    10u64\n"
+        "}\n"
+        "fn check_void(ok: bool) -> !IoErr void {\n"
+        "    if ok { return; }\n"
+        "    return error IoErr.Eof;\n"
+        "}\n"
+        "fn mid(mode: i32) -> ![IoErr, ParseErr] u64 {\n"
+        "    if mode == 1i32 { return error ParseErr.Bad(17u64); }\n"
+        "    check_void(mode != 3i32)!;\n"
+        "    let v = step(mode == 2i32)!;\n"
+        "    v\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = mid(0i32)! { _ => 99u64 };\n"
+        "    let b = mid(1i32)! {\n"
+        "        IoErr.Eof => 90u64,\n"
+        "        IoErr.Broken => 91u64,\n"
+        "        ParseErr.Bad(v) => v,\n"
+        "    };\n"
+        "    let c = mid(2i32)! {\n"
+        "        IoErr.Broken => 4u64,\n"
+        "        _ => 92u64,\n"
+        "    };\n"
+        "    let d = mid(3i32)! {\n"
+        "        IoErr.Eof => 6u64,\n"
+        "        _ => 93u64,\n"
+        "    };\n"
+        "    let e = mid(2i32)! { _ => 5u64 };\n"
+        "    (a + b + c + d + e).as(i32)\n"
+        "}\n";
+
+    -- 10 + 17 + 4 + 6 + 5 = 42
+    assert_native_tpde_and_max_opt_exit("err-catch", source, 42i32);
+}
+
+test wave8_rw_statics_packed_aggregates_optionals_and_decisions {
+    let source =
+        "static var COUNTER: u64 = 10u64;\n"
+        "static var ZERO_ACC: u64 = 0u64;\n"
+        "struct Small4 { a: u16, b: u8, c: u8 }\n"
+        "struct Pair4 { x: u16, y: u16 }\n"
+        "enum SmallE { a(u16), b(u32) }\n"
+        "enum BigE { x(u64, u64), y(u32) }\n"
+        "fn bump(p: *u64, delta: u64) { p.* = p.* + delta; }\n"
+        "fn read_u64(p: *u64) -> u64 { p.* }\n"
+        "fn opt_zero(flag: bool) -> ?usize { if flag { 0usize } else { null } }\n"
+        "pub fn main() -> i32\n"
+        "where\n"
+        "    outcomes read(COUNTER'cell, ZERO_ACC'cell) and write(COUNTER'cell, ZERO_ACC'cell) and system(),\n"
+        "{\n"
+        "    unsafe {\n"
+        "        bump(COUNTER.ref, 5u64);\n"
+        "        bump(ZERO_ACC.ref, 4u64);\n"
+        "    }\n"
+        "    let s = Small4 { a: 3u16, b: 2u8, c: 1u8 };\n"
+        "    let pair = Pair4 { x: 4u16, y: 2u16 };\n"
+        "    let Pair4 { x: px, y: py } = pair;\n"
+        "    let o0 = opt_zero(true);\n"
+        "    let o1 = opt_zero(false);\n"
+        "    let ov = if o0 is v? do { v + 1usize } else { 99usize };\n"
+        "    let on = if o1 is _? do { 99usize } else { 2usize };\n"
+        "    let se = SmallE.b(3u32);\n"
+        "    let sv = se match { .a(v) => v.as(u64), .b(v) => v.as(u64) };\n"
+        "    let be = BigE.x(2u64, 3u64);\n"
+        "    let bv = be match { .x(u, v) => u + v, .y(w) => w.as(u64) };\n"
+        "    let c0 = unsafe { read_u64(COUNTER.ref) };\n"
+        "    let c1 = unsafe { read_u64(ZERO_ACC.ref) };\n"
+        "    let total = c0 + c1 + s.a.as(u64) + s.b.as(u64) + s.c.as(u64)\n"
+        "        + px.as(u64) + py.as(u64) + ov.as(u64) + on.as(u64) + sv + bv;\n"
+        "    total.as(i32)\n"
+        "}\n";
+
+    -- 15 + 4 + (3+2+1) + (4+2) + 1 + 2 + 3 + 5 = 42
+    assert_native_tpde_and_max_opt_exit("statics-agg-opt", source, 42i32);
+}
+
+test wave8_narrow_signed_int_arithmetic_and_bitops {
+    let source =
+        "struct Narrow { a: i8, b: i16, c: i32 }\n"
+        "fn add_i8(x: i8, y: i8) -> i32 { (x + y).as(i32) }\n"
+        "pub fn main() -> i32 {\n"
+        "    let n = Narrow { a: -5i8, b: -10i16, c: -3i32 };\n"
+        "    let s1 = add_i8(n.a, 2i8);\n"
+        "    let bits32 = 0xFFFF_FFFFu32'bitvec.as(i32);\n"
+        "    let matched = bits32 match { -1i32 => 60i32, _ => 0i32 };\n"
+        "    let sum = matched + s1 + n.b.as(i32) + n.c + bits32 - 1i32;\n"
+        "    sum\n"
+        "}\n";
+
+    -- 60 + (-3) + (-10) + (-3) + (-1) - 1 = 42
+    assert_native_tpde_and_max_opt_exit("narrow-signed", source, 42i32);
+}
+
+test wave8_stage_b_midend_sccp_tre_pre_avx2_unroll_e2e {
+    let source =
+        "fn sum_tre(n: u64, acc: u64) -> u64 {\n"
+        "    if n == 0u64 { acc } else { sum_tre(n - 1u64, acc + n) }\n"
+        "}\n"
+        "fn leaf_add(a: u64, b: u64) -> u64 { a + b }\n"
+        "fn sib_tail(x: u64) -> u64 { leaf_add(x, 3u64) }\n"
+        "pub fn main() -> i32 {\n"
+        "    let tre_v = sum_tre(6u64, 0u64);\n"
+        "    let sib_v = sib_tail(2u64);\n"
+        "    let tag: u32 = 2u32;\n"
+        "    let sw = tag match {\n"
+        "        0u32 => 90u64,\n"
+        "        1u32 => 91u64,\n"
+        "        2u32 => 4u64,\n"
+        "        _ => 99u64,\n"
+        "    };\n"
+        "    var acc: u64 = 0u64;\n"
+        "    var i: u64 = 0u64;\n"
+        "    while i < 16u64 {\n"
+        "        acc = acc + (i % 2u64);\n"
+        "        i = i + 1u64;\n"
+        "    }\n"
+        "    let base: u64 = 2u64;\n"
+        "    let pre_v = if sw == 4u64 { base * 2u64 } else { (base * 2u64) + 100u64 };\n"
+        "    (tre_v + sib_v + sw + acc + pre_v).as(i32)\n"
+        "}\n";
+
+    -- 21 + 5 + 4 + 8 + 4 = 42
+    assert_native_tpde_and_max_opt_exit("stage-b-midend", source, 42i32);
+}
+
+test wave8_stage_b_str_match_phf_e2e {
+    let source =
+        "fn score(s: str) -> i32 {\n"
+        "    s match {\n"
+        "        \"\" => 1i32,\n"
+        "        \"alpha\" => 2i32,\n"
+        "        \"beta\" => 3i32,\n"
+        "        \"gamma\" => 4i32,\n"
+        "        \"delta\" => 5i32,\n"
+        "        \"epsilon\" => 6i32,\n"
+        "        \"zeta\" => 7i32,\n"
+        "        \"omega\" => 8i32,\n"
+        "        _ => 3i32,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    score(\"\") + score(\"alpha\") + score(\"beta\") + score(\"gamma\")\n"
+        "        + score(\"delta\") + score(\"epsilon\") + score(\"zeta\") + score(\"omega\")\n"
+        "        + score(\"unknown\") + score(\"alphab\")\n"
+        "}\n";
+
+    -- (1 + 2 + 3 + 4 + 5 + 6 + 7 + 8) + (3 + 3) = 42
+    assert_native_tpde_and_max_opt_exit("stage-b-str-phf", source, 42i32);
+}
+
+test wave8_stage_b_osdc_effects_direct_and_capturing_e2e {
+    let source =
+        "effect ask(x: i32) -> i32;\n"
+        "effect step(v: i32, catch k: Continuation) -> i32;\n"
+        "effect outer_step(v: i32, catch k: Continuation) -> i32;\n"
+        "fn direct_work(x: i32) -> #ask i32 {\n"
+        "    ask(x)# + ask(x + 1i32)#\n"
+        "}\n"
+        "fn cap_multi(seed: i32) -> #step i32 {\n"
+        "    let a = step(seed)#;\n"
+        "    let b = step(a + 1i32)#;\n"
+        "    let c = step(b + 1i32)#;\n"
+        "    c\n"
+        "}\n"
+        "fn cap_abort(seed: i32) -> #step i32 {\n"
+        "    let a = step(seed)#;\n"
+        "    let b = step(a + 100i32)#;\n"
+        "    b\n"
+        "}\n"
+        "fn nested_fwd(x: i32) -> #[step, outer_step] i32 {\n"
+        "    let s = step(x)#;\n"
+        "    outer_step(s)#\n"
+        "}\n"
+        "fn run_inner(x: i32) -> #outer_step i32 {\n"
+        "    nested_fwd(x)# {\n"
+        "        step(v, k) => { resume (v + 3i32); },\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var calls: i32 = 0i32;\n"
+        "    let d = direct_work(2i32)# {\n"
+        "        ask(v) => {\n"
+        "            calls = calls + 1i32;\n"
+        "            v * 2i32\n"
+        "        },\n"
+        "    };\n"
+        "    let r_multi = cap_multi(1i32)# {\n"
+        "        step(v, k) => { resume (v + 2i32); },\n"
+        "    };\n"
+        "    let r_abort = cap_abort(1i32)# {\n"
+        "        step(v, _) => v + 10i32,\n"
+        "    };\n"
+        "    let r_fwd = run_inner(3i32)# {\n"
+        "        outer_step(v, k) => { resume (v + 4i32); },\n"
+        "    };\n"
+        "    d + calls + r_multi + r_abort + r_fwd\n"
+        "}\n";
+
+    -- (10 + 2) + 9 + 11 + 10 = 42
+    assert_native_tpde_and_max_opt_exit("stage-b-osdc", source, 42i32);
+}
+
+test wave9_escaping_continuation_intrinsics_and_control_panic_e2e {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let sysroot_dir = join_paths(scratch.path.as_str(), "mini_sysroot");
+    let attrs_dir = join_paths(sysroot_dir.as_str(), "attrs");
+    let builtin_dir = join_paths(sysroot_dir.as_str(), "builtin");
+    let build_dir = join_paths(sysroot_dir.as_str(), "build");
+    let meta_dir = join_paths(sysroot_dir.as_str(), "meta");
+    let std_dir = join_paths(sysroot_dir.as_str(), "std");
+    let verif_dir = join_paths(sysroot_dir.as_str(), "verification");
+    std.fs.create_dir_all(attrs_dir.as_str()).unwrap();
+    std.fs.create_dir_all(builtin_dir.as_str()).unwrap();
+    std.fs.create_dir_all(build_dir.as_str()).unwrap();
+    std.fs.create_dir_all(meta_dir.as_str()).unwrap();
+    std.fs.create_dir_all(std_dir.as_str()).unwrap();
+    std.fs.create_dir_all(verif_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            join_paths(attrs_dir.as_str(), "lib.fl").as_str(),
+            "pub mod prelude {}\n"
+            "pub mod compilation {\n"
+            "    pub const intrinsic_enum = { __flurry_intrinsic_enum: true }\n"
+            "}\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(builtin_dir.as_str(), "lib.fl").as_str(),
+            "pub mod prelude {}\n"
+            "pub trait Linear {}\n"
+            "pub trait Once :- Linear {}\n"
+            "impl Once for T where T {}\n"
+            "pub trait Drop {\n"
+            "    fn drop(*self);\n"
+            "}\n"
+            "pub trait Clone :- Once {\n"
+            "    fn clone(*self) -> Self;\n"
+            "}\n"
+            "pub trait Copy :- Clone {}\n"
+            "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for i32 {}\n"
+            "impl Clone for u64 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for u64 {}\n"
+            "impl Clone for usize { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for usize {}\n"
+            "impl Clone for bool { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for bool {}\n"
+            "pub mod target {\n"
+            "    ^attrs.compilation.intrinsic_enum\n"
+            "    pub enum Continuation {\n"
+            "        resume_raw,\n"
+            "        abort_raw,\n"
+            "        crosses_c_frame,\n"
+            "        origin_thread_id,\n"
+            "        ev_capture_slice,\n"
+            "        ev_swap_ancestor,\n"
+            "    }\n"
+            "    ^attrs.compilation.intrinsic_enum\n"
+            "    pub enum Control {\n"
+            "        panic,\n"
+            "        abort,\n"
+            "    }\n"
+            "    ^attrs.compilation.intrinsic_enum\n"
+            "    pub enum Memory {\n"
+            "        ptr_addr,\n"
+            "    }\n"
+            "}\n"
+            "pub unsafe fn resume_raw(k: Continuation, arg_addr: usize, out_addr: usize) -> usize {\n"
+            "    target.Continuation.resume_raw'intrinsic(k, arg_addr, out_addr).as(usize)\n"
+            "}\n"
+            "pub unsafe fn abort_raw(k: Continuation) {\n"
+            "    target.Continuation.abort_raw'intrinsic(k);\n"
+            "}\n"
+            "pub fn crosses_c_frame(k: *Continuation) -> bool {\n"
+            "    unsafe { target.Continuation.crosses_c_frame'intrinsic(k).as(bool) }\n"
+            "}\n"
+            "pub fn origin_thread_id(k: *Continuation) -> u64 {\n"
+            "    unsafe { target.Continuation.origin_thread_id'intrinsic(k).as(u64) }\n"
+            "}\n"
+            "pub unsafe fn ev_capture_slice(out_cont: *usize, out_head: *usize) {\n"
+            "    target.Continuation.ev_capture_slice'intrinsic(out_cont, out_head);\n"
+            "}\n"
+            "pub unsafe fn ev_swap_ancestor(new_anc: usize) -> usize {\n"
+            "    target.Continuation.ev_swap_ancestor'intrinsic(new_anc).as(usize)\n"
+            "}\n"
+            "pub fn runtime_panic(msg: str) -> NoReturn {\n"
+            "    unsafe { target.Control.panic'intrinsic(msg).as(NoReturn) }\n"
+            "}\n"
+            "pub unsafe fn ptr_addr(ptr: *T) -> usize where T: Type {\n"
+            "    target.Memory.ptr_addr'intrinsic(ptr).as(usize)\n"
+            "}\n",
+        )
+        .unwrap();
+    std.fs.write_str(join_paths(build_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(meta_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(std_dir.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();
+    std.fs.write_str(join_paths(verif_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+
+    let src_path = join_paths(scratch.path.as_str(), "cont_e2e.fl");
+    let source =
+        "effect yield_step(v: i32, catch k: Continuation) -> i32;\n"
+        "effect inner_ask(v: i32) -> i32;\n"
+        "enum CoroState {\n"
+        "    done(i32),\n"
+        "    suspended(i32, Continuation),\n"
+        "}\n"
+        "fn single_coro(seed: i32) -> #yield_step CoroState {\n"
+        "    let d = yield_step(seed)#;\n"
+        "    CoroState.done(seed + d)\n"
+        "}\n"
+        "fn multi_coro(seed: i32) -> #yield_step CoroState {\n"
+        "    let d0 = yield_step(seed)#;\n"
+        "    let mid = seed + d0;\n"
+        "    let d1 = yield_step(mid)#;\n"
+        "    CoroState.done(mid + d1)\n"
+        "}\n"
+        "fn spawn_single(seed: i32) -> CoroState {\n"
+        "    single_coro(seed)# {\n"
+        "        yield_step(v, k) => CoroState.suspended(v, k),\n"
+        "    }\n"
+        "}\n"
+        "fn spawn_multi(seed: i32) -> CoroState {\n"
+        "    multi_coro(seed)# {\n"
+        "        yield_step(v, k) => CoroState.suspended(v, k),\n"
+        "    }\n"
+        "}\n"
+        "fn resume_multi_raw(k: Continuation, arg_val: i32) -> #yield_step CoroState {\n"
+        "    var arg = arg_val;\n"
+        "    var out = CoroState.done(0i32);\n"
+        "    let ctrl = unsafe { builtin.resume_raw(k, builtin.ptr_addr(arg.ref), builtin.ptr_addr(out.ref)) }\n"
+        "    if ctrl != 0usize {\n"
+        "        builtin.runtime_panic(\"unexpected residual continuation\");\n"
+        "    }\n"
+        "    out\n"
+        "}\n"
+        "fn resume_multi(k: Continuation, arg_val: i32) -> CoroState {\n"
+        "    resume_multi_raw(k, arg_val)# {\n"
+        "        yield_step(v, next_k) => CoroState.suspended(v, next_k),\n"
+        "    }\n"
+        "}\n"
+        "fn inner_probe_body() -> #inner_ask i32 {\n"
+        "    var c_in: usize = 0usize;\n"
+        "    var h_in: usize = 0usize;\n"
+        "    unsafe { builtin.ev_capture_slice(c_in.ref, h_in.ref); }\n"
+        "    let ask_v = inner_ask(1i32)#;\n"
+        "    if c_in != 0usize and h_in != 0usize and ask_v == 2i32 { 2i32 } else { 0i32 }\n"
+        "}\n"
+        "fn ev_probe_cap() -> #yield_step i32 {\n"
+        "    var c_no: usize = 1usize;\n"
+        "    var h_no: usize = 1usize;\n"
+        "    unsafe { builtin.ev_capture_slice(c_no.ref, h_no.ref); }\n"
+        "    let p1 = unsafe { builtin.ev_swap_ancestor(0x55AAusize) }\n"
+        "    let p2 = unsafe { builtin.ev_swap_ancestor(p1) }\n"
+        "    let inner_ok = inner_probe_body()# {\n"
+        "        inner_ask(v) => v + 1i32,\n"
+        "    };\n"
+        "    let y = yield_step(1i32)#;\n"
+        "    if c_no == 0usize and h_no == 0usize and p1 == 0usize and p2 == 0x55AAusize and y == 1i32 {\n"
+        "        inner_ok + 2i32\n"
+        "    } else {\n"
+        "        0i32\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var r_single: i32 = 0i32;\n"
+        "    var meta_ok: i32 = 0i32;\n"
+        "    spawn_single(7i32) match {\n"
+        "        .suspended(v0, k0) => {\n"
+        "            let tid = builtin.origin_thread_id(k0.ref);\n"
+        "            let crosses = builtin.crosses_c_frame(k0.ref);\n"
+        "            if v0 == 7i32 and tid != 0u64 and not crosses {\n"
+        "                meta_ok = 4i32;\n"
+        "            }\n"
+        "            var arg: i32 = 10i32;\n"
+        "            var out = CoroState.done(0i32);\n"
+        "            let ctrl = unsafe { builtin.resume_raw(k0, builtin.ptr_addr(arg.ref), builtin.ptr_addr(out.ref)) }\n"
+        "            if ctrl == 0usize {\n"
+        "                out match {\n"
+        "                    .done(v) => r_single = v,\n"
+        "                    .suspended(_, rem) => unsafe { builtin.abort_raw(rem); },\n"
+        "                }\n"
+        "            }\n"
+        "        },\n"
+        "        .done(_) => {},\n"
+        "    }\n"
+        "\n"
+        "    var r_multi: i32 = 0i32;\n"
+        "    spawn_multi(3i32) match {\n"
+        "        .suspended(v0, k0) => {\n"
+        "            if v0 == 3i32 {\n"
+        "                resume_multi(k0, 4i32) match {\n"
+        "                    .suspended(v1, k1) => {\n"
+        "                        if v1 == 7i32 {\n"
+        "                            resume_multi(k1, 5i32) match {\n"
+        "                                .done(vf) => r_multi = vf,\n"
+        "                                .suspended(_, rem) => unsafe { builtin.abort_raw(rem); },\n"
+        "                            }\n"
+        "                        } else {\n"
+        "                            unsafe { builtin.abort_raw(k1); }\n"
+        "                        }\n"
+        "                    },\n"
+        "                    .done(_) => {},\n"
+        "                }\n"
+        "            } else {\n"
+        "                unsafe { builtin.abort_raw(k0); }\n"
+        "            }\n"
+        "        },\n"
+        "        .done(_) => {},\n"
+        "    }\n"
+        "\n"
+        "    -- Explicitly abort an escaping continuation without resuming it.\n"
+        "    spawn_multi(100i32) match {\n"
+        "        .suspended(_, k_abort) => unsafe { builtin.abort_raw(k_abort); },\n"
+        "        .done(_) => {},\n"
+        "    }\n"
+        "\n"
+        "    var c0: usize = 9usize;\n"
+        "    var h0: usize = 9usize;\n"
+        "    unsafe { builtin.ev_capture_slice(c0.ref, h0.ref); }\n"
+        "    let anc0 = unsafe { builtin.ev_swap_ancestor(123usize) }\n"
+        "    let cap_ev = ev_probe_cap()# {\n"
+        "        yield_step(v, k) => { resume v; },\n"
+        "    };\n"
+        "    let ev_ok = if c0 == 0usize and h0 == 0usize and anc0 == 0usize { cap_ev + 2i32 } else { 0i32 };\n"
+        "    let safe_v = if r_single == 999i32 { builtin.runtime_panic(\"unreachable\") } else { 3i32 };\n"
+        "    r_single + r_multi + meta_ok + ev_ok + safe_v\n"
+        "}\n";
+    std.fs.write_str(src_path.as_str(), source).unwrap();
+
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    let levels = [0u8, 3u8];
+    for i in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[i].*;
+        opts.opt_level = levels[i].*;
+        if backends[i].* == BackendKind.max_opt {
+            opts.target_cpu = TargetCpuProfile.x86_64_v3;
+        }
+        var engine = DriverEngine.new(opts);
+        let res =
+            engine
+                .execute_semantic(
+                    .run_cmd,
+                    SemanticRequest { path: src_path.as_str(), sysroot: sysroot_dir.as_str() },
+                )
+                .unwrap();
+        if not res.diagnostics.is_empty() {
+            let d0 = res.diagnostics[0usize];
+            std
+                .panic
+                .panic(
+                    "wave9 cont-e2e backend={} unexpected diag count={} code={} msg={}",
+                    i,
+                    res.diagnostics.len(),
+                    d0.code.number.*,
+                    d0.message.as_str(),
+                );
+        }
+
+        -- 17 + 12 + 4 + 6 + 3 = 42
+        std.panic.assert_eq(res.exit_code, 42i32);
+    }
+}

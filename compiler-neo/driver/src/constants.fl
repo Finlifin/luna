@@ -30,15 +30,15 @@ derive Clone, Copy for Work;
 
 -- An unfinished DFS frame represents a declaration on the active path.
 -- Queued siblings must not be included in the cycle.
-fn cycle(fc: *Fcu<>, stack: *Vec<Work>, id: DeclId, at: DiagSpan) {
+fn cycle(fc: *Fcu, stack: *Vec<Work>, id: DeclId, at: DiagSpan) {
     var start = stack.len();
     while start != 0usize {
         start -= 1usize;
         let work = stack.get(start).unwrap();
         break while work.finish and work.id == id;
     }
-    var diag = CompilerDiag<>.new(diag_codes.E9001, .error_sev, at, "cyclic constant initializer");
-    var path = String<>.new();
+    var diag = CompilerDiag.new(diag_codes.E9001, .error_sev, at, "cyclic constant initializer");
+    var path = String.new();
     for i in start..stack.len() {
         let frame = stack.get(i).unwrap();
         continue while not frame.finish;
@@ -57,7 +57,7 @@ fn cycle(fc: *Fcu<>, stack: *Vec<Work>, id: DeclId, at: DiagSpan) {
     fc.report(diag);
 }
 
-fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr void {
+fn initializers(fc: *Fcu, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr void {
     let base = fc.decls.first_local().as(usize);
     var pt = PerThread<fc>.new(0u8);
     var state = Vec<InitState>.new();
@@ -192,7 +192,7 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
 
 test lexical_storage_relocations_follow_siblings_and_respect_scope {
     let path = std.fmt.format("/tmp/luna-static-members-{}.fl", std.process.id());
-    var engine = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    var engine = engine.DriverEngine.new(requests.SessionOptions.default_options());
     let req = requests.SemanticRequest { path: path.as_str() }
     let valid =
         "const STORE: u32 = 7u32; struct A { private const STORE: A = A {} pub const handle: *A = "
@@ -222,7 +222,7 @@ test lexical_storage_relocations_follow_siblings_and_respect_scope {
 
 test initializer_members_follow_self_and_selected_inherent_impls {
     let path = std.fmt.format("/tmp/luna-inherent-members-{}.fl", std.process.id());
-    var driver = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    var driver = engine.DriverEngine.new(requests.SessionOptions.default_options());
     let req = requests.SemanticRequest { path: path.as_str() }
     let valid =
         "struct Item { n: u32, pub const FIRST: Self = Self { n: 1u32 } pub const ALIAS: Self = "

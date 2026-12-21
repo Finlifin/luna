@@ -9,7 +9,7 @@ use std.prelude.*;
 use std.process.{Command, ExitStatus}
 
 struct Scratch {
-    path: String<>,
+    path: String,
 }
 
 impl Scratch {
@@ -46,18 +46,18 @@ impl Drop for Scratch {
 
 fn exit_code(status: ExitStatus) -> i32 = status.code().unwrap_or(128i32 + status.signal().unwrap_or(0i32));
 
-fn driver_name(req: SemanticRequest, thin: bool) -> !DriverErr String<> {
-    return String<>.from_str(req.linker) while not req.linker.is_empty();
+fn driver_name(req: SemanticRequest, thin: bool) -> !DriverErr String {
+    return String.from_str(req.linker) while not req.linker.is_empty();
     let choices = ["cc", "clang", "gcc"];
     for i in 0usize..choices.as_slice().len() {
         let name = choices[i].*;
         continue while thin and name != "clang";
-        var probe = Command<>.new(name);
+        var probe = Command.new(name);
         let _ = probe.arg("--version");
         let report = probe.output()! {
             _ => continue,
         }
-        return String<>.from_str(name) while report.status.success();
+        return String.from_str(name) while report.status.success();
     }
     error DriverErr.LinkFailed
 }
@@ -68,8 +68,8 @@ fn link(
     target: luna_base.TargetSpec,
     thin: bool,
     folder: str,
-    log: *String<>,
-) -> !DriverErr String<> {
+    log: *String,
+) -> !DriverErr String {
     let program = driver_name(req, thin)! {
         _ => {
             log.push_str("luna: no compiler driver for native linking\n");
@@ -78,7 +78,7 @@ fn link(
         },
     }
 
-    var command = Command<>.new(program.as_str());
+    var command = Command.new(program.as_str());
     let result = join_paths(folder, "program");
     let _ = command.arg("-o").arg(result.as_str());
 
@@ -136,7 +136,7 @@ fn publish(
     target: luna_base.TargetSpec,
     thin: bool,
     output: str,
-    log: *String<>,
+    log: *String,
 ) -> !DriverErr void {
     let parent = Path.new(output).parent().unwrap_or(Path.new("."));
     let scratch = Scratch.create(if parent.is_empty() { "." } else { parent.as_str() })!;
@@ -151,12 +151,12 @@ fn execute(
     objects: *Vec<Vec<u8>>,
     target: luna_base.TargetSpec,
     thin: bool,
-    log: *String<>,
+    log: *String,
 ) -> !DriverErr i32 {
     let base = std.env.temp_dir();
     let scratch = Scratch.create(base.as_str())!;
     let path = link(req, objects, target, thin, scratch.path.as_str(), log)!;
-    var command = Command<>.new(path.as_str());
+    var command = Command.new(path.as_str());
     if req.run_args is args? do {
         let _ = command.args(args);
     }

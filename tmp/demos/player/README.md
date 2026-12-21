@@ -7,7 +7,7 @@ tmp/demos/player/run.sh
 tmp/demos/player/run.sh "/path/to/video.mp4"
 ```
 
-已构建时也可以直接运行 `tmp/demos/player/target/luna/player FILE`。脚本使用仓库的 `target/cargo/debug/luna`，依赖 Linux Wayland、Silver 原生窗口构建工具、Vulkan 1.3、VA-API、FFmpeg 开发库和 libpulse-simple。默认短片需要 ffmpeg 命令和 libx264 编码器。可通过 `SILVER_VA_DEVICE=/dev/dri/renderD128` 指定解码设备，需与 Vulkan 设备兼容。
+已构建时也可以直接运行 `tmp/demos/player/target/luna/player FILE`。脚本使用仓库的 `target/release/luna`，依赖 Linux Wayland、Silver 原生窗口构建工具、Vulkan 1.3、VA-API、FFmpeg 开发库和 libpulse-simple。默认短片需要 ffmpeg 命令和 libx264 编码器。可通过 `SILVER_VA_DEVICE=/dev/dri/renderD128` 指定解码设备，需与 Vulkan 设备兼容。
 
 | 操作 | 键盘或鼠标 |
 | --- | --- |
@@ -30,7 +30,7 @@ FFmpeg 在独立线程向 VA-API 解码。完成写入后，生产者通过 `vaE
 ## 验证
 
 ```sh
-target/cargo/debug/luna test tmp/demos/player
+target/release/luna test tmp/demos/player
 tmp/demos/player/native/check.sh
 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation tmp/demos/player/run.sh
 ```

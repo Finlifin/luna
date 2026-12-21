@@ -17,7 +17,7 @@ use std.prelude.*;
 -- A reachability annotation describes storage origins. Strip only that
 -- wrapper when classifying an argument; retain the original expression
 -- and all its graph edges when relocating a call.
-fn argument_carrier(pool: *luna_pool.SemanticPool<>, core: TermId) -> !VerifyErr TermId {
+fn argument_carrier(pool: *luna_pool.SemanticPool, core: TermId) -> !VerifyErr TermId {
     var t = core;
     for _ in 0usize..128usize {
         return t while pool.tag_of(t) != RawTermTag.refinement
@@ -26,6 +26,69 @@ fn argument_carrier(pool: *luna_pool.SemanticPool<>, core: TermId) -> !VerifyErr
         t = signatures.term(pool, t, 0usize)!;
     }
     error VerifyErr.CfgMalformed
+}
+
+-- True iff a by-value argument of type `core` can only carry closed
+-- scalars and read-only `str` views (never mutable pointers, slices,
+-- opaque structs/enums, open type parameters, closures, or trait objects).
+fn read_only_view_type(fc: *luna_fcu.Fcu, core: TermId, .depth: u32 = 0u32) -> bool {
+    return false while depth >= 32u32;
+    let pool = fc.pool;
+    return true while core == TermId.ty_str or element_origins.scalar(pool, core);
+    let tag = pool.tag_of(core);
+    if tag matches .optional or .lift_op {
+        let inner? = TermId.from_raw(pool.data_of(core)) else { return false; }
+        return read_only_view_type(fc, inner, .depth = depth + 1u32);
+    }
+    if tag == RawTermTag.refinement {
+        let raw? = pool.extra_word(core, 0usize) else { return false; }
+        let inner? = TermId.from_raw(raw) else { return false; }
+        return read_only_view_type(fc, inner, .depth = depth + 1u32);
+    }
+    if tag matches .error_qualified or .deferred_error_result {
+        let n = pool.extra_slice(core).len_usize();
+        for i in 0usize..n {
+            continue while not pool.extra_is_term(core, i);
+            let raw? = pool.extra_word(core, i) else { return false; }
+            let item? = TermId.from_raw(raw) else { return false; }
+            return false while not read_only_view_type(fc, item, .depth = depth + 1u32);
+        }
+        return true;
+    }
+    if tag == RawTermTag.record {
+        let count? = pool.extra_word(core, 0usize) else { return false; }
+        for i in 0usize..count.as(usize) {
+            let raw? = pool.extra_word(core, 2usize + 2usize * i) else { return false; }
+            let item? = TermId.from_raw(raw) else { return false; }
+            return false while not read_only_view_type(fc, item, .depth = depth + 1u32);
+        }
+        return true;
+    }
+    if tag matches .nominal or .normal_form_type {
+        let decl? = luna_resolution.nominal_head(fc, core) else { return false; }
+        let meta = fc.metadata(decl)! {
+            _ => return false,
+        }
+        return false while meta.kind != .product;
+        let n = pool.extra_slice(core).len_usize();
+        return false while n < 3usize;
+        for i in 2usize..n {
+            let raw? = pool.extra_word(core, i) else { return false; }
+            let arg? = TermId.from_raw(raw) else { return false; }
+            let items = pool.product_items(arg)! {
+                _ => return false,
+            }
+            for j in 0usize..items.len() {
+                return false while not read_only_view_type(
+                    fc,
+                    items.get(j).unwrap(),
+                    .depth = depth + 1u32,
+                );
+            }
+        }
+        return true;
+    }
+    false
 }
 
 -- Relative paths from a pointer to the active storage and to the value
@@ -188,7 +251,7 @@ impl:origins Analysis {
                 graph.payload_view(storage, field, source)!;
             }
             let t = body.locals_slice()[local.index()].ty.*;
-            if carries_view(self.fc.*, t, 0u32) {
+            if carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*) {
                 graph.reset(.local(local));
                 if address is path? do {
                     self.payload_origin(graph, source, path, Slot.local(local))!;
@@ -312,9 +375,12 @@ impl:origins Analysis {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn bind_source(*self, graph: *DependencyGraph, cfg: *Cfg, id: ExprId) -> !VerifyErr void {
-        let body = self.body.*;
         let parent? = cfg.parent(id) else { return; }
+        let body = self.body.*;
+        let pop = body.ops_slice()[parent.index()].*;
+        return while not (pop matches .let_pattern or .match_op or .error_elim or .effect_handle);
         let v = BodyExprView<.body = body> { id: parent }
         v match {
             .local_write(.pattern { value, pattern, ... })
@@ -349,7 +415,7 @@ impl:origins Analysis {
     ) -> !VerifyErr void {
         let body = self.body.*;
         let t = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
-        return while not carries_view(self.fc.*, t, 0u32);
+        return while not carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*);
 
         -- Moving an aggregate transfers its dependencies to the callee,
         -- not to an external sink. A verified signature must disclose
@@ -361,15 +427,26 @@ impl:origins Analysis {
 
         for i in 0usize..paths.len() {
             let p = paths.get(i).unwrap();
-            self
-                .output
-                .resources
-                .record(Fact { action: .read, place: p }, id, .projected = projected, .fc = self.fc.*)!;
+
+            -- An unannotated by-value `str` call already records `system()` at
+            -- the call site and validates `paths` liveness above; it does not
+            -- publish a separate per-parameter read obligation.
+            if observe or pointer or carrier != TermId.ty_str {
+                self
+                    .output
+                    .resources
+                    .record(Fact { action: .read, place: p }, id, .projected = projected, .fc = self.fc.*)!;
+            }
 
             -- The default bound follows the view's capability even when
             -- its origin is still a parameter. Forwarding a read-only
-            -- string must not publish a write to the caller's storage.
-            if not observe and carrier != TermId.ty_str and (p.root != .constant or pointer) {
+            -- string or pure string-carrying tuple/optional must not
+            -- publish a write to the caller's storage.
+            if
+                not observe
+                    and not read_only_view_type(self.fc.*, carrier)
+                    and (p.root != .constant or pointer)
+            {
                 self
                     .output
                     .resources
@@ -394,7 +471,7 @@ impl:origins Analysis {
                     )!;
             }
 
-            if infer_result and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32) {
+            if infer_result and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*) {
                 graph.depend(.register(id), p, .projected_result = result_view);
             }
         }
@@ -405,7 +482,7 @@ impl:origins Analysis {
     fn copy_links(*self, graph: *DependencyGraph, id: ExprId, source: ExprId) -> !VerifyErr Vec<Link> {
         let ty = self.body.*.ty_of(source).ok_or(VerifyErr.CfgMalformed)!;
         let core = TermId.from_raw(self.fc.*.pool.data_of(ty.core)).ok_or(VerifyErr.CfgMalformed)!;
-        let views = carries_view(self.fc.*, TypeRef.with_env(core, ty.env), 0u32);
+        let views = carries_view(self.fc.*, TypeRef.with_env(core, ty.env), 0u32, .ptc = self.ptc.*);
         let sources = graph.origins(.register(source), id)!;
         var snapshot = Vec<Link>.new();
 
@@ -457,6 +534,72 @@ impl:origins Analysis {
                 }
                 self.output.resources.record(fact, id, .fc = self.fc.*)!;
             }
+            return true;
+        }
+
+        if op.is_continuation() or op == .control_panic {
+            return error VerifyErr.CfgMalformed while inputs.len_usize() != op.arity();
+            let body = self.body.*;
+            op match {
+                .cont_crosses_c_frame or .cont_origin_thread_id => {
+                    let base = extra_expr(body, inputs, 0usize)!;
+                    let ptr = body.ty_of(base).ok_or(VerifyErr.CfgMalformed)!;
+                    return error VerifyErr.CfgMalformed while self.fc.*.pool.tag_of(ptr.core)
+                        != RawTermTag.pointer;
+                    self.pointers(graph, id, base, null, false)!;
+                },
+                .cont_ev_capture_slice => {
+                    let out_cont = extra_expr(body, inputs, 0usize)!;
+                    let out_head = extra_expr(body, inputs, 1usize)!;
+                    let p0 = body.ty_of(out_cont).ok_or(VerifyErr.CfgMalformed)!;
+                    let p1 = body.ty_of(out_head).ok_or(VerifyErr.CfgMalformed)!;
+                    return error VerifyErr.CfgMalformed while self.fc.*.pool.tag_of(p0.core)
+                        != RawTermTag.pointer
+                        or self.fc.*.pool.tag_of(p1.core) != RawTermTag.pointer;
+                    self.pointers(graph, id, out_cont, null, true)!;
+                    self.pointers(graph, id, out_head, null, true)!;
+                    self
+                        .output
+                        .resources
+                        .record(Fact { action: .read, place: Place.EXTERNAL }, id, .fc = self.fc.*)!;
+                },
+                .cont_resume_raw or .cont_abort_raw or .cont_ev_swap_ancestor => {
+                    self
+                        .output
+                        .resources
+                        .record(Fact { action: .read, place: Place.EXTERNAL }, id, .fc = self.fc.*)!;
+                    self
+                        .output
+                        .resources
+                        .record(Fact { action: .write, place: Place.EXTERNAL }, id, .fc = self.fc.*)!;
+                    self
+                        .output
+                        .resources
+                        .record(
+                            Fact { action: .system_event, place: Place.EXTERNAL },
+                            id,
+                            .fc = self.fc.*,
+                        )!;
+                },
+                .control_panic => {
+                    self
+                        .output
+                        .resources
+                        .record(
+                            Fact { action: .system_event, place: Place.EXTERNAL },
+                            id,
+                            .fc = self.fc.*,
+                        )!;
+                },
+                _ => {},
+            }
+            return true;
+        }
+
+        if op matches .mem_manually_drop_wrap or .mem_manually_drop_unwrap {
+            return error VerifyErr.CfgMalformed while inputs.len_usize() != op.arity();
+            let value = extra_expr(self.body.*, inputs, 0usize)!;
+            graph.transfer(.register(value), .register(id), id)!;
             return true;
         }
 

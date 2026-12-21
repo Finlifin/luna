@@ -69,7 +69,7 @@ fn mapped(.corrupt: bool = false, .child: u32 = 64u32, .record: u32 = 65u32) -> 
     MappedBytes.new(mapping, 0usize, FIRST, WIDTH).unwrap()
 }
 
-fn mount(pool: *SemanticPool<>, owner: *MappedBytes) {
+fn mount(pool: *SemanticPool, owner: *MappedBytes) {
     let window = owner.window(FIRST, SIZE).unwrap();
     let lane =
         ReadonlyLane
@@ -82,7 +82,7 @@ fn mount(pool: *SemanticPool<>, owner: *MappedBytes) {
 
 test mapped_windows_share_verification_and_validate_anchor_payloads_on_demand {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var pool = SemanticPool<>.new();
+        var pool = SemanticPool.new();
         var owner = mapped();
         let section = owner.window(FIRST, SIZE).unwrap();
         let anchor = section.window(PAYLOAD, 12usize).unwrap();
@@ -116,7 +116,7 @@ test mapped_windows_share_verification_and_validate_anchor_payloads_on_demand {
 
 test corrupt_anchor_is_not_a_miss_or_a_published_handle {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var pool = SemanticPool<>.new();
+        var pool = SemanticPool.new();
         var owner = mapped(.corrupt = true);
         mount(pool.ref, owner.ref);
         let child = pool.try_mapped_term(128u8, 64u32).unwrap();
@@ -142,7 +142,7 @@ test corrupt_anchor_is_not_a_miss_or_a_published_handle {
 
 test mapped_terms_reject_cycles_even_with_matching_page_digests {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var pool = SemanticPool<>.new();
+        var pool = SemanticPool.new();
         var owner = mapped(.child = 65u32);
         mount(pool.ref, owner.ref);
         std.panic.assert(pool.try_mapped_term(128u8, 65u32) matches error PoolErr.InvalidReference);
@@ -163,18 +163,18 @@ test mapped_terms_reject_cycles_even_with_matching_page_digests {
     }
 }
 
-fn mount_temporary_owner(pool: *SemanticPool<>) {
+fn mount_temporary_owner(pool: *SemanticPool) {
     var owner = mapped();
     mount(pool, owner.ref);
 }
 
 test mounted_lane_pins_the_image_and_checks_candidate_indices {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var pool = SemanticPool<>.new();
+        var pool = SemanticPool.new();
         mount_temporary_owner(pool.ref);
         let anchor = pool.try_mapped_term(128u8, 65u32).unwrap();
         std.panic.assert_eq(pool.extra_word(anchor, 0usize), 3u32);
-        var other = SemanticPool<>.new();
+        var other = SemanticPool.new();
         var owner = mapped(.record = 66u32);
         mount(other.ref, owner.ref);
         let child = other.try_mapped_term(128u8, 64u32).unwrap();

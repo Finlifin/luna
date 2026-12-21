@@ -124,7 +124,7 @@ fn reserved_default_member_is_available_in_qualified_imports() {
         "use attrs.derivation.{default as automatic, other}",
         "use attrs.{derivation.{default as automatic}, other}",
         "use .default as automatic",
-        "use @attrs.derivation.default as automatic",
+        "use ..attrs.derivation.default as automatic",
     ] {
         declaration(text).unwrap_or_else(|error| panic!("{text}: {error}"));
     }
@@ -135,6 +135,9 @@ fn invalid_import_alias_forms_remain_rejected() {
     for text in [
         "use attrs.derivation.{default as}",
         "use attrs.derivation.default extra",
+        "use @attrs.derivation.default as automatic",
+        "use @foo.bar",
+        "impl use @m.part",
     ] {
         assert!(declaration(text).is_err(), "accepted: {text}");
     }

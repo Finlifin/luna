@@ -1,7 +1,7 @@
 # Issue 0149: `null` Silently Accepted for Any Non-Optional Call Parameter — Forges `Linear` Resources & Private Capabilities Out of Thin Air (`O0/O2=99`) and Crashes LLVM Backend
 
 - **Severity**: **Sev-0** (Complete type-system, linearity, and abstraction-boundary bypass in 100% safe Flurry + LLVM verifier ICE across all non-optional call parameter types)
-- **Status**: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:675-702` (`OwnedExprKind::Null` yields `Optional(TermId::ANY_TYPE)` when `expected` is non-optional)
   - `compiler/fcu_elab/src/exprs.rs:16050-16062` (call-argument type-checking loop skips `unify_expected` whenever `term_contains_any_marker(arg_ty.core)` is true, omitting the `null_mismatch` check that lines `114-133` and `2128-2151` apply to returns!)

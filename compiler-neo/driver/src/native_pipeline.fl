@@ -1,0 +1,398 @@
+{-
+    `luna_driver.native_pipeline` — Thin top-level orchestrator for the Proposal 0013
+    zero-LLVM native compilation pipeline (`execute`, `run_tests`, `test_roots`).
+
+    Stage submodules:
+    - `native_pipeline_lower`: typed `PassDag`, `IirUnit -> FlowGraph`, cross-CGU
+      inlining, mid-end optimization, and single-leaf hot-patch lowering;
+    - `native_pipeline_codegen`: x86-64 TPDE / max-opt MachIR / Wasm32 codegen;
+    - `native_pipeline_hydrate`: `HydrationGraph`, `.flprod`/manifest publishing,
+      and Path 1/2/3 ELF64 hydration.
+-}
+use codegen.Bindings;
+use linker.Scratch;
+use luna_base.{DeclId, PackageId, SymId, str_as_bytes}
+use luna_fcu.Fcu;
+use luna_flow_ir.FlowDisplay;
+use luna_mach_ir.MachFuncDisplay;
+use luna_pipeline.{
+    AtomicCguSet,
+    AtomicCguSetDisplay,
+    CguFactsTable,
+    CguProduct,
+    CguProductDisplay,
+    DomainId,
+    HydrationGraph,
+    HydrationGraphDisplay,
+    PassDag,
+    PassDagDisplay,
+}
+use luna_target_wasm.WasmModuleDisplay;
+use luna_target_x86_64.x86_opcode_mnemonic;
+use native_lower.lookup_unit_symbol;
+use native_pipeline_codegen.{
+    compile_flow_to_allocated_mach,
+    compile_wasm_products,
+    compile_x86_products,
+    merge_wasm_products,
+}
+use native_pipeline_hydrate.{
+    build_hydration_graph,
+    emit_all_flprod_artifacts,
+    hydrate_and_publish_elf64,
+    publish_file_atomic,
+}
+use native_pipeline_lower.{LoweredSession, build_track_pass_dag, lower_all_units}
+use project.Project;
+use requests.{BackendKind, DriverCommand, DriverErr, SemanticRequest, SessionOptions}
+use source_map.SourceMap;
+use std.path.join_paths;
+use std.prelude.*;
+use std.process.Command;
+use std.time.Instant;
+
+fn active_backend(cmd: DriverCommand, opts: SessionOptions) -> BackendKind {
+    cmd match {
+        .dump_cmd(.wasm) or .build_cmd(.wasm_module) => .wasm,
+        .dump_cmd(.mach_ir) or .build_cmd(.mach_ir_text) => .max_opt,
+        _ =>
+            when {
+                opts.backend != .llvm => opts.backend,
+                opts.target.arch == .wasm32 => .wasm,
+                opts.opt_level == 0u8 => .tpde,
+                else => .max_opt,
+            },
+    }
+}
+
+fn dump_or_emit_flow_ir(
+    fc: *Fcu,
+    dag: *PassDag,
+    atom_set: *AtomicCguSet,
+    session: *LoweredSession,
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    log: *String,
+) -> !DriverErr i32 {
+    var rendered = String.from_str("(flow-program\n  ");
+    let dag_disp = PassDagDisplay { dag: dag, strings: fc.strings }
+    std.fmt.format_into(rendered.ref, "{}\n  ", dag_disp);
+    let atom_disp = AtomicCguSetDisplay { set: atom_set, strings: fc.strings }
+    std.fmt.format_into(rendered.ref, "{}", atom_disp);
+    for i in 0usize..session.lowered.len() {
+        rendered.push_str("\n  ");
+        let disp = FlowDisplay { graph: session.lowered[i].flow, pool: fc.pool, strings: fc.strings }
+        std.fmt.format_into(rendered.ref, "{}", disp);
+    }
+    rendered.push_str(")\n");
+
+    if cmd == .dump_cmd(.flow_ir) {
+        log.push_str(rendered.as_str());
+    } else {
+        let out_path = native_build.destination(req, ".flow")!;
+        publish_file_atomic(out_path.as_str(), str_as_bytes(rendered.as_str()), false)!;
+    }
+    0i32
+}
+
+fn dump_or_emit_mach_ir(
+    fc: *Fcu,
+    session: *LoweredSession,
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    log: *String,
+) -> !DriverErr i32 {
+    var rendered = String.from_str("(mach-program");
+    for i in 0usize..session.lowered.len() {
+        let item = session.lowered[i];
+        let mfunc =
+            compile_flow_to_allocated_mach(session.units[item.unit_idx.*], item.flow, item.plan, opts)!;
+        rendered.push_str("\n  ");
+        let disp = MachFuncDisplay {
+            func: mfunc.ref,
+            strings: fc.strings,
+            isa_mnemonic: x86_opcode_mnemonic,
+        }
+        std.fmt.format_into(rendered.ref, "{}", disp);
+    }
+    rendered.push_str(")\n");
+
+    if cmd == .dump_cmd(.mach_ir) {
+        log.push_str(rendered.as_str());
+    } else {
+        let out_path = native_build.destination(req, ".mach")!;
+        publish_file_atomic(out_path.as_str(), str_as_bytes(rendered.as_str()), false)!;
+    }
+    0i32
+}
+
+fn render_flprod_bundle(fc: *Fcu, hgraph: *HydrationGraph, products: *Vec<CguProduct>, log: *String) {
+    var rendered = String.from_str("(flprod-bundle\n  ");
+    let hg_disp = HydrationGraphDisplay { graph: hgraph, strings: fc.strings }
+    std.fmt.format_into(rendered.ref, "{}", hg_disp);
+    for i in 0usize..products.len() {
+        rendered.push_str("\n  ");
+        let pd = CguProductDisplay { product: products[i], strings: fc.strings }
+        std.fmt.format_into(rendered.ref, "{}", pd);
+    }
+    rendered.push_str(")\n");
+    log.push_str(rendered.as_str());
+}
+
+fn execute_wasm_track(
+    fc: *Fcu,
+    session: *LoweredSession,
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    log: *String,
+) -> !DriverErr i32 {
+    let (modules, products) = compile_wasm_products(fc, session)!;
+    if cmd == .dump_cmd(.wasm) {
+        var rendered = String.from_str("(wasm-program");
+        for i in 0usize..modules.len() {
+            rendered.push_str("\n  ");
+            let disp = WasmModuleDisplay { module: modules[i] }
+            std.fmt.format_into(rendered.ref, "{}", disp);
+        }
+        rendered.push_str(")\n");
+        log.push_str(rendered.as_str());
+        return 0i32;
+    }
+    if cmd == .dump_cmd(.flprod) {
+        let hgraph = build_hydration_graph(fc, DomainId.WASM_PLUGIN, .wasm_binary, "out.wasm", opts)!;
+        render_flprod_bundle(fc, hgraph.ref, products.ref, log);
+        return 0i32;
+    }
+    let wasm_bytes = merge_wasm_products(products.ref)!;
+    let out_path = native_build.destination(req, ".wasm")!;
+    publish_file_atomic(out_path.as_str(), wasm_bytes.as_slice(), false)!;
+    0i32
+}
+
+{-
+    Main Proposal 0013 native pipeline entry point for `build`, `run`, `test`, and
+    `dump`/`--emit={flow-ir, mach-ir, flprod, wasm}`. Zero `libLLVM` invocation!
+-}
+fn execute(
+    pkg: PackageId,
+    selected: ?DeclId,
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    bindings: *Bindings,
+    log: *String,
+    .proj: ?*Project = null,
+    .sources: ?*SourceMap = null,
+    .prof: ?*timings.PhaseTimings = null,
+) -> !DriverErr i32
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    let backend = active_backend(cmd, opts);
+    return run_tests<fc>(pkg, req, opts, bindings, log) while cmd == .test_cmd;
+
+    let main = native_build.find_main(fc, pkg)!;
+    let entry_decl = if selected.is_some() { selected } else { main }
+
+    let dag = build_track_pass_dag(fc, backend)!;
+    var atom_set = AtomicCguSet.new();
+    var session =
+        lower_all_units<
+            fc>(pkg, selected, entry_decl, backend, opts, bindings, atom_set.ref, .prof = prof)!;
+
+    if cmd matches .dump_cmd(.flow_ir) or .build_cmd(.flow_ir_text) {
+        return dump_or_emit_flow_ir(fc, dag.ref, atom_set.ref, session.ref, cmd, req, log);
+    }
+    if cmd matches .dump_cmd(.mach_ir) or .build_cmd(.mach_ir_text) {
+        return dump_or_emit_mach_ir(fc, session.ref, cmd, req, opts, log);
+    }
+    if backend == .wasm {
+        return execute_wasm_track(fc, session.ref, cmd, req, opts, log);
+    }
+
+    let need_exec = not req.emit_only and not (cmd matches .dump_cmd(_) or .build_cmd(.flprod_artifact));
+    var entry_sym: ?SymId = null;
+    if need_exec {
+        let ed? = entry_decl else {
+            log.push_str("luna: executable requires a main function or --entry NAME\n");
+            return error DriverErr.CompilationFailed;
+        }
+        entry_sym = lookup_unit_symbol(fc, session.units.as_slice(), ed);
+    }
+
+    var facts = CguFactsTable.new();
+    var products =
+        compile_x86_products(
+            fc,
+            session.ref,
+            atom_set.ref,
+            facts.ref,
+            backend,
+            opts,
+            entry_sym,
+            .prof = prof,
+        )!;
+    let hgraph = build_hydration_graph(fc, DomainId.HOST_NATIVE, .elf_executable, "a.out", opts)!;
+
+    if cmd == .dump_cmd(.flprod) {
+        render_flprod_bundle(fc, hgraph.ref, products.ref, log);
+        return 0i32;
+    }
+    if cmd == .build_cmd(.flprod_artifact) or req.emit_only {
+        let out_path = native_build.destination(req, ".flprod")!;
+        let t_hyd = timings.mark_opt(prof);
+        emit_all_flprod_artifacts(fc, products.ref, out_path.as_str())!;
+        timings.add_hydrate_us(prof, t_hyd);
+        return 0i32;
+    }
+    if cmd == .run_cmd {
+        let base = std.env.temp_dir();
+        let scratch = Scratch.create(base.as_str())!;
+        let bin_path = join_paths(scratch.path.as_str(), "program");
+        let t_hyd = timings.mark_opt(prof);
+        hydrate_and_publish_elf64(fc, products.ref, backend, opts, bin_path.as_str())!;
+        timings.add_hydrate_us(prof, t_hyd);
+        var command = Command.new(bin_path.as_str());
+        if req.run_args is args? do {
+            let _ = command.args(args);
+        }
+        let status = command.status()! {
+            _ => return error DriverErr.IoFailed,
+        }
+        return linker.exit_code(status);
+    }
+
+    let output = native_build.destination(req, "")!;
+    let t_hyd = timings.mark_opt(prof);
+    hydrate_and_publish_elf64(fc, products.ref, backend, opts, output.as_str())!;
+    timings.add_hydrate_us(prof, t_hyd);
+    if proj is p? do {
+        if sources is srcs? do {
+            let t_pers = timings.mark_opt(prof);
+            native_hotpatch
+                .persist_hotpatch_snapshot(
+                    fc,
+                    p,
+                    srcs,
+                    session.ref,
+                    products.ref,
+                    cmd,
+                    req,
+                    opts,
+                    output.as_str(),
+                );
+            timings.add_hotpatch_persist_us(prof, t_pers);
+        }
+    }
+    0i32
+}
+
+fn run_tests(
+    pkg: PackageId,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    bindings: *Bindings,
+    log: *String,
+) -> !DriverErr i32
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    let backend = active_backend(.test_cmd, opts);
+    var passed = 0usize;
+    var failed = 0usize;
+    var filtered = 0usize;
+    let start = Instant.now();
+    let base = std.env.temp_dir();
+
+    for i in 0usize..fc.decls.len() {
+        let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+        let src? = fc.decls.source(id) else { continue; }
+        continue while src.pkg != pkg or src.owner.item_tag != .test_def;
+
+        let name_sym = src.owner.name;
+        do {
+            let name = fc.strings.get(name_sym).unwrap_or("");
+            if not req.filter.is_empty() and not name.contains(req.filter) {
+                filtered += 1usize;
+                continue;
+            }
+        }
+
+        let _dag = build_track_pass_dag(fc, backend)!;
+        var atom_set = AtomicCguSet.new();
+        var session = lower_all_units<fc>(pkg, id, id, backend, opts, bindings, atom_set.ref)!;
+        let entry_sym = lookup_unit_symbol(fc, session.units.as_slice(), id);
+        var facts = CguFactsTable.new();
+        var products =
+            compile_x86_products(fc, session.ref, atom_set.ref, facts.ref, backend, opts, entry_sym)!;
+        let work = Scratch.create(base.as_str())!;
+        let bin_path = join_paths(work.path.as_str(), "test_bin");
+        hydrate_and_publish_elf64(fc, products.ref, backend, opts, bin_path.as_str())!;
+        var command = Command.new(bin_path.as_str());
+        let then = Instant.now();
+        let report = command.output()! {
+            _ => return error DriverErr.IoFailed,
+        }
+        let micros = then.elapsed().as_micros().as(u64);
+        let ok = report.status.success();
+        let test_name = fc.strings.get(name_sym).unwrap_or("");
+        std
+            .fmt
+            .format_into(
+                log,
+                "test {} ... {} ({} us)\n",
+                test_name,
+                if ok { "ok" } else { "FAILED" },
+                micros,
+            );
+        if ok {
+            passed += 1usize;
+        } else {
+            failed += 1usize;
+        }
+    }
+
+    std
+        .fmt
+        .format_into(
+            log,
+            "test result: {}. {} passed; {} failed; {} filtered out ({} ms)\n",
+            if failed == 0usize { "ok" } else { "FAILED" },
+            passed,
+            failed,
+            filtered,
+            start.elapsed().as_millis().as(u64),
+        );
+    (failed == 0usize).select(0i32, 1i32)
+}
+
+fn test_roots(
+    project: *Project,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    bindings: *Bindings,
+    payload: *String,
+) -> !DriverErr i32
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    var code = 0i32;
+    for i in 0usize..project.roots.len() {
+        let pkg = project.roots.get(i).unwrap();
+        let name = fc.strings.get(project.packages[pkg.index()].name.*).unwrap();
+        std.fmt.format_into(payload, "Testing {}\n", name);
+        let outcome = run_tests<fc>(pkg, req, opts, bindings, payload)! {
+            .CompilationFailed or .LinkFailed => 1i32,
+            err => return error err,
+        }
+        if outcome != 0i32 {
+            code = 1i32;
+        }
+    }
+    code
+}

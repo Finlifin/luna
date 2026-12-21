@@ -54,7 +54,7 @@ impl DiagCode {
     -- User-authored comptime warnings have no compiler rule or catalog number.
     pub const USER_MESSAGE: Self = Self { prefix: .warning_code, number: 0u16 }
 
-    pub fn format_code(self) -> String<> = std.fmt.format("{}{}", self.prefix.letter(), self.number);
+    pub fn format_code(self) -> String = std.fmt.format("{}{}", self.prefix.letter(), self.number);
 }
 
 pub pure fn stage_for_code(code: DiagCode) -> str {
@@ -273,6 +273,12 @@ where
     quote alloc: lift *A,
     D :- Allocator,
     quote diag_alloc: lift *D,
+    outcomes
+        modify(items)
+            and read(sources, .heap, .external)
+            and write(.heap, .external)
+            and kill(items.ref.*, .heap, .external)
+            and system(),
 {
     items
         .sort_by(
@@ -361,7 +367,7 @@ where
 
 test render_multifile_byte_diagnostic {
     use diag_codes;
-    var sources = SourceMap<>.new();
+    var sources = SourceMap.new();
     let first = sources.add("first.fl", "令 名 = 1;")! {
         _ => std.panic.panic("source"),
     }
@@ -369,7 +375,7 @@ test render_multifile_byte_diagnostic {
         _ => std.panic.panic("source"),
     }
     let primary = DiagSpan.new(second, 4u32, 3u32);
-    var diag = CompilerDiag<>.new(diag_codes.E1010, .error_sev, primary, "duplicate");
+    var diag = CompilerDiag.new(diag_codes.E1010, .error_sev, primary, "duplicate");
     diag.try_add_label(primary, "new name", .is_primary = true)! {
         _ => std.panic.panic("label"),
     }
@@ -379,7 +385,7 @@ test render_multifile_byte_diagnostic {
     diag.try_add_note("choose another name")! {
         _ => std.panic.panic("note"),
     }
-    var output = String<>.new();
+    var output = String.new();
     render_diag_to_writer(diag.ref, sources.ref, output.ref, .color = .never)! {
         _ => std.panic.panic("render"),
     }
@@ -393,8 +399,8 @@ test render_multifile_byte_diagnostic {
 test arena_diagnostics_and_order {
     use diag_codes;
     use std.mem.ArenaAllocator;
-    var arena = ArenaAllocator<>.new();
-    var sources = SourceMap<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
+    var arena = ArenaAllocator.new();
+    var sources = SourceMap<.A = ArenaAllocator, .allocator = arena.ref>.new();
     let first = sources.add("a.fl", "αβ")! {
         _ => std.panic.panic("first"),
     }
@@ -402,7 +408,7 @@ test arena_diagnostics_and_order {
         _ => std.panic.panic("last"),
     }
     let primary = DiagSpan.new(first, 2u32, 2u32);
-    var diag = CompilerDiag<.A = ArenaAllocator<>, .allocator = arena.ref>
+    var diag = CompilerDiag<.A = ArenaAllocator, .allocator = arena.ref>
         .new(diag_codes.E2002, .error_sev, primary, "primary")! {
         _ => std.panic.panic("diagnostic"),
     }
@@ -412,7 +418,7 @@ test arena_diagnostics_and_order {
     diag.try_add_help("use a binding")! {
         _ => std.panic.panic("help"),
     }
-    var output = String<>.new();
+    var output = String.new();
     render_diag_to_writer(diag.ref, sources.ref, output.ref, .color = .never)! {
         _ => std.panic.panic("render"),
     }
@@ -423,12 +429,12 @@ test arena_diagnostics_and_order {
                 and output.contains("secondary")
                 and output.contains("use a binding"),
         );
-    var items = Vec<CompilerDiag<>>.new();
-    items.push(CompilerDiag<>.new(diag_codes.E1000, .note, DiagSpan.new(last, 0u32, 0u32), "last"));
-    items.push(CompilerDiag<>.new(diag_codes.E1004, .note, primary, "fourth"));
-    items.push(CompilerDiag<>.new(diag_codes.E1003, .note, primary, "third"));
-    items.push(CompilerDiag<>.new(diag_codes.E1002, .note, DiagSpan.new(first, 2u32, 0u32), "second"));
-    items.push(CompilerDiag<>.new(diag_codes.E1001, .note, DiagSpan.new(first, 0u32, 4u32), "first"));
+    var items = Vec<CompilerDiag>.new();
+    items.push(CompilerDiag.new(diag_codes.E1000, .note, DiagSpan.new(last, 0u32, 0u32), "last"));
+    items.push(CompilerDiag.new(diag_codes.E1004, .note, primary, "fourth"));
+    items.push(CompilerDiag.new(diag_codes.E1003, .note, primary, "third"));
+    items.push(CompilerDiag.new(diag_codes.E1002, .note, DiagSpan.new(first, 2u32, 0u32), "second"));
+    items.push(CompilerDiag.new(diag_codes.E1001, .note, DiagSpan.new(first, 0u32, 4u32), "first"));
     sort_diagnostics(items.as_slice(), sources.ref);
     for i in 0usize..4usize {
         std.panic.assert_eq(items[i].code.number.*, 1001u16 + i.as(u16));
@@ -445,12 +451,12 @@ test canonical_codes_separate_warning_ids_and_stages {
     std.panic.assert_eq(stage_for_code(diag_codes.E6004), "elab");
     std.panic.assert_eq(stage_for_code(diag_codes.E9001), "general");
     use std.mem.ArenaAllocator;
-    var arena = ArenaAllocator<>.new();
-    var sources = SourceMap<>.new();
+    var arena = ArenaAllocator.new();
+    var sources = SourceMap.new();
     let source = sources.add("foo.fl", "abc");
     let span = DiagSpan.new(source, 0u32, 3u32);
     var d =
-        CompilerDiag<.A = ArenaAllocator<>, .allocator = arena.ref>
+        CompilerDiag<.A = ArenaAllocator, .allocator = arena.ref>
             .new(diag_codes.W2902, .warning, span, "suspicious assignment")
             .unwrap();
     d.try_add_suggestion(span, "name", "use this name", .applicability = "maybe-incorrect").unwrap();

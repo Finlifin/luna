@@ -1,7 +1,7 @@
 # Issue 0081: `IoSlice` / `IoSliceMut` (`from_raw_parts` & Unannotated `from_slice`) + `File.{read_vectored, write_vectored}` Permit 100% Safe Arbitrary Memory Overwrite & Freed-Heap Corruption via Kernel `readv`/`writev`
 
 - **Severity**: Critical (Sev-0 Arbitrary Memory Corruption & Heap UAF)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**:
   - `library/std/io/vectored.fl` (`IoSlice.from_raw_parts` `L19`, `IoSlice.from_slice` `L23`, `IoSlice.from_str` `L27`, `IoSliceMut.from_raw_parts` `L64`, `IoSliceMut.from_slice` `L68`)
   - `library/std/fs/file.fl` (`File.write_vectored` `L152`, `File.write_all_vectored` `L156`, `File.read_vectored` `L160`)

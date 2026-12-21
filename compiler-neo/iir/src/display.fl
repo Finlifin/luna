@@ -5,8 +5,8 @@ use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 
 pub struct IirDisplay {
-    pub unit: *IirUnit<>,
-    pub pool: *SemanticPool<>,
+    pub unit: *IirUnit,
+    pub pool: *SemanticPool,
 }
 
 impl Display for IirDisplay {
@@ -17,7 +17,7 @@ impl Display for IirDisplay {
 }
 
 -- Structural hashes keep the output independent of worker-local pool lanes.
-pub fn dump_iir(unit: *IirUnit<>, pool: *SemanticPool<>) -> String<> {
+pub fn dump_iir(unit: *IirUnit, pool: *SemanticPool) -> String {
     let key = unit.physical_key.*;
     let attributes = unit.behavior.*;
     var out =
@@ -147,13 +147,29 @@ pub fn dump_iir(unit: *IirUnit<>, pool: *SemanticPool<>) -> String<> {
     out
 }
 
-pub fn dump_cgu_plan(plan: *CguPlan) -> String<> {
-    var out = String<>.from_str("(cgu-plan");
+pub fn dump_cgu_plan(plan: *CguPlan) -> String {
+    var out = String.from_str("(cgu-plan");
     for i in 0usize..plan.groups.len() {
         let group = plan.groups[i];
         let k = group.kind.*;
         std.fmt.format_into(out.ref, "\n  ({}", k'tag_name);
         k match {
+            .atomic_unit {
+                pkg,
+                module,
+                decl,
+                is_test,
+            } =>
+                std
+                    .fmt
+                    .format_into(
+                        out.ref,
+                        " {} {} {} {}",
+                        pkg.index(),
+                        module.index(),
+                        decl.raw_u32(),
+                        is_test,
+                    ),
             .library_module {
                 pkg,
                 module,

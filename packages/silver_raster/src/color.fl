@@ -98,7 +98,116 @@ impl OklchColor {
     }
 }
 
+-- Opaque local gradient. Colors are packed sRGB. The optional fifth
+-- control point lies at the midpoint of the bottom edge.
+pub struct MeshGradient {
+    pub top_left: u32,
+    pub top_right: u32,
+    pub bottom_left: u32,
+    pub bottom_right: u32,
+    pub glow: ?u32 = null,
+    pub grain: f32 = 0.0f32,
+
+    -- Peak white mix for sparse highlights and the inward edge falloff.
+    pub white_grain: f32 = 0.0f32,
+    pub halo: f32 = 0.0f32,
+
+    -- Noise cell side in pixels (1..8). Halo width is measured in
+    -- sixteenths of the default falloff distance (1..63). Tail is the
+    -- proportion of the broad component in steps of two percent (0..50).
+    pub grain_px: u8 = 1u8,
+    pub halo_width: u8 = 16u8,
+    pub halo_tail: u8 = 11u8,
+    pub halo_color: u32 = 0xFFFFFFu32,
+}
+
+derive Clone, Copy, Debug for MeshGradient;
+derive Eq.use(silver_layout.visual_eq) for MeshGradient;
+
+pure fn blend(a: LinearColor, b: LinearColor, t: f32) -> LinearColor {
+    LinearColor.new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1.0f32)
+}
+
+impl MeshGradient {
+    pub pure fn sample(self, u: f32, v: f32, x: f32, y: f32) -> LinearColor {
+        self.prepare().sample_edge(u, v, x, y, u.min(1.0f32 - u).min(v.min(1.0f32 - v)))
+    }
+
+    -- Resolve sRGB once per draw, outside the pixel loop.
+    pub pure fn prepare(self) -> PreparedMesh {
+        PreparedMesh {
+            top_left: LinearColor.from_hex(self.top_left, 1.0f32),
+            top_right: LinearColor.from_hex(self.top_right, 1.0f32),
+            bottom_left: LinearColor.from_hex(self.bottom_left, 1.0f32),
+            bottom_right: LinearColor.from_hex(self.bottom_right, 1.0f32),
+            glow: self.glow match {
+                rgb? => LinearColor.from_hex(rgb, 1.0f32),
+                null => null,
+            },
+            grain: f32_clamp(self.grain, 0.0f32, 1.0f32),
+            white_grain: f32_clamp(self.white_grain, 0.0f32, 1.0f32),
+            halo: f32_clamp(self.halo, 0.0f32, 1.0f32),
+            grain_px: self.grain_px.max(1u8).min(8u8).as(f32),
+            halo_scale: 1760.0f32 / self.halo_width.max(1u8).min(63u8).as(f32),
+            halo_tail: self.halo_tail.min(50u8).as(f32) * 0.02f32,
+            halo_color: LinearColor.from_hex(self.halo_color, 1.0f32),
+        }
+    }
+}
+
+pub struct PreparedMesh {
+    top_left: LinearColor,
+    top_right: LinearColor,
+    bottom_left: LinearColor,
+    bottom_right: LinearColor,
+    glow: ?LinearColor,
+    grain: f32,
+    white_grain: f32,
+    halo: f32,
+    grain_px: f32,
+    halo_scale: f32,
+    halo_tail: f32,
+    halo_color: LinearColor,
+}
+
+derive Clone, Copy for PreparedMesh;
+
+impl PreparedMesh {
+    -- Edge inset is the interior SDF distance divided by the shorter side.
+    -- Grain uses local pixel centers, so moving a panel preserves the pattern.
+    pub pure fn sample_edge(self, u: f32, v: f32, x: f32, y: f32, inset: f32) -> LinearColor {
+        let upper = blend(self.top_left, self.top_right, u);
+        let lower = blend(self.bottom_left, self.bottom_right, u);
+        var color = blend(upper, lower, v * v);
+        if self.glow is rgb? do {
+            let dx = (u - 0.5f32) * 2.0f32;
+            let k = (1.0f32 - dx * dx) * v * v * v;
+            color = blend(color, rgb, k * k);
+        }
+        if self.grain > 0.0f32 or self.white_grain > 0.0f32 {
+            let key =
+                (x.max(0.0f32) / self.grain_px)
+                    .as(u32)
+                    .wrapping_mul(0x9E3779B1u32)
+                    .wrapping_add((y.max(0.0f32) / self.grain_px).as(u32).wrapping_mul(0x85EBCA77u32));
+            let bits = builtin.math.bit_xor(key, key.wrapping_shr(16u32)).wrapping_mul(0xC2B2AE3Du32);
+            let n = bits.wrapping_shr(8u32).as(f32) / 16777216.0f32;
+            let t = (n - 0.5f32) * self.grain;
+            color = LinearColor.new(color.r + t * (color.r + 0.02f32), color.g + t * (color.g + 0.02f32), color.b + t * (color.b + 0.02f32), 1.0f32);
+            let n2 = n * n;
+            color = blend(color, LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32), n2 * n2 * n2 * self.white_grain);
+        }
+        if self.halo > 0.0f32 {
+            let d = inset.max(0.0f32) * self.halo_scale;
+            let light = (1.0f32 - self.halo_tail) / (1.0f32 + d * d) + self.halo_tail / (1.0f32 + 0.05f32 * d * d);
+            color = blend(color, self.halo_color, light * self.halo);
+        }
+        color
+    }
+}
+
 pub enum FillStyle {
+    mesh(MeshGradient),
     solid(LinearColor),
     linear_gradient(LinearColor, LinearColor, Vec2, Vec2),
     oklch_gradient(OklchColor, OklchColor, Vec2, Vec2),
@@ -109,6 +218,7 @@ derive Clone, Copy, Debug for FillStyle;
 impl FillStyle {
     pub pure fn sample(self, x: f32, y: f32) -> LinearColor {
         self match {
+            .mesh(m) => m.sample(f32_clamp(x, 0.0f32, 1.0f32), f32_clamp(y, 0.0f32, 1.0f32), x, y),
             .solid(c) => c,
             .linear_gradient(c0, c1, p0, p1) => {
                 let dx = p1.x - p0.x;

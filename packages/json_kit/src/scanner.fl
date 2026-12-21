@@ -296,7 +296,7 @@ unsafe fn scan_number_end_raw(base: *u8, start: usize, len: usize) -> !JsonErr u
 
 impl JsonScanner {
     pub fn new(input: str) -> &input Self {
-        JsonScanner { input: input, raw_bytes: null, base: input.ptr(), pos: 0, len: input.len() }
+        JsonScanner { input: input, raw_bytes: null, base: unsafe { input.ptr() }, pos: 0, len: input.len() }
     }
 
     pub fn from_bytes(bytes: *Slice<u8>) -> &(bytes, bytes.*) !JsonErr Self {
@@ -304,7 +304,7 @@ impl JsonScanner {
             s! => s,
             error _ => return error JsonErr.InvalidUtf8,
         }
-        JsonScanner { input: text, raw_bytes: bytes.*, base: bytes.ptr(), pos: 0, len: bytes.len() }
+        JsonScanner { input: text, raw_bytes: bytes.*, base: unsafe { bytes.ptr() }, pos: 0, len: bytes.len() }
     }
 
     pub spec fn source(*self) -> MemoryView {

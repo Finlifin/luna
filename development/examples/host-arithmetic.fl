@@ -1,6 +1,6 @@
 -- luna host-arithmetic.fl --build run --output /tmp/flurry-arithmetic
 -- /tmp/flurry-arithmetic prints (unsigned-integer 42).
-typealias UInt = .u32'builtin;
+typealias UInt = u32;
 
 fn quotient(numerator: UInt, denominator: UInt) -> result: UInt
 where

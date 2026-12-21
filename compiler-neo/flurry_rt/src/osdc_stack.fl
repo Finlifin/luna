@@ -1,0 +1,546 @@
+{-
+    `flurry_rt.osdc_stack` — Zero-libc Linux x86-64 guarded continuation stack pool
+    with a 16-slot lock-free cache and custom `StackPoolVtable` delegation.
+
+    Replaces `backend_llvm/src/rt_stack.fl`'s libc calls (`getpagesize`/`mmap`/
+    `mprotect`/`munmap`/`pthread_self`) with direct `std.platform.linux` syscalls.
+-}
+use abi_types.{
+    DEFAULT_STACK_BYTES,
+    FRAME_RESERVE,
+    RtErr,
+    STACK_MARGIN,
+    StackPoolVtable,
+    StackReceipt,
+    TaskContext,
+}
+use start_linux_x86_64.flurry_page_size;
+use std.os.linux;
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicUsize, Send, Sync}
+
+pub const CACHE_SLOTS: usize = 16usize;
+
+const ATOMIC_RELAXED: u8 = 0u8;
+const ATOMIC_ACQUIRE: u8 = 1u8;
+const ATOMIC_RELEASE: u8 = 2u8;
+
+static var global_stack_cache: Array<usize, 16usize> =
+    [
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+    ];
+
+{-
+    Zero-libc thread identity using Linux `SYS_gettid` (replacing `pthread_self`).
+-}
+pub fn flurry_current_thread_id() -> u64 {
+    let tid = linux.gettid();
+    if tid > 0i64 { tid.as(u64) } else { 1u64 }
+}
+
+{-
+    Swap the active stack pool pointer installed on `ctx`, returning the previous pointer.
+-}
+pub fn flurry_cont_swap_pool(ctx: *TaskContext, next_pool_addr: usize) -> usize {
+    let old = ctx.pool.*;
+    ctx.pool.* = next_pool_addr;
+    old
+}
+
+{-
+    Round `request` up to the host page size (defaulting `0` to `DEFAULT_STACK_BYTES`).
+-}
+pub pure fn round_stack_size(request: usize, page_size: usize) -> ?usize {
+    let ps = if page_size == 0usize { 4096usize } else { page_size }
+    let req = if request == 0usize { DEFAULT_STACK_BYTES } else { request }
+    return null while req > i64.MAX.as(usize);
+    let mask = builtin.math.wrapping_sub(0usize, ps);
+    let end? = req.checked_add(ps - 1usize) else { return null; }
+    let rounded = builtin.math.bit_and(end, mask);
+    return null while rounded == 0usize or rounded > i64.MAX.as(usize);
+    rounded
+}
+
+{-
+    Validate acquired stack bounds and custom pool receipt before computing in-frame addresses.
+    Mirrors `backend_llvm/src/rt_start.fl::check_capacity` verbatim.
+-}
+pub pure fn validate_stack_capacity(
+    base_addr: usize,
+    actual_len: usize,
+    requested_min: usize,
+    switch_frame_bytes: usize,
+    output_bytes: usize,
+    is_custom_pool: bool,
+    receipt: StackReceipt,
+) -> !RtErr usize {
+    return error RtErr.StackTooSmall while actual_len < requested_min;
+    let header_need? = switch_frame_bytes.checked_add(FRAME_RESERVE + STACK_MARGIN) else {
+        return error RtErr.StackTooSmall;
+    }
+    return error RtErr.StackTooSmall while actual_len < header_need;
+    return error RtErr.StackTooSmall while output_bytes > actual_len - header_need;
+    let high = builtin.math.wrapping_add(base_addr, actual_len);
+    return error RtErr.StackTooSmall while high < base_addr;
+    if is_custom_pool and receipt.top != high.as(u64) {
+        return error RtErr.InvalidStackReceipt;
+    }
+    high
+}
+
+{-
+    Instance-owned 16-slot lock-free stack cache for isolated pools and deterministic tests.
+-}
+pub struct LockFreeStackCache {
+    slots: Array<AtomicUsize, 16usize>,
+}
+
+unsafe impl Send for LockFreeStackCache {}
+
+unsafe impl Sync for LockFreeStackCache {}
+
+impl LockFreeStackCache {
+    pub fn new() -> Self {
+        Self { slots: Array<AtomicUsize, 16usize>.from_fn(|_i| AtomicUsize.new(0usize)) }
+    }
+
+    pub fn try_pop(*self) -> ?usize {
+        for i in 0usize..CACHE_SLOTS {
+            let slot = self.slots[i];
+            let prev = slot.swap(0usize, AtomicOrdering.acquire);
+            return prev while prev != 0usize;
+        }
+        null
+    }
+
+    pub fn try_push(*self, stack_addr: usize) -> bool {
+        return false while stack_addr == 0usize;
+        for i in 0usize..CACHE_SLOTS {
+            let slot = self.slots[i];
+            slot
+                .compare_exchange_weak(
+                    0usize,
+                    stack_addr,
+                    AtomicOrdering.release,
+                    AtomicOrdering.relaxed,
+                ) match {
+                _! => return true,
+                error _ => {},
+            }
+        }
+        false
+    }
+}
+
+fn global_cache_try_pop() -> ?usize {
+    for i in 0usize..CACHE_SLOTS {
+        let prev = unsafe { builtin.atomics.atomic_swap(global_stack_cache[i], 0usize, ATOMIC_ACQUIRE) }
+        return prev while prev != 0usize;
+    }
+    null
+}
+
+fn global_cache_try_push(stack_addr: usize) -> bool {
+    return false while stack_addr == 0usize;
+    for i in 0usize..CACHE_SLOTS {
+        var expected: usize = 0usize;
+        let ok = unsafe {
+            builtin
+                .atomics
+                .atomic_cmpxchg_weak(
+                    global_stack_cache[i],
+                    expected.ref,
+                    stack_addr,
+                    ATOMIC_RELEASE,
+                    ATOMIC_RELAXED,
+                )
+        }
+        return true while ok;
+    }
+    false
+}
+
+{-
+    Allocate a guarded OS continuation stack (`[low guard PROT_NONE | usable RW]`) using
+    direct Linux `SYS_mmap(RW)` + `SYS_mprotect(PROT_NONE)` (2 VMAs instead of 3, matching
+    x86-64 downward stack growth), recycling `DEFAULT_STACK_BYTES` stacks through the
+    16-slot lock-free cache.
+-}
+pub fn flurry_system_stack_acquire(request_bytes: usize, out_size: *usize) -> !RtErr usize {
+    let page_size = flurry_page_size();
+    let size? = round_stack_size(request_bytes, page_size) else { return error RtErr.StackTooSmall; }
+    out_size.* = size;
+
+    if size == DEFAULT_STACK_BYTES {
+        if global_cache_try_pop() is cached? do {
+            return cached;
+        }
+    }
+
+    let total_len? = size.checked_add(page_size) else { return error RtErr.StackAllocationFailed; }
+    let map_flags = builtin.math.bit_or(linux.MAP_PRIVATE, linux.MAP_ANONYMOUS);
+    let rw_prot = builtin.math.bit_or(linux.PROT_READ, linux.PROT_WRITE);
+    let base_res = unsafe { linux.mmap(0usize, total_len, rw_prot, map_flags, -1i32, 0i64) }
+    return error RtErr.StackAllocationFailed while linux.is_syscall_err(base_res) or base_res == 0i64;
+
+    let base_addr = base_res.as(usize);
+    let prot_res = unsafe { linux.mprotect(base_addr, page_size, linux.PROT_NONE) }
+    if linux.is_syscall_err(prot_res) {
+        let _ = unsafe { linux.munmap(base_addr, total_len) }
+        return error RtErr.StackAllocationFailed;
+    }
+    builtin.math.wrapping_add(base_addr, page_size)
+}
+
+{-
+    Return a system-allocated continuation stack to the 16-slot cache or `SYS_munmap` it
+    together with its single low guard page.
+-}
+pub unsafe fn flurry_system_stack_release(stack_lo: usize, size: usize) {
+    return while stack_lo == 0usize or size == 0usize;
+    if size == DEFAULT_STACK_BYTES and global_cache_try_push(stack_lo) {
+        return;
+    }
+    let page_size = flurry_page_size();
+    let base_addr = builtin.math.wrapping_sub(stack_lo, page_size);
+    let total_len = size + page_size;
+    let _ = linux.munmap(base_addr, total_len);
+}
+
+{-
+    Release all cached system stacks (useful for clean shutdown and leak-free tests).
+-}
+pub unsafe fn flurry_system_stack_drain_cache() -> usize {
+    var drained: usize = 0usize;
+    let page_size = flurry_page_size();
+    let total_len = DEFAULT_STACK_BYTES + page_size;
+    while global_cache_try_pop() is stack_lo? do {
+        let base_addr = builtin.math.wrapping_sub(stack_lo, page_size);
+        let _ = linux.munmap(base_addr, total_len);
+        drained += 1usize;
+    }
+    drained
+}
+
+pub const CERTIFIED_SLAB_BYTES: usize = 16_777_216usize; -- 16 MiB contiguous slab (1 VMA)
+
+pub const SLAB_POOL_OFF_SLOT_BYTES: usize = 0x00usize;
+pub const SLAB_POOL_OFF_SLAB_BYTES: usize = 0x08usize;
+pub const SLAB_POOL_OFF_SLOTS_PER_SLAB: usize = 0x10usize;
+pub const SLAB_POOL_OFF_SLAB_HEAD: usize = 0x18usize;
+pub const SLAB_POOL_OFF_SLAB_COUNT: usize = 0x20usize;
+pub const SLAB_POOL_OFF_FREE_HEAD: usize = 0x28usize;
+pub const SLAB_POOL_OFF_BUMP_PTR: usize = 0x30usize;
+pub const SLAB_POOL_OFF_BUMP_REMAINING: usize = 0x38usize;
+pub const SLAB_POOL_OFF_ACTIVE_COUNT: usize = 0x40usize;
+
+struct CertifiedSlabHeader {
+    prev_slab: usize,
+    slab_bytes: usize,
+}
+
+{-
+    Zero-guard O(1)-VMA slab stack pool for statically certified continuations
+    (`bounded_stack_bytes(fn) <= slot_bytes`).
+
+    Allocates contiguous 16 MiB slabs via direct Linux `SYS_mmap` with ZERO per-stack
+    `mprotect` calls (1 VMA per 16,383 x 1 KiB stacks -> <= 4 VMAs at 50k coroutines!).
+    Stores intrusive free-list pointers at the top of each slot so cold headroom stays
+    unfaulted at 0 RSS.
+-}
+pub struct CertifiedSlabPool {
+    slot_bytes: usize,
+    slab_bytes: usize,
+    slots_per_slab: usize,
+    slab_head: usize,
+    slab_count_val: usize,
+    free_head: usize,
+    bump_ptr: usize,
+    bump_remaining: usize,
+    active_count: usize,
+}
+
+impl CertifiedSlabPool {
+    pub unsafe fn new(slot_bytes: usize, .slab_bytes: usize = CERTIFIED_SLAB_BYTES) -> !RtErr Self {
+        return error RtErr.StackTooSmall while slot_bytes < 256usize or (slot_bytes % 16usize) != 0usize;
+        let ps = flurry_page_size();
+        let min_slab = slot_bytes + ps;
+        let raw_slab = if slab_bytes < min_slab { min_slab } else { slab_bytes }
+        let aligned_slab? = round_stack_size(raw_slab, ps) else {
+            return error RtErr.StackAllocationFailed;
+        }
+        let header_stride = if slot_bytes >= ps { slot_bytes } else { ps }
+        return error RtErr.StackTooSmall while aligned_slab <= header_stride;
+        let slots = (aligned_slab - header_stride) / slot_bytes;
+        return error RtErr.StackTooSmall while slots == 0usize;
+
+        var pool = Self {
+            slot_bytes: slot_bytes,
+            slab_bytes: aligned_slab,
+            slots_per_slab: slots,
+            slab_head: 0usize,
+            slab_count_val: 0usize,
+            free_head: 0usize,
+            bump_ptr: 0usize,
+            bump_remaining: 0usize,
+            active_count: 0usize,
+        }
+        pool.grow_slab()!;
+        pool
+    }
+
+    pub fn slab_count(*self) -> usize = self.slab_count_val.*;
+
+    pub fn active_slots(*self) -> usize = self.active_count.*;
+
+    pub fn slot_size_bytes(*self) -> usize = self.slot_bytes.*;
+
+    {-
+        Runtime field byte offsets verifying exact ABI alignment with
+        `flurry_certified_slab_acquire_x86_64_bytes` and `flurry_certified_slab_release_x86_64_bytes`.
+    -}
+    pub fn abi_field_offsets(*self) -> Array<usize, 9usize> {
+        let base = unsafe { builtin.mem.ptr_addr(self) }
+        let res =
+            [
+                unsafe { builtin.mem.ptr_addr(self.slot_bytes) } - base,
+                unsafe { builtin.mem.ptr_addr(self.slab_bytes) } - base,
+                unsafe { builtin.mem.ptr_addr(self.slots_per_slab) } - base,
+                unsafe { builtin.mem.ptr_addr(self.slab_head) } - base,
+                unsafe { builtin.mem.ptr_addr(self.slab_count_val) } - base,
+                unsafe { builtin.mem.ptr_addr(self.free_head) } - base,
+                unsafe { builtin.mem.ptr_addr(self.bump_ptr) } - base,
+                unsafe { builtin.mem.ptr_addr(self.bump_remaining) } - base,
+                unsafe { builtin.mem.ptr_addr(self.active_count) } - base,
+            ];
+        res
+    }
+
+    fn grow_slab(*self) -> !RtErr void {
+        let bytes = self.slab_bytes.*;
+        let map_flags = builtin.math.bit_or(linux.MAP_PRIVATE, linux.MAP_ANONYMOUS);
+        let rw_prot = builtin.math.bit_or(linux.PROT_READ, linux.PROT_WRITE);
+        let res = unsafe { linux.mmap(0usize, bytes, rw_prot, map_flags, -1i32, 0i64) }
+        return error RtErr.StackAllocationFailed while linux.is_syscall_err(res) or res == 0i64;
+        let base = res.as(usize);
+
+        let slot_sz = self.slot_bytes.*;
+        if slot_sz <= 4096usize and bytes >= 2_097_152usize {
+            let _ = unsafe { linux.madvise(base, bytes, linux.MADV_HUGEPAGE) }
+        } else if slot_sz > 4096usize {
+            let _ = unsafe { linux.madvise(base, bytes, linux.MADV_NOHUGEPAGE) }
+        }
+
+        let ps = flurry_page_size();
+        let header_stride = if slot_sz >= ps { slot_sz } else { ps }
+        unsafe {
+            builtin
+                .mem
+                .raw_write(base, CertifiedSlabHeader { prev_slab: self.slab_head.*, slab_bytes: bytes });
+        }
+        self.slab_head.* = base;
+        self.slab_count_val.* += 1usize;
+        self.bump_ptr.* = builtin.math.wrapping_add(base, header_stride);
+        self.bump_remaining.* = self.slots_per_slab.*;
+    }
+
+    pub fn acquire(*self, min_bytes: usize) -> !RtErr usize {
+        let slot_sz = self.slot_bytes.*;
+        return error RtErr.StackTooSmall while min_bytes > slot_sz;
+        let head = self.free_head.*;
+        if head != 0usize {
+            let link_addr = builtin.math.wrapping_add(head, slot_sz - 8usize);
+            let next = unsafe { builtin.mem.raw_read(usize, link_addr) }
+            self.free_head.* = next;
+            self.active_count.* += 1usize;
+            return head;
+        }
+        if self.bump_remaining.* == 0usize {
+            self.grow_slab()!;
+        }
+        let addr = self.bump_ptr.*;
+        self.bump_ptr.* = builtin.math.wrapping_add(addr, slot_sz);
+        self.bump_remaining.* -= 1usize;
+        self.active_count.* += 1usize;
+        addr
+    }
+
+    pub unsafe fn release(*self, slot_base: usize) {
+        return while slot_base == 0usize;
+        let link_addr = builtin.math.wrapping_add(slot_base, self.slot_bytes.* - 8usize);
+        builtin.mem.raw_write(link_addr, self.free_head.*);
+        self.free_head.* = slot_base;
+        if self.active_count.* > 0usize {
+            self.active_count.* -= 1usize;
+        }
+    }
+}
+
+impl Drop for CertifiedSlabPool {
+    fn drop(*self) {
+        var cur = self.slab_head.*;
+        self.slab_head.* = 0usize;
+        self.slab_count_val.* = 0usize;
+        self.free_head.* = 0usize;
+        self.bump_ptr.* = 0usize;
+        self.bump_remaining.* = 0usize;
+        while cur != 0usize {
+            let hdr = unsafe { builtin.mem.raw_read(CertifiedSlabHeader, cur) }
+            let next = hdr.prev_slab;
+            let _ = unsafe { linux.munmap(cur, hdr.slab_bytes) }
+            cur = next;
+        }
+    }
+}
+
+{-
+    Exact 67-byte x86-64 leaf machine code for
+    `flurry_certified_slab_acquire_fast(rdi=pool:*CertifiedSlabPool, rsi=min_bytes:usize) -> rax:usize`:
+    Zero-frame, zero-syscall, zero-TLS fast path matching `CertifiedSlabPool.acquire`:
+      - If `min_bytes > pool.slot_bytes`: returns `0` (slow/error path).
+      - If `pool.free_head != 0`: pops intrusive link at `[head + slot_bytes - 8]`, increments
+        `pool.active_count`, returns `head`.
+      - Else if `pool.bump_remaining != 0`: bumps `pool.bump_ptr += slot_bytes`, decrements
+        `pool.bump_remaining`, increments `pool.active_count`, returns old `bump_ptr`.
+      - Else returns `0` so caller invokes cold `grow_slab()` slow path.
+-}
+pub pure fn flurry_certified_slab_acquire_x86_64_bytes() -> Array<u8, 67usize> {
+    [
+        0x4Cu8,
+        0x8Bu8,
+        0x07u8, -- mov r8, [rdi+0x00]         ; slot_bytes
+        0x4Cu8,
+        0x39u8,
+        0xC6u8, -- cmp rsi, r8
+        0x77u8,
+        0x38u8, -- ja .slow_zero
+        0x48u8,
+        0x8Bu8,
+        0x47u8,
+        0x28u8, -- mov rax, [rdi+0x28]        ; free_head
+        0x48u8,
+        0x85u8,
+        0xC0u8, -- test rax, rax
+        0x74u8,
+        0x0Eu8, -- je .try_bump
+        0x4Eu8,
+        0x8Bu8,
+        0x4Cu8,
+        0x00u8,
+        0xF8u8, -- mov r9, [rax+r8-8]         ; next free slot
+        0x4Cu8,
+        0x89u8,
+        0x4Fu8,
+        0x28u8, -- mov [rdi+0x28], r9
+        0x48u8,
+        0xFFu8,
+        0x47u8,
+        0x40u8, -- inc qword ptr [rdi+0x40]   ; active_count++
+        0xC3u8, -- ret
+        -- .try_bump:
+        0x4Cu8,
+        0x8Bu8,
+        0x4Fu8,
+        0x38u8, -- mov r9, [rdi+0x38]         ; bump_remaining
+        0x4Du8,
+        0x85u8,
+        0xC9u8, -- test r9, r9
+        0x74u8,
+        0x18u8, -- je .slow_zero
+        0x48u8,
+        0x8Bu8,
+        0x47u8,
+        0x30u8, -- mov rax, [rdi+0x30]        ; bump_ptr
+        0x4Au8,
+        0x8Du8,
+        0x0Cu8,
+        0x00u8, -- lea rcx, [rax+r8]
+        0x48u8,
+        0x89u8,
+        0x4Fu8,
+        0x30u8, -- mov [rdi+0x30], rcx
+        0x49u8,
+        0xFFu8,
+        0xC9u8, -- dec r9
+        0x4Cu8,
+        0x89u8,
+        0x4Fu8,
+        0x38u8, -- mov [rdi+0x38], r9
+        0x48u8,
+        0xFFu8,
+        0x47u8,
+        0x40u8, -- inc qword ptr [rdi+0x40]
+        0xC3u8, -- ret
+        -- .slow_zero:
+        0x31u8,
+        0xC0u8, -- xor eax, eax
+        0xC3u8, -- ret
+    ]
+}
+
+{-
+    Exact 38-byte x86-64 leaf machine code for
+    `flurry_certified_slab_release_fast(rdi=pool:*CertifiedSlabPool, rsi=slot_base:usize)`:
+    Zero-frame, zero-syscall, zero-TLS fast path matching `CertifiedSlabPool.release`:
+      - If `slot_base == 0`: returns immediately.
+      - Stores `pool.free_head` at `[slot_base + slot_bytes - 8]`, sets `pool.free_head = slot_base`,
+        and saturating-decrements `pool.active_count`.
+-}
+pub pure fn flurry_certified_slab_release_x86_64_bytes() -> Array<u8, 38usize> {
+    [
+        0x48u8,
+        0x85u8,
+        0xF6u8, -- test rsi, rsi
+        0x74u8,
+        0x20u8, -- je .done
+        0x4Cu8,
+        0x8Bu8,
+        0x07u8, -- mov r8, [rdi+0x00]         ; slot_bytes
+        0x4Cu8,
+        0x8Bu8,
+        0x4Fu8,
+        0x28u8, -- mov r9, [rdi+0x28]         ; old free_head
+        0x4Eu8,
+        0x89u8,
+        0x4Cu8,
+        0x06u8,
+        0xF8u8, -- mov [rsi+r8-8], r9
+        0x48u8,
+        0x89u8,
+        0x77u8,
+        0x28u8, -- mov [rdi+0x28], rsi        ; free_head = slot_base
+        0x48u8,
+        0x8Bu8,
+        0x47u8,
+        0x40u8, -- mov rax, [rdi+0x40]        ; active_count
+        0x48u8,
+        0x85u8,
+        0xC0u8, -- test rax, rax
+        0x74u8,
+        0x07u8, -- je .done
+        0x48u8,
+        0xFFu8,
+        0xC8u8, -- dec rax
+        0x48u8,
+        0x89u8,
+        0x47u8,
+        0x40u8, -- mov [rdi+0x40], rax
+        -- .done:
+        0xC3u8, -- ret
+    ]
+}

@@ -29,7 +29,7 @@ use unit_elab.UnitElab;
 
 fn failed() -> HostObserveReply = .failed(luna_base.diag_codes.E2502);
 
-fn capture(diagnostics: *Vec<luna_base.CompilerDiag<>>, d: luna_base.CompilerDiag<>) {
+fn capture(diagnostics: *Vec<luna_base.CompilerDiag>, d: luna_base.CompilerDiag) {
     diagnostics.push(d);
 }
 
@@ -37,7 +37,7 @@ fn load_body(
     pt: *PerThread<fc>,
     id: DeclId,
     input: ?UnitInput,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     .instance: ?TermId = null,
 ) -> HostObserveReply where quote fc: *Fcu {
     let source_meta = fc.decls.source(id);
@@ -68,7 +68,7 @@ fn load_body(
     let source? = input else { return failed(); }
     let file? = source.for_decl(id) else { return failed(); }
     var code = luna_base.diag_codes.E2502;
-    var captured = Vec<luna_base.CompilerDiag<>>.new();
+    var captured = Vec<luna_base.CompilerDiag>.new();
 
     -- Keep private instantiations out of the declaration's published
     -- slot. Different argument lists may require different loop bodies.
@@ -109,7 +109,7 @@ fn load_body(
 -- receiver. The proof and its substitution belong to this invocation.
 fn project_method(
     pt: *PerThread<fc>,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     file: UnitInput,
     iface: DeclId,
     member: DeclId,
@@ -120,7 +120,7 @@ fn project_method(
     let parent? = contract.lexical_parent else { return failed(); }
     return failed() while file.relocate(parent) != iface or not contract.modifiers.is_comptime;
 
-    var scratch = luna_body_ir.BodyIrBuilder<>.new(member);
+    var scratch = luna_body_ir.BodyIrBuilder.new(member);
     let outcome =
         select_trait_impl(
             pt,
@@ -172,7 +172,7 @@ fn project_method(
 
 fn project_value(
     pt: *PerThread<fc>,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     input: ?UnitInput,
     projection: TermId,
 ) -> HostObserveReply where quote fc: *Fcu {
@@ -246,13 +246,13 @@ fn observe(
 where
     quote fc: *Fcu,
     quote pt: *PerThread<fc>,
-    quote unit: *UnitElab<>,
-    quote body: *BodyIr<>,
+    quote unit: *UnitElab,
+    quote body: *BodyIr,
 {
     req match {
         .read_text(id) => {
             let s? = fc.strings.get(id) else { return failed(); }
-            HostObserveReply.text(String<>.from_str(s))
+            HostObserveReply.text(String.from_str(s))
         },
 
         .intern_text(s) => {
@@ -398,7 +398,7 @@ struct Event {
 derive Clone, Copy for Event;
 
 fn side_effect(
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     events: *Vec<Event>,
     limit: u32,
     op: ComptimeSideEffect,
@@ -460,7 +460,7 @@ where
 
 fn execute(
     pt: *PerThread<fc>,
-    body: *BodyIr<>,
+    body: *BodyIr,
     args: Slice<TermId>,
     cap: *VmBudget,
     memo: ?*ComptimeMemo,
@@ -527,7 +527,7 @@ fn failure(err: ComptimeErr) -> str {
     }
 }
 
-fn initial_span(fc: *Fcu<>, id: DeclId) -> DiagSpan {
+fn initial_span(fc: *Fcu, id: DeclId) -> DiagSpan {
     if fc.decls.source(id) is src? do {
         return DiagSpan.new(src.file, src.byte_origin, 0u32);
     }
@@ -552,8 +552,8 @@ fn fold(
 where
     quote fc: *Fcu,
     quote pt: *PerThread<fc>,
-    quote unit: *UnitElab<>,
-    quote body: *BodyIr<>,
+    quote unit: *UnitElab,
+    quote body: *BodyIr,
 {
     let limit = budget.max_synth_defs.*;
     let scope = active_session(input, unit.trial_depth.* != 0u32);
@@ -585,8 +585,8 @@ fn run(
 where
     quote fc: *Fcu,
     quote pt: *PerThread<fc>,
-    quote unit: *UnitElab<>,
-    quote body: *BodyIr<>,
+    quote unit: *UnitElab,
+    quote body: *BodyIr,
     quote budget: *VmBudget,
 {
     var cap = budget.*;
@@ -610,7 +610,7 @@ where
 }
 
 test dependent_methods_require_real_evidence_for_the_current_field {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(

@@ -1,7 +1,7 @@
 # Issue 0266: `memory_effects` `LetPattern` Clones `otherwise_state` Before Evaluating Guard and Pattern Expressions, Dropping View Invalidations in `else`
 
 - **Severity**: Sev-0 (Missing `E7302` / `E7303` diagnostics inside `let pat if guard = expr else { ... }`, allowing dereference of invalidated enum payloads and freed `Vec` buffers at `-O0` and `-O2`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on `swarm/fix-verify` (`fcu_verify/src/memory_effects.rs`: join post-pattern/post-guard state into `otherwise_state` before evaluating `otherwise`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:3532-3627` (`ExprView::LetPattern` clones `otherwise_state` at line `3583` before `bind_pattern_deps` at line `3584` and `eval_expr(state, guard)` at line `3618`)
 

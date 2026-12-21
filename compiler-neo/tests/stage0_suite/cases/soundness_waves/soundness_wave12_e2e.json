@@ -1,0 +1,148 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave12_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave12_e2e::wave12_runtime_soundness_o0_and_o2::0160",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.mem.{AllocErr, Allocator, Box, Layout, RawBlock, DefaultAllocator};\nuse std.sync.{Mutex, MutexGuard};\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstatic DROPS: AtomicU64 = static_atomic_u64(0u64);\n\nstruct Tracked { id: i32 }\nimpl Drop for Tracked {\n    fn drop(*self) {\n        let _ = DROPS.fetch_add(1u64, AtomicOrdering.seq_cst);\n    }\n}\n\nstruct Pair { a: Tracked, b: Tracked }\n\nfn make_tracked_pair() -> Tuple<Tracked, Tracked> {\n    (Tracked { id: 1 }, Tracked { id: 2 })\n}\n\nfn make_opt_pair(some: bool) -> ?Tuple<Tracked, Tracked> {\n    if some { (Tracked { id: 10 }, Tracked { id: 20 }) } else { null }\n}\n\nstruct TrackAlloc { deallocs: i32 }\nunsafe impl Allocator for TrackAlloc {\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate(layout)\n    }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate_zeroed(layout)\n    }\n    unsafe fn deallocate(*self, block: RawBlock) {\n        self.deallocs.* = self.deallocs.* + 1;\n        DefaultAllocator.default.deallocate(block);\n    }\n    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.reallocate(block, new_layout)\n    }\n}\n\nfn make_box_pair() -> Tuple<Box<i32, .A = TrackAlloc, .allocator = a1>, Box<i32, .A = TrackAlloc, .allocator = a2>>\nwhere\n    quote a1: lift *TrackAlloc,\n    quote a2: lift *TrackAlloc,\n{\n    let b1 = Box<i32, .A = TrackAlloc, .allocator = a1>.new(10) match {\n        b! => b,\n        error _ => builtin.control.runtime_abort(),\n    };\n    let b2 = Box<i32, .A = TrackAlloc, .allocator = a2>.new(20) match {\n        b! => b,\n        error _ => builtin.control.runtime_abort(),\n    };\n    (b1, b2)\n}\n\nfn try_make_box_pair() -> !AllocErr Tuple<Box<i32, .A = TrackAlloc, .allocator = a1>, Box<i32, .A = TrackAlloc, .allocator = a2>>\nwhere\n    quote a1: lift *TrackAlloc,\n    quote a2: lift *TrackAlloc,\n{\n    let b1 = Box<i32, .A = TrackAlloc, .allocator = a1>.new(10)!;\n    let b2 = Box<i32, .A = TrackAlloc, .allocator = a2>.new(20)!;\n    (b1, b2)\n}\n\npub fn main() -> i32 {\n    -- Repro A (so0159f): `let (_, tag) = (m.lock(), 1);` must drop MutexGuard and unlock `m`!\n    var m = Mutex<i32>.new(42);\n    if true {\n        let (_, tag) = (m.lock(), 1);\n        if tag != 1 { return 1; }\n    }\n    let unlocked = m.try_lock() match {\n        g! => g.as_ptr().*,\n        error _ => return 2,\n    };\n    if unlocked != 42 { return 3; }\n\n    -- Repro B1 (so0159e): direct rvalue call `let (_, x2) = make_tracked_pair();`\n    if true {\n        let (_, x2) = make_tracked_pair();\n        if x2.id != 2 { return 4; }\n    }\n    if DROPS.load(AtomicOrdering.seq_cst) != 2u64 { return 5; }\n\n    -- Repro B2 (so0159g): tuple literal `let (_, x2) = (Tracked { 1 }, Tracked { 2 });`\n    if true {\n        let (_, x2) = (Tracked { id: 1 }, Tracked { id: 2 });\n        if x2.id != 2 { return 6; }\n    }\n    if DROPS.load(AtomicOrdering.seq_cst) != 4u64 { return 7; }\n\n    -- Repro B3 (so0159j): struct literal `let Pair { a: _, b } = Pair { ... };`\n    if true {\n        let Pair { a: _, b } = Pair { a: Tracked { id: 1 }, b: Tracked { id: 2 } };\n        if b.id != 2 { return 8; }\n    }\n    if DROPS.load(AtomicOrdering.seq_cst) != 6u64 { return 9; }\n\n    -- Extra B4: all-wildcard tuple `let (_, _) = (Tracked { 1 }, Tracked { 2 });`\n    if true {\n        let (_, _) = (Tracked { id: 1 }, Tracked { id: 2 });\n    }\n    if DROPS.load(AtomicOrdering.seq_cst) != 8u64 { return 10; }\n\n    -- Extra B5: refutable rvalue `let (_, x2)? = make_opt_pair(true) else { return 11; };`\n    if true {\n        let (_, x2)? = make_opt_pair(true) else { return 11; };\n        if x2.id != 20 { return 12; }\n    }\n    if DROPS.load(AtomicOrdering.seq_cst) != 10u64 { return 13; }\n\n    -- Control (so0159h): local variable `let pair = ...; let (_, x2) = pair;` -> exact 2 drops (no double-drop!)\n    if true {\n        let pair = (Tracked { id: 1 }, Tracked { id: 2 });\n        let (_, x2) = pair;\n        if x2.id != 2 { return 14; }\n    }\n    if DROPS.load(AtomicOrdering.seq_cst) != 12u64 { return 15; }\n\n    -- Repro C (so0159a/b/c): multi-allocator returned tuples with wildcard at pos 0 and pos 1\n    var a1 = TrackAlloc { deallocs: 0 };\n    var a2 = TrackAlloc { deallocs: 0 };\n    if true {\n        let (_, x2) = try_make_box_pair<a1.ref, a2.ref>() match {\n            p! => p,\n            error _ => return 16,\n        };\n        if x2.as_ptr().* != 20 { return 17; }\n    }\n    if a1.deallocs != 1 or a2.deallocs != 1 { return 18; }\n\n    if true {\n        let (x1, _) = try_make_box_pair<a1.ref, a2.ref>() match {\n            p! => p,\n            error _ => return 19,\n        };\n        if x1.as_ptr().* != 10 { return 20; }\n    }\n    if a1.deallocs != 2 or a2.deallocs != 2 { return 21; }\n\n    if true {\n        let (_, x2) = make_box_pair<a1.ref, a2.ref>();\n        if x2.as_ptr().* != 20 { return 22; }\n    }\n    if a1.deallocs != 3 or a2.deallocs != 3 { return 23; }\n\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0160: let pattern wildcard drops on non-Local rvalues."
+    },
+    {
+      "id": "soundness_wave12_e2e::wave12_runtime_soundness_o0_and_o2::0161_pos",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "trait PosOut {\n    verified fn get_pos(*self) -> result: i32 where ensures result > 0;\n}\n\nstruct ExactImpl {}\nimpl PosOut for ExactImpl {\n    verified fn get_pos(*self) -> result: i32 where ensures result > 0 { 10 }\n}\n\nstruct StrongImpl {}\nimpl PosOut for StrongImpl {\n    verified fn get_pos(*self) -> out: i32 where ensures out > 20 { 32 }\n}\n\npub verified fn main() -> i32 {\n    var e = ExactImpl {};\n    var s = StrongImpl {};\n    let d1: *dyn PosOut = e.ref.dyn(PosOut);\n    let d2: *dyn PosOut = s.ref.dyn(PosOut);\n    d1.get_pos() +% d2.get_pos()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0161: matching/renamed/strengthened trait impl ensures postconditions."
+    },
+    {
+      "id": "soundness_wave12_e2e::wave12_compile_time_rejections::0161_a_impl_omits_ensures",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait PosOut {\n    verified fn get_pos(*self) -> result: i32 where ensures result > 0;\n}\nstruct Bad {}\nimpl PosOut for Bad {\n    verified fn get_pos(*self) -> result: i32 { -5 }\n}\npub verified fn main() -> i32 {\n    var b = Bad {};\n    b.as(PosOut).get_pos()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202|E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0161: trait impl ensures rejection (0161_a_impl_omits_ensures)."
+    },
+    {
+      "id": "soundness_wave12_e2e::wave12_compile_time_rejections::0161_b_impl_weakens_ensures_ge0",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait PosOut {\n    verified fn get_pos(*self) -> result: i32 where ensures result > 0;\n}\nstruct Bad {}\nimpl PosOut for Bad {\n    verified fn get_pos(*self) -> result: i32 where ensures result >= 0 { 0 }\n}\npub verified fn main() -> i32 {\n    var b = Bad {};\n    let d: *dyn PosOut = b.ref.dyn(PosOut);\n    d.get_pos()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202|E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0161: trait impl ensures rejection (0161_b_impl_weakens_ensures_ge0)."
+    },
+    {
+      "id": "soundness_wave12_e2e::wave12_compile_time_rejections::0161_c_impl_violates_declared_ensures",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait PosOut {\n    verified fn get_pos(*self) -> result: i32 where ensures result > 0;\n}\nstruct Bad {}\nimpl PosOut for Bad {\n    verified fn get_pos(*self) -> result: i32 where ensures result > 0 { -5 }\n}\npub verified fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0161: trait impl ensures rejection (0161_c_impl_violates_declared_ensures)."
+    }
+  ]
+}

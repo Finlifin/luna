@@ -22,6 +22,10 @@ struct Entry {
 
 derive Clone, Copy for Entry;
 
+unsafe impl Send for Entry {}
+
+unsafe impl Sync for Entry {}
+
 impl AsCell for Entry {
     spec fn as_cell(self) -> verification.MemoryView =
         verification
@@ -2525,8 +2529,8 @@ fn heading(stage: str) -> str =
         _ => "General & Dependency Graph (E9xxx)",
     }
 
-fn normalized(text: str) -> String<> {
-    var result = String<>.new();
+fn normalized(text: str) -> String {
+    var result = String.new();
     for c in text.trim().chars() {
         result.push_char(c.to_ascii_lowercase());
     }
@@ -2566,7 +2570,7 @@ fn lookup(raw: str) -> ?Entry {
     fallback
 }
 
-fn optional(out: *String<>, value: str) {
+fn optional(out: *String, value: str) {
     if value.is_empty() {
         out.push_str("null");
     } else {
@@ -2574,7 +2578,7 @@ fn optional(out: *String<>, value: str) {
     }
 }
 
-fn json_entry(out: *String<>, entry: Entry, full: bool) {
+fn json_entry(out: *String, entry: Entry, full: bool) {
     out.push_char('{');
     if full {
         out.push_str("\"schema_version\":1,\"kind\":\"explain\",");
@@ -2619,7 +2623,7 @@ fn json_entry(out: *String<>, entry: Entry, full: bool) {
     out.push_char('}');
 }
 
-fn example(out: *String<>, title: str, text: str) {
+fn example(out: *String, title: str, text: str) {
     return while text.is_empty();
     std.fmt.format_into(out, "\n{} Flurry:\n", title);
     for line in text.split("\n") {
@@ -2627,7 +2631,7 @@ fn example(out: *String<>, title: str, text: str) {
     }
 }
 
-fn show(out: *String<>, e: Entry, format: OutputFormat) {
+fn show(out: *String, e: Entry, format: OutputFormat) {
     let code = e.code.format_code();
     let severity = if e.code.prefix == .warning_code { "warning" } else { "error" }
     format match {
@@ -2675,15 +2679,15 @@ fn show(out: *String<>, e: Entry, format: OutputFormat) {
     }
 }
 
-fn padded(out: *String<>, text: str, width: usize) {
+fn padded(out: *String, text: str, width: usize) {
     out.push_str(text);
     for i in text.len()..width {
         out.push_char(' ');
     }
 }
 
-fn render(req: SemanticRequest, format: OutputFormat) -> !DriverErr String<> {
-    var out = String<>.new();
+fn render(req: SemanticRequest, format: OutputFormat) -> !DriverErr String {
+    var out = String.new();
     if req.entry != "--list" {
         show(out.ref, lookup(req.entry).ok_or(DriverErr.InvalidRequest)!, format);
 
@@ -2692,7 +2696,7 @@ fn render(req: SemanticRequest, format: OutputFormat) -> !DriverErr String<> {
     let filter = normalized(req.filter);
     var shown = 0usize;
     var section: str = "";
-    var rows = String<>.new();
+    var rows = String.new();
 
     for i in 0usize..ENTRIES.len().as(usize) {
         let e = ENTRIES[i].*;

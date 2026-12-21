@@ -1,5 +1,6 @@
 # Issue 0005: `json_kit` 重构与 sysroot 完善暴露的编译器缺陷汇总
 
+- **Status**: Resolved — closed per triage #490 (completed/superseded legacy tracker; no open scope remains)
 - **日期**：2026-12-09（2026-12-10 在纯 FCU `872f0b3b` 基线复核并修复）
 - **基线提交**：`6a48cb33` → `872f0b3b` → `f9b1bb38`（`dev`）
 - **背景**：在重构 `packages/json_kit` 与完善 `builtin`/`std` 接口时，暴露出一组与语言正式设计不符的编译器缺陷。

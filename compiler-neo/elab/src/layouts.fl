@@ -13,7 +13,7 @@ use unit_elab.ElabErr;
 
 -- Compare frozen scalar identities. This gives signed, radix-prefixed,
 -- symbol and constant encodings the very same meaning as in a signature.
-fn explicit_encoding(fc: *Fcu<>, input: UnitInput, owner: DeclId, id: HirNodeId) -> ?TermId {
+fn explicit_encoding(fc: *Fcu, input: UnitInput, owner: DeclId, id: HirNodeId) -> ?TermId {
     let h = input.hir;
     return null while h.node(id)?.flags != 5u16;
     let child = h.child(id, 0usize)?;
@@ -53,7 +53,7 @@ fn fields(
     sites
 }
 
-fn unique(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr void {
+fn unique(fc: *Fcu, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr void {
     let item = input.owner(decl).unwrap();
     return while not (item.item_tag matches .enum_def or .struct_def or .union_def);
     let variants = item.item_tag == .enum_def;
@@ -94,7 +94,7 @@ fn unique(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr voi
             }
 
             let text = std.fmt.format("{} `{}`", reason, spelling);
-            var d = CompilerDiag<>.new(code, .error_sev, input.span(id), text.as_str());
+            var d = CompilerDiag.new(code, .error_sev, input.span(id), text.as_str());
             diagnostics.label(d.ref, input.span(previous), "first defined here");
             diagnostics
                 .help(
@@ -114,7 +114,7 @@ fn unique(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr voi
 }
 
 struct Chain {
-    fc: *Fcu<>,
+    fc: *Fcu,
     input: UnitInput,
     root: DeclId,
     edges: Vec<luna_fcu.LayoutEdge> = Vec<luna_fcu.LayoutEdge>.new(),
@@ -213,7 +213,7 @@ pub fn validate_layouts(
     }
 
     return while entries.is_empty();
-    var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = fc.target.*.pointer_bytes().as(u32));
+    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = fc.target.*.pointer_bytes().as(u32));
     for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
         let decl = DeclId.new(i.as(u32)).unwrap();
         let meta = fc.metadata(decl)! {
@@ -249,7 +249,7 @@ pub fn validate_layouts(
                 continue while not luna_pool.all_closed(fc.pool, [core].as_slice());
 
                 var d =
-                    CompilerDiag<>
+                    CompilerDiag
                         .new(diag_codes.E2101, .error_sev, direct, "invalid bit-packed struct layout");
                 let sites = fields(input, id)!;
 

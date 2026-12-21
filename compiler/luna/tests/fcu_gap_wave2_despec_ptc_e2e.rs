@@ -608,7 +608,7 @@ pub struct Vault {
     private secret: i32,
 }
 
-impl use @vault_ops.vault_methods;
+impl use vault_ops.vault_methods;
 
 impl Vault {
     pub fn make(label: i32, secret: i32) -> Vault {
@@ -625,7 +625,7 @@ impl Vault {
     fs::write(
         src_dir.join("vault").join("child").join("mod.fl"),
         r#"
-use @vault.Vault;
+use .Vault;
 
 -- Submodule of `vault` IS allowed to access `private` field `secret`!
 pub fn child_read_and_bump(v: *Vault) -> i32 {
@@ -640,7 +640,7 @@ pub fn child_read_and_bump(v: *Vault) -> i32 {
     fs::write(
         src_dir.join("vault_ops.fl"),
         r#"
-use @vault.Vault;
+use vault.Vault;
 
 impl:vault_methods Vault {
     pub fn label_plus_ten(*self) -> i32 {

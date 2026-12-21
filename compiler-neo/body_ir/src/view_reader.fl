@@ -35,29 +35,33 @@ struct Reader {
     plans: usize,
     witnesses: usize,
 
-    impl use @view_effects.compound;
-    impl use @view_values.values;
-    impl use @view_types_extra.forms;
+    impl use view_effects.compound;
+    impl use view_values.values;
+    impl use view_types_extra.forms;
 }
 
 derive Clone, Copy for Reader;
 
 impl Reader {
+    ^attrs.compilation.inline_always
     fn expr(*self, raw: u32) -> ?ExprId {
         return null while raw.as(usize) >= self.exprs.*;
         ExprId.new(raw)
     }
 
+    ^attrs.compilation.inline_always
     fn local(*self, raw: u32) -> ?LocalIdx {
         return null while raw.as(usize) >= self.locals.*;
         LocalIdx.new(raw)
     }
 
+    ^attrs.compilation.inline_always
     fn pat(*self, raw: u32) -> ?PatId {
         return null while raw.as(usize) >= self.patterns.*;
         PatId.new(raw)
     }
 
+    ^attrs.compilation.inline_always
     fn word(*self, offset: usize) -> ?u32 {
         let data = self.extra.*;
         let at = self.at.* + offset;
@@ -65,22 +69,26 @@ impl Reader {
         data[at].*
     }
 
+    ^attrs.compilation.inline_always
     fn count(*self, offset: usize) -> ?usize {
         let n = self.word(offset)?;
         n.as(usize)
     }
 
+    ^attrs.compilation.inline_always
     fn ty(*self, offset: usize) -> ?TypeRef {
         let core = TermId.from_raw(self.word(offset)?)?;
         let env = RuntimeEnvId.new(self.word(offset + 1usize)?)?;
         TypeRef.with_env(core, env)
     }
 
+    ^attrs.compilation.inline_always
     fn sub(*self) -> ?u8 {
         return null while self.x.* > 255u32;
         self.x.*.as(u8)
     }
 
+    ^attrs.compilation.inline_always
     fn span(*self, offset: usize, n: usize) -> ?ExtraSlice {
         let start = self.at.* + offset;
         return null while start > u32.MAX.as(usize)
@@ -89,14 +97,20 @@ impl Reader {
         ExtraSlice.new(start.as(u32), n.as(u32))
     }
 
+    ^attrs.compilation.inline_always
     fn series(*self, offset: usize, n: usize) -> ?ExtraSlice {
         let range = self.span(offset, n)?;
+        let data = self.extra.*;
+        let exprs = self.exprs.*;
+        let start = range.start_usize();
         for j in 0usize..n {
-            let _ = self.expr(self.word(offset + j)?)?;
+            let raw = data[start + j].*;
+            return null while raw == u32.MAX or raw.as(usize) >= exprs;
         }
         range
     }
 
+    ^attrs.compilation.inline_always
     fn constant(*self) -> ?ConstantExpr {
         let x = self.x.*;
         let y = self.y.*;
@@ -121,8 +135,10 @@ impl Reader {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn local_read(*self) -> ?LocalIdx = self.local(self.x.*);
 
+    ^attrs.compilation.inline_always
     fn local_write(*self) -> ?LocalWriteExpr {
         let x = self.x.*;
         let y = self.y.*;
@@ -153,12 +169,14 @@ impl Reader {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn capture(*self) -> ?CaptureExpr {
         let key = CaptureIdx.new(self.x.*)?;
         return .load(key) while (self.op.* matches .capture_read);
         .store { capture: key, value: self.expr(self.y.*)? }
     }
 
+    ^attrs.compilation.inline_always
     fn control_flow(*self) -> ?ControlExpr {
         let x = self.x.*;
         let y = self.y.*;
@@ -208,7 +226,9 @@ impl Reader {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn take_view(*self) -> ?ExprId = self.expr(self.x.*);
 
+    ^attrs.compilation.inline_always
     fn residual(*self) -> ?ExprId = self.expr(self.x.*);
 }

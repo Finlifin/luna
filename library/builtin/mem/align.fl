@@ -5,6 +5,7 @@ use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.resources.{Clone, Copy}
+use verification.read;
 
 {-
     Validated power-of-two memory alignment (`bytes >= 1`).
@@ -48,6 +49,10 @@ impl Clone for Align {
 impl Copy for Align {}
 
 impl Eq for Align {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        read(self) and read(other)
+    }
+
     fn eq(*self, other: *Self) -> bool {
         self.bytes.* == other.bytes.*
     }

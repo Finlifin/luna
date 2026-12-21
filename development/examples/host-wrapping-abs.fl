@@ -1,21 +1,8 @@
--- python3 -B development/host_examples.py wrapping-abs --compare-optimization
 -- LLVM abs is requested with INT_MIN poison disabled.
 -- The runner supplies --fuel 10000000 for the shared resource/contract pipeline.
-trait Duplicate {}
+typealias Int = i32;
 
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-typealias Int = .i32'builtin;
-
-impl Duplicate for Int {}
-
-typealias Wide = .i128'builtin;
-
-impl Duplicate for Wide {}
+typealias Wide = i128;
 
 fn magnitude(value: Int) -> result: Int
 where
@@ -38,7 +25,7 @@ fn run() -> bool {
         and result == 42
         and magnitude(0) == 0
         and magnitude(42) == 42
-        and math.wrapping_abs<.isize'builtin>(-42) == 42
+        and math.wrapping_abs<isize>(-42) == 42
         and magnitude(-2147483648) == -2147483648
         and math.wrapping_abs<Wide>(-170141183460469231731687303715884105728) == -170141183460469231731687303715884105728
 }

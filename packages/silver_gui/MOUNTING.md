@@ -113,3 +113,14 @@ slots.elem_ptr(0usize).set_text(app, String.from_str("完成"))!;
 模型在 `receive` 内调用 `view.input(input)`，返回 true 时调用 `scope.refresh()`。
 在 `sample_inputs` 内调用 `view.tick(dt)`，仅在结果为 true 时刷新，返回
 `view.needs_frame()` 使动画在淡出后停止。布局变化时用 `view.resize(size, content_height)` 更新范围。
+
+## 键盘与语义
+
+在运行前调用 `session.enable_navigation()` 接管 Tab、Shift+Tab 和聚焦按钮的激活键。
+保留自定义键盘协议的应用可继续直接处理按键。挂载节点按当前树序遍历，跳过不可见和禁用子树。
+用 `Interaction { scope: true }` 限定已进入的焦点范围，用 `focusable: false` 排除纯事件容器。
+应用通过 `WidgetEvent.focus_changed` 更新受控字段。`app.semantics()` 按树序返回当前可见节点的快照。
+
+`UiNode.action` 绑定可共享的动作 ID、选中状态、启用状态和快捷键。
+快捷键依次匹配焦点路径上的捕获、目标、冒泡处理器，再检查作用域内的窗口快捷键。
+第一个匹配的动作消费按键。普通字符保留给输入框。右键通过 `context_menu(tag, point)` 传递逻辑位置。

@@ -1252,7 +1252,8 @@ fn unify_frozen(
                 context: c2,
                 result: r2,
             },
-        ) if c1.len() == c2.len()
+        ) if pool.is_code_expr_unsafe(tr1.core) == pool.is_code_expr_unsafe(tr2.core)
+            && c1.len() == c2.len()
             && c1.iter().zip(c2.iter()).all(|((n1, _), (n2, _))| n1 == n2) =>
         {
             let mut res = Ok(());

@@ -22,9 +22,9 @@ pub enum TryLockErr {
 
 derive Clone, Copy, Eq, Debug for TryLockErr;
 
-impl Send for TryLockErr {}
+unsafe impl Send for TryLockErr {}
 
-impl Sync for TryLockErr {}
+unsafe impl Sync for TryLockErr {}
 
 -- ── Mutex & MutexGuard ───────────────────────────────────────────────────────
 
@@ -102,7 +102,7 @@ where
         self.data
     }
 
-    pub fn get_mut(*self) -> &self.data *T {
+    pub unsafe fn get_mut(*self) -> &self.data *T {
         self.data
     }
 
@@ -148,9 +148,9 @@ where
     }
 }
 
-impl Send for Mutex<T> where T :- Send {}
+unsafe impl Send for Mutex<T> where T :- Send {}
 
-impl Sync for Mutex<T> where T :- Send {}
+unsafe impl Sync for Mutex<T> where T :- Send {}
 
 -- ── RwLock & Guards ──────────────────────────────────────────────────────────
 
@@ -273,7 +273,7 @@ where
         self.data
     }
 
-    pub fn get_mut(*self) -> &self.data *T {
+    pub unsafe fn get_mut(*self) -> &self.data *T {
         self.data
     }
 }
@@ -283,9 +283,31 @@ where
     T: Type,
     requires T :- Send + Sync,
 {
-    pub fn as_ptr(*self) -> &self *T {
+    pub unsafe fn as_ptr(*self) -> &self *T {
         let lock_ptr = self.lock.*;
         lock_ptr.data
+    }
+}
+
+impl RwLockReadGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync + Copy,
+{
+    pub fn get(*self) -> T {
+        let lock_ptr = self.lock.*;
+        lock_ptr.data.*
+    }
+}
+
+impl RwLockReadGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync + Clone,
+{
+    pub fn clone_value(*self) -> T {
+        let lock_ptr = self.lock.*;
+        T.as(Clone).clone(lock_ptr.data)
     }
 }
 
@@ -337,9 +359,9 @@ where
     }
 }
 
-impl Send for RwLock<T> where T :- Send + Sync {}
+unsafe impl Send for RwLock<T> where T :- Send + Sync {}
 
-impl Sync for RwLock<T> where T :- Send + Sync {}
+unsafe impl Sync for RwLock<T> where T :- Send + Sync {}
 
 -- ── Condvar & WaitTimeoutResult ──────────────────────────────────────────────
 pub struct WaitTimeoutResult {
@@ -366,9 +388,9 @@ impl Debug for WaitTimeoutResult {
     }
 }
 
-impl Send for WaitTimeoutResult {}
+unsafe impl Send for WaitTimeoutResult {}
 
-impl Sync for WaitTimeoutResult {}
+unsafe impl Sync for WaitTimeoutResult {}
 
 pub struct Condvar {
     seq: AtomicU32,
@@ -449,9 +471,9 @@ impl Default for Condvar {
     }
 }
 
-impl Send for Condvar {}
+unsafe impl Send for Condvar {}
 
-impl Sync for Condvar {}
+unsafe impl Sync for Condvar {}
 
 -- ── OnceLock & LazyLock ──────────────────────────────────────────────────────
 pub struct OnceInitErr where T: Type {
@@ -474,9 +496,9 @@ impl Debug for OnceInitErr<T> where T: Type {
     }
 }
 
-impl Send for OnceInitErr<T> where T :- Send {}
+unsafe impl Send for OnceInitErr<T> where T :- Send {}
 
-impl Sync for OnceInitErr<T> where T :- Sync {}
+unsafe impl Sync for OnceInitErr<T> where T :- Sync {}
 
 {-
     Thread-safe one-time cell `OnceLock<T>`.
@@ -539,7 +561,16 @@ impl OnceLock<T> where T: Type {
         }
     }
 
-    pub fn take(*self) -> ?T
+    pub fn into_inner(self) -> ?T {
+        var this = self;
+        if this.state.load(AtomicOrdering.acquire) != 2 {
+            return null;
+        }
+        this.state.store(0, AtomicOrdering.release);
+        unsafe { this.value.assume_init_read() }
+    }
+
+    pub unsafe fn take(*self) -> ?T
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.value) and kill(.heap) and system(),
     {
@@ -548,7 +579,7 @@ impl OnceLock<T> where T: Type {
         }
         self.state.compare_exchange(2, 1, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
             _! => {
-                let taken = unsafe { self.value.assume_init_read() }
+                let taken = self.value.assume_init_read();
                 self.finish_init(0);
                 taken
             },
@@ -556,7 +587,7 @@ impl OnceLock<T> where T: Type {
         }
     }
 
-    pub fn with_ref(*self, f: %c fn(*T) -> R) -> &self.value ?R
+    pub unsafe fn with_ref(*self, f: %c fn(*T) -> R) -> &self.value ?R
     where
         R: Type,
         c: Type.vars.Closure,
@@ -569,14 +600,14 @@ impl OnceLock<T> where T: Type {
         }
     }
 
-    pub fn get(*self) -> &self.value ?*T {
+    pub unsafe fn get(*self) -> &self.value ?*T {
         if self.state.load(AtomicOrdering.acquire) != 2 {
             return null;
         }
-        unsafe { self.value.as_ptr() }
+        self.value.as_ptr()
     }
 
-    pub fn get_or_init(*self, f: %c fn() -> T) -> &self.value *T where c: Type.vars.Closure {
+    pub unsafe fn get_or_init(*self, f: %c fn() -> T) -> &self.value *T where c: Type.vars.Closure {
         self.get() match {
             p? => return p,
             null => {},
@@ -584,11 +615,9 @@ impl OnceLock<T> where T: Type {
         self.state.compare_exchange(0, 1, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
             _! => {
                 let v = f();
-                unsafe {
-                    let _ = self.value.write(v);
-                }
+                let _ = self.value.write(v);
                 self.finish_init(2);
-                unsafe { self.value.as_ptr() }
+                self.value.as_ptr()
             },
             error _ => {
                 self.wait_initializing();
@@ -600,7 +629,7 @@ impl OnceLock<T> where T: Type {
         }
     }
 
-    pub fn get_or_try_init(*self, f: %c fn() -> !E T) -> &self.value !E *T where E: Type, c: Type.vars.Closure {
+    pub unsafe fn get_or_try_init(*self, f: %c fn() -> !E T) -> &self.value !E *T where E: Type, c: Type.vars.Closure {
         self.get() match {
             p? => return p,
             null => {},
@@ -609,11 +638,9 @@ impl OnceLock<T> where T: Type {
             _! => {
                 f() match {
                     v! => {
-                        unsafe {
-                            let _ = self.value.write(v);
-                        }
+                        let _ = self.value.write(v);
                         self.finish_init(2);
-                        unsafe { self.value.as_ptr() }
+                        self.value.as_ptr()
                     },
                     error err => {
                         self.finish_init(0);
@@ -629,6 +656,36 @@ impl OnceLock<T> where T: Type {
                 }
             },
         }
+    }
+}
+
+impl OnceLock<T> where T :- Copy {
+    pub fn get_copy(*self) -> ?T {
+        unsafe {
+            self.get() match {
+                p? => p.*,
+                null => null,
+            }
+        }
+    }
+
+    pub fn get_or_init_copy(*self, f: %c fn() -> T) -> T where c: Type.vars.Closure {
+        unsafe { self.get_or_init(f).* }
+    }
+}
+
+impl OnceLock<T> where T :- Clone {
+    pub fn clone_value(*self) -> ?T {
+        unsafe {
+            self.get() match {
+                p? => T.as(Clone).clone(p),
+                null => null,
+            }
+        }
+    }
+
+    pub fn get_or_init_clone(*self, f: %c fn() -> T) -> T where c: Type.vars.Closure {
+        unsafe { T.as(Clone).clone(self.get_or_init(f)) }
     }
 }
 
@@ -649,9 +706,9 @@ impl Default for OnceLock<T> where T: Type {
     }
 }
 
-impl Send for OnceLock<T> where T :- Send {}
+unsafe impl Send for OnceLock<T> where T :- Send {}
 
-impl Sync for OnceLock<T> where T :- Send + Sync {}
+unsafe impl Sync for OnceLock<T> where T :- Send + Sync {}
 
 pub struct LazyLock where T: Type, c: Type.vars.Closure {
     once: OnceLock<T>,
@@ -668,14 +725,14 @@ impl LazyLock<T, c> where T: Type, c: Type.vars.Closure {
         self.once.is_initialized()
     }
 
-    pub fn force(*self) -> &self.once *T {
+    pub unsafe fn force(*self) -> &self.once *T {
         self.once.get() match {
             p? => return p,
             null => {},
         }
         self.init_taken.compare_exchange(false, true, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
             _! => {
-                let cb = unsafe { self.init.assume_init_read() }
+                let cb = self.init.assume_init_read();
                 let val = cb();
                 let _ = self.once.set(val) match {
                     _! => {},
@@ -692,7 +749,7 @@ impl LazyLock<T, c> where T: Type, c: Type.vars.Closure {
         }
     }
 
-    pub fn with_ref(*self, f: %u fn(*T) -> R) -> &self.once R
+    pub unsafe fn with_ref(*self, f: %u fn(*T) -> R) -> &self.once R
     where
         R: Type,
         u: Type.vars.Closure,
@@ -702,8 +759,20 @@ impl LazyLock<T, c> where T: Type, c: Type.vars.Closure {
         f(self.force())
     }
 
-    pub fn get(*self) -> &self.once ?*T {
+    pub unsafe fn get(*self) -> &self.once ?*T {
         self.once.get()
+    }
+}
+
+impl LazyLock<T, c> where T :- Copy, c: Type.vars.Closure {
+    pub fn force_copy(*self) -> T {
+        unsafe { self.force().* }
+    }
+}
+
+impl LazyLock<T, c> where T :- Clone, c: Type.vars.Closure {
+    pub fn force_clone(*self) -> T {
+        unsafe { T.as(Clone).clone(self.force()) }
     }
 }
 
@@ -717,14 +786,14 @@ impl Drop for LazyLock<T, c> where T: Type, c: Type.vars.Closure {
     }
 }
 
-impl Send for LazyLock<T, c>
+unsafe impl Send for LazyLock<T, c>
 where
     T :- Send,
     c: Type.vars.Closure,
     requires (%c fn() -> T) :- Send,
 {}
 
-impl Sync for LazyLock<T, c>
+unsafe impl Sync for LazyLock<T, c>
 where
     T :- Send + Sync,
     c: Type.vars.Closure,
@@ -756,45 +825,53 @@ impl Debug for BarrierWaitResult {
     }
 }
 
-impl Send for BarrierWaitResult {}
+unsafe impl Send for BarrierWaitResult {}
 
-impl Sync for BarrierWaitResult {}
+unsafe impl Sync for BarrierWaitResult {}
+
+struct BarrierState {
+    count: usize,
+    generation_id: usize,
+}
+
+unsafe impl Send for BarrierState {}
 
 pub struct Barrier {
+    lock: Mutex<BarrierState>,
+    cvar: Condvar,
     num_threads: usize,
-    count: AtomicUsize,
-    generation: AtomicU32,
 }
 
 impl Barrier {
     pub fn new(n: usize) -> Self {
-        Barrier { num_threads: if n == 0 { 1 } else { n }, count: AtomicUsize.new(0), generation: AtomicU32.new(0) }
+        Barrier {
+            lock: Mutex<BarrierState>.new(BarrierState { count: 0usize, generation_id: 0usize }),
+            cvar: Condvar.new(),
+            num_threads: if n == 0usize { 1usize } else { n },
+        }
     }
 
     pub fn wait(*self) -> BarrierWaitResult {
-        let gen = self.generation.load(AtomicOrdering.acquire);
-        let prev = self.count.fetch_add(1, AtomicOrdering.acq_rel);
-        let arrived = builtin.mem.checked_add_usize(prev, 1) match {
-            v? => v,
-            null => self.num_threads.*,
-        }
-        if arrived >= self.num_threads.* {
-            self.count.store(0, AtomicOrdering.release);
-            let _ = self.generation.fetch_add(1, AtomicOrdering.release);
-            futex_wake_all(self.generation);
-            BarrierWaitResult.new(true)
-        } else {
-            while self.generation.load(AtomicOrdering.acquire) == gen {
-                futex_wait(self.generation, gen);
+        var guard = self.lock.lock();
+        let local_gen = guard.as_ptr().generation_id.*;
+        guard.as_ptr().count.* += 1usize;
+        if guard.as_ptr().count.* < self.num_threads.* {
+            while local_gen == guard.as_ptr().generation_id.* {
+                guard = self.cvar.wait(guard);
             }
             BarrierWaitResult.new(false)
+        } else {
+            guard.as_ptr().count.* = 0usize;
+            guard.as_ptr().generation_id.* = guard.as_ptr().generation_id.*.wrapping_add(1usize);
+            self.cvar.notify_all();
+            BarrierWaitResult.new(true)
         }
     }
 }
 
-impl Send for Barrier {}
+unsafe impl Send for Barrier {}
 
-impl Sync for Barrier {}
+unsafe impl Sync for Barrier {}
 
 -- ── Semaphore & SemaphorePermit ──────────────────────────────────────────────
 pub struct Semaphore {
@@ -884,6 +961,6 @@ impl Drop for SemaphorePermit {
     }
 }
 
-impl Send for Semaphore {}
+unsafe impl Send for Semaphore {}
 
-impl Sync for Semaphore {}
+unsafe impl Sync for Semaphore {}

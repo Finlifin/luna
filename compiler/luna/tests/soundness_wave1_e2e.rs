@@ -150,7 +150,7 @@ impl Worker for PureWorker {
     }
 }
 
-fn call_dyn(w: dyn Worker, v: i32) -> #get_bias i32 {
+fn call_dyn(w: *dyn Worker, v: i32) -> #get_bias i32 {
     w.work(v)#
 }
 
@@ -222,7 +222,7 @@ impl Worker for Doubler {
     }
 }
 
-fn call_dyn(w: dyn Worker, v: i32) -> #add_bias i32 {
+fn call_dyn(w: *dyn Worker, v: i32) -> #add_bias i32 {
     w.work(v)#
 }
 
@@ -291,13 +291,13 @@ where quote cal: lift *Cal
     }
 }
 
-fn call_ctx_dp(w: %c dyn CtxWorker, v: i32) -> #dp_bias i32
+fn call_ctx_dp(w: %c *dyn CtxWorker, v: i32) -> #dp_bias i32
 where c: Type.vars.Closure
 {
     w.run_dp(v)#
 }
 
-fn call_ctx_osdc(w: %c dyn CtxWorker, v: i32) -> #osdc_bias i32
+fn call_ctx_osdc(w: %c *dyn CtxWorker, v: i32) -> #osdc_bias i32
 where c: Type.vars.Closure
 {
     w.run_osdc(v)#
@@ -356,23 +356,12 @@ impl Ping for Tracked {
     fn id(*self) -> i32 = self.id.*;
 }
 
-fn take_dyn(p: dyn Ping) -> i32 {
+fn take_dyn(p: *dyn Ping) -> i32 {
     p.id()
 }
 
 pub fn main() -> i32 {
-    -- Case 1: owned `t.dyn(Ping)` passed to callee must drop exactly once.
-    var c1 = Counter { drops: 0i32 };
-    var v1: i32 = 0i32;
-    do {
-        let t = Tracked { c: c1.ref, id: 7i32 };
-        v1 = take_dyn(t.dyn(Ping));
-    };
-    if v1 != 7i32 or c1.drops != 1i32 {
-        return 10i32 + c1.drops;
-    }
-
-    -- Case 2: borrowed `t.ref.dyn(Ping)` must NOT be dropped by `take_dyn`
+    -- Case 1: borrowed `t.ref.dyn(Ping)` must NOT be dropped by `take_dyn`
     -- (0 drops inside callee, 1 drop at caller scope exit).
     var c2 = Counter { drops: 0i32 };
     var mid_drops: i32 = -1i32;
@@ -388,49 +377,29 @@ pub fn main() -> i32 {
         return 30i32 + c2.drops;
     }
 
-    -- Case 3: mixed borrowed + owned for the SAME concrete type in the same function
-    -- (verifies `owns_payload` separates the two vtables).
-    var c3 = Counter { drops: 0i32 };
-    var c3_after_borrow: i32 = -1i32;
-    do {
-        let a = Tracked { c: c3.ref, id: 1i32 };
-        let b = Tracked { c: c3.ref, id: 2i32 };
-        let _ = take_dyn(a.ref.dyn(Ping));
-        c3_after_borrow = c3.drops;
-        let _ = take_dyn(b.dyn(Ping));
-        if c3.drops != 1i32 {
-            return 40i32 + c3.drops;
-        }
-    };
-    if c3_after_borrow != 0i32 or c3.drops != 2i32 {
-        return 50i32 + c3.drops;
-    }
-
-    -- Case 4: local `let d = t.dyn(Ping)` supports repeated `*self` calls and drops once.
+    -- Case 2: local `let d: *dyn Ping = t.ref.dyn(Ping)` supports repeated `*self` calls
+    -- and drops the underlying owner exactly once at scope exit.
     var c4 = Counter { drops: 0i32 };
     var v4: i32 = 0i32;
     do {
         let t = Tracked { c: c4.ref, id: 11i32 };
-        let d = t.dyn(Ping);
+        let d: *dyn Ping = t.ref.dyn(Ping);
         v4 = d.id() + d.id();
     };
     if v4 != 22i32 or c4.drops != 1i32 {
         return 60i32 + c4.drops;
     }
 
-    -- Case 5: rvalue temporary `t.dyn(Ping).id()` drops once; `t.ref.dyn(Ping).id()` drops 0 in call.
+    -- Case 3: rvalue temporary `t.ref.dyn(Ping).id()` drops 0 in call, 1 at scope exit.
     var c5 = Counter { drops: 0i32 };
     var c5_mid: i32 = -1i32;
     var x5: i32 = 0i32;
-    var y5: i32 = 0i32;
     do {
         let a = Tracked { c: c5.ref, id: 3i32 };
-        let b = Tracked { c: c5.ref, id: 4i32 };
         x5 = a.ref.dyn(Ping).id();
         c5_mid = c5.drops;
-        y5 = b.dyn(Ping).id();
     };
-    if x5 != 3i32 or y5 != 4i32 or c5_mid != 0i32 or c5.drops != 2i32 {
+    if x5 != 3i32 or c5_mid != 0i32 or c5.drops != 1i32 {
         return 80i32 + c5.drops;
     }
 
@@ -441,9 +410,22 @@ pub fn main() -> i32 {
         let code = build_and_run_exit_code("0061_dyn_drop", src, opt);
         assert_eq!(
             code, 0,
-            "0061 owned vs borrowed dyn Trait drop failed at {opt:?}"
+            "0061 borrowed *dyn Trait drop failed at {opt:?}"
         );
     }
+
+    // Owned `t.dyn(Ping)` is rejected with E2268 under DR-0005 (*dyn Trait).
+    let owned_repro = r#"
+trait Ping { fn id(*self) -> i32; }
+struct S { x: i32 }
+impl Ping for S { fn id(*self) -> i32 = self.x.*; }
+pub fn main() -> i32 {
+    let s = S { x: 1i32 };
+    let d = s.dyn(Ping);
+    d.id()
+}
+"#;
+    assert_check_rejects("0061_owned_dyn_reject", owned_repro);
 }
 
 #[test]

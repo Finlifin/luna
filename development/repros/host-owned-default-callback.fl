@@ -1,22 +1,12 @@
 -- Must reject: defaults cannot implicitly consume an external non-Copy binding.
 -- See docs/resource-management/runtime-purity.md.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
 struct State {
     bit: bool,
     live: bool,
     done: *bool,
 }
 
-impl Retire for State {
+impl Drop for State {
     fn drop(*self) {
         assumes self.live.*;
         assumes self.bit.*;

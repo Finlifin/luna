@@ -28,6 +28,11 @@ closure_type -> %expr expr
 
 同一声明中两个依赖参数是否相等，按其 identity 契约判断；两个对象内容相同不够。对象移动、赋值和失效由资源契约约束，类型比较不能擅自用地址或当前内容代替。
 
+对于携带 `quote .allocator: lift *A` 的运行时依赖分配器范式（DR-0012）：
+- **信任边界（A1）**：`std.mem.Allocator` 为 `pub unsafe trait`，`RawBlock.from_raw_parts` 为 `unsafe fn`；实现者须在 `unsafe impl Allocator` 处承担返回内存块有效、独占、已对齐且满足布局大小的安全不变量。
+- **批量复位边界（B1）**：依赖 `quote .allocator` 的容器在其堆资源上隐式依赖分配器的状态视图；长期语义下，`ArenaAllocator`、`PoolAllocator`、`ScratchAllocator`、`FixedBufferAllocator`、`CursorAllocator` 的 `reset`/`reset_retain`/`rewind` 通过 HO-DOSL `outcomes kill(self.alloc_state_view())` 静态拒绝活跃容器存活期间的复位（在该 HO-DOSL 契约接线完成前，这些批量复位方法保持 `unsafe fn` 门禁）。
+- **泄漏指针可达性（C1）**：`Box.leak(self) -> &alloc *T` 与 `Box.into_raw(self) -> &alloc *T` 必须将返回指针绑定到 `&alloc`：当 `alloc` 为 `DefaultAllocator.default` 时指针归属全局不可销毁区域且可写，允许自由跨作用域逃逸；当 `alloc` 为局部竞技场/栈分配器时，逃逸出 `alloc` 生命周期以 `E7306` 拒绝。
+
 运行时 `quote` 实参必须来自稳定路径。不可变的 `let`、固定的全局来源、不可变的依赖形参以及能证明稳定的字段或解引用投影可以提供身份。可改绑的 `var p` 不能直接用作 `Ticket<p>` 的依赖。需要切换环境时，先写 `let snap = p;`，再构造 `Ticket<snap>`。之后重新赋值给 `p` 不改变已有值的方法或清理环境。
 
 对存储位置取址与读取可变绑定有不同的身份。`var owner` 的 `owner.ref` 在存储位置有效期间指向同一对象，允许修改该对象的内容。`p.ref.*` 仍然读取 `p` 的当前值，不能用它规避稳定性检查。

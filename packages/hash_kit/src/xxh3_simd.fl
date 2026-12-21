@@ -1,0 +1,148 @@
+{-
+    `hash_kit.xxh3_simd` — Spec-exact 4-way `Simd<u64, 4>` (AVX2 256-bit YMM) stripe
+    accumulation and scrambling kernels for `XXH3-128`.
+
+    - `accumulate_512_avx2`: processes all 8 `u64` accumulator lanes in 2x `u64x4`
+      (`vpxor`, `vpshufd $0x4E` via constant `interleave_{lo,hi}`, `vpmuludq`, `vpaddq`).
+    - `xxh3_128_long_avx2_accs`: keeps both 256-bit accumulator halves live in YMM
+      registers across the entire `> 240B` block/stripe loop (zero per-stripe memory spills).
+    - Dispatched at compile time under `inline if std.simd.has_avx2()` with 100% scalar
+      fallback on non-AVX2 targets.
+-}
+use std.prelude.*;
+use std.simd.u64x4;
+
+const XXH_PRIME32_1: u64 = 0x9E3779B1u64;
+const XXH_PRIME32_2: u64 = 0x85EBCA77u64;
+const XXH_PRIME32_3: u64 = 0xC2B2AE3Du64;
+const XXH_PRIME64_1: u64 = 0x9E3779B185EBCA87u64;
+const XXH_PRIME64_2: u64 = 0xC2B2AE3D27D4EB4Fu64;
+const XXH_PRIME64_3: u64 = 0x165667B19E3779F9u64;
+const XXH_PRIME64_4: u64 = 0x85EBCA77C2B2AE63u64;
+const XXH_PRIME64_5: u64 = 0x27D4EB2F165667C5u64;
+
+const XXH3_STRIPE_LEN: usize = 64usize;
+const XXH3_STRIPES_PER_BLOCK: usize = 16usize;
+const XXH3_BLOCK_LEN: usize = 1024usize;
+const XXH3_SECRET_DEFAULT_SIZE: usize = 192usize;
+const XXH3_SECRET_LASTACC_START: usize = 7usize;
+
+{-
+    Adjacent 64-bit lane pair swap `[d0, d1, d2, d3] -> [d1, d0, d3, d2]`.
+    Constant shuffles fold in LLVM InstCombine to a single `shufflevector <1, 0, 3, 2>`
+    (`vpshufd $0x4E`), consuming zero extra shuffle-mask registers.
+-}
+^attrs.compilation.inline_always
+pure fn swap_u64_pairs_4(d: u64x4) -> u64x4 {
+    let a = d.interleave_lo(d);
+    let b = d.interleave_hi(d);
+    a.interleave_hi(b).interleave_lo(a.interleave_lo(b))
+}
+
+^attrs.compilation.inline_always
+pure fn accumulate_half_4(acc: u64x4, data: u64x4, key: u64x4, mask32: u64x4) -> u64x4 {
+    let data_key = data.bit_xor(key);
+    let data_key_lo = data_key.bit_and(mask32);
+    let data_key_hi = data_key.shr_scalar(32u64);
+    let prod = data_key_lo.mul(data_key_hi);
+    acc.add(swap_u64_pairs_4(data)).add(prod)
+}
+
+^attrs.compilation.inline_always
+pure fn scramble_half_4(acc: u64x4, key: u64x4, prime32_1: u64x4) -> u64x4 {
+    acc.bit_xor(acc.shr_scalar(47u64)).bit_xor(key).mul(prime32_1)
+}
+
+{-
+    Single-stripe 512-bit SIMD accumulator step for streaming `Xxh3_128`.
+-}
+^attrs.compilation.inline_always
+pub unsafe fn accumulate_512_avx2(acc: *Array<u64, 8>, stripe: *u8, sec: *u8)
+where
+    outcomes modify(acc) and read(stripe, sec, .heap, .external) and write(.heap) and system(),
+{
+    let acc_addr = builtin.mem.ptr_addr(acc);
+    let stripe_addr = stripe.addr();
+    let sec_addr = sec.addr();
+    let mask32 = u64x4.splat(0xFFFF_FFFFu64);
+
+    let a0 = u64x4.load_unaligned_addr(acc_addr);
+    let d0 = u64x4.load_unaligned_addr(stripe_addr);
+    let k0 = u64x4.load_unaligned_addr(sec_addr);
+    accumulate_half_4(a0, d0, k0, mask32).store_unaligned_addr(acc_addr);
+
+    let a1 = u64x4.load_unaligned_addr(acc_addr + 32usize);
+    let d1 = u64x4.load_unaligned_addr(stripe_addr + 32usize);
+    let k1 = u64x4.load_unaligned_addr(sec_addr + 32usize);
+    accumulate_half_4(a1, d1, k1, mask32).store_unaligned_addr(acc_addr + 32usize);
+}
+
+{-
+    512-bit SIMD accumulator scramble step for streaming `Xxh3_128`.
+-}
+^attrs.compilation.inline_always
+pub unsafe fn scramble_acc_avx2(acc: *Array<u64, 8>, sec: *u8)
+where
+    outcomes modify(acc) and read(sec, .heap, .external) and write(.heap) and system(),
+{
+    let acc_addr = builtin.mem.ptr_addr(acc);
+    let sec_addr = sec.addr();
+    let p32 = u64x4.splat(XXH_PRIME32_1);
+
+    let a0 = u64x4.load_unaligned_addr(acc_addr);
+    let k0 = u64x4.load_unaligned_addr(sec_addr);
+    scramble_half_4(a0, k0, p32).store_unaligned_addr(acc_addr);
+
+    let a1 = u64x4.load_unaligned_addr(acc_addr + 32usize);
+    let k1 = u64x4.load_unaligned_addr(sec_addr + 32usize);
+    scramble_half_4(a1, k1, p32).store_unaligned_addr(acc_addr + 32usize);
+}
+
+{-
+    Full `> 240B` one-shot SIMD accumulation keeping both 256-bit accumulator halves
+    in YMM registers across all blocks and stripes (stores `acc` once at exit).
+-}
+pub unsafe fn xxh3_128_long_avx2_accs(ptr: *u8, len: usize, sec: *u8) -> Array<u64, 8>
+where
+    outcomes read(ptr, sec, .heap, .external) and write(.heap) and system(),
+{
+    let base_addr = ptr.addr();
+    let sec_addr = sec.addr();
+    let mask32 = u64x4.splat(0xFFFF_FFFFu64);
+    let p32 = u64x4.splat(XXH_PRIME32_1);
+    let scramble_sec_addr = sec_addr + (XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN);
+
+    var acc0 = u64x4.from_array([XXH_PRIME32_3, XXH_PRIME64_1, XXH_PRIME64_2, XXH_PRIME64_3]);
+    var acc1 = u64x4.from_array([XXH_PRIME64_4, XXH_PRIME32_2, XXH_PRIME64_5, XXH_PRIME32_1]);
+
+    let nb_blocks = (len - 1usize) / XXH3_BLOCK_LEN;
+    for b in 0usize..nb_blocks {
+        let block_addr = base_addr + b * XXH3_BLOCK_LEN;
+        for s in 0usize..XXH3_STRIPES_PER_BLOCK {
+            let st_addr = block_addr + s * XXH3_STRIPE_LEN;
+            let k_addr = sec_addr + s * 8usize;
+            acc0 = accumulate_half_4(acc0, u64x4.load_unaligned_addr(st_addr), u64x4.load_unaligned_addr(k_addr), mask32);
+            acc1 = accumulate_half_4(acc1, u64x4.load_unaligned_addr(st_addr + 32usize), u64x4.load_unaligned_addr(k_addr + 32usize), mask32);
+        }
+        acc0 = scramble_half_4(acc0, u64x4.load_unaligned_addr(scramble_sec_addr), p32);
+        acc1 = scramble_half_4(acc1, u64x4.load_unaligned_addr(scramble_sec_addr + 32usize), p32);
+    }
+
+    let tail_base = nb_blocks * XXH3_BLOCK_LEN;
+    let nb_stripes = (len - 1usize - tail_base) / XXH3_STRIPE_LEN;
+    for s in 0usize..nb_stripes {
+        let st_addr = base_addr + tail_base + s * XXH3_STRIPE_LEN;
+        let k_addr = sec_addr + s * 8usize;
+        acc0 = accumulate_half_4(acc0, u64x4.load_unaligned_addr(st_addr), u64x4.load_unaligned_addr(k_addr), mask32);
+        acc1 = accumulate_half_4(acc1, u64x4.load_unaligned_addr(st_addr + 32usize), u64x4.load_unaligned_addr(k_addr + 32usize), mask32);
+    }
+
+    let last_addr = base_addr + (len - XXH3_STRIPE_LEN);
+    let last_k_addr = sec_addr + (XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START);
+    acc0 = accumulate_half_4(acc0, u64x4.load_unaligned_addr(last_addr), u64x4.load_unaligned_addr(last_k_addr), mask32);
+    acc1 = accumulate_half_4(acc1, u64x4.load_unaligned_addr(last_addr + 32usize), u64x4.load_unaligned_addr(last_k_addr + 32usize), mask32);
+
+    let lo = acc0.to_array();
+    let hi = acc1.to_array();
+    [lo[0].*, lo[1].*, lo[2].*, lo[3].*, hi[0].*, hi[1].*, hi[2].*, hi[3].*]
+}

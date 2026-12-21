@@ -1,7 +1,7 @@
 # Issue 0270: `elaborate_inline_for_expr` Fallback in Concrete Runtime Functions Emits Oversized Store into Element Alloca (Stack Buffer Overflow `SIGSEGV`, Type Confusion, and `Drop` Leaks)
 
 - **Severity**: Sev-0 (6-line 100%-safe stack buffer overflow `SIGSEGV` at `-O0`, silent wrong value / `Vec` raw heap pointer reinterpretation at `-O2`, and `Drop` leaks)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:26262-26310` (`elaborate_inline_for_expr` "open/parametric fallback" executes on concrete runtime iterables and emits `emit_let_pattern(el_pat /* elem_ty */, iter_e /* iter_ty */)`!)
 

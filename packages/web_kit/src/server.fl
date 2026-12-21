@@ -226,8 +226,8 @@ fn str_eq_ascii_ci(a: str, b: str) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let pa = a.ptr();
-    let pb = b.ptr();
+    let pa = unsafe { a.ptr() };
+    let pb = unsafe { b.ptr() };
     var i: usize = 0usize;
     while i < a.len() {
         var ca = unsafe { pa.read_padding(i, u8) }
@@ -253,7 +253,7 @@ fn shift_vec_left(buf: *Vec<u8>, consumed: usize) {
         return;
     }
     let rem = total - consumed;
-    let base = buf.as_ptr();
+    let base = unsafe { buf.as_ptr() };
     unsafe {
         builtin.mem.copy(base.padding_add(consumed), base, rem);
     }
@@ -273,7 +273,7 @@ pub fn serve_http1_connection(
     stream: *AsyncTcpStream,
     router: *RadixRouter,
     dispatch: %c fn(*RequestCtx, *ResponseWriter) -> #AsyncRuntimeOps bool,
-) -> #AsyncRuntimeOps u64 where c: Type.vars.Closure {
+) -> #AsyncRuntimeOps u64 where c: Type.vars.Closure, requires repeatable(dispatch) {
     var rx_buf = Vec<u8>.try_with_capacity(4096usize) match {
         v! => v,
         error _ => return 0u64,
@@ -288,7 +288,7 @@ pub fn serve_http1_connection(
         var parsed_done = false;
         var keep_running = true;
         if rx_buf.len() > 0usize {
-            let raw_ptr = rx_buf.as_ptr();
+            let raw_ptr = unsafe { rx_buf.as_ptr() };
             let raw_nn = unsafe { NonNull<u8>.new(raw_ptr) }
             let raw_len = rx_buf.len();
             let raw_s = unsafe { str_from_ptr(raw_nn, raw_len) }
@@ -366,7 +366,7 @@ pub fn serve_http1_connection(
                     shift_vec_left(rx_buf.ref, consumed);
 
                     -- O(1) scratchpad rewind: 0 system malloc/free across warm Keep-Alive requests!
-                    scratch.reset();
+                    unsafe { scratch.reset(); }
                 },
             }
         }

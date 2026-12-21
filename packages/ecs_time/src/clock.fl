@@ -22,7 +22,7 @@ impl FixedClock {
     pub fn pending_ns(*self) -> u64 = self.pending.*;
 
     -- Retain both fractional time and any whole steps beyond the frame budget.
-    pub fn advance(*self, elapsed_ns: u64, budget: u64, step: %c fn(u64)) -> !ClockErr u64 where c: Type.vars.Closure {
+    pub fn advance(*self, elapsed_ns: u64, budget: u64, step: %c fn(u64)) -> !ClockErr u64 where c: Type.vars.Closure, requires repeatable(step) {
         let total? = self.pending.*.checked_add(elapsed_ns) else { return error ClockErr.Overflow; }
         let due = total / self.period.*;
         let count = if due < budget { due } else { budget }

@@ -69,7 +69,7 @@ impl RawBlock {
     }
 }
 
-pub trait Allocator {
+pub unsafe trait Allocator {
     spec fn alloc_state_view(*self) -> MemoryView {
         self
     }
@@ -200,7 +200,7 @@ unsafe fn fallback_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr 
     new_block
 }
 
-impl Allocator for SystemAllocator {
+unsafe impl Allocator for SystemAllocator {
     spec fn alloc_state_view(*self) -> MemoryView {
         empty_view()
     }

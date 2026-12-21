@@ -41,7 +41,7 @@ where
     var out = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(len.saturating_add(16usize))!;
     return out while len == 0usize;
 
-    let in_ptr = input.ref.as_ptr();
+    let in_ptr = unsafe { input.ref.as_ptr() };
     var table = new_match_table<.A = A, .allocator = allocator>()!;
 
     var pos: usize = 0usize;
@@ -127,7 +127,7 @@ where
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
     return out while in_len == 0usize;
 
-    let in_ptr = input.ref.as_ptr();
+    let in_ptr = unsafe { input.ref.as_ptr() };
     var ip: usize = 0usize;
 
     while ip < in_len {

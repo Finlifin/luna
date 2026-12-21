@@ -194,7 +194,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     }
 }
 
-impl TypeIdWorld for PoolTypeIdWorld<> {
+impl TypeIdWorld for PoolTypeIdWorld {
     fn abi_type_id(*self, ty: TypeRef) -> !TypeIdErr Digest128
     where
         outcomes

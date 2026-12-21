@@ -205,7 +205,7 @@ impl TomlView {
     pub fn resolve_path_bytes(self, path: Slice<u8>) -> ?TomlNodeId {
         let total = path.len();
         return self.root while total == 0usize;
-        let base = path.ref.as_ptr();
+        let base = unsafe { path.ref.as_ptr() };
         var current = self.root;
         var pos = 0usize;
         while pos <= total {

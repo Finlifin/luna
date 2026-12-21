@@ -17,6 +17,8 @@ derive Clone, Copy, Eq, Debug for LayoutErr;
 pub enum LayoutMode {
     flex,
     grid,
+    stack,
+    flow,
 }
 
 derive Clone, Copy, Eq, Debug for LayoutMode;
@@ -55,6 +57,7 @@ pub enum AlignItems {
     center,
     end,
     stretch,
+    baseline,
 }
 
 derive Clone, Copy, Eq, Debug for AlignItems;
@@ -73,6 +76,9 @@ derive Clone, Copy, Eq, Debug for JustifyContent;
 pub struct LayoutStyle {
     pub mode: LayoutMode,
     pub direction: FlexDirection,
+
+    -- Distance from the top edge. Non-text nodes default to their bottom.
+    pub baseline: ?f32 = null,
     pub align_items: AlignItems,
     pub justify_content: JustifyContent,
     pub width: Dimension,

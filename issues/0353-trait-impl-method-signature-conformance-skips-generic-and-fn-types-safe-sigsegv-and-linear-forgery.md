@@ -1,7 +1,7 @@
 # Issue 0353: Trait-Impl Method Signature Conformance Skips Generic & Non-Concrete Types — 100%-Safe Arbitrary Control-Flow Hijack (`SIGSEGV`), `.text` Memory Read, `Linear` Forgery, and LLVM Verifier ICE
 
 - **Severity**: **Sev-0** (100%-safe arbitrary type transmutation across `dyn Trait` vtables: jump-to-data `SIGSEGV`, `.text` opcode disclosure, `Linear` forgery, and LLVM IR verification ICEs)
-- **Status**: `Open` on `luna-s1-astra4` (`dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `a68d3be2`. Originally: `Open` on `luna-s1-astra4` (`dev@f9e2bf73`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/pipeline.rs:1183-1228` (`is_strictly_concrete_for_conformance` returns `false` for `Bound`/`Rigid`/`Function`/`Closure`/`TraitObject`/`Record`/`NormalForm`)
   - `compiler/fcu_elab/src/pipeline.rs:2006-2046` (parameter & return type conformance gated behind `is_strictly_concrete_for_conformance(exp) && is_strictly_concrete_for_conformance(got)`)

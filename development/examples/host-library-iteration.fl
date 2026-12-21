@@ -3,10 +3,9 @@
     and the consumer's handler expands together with the producer and adapters.
     This collector needs no allocator and defines its own result representation.
 -}
-use iteration.{FromIterator, Iterator}
 
 struct Count {
-    value: .u32'builtin,
+    value: u32,
 }
 
 impl FromIterator<bool> for Count {
@@ -32,7 +31,7 @@ impl FromIterator<bool> for Count {
 }
 
 fn run() -> bool {
-    var inspected: .u32'builtin = 0;
+    var inspected: u32 = 0;
     let observed = inspected.ref;
     let missing: ?bool = null;
     let first: ?bool = false;
@@ -152,8 +151,8 @@ test limited_prefix {
 }
 
 test skipped_prefix {
-    var calls: .u32'builtin = 0;
-    var outputs: .u32'builtin = 0;
+    var calls: u32 = 0;
+    var outputs: u32 = 0;
     let counter = calls.ref;
     let output = outputs.ref;
     let first: ?bool = true;
@@ -183,7 +182,7 @@ test skipped_prefix {
 }
 
 test counted_prefix {
-    var calls: .u32'builtin = 0;
+    var calls: u32 = 0;
     let counter = calls.ref;
     let first: ?bool = false;
     let second: ?bool = true;

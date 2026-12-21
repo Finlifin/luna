@@ -8,13 +8,12 @@ use std.os.unix;
     plus zero-copy `writev` / `readv` descriptor helpers.
 -}
 pub struct IoSlice {
-    iov_base: usize,
-    iov_len: usize,
+    buf: Slice<u8>,
 }
 
 impl AsCell for IoSlice {
     spec fn as_cell(self) -> MemoryView {
-        ptr_from_addr<u8>(self.iov_base)'refcell(0usize..self.iov_len)
+        self.buf
     }
 }
 
@@ -24,7 +23,7 @@ impl Clone for IoSlice {
     }
 
     fn clone(*self) -> Self {
-        IoSlice { iov_base: self.iov_base.*, iov_len: self.iov_len.* }
+        IoSlice { buf: self.buf.* }
     }
 }
 
@@ -32,54 +31,73 @@ impl Copy for IoSlice {}
 
 impl Eq for IoSlice {
     fn eq(*self, other: *Self) -> bool {
-        self.iov_base.* == other.iov_base.* and self.iov_len.* == other.iov_len.*
+        self.buf.as_addr() == other.buf.as_addr() and self.buf.len() == other.buf.len()
     }
 }
 
 impl IoSlice {
-    pub pure unsafe fn from_raw_parts(addr: usize, len: usize) -> Self {
-        IoSlice { iov_base: addr, iov_len: len }
+    pub unsafe fn from_raw_parts(addr: usize, len: usize) -> Self
+    where
+        outcomes system(),
+    {
+        IoSlice { buf: Slice<u8>.from_raw_parts(addr, len) }
     }
 
-    pub fn from_slice(slice: Slice<u8>) -> &slice Self {
-        IoSlice { iov_base: slice.as_addr(), iov_len: slice.len() }
+    pub fn from_slice(slice: Slice<u8>) -> &slice Self
+    where
+        outcomes empty_effect(),
+    {
+        IoSlice { buf: slice }
     }
 
-    pub fn from_str(text: str) -> &text Self {
-        let len_u64 = builtin.compiler.str_byte_length(text);
-        let len = builtin.compiler.try_u64_to_usize(len_u64) match {
-            v? => v,
-            null => 0,
-        }
+    pub fn from_str(text: str) -> &text Self
+    where
+        outcomes system(),
+    {
+        let len = text.len();
         if len == 0 {
-            return IoSlice { iov_base: 0, iov_len: 0 }
+            return IoSlice { buf: Slice<u8>.empty() }
         }
-        var local = text;
-        let addr = unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local.ref)) }
-        IoSlice { iov_base: addr, iov_len: len }
+        let addr = unsafe { builtin.mem.ptr_addr(text.ptr()) }
+        IoSlice { buf: unsafe { Slice<u8>.from_raw_parts(addr, len) } }
     }
 
-    pub pure fn as_addr(self) -> usize {
-        self.iov_base
+    pub fn as_slice(self) -> &self Slice<u8>
+    where
+        outcomes empty_effect(),
+    {
+        self.buf
     }
 
-    pub pure fn len(self) -> usize {
-        self.iov_len
+    pub fn as_addr(self) -> usize
+    where
+        outcomes system(),
+    {
+        self.buf.as_addr()
     }
 
-    pub pure fn is_empty(self) -> bool {
-        self.iov_len == 0
+    pub fn len(self) -> usize
+    where
+        outcomes empty_effect(),
+    {
+        self.buf.len()
+    }
+
+    pub fn is_empty(self) -> bool
+    where
+        outcomes system(),
+    {
+        self.buf.is_empty()
     }
 }
 
 pub struct IoSliceMut {
-    iov_base: usize,
-    iov_len: usize,
+    buf: Slice<u8>,
 }
 
 impl AsCell for IoSliceMut {
     spec fn as_cell(self) -> MemoryView {
-        ptr_from_addr<u8>(self.iov_base)'refcell(0usize..self.iov_len)
+        self.buf
     }
 }
 
@@ -89,7 +107,7 @@ impl Clone for IoSliceMut {
     }
 
     fn clone(*self) -> Self {
-        IoSliceMut { iov_base: self.iov_base.*, iov_len: self.iov_len.* }
+        IoSliceMut { buf: self.buf.* }
     }
 }
 
@@ -97,29 +115,51 @@ impl Copy for IoSliceMut {}
 
 impl Eq for IoSliceMut {
     fn eq(*self, other: *Self) -> bool {
-        self.iov_base.* == other.iov_base.* and self.iov_len.* == other.iov_len.*
+        self.buf.as_addr() == other.buf.as_addr() and self.buf.len() == other.buf.len()
     }
 }
 
 impl IoSliceMut {
-    pub pure unsafe fn from_raw_parts(addr: usize, len: usize) -> Self {
-        IoSliceMut { iov_base: addr, iov_len: len }
+    pub unsafe fn from_raw_parts(addr: usize, len: usize) -> Self
+    where
+        outcomes system(),
+    {
+        IoSliceMut { buf: Slice<u8>.from_raw_parts(addr, len) }
     }
 
-    pub fn from_slice(slice: Slice<u8>) -> &slice Self {
-        IoSliceMut { iov_base: slice.as_addr(), iov_len: slice.len() }
+    pub fn from_slice(slice: Slice<u8>) -> &slice Self
+    where
+        outcomes empty_effect(),
+    {
+        IoSliceMut { buf: slice }
     }
 
-    pub pure fn as_addr(self) -> usize {
-        self.iov_base
+    pub fn as_slice(self) -> &self Slice<u8>
+    where
+        outcomes empty_effect(),
+    {
+        self.buf
     }
 
-    pub pure fn len(self) -> usize {
-        self.iov_len
+    pub fn as_addr(self) -> usize
+    where
+        outcomes system(),
+    {
+        self.buf.as_addr()
     }
 
-    pub pure fn is_empty(self) -> bool {
-        self.iov_len == 0
+    pub fn len(self) -> usize
+    where
+        outcomes empty_effect(),
+    {
+        self.buf.len()
+    }
+
+    pub fn is_empty(self) -> bool
+    where
+        outcomes system(),
+    {
+        self.buf.is_empty()
     }
 }
 
@@ -174,7 +214,9 @@ pub unsafe fn write_all_vectored_fd(fd: i32, bufs: Slice<IoSlice>) -> !IoErr voi
             }
             let off: usize = if scan == idx { seg_off } else { 0 }
             if off < item.len() {
-                let adj = IoSlice { iov_base: builtin.math.wrapping_add(item.as_addr(), off), iov_len: item.len() - off }
+                let adj = IoSlice {
+                    buf: Slice<u8>.from_raw_parts(builtin.math.wrapping_add(item.as_addr(), off), item.len() - off),
+                };
                 builtin.mem.raw_write(builtin.math.wrapping_add(local_base, batch * Type.size_of(IoSlice)), adj);
                 batch = batch + 1;
             }

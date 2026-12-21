@@ -1,7 +1,7 @@
 # Issue 0309: `unit_takes_exec_ctx` vs `callable_type_takes_exec_ctx` ABI Mismatch on `uses_ev_ctx_intrinsics` Functions (`builtin.ev_swap_ancestor` / `ev_capture_slice`) — Indirect Call `SIGSEGV` at `-O0` vs `0` at `-O2`
 
 - **Severity**: Sev-0 (Calling-convention arity mismatch between function definition and function-pointer call site: callee expects hidden trailing `ptr %ctx`, indirect caller omits it -> dereferences garbage argument register as `ptr %ctx`, causing `SIGSEGV (139)` at `-O0` and UB divergence `0` at `-O2`)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`, directly affecting upstream commit `0c607317`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `3c1d49b9`. Originally: Open on `luna-s1-upstream1` (`dev@6db02240`, directly affecting upstream commit `0c607317`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/unit.rs:3586-3594` (`unit_takes_exec_ctx` appends a hidden trailing `ptr %ctx` parameter based on the body-only predicate `unit.uses_ev_ctx_intrinsics(fcu)`)
   - `compiler/fcu_iir/src/unit.rs:3620-3655` (`callable_type_takes_exec_ctx` decides indirect-call `ptr %ctx` strictly from the Flurry function signature, ignoring body-only intrinsics)

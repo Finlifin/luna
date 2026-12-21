@@ -1,5 +1,4 @@
 -- One closure is called with different resource-bearing enum variants.
-use resources.Drop;
 
 struct Watch {
     dropped: *bool,

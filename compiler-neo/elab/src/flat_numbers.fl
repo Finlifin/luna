@@ -9,7 +9,7 @@ struct Number {
     negative: bool,
 }
 
-fn read(pool: *SemanticPool<>, value: TermId) -> ?Number {
+fn read(pool: *SemanticPool, value: TermId) -> ?Number {
     if pool.tag_of(value) == RawTermTag.val_int {
         let n = pool.data_of(value)'bitvec.as(i32).as(i128);
         return Number { magnitude: n.unsigned_abs(), negative: n < 0i128 }
@@ -26,7 +26,7 @@ fn read(pool: *SemanticPool<>, value: TermId) -> ?Number {
     Number { magnitude: raw, negative: negative }
 }
 
-fn fits(fc: *Fcu<>, domain: TermId, mag: u128, neg: bool) -> bool {
+fn fits(fc: *Fcu, domain: TermId, mag: u128, neg: bool) -> bool {
     return true while domain == TermId.ty_integer;
     var signed = domain == TermId.ty_isize;
     var width = 0u32;
@@ -45,7 +45,7 @@ fn fits(fc: *Fcu<>, domain: TermId, mag: u128, neg: bool) -> bool {
     if neg { mag <= bound } else { mag < bound }
 }
 
-fn integer(fc: *Fcu<>, domain: TermId, raw: u128, signed: bool, wide: bool) -> ?TermId {
+fn integer(fc: *Fcu, domain: TermId, raw: u128, signed: bool, wide: bool) -> ?TermId {
     let negative = signed and raw >= 1u128.wrapping_shl(wide.select(127u32, 63u32));
     var mag = raw;
     if negative {
@@ -66,10 +66,10 @@ fn integer(fc: *Fcu<>, domain: TermId, raw: u128, signed: bool, wide: bool) -> ?
 }
 
 fn convert(raw: u64, src: Format, dst: Format) -> ?u64 {
-    let input = BigInt<>.from_u64(raw)! {
+    let input = BigInt.from_u64(raw)! {
         _ => return null,
     }
-    let x = APFloat<>.from_bits(src, input.ref)! {
+    let x = APFloat.from_bits(src, input.ref)! {
         _ => return null,
     }
     let y = x.convert(dst)! {
@@ -79,7 +79,7 @@ fn convert(raw: u64, src: Format, dst: Format) -> ?u64 {
     (bits.magnitude_word(1usize)'bitvec ++ bits.magnitude_word(0usize)'bitvec).as(u64)
 }
 
-fn float_bits(pool: *SemanticPool<>, value: TermId) -> ?u64 {
+fn float_bits(pool: *SemanticPool, value: TermId) -> ?u64 {
     let raw = pool.data_of(value).as(u64);
     pool.tag_of(value) match {
         .val_f16 => convert(raw, BINARY16, BINARY64),
@@ -94,7 +94,7 @@ fn float_bits(pool: *SemanticPool<>, value: TermId) -> ?u64 {
     }
 }
 
-fn float_term(pool: *SemanticPool<>, target: TermId, bits: u64) -> ?TermId {
+fn float_term(pool: *SemanticPool, target: TermId, bits: u64) -> ?TermId {
     target match {
         .ty_f64 => {
             let words = [bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];

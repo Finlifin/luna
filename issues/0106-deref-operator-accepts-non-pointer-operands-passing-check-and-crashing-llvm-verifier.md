@@ -1,7 +1,7 @@
 # Issue 0106: Deref Operator (`.*`) Accepts Non-Pointer Operands (`i32`, `usize`, `struct`, `str`), Passing `luna check` and Crashing LLVM Pre-Opt Verifier
 
 - **Severity**: High (Typechecker false accept on ill-typed dereference expressions & assignments, leading to backend LLVM IR verifier crash)
-- **Status**: Open on `dev@84a05d05` / `luna-s1-w12` (`sound/fixes@5992ce01`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `dev@84a05d05` / `luna-s1-w12` (`sound/fixes@5992ce01`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:2169-2232` (`OwnedExprKind::Deref` rvalue elaboration silently falls back `_ => ptr_ty` instead of rejecting non-pointer operands)
   - `compiler/fcu_elab/src/exprs.rs:20050-20083` (`OwnedExprKind::Deref` assignment LHS elaboration silently sets `elem_ty: None` instead of rejecting non-pointer operands)

@@ -1,0 +1,234 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use outline.{Outline, Placement}
+use silver_gui.style.linear_rgb;
+use silver_gui.{DragGesture, positioned, stack}
+use silver_gui.{LogicalInsets, Rect, UiChildren, UiNode, Vec2, hbox, vbox}
+use std.prelude.*;
+use widgets.px;
+
+pub struct TreeView {
+    pub reflow: silver_gui.Reflow,
+    pub first: usize = 0usize,
+    pub count: usize,
+    pub area: Rect,
+    pub dragging: bool = false,
+    pub cursor: ?Vec2 = null,
+    pub direction: i32 = 0i32,
+    pub elapsed: f32 = 0.0f32,
+    pub source: usize = 0usize,
+    pub target: usize = 0usize,
+    pub place: ?Placement = null,
+}
+
+impl TreeView {
+    pub fn scroll(*self, n: i32, len: usize) {
+        self.first.* = (self.first.*.as(i64) - n.as(i64)).max(0i64).as(usize).min(len.saturating_sub(self.count.*));
+    }
+
+    pub fn reveal(*self, tree: *Outline<T>, key: usize) where T :- Copy {
+        let vis = tree.visible();
+        self.scroll(0i32, vis.len());
+        for i in 0usize..vis.len() {
+            if tree.row(vis[i].*).unwrap().key == key {
+                self.first.* = self.first.*.min(i).max((i + 1usize).saturating_sub(self.count.*));
+                return;
+            }
+        }
+    }
+
+    pub fn clear(*self) {
+        self.dragging.* = false;
+        self.cursor.* = null;
+        self.direction.* = 0i32;
+        self.elapsed.* = 0.0f32;
+        self.place.* = null;
+    }
+
+    pub fn motion(*self, tree: *Outline<T>, key: usize, p: Vec2, origin: Vec2, finish: bool) -> bool
+    where
+        T :- Copy,
+        outcomes modify(self, tree) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(tree.items.buffer()),
+    {
+        let gesture = DragGesture { origin: origin }
+        return false while not self.dragging.* and not gesture.started(p);
+        self.source.* = key;
+        self.dragging.* = true;
+        self.cursor.* = p;
+        self.aim(tree);
+        if finish {
+            let target = self.target.*;
+            let selected = self.place.*;
+            self.clear();
+            if selected is dest? do {
+                return tree.relocate(key, target, dest);
+            }
+        }
+        true
+    }
+
+    pub fn aim(*self, tree: *Outline<T>) where T :- Copy {
+        let p? = self.cursor.* else { return; }
+        let a = self.area.*;
+        self.place.* = null;
+        let old = self.direction.*;
+        self.direction.* = 0i32;
+        return while p.x < a.x or p.x >= a.right() or p.y < a.y or p.y >= a.bottom();
+        return while self.count.* == 0usize or a.height <= 0.0f32;
+        let f = (p.y - a.y) * self.count.*.as(f32) / a.height;
+        let vis = tree.visible();
+        if p.y < a.y + 15.0f32 and self.first.* > 0usize {
+            self.direction.* = 1i32;
+        }
+        if p.y > a.bottom() - 15.0f32 and self.first.* + self.count.* < vis.len() {
+            self.direction.* = -1i32;
+        }
+        if self.direction.* != old {
+            self.elapsed.* = 0.0f32;
+        }
+        let idx? = vis.get(self.first.* + f.as(usize)) else { return; }
+        let id = tree.row(idx).unwrap().key;
+        self.target.* = id;
+        self.place.* = tree.drop_zone(self.source.*, id, f - f.floor());
+    }
+
+    pub fn running(*self) -> bool = self.direction.* != 0i32 or self.reflow.running();
+
+    pub fn place(*self, key: usize, index: usize, row: UiNode) -> &row UiNode
+    where
+        outcomes modify(self) and kill(self.reflow) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        let pitch = self.area.height.* / self.count.*.max(1usize).as(f32);
+        let y = self.reflow.place(key, index.saturating_sub(self.first.*).as(f32) * pitch, .entry = -pitch * 0.25f32);
+        positioned(0.0f32, y, self.area.width.*, pitch, row)
+    }
+
+    pub fn view(*self, items: UiChildren) -> &items UiNode
+    where
+        outcomes modify(self) and kill(self.reflow) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        self.reflow.finish();
+        stack { width: px(self.area.width.*), height: px(self.area.height.*), clip: true, interaction: silver_gui.Interaction { role: .tree }, items }
+    }
+
+    pub fn advance(*self, tree: *Outline<T>, dt: f32, .reduced: bool = false) -> bool where T :- Copy {
+        let changed = self.reflow.advance(dt, .reduced = reduced or self.dragging.*);
+        return changed while self.direction.* == 0i32;
+        self.elapsed.* += dt;
+        return changed while self.elapsed.* < 0.15f32;
+        self.elapsed.* = 0.0f32;
+        self.scroll(self.direction.*, tree.visible().len());
+        self.aim(tree);
+        true
+    }
+
+    pub fn hint(*self, key: usize) -> ?Placement {
+        if self.target.* == key { self.place.* } else { null }
+    }
+}
+
+pub fn guide(tree: *Outline<T>, index: usize, depth: usize, h: f32, step: f32, color: u32) -> UiNode where T :- Copy {
+    var marks = UiChildren.new();
+    for i in 0usize..depth {
+        let elbow = i + 1usize == depth;
+        let line = if tree.continues(index, i) { h } else { h * 0.5f32 }
+        let ink = linear_rgb(color).with_alpha(if elbow { 0.44f32 } else { 0.18f32 });
+        let x = step * 0.42f32;
+        marks
+            .push(
+                stack {
+                    width: px(step),
+                    height: px(h),
+                    positioned(x, 0.0f32, 1.5f32, line, hbox { width: px(1.5f32), height: px(line), bg: ink }),
+                    hbox {
+                        width: px(if elbow { step - x } else { 0.0f32 }),
+                        height: 1px,
+                        margin: LogicalInsets.new(x, h * 0.5f32, 0.0f32, 0.0f32),
+                        bg: ink,
+                    },
+                },
+            );
+    }
+    hbox { width: px(step * depth.as(f32)), height: px(h), marks }
+}
+
+pub fn marker(place: ?Placement, w: f32, h: f32, content: UiNode, .accent: u32 = 0x97E8BAu32) -> &content UiNode {
+    let pos? = place else { return content; }
+    let y = if pos == .after { h - 2.0f32 } else { 0.0f32 }
+    let height = if pos == .inside { h } else { 2.0f32 }
+    let color = linear_rgb(accent).with_alpha(if pos == .inside { 0.19f32 } else { 1.0f32 });
+    stack {
+        width: px(w),
+        height: px(h),
+        positioned(0.0f32, 0.0f32, w, h, content),
+        positioned(0.0f32, y, w, height, hbox { width: px(w), height: px(height), radius: 10.0f32, bg: color }),
+    }
+}
+
+test drag_scroll_updates_the_drop_row {
+    var list = Outline<usize>.new();
+    for i in 0usize..7usize {
+        let _ = list.append(null, i);
+    }
+    var rows = TreeView { reflow: silver_gui.Reflow.new(), first: 0usize, count: 4usize, area: Rect.new(10.0f32, 30.0f32, 250.0f32, 160.0f32) }
+    let edge = Vec2.new(43.0f32, 187.0f32);
+    let origin = Vec2.new(43.0f32, 42.0f32);
+    assert(not rows.motion(list.ref, 1usize, origin, origin, false));
+    assert(rows.motion(list.ref, 1usize, edge, origin, false));
+    assert(rows.target == 4usize and not rows.advance(list.ref, 0.01f32));
+    assert(rows.advance(list.ref, 0.16f32) and rows.target == 5usize);
+    assert(rows.motion(list.ref, 1usize, edge, origin, true));
+    assert(list.row(4usize).unwrap().key == 1usize and rows.direction == 0i32);
+}
+
+-- Decorate arbitrary row content. Titles, status and trailing actions keep
+-- their own semantics and input bindings.
+pub struct TreeRow {
+    pub width: f32,
+    pub height: f32,
+    pub pitch: f32,
+    pub indent: f32,
+    pub accent: u32,
+}
+
+impl TreeRow {
+    pub fn wrap(self, tree: *Outline<T>, index: usize, depth: usize, place: ?Placement, content: UiNode) -> &content UiNode where T :- Copy {
+        let w = self.width - self.indent * depth.as(f32);
+        hbox {
+            width: px(self.width),
+            height: px(self.pitch),
+            align_items: silver_gui.AlignItems.center,
+            guide(tree, index, depth, self.pitch, self.indent, self.accent),
+            marker(place, w, self.height, content, .accent = self.accent),
+        }
+    }
+}
+
+pub struct ReorderableList {
+    pub area: Rect,
+    pub first: usize = 0usize,
+    pub pitch: f32,
+}
+
+impl ReorderableList {
+    pub pure fn slot(self, point: Vec2) -> ?usize {
+        return null while self.pitch <= 0.0f32
+            or point.x < self.area.x
+            or point.x >= self.area.right()
+            or point.y < self.area.y
+            or point.y >= self.area.bottom();
+        self.first + ((point.y - self.area.y) / self.pitch).floor().as(usize)
+    }
+
+    -- Source and destination may be the same list. The drop slot refers
+    -- to the final index after removal.
+    pub fn transfer(source: *Vec<T>, index: usize, dest: *Vec<T>, slot: usize) -> bool
+    where
+        T :- Copy,
+        outcomes modify(source, dest) and kill(source.buffer()) and kill(dest.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        let item? = source.remove(index) else { return false; }
+        let _ = dest.insert(slot.min(dest.len()), item);
+        true
+    }
+}

@@ -817,7 +817,10 @@ use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
 static DEALLOCS: AtomicU64 = static_atomic_u64(0u64);
 
 struct TrackAlloc {}
-impl Allocator for TrackAlloc {
+unsafe impl Allocator for TrackAlloc {
+    spec fn alloc_state_view(*self) -> MemoryView {
+        DEALLOCS'cell
+    }
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }
@@ -861,7 +864,7 @@ fn single_cap_abort_rvalue_rwlock(rw: *RwLock<i32>) -> i32 {
             error _ => std.process.abort(),
         };
         let v = outer_bail()#;
-        v + r.as_ptr().*
+        v + r.get()
     }# {
         outer_bail(k) => {
             let _ = k;
@@ -904,7 +907,7 @@ fn single_cap_abort_local_rwlock(rw: *RwLock<i32>) -> i32 {
             error _ => std.process.abort(),
         };
         let v = outer_bail()#;
-        v + r.as_ptr().*
+        v + r.get()
     }# {
         outer_bail(k) => {
             let _ = k;
@@ -949,7 +952,7 @@ fn main() -> i32 {
         error _ => true,
     };
     if not blocked2 { return 8; }
-    if r_main.as_ptr().* != 10 { return 9; }
+    if r_main.get() != 10 { return 9; }
 
     42
 }

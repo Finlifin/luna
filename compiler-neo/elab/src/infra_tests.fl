@@ -21,13 +21,13 @@ fn register(input: UnitInput, pt: *PerThread<fc>) where quote fc: *Fcu {
     }
 }
 
-fn find(fc: *Fcu<>, input: UnitInput, name: str) -> DeclId {
+fn find(fc: *Fcu, input: UnitInput, name: str) -> DeclId {
     let sym = fc.strings.intern(name).unwrap();
     sigs.lookup(fc, input, sym).unwrap()
 }
 
 test registered_owners_publish_structural_signatures_and_nominal_impl_heads {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let text =
         "pub struct Point { pub x: i32, pub y: u32, } pub trait Mark {} impl Mark for Point {} impl "
         "Mark for T where T {} pub fn id(x: T) -> T where T { x }";
@@ -61,7 +61,7 @@ test registered_owners_publish_structural_signatures_and_nominal_impl_heads {
 }
 
 test runtime_clause_bindings_and_nested_binder_depth {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let text =
         "pub struct Cell where T, quote .q: lift *T = default { pub value: T, } pub fn relay(x: "
         "Cell<u32, .q = q>) -> Cell<u32, .q = q> where quote .q: lift *u32 = default { x } pub fn "
@@ -74,7 +74,7 @@ test runtime_clause_bindings_and_nested_binder_depth {
         register(input, pt.ref);
     }
     let relay = find(fc.ref, input, "relay");
-    var unit = UnitElab<>.new(relay);
+    var unit = UnitElab.new(relay);
     sigs.bind_parameters<fc.ref>(input, unit.ref).unwrap();
     std.panic.assert_eq(unit.ref.body.body.env_params_slice().len(), 1usize);
     let result = unit.result.unwrap();
@@ -93,7 +93,7 @@ test runtime_clause_bindings_and_nested_binder_depth {
 }
 
 test caller_defaults_preserve_referenced_global_storage_across_aliases {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let text =
         "pub struct Device { const SINGLE: Device = Device {} pub const shared: *Device = SINGLE.ref; "
         "} pub typealias Provider = Device; pub struct Bag where T, .A: Type = Provider, quote "
@@ -104,7 +104,7 @@ test caller_defaults_preserve_referenced_global_storage_across_aliases {
     var pt = PerThread<fc.ref>.new(0u8);
     register(input, pt.ref);
     let transfer = find(fc.ref, input, "transfer");
-    var unit = UnitElab<>.new(transfer);
+    var unit = UnitElab.new(transfer);
     sigs.bind_parameters<fc.ref>(input, unit.ref).unwrap();
     let result = unit.result.unwrap();
     std.panic.assert_eq(result, unit.ref.body.body.locals_slice()[0usize].ty.*);
@@ -116,7 +116,7 @@ test caller_defaults_preserve_referenced_global_storage_across_aliases {
 }
 
 test variadic_collector_keeps_ordinary_value_and_head {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "pub struct Group where T {} pub pure comptime fn Product<...Parts: Group<Type>> -> Type; "
@@ -142,7 +142,7 @@ test variadic_collector_keeps_ordinary_value_and_head {
 }
 
 test requirements_enter_only_their_own_semantic_domain {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "pub trait Mark {} pub fn relay(x:T) -> T where T :- Mark, requires T != u32 { x } pub "
@@ -155,7 +155,7 @@ test requirements_enter_only_their_own_semantic_domain {
     var pt = PerThread<fc.ref>.new(0u8);
     register(input, pt.ref);
     let relay = find(fc.ref, input, "relay");
-    var unit = UnitElab<>.new(relay);
+    var unit = UnitElab.new(relay);
     sigs.bind_parameters<fc.ref>(input, unit.ref).unwrap();
     std.panic.assert_eq(unit.ref.overlay.assumption_count(), 1usize);
     let t = unit.result.unwrap().core;
@@ -178,7 +178,7 @@ test requirements_enter_only_their_own_semantic_domain {
 }
 
 test primitive_constructor_is_bound_at_its_declaration_and_aliases_reduce_after_substitution {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; typealias Alias<w: Integer> = "
@@ -209,7 +209,7 @@ test primitive_constructor_is_bound_at_its_declaration_and_aliases_reduce_after_
 }
 
 test primitive_constructor_rejects_foreign_binding_and_non_integer_width {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "typealias Bits<n: Integer> = .BitVec'builtin<n>; typealias Bad = Bits<true>;",
@@ -232,7 +232,7 @@ test primitive_constructor_rejects_foreign_binding_and_non_integer_width {
 }
 
 test trait_members_preserve_rigid_projection_identity_across_both_spellings {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "pub trait Stream where T { assoc Item: Type; fn next(*self) -> ?Item; fn last(*self) -> "
@@ -268,7 +268,7 @@ test trait_members_preserve_rigid_projection_identity_across_both_spellings {
     std.panic.assert(cores.get(0usize) != cores.get(2usize));
 }
 
-fn registered_signature(fc: *Fcu<>, input: UnitInput, name: str) -> TermId {
+fn registered_signature(fc: *Fcu, input: UnitInput, name: str) -> TermId {
     let decl = find(fc, input, name);
     var pt = PerThread<fc>.new(0u8);
     let result = elaborate_decl_sig(pt.ref, input, decl)# {
@@ -278,7 +278,7 @@ fn registered_signature(fc: *Fcu<>, input: UnitInput, name: str) -> TermId {
 }
 
 test reach_lists_preserve_field_and_pointee_origins {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Cell { text: str, } fn read(x: *Cell, y: str) -> &(x.text.*, y) str;",
@@ -300,7 +300,7 @@ test reach_lists_preserve_field_and_pointee_origins {
 }
 
 test requires_and_supertraits_preserve_declaring_interface {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Base where T { assoc Item: Type; } trait Derived :- Base<i32> {} fn read(x: U) -> "
@@ -317,7 +317,7 @@ test requires_and_supertraits_preserve_declaring_interface {
 }
 
 test deferred_result_recipe_uses_named_result_domain {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pure comptime fn Choose(w: bool) -> R: Type { if w { u8 } else { u16 } } fn "
@@ -334,7 +334,7 @@ test deferred_result_recipe_uses_named_result_domain {
 }
 
 test function_type_preserves_the_bound_abi_symbol {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub pure comptime fn abi(name: Symbol) -> Object { { __flurry_abi: name } } typealias "
@@ -351,7 +351,7 @@ test function_type_preserves_the_bound_abi_symbol {
 }
 
 test nested_enum_variants_collect_only_data_payloads {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file = frontend("enum Tags { group.{ letter = 0x41, other, }, value(i32), }", fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let sig = registered_signature(fc.ref, input, "Tags");
@@ -363,7 +363,7 @@ test nested_enum_variants_collect_only_data_payloads {
 }
 
 test associated_family_distinguishes_trait_and_family_arguments {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait A where U { assoc Next: for<X: Type> Type; fn map(*self) -> Next<u8>; }",
@@ -385,7 +385,7 @@ test associated_family_distinguishes_trait_and_family_arguments {
 }
 
 test inherited_type_constraint_selects_the_method_before_impl_freeze {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Frame where T {} impl Frame<T> where T { pure comptime fn Slot(i: usize) -> Type "
@@ -414,7 +414,7 @@ test inherited_type_constraint_selects_the_method_before_impl_freeze {
 }
 
 test signature_call_binds_one_value_per_clause_parameter {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Pack where T {} pure comptime fn Choose(index: usize) -> Type where ...Ts: "
@@ -436,7 +436,7 @@ test signature_call_binds_one_value_per_clause_parameter {
 }
 
 test ordinary_comptime_type_invocations_use_concrete_clause_values {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Box where T {} comptime fn Wrap() -> Type where T { Box<T> } typealias A = Wrap<u8>();",
@@ -450,7 +450,7 @@ test ordinary_comptime_type_invocations_use_concrete_clause_values {
 }
 
 test distinct_calls_in_one_signature_resume_each_occurrence_once {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Cell where T {} comptime fn Wrap(T: Type) -> Type { Cell<T> } fn relay(x: "
@@ -468,7 +468,7 @@ test distinct_calls_in_one_signature_resume_each_occurrence_once {
 }
 
 test shape_evidence_requires_the_bound_constructor_and_matching_subject {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Pack where T {} pub const Product: pure comptime fn<...xs: Pack<Type>> -> Type = "
@@ -498,7 +498,7 @@ test shape_evidence_requires_the_bound_constructor_and_matching_subject {
 }
 
 test source_inherent_call_can_precede_global_header_publication {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Token {} impl Token { pub comptime fn Make() -> Type { u32 } } comptime fn "
@@ -521,7 +521,7 @@ test source_inherent_call_can_precede_global_header_publication {
 }
 
 test unavailable_member_body_preserves_the_nested_source_diagnostic {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Token {} impl Token { pub comptime fn Make() -> Type { missing } } comptime fn "
@@ -545,7 +545,7 @@ test unavailable_member_body_preserves_the_nested_source_diagnostic {
 }
 
 test generic_inherent_call_specializes_reordered_receiver_arguments {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Cell where A, B {} impl Cell<Y, X> where X, Y { pub comptime fn read(self, v: X) "
@@ -563,7 +563,7 @@ test generic_inherent_call_specializes_reordered_receiver_arguments {
 }
 
 test trusted_comptime_sequence_binding_preserves_the_declared_element_domain {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Elements: pure comptime fn<T: Type> -> Type = .List'builtin; comptime fn "
@@ -579,8 +579,8 @@ test trusted_comptime_sequence_binding_preserves_the_declared_element_domain {
 }
 
 test cross_file_default_argument_diagnostic_uses_the_callee_file {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    var files = Vec<luna_hir.FileHir<>>.new();
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir>.new();
     files.push(frontend("pub comptime fn New() -> Type { create() }", fc.ref.strings));
     files
         .push(
@@ -609,7 +609,7 @@ test cross_file_default_argument_diagnostic_uses_the_callee_file {
 }
 
 test dynamic_type_application_evaluates_argument_expressions_in_the_vm {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Pair where L, R {} pub const Elements: pure comptime fn<T: Type> -> Type = "
@@ -627,7 +627,7 @@ test dynamic_type_application_evaluates_argument_expressions_in_the_vm {
 }
 
 test dynamic_normal_form_application_retains_the_opaque_head {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Elements: pure comptime fn<T: Type> -> Type = .List'builtin; comptime fn "
@@ -644,7 +644,7 @@ test dynamic_normal_form_application_retains_the_opaque_head {
 }
 
 test nested_comptime_calls_materialize_only_the_temporary_receiver {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Cell { item: Type, } impl Cell { pub comptime fn read(self) -> Type { self.item } "
@@ -665,7 +665,7 @@ test nested_comptime_calls_materialize_only_the_temporary_receiver {
 }
 
 test signature_construction_before_record_header_publication {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Cell { item: Type, } impl Cell { pub comptime fn new() -> Self { Self { item: u32 "
@@ -679,7 +679,7 @@ test signature_construction_before_record_header_publication {
 }
 
 test dependent_callable_value_uses_its_own_parameter_frame {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; pub const size: "
@@ -700,7 +700,7 @@ test dependent_callable_value_uses_its_own_parameter_frame {
 }
 
 test nested_callable_frames_lift_outer_names_and_restore_shadowing {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "typealias Nested = comptime fn(comptime T: Type, comptime fn(comptime U: Type, T) -> U, "
@@ -727,7 +727,7 @@ test nested_callable_frames_lift_outer_names_and_restore_shadowing {
 }
 
 test collection_bindings_apply_declared_domains_during_signature_evaluation {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; pub const size: "
@@ -744,7 +744,7 @@ test collection_bindings_apply_declared_domains_during_signature_evaluation {
 }
 
 test generic_collection_method_preserves_element_type_for_concat_and_length {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; pub const size: "
@@ -777,7 +777,7 @@ test collection_binding_rejects_mismatched_domain {
 }
 
 test pure_calls_require_concrete_arguments_and_respect_explicit_defer {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pure comptime fn Which(flag: bool) -> Type { if flag { u64 } else { bool } } typealias "
@@ -798,8 +798,8 @@ test pure_calls_require_concrete_arguments_and_respect_explicit_defer {
 }
 
 test effect_and_quote_lookup_switch_to_the_defining_file {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    var files = Vec<luna_hir.FileHir<>>.new();
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir>.new();
     files.push(frontend("pub fn run() -> #ask u32 { twice(ask(1)#) }", fc.ref.strings));
     files
         .push(
@@ -839,7 +839,7 @@ test constrained_normal_forms_validate_static_and_computed_inputs {
             "-> Type { let u: Type = u32; Gate<u> } typealias Chosen = Build();",
         ];
     for i in 0usize..examples.len() {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(examples[i].*, fc.ref.strings);
         let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
         var pt = PerThread<fc.ref>.new(0u8);
@@ -860,7 +860,7 @@ test constrained_normal_forms_validate_static_and_computed_inputs {
 }
 
 test associated_lambda_retains_its_decl_and_implementation_substitution {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Rebind { assoc F: for<U: Type> Type; } struct Batch where T, N: usize {} impl "
@@ -895,7 +895,7 @@ test associated_lambda_retains_its_decl_and_implementation_substitution {
 }
 
 test associated_lambda_rejects_a_mismatched_domain {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait View { assoc F: for<U: Type> Type; } impl View for u8 { assoc F: for<S: Type> Type "
@@ -912,7 +912,7 @@ test associated_lambda_rejects_a_mismatched_domain {
 }
 
 test signature_arguments_use_vm_scalar_identity_and_signed_minimum {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Keys where text: str, n: i8, wide: u32, code: char {} typealias Data = "
@@ -937,7 +937,7 @@ test signature_arguments_use_vm_scalar_identity_and_signed_minimum {
 }
 
 test trait_headers_bind_named_operands_and_self_defaults_in_declaration_order {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Combine where .Rhs: Type = Self, .symbol: str = \"\", .shift: i32 = -1i32 {} impl "
@@ -963,7 +963,7 @@ test trait_headers_bind_named_operands_and_self_defaults_in_declaration_order {
 }
 
 test applied_trait_bounds_are_checked_after_impl_substitution {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Supports where .For: Type = Self {} trait Use {} struct Boxed where T {} impl "
@@ -981,7 +981,7 @@ test applied_trait_bounds_are_checked_after_impl_substitution {
     let iface = find(fc.ref, input, "Use");
     let head = find(fc.ref, input, "Boxed");
     var pt = PerThread<fc.ref>.new(0u8);
-    var unit = UnitElab<>.new(iface);
+    var unit = UnitElab.new(iface);
     let choices = [TermId.ty_i32, TermId.ty_u32];
     for i in 0usize..choices.len() {
         let args = [choices[i].*];
@@ -1008,7 +1008,7 @@ test applied_trait_bounds_are_checked_after_impl_substitution {
 }
 
 test impl_disjunctions_keep_both_branches_and_negated_type_predicates {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Marker {} impl Marker for T where T, requires (T == f16 or T == f32 or T == f64) "
@@ -1024,7 +1024,7 @@ test impl_disjunctions_keep_both_branches_and_negated_type_predicates {
     fc.ref.impl_index.* = builder.freeze();
     let iface = find(fc.ref, input, "Marker");
     var pt = PerThread<fc.ref>.new(0u8);
-    var unit = UnitElab<>.new(iface);
+    var unit = UnitElab.new(iface);
     let cases = [TermId.ty_f16, TermId.ty_f32, TermId.ty_f64, TermId.ty_u32];
     for i in 0usize..cases.len() {
         let subject = luna_pool.TypeRef.pure_core(cases[i].*);
@@ -1049,7 +1049,7 @@ test impl_disjunctions_keep_both_branches_and_negated_type_predicates {
 }
 
 test shadowed_predicate_namespace_is_not_compiler_evidence {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Custom {} trait Marker {} impl Marker for T where T, requires "
@@ -1066,7 +1066,7 @@ test shadowed_predicate_namespace_is_not_compiler_evidence {
 }
 
 test invalid_impl_headers_report_each_independent_owner {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Family { assoc Map: for<S: Type> Type; } impl Family for i32 { assoc Map: for<S: "
@@ -1089,7 +1089,7 @@ test invalid_impl_headers_report_each_independent_owner {
 }
 
 test associated_lambda_does_not_capture_quote_origins {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Rebind { assoc F: for<U: Type> Type; } struct Buffer where T, N: usize, quote "
@@ -1115,7 +1115,7 @@ test associated_lambda_does_not_capture_quote_origins {
 }
 
 test associated_slots_follow_the_trait_and_substitute_defaults {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Slots where X { fn marker(); assoc A: Type; assoc B: Type = Self; assoc C: Type = "
@@ -1137,7 +1137,7 @@ test associated_slots_follow_the_trait_and_substitute_defaults {
     let iface = find(fc.ref, input, "Slots");
     let args = [luna_pool.TypeRef.pure_core(TermId.ty_u32)];
     let subject = luna_pool.TypeRef.pure_core(TermId.ty_u8);
-    var u = UnitElab<>.new(iface);
+    var u = UnitElab.new(iface);
     var pt = PerThread<fc.ref>.new(0u8);
     let method =
         luna_resolution
@@ -1174,7 +1174,7 @@ test associated_slots_follow_the_trait_and_substitute_defaults {
 }
 
 test pure_boolean_predicates_substitute_nested_type_and_value_parameters {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pure comptime fn narrow(T: Type) -> bool { T == i8 or T == u8 } pure comptime fn "
@@ -1193,7 +1193,7 @@ test pure_boolean_predicates_substitute_nested_type_and_value_parameters {
     let iface = find(fc.ref, input, "Selectable");
     let pack = find(fc.ref, input, "Pack");
     var pt = PerThread<fc.ref>.new(0u8);
-    var unit = UnitElab<>.new(iface);
+    var unit = UnitElab.new(iface);
     let types = [TermId.ty_i8, TermId.ty_u8, TermId.ty_i32, TermId.ty_i8];
     let counts = [2u32, 4u32, 4u32, 3u32];
     for i in 0usize..4usize {
@@ -1222,7 +1222,7 @@ test pure_boolean_predicates_substitute_nested_type_and_value_parameters {
 }
 
 test predicate_expansion_never_discards_statements_or_effects {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pure comptime fn extra(T:Type) -> bool { let v = T; T == u8 } comptime fn effectful(T: "
@@ -1238,9 +1238,174 @@ test predicate_expansion_never_discards_statements_or_effects {
             count += 1u32;
         },
     }
+
+    -- Impure `comptime fn effectful` must still be rejected as unsupported, while
+    -- multi-statement `pure comptime fn extra` must stay an opaque predicate call
+    -- rather than silently dropping `let v = T;` and reducing to `T == u8`.
     std.panic.assert(result matches error unit_elab.ElabErr.Unsupported);
-    std.panic.assert_eq(count, 2u32);
-    std.panic.assert_eq(builder.freeze().len(), 0usize);
+    std.panic.assert_eq(count, 1u32);
+    let frozen = builder.freeze();
+    std.panic.assert_eq(frozen.len(), 1usize);
+    let .equal(pred_call, expected)? = frozen.requirement(0usize) else {
+        std.panic.panic("expected deferred predicate equality");
+    }
+    std.panic.assert_eq(fc.ref.pool.tag_of(pred_call), RawTermTag.comptime_call);
+    std.panic.assert_eq(expected, TermId.val_true);
+    fc.ref.impl_index.* = frozen;
+    let iface = find(fc.ref, input, "Marker");
+    var pt = PerThread<fc.ref>.new(0u8);
+    var unit = UnitElab.new(iface);
+    let pick =
+        luna_resolution
+            .select_trait_impl(
+                pt.ref,
+                luna_pool.TypeRef.pure_core(TermId.ty_u8),
+                iface,
+                Slice<luna_pool.TypeRef>.empty(),
+                .runtime_phase,
+                unit.ref.overlay,
+                unit.ref.inf,
+                unit.ref.ptc,
+            );
+    std.panic.assert(not (pick matches .selected(_)));
+}
+
+test opaque_pure_comptime_predicate_preserves_call_without_e4005_and_respects_caller_ptc {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Seq { n: usize } "
+            "impl Seq { pub pure comptime fn len(self) -> usize { self.n } } "
+            "pure comptime fn non_empty(es: Seq) -> bool { es.len() > 0usize } "
+            "struct TupleBox where Es: Seq {} "
+            "trait Eq {} "
+            "impl Eq for TupleBox<Es> where Es: Seq, requires non_empty(Es) {} "
+            "fn ok(x: TupleBox<Es>) where Es: Seq, requires non_empty(Es) {} "
+            "fn refuted(x: TupleBox<Es>) where Es: Seq, requires not non_empty(Es) {} "
+            "fn open(x: TupleBox<Es>) where Es: Seq {}",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    let indexed = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => std.panic.panic("unexpected impl diag E{}", d.code.number),
+    }
+    indexed.unwrap();
+    let frozen = builder.freeze();
+    std.panic.assert_eq(frozen.len(), 2usize);
+    let .equal(pred_call, expected)? = frozen.requirement(0usize) else {
+        std.panic.panic("expected opaque predicate call requirement");
+    }
+    std.panic.assert_eq(fc.ref.pool.tag_of(pred_call), RawTermTag.comptime_call);
+    std.panic.assert_eq(expected, TermId.val_true);
+    fc.ref.impl_index.* = frozen;
+
+    let iface = find(fc.ref, input, "Eq");
+    let tuple_box = find(fc.ref, input, "TupleBox");
+    var pt = PerThread<fc.ref>.new(0u8);
+
+    -- Caller assuming `requires non_empty(Es)` discharges the opaque predicate.
+    let ok_fn = find(fc.ref, input, "ok");
+    var ok_unit = UnitElab.new(ok_fn);
+    infra_contracts.bind<fc.ref>(ok_unit.ref, input, ok_fn).unwrap();
+    let ok_es = fc.ref.pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let ok_args = [ok_es];
+    let ok_subj =
+        luna_pool
+            .TypeRef
+            .pure_core(fc.ref.pool.application(RawTermTag.nominal, tuple_box, ok_args.as_slice()));
+    let ok_pick =
+        luna_resolution
+            .select_trait_impl(
+                pt.ref,
+                ok_subj,
+                iface,
+                Slice<luna_pool.TypeRef>.empty(),
+                .runtime_phase,
+                ok_unit.ref.overlay,
+                ok_unit.ref.inf,
+                ok_unit.ref.ptc,
+            );
+    std.panic.assert(ok_pick matches .selected(_));
+
+    -- Caller assuming `requires not non_empty(Es)` refutes `non_empty(Es) == true`.
+    let bad_fn = find(fc.ref, input, "refuted");
+    var bad_unit = UnitElab.new(bad_fn);
+    infra_contracts.bind<fc.ref>(bad_unit.ref, input, bad_fn).unwrap();
+    let bad_pick =
+        luna_resolution
+            .select_trait_impl(
+                pt.ref,
+                ok_subj,
+                iface,
+                Slice<luna_pool.TypeRef>.empty(),
+                .runtime_phase,
+                bad_unit.ref.overlay,
+                bad_unit.ref.inf,
+                bad_unit.ref.ptc,
+            );
+    std.panic.assert(bad_pick matches .no_matching_impl);
+
+    -- Unconstrained caller must not satisfy `non_empty(Es)`.
+    let open_fn = find(fc.ref, input, "open");
+    var open_unit = UnitElab.new(open_fn);
+    infra_contracts.bind<fc.ref>(open_unit.ref, input, open_fn).unwrap();
+    let open_pick =
+        luna_resolution
+            .select_trait_impl(
+                pt.ref,
+                ok_subj,
+                iface,
+                Slice<luna_pool.TypeRef>.empty(),
+                .runtime_phase,
+                open_unit.ref.overlay,
+                open_unit.ref.inf,
+                open_unit.ref.ptc,
+            );
+    std.panic.assert(not (open_pick matches .selected(_)));
+}
+
+test constrained_generic_struct_signature_resolves_after_opaque_predicate_impl {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Seq { n: usize } "
+            "impl Seq { pub pure comptime fn len(self) -> usize { self.n } } "
+            "pure comptime fn non_empty(es: Seq) -> bool { es.len() > 0usize } "
+            "struct TupleBox where Es: Seq {} "
+            "trait Eq {} "
+            "impl Eq for TupleBox<Es> where Es: Seq, requires non_empty(Es) {} "
+            "trait AtomicScalar {} "
+            "impl AtomicScalar for u32 {} "
+            "pub struct Atomic where T: Type, requires T :- AtomicScalar { inner: T } "
+            "pub pure comptime fn static_atomic_u32(value: u32) -> Atomic<u32> { Atomic<u32> { inner: value } } "
+            "pub pure comptime fn static_atomic_bool(value: bool) -> Atomic<bool> { Atomic<bool> { inner: value } }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    let indexed = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => std.panic.panic("unexpected impl diag E{}", d.code.number),
+    }
+    indexed.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = PerThread<fc.ref>.new(0u8);
+    let helper = find(fc.ref, input, "static_atomic_u32");
+    let sig = elaborate_decl_sig(pt.ref, input, helper)# {
+        emit_diag(d) => std.panic.panic("unexpected sig diag E{}", d.code.number),
+    }
+    std.panic.assert(sig.is_ok());
+
+    -- Negative control: unsatisfied constrained struct bound must still fail cleanly.
+    let bad_helper = find(fc.ref, input, "static_atomic_bool");
+    var bad_code = 0u16;
+    let bad_sig = elaborate_decl_sig(pt.ref, input, bad_helper)# {
+        emit_diag(d) => {
+            bad_code = d.code.number;
+        },
+    }
+    std.panic.assert(bad_sig.is_err());
+    std.panic.assert_eq(bad_code, luna_base.diag_codes.E2902.number);
 }
 
 test caller_evidence_for_an_applied_trait_dispatches_the_declared_method {
@@ -1366,7 +1531,7 @@ test implementation_signatures_separate_effects_and_errors {
 }
 
 fn inherited_item_result(text: str) -> bool {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file = frontend(text, fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     do {
@@ -1455,7 +1620,7 @@ test associated_callable_references_keep_identity_and_check_their_full_signature
             "Payload; }",
         ];
     for i in 0usize..inputs.len() {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(inputs[i].*, fc.ref.strings);
         let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
         var builder = ImplIndexBuilder.new();
@@ -1497,7 +1662,7 @@ test method_domains_wait_for_the_full_index_and_reject_missing_evidence {
             "i32 {}",
         ];
     for i in 0usize..inputs.len() {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(inputs[i].*, fc.ref.strings);
         let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
         var builder = ImplIndexBuilder.new();
@@ -1522,7 +1687,7 @@ test method_domains_wait_for_the_full_index_and_reject_missing_evidence {
 }
 
 test type_patterns_bind_retained_arguments_only_under_the_selected_head {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Wrapper where T {} struct Other where T {} "
@@ -1540,7 +1705,7 @@ test type_patterns_bind_retained_arguments_only_under_the_selected_head {
 }
 
 test normal_form_pattern_exposes_arguments_without_expanding_the_head {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Elements: pure comptime fn<T: Type> -> Type = .List'builtin; "
@@ -1556,7 +1721,7 @@ test normal_form_pattern_exposes_arguments_without_expanding_the_head {
 }
 
 test enum_field_lists_preserve_shape_names_and_substitution {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
@@ -1601,7 +1766,7 @@ test enum_field_lists_preserve_shape_names_and_substitution {
 }
 
 test field_list_bindings_preserve_order_and_generic_field_types {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
@@ -1649,7 +1814,7 @@ test reflection_bindings_validate_collection_domains {
 }
 
 test ordinary_comptime_iteration_freezes_the_collection_and_binds_each_element {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
@@ -1663,4 +1828,358 @@ test ordinary_comptime_iteration_freezes_the_collection_and_binds_each_element {
     input.sysroot_count = 1usize;
     literals.prepare_literals(fc.ref, input);
     std.panic.assert_eq(registered_signature(fc.ref, input, "Chosen"), TermId.ty_u32);
+}
+
+test discrete_pattern_variants_follow_three_way_shape_and_domain_rules {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
+            "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; "
+            "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+            "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
+            "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
+            "const shapes: comptime fn(Type) -> Seq<Symbol> = .enum_variant_shapes'builtin; "
+            "const fnames: comptime fn(Type) -> Seq<Seq<Symbol>> = .enum_variant_field_names'builtin; "
+            "const ftypes: comptime fn(Type) -> Seq<Seq<Type>> = .enum_variant_field_types'builtin; "
+            "const sym: comptime fn(str) -> Symbol = .str_to_symbol'builtin; "
+            "^attrs.base_type(u16) ^attrs.width(16) ^attrs.discrete_tag "
+            "pub enum SlotId { invalid: 0xFFFF, at: 0..0xFFFF, } "
+            "^attrs.base_type(u8) ^attrs.width(8) ^attrs.discrete_tag "
+            "pub enum Mode { zero: 0b0000_0000, one: 1..=1, pair: 0b0000_001x, "
+            "low_raw: 0b0001xxxx as raw, wild_seg: 0b01 (_: Bits<1>) 00101, high: 0b1 (payload: Bits<7>), } "
+            "comptime fn CheckShapes() -> Type { "
+            "let ss = shapes(SlotId); let sn = fnames(SlotId); let st = ftypes(SlotId); "
+            "let ms = shapes(Mode); let mn = fnames(Mode); let mt = ftypes(Mode); "
+            "if ss[0] == sym(\"unit\") and ss[1] == sym(\"tuple\") "
+            "and sn[1][0] == sym(\"0\") and st[1][0] == u16 "
+            "and ms[0] == sym(\"unit\") and ms[1] == sym(\"unit\") "
+            "and ms[2] == sym(\"tuple\") and ms[3] == sym(\"struct\") "
+            "and ms[4] == sym(\"tuple\") and ms[5] == sym(\"struct\") "
+            "and mt[2][0] == u8 and mn[3][0] == sym(\"raw\") and mt[3][0] == u8 and mt[4][0] == u8 "
+            "{ u32 } else { u8 } } "
+            "const checked_shapes: Type = CheckShapes(); "
+            "comptime fn make_slot(x: u16) -> SlotId { SlotId.at(x) } "
+            "comptime fn check_dynamic_ok() -> Type { "
+            "let s = make_slot(7u16); "
+            "s match { .at(v) if v == 7u16 => u32, _ => u8 } } "
+            "const dynamic_ok: Type = check_dynamic_ok(); "
+            "const dynamic_bad: SlotId = make_slot(0xFFFFu16); "
+            "fn use_slot(x: u16) -> u16 { "
+            "let a: SlotId = SlotId.invalid; "
+            "let b: SlotId = SlotId.at(7u16); "
+            "let c: SlotId = .at(x); "
+            "let d: ?SlotId = SlotId.try_from(x); "
+            "let v1 = a match { .invalid => 0u16, .at(v) => v }; "
+            "let v2 = b match { .invalid => 0u16, .at(v) => v }; "
+            "let v3 = c match { .invalid => 0u16, .at(v) => v }; "
+            "let _ = d; v1 + v2 + v3 } "
+            "fn use_mode(m: Mode) -> u8 { "
+            "let _ = Mode.zero; let _ = Mode.one; let _ = Mode.pair(2u8); "
+            "let _ = Mode.low_raw { raw: 0x15u8 }; "
+            "let _ = Mode.wild_seg(0x45u8); let _ = Mode.high { payload: 1u8'bitvec[0..7] }; "
+            "m match { .zero => 0u8, .one => 1u8, .pair(v) => v, .low_raw { raw } => raw, "
+            ".wild_seg(v) => v, .high { payload } => payload.as(u8) } }",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.attrs_root = file.module;
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let fns = ["CheckShapes", "make_slot", "check_dynamic_ok", "use_slot", "use_mode"];
+    for i in 0usize..fns.len() {
+        let id = find(fc.ref, input, fns[i].*);
+        let body = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+            emit_diag(d) => std.panic.panic("pattern variant fn {} {}", i, d.message.as_str()),
+        }
+        body.unwrap();
+    }
+    let id = find(fc.ref, input, "checked_shapes");
+    let value = infra_eval.elaborate_const_val(pt.ref, input, id)# {
+        emit_diag(d) => std.panic.panic("checked_shapes {}", d.message.as_str()),
+    }
+    std.panic.assert_eq(value.unwrap(), TermId.ty_u32);
+
+    let dyn_ok_id = find(fc.ref, input, "dynamic_ok");
+    let dyn_ok_val = infra_eval.elaborate_const_val(pt.ref, input, dyn_ok_id)# {
+        emit_diag(d) => std.panic.panic("dynamic_ok {}", d.message.as_str()),
+    }
+    std.panic.assert_eq(dyn_ok_val.unwrap(), TermId.ty_u32);
+
+    -- Dynamic comptime out-of-domain construction (`make_slot(0xFFFFu16)`) must fail evaluation!
+    let dyn_bad_id = find(fc.ref, input, "dynamic_bad");
+    let dyn_bad_val = infra_eval.elaborate_const_val(pt.ref, input, dyn_bad_id)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(dyn_bad_val matches error _);
+
+    -- Out-of-domain constant constructor argument (`SlotId.at(0xFFFFu16)`) must be rejected.
+    var bad_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let bad_file =
+        frontend(
+            "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+            "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
+            "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
+            "^attrs.base_type(u16) ^attrs.width(16) ^attrs.discrete_tag "
+            "pub enum SlotId { invalid: 0xFFFF, at: 0..0xFFFF, } "
+            "fn bad() -> SlotId { SlotId.at(0xFFFFu16) }",
+            bad_fc.ref.strings,
+        );
+    var bad_input = UnitInput.new(bad_file.ref, ingest_file(bad_fc.ref, bad_file.ref)).unwrap();
+    bad_input.attrs_root = bad_file.module;
+    bad_input.builtin_root = bad_file.module;
+    literals.prepare_literals(bad_fc.ref, bad_input);
+    var bad_pt = PerThread<bad_fc.ref>.new(0u8);
+    register(bad_input, bad_pt.ref);
+    let bad_fn = find(bad_fc.ref, bad_input, "bad");
+    let bad_res = freeze.elaborate_fn_body(bad_pt.ref, bad_input, bad_fn)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(bad_res matches error ElabErr.InvalidCall);
+}
+
+test open_inline_for_keeps_frame_dependent_const_type_and_rejects_outer_type_param {
+    var code = 0u16;
+    let ok =
+        "pub trait Tag { fn tag() -> u32; } "
+        "pure comptime fn Pick(i: usize) -> Type { u32 } "
+        "fn check_all(comptime n: usize) -> u32 { "
+        "    var acc = 0u32; "
+        "    inline for i in 0usize..n { "
+        "        const Elem: Type = Pick(i); "
+        "        acc = acc + Elem.as(Tag).tag(); "
+        "    } "
+        "    acc "
+        "}";
+    let body = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("open inline for const type failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.inline_control));
+
+    let bad =
+        "pub trait Tag { fn tag() -> u32; } "
+        "fn bad(comptime n: usize) -> u32 where T { "
+        "    var acc = 0u32; "
+        "    inline for _ in 0usize..n { acc = acc + T.as(Tag).tag(); } "
+        "    acc "
+        "}";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error _);
+}
+
+test inherent_comptime_method_solves_enclosing_impl_parameters_for_direct_and_deferred_calls {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "struct Pair where A, B {} "
+        "impl Pair<A, B> where A, B { "
+        "    pub pure comptime fn Pick(second: bool) -> Type { if second { B } else { A } } "
+        "} "
+        "typealias First = Pair<u16, u64>.Pick(false); "
+        "typealias Second = Pair<u16, u64>.Pick(true);";
+    let file = frontend(src, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "First"), TermId.ty_u16);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Second"), TermId.ty_u64);
+
+    var code = 0u16;
+    let deferred_ok =
+        "struct Pair where A, B {} "
+        "impl Pair<A, B> where A, B { "
+        "    pub pure comptime fn Pick(second: bool) -> Type { if second { B } else { A } } "
+        "} "
+        "fn take(comptime second: bool, x: Pair<u16, u64>.Pick(second)) -> Pair<u16, u64>.Pick(second) { x } "
+        "fn run() -> u64 { take(true, 9u64) }";
+    let _ = expr_tests.program(deferred_ok, code.ref)! {
+        err => std.panic.panic("deferred inherent comptime call failed {} {}", code, err'tag_name),
+    }
+
+    let deferred_bad =
+        "struct Pair where A, B {} "
+        "impl Pair<A, B> where A, B { "
+        "    pub pure comptime fn Pick(second: bool) -> Type { if second { B } else { A } } "
+        "} "
+        "fn take(comptime second: bool, x: Pair<u16, u64>.Pick(second)) -> Pair<u16, u64>.Pick(second) { x } "
+        "fn run() -> u64 { take(true, 9u16) }";
+    std.panic.assert(expr_tests.program(deferred_bad, code.ref) matches error _);
+}
+
+test derivation_guard_evaluates_integer_size_comparisons_and_rejects_zst {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "trait Marker {} "
+        "struct NonEmpty { v: u32, } "
+        "struct Empty {} "
+        "impl Marker for NonEmpty where requires Type.size_of(Self) > 0usize {} "
+        "impl Marker for Empty where requires Type.size_of(Self) > 0usize {}";
+    let file = frontend(src, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+
+    var checked = 0usize;
+    for i in 0usize..file.owner_count() {
+        let owner = file.owners_slice()[i].*;
+        continue while owner.item_tag != .impl_trait_def;
+        let id = input.decl(i).unwrap();
+        let node = file.ref.node(owner.node).unwrap();
+        for j in 0usize..node.children.len_usize() {
+            let child = file.ref.child(owner.node, j).unwrap();
+            continue while not (file.ref.element(child) matches .clause(.requires_clause)?);
+            let res = derivation.check(fc.ref, input, id, child);
+            if checked == 0usize {
+                res.unwrap();
+            } else {
+                std.panic.assert(res matches error ElabErr.TypeMismatch);
+            }
+            checked += 1usize;
+        }
+    }
+    std.panic.assert_eq(checked, 2usize);
+}
+
+test signature_demands_non_literal_const_type_and_rejects_self_cycle {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "struct Boxed { v: u32, } "
+        "pure comptime fn choose_ty(flag: bool) -> Type { if flag { Boxed } else { u8 } } "
+        "const Chosen: Type = choose_ty(true); "
+        "const ViaBranch: Type = if true { choose_ty(true) } else { u8 }; "
+        "struct Holder { a: Chosen, b: Chosen, c: ViaBranch, }";
+    let file = frontend(src, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    let boxed = registered_signature(fc.ref, input, "Boxed");
+    let _ = registered_signature(fc.ref, input, "Holder");
+    let holder = find(fc.ref, input, "Holder");
+    let chosen = find(fc.ref, input, "Chosen");
+    std.panic.assert_eq(fc.ref.field_type(holder, 0usize), boxed);
+    std.panic.assert_eq(fc.ref.field_type(holder, 1usize), boxed);
+    std.panic.assert_eq(fc.ref.field_type(holder, 2usize), boxed);
+    std.panic.assert_eq(fc.ref.const_value(chosen).unwrap().unwrap().term(), boxed);
+
+    var bad_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let bad_file = frontend("const Loop: Type = Loop; struct Bad { x: Loop, }", bad_fc.ref.strings);
+    let bad_input = UnitInput.new(bad_file.ref, ingest_file(bad_fc.ref, bad_file.ref)).unwrap();
+    let bad_struct = find(bad_fc.ref, bad_input, "Bad");
+    var bad_pt = PerThread<bad_fc.ref>.new(0u8);
+    let rejected = elaborate_decl_sig(bad_pt.ref, bad_input, bad_struct)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(rejected matches error _);
+}
+
+test associated_resolved_def_type_family_reduces_ordinary_closure_body {
+    var code = 0u16;
+    let ok =
+        "trait Collector { "
+        "    assoc Tmp: pure comptime fn(Type) -> Type; "
+        "    fn init() -> Tmp(S) where S; "
+        "    fn finish(tmp: *Tmp(S), x: S) -> u32 where S; "
+        "} "
+        "struct Bag {} "
+        "impl Collector for Bag { "
+        "    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void } "
+        "    fn init() -> Tmp(S) where S { () } "
+        "    fn finish(_tmp: *Tmp(S), _x: S) -> u32 where S { 7u32 } "
+        "} "
+        "fn run() -> u32 { var t = Bag.as(Collector).init<u8>(); Bag.as(Collector).finish(t.ref, 1u8) }";
+    let _ = expr_tests.program(ok, code.ref, .nested_owner = true)! {
+        err => std.panic.panic("ordinary type family impl failed {} {}", code, err'tag_name),
+    }
+
+    let bad =
+        "trait Collector { "
+        "    assoc Tmp: pure comptime fn(Type) -> Type; "
+        "    fn init() -> Tmp(S) where S; "
+        "} "
+        "struct Bag {} "
+        "impl Collector for Bag { "
+        "    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void } "
+        "    fn init() -> Tmp(S) where S { 1u32 } "
+        "} "
+        "fn run() {}";
+    std
+        .panic
+        .assert(expr_tests.program(bad, code.ref, .nested_owner = true) matches error ElabErr.TypeMismatch);
+}
+
+test derivation_guard_measures_unpublished_source_nominals_before_signature_publication {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "trait Marker {} "
+        "struct NonEmpty { raw: u32, } "
+        "struct Nested { inner: NonEmpty, } "
+        "newtype Handle = u64; "
+        "struct Empty {} "
+        "impl Marker for NonEmpty where requires Type.size_of(Self) > 0usize {} "
+        "impl Marker for Nested where requires Type.size_of(Self) > 0usize {} "
+        "impl Marker for Handle where requires Type.size_of(Self) > 0usize {} "
+        "impl Marker for Empty where requires Type.size_of(Self) > 0usize {}";
+    let file = frontend(src, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+
+    -- Deliberately skip `register(input, pt.ref)` to match `index_impls` running
+    -- before `signatures_inline` publishes nominal field tables into `fc.decls`.
+    var checked = 0usize;
+    for i in 0usize..file.owner_count() {
+        let owner = file.owners_slice()[i].*;
+        continue while owner.item_tag != .impl_trait_def;
+        let id = input.decl(i).unwrap();
+        let node = file.ref.node(owner.node).unwrap();
+        for j in 0usize..node.children.len_usize() {
+            let child = file.ref.child(owner.node, j).unwrap();
+            continue while not (file.ref.element(child) matches .clause(.requires_clause)?);
+            let res = derivation.check(fc.ref, input, id, child);
+            if checked < 3usize {
+                res.unwrap();
+            } else {
+                std.panic.assert(res matches error ElabErr.TypeMismatch);
+            }
+            checked += 1usize;
+        }
+    }
+    std.panic.assert_eq(checked, 4usize);
+}
+
+test extended_variadic_call_collects_properties_for_comptime_const_type_and_rejects_bad_callee {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: Seq<Type>> -> Type = .Tuple'builtin; "
+        "pub trait ExtendedVariadicCollector { "
+        "    comptime fn comptime_extended_variadic_collect(properties: Ps) -> Self where Ps; "
+        "} "
+        "pub struct Props where V { ok: bool, } "
+        "comptime impl ExtendedVariadicCollector for Props<V> where V { "
+        "    comptime fn comptime_extended_variadic_collect(properties: Ps) -> Props<V> where Ps { "
+        "        Props<V> { ok: Ps == Object and V == Type } "
+        "    } "
+        "} "
+        "pub pure comptime fn LinkLike(..._ignore: Tuple<>, ...symbols: Props<Type>) -> Type { "
+        "    if symbols.ok { u64 } else { u8 } "
+        "} "
+        "const Linked: Type = LinkLike { foo: fn(usize) -> usize, bar: fn() -> void }; "
+        "struct Holder { value: Linked, }";
+    let file = frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let collected = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => std.panic.panic("impl diag {} {}", d.code.number, d.message.as_str()),
+    }
+    collected.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let holder = find(fc.ref, input, "Holder");
+    std.panic.assert_eq(fc.ref.field_type(holder, 0usize), TermId.ty_u64);
+
+    var code = 0u16;
+    let bad = "fn plain(x: u32) -> u32 { x } fn run() -> u32 { plain { a: 1u32 } }";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.InvalidCall);
 }

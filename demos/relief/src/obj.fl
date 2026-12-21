@@ -1,0 +1,96 @@
+use builtin.StepIterator;
+use mesh_kit.{V, v}
+use std.prelude.*;
+
+pub struct Triangle {
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+}
+
+derive Clone, Copy for Triangle;
+
+pub struct Model {
+    pub points: Vec<V>,
+    pub faces: Vec<Triangle>,
+}
+
+pub fn number(word: str) -> ?f32 {
+    let value = builtin.text.parse_f32(word)! {
+        _ => return null,
+    }
+    return null while not value.is_finite();
+    value
+}
+
+-- OBJ position indices start at one. Negative indices are relative to
+-- the list of vertices already read, including on textured faces.
+fn vertex(word: str, count: usize) -> ?usize {
+    let (head, _) = word.split_once("/").unwrap_or((word, ""));
+    let n = builtin.text.parse_i128_radix(head, 10u32)! {
+        _ => return null,
+    }
+    let index = if n < 0i128 { count.as(i128) + n } else { n - 1i128 }
+    return null while index < 0i128 or index >= count.as(i128);
+    index.as(usize)
+}
+
+impl Model {
+    pub fn parse(source: str) -> ?Self {
+        var points = Vec<V>.new();
+        var faces = Vec<Triangle>.new();
+        for line in source.lines() {
+            let (code, _) = line.split_once("#").unwrap_or((line, ""));
+            var parts = code.split_ascii_whitespace();
+            let tag? = parts.next() else { continue; }
+            if tag == "v" {
+                let x = number(parts.next()?)?;
+                let y = number(parts.next()?)?;
+                let z = number(parts.next()?)?;
+                points.push(v(x, y, z));
+            } else if tag == "f" {
+                let a = vertex(parts.next()?, points.len())?;
+                var b = vertex(parts.next()?, points.len())?;
+                var c = vertex(parts.next()?, points.len())?;
+                faces.push(Triangle { a: a, b: b, c: c });
+                while parts.next() is word? do {
+                    b = c;
+                    c = vertex(word, points.len())?;
+                    faces.push(Triangle { a: a, b: b, c: c });
+                }
+            }
+        }
+        return null while faces.is_empty();
+        Self { points: points, faces: faces }
+    }
+
+    -- Fit the bounding sphere before rotating, keeping scale fixed across views.
+    pub fn orient(*self, yaw: f32, pitch: f32) -> bool {
+        var low = self.points[0usize].*;
+        var high = low;
+        for i in 1usize..self.points.len() {
+            let p = self.points[i].*;
+            low = v(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z));
+            high = v(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z));
+        }
+        let center = low.mul(0.5f32).add(high.mul(0.5f32));
+        var radius2 = 0.0f32;
+        for i in 0usize..self.points.len() {
+            let p = self.points[i].*.sub(center);
+            radius2 = radius2.max(p.x * p.x + p.y * p.y + p.z * p.z);
+        }
+        return false while radius2 <= 0.0f32 or not radius2.is_finite();
+        let scale = 1.0f32 / radius2.sqrt();
+        let sy = yaw.sin();
+        let cy = yaw.cos();
+        let sp = pitch.sin();
+        let cp = pitch.cos();
+        for i in 0usize..self.points.len() {
+            let p = self.points[i].*.sub(center).mul(scale);
+            let x = p.x * cy + p.z * sy;
+            let z = p.z * cy - p.x * sy;
+            self.points[i].* = v(x, p.y * cp - z * sp, p.y * sp + z * cp);
+        }
+        true
+    }
+}

@@ -1,4 +1,4 @@
-typealias Word = .usize'builtin;
+typealias Word = usize;
 
 fn next(value: Word) -> Word
 where

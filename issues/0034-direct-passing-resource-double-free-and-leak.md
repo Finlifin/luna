@@ -1,6 +1,8 @@
 # Issue 0034 · `^attrs.effects.direct_passing` 缺失非 `Copy`/`Linear`/`Drop` 资源检查与退出清理，导致安全代码双重释放与资源泄漏
 
-**待修复 · 严重度：Critical（Safe Soundness / Double-Free of Owned Resource & Silent `Drop`/`Linear` Leaks）。** 按[安装时求值与直接传值](../docs/algebraic-effect-and-delimited-continuation/direct-passing.md#行与隐式传值)（第 36 行）与[运行时实现设计引导](../docs/algebraic-effect-and-delimited-continuation/direct-passing.md#运行时实现设计引导)（第 154 行）：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（Safe Soundness / Double-Free of Owned Resource & Silent `Drop`/`Linear` Leaks）。** 按[安装时求值与直接传值](../docs/algebraic-effect-and-delimited-continuation/direct-passing.md#行与隐式传值)（第 36 行）与[运行时实现设计引导](../docs/algebraic-effect-and-delimited-continuation/direct-passing.md#运行时实现设计引导)（第 154 行）：
 > “属性不提供隐式 Clone。一个可复制的数值可以被反复交付，指针的复制保留其可达依赖；一个只能消费一次的结果仍按实际使用检查，不能从多次请求复制 owner。”
 > “退出安装时，只清理仍由实例持有的责任。”
 

@@ -1,15 +1,5 @@
 -- The handler borrows one live closure environment across two requests.
 -- Neither the function type nor the closure type is given a Copy implementation.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
 effect inspect(pointer: *bool) -> bool;
 
 fn subject(pointer: *bool) -> #inspect bool {

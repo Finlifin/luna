@@ -6,7 +6,7 @@ use luna_pool.{RawTermTag, SemanticPool, TermId}
 use meta_tests.call;
 use std.prelude.*;
 
-fn pair(b: *BodyIrBuilder<>) -> ExprId {
+fn pair(b: *BodyIrBuilder) -> ExprId {
     let key = SymId.new(7u32).unwrap();
     let left = b.push_expr(RawOp.lit_u64, 5u64, ty(TermId.ty_u32));
     let right = b.push_expr(RawOp.lit_u64, 9u64, ty(TermId.ty_u64));
@@ -15,7 +15,7 @@ fn pair(b: *BodyIrBuilder<>) -> ExprId {
 }
 
 test object_duplicate_lookup_observes_the_last_domain_after_freeze {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var original = builder();
     let src = pair(original.ref);
     let body = original.finish(src).unwrap();
@@ -57,7 +57,7 @@ test object_duplicate_lookup_observes_the_last_domain_after_freeze {
 }
 
 test object_editing_preserves_names_types_and_prior_snapshots {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let opt = pool.alloc_term(RawTermTag.optional, TermId.ty_symbol.raw_u32());
     let obj = TermId.ty_object;
     for step in 0usize..7usize {

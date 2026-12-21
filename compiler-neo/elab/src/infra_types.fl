@@ -6,7 +6,7 @@
 use effects as effect_ops;
 use luna_base.{DeclId, FnModifiers, SymId}
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.{RawTermTag, TermId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
 use sigs.{Binder, lookup, primitive, reference}
 use std.prelude.*;
 use unit_elab.ElabErr;
@@ -233,6 +233,13 @@ impl:types Binder {
                 }
                 if ty == .projection {
                     return self.project(id, name);
+                }
+
+                if input.synth_bindings is bindings? do {
+                    for i in 0usize..bindings.len() {
+                        let (sym, bound_ty) = bindings[i].*;
+                        return bound_ty while sym == name;
+                    }
                 }
 
                 let text = fc.strings.get(name).unwrap_or("");
@@ -529,6 +536,9 @@ impl:types Binder {
     }
 
     fn receiver(*self) -> !ElabErr TermId {
+        if self.input.synth_self.* is target? do {
+            return target;
+        }
         if self.trait_subject.* is term? do {
             return term;
         }
@@ -601,8 +611,8 @@ impl:types Binder {
 
         -- A static retains its identity even after its initial contents
         -- have been evaluated by the constant provider.
-        if fc.decls.source(id) is item? do {
-            if item.owner.item_tag == .static_def {
+        if fc.metadata(id) is meta! do {
+            if meta.is_static {
                 return fc.pool.alloc_term(RawTermTag.runtime_global, id.raw_u32());
             }
         }
@@ -645,6 +655,23 @@ impl:types Binder {
                             var target = self.nested(id)!;
                             return target.address(target.child(value, 0usize)!)!;
                         }
+                    }
+
+                    if self.invocations.* is calls? do {
+                        return error ElabErr.BudgetExhausted while id == self.decl.*;
+                        var target = self.nested(id)!;
+                        let domain = if target.expression(owner.node, 0usize) is ann? do {
+                            target.resolve(ann)!
+                        } else {
+                            TermId.ty_any
+                        }
+                        let site = infra_invocations.Site {
+                            caller: self.decl.*,
+                            expression: owner.node,
+                            callee: id,
+                            domain: domain,
+                        }
+                        return calls.demand(site, Slice<TypeRef>.empty(), Slice<TermId>.empty());
                     }
                 }
             }
@@ -733,6 +760,21 @@ impl:types Binder {
 
         if effects {
             return inner while operations == 0u32;
+
+            -- Flatten stacked `#a #b T` into a single canonical effect row
+            -- so ambient slot lookup, body return checking, and IIR verification
+            -- all observe the complete operation list and inner return type.
+            var base = inner;
+            while fc.pool.tag_of(base) == RawTermTag.effect_qualified {
+                let inner_ops = fc.pool.extra_word(base, 1usize).unwrap();
+                let end = fc.pool.extra_slice(base).len_usize();
+                for k in 2usize..end {
+                    words.push(fc.pool.extra_word(base, k).unwrap());
+                }
+                operations += inner_ops;
+                base = TermId.from_raw(fc.pool.extra_word(base, 0usize).unwrap()).unwrap();
+            }
+            words[0usize].* = base.raw_u32();
             words[1usize].* = operations;
             fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice())
         } else {
@@ -766,7 +808,7 @@ test qualified_type_values_before_signature_publication {
 }
 
 test inherited_quote_reads_use_the_carrier_in_the_enclosing_binder {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let text =
         "struct Box where T, quote .p: lift *T = default {} "
         "impl Box<T,.p=p> where T, quote p: lift *T { fn get(*self) -> *T { p } }";

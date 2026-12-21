@@ -61,6 +61,27 @@ pub trait PtcOracle {
         budget: &mut Budget,
     ) -> PtcDecision;
 
+    /// Prove `not (subject :- interface<args>)` from PTC premises.
+    fn prove_not_trait_bound(
+        &mut self,
+        _subject: TermId,
+        _interface: DeclId,
+        _args: &[TermId],
+        _budget: &mut Budget,
+    ) -> PtcDecision {
+        PtcDecision::Unknown
+    }
+
+    /// Prove a symbolic comptime boolean predicate `expr == expected` from PTC premises.
+    fn prove_comptime_pred(
+        &mut self,
+        _expr: TermId,
+        _expected: bool,
+        _budget: &mut Budget,
+    ) -> PtcDecision {
+        PtcDecision::Unknown
+    }
+
     /// Prove `[not] Type.predicates.<pred>(subject)` from PTC premises.
     fn prove_type_pred(
         &mut self,
@@ -204,6 +225,51 @@ impl<W: PtcQueryWorld + ?Sized> PtcOracle for FcuPtcAdapter<'_, W> {
         };
         self.stack
             .prove_trait_bound(self.world, subject, interface, args_slice, pb)
+            .into()
+    }
+
+    fn prove_not_trait_bound(
+        &mut self,
+        subject: TermId,
+        interface: DeclId,
+        args: &[TermId],
+        budget: &mut Budget,
+    ) -> PtcDecision {
+        if budget.charge(1).is_err() {
+            return PtcDecision::BudgetExhausted;
+        }
+        let pb = Self::to_ptc_budget(budget);
+        let args_slice = if args.is_empty() {
+            ExtraSlice::EMPTY
+        } else {
+            self.world.pool().alloc_term_slice(self.tid, args)
+        };
+        let goal = Formula::Not(Box::new(Formula::has_trait(subject, interface, args_slice)));
+        self.stack.entails(self.world, &goal, pb).into()
+    }
+
+    fn prove_comptime_pred(
+        &mut self,
+        expr: TermId,
+        expected: bool,
+        budget: &mut Budget,
+    ) -> PtcDecision {
+        if budget.charge(1).is_err() {
+            return PtcDecision::BudgetExhausted;
+        }
+        let pb = Self::to_ptc_budget(budget);
+        let rhs = if expected {
+            TermId::VAL_TRUE
+        } else {
+            TermId::VAL_FALSE
+        };
+        self.stack
+            .prove_type_eq(
+                self.world,
+                TypeRef::from_closed(expr),
+                TypeRef::from_closed(rhs),
+                pb,
+            )
             .into()
     }
 

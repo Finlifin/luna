@@ -1,0 +1,269 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use std.prelude.*;
+
+pub enum Placement {
+    before,
+    inside,
+    after,
+}
+
+derive Clone, Copy, Eq for Placement;
+
+pub struct Branch where T {
+    pub key: usize,
+    pub depth: usize,
+    pub folder: bool,
+    pub expanded: bool,
+    pub data: T,
+}
+
+derive Clone, Copy for Branch<T> where T :- Copy;
+
+-- Preorder storage. Keys survive moves and are never reused after deletion.
+-- A collapsed node hides descendants without changing their expansion state.
+pub struct Outline where T {
+    items: Vec<Branch<T>>,
+    next_key: usize = 1usize,
+}
+
+impl Outline<T> where T :- Copy {
+    pub fn new() -> Self = Outline<T> { items: Vec<Branch<T>>.new() }
+    pub fn len(*self) -> usize = self.items.len();
+    pub fn row(*self, index: usize) -> ?Branch<T> = self.items.get(index);
+
+    pub fn index(*self, key: usize) -> ?usize {
+        for i in 0usize..self.len() {
+            return i while self.items[i].key.* == key;
+        }
+        null
+    }
+
+    pub fn find(*self, key: usize) -> ?Branch<T> {
+        let i? = self.index(key) else { return null; }
+        self.row(i)
+    }
+
+    pub fn set(*self, key: usize, data: T) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and connect(data'cell, self),
+    {
+        let i? = self.index(key) else { return false; }
+        self.items[i].data.* = data;
+        true
+    }
+
+    pub fn toggle(*self, key: usize) -> bool {
+        let i? = self.index(key) else { return false; }
+        return false while not self.items[i].folder.*;
+        self.items[i].expanded.* = not self.items[i].expanded.*;
+        true
+    }
+
+    pub fn end_index(*self, i: usize) -> usize {
+        return self.len() while i >= self.len();
+        let d = self.items[i].depth.*;
+        var j = i + 1usize;
+        while j < self.len() and self.items[j].depth.* > d {
+            j += 1usize;
+        }
+        j
+    }
+
+    pub fn visible(*self) -> Vec<usize> {
+        var result = Vec<usize>.new();
+        var i = 0usize;
+        while i < self.len() {
+            result.push(i);
+            i = if self.items[i].expanded.* { i + 1usize } else { self.end_index(i) }
+        }
+        result
+    }
+
+    pub fn append(*self, parent: ?usize, data: T, .folder: bool = false) -> ?usize
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.items.buffer()) and connect(data'cell, self),
+    {
+        var at = self.len();
+        var depth = 0usize;
+        if parent is key? do {
+            let i? = self.index(key) else { return null; }
+            return null while not self.items[i].folder.*;
+            at = self.end_index(i);
+            depth = self.items[i].depth.* + 1usize;
+            self.items[i].expanded.* = true;
+        }
+        let id = self.next_key.*;
+        self.next_key.* += 1usize;
+        let _ = self.items.insert(at, Branch<T> { key: id, depth: depth, folder: folder, expanded: true, data: data });
+        id
+    }
+
+    pub fn erase(*self, key: usize) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.items.buffer()),
+    {
+        let i? = self.index(key) else { return false; }
+        let end = self.end_index(i);
+        var j = i;
+        for k in end..self.len() {
+            self.items[j].* = self.items[k].*;
+            j += 1usize;
+        }
+        self.items.truncate(j);
+        true
+    }
+
+    pub fn accepts(*self, key: usize, target: usize, place: Placement) -> bool {
+        let a? = self.index(key) else { return false; }
+        let b? = self.index(target) else { return false; }
+        (b < a or b >= self.end_index(a)) and (place != .inside or self.items[b].folder.*)
+    }
+
+    pub fn relocate(*self, key: usize, target: usize, place: Placement) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.items.buffer()),
+    {
+        return false while not self.accepts(key, target, place);
+        let a = self.index(key).unwrap();
+        let b = self.index(target).unwrap();
+        let end = self.end_index(a);
+        let dest = if place == .before { b } else { self.end_index(b) }
+        let depth = self.items[b].depth.* + if place == .inside { 1usize } else { 0usize }
+        let prior = self.items[a].depth.*;
+        if place == .inside {
+            self.items[b].expanded.* = true;
+        }
+        for i in a..end {
+            self.items[i].depth.* = self.items[i].depth.* - prior + depth;
+        }
+
+        -- Rotate the two adjacent spans in place, preserving both orders.
+        if dest < a {
+            self.reverse(dest, a);
+            self.reverse(a, end);
+            self.reverse(dest, end);
+        } else if dest > end {
+            self.reverse(a, end);
+            self.reverse(end, dest);
+            self.reverse(a, dest);
+        }
+        true
+    }
+
+    fn reverse(*self, start: usize, end: usize) {
+        for i in 0usize..((end - start) / 2usize) {
+            let _ = self.items.swap(start + i, end - 1usize - i);
+        }
+    }
+
+    -- Fraction of the target row under the pointer. Keep an edge band
+    -- for sibling placement even on expanded and empty containers.
+    pub fn drop_zone(*self, key: usize, target: usize, fraction: f32) -> ?Placement {
+        let row? = self.find(target) else { return null; }
+        return null while not fraction.is_finite() or fraction < 0.0f32 or fraction > 1.0f32;
+        let place = if row.folder and fraction >= 0.24f32 and fraction <= 0.76f32 {
+            Placement.inside
+        } else if fraction < 0.5f32 {
+            Placement.before
+        } else {
+            Placement.after
+        }
+        if self.accepts(key, target, place) { place } else { null }
+    }
+
+    -- An ancestor rail continues through this row when the next visible
+    -- row still belongs to that level. The elbow itself marks a child.
+    pub fn continues(*self, index: usize, level: usize) -> bool {
+        let item? = self.row(index) else { return false; }
+        return false while level >= item.depth;
+        let i = if item.expanded { index + 1usize } else { self.end_index(index) }
+        let next? = self.row(i) else { return false; }
+        next.depth > level
+    }
+}
+
+-- Categorical predicates. Field numbers index the supplied sample, and
+-- values are a set of category indices in [0, 64). Missing fields fail.
+pub enum Rule {
+    group(bool),
+    member(usize, u64, bool),
+}
+
+derive Clone, Copy, Eq for Rule;
+
+impl Rule {
+    pub fn bit(value: usize) -> u64 {
+        if value < 64usize { 1u64.wrapping_shl(value.as(u32)) } else { 0u64 }
+    }
+
+    -- Fold from leaves to root without recursion. Empty groups fail closed.
+    pub fn evaluate(tree: *Outline<Rule>, sample: Slice<usize>, .any: bool = false) -> bool {
+        var stack = Vec<bool>.new();
+        var levels = Vec<usize>.new();
+        var i = tree.len();
+        while i > 0usize {
+            i -= 1usize;
+            let row = tree.row(i).unwrap();
+            return false while row.folder != (row.data matches .group(_));
+            let result = row.data match {
+                .member(field, mask, exclude) => {
+                    let bit = if field < sample.len() { Self.bit(sample[field].*) } else { 0u64 }
+                    let found = builtin.math.bit_and(mask, bit) != 0u64;
+                    mask != 0u64 and bit != 0u64 and found != exclude
+                },
+                .group(either) => {
+                    var value = not either;
+                    var populated = false;
+                    while levels.len() > 0usize and levels[levels.len() - 1usize].* > row.depth {
+                        let child = stack.pop().unwrap();
+                        value = if either { value or child } else { value and child }
+                        populated = true;
+                        let _ = levels.pop();
+                    }
+                    populated and value
+                },
+            }
+            stack.push(result);
+            levels.push(row.depth);
+        }
+        return false while stack.len() == 0usize;
+        for j in 0usize..stack.len() {
+            return any while stack[j].* == any;
+        }
+        not any
+    }
+}
+
+test moving_whole_branches {
+    var tree = Outline<usize>.new();
+    let a = tree.append(null, 0usize, .folder = true).unwrap();
+    let b = tree.append(a, 1usize, .folder = true).unwrap();
+    let c = tree.append(b, 2usize).unwrap();
+    let d = tree.append(null, 3usize, .folder = true).unwrap();
+    assert(not tree.relocate(a, b, .inside) and not tree.relocate(b, c, .after));
+    assert(not tree.relocate(d, c, .inside));
+    assert(tree.continues(1usize, 0usize) and not tree.continues(2usize, 1usize));
+    assert(tree.drop_zone(a, d, 0.5f32) == Placement.inside and tree.drop_zone(d, c, 0.8f32) == Placement.after);
+    assert(tree.toggle(b) and tree.visible().len() == 3usize);
+    assert(tree.relocate(b, d, .inside));
+    assert(tree.row(1usize).unwrap().key == d and tree.find(c).unwrap().depth == 2usize);
+    assert(tree.relocate(b, a, .before) and tree.find(c).unwrap().depth == 1usize);
+    assert(tree.toggle(b) and tree.visible().len() == 4usize);
+    assert(tree.relocate(a, b, .after) and tree.row(2usize).unwrap().key == a);
+    assert(tree.erase(b) and (tree.find(c) matches null) and tree.len() == 2usize);
+}
+
+test nested_rules {
+    var tree = Outline<Rule>.new();
+    let group = tree.append(null, .group(true), .folder = true).unwrap();
+    let a = tree.append(group, .member(0usize, 5u64, false)).unwrap();
+    let b = tree.append(group, .member(1usize, 1u64, true)).unwrap();
+    let data = [2usize, 0usize];
+    assert(Rule.evaluate(tree.ref, data.as_slice()));
+    assert(tree.toggle(group) and tree.set(group, .group(false)));
+    assert(not Rule.evaluate(tree.ref, data.as_slice()));
+    assert(tree.relocate(b, group, .after) and Rule.evaluate(tree.ref, data.as_slice(), .any = true));
+    assert(tree.erase(a) and not Rule.evaluate(tree.ref, data.as_slice(), .any = true));
+}

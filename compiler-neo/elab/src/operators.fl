@@ -1,13 +1,24 @@
-use exprs.{Expressions, ty}
+use exprs.{Expressions, NullCheck, ty}
 use literals.{int_info, is_float}
-use luna_body_ir.{BodyOperand, ExprId, MatchArm, PatId, RawOp, RawPatOp, VariantDomain, pack2, pack_sub}
+use luna_body_ir.{
+    BodyOperand,
+    ExprId,
+    LocalIdx,
+    MatchArm,
+    PatId,
+    RawOp,
+    RawPatOp,
+    VariantDomain,
+    pack2,
+    pack_sub,
+}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn operation(fc: *Fcu<>, symbol: str, t: TermId) -> !ElabErr RawOp {
+fn operation(fc: *Fcu, symbol: str, t: TermId) -> !ElabErr RawOp {
     let fp = is_float(t);
     let integral = int_info(fc, t).is_some();
     let numeric = integral or fp;
@@ -36,10 +47,10 @@ fn operation(fc: *Fcu<>, symbol: str, t: TermId) -> !ElabErr RawOp {
     }
 }
 
-fn scalar_cast_type(fc: *Fcu<>, t: TermId, source: bool) -> bool =
+fn scalar_cast_type(fc: *Fcu, t: TermId, source: bool) -> bool =
     int_info(fc, t).is_some() or is_float(t) or t == TermId.ty_char or (source and t == TermId.ty_bool);
 
-fn scalar_code(fc: *Fcu<>, symbol: str, t: TermId, unary: bool) -> ?RawOp {
+fn scalar_code(fc: *Fcu, symbol: str, t: TermId, unary: bool) -> ?RawOp {
     if unary {
         return RawOp.float_neg while symbol == "-" and is_float(t);
         return RawOp.int_neg while symbol == "-" and int_info(fc, t).is_some();
@@ -64,8 +75,10 @@ derive Copy, Clone for InlineStore;
 
 impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn unsafe_access(*self) -> bool {
+        return true while self.unsafe_scope.* == self.frames.len();
+        return false while self.quote_scope.*.is_some();
         let owner? = self.input.*.owner(self.source_owner()) else { return false; }
-        self.unsafe_scope.* == self.frames.len() or (owner.modifiers.is_unsafe and self.frames.is_empty())
+        owner.modifiers.is_unsafe and self.frames.is_empty()
     }
 
     fn check_place(*self, id: HirNodeId) -> !ElabErr ExprId {
@@ -101,6 +114,34 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         row.kind matches .packed_bit or .packed_byte
     }
 
+    fn projects_packed_field(*self, id: ExprId) -> bool {
+        let body = self.unit.*.body.body;
+        var cur = id;
+        for _ in 0usize..32usize {
+            let op = body.op_of(cur);
+            if op == RawOp.field {
+                let base = ExprId.new(body.raw_data_of(cur).unwrap().as(u32)).unwrap();
+                return true while self.packed_field(self.value_type(base));
+                cur = base;
+                continue;
+            }
+            if op == RawOp.anon_field or op == RawOp.read_ptr {
+                cur = ExprId.new(body.raw_data_of(cur).unwrap().as(u32)).unwrap();
+                continue;
+            }
+            if op == RawOp.ptr_field {
+                let base = ExprId.new(body.raw_data_of(cur).unwrap().as(u32)).unwrap();
+                if self.pointee(self.value_type(base)) is inner? do {
+                    return true while self.packed_field(inner);
+                }
+                cur = base;
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
     fn packed_address(*self) -> ElabErr {
         self
             .reject(
@@ -125,7 +166,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- The representation can use a niche and the payload need not support
     -- equality. Only the non-literal operand is evaluated.
     fn compare_null(*self, n: HirNode, id: HirNodeId, equal: bool) -> !ElabErr ExprId {
-        let source = self.check(id, null)!;
+        let source = self.check_place(id)!;
 
         -- Observe the tag through reachability but keep the original scrutinee
         -- and its provenance on the match plan.
@@ -137,7 +178,28 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let absent = self.emit(n, RawOp.lit_bool, equal.select(1u64, 0u64), out);
         let present = self.emit(n, RawOp.lit_bool, equal.select(0u64, 1u64), out);
         let arms = [MatchArm { pattern: none, body: absent }, MatchArm { pattern: other, body: present }];
-        self.finish_match(n, source, arms.as_slice(), Slice<VariantDomain>.empty(), out, false)
+        let matched =
+            self.finish_match(n, source, arms.as_slice(), Slice<VariantDomain>.empty(), out, false)!;
+        if self.unit.*.body.body.op_of(source) == RawOp.local {
+            if self.unit.*.body.body.raw_data_of(source) is raw? do {
+                if LocalIdx.new(raw.as(u32)) is slot? do {
+                    if self.operand_type(t) is inner? do {
+                        self
+                            .null_checks
+                            .push(
+                                NullCheck {
+                                    expr: matched,
+                                    slot: slot,
+                                    version: self.local_version(slot),
+                                    non_null_on_true: not equal,
+                                    inner: inner,
+                                },
+                            );
+                    }
+                }
+            }
+        }
+        matched
     }
 
     fn enum_ordinal(*self, n: HirNode, value: ExprId, domain: VariantDomain) -> !ElabErr ExprId {
@@ -171,7 +233,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let payload = fc.field_type(d, j).ok_or(ElabErr.InvalidDeclaration)!;
             return null while payload != TermId.ty_unit;
         }
-        if ingest.builtin_trait(fc, self.input.*, "Eq") is iface? do {
+        if ingest.builtin_trait(fc, self.input.*, "Eq") is runtime_iface? do {
+            let iface = if self.phase() == .comptime_phase {
+                self.unit.*.overlay.lookup(.comptime_trait(runtime_iface)).unwrap_or(runtime_iface)
+            } else {
+                runtime_iface
+            }
             return null while self.trial_method(t, iface, [t].as_slice(), false)!.is_some();
         }
         let domain = VariantDomain { decl: d, tag_count: meta.fields.len, stable: true, witness: null }
@@ -181,6 +248,22 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.emit(n, op, pack2(lhs.raw_u32(), rhs.raw_u32()), ty(TermId.ty_bool))
     }
 
+    fn proven_scalar(*self, t: TermId) -> ?TermId {
+        let unit = self.unit.*;
+        if unit.ptc.proven_constructor(fc.pool, t) is concrete? do {
+            return concrete;
+        }
+        if
+            unit.ptc.proven_type_pred(fc.pool, t, 19u32)
+                or unit.ptc.proven_type_pred(fc.pool, t, 20u32)
+                or unit.ptc.proven_type_pred(fc.pool, t, 21u32)
+        {
+            return TermId.ty_integer;
+        }
+        return TermId.ty_float while unit.ptc.proven_type_pred(fc.pool, t, 22u32);
+        null
+    }
+
     -- The IR retains its abstract operand type. Only the operation is
     -- fixed here, and only when every admissible constructor agrees.
     fn scalar_operation(*self, t: TypeRef, symbol: str, unary: bool) -> !ElabErr ?RawOp {
@@ -188,13 +271,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return null while t.has_runtime_env()
             or not (tag matches .bound or .bound_large or .rigid_type or .associated_type);
         let unit = self.unit.*;
-        if unit.ptc.proven_constructor(fc.pool, t.core) is concrete? do {
+        if self.proven_scalar(t.core) is concrete? do {
             return scalar_code(fc, symbol, concrete, unary);
         }
 
         var common: ?RawOp = null;
         let uniform = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            let concrete? = unit.ptc.proven_constructor(fc.pool, t.core) else { return false; }
+            let concrete? = self.proven_scalar(t.core) else { return false; }
             let op? = scalar_code(fc, symbol, concrete, unary) else { return false; }
             return false while common.is_some() and common != op;
             common = op;
@@ -211,12 +294,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return false while not (fc.pool.tag_of(t)
             matches .bound or .bound_large or .rigid_type or .associated_type);
         let unit = self.unit.*;
-        if unit.ptc.proven_constructor(fc.pool, t) is known? do {
+        if self.proven_scalar(t) is known? do {
             return scalar_cast_type(fc, known, source);
         }
 
         requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            let known? = unit.ptc.proven_constructor(fc.pool, t) else { return false; }
+            let known? = self.proven_scalar(t) else { return false; }
             scalar_cast_type(fc, known, source)
         }
     }
@@ -268,12 +351,24 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                         printer.format(t).as_str(),
                         printer.format(self.value_type(b)).as_str(),
                     );
-            let protocol? = expr_overloads.binary_operation(symbol) else {
+
+            -- Compound assignments (`+=`, `-=`, `*=`, ...) dispatch through
+            -- the underlying binary operator protocol without the trailing `=`.
+            let is_compound =
+                symbol.len() >= 2usize
+                    and symbol.ends_with("=")
+                    and not (symbol matches "==" or "!=" or "<=" or ">=");
+            let op_symbol = if is_compound {
+                symbol.slice(0u64, (symbol.len() - 1usize).as(u64)).unwrap()
+            } else {
+                symbol
+            }
+            let protocol? = expr_overloads.binary_operation(op_symbol) else {
                 return error self.reject(.TypeMismatch, luna_base.diag_codes.E2269, msg.as_str());
             }
 
             let first = self.issues.len();
-            return self.protocol_operator(n, protocol, a, b)! {
+            let result = self.protocol_operator(n, protocol, a, b)! {
                 err => {
                     return error err while self.issues.len() != first
                         or err == ElabErr.Ambiguous
@@ -281,6 +376,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     return error self.reject(err, luna_base.diag_codes.E2269, msg.as_str());
                 },
             }
+            return self.coerce(n, result, t) while is_compound;
+            return result;
         }
 
         let op = primitive!;
@@ -294,6 +391,14 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return self.emit(n, RawOp.not_op, e.raw_u32().as(u64), out);
         }
         e
+    }
+
+    fn encoded_base(*self, term: TermId) -> ?TermId {
+        let d = self.nominal(term)?;
+        let metadata = fc.metadata(d)! {
+            _ => return null,
+        }
+        metadata.encoding?.base
     }
 
     fn representation(*self, t: TypeRef) -> !ElabErr ?TypeRef {
@@ -320,6 +425,28 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.kind(child) == .lit
     }
 
+    fn is_symbol_chain(*self, id: HirNodeId) -> bool {
+        var cur = id;
+        for _ in 0usize..16usize {
+            let k = self.kind(cur);
+            return true while k == .symbol;
+            return false while k != .projection;
+            cur = self.child(self.node(cur), 0usize)! {
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn contextual_shorthand(*self, id: HirNodeId) -> bool {
+        return true while self.kind(id) == .null_val or self.is_symbol_chain(id);
+        return false while self.kind(id) != .call;
+        let head = self.child(self.node(id), 0usize)! {
+            _ => return false,
+        }
+        self.is_symbol_chain(head)
+    }
+
     fn operator(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let a = self.child(n, 0usize)!;
         if tag == .binary {
@@ -341,26 +468,35 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 _ => self.operand_type(want),
             }
 
-            let infer_left = self.contextual_literal(a);
-            let infer_right = self.contextual_literal(b);
+            let equality = sign matches "==" or "!=";
+            let shorthand_left = equality and self.contextual_shorthand(a);
+            let shorthand_right = equality and self.contextual_shorthand(b);
+            let infer_left = self.contextual_literal(a) or shorthand_left;
+            let infer_right = self.contextual_literal(b) or shorthand_right;
             if infer_left and not infer_right {
                 let right = self.check(b, null)!;
                 let t = self.value_type(right);
                 let numeric = int_info(fc, t.core).is_some() or is_float(t.core) or self.bit_vector(t);
-                let left = self.check(a, if numeric { t } else { null })!;
+                let left = self.check(a, if shorthand_left or numeric { t } else { null })!;
 
                 return self.apply_binary(n, left, right);
             }
             let left = self.check(a, if infer_left { context } else { null })!;
             let t = self.value_type(left);
             let hint: ?TypeRef = when {
-                self.kind(b) matches .null_val or .symbol => t,
+                shorthand_right or (self.kind(b) matches .null_val or .symbol) => t,
                 infer_right
                     and (self.bit_vector(t) or int_info(fc, t.core).is_some() or is_float(t.core)) => t,
                 else => null,
             }
 
-            let right = self.check(b, hint)!;
+            let occ_mark = self.occurrence_facts.len();
+            if sign matches "and" or "or" {
+                infra_contracts.push_occurrence_facts(self, left, sign == "and", 0u32);
+            }
+            let right_res = self.check(b, hint);
+            self.occurrence_facts.truncate(occ_mark);
+            let right = right_res!;
             return self.apply_binary(n, left, right);
         }
 
@@ -402,6 +538,16 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     ) while not self.unsafe_access();
             }
 
+            if self.encoded_base(src) is base? do {
+                if t == base {
+                    return self.emit(n, RawOp.unary_conv, pack_sub(0u8, value.raw_u32()), ty(t));
+                }
+                if (self.allows_scalar_cast(base, true)!) and (self.allows_scalar_cast(t, false)!) {
+                    let raw = self.emit(n, RawOp.unary_conv, pack_sub(0u8, value.raw_u32()), ty(base));
+                    return self.emit(n, RawOp.unary_conv, pack_sub(6u8, raw.raw_u32()), ty(t));
+                }
+            }
+
             if not self.allows_scalar_cast(src, true)! or not (self.allows_scalar_cast(t, false)!) {
                 let source = self.value_type(value);
                 let dest = TypeRef.with_env(t, source.env);
@@ -416,24 +562,41 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
 
             let site = self.site.*;
-            let value = if tag == .refer { self.check_place(a)! } else { self.check(a, null)! }
+            let value = if tag == .refer {
+                self.check_place(a)!
+            } else if self.place_site.* != site and self.kind(a) == .projection {
+                self.site.* = a;
+                let deref_target = self.projection(self.node(a), null, .allow_packed = true);
+                self.site.* = site;
+                deref_target!
+            } else {
+                self.check(a, null)!
+            }
             self.site.* = site;
 
             let source = self.value_type(value);
             if tag == .refer {
-                let body = self.unit.*.body.body;
-
-                if body.op_of(value) == RawOp.field {
-                    let base = ExprId.new(body.raw_data_of(value).unwrap().as(u32)).unwrap();
-                    return error self.packed_address() while self.packed_field(self.value_type(base));
-                }
+                return error self.packed_address() while self.projects_packed_field(value);
 
                 return self.emit(n, RawOp.address_of, value.raw_u32().as(u64), self.pointer_to(source));
             }
             let child = self.pointee(source).ok_or(ElabErr.TypeMismatch)!;
             let observe = want == ty(TermId.ty_memory_view) and self.in_spec_context();
+            let deferred_open_type =
+                self.checking_inline.*
+                    and (fc.pool.tag_of(child.core)
+                        matches .comptime_call
+                        or .associated_type_call
+                        or .field_type
+                        or .variant_field_type)
+                    and not luna_pool.all_closed(fc.pool, [child.core].as_slice());
 
-            if self.place_site.* != site and not observe and self.needs_move(child) {
+            if
+                self.place_site.* != site
+                    and not observe
+                    and not deferred_open_type
+                    and self.needs_move(child)
+            {
                 let msg =
                     std
                         .fmt
@@ -569,7 +732,16 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return error self
             .pointer_at_comptime() while self.phase() == .comptime_phase and self.kind(id) == .deref;
         let address = if self.kind(id) == .deref {
-            self.check(self.child(place, 0usize)!, null)!
+            let target_ptr = self.child(place, 0usize)!;
+            if self.kind(target_ptr) == .projection {
+                let saved = self.site.*;
+                self.site.* = target_ptr;
+                let ptr_res = self.projection(self.node(target_ptr), null, .allow_packed = true);
+                self.site.* = saved;
+                ptr_res!
+            } else {
+                self.check(target_ptr, null)!
+            }
         } else {
             let item = self.check_place(id)!;
             let op = self.unit.*.body.body.op_of(item);
@@ -587,6 +759,50 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.store_address(n, tag, place, address)
     }
 
+    fn expr_is_immutable_static_ptr(*self, expr: ExprId) -> bool {
+        let body = self.unit.*.body.body;
+        var current = expr;
+        for _ in 0usize..64usize {
+            let view = luna_body_ir.BodyExprView<.body = body> { id: current }
+            view match {
+                .memory(.address(d)) => {
+                    if fc.decls.source(d) is src? do {
+                        return true while src.owner.item_tag == .const_def;
+                        return src.owner.item_tag == .static_def and not src.owner.modifiers.is_mutable;
+                    }
+                    let meta = fc.metadata(d)! {
+                        _ => return false,
+                    }
+                    return true while meta.is_static and not meta.is_mutable_static;
+                    let val = fc.const_value(d)! {
+                        _ => return false,
+                    }
+                    return val.is_some();
+                },
+                .memory(.unary { op: .address_of, value }) => {
+                    let inner = luna_body_ir.BodyExprView<.body = body> { id: value }
+                    inner match {
+                        .memory(.unary { op: .read_ptr, value: p })
+                        or .memory(.index { value: p, index: _ })
+                        or .aggregate(.field { op: _, value: p, index: _ }) => current = p,
+                        _ => return false,
+                    }
+                },
+                .memory(.field { op: _, pointer: p, index: _ }) => current = p,
+                .local_read(slot) => {
+                    let meta? = body.locals_slice().get(slot.index()) else { return false; }
+                    return false while meta.is_mutable or meta.is_param;
+                    let (_, init)? = expr_stage.local_binding(body, slot, current.index()) else {
+                        return false;
+                    }
+                    current = init;
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn store_address(
         *self,
         n: HirNode,
@@ -594,6 +810,15 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         place: HirNode,
         source: ExprId,
     ) -> !ElabErr ExprId {
+        if not self.unsafe_access() and self.expr_is_immutable_static_ptr(source) {
+            return error self
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2262,
+                    "cannot write through a pointer to immutable `static` storage in safe code",
+                    .hint = "declare the global with `static var` or use interior mutability",
+                );
+        }
         var address = source;
         let target = self.pointee(self.value_type(address)).ok_or(ElabErr.TypeMismatch)!;
         var steps = Vec<ExprId>.new();
@@ -613,13 +838,99 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if prior is read? do {
             value = self.apply_binary(n, read, value)!;
         }
+        self.bump_aliased();
         let store =
             self.emit(n, RawOp.write_ptr, pack2(address.raw_u32(), value.raw_u32()), ty(TermId.ty_void));
         self.finish_steps(n, steps.as_slice(), store)
     }
 
+    fn static_target(*self, root: HirNodeId) -> ?luna_base.DeclId {
+        let node = self.node(root);
+        if not node.children.is_empty() {
+            if self.child(node, 0usize) is first! do {
+                if self.kind(first) == .resolved_module {
+                    let d = self.module_decl(root, node)! {
+                        _ => return null,
+                    }
+                    let meta = fc.metadata(d)! {
+                        _ => return null,
+                    }
+                    return d while meta.is_static;
+                    return null;
+                }
+            }
+        }
+        let name = node.name?;
+        return null while self.local(name).is_some();
+        let d = sigs.reference(fc, self.input.*, root, name)?;
+        let meta = fc.metadata(d)! {
+            _ => return null,
+        }
+        return d while meta.is_static;
+        null
+    }
+
+    fn check_static_write(*self, decl: luna_base.DeclId) -> !ElabErr void {
+        let meta = fc.metadata(decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+        return error self
+            .reject(
+                .ComptimeFailed,
+                luna_base.diag_codes.E2503,
+                "a static storage location cannot be modified at comptime",
+                .hint = "use a local var inside comptime evaluation",
+            ) while self.phase() == .comptime_phase or owner.item_tag == .static_def;
+        if not meta.is_mutable_static {
+            return error self
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2262,
+                    "cannot assign to immutable `static` storage",
+                    .hint = "declare the global with `static var` or use interior mutability",
+                );
+        }
+        if not self.unsafe_access() {
+            return error self
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2262,
+                    "mutating a `static var` requires an `unsafe` context",
+                    .hint = "wrap the write in an `unsafe` block after ensuring synchronized access",
+                );
+        }
+    }
+
     fn assign(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         let id = self.child(n, 0usize)!;
+        var root = id;
+        var indexed = false;
+        while true {
+            self.unit.*.budgets.spend(1u64)!;
+            let k = self.kind(root);
+            if k == .take_view {
+                let operand = self.node(root);
+                if operand.view is view? do {
+                    if view.kind == .take_bitvec {
+                        root = self.child(operand, 0usize)!;
+                        continue;
+                    }
+                }
+                break;
+            }
+            break while not (k matches .index_expr or .projection);
+            let base = self.child(self.node(root), 0usize)!;
+            break while k == .projection and self.kind(base) == .resolved_module;
+            indexed = indexed or k == .index_expr;
+            root = base;
+        }
+
+        let static_root = self.static_target(root);
+        if static_root is decl? do {
+            self.check_static_write(decl)!;
+        }
+
         if self.kind(id) == .index_expr {
             let access = self.node(id);
             let base = self.child(access, 0usize)!;
@@ -647,15 +958,23 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
         }
 
-        var root = id;
-        var indexed = false;
-        while self.kind(root) matches .index_expr or .projection {
-            self.unit.*.budgets.spend(1u64)!;
-            indexed = indexed or self.kind(root) == .index_expr;
-            root = self.child(self.node(root), 0usize)!;
+        if self.kind(root) == .deref {
+            return self.assign_address(n, tag);
         }
 
-        if self.kind(root) == .deref {
+        if static_root is decl? do {
+            if root == id {
+                let sig = self.signature(decl)!;
+                let addr =
+                    self
+                        .emit(
+                            self.node(id),
+                            RawOp.static_address,
+                            decl.raw_u32().as(u64),
+                            self.pointer_to(ty(sig)),
+                        );
+                return self.store_address(n, tag, self.node(id), addr);
+            }
             return self.assign_address(n, tag);
         }
 
@@ -681,6 +1000,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             value = self.apply_binary(n, read, value)!;
         }
 
+        self.bump_local(local);
+        if capture.is_some() {
+            self.mark_aliased(local);
+        }
         let op = if capture.is_some() { RawOp.assign_capture } else { RawOp.assign_local }
         self.emit(n, op, pack2(capture.unwrap_or(local.raw_u32()), value.raw_u32()), ty(TermId.ty_void))
     }
@@ -875,4 +1198,233 @@ test inline_receiver_assignment_refines_only_its_direct_pointer_target {
                 "self.* = inline when { Self == char => true, else => 5u8, } } }",
             );
     std.panic.assert(not wrong);
+}
+
+test static_var_and_immutable_static_enforce_dr0016_safety {
+    var code = 0u16;
+
+    -- Reading/taking ref of immutable static is safe; assigning even in unsafe is E2262.
+    let immut_ok =
+        expr_tests
+            .program(
+                "static LIMIT: u32 = 10u32; fn read_it() -> u32 { let p = LIMIT.ref; p.* + LIMIT }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(immut_ok.ref, RawOp.static_address));
+
+    code = 0u16;
+    let immut_write =
+        expr_tests.program("static LIMIT: u32 = 10u32; fn bad() { unsafe { LIMIT = 20u32; } }", code.ref);
+    std.panic.assert(immut_write.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    -- static var requires unsafe for read, ref, and write; succeeds inside unsafe.
+    let mut_ok =
+        expr_tests
+            .program(
+                "static var COUNT: u32 = 0u32; fn bump() -> u32 { unsafe { COUNT += 1u32; let p = COUNT.ref; p.* } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(mut_ok.ref, RawOp.write_ptr));
+
+    code = 0u16;
+    let mut_read_safe =
+        expr_tests.program("static var COUNT: u32 = 0u32; fn bad() -> u32 { COUNT }", code.ref);
+    std.panic.assert(mut_read_safe.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    code = 0u16;
+    let mut_ref_safe =
+        expr_tests.program("static var COUNT: u32 = 0u32; fn bad() -> *u32 { COUNT.ref }", code.ref);
+    std.panic.assert(mut_ref_safe.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    code = 0u16;
+    let mut_write_safe =
+        expr_tests.program("static var COUNT: u32 = 0u32; fn bad() { COUNT = 1u32; }", code.ref);
+    std.panic.assert(mut_write_safe.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    -- Uninitialized immutable static rejects assignment even inside unsafe (E2262).
+    code = 0u16;
+    let extern_write =
+        expr_tests.program("static EXTERN_VAL: u32; fn bad() { unsafe { EXTERN_VAL = 1u32; } }", code.ref);
+    std.panic.assert(extern_write.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    -- Safe write through immutable static pointer (direct or via local) rejects with E2262.
+    code = 0u16;
+    let ptr_write_direct =
+        expr_tests.program("static LIMIT: u32 = 10u32; fn bad() { LIMIT.ref.* = 20u32; }", code.ref);
+    std.panic.assert(ptr_write_direct.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    code = 0u16;
+    let ptr_write_local =
+        expr_tests
+            .program("static LIMIT: u32 = 10u32; fn bad() { let p = LIMIT.ref; p.* = 20u32; }", code.ref);
+    std.panic.assert(ptr_write_local.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    -- BitVec write on static var works inside unsafe and rejects on immutable static.
+    let bv_mut =
+        expr_tests
+            .program("static var MASK: u8 = 0u8; fn set() { unsafe { MASK'bitvec[0] = 1; } }", code.ref)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(bv_mut.ref, RawOp.bit_write_ptr));
+
+    code = 0u16;
+    let bv_immut =
+        expr_tests.program("static MASK: u8 = 0u8; fn bad() { unsafe { MASK'bitvec[0] = 1; } }", code.ref);
+    std.panic.assert(bv_immut.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+}
+
+test compound_assignment_dispatches_through_binary_operator_protocols {
+    var code = 0u16;
+    let source =
+        "trait Add where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn add(self, "
+        "rhs: Rhs) -> Output; } "
+        "trait Sub where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn sub(self, "
+        "rhs: Rhs) -> Output; } "
+        "trait Mul where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn mul(self, "
+        "rhs: Rhs) -> Output; } "
+        "struct Vec2 { x: i32, y: i32 } "
+        "impl Add for Vec2 { assoc Output: Type = Vec2; fn add(self, rhs: Vec2) -> Vec2 { Vec2 { x: "
+        "self.x + rhs.x, y: self.y + rhs.y } } } "
+        "impl Sub for Vec2 { assoc Output: Type = Vec2; fn sub(self, rhs: Vec2) -> Vec2 { Vec2 { x: "
+        "self.x - rhs.x, y: self.y - rhs.y } } } "
+        "impl Mul for Vec2 { assoc Output: Type = Vec2; fn mul(self, rhs: Vec2) -> Vec2 { Vec2 { x: "
+        "self.x * rhs.x, y: self.y * rhs.y } } } "
+        "fn run(a: Vec2, b: Vec2) -> Vec2 { var acc = a; acc += b; acc -= a; acc *= b; acc }";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 3usize);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_trait_witness));
+
+    -- Missing operator protocol still rejects with E2269.
+    code = 0u16;
+    let missing =
+        "struct Plain { x: i32 } fn run(a: Plain, b: Plain) -> Plain { var acc = a; acc += b; acc }";
+    std.panic.assert(expr_tests.program(missing, code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2269.number);
+
+    -- Compound assignment rejects an Add impl whose Output differs from the LHS type.
+    let mismatch_output =
+        "trait Add where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn add(self, "
+        "rhs: Rhs) -> Output; } "
+        "struct Tag { x: i32 } "
+        "impl Add for Tag { assoc Output: Type = i32; fn add(self, rhs: Tag) -> i32 { self.x + rhs.x } } "
+        "fn run(a: Tag, b: Tag) -> Tag { var acc = a; acc += b; acc }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(mismatch_output, code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test packed_field_pointer_deref_allowed_while_escaping_pointer_rejected {
+    var code = 0u16;
+    let header =
+        "pub const byte = { __flurry_packed_mode: .byte } "
+        "^attrs.packed.byte struct FontSet { count: i32, capacity: i32 } ";
+
+    -- Immediate deref read and write on a packed field pointer succeed.
+    let ok = std.fmt.format("{}fn run(set: *FontSet) -> i32 {{ set.count.* = 7i32; set.count.* }}", header);
+    let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.ptr_field));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.read_ptr));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.write_ptr));
+
+    -- Escaping pointer to a packed field still fails with E2211.
+    code = 0u16;
+    let escape = std.fmt.format("{}fn bad(set: *FontSet) -> *i32 {{ set.count }}", header);
+    std.panic.assert(expr_tests.program(escape.as_str(), code.ref, .attrs_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2211.number);
+
+    -- Taking `.ref` on a dereferenced packed field still fails with E2211.
+    code = 0u16;
+    let ref_deref = std.fmt.format("{}fn bad(set: *FontSet) -> *i32 {{ set.count.*.ref }}", header);
+    std.panic.assert(expr_tests.program(ref_deref.as_str(), code.ref, .attrs_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2211.number);
+}
+
+test open_inline_comptime_field_type_deref_defers_copy_check_until_instantiation {
+    var code = 0u16;
+    let source =
+        "pub trait Copy {} "
+        "impl Copy for u32 {} "
+        "pure comptime fn FieldTy(S: Type) -> Type { S } "
+        "fn field_ptr(p: *S) -> *FieldTy(S) where S; "
+        "fn read_inline(p: *S, comptime flag: bool) where S { inline if flag { let _v = field_ptr(p).*; } }";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.inline_control));
+
+    -- Concrete non-Copy deref, non-inline open comptime deref, and unconstrained generic `*T.*` still reject with E2225.
+    code = 0u16;
+    let bad =
+        "pub trait Copy {} "
+        "struct NonCopy {} "
+        "fn read_bad(p: *NonCopy) { inline if true { let _v = p.*; } }";
+    std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
+
+    code = 0u16;
+    let bad_non_inline =
+        "pub trait Copy {} "
+        "pure comptime fn FieldTy(S: Type) -> Type { S } "
+        "fn field_ptr(p: *S) -> *FieldTy(S) where S; "
+        "fn read_non_inline(p: *S) where S { let _v = field_ptr(p).*; }";
+    std.panic.assert(expr_tests.program(bad_non_inline, code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
+
+    code = 0u16;
+    let bad_generic = "pub trait Copy {} fn read_gen(p: *T) where T { let _v = p.*; }";
+    std.panic.assert(expr_tests.program(bad_generic, code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
+}
+
+test discrete_tag_casts_to_base_and_scalars_while_gating_non_exhaustive_reverse {
+    var code = 0u16;
+    let header =
+        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+        "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
+        "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
+        "^attrs.base_type(u32) ^attrs.width(32) ^attrs.discrete_tag "
+        "enum AstId { at: (0..0xFFFF_FFFF) as index, } ";
+
+    -- Positive: casting a non-exhaustive discrete_tag to its repr.base and scalar integer targets succeeds.
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(id: AstId) -> usize {{ let r: u32 = id.as(u32); let u: usize = id.as(usize); r.as(usize) + u }}",
+                header,
+            );
+    let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true)! {
+        err => std.panic.panic("discrete_tag base cast failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.unary_conv));
+
+    -- Negative: reverse cast u32 -> non-exhaustive discrete_tag remains rejected.
+    let bad_rev = std.fmt.format("{}fn run(raw: u32) -> AstId {{ raw.as(AstId) }}", header);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_rev.as_str(), code.ref, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Negative: casting discrete_tag to bool remains rejected.
+    let bad_bool = std.fmt.format("{}fn run(id: AstId) -> bool {{ id.as(bool) }}", header);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_bool.as_str(), code.ref, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

@@ -1382,7 +1382,7 @@ fn item_definitions_include_fields_variants_nested_owners_and_import_styles() {
         args: &[],
     }];
     let path = Path {
-        anchor: PathAnchor::Package,
+        anchor: PathAnchor::Super(1),
         segments: &segments,
         span: DUMMY_SP,
         res: None,
@@ -1417,6 +1417,7 @@ fn item_definitions_include_fields_variants_nested_owners_and_import_styles() {
         (
             ItemKind::Impl(ImplDef {
                 is_unsafe: false,
+                is_negative: false,
                 generation_trait: None,
                 phase: hir::ImplementationPhase::Runtime,
                 self_ty: &ty,
@@ -1536,7 +1537,7 @@ fn item_definitions_include_fields_variants_nested_owners_and_import_styles() {
             kind,
             span: DUMMY_SP,
         });
-        assert_eq!(tree.field("path").field("anchor").tag(), "package");
+        assert_eq!(tree.field("path").field("anchor").tag(), "super");
         assert_eq!(tree.field("path").field("resolution").tag(), "none");
         let kind = tree.field("kind");
         assert_eq!(kind.tag(), tag);

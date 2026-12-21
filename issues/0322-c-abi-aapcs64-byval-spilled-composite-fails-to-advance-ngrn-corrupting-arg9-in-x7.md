@@ -1,7 +1,7 @@
 # Issue 0322: ARM64 AAPCS64 C ABI Emits `ptr byval` Instead of `[2 x i64]` for Spilled 9–16B Composites — Fails to Advance `NGRN = 8` (Rule C.12/C.14), Corrupting Subsequent Register/Stack Arguments
 
 - **Severity**: **Sev-0** (Silent cross-language C FFI argument corruption on `aarch64-unknown-linux-gnu`: 9th+ integer arguments read from uninitialized `x7` instead of `[sp, #16]`, shifting every subsequent stack argument by 8 bytes)
-- **Status**: `Open` (live-verified on `luna-current` / `luna-s1-perf2` built from `dev@c0029b89` against Clang 23.1.5 AArch64 LLVM IR & ASM)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: `Open` (live-verified on `luna-current` / `luna-s1-perf2` built from `dev@c0029b89` against Clang 23.1.5 AArch64 LLVM IR & ASM)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/c_abi.rs:600-616, 905-914` (`classify_leaves_aggregate` & `classify_physical_signature` for `CAbiTarget::Aapcs64`: splits 9–16B composites into separate `(i64, i32/i64)` scalar parts and converts register-exhausted composites into `CAbiClass::Indirect { byval: true }` instead of atomic `[2 x i64]`)
 

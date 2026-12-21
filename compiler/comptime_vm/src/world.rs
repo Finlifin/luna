@@ -581,7 +581,12 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
 
     #[inline]
     fn target_data(&self) -> TargetData {
-        TargetData::new(self.pt.fcu.target_pointer_bits).unwrap_or_else(|_| TargetData::x86_64())
+        TargetData::for_arch_os(
+            &self.pt.fcu.target_arch,
+            &self.pt.fcu.target_os,
+            self.pt.fcu.target_pointer_bits,
+        )
+        .unwrap_or_else(|_| TargetData::x86_64())
     }
 
     #[inline]

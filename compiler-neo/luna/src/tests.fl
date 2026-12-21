@@ -4,10 +4,10 @@ use luna_driver.DriverCommand;
 use std.prelude.*;
 
 fn parse(tree: *Tree, tail: Array<str, N>) -> Outcome where N: usize {
-    var tokens = Vec<String<>>.new();
-    tokens.push(String<>.from_str("luna"));
+    var tokens = Vec<String>.new();
+    tokens.push(String.from_str("luna"));
     for i in 0usize..N {
-        tokens.push(String<>.from_str(tail[i].*));
+        tokens.push(String.from_str(tail[i].*));
     }
     arguments.parse(tree, tokens.ref).unwrap()
 }
@@ -238,4 +238,84 @@ test compiler_flags_and_linker_operands_in_one_cluster {
     std.panic.assert_eq(plan.link_args.get(0usize), "-Llibs");
     std.panic.assert_eq(plan.link_args.get(1usize), "-lm");
     std.panic.assert(plan.opts.debug == .full and plan.opts.opt_level == 2u8);
+}
+
+test proposal_0013_native_backend_hydrate_and_emit_cli_options {
+    -- Matches compiler-neo/tests/bench_phase1/run_phase1_bench.py invocations 1-to-1!
+    let tpde = command(["build", "a.fl", "-o", "a.tpde", "--backend=tpde", "--opt-level", "0"]);
+    let tpde_plan = common.request(tpde.ref).unwrap();
+    std.panic.assert_eq(tpde_plan.opts.backend, .tpde);
+    std.panic.assert_eq(tpde_plan.opts.opt_level, 0u8);
+    std.panic.assert_eq(tpde_plan.req.output, "a.tpde");
+
+    let maxopt =
+        command(
+            [
+                "build",
+                "a.fl",
+                "-o",
+                "a.opt",
+                "--backend=max-opt",
+                "--opt-level",
+                "3",
+                "--target-cpu",
+                "native",
+                "--hydrate-mode=parallel",
+            ],
+        );
+    let opt_plan = common.request(maxopt.ref).unwrap();
+    std.panic.assert_eq(opt_plan.opts.backend, .max_opt);
+    std.panic.assert_eq(opt_plan.opts.opt_level, 3u8);
+    std.panic.assert_eq(opt_plan.opts.target_cpu, .native_cpu);
+    std.panic.assert_eq(opt_plan.opts.hydrate_mode, .parallel);
+
+    let stream =
+        command(
+            [
+                "build",
+                "a.fl",
+                "--backend=max-opt",
+                "--opt-level",
+                "3",
+                "--target-cpu",
+                "native",
+                "--hydrate-streaming",
+                "--hydrate-mem-budget=512MiB",
+            ],
+        );
+    let stream_plan = common.request(stream.ref).unwrap();
+    std.panic.assert_eq(stream_plan.opts.hydrate_mode, .streaming);
+    std.panic.assert_eq(stream_plan.opts.hydrate_mem_budget, 536_870_912u64);
+
+    let hp = command(["run", "a.fl", "--backend=tpde", "--hydrate-mode=hotpatch"]);
+    let hp_plan = common.request(hp.ref).unwrap();
+    std.panic.assert_eq(hp_plan.opts.backend, .tpde);
+    std.panic.assert_eq(hp_plan.opts.hydrate_mode, .hotpatch);
+
+    -- Proposal 0013 S-expression & artifact emitters across both `dump` and `build --emit`
+    let d_flow = command(["dump", "flow-ir", "a.fl"]);
+    std.panic.assert_eq(common.request(d_flow.ref).unwrap().command, DriverCommand.dump_cmd(.flow_ir));
+    let d_mach = command(["dump", "mach-ir", "a.fl", "--target-cpu", "x86-64-v3"]);
+    std.panic.assert_eq(common.request(d_mach.ref).unwrap().command, DriverCommand.dump_cmd(.mach_ir));
+    let d_flp = command(["dump", "--emit=flprod", "a.fl"]);
+    std.panic.assert_eq(common.request(d_flp.ref).unwrap().command, DriverCommand.dump_cmd(.flprod));
+    let d_wasm = command(["dump", "wasm", "a.fl"]);
+    std.panic.assert_eq(common.request(d_wasm.ref).unwrap().command, DriverCommand.dump_cmd(.wasm));
+
+    let b_wasm = command(["build", "a.fl", "--backend=wasm", "--emit=wasm", "-o", "a.wasm"]);
+    let b_wasm_plan = common.request(b_wasm.ref).unwrap();
+    std.panic.assert_eq(b_wasm_plan.opts.backend, .wasm);
+    std.panic.assert_eq(b_wasm_plan.command, DriverCommand.build_cmd(.wasm_module));
+    let b_flp = command(["build", "a.fl", "--backend=tpde", "--emit=flprod"]);
+    std
+        .panic
+        .assert_eq(common.request(b_flp.ref).unwrap().command, DriverCommand.build_cmd(.flprod_artifact));
+
+    -- Invalid CLI combinations are cleanly rejected
+    std.panic.assert(invalid(["build", "a.fl", "--backend=bogus"]));
+    std.panic.assert(invalid(["build", "a.fl", "--hydrate-mode=unknown"]));
+    std.panic.assert(invalid(["build", "a.fl", "--hydrate-mode=parallel", "--hydrate-streaming"]));
+    std.panic.assert(invalid(["build", "a.fl", "--hydrate-mem-budget=0"]));
+    std.panic.assert(invalid(["build", "a.fl", "--hydrate-mem-budget=12TiB"]));
+    std.panic.assert(invalid(["build", "a.fl", "--target-cpu=unknown"]));
 }

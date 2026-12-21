@@ -1,15 +1,5 @@
--- Bind ctlz=input.Ops.leading_zeros; enable Duplicate/Retire.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for .u32'builtin {}
-
-typealias Word = .u32'builtin;
+-- Intrinsic enum contract example (ctlz = input.Ops.leading_zeros).
+typealias Word = u32;
 
 ^{ __flurry_intrinsic_enum: true }
 enum Ops {

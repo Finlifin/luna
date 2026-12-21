@@ -1,9 +1,9 @@
 -- Explicit builtin views are used until ordinary builtin package/prelude loading
 -- is connected. Integer suffix protocols are separate from this proxy path.
-typealias Byte = .u8'builtin;
-typealias Word = .u16'builtin;
-typealias Wide = .u128'builtin;
-typealias Signed = .i128'builtin;
+typealias Byte = u8;
+typealias Word = u16;
+typealias Wide = u128;
+typealias Signed = i128;
 
 fn identity(value: T) -> T where T {
     value

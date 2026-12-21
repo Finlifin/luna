@@ -1,7 +1,7 @@
 # Issue 0277: `inline_effects` Tree Walkers Omit Embedded Pattern Expressions (`PatView::Then` / `PatView::Guard`), Hijacking Caller `return`, Skipping Caller `Drop`, Crashing LLVM Verifier, and Deleting Live Handlers
 
 - **Severity**: Sev-0 (Silent miscompilation hijacking caller `return` & leaking caller `Drop` resources, pre-opt LLVM module verifier crash on mismatched return types, and deleted `inline effect` handler `SIGSEGV`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved (added `visit_pat_expr_insts` and `rewrite_pat_exprs` across `inst_tree_contains_return`, `inst_tree_contains_resume`, `is_handler_closed`, `collect_bound_locals_and_loops`, `rewrite_children`, `rewrite_tree`, `eliminate_handlers_requests`, and `inline_request_with_handler`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/inline_effects.rs:610, 3237-3257` (`inst_tree_contains_return` uses `visit_inst_children`, omitting `PatView::Then` / `PatView::Guard`)
   - `compiler/fcu_iir/src/inline_effects.rs:948, 3259-3282` (`inst_tree_contains_resume` omits `arm.guard` and embedded pattern expressions)

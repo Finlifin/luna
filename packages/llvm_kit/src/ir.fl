@@ -23,7 +23,7 @@ pub enum LlvmErr {
 derive Clone, Copy, Eq, Debug for LlvmErr;
 
 pub struct Context {
-    impl use @arithmetic.scalars;
+    impl use arithmetic.scalars;
 
     api: *Llvm,
     raw: Handle,
@@ -126,12 +126,12 @@ impl Context {
 }
 
 pub struct Module {
-    impl use @linker.linker;
-    impl use @sites.module_ops;
-    impl use @target.bitstream;
-    impl use @thin.thin;
-    impl use @intrinsics.intrinsics;
-    impl use @debug_info.debug;
+    impl use linker.linker;
+    impl use sites.module_ops;
+    impl use target.bitstream;
+    impl use thin.thin;
+    impl use intrinsics.intrinsics;
+    impl use debug_info.debug;
 
     raw: Handle,
     context: *Context,
@@ -259,7 +259,7 @@ impl Module {
 }
 
 pub struct Global {
-    impl use @attributes.global_properties;
+    impl use attributes.global_properties;
 
     module: *Module,
     raw: Handle,
@@ -326,10 +326,10 @@ impl Module {
 }
 
 pub struct Function {
-    impl use @attributes.function_properties;
-    impl use @arithmetic.constants;
-    impl use @memory.allocation;
-    impl use @sites.data;
+    impl use attributes.function_properties;
+    impl use arithmetic.constants;
+    impl use memory.allocation;
+    impl use sites.data;
 
     module: *Module,
     raw: Handle,
@@ -496,12 +496,12 @@ impl Function {
 }
 
 pub struct Builder {
-    impl use @arithmetic.arithmetic;
-    impl use @instructions.instructions;
-    impl use @sites.sites;
-    impl use @memory.memory;
-    impl use @intrinsics.assembly;
-    impl use @debug_info.location;
+    impl use arithmetic.arithmetic;
+    impl use instructions.instructions;
+    impl use sites.sites;
+    impl use memory.memory;
+    impl use intrinsics.assembly;
+    impl use debug_info.location;
 
     raw: Handle,
     block: BasicBlock,

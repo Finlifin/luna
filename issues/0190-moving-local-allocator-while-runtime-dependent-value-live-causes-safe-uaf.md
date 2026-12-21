@@ -1,7 +1,7 @@
 # Issue 0190: Moving/Dropping a Local Allocator Referenced by a Live Value's Runtime-Dependent `quote` Environment Passes `luna check`, Causing 100%-Safe Heap UAF and Use-After-Drop in `Drop.drop`
 
 - **Severity**: Sev-0 (Critical Memory-Safety Unsoundness in Flurry's core runtime-dependent allocator paradigm: 100%-safe heap UAF on `ArenaAllocator`-backed `Box`/`Vec` AND 100%-safe use-after-move/use-after-free inside `Drop.drop` calling `Allocator.deallocate` on an already-moved-and-dropped allocator!)
-- **Status**: Open (verified on `sound/fixes@caae69a5`, `luna-s1-wave17`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`affine_cleanup` pins locals referenced by a bound value's `TypeRef.env` `HAS_LOCAL` atoms via `env_borrows` until the value is moved/overwritten/dropped, rejecting moving or overwriting the allocator with `E7403`).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:2198-2202, 2379-2382` (releases `temp_borrows` for `env_arguments` immediately after constructor call instead of pinning locals referenced by the bound value's `TypeRef.env`)
   - `compiler/fcu_verify/src/memory_effects.rs:1969-2044` (`check_dropck_for_local` checks `state.nodes[env_node]` liveness, which is only killed at `KillReason::ScopeExit` and NEVER when the allocator local is moved by value!)

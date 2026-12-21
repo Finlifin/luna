@@ -1,7 +1,7 @@
 # Issue 0154: Occurrence Typing Keeps Stale Non-Null Refinement Across Mutating `and`/`or` RHS — 100% Safe Null-Pointer Dereference `SIGSEGV` (`O0=139 | O2=0/232`)
 
 - **Severity**: **Sev-0** (100% safe null-pointer dereference `SIGSEGV` + LLVM UB at `-O2` in 8 lines of safe Flurry)
-- **Status**: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:5035, 5070` (`elaborate_if_expr` calls `apply_occurrence_refinement(exec, elab, file, cond_id, true/false)`)
   - `compiler/fcu_elab/src/exprs.rs:26390-26441` (`apply_occurrence_refinement` unconditionally applies refinements from `*l` in `And(*l, *r)` and `Or(*l, *r)` without checking whether `*r` mutates the refined local directly, via pointer alias, via function/closure call, or via effect!)

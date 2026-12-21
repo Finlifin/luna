@@ -61,7 +61,7 @@ impl Cursor {
 
     pub fn write(*self, input: Slice<u8>) -> !BinaryErr void
     where
-        outcomes modify(self, self.bytes.*'cell) and verification.read(input'cell) and system(),
+        outcomes modify(self, self.bytes.*'cell) and verification.read(input'cell) and verification.read(.heap) and verification.write(.heap) and verification.kill(self.*) and system(),
     {
         let dest = self.view(self.offset.*, input.len())!;
         dest.copy_from_slice(input)! {

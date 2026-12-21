@@ -32,9 +32,9 @@ pub enum ScopeId {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for ScopeId;
 
-impl Send for ScopeId {}
+unsafe impl Send for ScopeId {}
 
-impl Sync for ScopeId {}
+unsafe impl Sync for ScopeId {}
 
 impl ScopeId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
@@ -47,7 +47,6 @@ impl ScopeId {
 pub enum PathAnchor {
     local_anchor,
     super_anchor(u16),
-    package_anchor,
 }
 
 derive Clone, Copy, Eq, Debug for PathAnchor;
@@ -133,8 +132,8 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    impl use @imports.resolve_imports;
-    impl use @diagnostics.diagnostics;
+    impl use imports.resolve_imports;
+    impl use diagnostics.diagnostics;
 
     items: Vec<SourceItem, .A = A, .allocator = allocator>,
     item_ranges: Vec<ItemRange, .A = A, .allocator = allocator>,

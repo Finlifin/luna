@@ -21,7 +21,7 @@ use silver_gui.style.linear_rgb;
 use silver_i18n.Direction;
 use silver_layout.{CornerRadii, Rect, Size, Vec2, f32_abs, f32_clamp, f32_max, f32_min}
 use silver_raster.FillStyle;
-use silver_text.{GlyphAtlas, InkSpans, RunRange, SelectionRun, SelectionSource, TextShaper, TextStyle}
+use silver_text.{FontErr, GlyphAtlas, InkSpans, RunRange, SelectionRun, SelectionSource, TextShaper, TextStyle}
 use std.collections.Vec;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -328,21 +328,33 @@ struct LayoutCtx {
     theme: MarkdownTheme,
     direction: Direction,
     heading_counter: u32,
+    recycle_atlas: bool,
 }
 
 impl LayoutCtx {
-    fn measure_single_line(*self, text: str, font_px: u16) -> !MarkdownErr Size {
-        return Size.new(0.0f32, TextStyle.new(font_px).line_height()) while text.len() == 0usize;
+    -- A scene retains geometry and text, never glyph coordinates. Only the
+    -- renderer owning the atlas can discard earlier measurements on overflow.
+    fn measure(*self, text: str, font_px: u16, wrap: f32) -> !MarkdownErr Size {
         let style = TextStyle.new(font_px).with_direction(self.direction.*);
-        let tl = self.shaper.*.layout_text(self.atlas.*, text, style, 0.0f32).use(font_to_markdown_err)!;
-        tl.bounds()
+        return Size.new(0.0f32, style.line_height()) while text.len() == 0usize;
+        self.shaper.*.layout_text(self.atlas.*, text, style, wrap) match {
+            error FontErr.AtlasFull => {
+                return error MarkdownErr.FontFailed(FontErr.AtlasFull) while not self.recycle_atlas.*;
+                self.atlas.*.reset();
+                let retry = self.shaper.*.layout_text(self.atlas.*, text, style, wrap).use(font_to_markdown_err)!;
+                retry.bounds()
+            },
+            error reason => return error MarkdownErr.FontFailed(reason),
+            layout! => layout.bounds(),
+        }
+    }
+
+    fn measure_single_line(*self, text: str, font_px: u16) -> !MarkdownErr Size {
+        self.measure(text, font_px, 0.0f32)
     }
 
     fn measure_wrapped(*self, text: str, font_px: u16, max_width: f32) -> !MarkdownErr Size {
-        let style = TextStyle.new(font_px).with_direction(self.direction.*);
-        return Size.new(0.0f32, style.line_height()) while text.len() == 0usize;
-        let tl = self.shaper.*.layout_text(self.atlas.*, text, style, f32_max(16.0f32, max_width)).use(font_to_markdown_err)!;
-        tl.bounds()
+        self.measure(text, font_px, f32_max(16.0f32, max_width))
     }
 }
 
@@ -386,6 +398,7 @@ fn layout_markdown_inner(
     atlas: *GlyphAtlas,
     scene: *MarkdownScene,
     direction: Direction,
+    .recycle_atlas: bool = false,
 ) -> !MarkdownErr void
 where
     A: Type,
@@ -402,7 +415,7 @@ where
     let limit = theme.metrics.max_content_width;
     let inner_w = if limit > 0.0f32 { available.min(limit) } else { available }
     let left = (viewport_width - inner_w) * 0.5f32;
-    var ctx = LayoutCtx { shaper: shaper, atlas: atlas, theme: theme, direction: direction, heading_counter: 0u32 }
+    var ctx = LayoutCtx { shaper: shaper, atlas: atlas, theme: theme, direction: direction, heading_counter: 0u32, recycle_atlas: recycle_atlas }
     var cursor_y = pad;
 
     let top_n = doc.top_block_count();

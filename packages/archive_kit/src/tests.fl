@@ -48,11 +48,11 @@ test indexed_members {
 
 test exact_length_and_padding {
     let out = Array<u8, 70>.from_repeat(0u8);
-    let bytes = out.as_slice();
     let content = [1u8];
     let no_exports = Slice<str>.empty();
     let entries = [Entry.new("one.o", content.as_slice(), no_exports)];
-    expect(write_into(bytes, entries.as_slice()) matches 70usize!);
+    expect(write_into(out.as_slice(), entries.as_slice()) matches 70usize!);
+    let bytes = out.as_slice();
     let ar = Archive.parse(bytes)! {
         _ => fail(),
     }

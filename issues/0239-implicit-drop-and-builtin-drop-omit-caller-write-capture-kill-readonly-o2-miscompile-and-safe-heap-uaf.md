@@ -1,7 +1,7 @@
 # Issue 0239: Implicit `Drop` and `builtin.mem.drop` Omit Caller Writes, Captures, and Kills — Unannotated RAII `-O0` vs `-O2` `readonly` Miscompile and Universal Safe Heap UAF
 
 - **Severity**: **Sev-0 (Critical Compiler Miscompilation & Memory-Safety Soundness)**
-- **Status**: `Open` on `luna-s1-wave18` (`dev@ba924ba9`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `1a1c6701`, `85e7948a`, `7dd7d2d9`. Originally: `Open` on `luna-s1-wave18` (`dev@ba924ba9`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:1969-2044` (`check_dropck_for_local`, `check_scheduled_drops_at_expr`, `exit_top_scope_with_dropck`)
   - `compiler/fcu_verify/src/memory_effects.rs:10946-10985` (folding `affine.drop_footprint_sources` without updating `param_written` / `param_captured` / `TwoGraphState` interior generations)

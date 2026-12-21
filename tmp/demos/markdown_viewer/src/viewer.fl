@@ -74,6 +74,7 @@ pub enum Command {
     copy_selection,
     select_all,
     clear_selection,
+    dismiss,
 }
 
 derive Clone, Copy for Command;
@@ -85,7 +86,27 @@ pure fn px(n: f32) -> Dimension = Dimension.px(if n < 0.0f32 { 0.0f32 } else { n
 
 pure fn abs_f32(x: f32) -> f32 = if x < 0.0f32 { 0.0f32 - x } else { x }
 
+-- Use the same text measure for layout, pointer selection and both snapshot paths.
+pub fn reading_metrics() -> silver_markdown.MarkdownMetrics {
+    var m = silver_markdown.MarkdownMetrics.standard();
+    m.max_content_width = 712.0f32;
+    m.body_px = 18u16;
+    m.code_px = 15u16;
+    m.table_px = 15u16;
+    m.small_px = 14u16;
+    m.h1_px = 36u16;
+    m.h2_px = 25u16;
+    m.h3_px = 21u16;
+    m.heading_top_gap = 21.0f32;
+    m.paragraph_gap = 14.0f32;
+    m.content_padding = 40.0f32;
+    m.code_radius = 8.0f32;
+    m.callout_radius = 7.0f32;
+    m
+}
+
 pub struct Viewer {
+    menu: ?Vec2 = null,
     tab: DocTab,
     md: MarkdownView,
     dark: bool,
@@ -125,10 +146,10 @@ impl Viewer {
 
     fn scheme(*self) -> ColorScheme {
         let mode = if self.dark.* { SchemeMode.dark } else { SchemeMode.light }
-        MarkdownTheme.reading_colors(mode, .accent = ACCENTS[self.accent_idx.*].*)
+        demo_controls.scheme(.mode = mode, .accent = ACCENTS[self.accent_idx.*].*)
     }
 
-    fn current_md_theme(*self) -> MarkdownTheme = MarkdownTheme.from_colors(self.scheme());
+    fn current_md_theme(*self) -> MarkdownTheme = MarkdownTheme.from_colors(self.scheme(), .metrics = reading_metrics());
 
     fn load_tab(*self, tab: DocTab) {
         self.tab.* = tab;
@@ -237,11 +258,12 @@ impl Viewer {
 
     fn build_ui(*self, scope: *Scope) -> #[theme_ctx] UiNode {
         let p = Palette.current()#;
-        let md_theme = MarkdownTheme.from_theme(theme_ctx()#);
+        let md_theme = MarkdownTheme.from_theme(theme_ctx()#, .metrics = reading_metrics());
 
         -- Snapshot `self` fields and build the exact GPU-projected `MarkdownView`
         -- BEFORE registering actions on `scope` (satisfies two-graph aliasing!).
         let tab = self.tab.*;
+        let anchor = self.menu.*;
         let dark = self.dark.*;
         let accent_idx = self.accent_idx.*;
         let has_sel = self.md.has_selection();
@@ -259,13 +281,13 @@ impl Viewer {
         }
 
         -- Register interactive sidebar & toolbar actions on `scope`.
-        let nav_showcase = scope.on(Command.select_doc(.showcase), p.nav_item("Markdown guide", tab == DocTab.showcase, SIDEBAR_W - 40.0f32)#);
+        let nav_showcase = scope.on(Command.select_doc(.showcase), p.nav_item("Markdown guide", tab == DocTab.showcase, SIDEBAR_W - 40.0f32)#.motion(demo_controls.press(.rail = true)));
         let nav_arch =
-            scope.on(Command.select_doc(.architecture), p.nav_item("Architecture   /   中文", tab == DocTab.architecture, SIDEBAR_W - 40.0f32)#);
-        let nav_stress = scope.on(Command.select_doc(.stress), p.nav_item("Long document", tab == DocTab.stress, SIDEBAR_W - 40.0f32)#);
+            scope.on(Command.select_doc(.architecture), p.nav_item("Architecture   /   中文", tab == DocTab.architecture, SIDEBAR_W - 40.0f32)#.motion(demo_controls.press(.rail = true)));
+        let nav_stress = scope.on(Command.select_doc(.stress), p.nav_item("Long document", tab == DocTab.stress, SIDEBAR_W - 40.0f32)#.motion(demo_controls.press(.rail = true)));
 
         let mode_btn =
-            scope.on(Command.toggle_dark, p.action(if dark { "Light mode" } else { "Dark mode" }, ActionStyle.outline, SIDEBAR_W - 40.0f32)#);
+            scope.on(Command.toggle_dark, p.action(if dark { "Light mode" } else { "Dark mode" }, ActionStyle.outline, SIDEBAR_W - 40.0f32)#.motion(demo_controls.press()));
         var swatches = UiChildren.with_capacity(4usize);
         for i in 0usize..4usize {
             let rgb = MarkdownTheme.reading_colors(if dark { .dark } else { .light }, .accent = ACCENTS[i].*).accent;
@@ -287,21 +309,21 @@ impl Viewer {
                 );
         }
 
-        let up_btn = scope.on(Command.scroll(-680.0f32), p.action("Page up", ActionStyle.plain, (SIDEBAR_W - 48.0f32) * 0.5f32)#);
-        let dn_btn = scope.on(Command.scroll(680.0f32), p.action("Page down", ActionStyle.plain, (SIDEBAR_W - 48.0f32) * 0.5f32)#);
+        let up_btn = scope.on(Command.scroll(-680.0f32), p.action("Page up", ActionStyle.plain, (SIDEBAR_W - 48.0f32) * 0.5f32)#.motion(demo_controls.press()));
+        let dn_btn = scope.on(Command.scroll(680.0f32), p.action("Page down", ActionStyle.plain, (SIDEBAR_W - 48.0f32) * 0.5f32)#.motion(demo_controls.press()));
 
         let copy_btn =
             scope
                 .on(
                     Command.copy_selection,
-                    p.action("Copy", if has_sel { ActionStyle.primary } else { ActionStyle.outline }, (SIDEBAR_W - 48.0f32) * 0.50f32)#,
+                    p.action("Copy", if has_sel { ActionStyle.primary } else { ActionStyle.outline }, (SIDEBAR_W - 48.0f32) * 0.50f32)#.motion(demo_controls.press()),
                 );
-        let all_btn = scope.on(Command.select_all, p.action("Select all", ActionStyle.plain, (SIDEBAR_W - 48.0f32) * 0.50f32)#);
+        let all_btn = scope.on(Command.select_all, p.action("Select all", ActionStyle.plain, (SIDEBAR_W - 48.0f32) * 0.50f32)#.motion(demo_controls.press()));
 
         var toc_items = UiChildren.with_capacity(toc_count);
         for hi in 0usize..toc_count {
             toc_items
-                .push(scope.on(Command.jump_slug(hi), p.text(toc_titles[hi].as_str(), SIDEBAR_W - 40.0f32, 26.0f32, .size = 13u16, .ink = p.muted)#));
+                .push(scope.on(Command.jump_slug(hi), p.text(toc_titles[hi].as_str(), SIDEBAR_W - 40.0f32, 26.0f32, .size = 13u16, .ink = p.muted)#.motion(demo_controls.press(.rail = true))));
         }
 
         let sidebar = vbox {
@@ -349,7 +371,14 @@ impl Viewer {
 
         let main_pane = vbox { width: px(MAIN_W), height: px(WINDOW_H), flex_shrink: 0.0f32, bg: linear_rgb(p.surface), doc_view, status_bar }
 
-        hbox { width: px(WINDOW_W), height: px(WINDOW_H), bg: linear_rgb(p.surface), sidebar, main_pane }
+        let base = hbox { width: px(WINDOW_W), height: px(WINDOW_H), bg: linear_rgb(p.surface), sidebar, main_pane }
+        let at? = anchor else { return base; }
+        var menu = silver_widgets.Menu.new(p, 194.0f32);
+        menu.item("Copy", silver_gui.Action { id: scope.action(60001u32, .copy_selection), enabled: has_sel })#;
+        menu.item("Select all", silver_gui.Action { id: scope.action(60002u32, .select_all) })#;
+        menu.item("Clear selection", silver_gui.Action { id: scope.action(60003u32, .clear_selection), enabled: has_sel })#;
+        menu.item(if dark { "Light mode" } else { "Dark mode" }, silver_gui.Action { id: scope.action(60004u32, .toggle_dark) })#;
+        menu.popup(base, silver_gui.Size.new(WINDOW_W, WINDOW_H), silver_gui.Rect.new(at.x, at.y, 0.0f32, 0.0f32), scope.action(60000u32, .dismiss))
     }
 }
 
@@ -373,6 +402,17 @@ impl MountableView<Change, Command> for Viewer {
     }
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
+        if event is .context_menu(_, at) do {
+            self.menu.* = at;
+            self.dragging.* = false;
+            scope.refresh();
+            return true;
+        }
+        if self.menu.* matches _? {
+            return true while not (event matches .action(_));
+            self.menu.* = null;
+            scope.refresh();
+        }
         event match {
             .pointer_down(pt) => {
                 -- Start text selection when pressing inside the Markdown canvas area.
@@ -451,6 +491,7 @@ impl MountableView<Change, Command> for Viewer {
             .action(tag) => {
                 if scope.message(tag) is cmd? do {
                     cmd match {
+                        .dismiss => {},
                         .select_doc(tab) => {
                             self.load_tab(tab);
                             scope.refresh();
@@ -515,6 +556,12 @@ impl MountableView<Change, Command> for Viewer {
                                 if self.copy_current_selection(win) {
                                     scope.refresh();
                                 }
+                            } else if ch == 'l' or ch == 'L' {
+                                self.md.clear_selection();
+                                scope.refresh();
+                            } else if ch == 'd' or ch == 'D' {
+                                self.dark.* = not self.dark.*;
+                                scope.set_colors(self.scheme());
                             } else if ch == 'a' or ch == 'A' {
                                 if self.md.select_all_text() {
                                     let bytes = self.md.selected_byte_len();

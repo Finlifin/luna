@@ -70,7 +70,7 @@ struct IterationBounds {
 
 derive Clone, Copy for IterationBounds;
 
-fn integer_value(fc: *Fcu<>, value: TermId) -> !ElabErr i128 {
+fn integer_value(fc: *Fcu, value: TermId) -> !ElabErr i128 {
     let tag = fc.pool.tag_of(value);
     if tag == RawTermTag.val_int {
         return fc.pool.data_of(value)'bitvec.as(i32).as(i128);
@@ -935,9 +935,9 @@ test runtime_iteration_accepts_caller_evidence_and_rejects_unrelated_methods {
     std.panic.assert(expr_tests.program(lookalike, code.ref, .builtin_protocols = true) matches error _);
 }
 
-fn loop_source(body: str) -> !ElabErr luna_body_ir.BodyIr<> {
+fn loop_source(body: str) -> !ElabErr luna_body_ir.BodyIr {
     var text =
-        String<>
+        String
             .from_str(
                 "struct Types where T {} pub const Product: pure comptime fn<...Es: Types<Type>> -> "
                 "Type = .Tuple'builtin; ",

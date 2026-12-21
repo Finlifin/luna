@@ -1,7 +1,7 @@
 # Issue 0215: `BitVec` Backend Miscompiles Wide (>64-bit) & Zero-Width Writes, `BitVec<0>` Concat, and Crashes on Struct-Field `BitAssign`
 
 - **Severity**: Sev-0 (3 distinct 100%-safe silent miscompilations at **both `-O0` and `-O2`** + LLVM verifier crash on valid struct-field `BitAssign`)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `153c9f95`, `234baff0`. Originally: Open on `dev@ba924ba9` (`luna-s1-wave18`)
 - **Affected Subsystem**:
   - `compiler/luna/src/host/llvm_capi_builder.rs`:
     - lines 4946–4947 (`build_bit_update`: `mask_raw: u64` truncates masks for `width > 64` to `u64::MAX`)

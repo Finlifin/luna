@@ -219,7 +219,7 @@ fn receiver_inputs(b: *Binder, t: luna_pool.TypeRef) -> !ElabErr Vec<luna_pool.T
     let file = b.input.*;
     let hir = file.hir;
     var inputs = Vec<luna_pool.TypeRef>.new();
-    var arena = luna_pool.InferenceArena<>.new();
+    var arena = luna_pool.InferenceArena.new();
     var formals = Vec<luna_pool.InferTermId>.new();
     var origins = Vec<luna_pool.InferTermId>.new();
 
@@ -391,10 +391,10 @@ test impl_quote_binders_preserve_witness_environment {
 }
 
 test impl_quote_binders_resolve_reachability_paths_against_the_declared_carrier {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let text =
         "struct Store { data: u32, } struct Ticket where quote x: lift *Store {} impl Ticket<x> where "
-        "quote x: lift *Store { fn read() -> &x.data *u32; }";
+        "quote x: lift *Store { fn read(*self) -> &x.data *u32; fn self_ref(*self) -> &self *Ticket<x>; }";
     let hir = expr_tests.frontend(text, fc.ref.strings);
     let input = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
@@ -407,5 +407,15 @@ test impl_quote_binders_resolve_reachability_paths_against_the_declared_carrier 
     let path = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.tag_of(path), RawTermTag.runtime_field);
     let origin = TermId.from_raw(pool.extra_word(path, 0usize).unwrap()).unwrap();
-    std.panic.assert(pool.bound_parts(origin) matches (0u32, 0u32, 2u32));
+    std.panic.assert_eq(pool.tag_of(origin), RawTermTag.rigid_runtime);
+    std.panic.assert_eq(pool.data_of(origin), 0u32);
+
+    -- Value parameter `self` remains distinct from impl quote binder `x` at index 0.
+    let self_id =
+        infra_scopes.child_named(input, owner, fc.ref.strings.lookup("self_ref").unwrap()).unwrap();
+    let self_sig = fc.ref.decls.signature(self_id).unwrap().term();
+    let self_res = TermId.from_raw(pool.extra_word(self_sig, 0usize).unwrap()).unwrap();
+    let self_path = TermId.from_raw(pool.extra_word(self_res, 2usize).unwrap()).unwrap();
+    std.panic.assert(pool.tag_of(self_path) matches .bound or .bound_large);
+    std.panic.assert(self_path != origin);
 }

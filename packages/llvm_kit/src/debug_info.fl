@@ -86,14 +86,14 @@ impl DebugInfo {
         let api = self.module.*.context.*.api.*;
         let kind = unsafe { api.LLVMGetTypeKind.get()(ty) }
         let (name, bits, encoding) = kind match {
-            1i32 => (String<>.from_str("f16"), 16u64, 4u32),
-            18i32 => (String<>.from_str("bf16"), 16u64, 4u32),
-            2i32 => (String<>.from_str("f32"), 32u64, 4u32),
-            3i32 => (String<>.from_str("f64"), 64u64, 4u32),
+            1i32 => (String.from_str("f16"), 16u64, 4u32),
+            18i32 => (String.from_str("bf16"), 16u64, 4u32),
+            2i32 => (String.from_str("f32"), 32u64, 4u32),
+            3i32 => (String.from_str("f64"), 64u64, 4u32),
             8i32 => {
                 let width = unsafe { api.LLVMGetIntTypeWidth.get()(ty) }
                 if width == 1u32 {
-                    (String<>.from_str("bool"), 1u64, 2u32)
+                    (String.from_str("bool"), 1u64, 2u32)
                 } else {
                     (std.fmt.format("{}{}", if signed { "i" } else { "u" }, width), width.as(u64), signed.select(5u32, 7u32))
                 }

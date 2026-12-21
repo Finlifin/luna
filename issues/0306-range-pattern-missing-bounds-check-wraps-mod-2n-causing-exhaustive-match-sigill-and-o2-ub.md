@@ -1,7 +1,7 @@
 # Issue 0306: Out-of-Range Integer Range Patterns Lack `E2238` Bounds Check, Causing Exhaustiveness/Codegen Split — Safe `match` Crashes with `SIGILL` at `-O0` and Returns Garbage UB at `-O2`
 
 - **Severity**: Sev-0 (100%-safe code certified exhaustive by `pattern_automata` silently wraps bounds modulo `2^N` in `pat_ir`, falling off the end of an exhaustive `match` into LLVM `unreachable` -> `-O0` `SIGILL (132)` vs `-O2` UB divergence `232`, plus silent wrong-arm dispatch)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open on `luna-s1-upstream1` (`dev@6db02240`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:2330-2545` (`elaborate_pattern` for `OwnedPatternKind::Range` parses arbitrary `i128` endpoints via `parse_int_pattern_literal`, passes unclamped `IntLit::Signed(v)` to `pattern_automata`, and emits untrimmed `TermKey::ValIntBig` typed as `scrutinee_ty` in `make_bound_lit` without any `E2238` target-type range check)
   - `compiler/pattern_automata` (clamps out-of-range bounds like `0..=300` on `u8` to `[0, 255]`, proving exhaustiveness)

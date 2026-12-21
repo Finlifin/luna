@@ -1,7 +1,7 @@
 # Issue 0234 · `affine_cleanup` depth-3+ nested non-Copy field move (`t.mid.leaf.take`) only inspects depth 2 -> silently leaks `Linear` & `Drop` sibling fields and skips custom `Drop`
 
 - **Severity**: Sev-0 (Soundness Breach — 100%-safe `Linear` resource leak bypassing `E7409`, silent `Drop.drop()` omission / memory & lock leak, and skipped custom `impl Drop`)
-- **Status**: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: Resolved on branch `swarm/fix-verify` (multi-level local field projection walks every nesting depth in `steps`, rejecting custom `Drop`, `Linear` siblings, and `Drop` siblings at any depth >= 1).
 - **Affected Subsystem**: `compiler/fcu_verify/src/affine_cleanup.rs:1957-1996`
 - **Authoritative Spec**:
   - `docs/resource-management/moves-and-initialization.md` §部分移出与恢复: moving a nested field must preserve cleanup/drop/linearity obligations for every unmoved sibling field and every enclosing type with custom `impl Drop`.

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Finlifin
+// SPDX-License-Identifier: MPL-2.0
+
 // FFmpeg owns the decoder pool. An exported surface stays referenced by the
 // latest frame and every Vulkan flight sampling it. No CPU video mapping.
 #include "dma_feed.h"

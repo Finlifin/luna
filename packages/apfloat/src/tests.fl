@@ -5,11 +5,11 @@ use value.APFloat;
 
 fn fail() -> NoReturn = std.process.abort();
 
-fn ratio(fmt: Format, n: str, d: str, .mode: Rounding = .nearest_even) -> APFloat<> {
-    let r = BigRational<>.from_dec_str(n, d)! {
+fn ratio(fmt: Format, n: str, d: str, .mode: Rounding = .nearest_even) -> APFloat {
+    let r = BigRational.from_dec_str(n, d)! {
         _ => fail(),
     }
-    APFloat<>.from_ratio(fmt, r.ref, .mode = mode)! {
+    APFloat.from_ratio(fmt, r.ref, .mode = mode)! {
         _ => fail(),
     }
 }
@@ -22,11 +22,11 @@ test rounding {
     std.panic.assert(even.status().inexact);
 }
 
-fn half(raw: u64) -> APFloat<> {
-    let bits = BigInt<>.from_u64(raw)! {
+fn half(raw: u64) -> APFloat {
+    let bits = BigInt.from_u64(raw)! {
         _ => fail(),
     }
-    APFloat<>.from_bits(BINARY16, bits.ref)! {
+    APFloat.from_bits(BINARY16, bits.ref)! {
         _ => fail(),
     }
 }
@@ -81,7 +81,7 @@ test beyond_binary64 {
     }
     std.panic.assert(x.bit_len() == 1usize and not x.is_negative());
     let encoded = n.to_bits();
-    let restored = APFloat<>.from_bits(BINARY128, encoded.ref)! {
+    let restored = APFloat.from_bits(BINARY128, encoded.ref)! {
         _ => fail(),
     }
     std.panic.assert(restored.significand().equals(n.significand()));

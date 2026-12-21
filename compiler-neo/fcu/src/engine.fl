@@ -40,11 +40,11 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
                 and kill(self.diags.buffer(), .heap, .external)
                 and system(),
     {
-        let diag = CompilerDiag<>.new(code, .error_sev, span, message);
+        let diag = CompilerDiag.new(code, .error_sev, span, message);
         self.report(diag);
     }
 
-    pub fn report(*self, diag: CompilerDiag<>)
+    pub fn report(*self, diag: CompilerDiag)
     where
         outcomes
             modify(self, diag'cell)
@@ -77,11 +77,11 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
 }
 
 pub struct DiagnosticBatch {
-    items: Vec<CompilerDiag<>>,
+    items: Vec<CompilerDiag>,
 }
 
 impl DiagnosticBatch {
-    pub fn sorted(self, sources: *SourceMap<>) -> Vec<CompilerDiag<>> {
+    pub fn sorted(self, sources: *SourceMap) -> Vec<CompilerDiag> {
         var result = self.items;
 
         -- Base sorting is stable. Give identical source keys and codes
@@ -92,7 +92,7 @@ impl DiagnosticBatch {
     }
 }
 
-fn tie_order(a: *CompilerDiag<>, b: *CompilerDiag<>) -> Order {
+fn tie_order(a: *CompilerDiag, b: *CompilerDiag) -> Order {
     let message = a.message.cmp_ref(b.message);
     message match {
         .equal => {},

@@ -18,7 +18,6 @@ use luna_base.{
     DeclId,
     DiagCode,
     DiagSpan,
-    Digest128,
     ExtraSlice,
     ItemRelSpan,
     SymId,
@@ -85,13 +84,13 @@ where
         hir: hir,
         pending: Vec<HirNodeId, .A = A, .allocator = allocator>.new(),
         stack: Vec<Frame, .A = A, .allocator = allocator>.new(),
-        issues: Vec<CompilerDiag<>, .A = A, .allocator = allocator>.new(),
+        issues: Vec<CompilerDiag, .A = A, .allocator = allocator>.new(),
         locals: Vec<Local, .A = A, .allocator = allocator>.new(),
         storage: Vec<Storage, .A = A, .allocator = allocator>.new(),
-        digests: Vec<Digest128, .A = A, .allocator = allocator>.new(),
         origin: 0u32,
     }
     builder.walk()!;
+    hash.compute_owner_hashes(hir, resolved, strings)!;
     if map.name(file) is path? do {
         hir.source_name.* = builder.intern(path)!;
         for i in 0usize..map.line_count(file).unwrap_or(0usize) {
@@ -153,13 +152,12 @@ where
     SA :- Allocator,
     quote salloc: lift *SA,
 {
-    impl use @take_view.view_plans;
-    impl use @lower_item.owners;
-    impl use @lower_clause.parameter_modes;
-    impl use @hash.hash_steps;
-    impl use @names.bindings;
-    impl use @diagnostics.validation;
-    impl use @materialize.lower_nodes;
+    impl use take_view.view_plans;
+    impl use lower_item.owners;
+    impl use lower_clause.parameter_modes;
+    impl use names.bindings;
+    impl use diagnostics.validation;
+    impl use materialize.lower_nodes;
 
     ast: *AstTree<map, file, .A = AA, .allocator = aalloc>,
     resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
@@ -167,10 +165,9 @@ where
     hir: *FileHir<.A = A, .allocator = alloc>,
     pending: Vec<HirNodeId, .A = A, .allocator = alloc>,
     stack: Vec<Frame, .A = A, .allocator = alloc>,
-    issues: Vec<CompilerDiag<>, .A = A, .allocator = alloc>,
+    issues: Vec<CompilerDiag, .A = A, .allocator = alloc>,
     locals: Vec<Local, .A = A, .allocator = alloc>,
     storage: Vec<Storage, .A = A, .allocator = alloc>,
-    digests: Vec<Digest128, .A = A, .allocator = alloc>,
     origin: u32,
 }
 
@@ -209,7 +206,7 @@ where
 
     fn complain(*self, node: AstId, message: str, .code: DiagCode = diag_codes.E5002) -> !AllocErr void {
         let span = self.location(node);
-        var diag = CompilerDiag<>.new(code, .error_sev, span, message);
+        var diag = CompilerDiag.new(code, .error_sev, span, message);
         diag.try_add_label(span, message, .is_primary = true)!;
         diag.try_add_help(diagnostics.guidance(code))!;
         self.issues.try_push(diag)
@@ -326,7 +323,6 @@ where
         let id? = HirNodeId.new(self.hir.*.nodes.len()) else { return error AllocErr.OutOfMemory; }
         let node = self.materialize(frame, children, id)!;
         self.hir.*.push_link(node)!;
-        self.digest(id, node)!;
         self.pending.truncate(frame.start);
         self.pending.try_push(id)!;
 

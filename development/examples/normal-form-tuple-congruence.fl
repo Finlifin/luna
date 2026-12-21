@@ -1,16 +1,5 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-
 pure comptime fn Pair<value: Tuple<Type, bool>> -> Type {
-    .u8'builtin
+    u8
 }
 
 pure comptime fn Same<A: Type, B: Type> -> Type
@@ -27,4 +16,4 @@ where
     Same<Pair<(A, true)>, Pair<(B, true)>>
 }
 
-typealias Accepted = Forward<.u8'builtin, .u8'builtin>;
+typealias Accepted = Forward<u8, u8>;

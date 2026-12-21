@@ -17,9 +17,16 @@ tmp/demos/svg_viewer/run.sh "art/my drawing.svg"
 ```
 
 The first command opens the bundled valley illustration. Relative paths
-resolve from the caller's directory. **Open SVG** uses KDialog or Zenity.
+resolve from the caller's directory. **Open SVG** opens the desktop portal asynchronously.
+KDialog or Zenity is used if the portal fails.
 A path argument also works without a file picker. Cancelling the picker
 or opening an invalid file leaves the current document in place.
+
+Open several paths on the command line, select multiple files in the
+portal, or drop local files. Each tab retains its own viewport and grid.
+Drag a filename or tab to another application to offer its local file.
+Use Ctrl+Tab and Ctrl+Shift+Tab to cycle, Ctrl+W to close a tab, and Escape
+to quit. The strip disappears when one document remains.
 
 | Action | Controls |
 |---|---|
@@ -40,6 +47,11 @@ for supported elements, paint and size limits. External resources,
 text and gradients are unsupported.
 
 ## Headless checks
+
+`--bench [FILE.svg]` replays pointer drags and wheel zooms on a 1540 × 1036
+software surface at 1.4×. Each phase skips 12 warmup frames and prints
+120 lines of `frame PHASE MICROSECONDS` (0 pan, 1 zoom). Timings cover
+input, widget updates and paint, excluding file I/O and presentation.
 
 ```sh
 tmp/demos/svg_viewer/run.sh --snapshot /tmp/silver-svg.ppm

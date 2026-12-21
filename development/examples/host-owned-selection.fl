@@ -1,6 +1,4 @@
 -- Compare borrowed views, then transfer exactly one owner to the caller.
-use comparison.{Eq, Ord, Order}
-use resources.Drop;
 
 struct Candidate {
     preferred: bool,

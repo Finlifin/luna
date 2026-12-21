@@ -1234,20 +1234,20 @@ fn issue_0355_anonymous_impls_stay_in_their_defining_subtree() {
     for (name, src) in [
         (
             "sibling",
-            "mod a { pub struct A {} } mod b { use @.a.A; impl A {} }",
+            "mod a { pub struct A {} } mod b { use .a.A; impl A {} }",
         ),
-        ("root_child", "struct A {} mod child { use @.A; impl A {} }"),
+        ("root_child", "struct A {} mod child { use .A; impl A {} }"),
         (
             "sibling_trait",
-            "mod a { pub struct A {} } mod b { use @.a.A; impl Clone for A { fn clone(*self) -> A { A {} } } }",
+            "mod a { pub struct A {} } mod b { use .a.A; impl Clone for A { fn clone(*self) -> A { A {} } } }",
         ),
         (
             "blanket",
-            "trait Tag {} mod child { use @.Tag; impl Tag for T where T {} }",
+            "trait Tag {} mod child { use .Tag; impl Tag for T where T {} }",
         ),
         (
             "derive",
-            "mod a { pub struct A {} } mod b { use @.a.A; derive Clone for A; }",
+            "mod a { pub struct A {} } mod b { use .a.A; derive Clone for A; }",
         ),
     ] {
         assert_check_rejects(name, src, &["module subtree"]);
@@ -1262,20 +1262,20 @@ fn issue_0355_anonymous_impls_accept_either_nonroot_anchor() {
 mod model {
     pub struct Item {}
     mod ops {
-        use @.model.Item;
+        use ..model.Item;
         impl Item { fn score(*self) -> i32 { 1 } }
     }
 }
 mod protocol {
     pub trait Score { fn score(*self) -> i32; }
     mod ops {
-        use @.model.Item;
-        use @.protocol.Score;
+        use ..model.Item;
+        use ..protocol.Score;
         impl Score for Item { fn score(*self) -> i32 { 2 } }
     }
 }
 mod other {
-    use @.model.Item;
+    use .model.Item;
     impl:alt Item { fn other(*self) -> i32 { 3 } }
 }
 "#,

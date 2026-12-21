@@ -1,7 +1,8 @@
 {-
-    Dense indices reserve the high bit. A zero symbol names the empty
-    string and expansion zero denotes source text without expansion.
-    Disk handles use the full word, with the high bit selecting imports.
+    Dense indices reserve the max sentinel (`invalid: 0xFFFF` / `0xFFFF_FFFF`).
+    A zero symbol names the empty string and expansion zero denotes source text
+    without expansion. Disk handles use the full word, with the high bit
+    selecting imports.
 -}
 use builtin.fmt.{ByteWriter, Debug}
 use std.hash.{Hash, Hasher}
@@ -12,7 +13,8 @@ use std.sync.{Send, Sync}
 ^attrs.layout.width(16)
 ^attrs.layout.discrete_tag
 pub enum PackageId {
-    at: 0b0 (index: BitVec<15>),
+    invalid: 0xFFFF,
+    at: 0..0xFFFF,
 }
 
 impl Clone for PackageId {
@@ -48,17 +50,22 @@ impl Debug for PackageId {
     }
 }
 
-impl Send for PackageId {}
+unsafe impl Send for PackageId {}
 
-impl Sync for PackageId {}
+unsafe impl Sync for PackageId {}
 
 impl PackageId {
-    pub pure fn new(raw: u16) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u16) -> ?Self {
+        return null while raw == 0xFFFFu16;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u16.MAX.as(usize);
-        Self.try_from(i.as(u16))
+        return null while i >= 0xFFFFusize;
+        Self.at(i.as(u16))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
 
@@ -69,7 +76,8 @@ impl PackageId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum ModuleId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for ModuleId {
@@ -105,17 +113,22 @@ impl Debug for ModuleId {
     }
 }
 
-impl Send for ModuleId {}
+unsafe impl Send for ModuleId {}
 
-impl Sync for ModuleId {}
+unsafe impl Sync for ModuleId {}
 
 impl ModuleId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u32.MAX.as(usize);
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -126,7 +139,8 @@ impl ModuleId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum DeclId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for DeclId {
@@ -162,17 +176,22 @@ impl Debug for DeclId {
     }
 }
 
-impl Send for DeclId {}
+unsafe impl Send for DeclId {}
 
-impl Sync for DeclId {}
+unsafe impl Sync for DeclId {}
 
 impl DeclId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u32.MAX.as(usize);
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -220,9 +239,9 @@ impl Debug for SymId {
     }
 }
 
-impl Send for SymId {}
+unsafe impl Send for SymId {}
 
-impl Sync for SymId {}
+unsafe impl Sync for SymId {}
 
 impl SymId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
@@ -243,7 +262,8 @@ impl SymId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum GlobalRuntimeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for GlobalRuntimeId {
@@ -279,17 +299,22 @@ impl Debug for GlobalRuntimeId {
     }
 }
 
-impl Send for GlobalRuntimeId {}
+unsafe impl Send for GlobalRuntimeId {}
 
-impl Sync for GlobalRuntimeId {}
+unsafe impl Sync for GlobalRuntimeId {}
 
 impl GlobalRuntimeId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u32.MAX.as(usize);
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -300,7 +325,8 @@ impl GlobalRuntimeId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum OpenInstanceId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for OpenInstanceId {
@@ -336,17 +362,22 @@ impl Debug for OpenInstanceId {
     }
 }
 
-impl Send for OpenInstanceId {}
+unsafe impl Send for OpenInstanceId {}
 
-impl Sync for OpenInstanceId {}
+unsafe impl Sync for OpenInstanceId {}
 
 impl OpenInstanceId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u32.MAX.as(usize);
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -394,9 +425,9 @@ impl Debug for ExpansionId {
     }
 }
 
-impl Send for ExpansionId {}
+unsafe impl Send for ExpansionId {}
 
-impl Sync for ExpansionId {}
+unsafe impl Sync for ExpansionId {}
 
 impl ExpansionId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
@@ -429,9 +460,9 @@ impl Eq for DiskHandle {
     fn eq(*self, other: *Self) -> bool = self.*.to_u32() == other.*.to_u32();
 }
 
-impl Send for DiskHandle {}
+unsafe impl Send for DiskHandle {}
 
-impl Sync for DiskHandle {}
+unsafe impl Sync for DiskHandle {}
 
 impl DiskHandle {
     pub const MAX_INDEX: u32 = 2_147_483_647u32;

@@ -190,7 +190,7 @@ impl:environment Vm {
 
     fn open_closure(
         *self,
-        bc: *ComptimeBc<>,
+        bc: *ComptimeBc,
         v: ComptimeVal,
         args: Slice<ComptimeVal>,
     ) -> !ComptimeErr Tuple<Frame, usize> {

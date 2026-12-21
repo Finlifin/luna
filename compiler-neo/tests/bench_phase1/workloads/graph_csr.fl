@@ -1,0 +1,311 @@
+{-
+    Phase 1 Benchmark Workload: `graph_csr`
+
+    Data-Oriented Design (DOD) Compressed Sparse Row (CSR) graph engine with
+    strictly valid `discrete_tag` handles (`Type.size_of(NodeId) == Type.size_of(?NodeId) == 4B`),
+    two-pass counting-sort CSR construction, Kahn topological sort + longest-path DP,
+    and bounded weighted relaxation sweeps over 4,096 nodes / ~32,768 directed edges.
+
+    Creates sustained loop-carried register pressure, indirect CSR memory
+    accesses, and hot/cold branches to exercise SPL-DP/Chordal RA, Pre/Post-RA
+    scheduling, and `Ext-TSP` block/function layout.
+-}
+use attrs.compilation.inline_always;
+use std.prelude.*;
+
+const FNV_OFFSET: u64 = 0xCBF29CE484222325u64;
+const FNV_PRIME: u64 = 0x100000001B3u64;
+const BENCH_ITERS: usize = 16usize;
+const NODE_COUNT: usize = 4096usize;
+const OUT_DEGREE_AVG: usize = 8usize;
+
+{-
+    Strictly valid 4-byte dense node handle (`0xFFFF_FFFF` reserved as automatic zero-cost `?NodeId` niche).
+-}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum NodeId {
+    at: 0..0xFFFF_FFFF,
+}
+
+derive Clone, Copy, Eq for NodeId;
+
+impl NodeId {
+    ^inline_always
+    pure fn from_usize(idx: usize) -> Self {
+        NodeId.at(idx.as(u32))
+    }
+
+    ^inline_always
+    pure fn index(self) -> usize {
+        self match {
+            .at(raw) => raw.as(usize),
+        }
+    }
+}
+
+struct EdgeSpec {
+    src: u32,
+    dst: u32,
+    weight: u32,
+}
+
+derive Clone, Copy for EdgeSpec;
+
+struct CsrGraph {
+    node_count: usize,
+    row_offsets: Vec<u32>,
+    col_targets: Vec<NodeId>,
+    edge_weights: Vec<u32>,
+    in_degree: Vec<u32>,
+}
+
+^inline_always
+pure fn fnv_mix(h: u64, v: u64) -> u64 {
+    builtin.math.bit_xor(h, v) *% FNV_PRIME
+}
+
+^inline_always
+pure fn xorshift64(s: u64) -> u64 {
+    var x = s;
+    x = builtin.math.bit_xor(x, builtin.math.wrapping_shl(x, 13u32));
+    x = builtin.math.bit_xor(x, builtin.math.wrapping_shr(x, 7u32));
+    x = builtin.math.bit_xor(x, builtin.math.wrapping_shl(x, 17u32));
+    x
+}
+
+fn vec_zeros_u32(len: usize) -> Vec<u32> {
+    var v = Vec<u32>.with_capacity(len);
+    var i: usize = 0usize;
+    while i < len {
+        v.ref.push(0u32);
+        i += 1usize;
+    }
+    v
+}
+
+{-
+    Deterministic sparse DAG (`src < dst`) with ~32,768 edges, built into flat
+    CSR arrays via two-pass counting sort (canonical DOD CSR construction).
+-}
+fn build_dag_csr(nodes: usize) -> CsrGraph {
+    var edges = Vec<EdgeSpec>.with_capacity(nodes * OUT_DEGREE_AVG);
+    var out_deg = vec_zeros_u32(nodes);
+    var in_deg = vec_zeros_u32(nodes);
+    var st: u64 = 0x6A09E667F3BCC908u64;
+
+    var u: usize = 0usize;
+    while u + 1usize < nodes {
+        let span = nodes - u - 1usize;
+        var k: usize = 0usize;
+        while k < OUT_DEGREE_AVG {
+            st = xorshift64(st);
+
+            -- Mix short-range (cache-hot) and long-range (cache-cold) forward edges
+            let delta = if k < 5usize {
+                1usize + (st % 64u64).as(usize) % span
+            } else {
+                1usize + (st % span.as(u64)).as(usize)
+            }
+            let v = u + delta;
+            let w = (1u64 +% (st % 97u64)).as(u32);
+            edges.ref.push(EdgeSpec { src: u.as(u32), dst: v.as(u32), weight: w });
+            let _ = out_deg.ref.set(u, out_deg[u].* +% 1u32);
+            let _ = in_deg.ref.set(v, in_deg[v].* +% 1u32);
+            k += 1usize;
+        }
+        u += 1usize;
+    }
+
+    -- Prefix sum for CSR row_offsets
+    var row_offsets = Vec<u32>.with_capacity(nodes + 1usize);
+    var cursor = Vec<u32>.with_capacity(nodes);
+    var running: u32 = 0u32;
+    var i: usize = 0usize;
+    while i < nodes {
+        row_offsets.ref.push(running);
+        cursor.ref.push(running);
+        running = running +% out_deg[i].*;
+        i += 1usize;
+    }
+    row_offsets.ref.push(running);
+
+    let edge_count = edges.len();
+    var col_targets = Vec<NodeId>.with_capacity(edge_count);
+    var edge_weights = Vec<u32>.with_capacity(edge_count);
+    var z: usize = 0usize;
+    while z < edge_count {
+        col_targets.ref.push(NodeId.from_usize(0usize));
+        edge_weights.ref.push(0u32);
+        z += 1usize;
+    }
+
+    -- Pass 2: scatter into contiguous CSR slots
+    var e: usize = 0usize;
+    while e < edge_count {
+        let edge = edges[e].*;
+        let su = edge.src.as(usize);
+        let pos = cursor[su].*.as(usize);
+        let _ = cursor.ref.set(su, (pos + 1usize).as(u32));
+        let _ = col_targets.ref.set(pos, NodeId.from_usize(edge.dst.as(usize)));
+        let _ = edge_weights.ref.set(pos, edge.weight);
+        e += 1usize;
+    }
+
+    CsrGraph {
+        node_count: nodes,
+        row_offsets: row_offsets,
+        col_targets: col_targets,
+        edge_weights: edge_weights,
+        in_degree: in_deg,
+    }
+}
+
+{-
+    Kahn topological sort + critical-path longest-distance DP over the CSR DAG.
+    Returns `(visited_count, checksum)` encoded as a single `u64` (returns `null`
+    if a cycle were ever encountered).
+-}
+fn kahn_longest_path(g: *CsrGraph, seed_bias: u32) -> ?u64 {
+    let n = g.node_count.*;
+    var rem_in = Vec<u32>.with_capacity(n);
+    var dist = Vec<u32>.with_capacity(n);
+    var parent = Vec<?NodeId>.with_capacity(n);
+    var queue = Vec<NodeId>.with_capacity(n);
+
+    var i: usize = 0usize;
+    while i < n {
+        let deg = g.in_degree[i].*;
+        rem_in.ref.push(deg);
+        dist.ref.push(if deg == 0u32 { seed_bias +% i.as(u32) } else { 0u32 });
+        parent.ref.push(null);
+        if deg == 0u32 {
+            queue.ref.push(NodeId.from_usize(i));
+        }
+        i += 1usize;
+    }
+
+    var head: usize = 0usize;
+    var visited: usize = 0usize;
+    var max_dist: u32 = 0u32;
+    var digest: u64 = FNV_OFFSET;
+
+    while head < queue.len() {
+        let u_id = queue[head].*;
+        head += 1usize;
+        visited += 1usize;
+
+        let u = u_id.index();
+        let du = dist[u].*;
+        if du > max_dist {
+            max_dist = du;
+        }
+        digest = fnv_mix(digest, builtin.math.wrapping_shl(u.as(u64), 20u32) +% du.as(u64));
+
+        let start = g.row_offsets[u].*.as(usize);
+        let end = g.row_offsets[u + 1usize].*.as(usize);
+        var e = start;
+        while e < end {
+            let v_id = g.col_targets[e].*;
+            let v = v_id.index();
+            let w = g.edge_weights[e].*;
+            let cand = du +% w;
+            if cand > dist[v].* {
+                let _ = dist.ref.set(v, cand);
+                let _ = parent.ref.set(v, u_id);
+            }
+            let next_deg = rem_in[v].* -% 1u32;
+            let _ = rem_in.ref.set(v, next_deg);
+            if next_deg == 0u32 {
+                queue.ref.push(v_id);
+            }
+            e += 1usize;
+        }
+    }
+
+    if visited != n {
+        return null;
+    }
+
+    -- Fold parent pointers & final distances
+    var p_sum: u64 = 0u64;
+    var j: usize = 0usize;
+    while j < n {
+        let pid = parent[j].* match {
+            p? => p.index().as(u64),
+            null => 0xFFFFu64,
+        }
+        p_sum = p_sum +% pid *% (dist[j].*.as(u64) +% 1u64);
+        j += 1usize;
+    }
+    digest = fnv_mix(digest, max_dist.as(u64));
+    fnv_mix(digest, p_sum)
+}
+
+{-
+    Multi-pass Bellman-style weighted relaxation sweep + label propagation to
+    exercise dense sequential CSR edge scans under high register pressure.
+-}
+fn relaxation_sweep(g: *CsrGraph, rounds: usize) -> u64 {
+    let n = g.node_count.*;
+    var score = Vec<u32>.with_capacity(n);
+    var i: usize = 0usize;
+    while i < n {
+        score.ref.push((i.as(u32) *% 17u32 +% 3u32) % 1021u32);
+        i += 1usize;
+    }
+
+    var r: usize = 0usize;
+    while r < rounds {
+        var u: usize = 0usize;
+        while u < n {
+            let su = score[u].*;
+            let start = g.row_offsets[u].*.as(usize);
+            let end = g.row_offsets[u + 1usize].*.as(usize);
+            var e = start;
+            while e < end {
+                let v = g.col_targets[e].*.index();
+                let w = g.edge_weights[e].*;
+                let cand = builtin.math.bit_xor(su +% w, score[v].*);
+                let _ = score.ref.set(v, (cand % 65521u32) +% 1u32);
+                e += 1usize;
+            }
+            u += 1usize;
+        }
+        r += 1usize;
+    }
+
+    var h = FNV_OFFSET;
+    var k: usize = 0usize;
+    while k < n {
+        h = fnv_mix(h, score[k].*.as(u64));
+        k += 1usize;
+    }
+    h
+}
+
+pub fn main() -> i32 {
+    if Type.size_of(NodeId) != 4usize or Type.size_of(?NodeId) != 4usize {
+        return 3i32;
+    }
+    var g = build_dag_csr(NODE_COUNT);
+
+    var checksum: u64 = FNV_OFFSET;
+    var iter: usize = 0usize;
+    while iter < BENCH_ITERS {
+        let topo_sig = kahn_longest_path(g.ref, (iter * 13usize).as(u32)) match {
+            sig? => sig,
+            null => return 2i32,
+        }
+        let sweep_sig = relaxation_sweep(g.ref, 2usize);
+        checksum = fnv_mix(checksum, topo_sig);
+        checksum = fnv_mix(checksum, sweep_sig +% iter.as(u64));
+        iter += 1usize;
+    }
+
+    println("bench=graph_csr iters={} checksum={}", BENCH_ITERS, checksum)! {
+        _ => return 1i32,
+    }
+    0i32
+}

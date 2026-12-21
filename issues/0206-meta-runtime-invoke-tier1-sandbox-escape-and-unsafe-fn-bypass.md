@@ -1,7 +1,7 @@
 # Issue 0206: `meta.runtime.invoke_fn` Tier-1 Sandbox Escape (Host RCE + Item Synthesis) and Safe-to-`unsafe` Bypass
 
 - **Severity**: Sev-0 (Live compiler Tier-1 sandbox escape to arbitrary host subprocess execution & item synthesis during `luna check` + safe invocation of `unsafe fn`)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: `Partially Resolved` (Parts 1 & 2 fixed on `swarm/fix-backend`: `eval_meta_runtime_invoke_fn` saves/restores `runtime_invoke_sandbox` across nested calls, and both `eval_meta_runtime_invoke_fn` and `eval_meta_runtime_invoke_pipeline` reject `unsafe fn` targets; Part 3 default-deny CLI opt-in flag for `HostSandboxConfig::default()` remains deferred as a CLI policy decision; regression-tested in `fcu_comptime_vm_soundness_e2e`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/runtime_invoke.rs:1124-1126` (`eval_meta_runtime_invoke_fn` unconditionally resets `runtime_invoke_sandbox` to `false`)
   - `compiler/comptime_vm/src/runtime_invoke.rs:1010-1013, 1484-1487` (`eval_meta_runtime_invoke_fn` and `eval_meta_runtime_invoke_pipeline` silently unwrap `TermData::UnsafeFunction(inner)`)

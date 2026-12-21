@@ -1,7 +1,7 @@
 # Issue 0282: `memory_effects` Never Invalidates Closure-Captured Resources Passed to Higher-Order Functions (e.g. `std.sync.OnceLock.get_or_init`, `run_thunk`) — Universal Safe Enum `SIGSEGV` & `Vec` Heap UAF
 
 - **Severity**: Sev-0 (Universal 100%-safe enum payload type-confusion `SIGSEGV` and `Vec` heap UAF across ANY same-module, cross-module, or `std` higher-order function accepting an impure `%c fn(...)` callback, at both `-O0` and `-O2`; second-order bypass of Issue `0128`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on `swarm/fix-verify` (`fcu_verify/src/memory_effects.rs`: track exact `expr_closure_invalidations`/`local_closure_invalidations` and apply at non-pure HOF call sites + sibling enum layout invalidation)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:8394-8432` (direct call handler invalidates sibling `*DropType` arguments `pi != ci` across interface-only HOFs, but completely omits `arg_deps[ci]` — the impure closure's own captured dependencies — for BOTH `nodes_to_bump_interior_gen` and `nodes_to_inval_layout`, across both same-module and cross-module/cross-package HOFs)
 

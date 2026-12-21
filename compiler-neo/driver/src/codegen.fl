@@ -13,13 +13,13 @@ use requests.{DriverErr, SessionOptions}
 use std.prelude.*;
 
 struct Bindings {
-    world: ImplOverlay<> = ImplOverlay<>.new(),
+    world: ImplOverlay = ImplOverlay.new(),
     allocation: ?AllocationContract = null,
     pipeline: pipeline_session.Plan = pipeline_session.Plan {},
 }
 
 fn failure(
-    fc: *Fcu<>,
+    fc: *Fcu,
     id: DeclId,
     stage: str,
     reason: str,
@@ -48,7 +48,7 @@ fn failure(
             }
         }
 
-        var d = CompilerDiag<>.new(code, .error_sev, span, message.as_str());
+        var d = CompilerDiag.new(code, .error_sev, span, message.as_str());
         if span != declaration {
             d.try_add_label(declaration, "in this declaration").unwrap();
         }
@@ -78,7 +78,7 @@ fn expand(
     queue: *MonoQueue<fc>,
     item: Instance,
     bindings: *Bindings,
-) -> !DriverErr IirUnit<> where quote fc: *Fcu {
+) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
     let saved = fc.certificate(id)! {
         _ => return error DriverErr.CacheCorrupted,
@@ -137,7 +137,7 @@ fn expand(
 }
 
 -- Release the declaration read guard before instantiating a new body.
-fn deferred(fc: *Fcu<>, id: DeclId) -> bool {
+fn deferred(fc: *Fcu, id: DeclId) -> bool {
     let guard? = fc.decls.body(id) else { return false; }
     let body = guard.view();
     return true while body.flags.*.has_inline_control or body.flags.*.has_residual_comptime;
@@ -156,7 +156,7 @@ fn deferred(fc: *Fcu<>, id: DeclId) -> bool {
     false
 }
 
-fn needs_sources(fc: *Fcu<>) -> bool {
+fn needs_sources(fc: *Fcu) -> bool {
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
         return true while deferred(fc, id);
@@ -170,9 +170,9 @@ fn lower_verified(
     queue: *MonoQueue<fc>,
     item: Instance,
     bindings: *Bindings,
-    body: *luna_body_ir.BodyIr<>,
+    body: *luna_body_ir.BodyIr,
     cert: *luna_fcu.Certificate,
-) -> !DriverErr IirUnit<> where quote fc: *Fcu {
+) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
     let edges = queue.discover(item, body, cert)! {
         e => return error failure(fc, id, "discovery", e.description()),
@@ -230,7 +230,7 @@ fn lower_verified(
     unit
 }
 
-fn gate(fc: *Fcu<>, unit: *IirUnit<>, stage: str) -> !DriverErr void {
+fn gate(fc: *Fcu, unit: *IirUnit, stage: str) -> !DriverErr void {
     var cursor = luna_iir.VerificationSite {}
     luna_iir.verify_iir_unit(unit, fc.pool, .site = cursor.ref)! {
         e =>
@@ -250,10 +250,10 @@ fn instances(
     selected: ?DeclId,
     opts: SessionOptions,
     bindings: *Bindings,
-    dump: ?*String<>,
+    dump: ?*String,
     .cases: ?*Vec<luna_iir.CodegenOptionCase> = null,
     .methods: ?*Vec<luna_iir.CodegenMethod> = null,
-) -> !DriverErr Vec<IirUnit<>> where quote fc: *Fcu {
+) -> !DriverErr Vec<IirUnit> where quote fc: *Fcu {
     var queue = MonoQueue<fc>.new();
     if selected is id? do {
         root(queue.ref, id)!;
@@ -290,7 +290,7 @@ fn instances(
     }
 
     return error DriverErr.InvalidRequest while queue.len() == 0usize;
-    var units = Vec<IirUnit<>>.new();
+    var units = Vec<IirUnit>.new();
 
     var options = option_cases.Discovery {}
     var dispatch = dynamic_methods.Discovery {}
@@ -304,8 +304,10 @@ fn instances(
             text.push_str(")");
         }
 
-        luna_iir.run_iir_opt_passes(unit.ref, fc.pool, opts.opt_level);
-        gate(fc, unit.ref, "optimized IIR verification")!;
+        if opts.opt_level > 0u8 {
+            luna_iir.run_iir_opt_passes(unit.ref, fc.pool, opts.opt_level);
+            gate(fc, unit.ref, "optimized IIR verification")!;
+        }
         dispatch.discover(queue.ref, unit.ref)!;
 
         if bindings.world.lookup(.option_case) is iface? do {
@@ -344,7 +346,7 @@ fn render(
     selected: ?DeclId,
     opts: SessionOptions,
     bindings: *Bindings,
-) -> !DriverErr String<> where quote fc: *Fcu {
+) -> !DriverErr String where quote fc: *Fcu {
     var text = std.fmt.format("(iir-program (opt-level {})", opts.opt_level);
     let units = instances<fc>(pkg, selected, opts, bindings, text.ref)!;
     let config = CodegenConfig {
@@ -365,7 +367,7 @@ fn render(
 test external_declaration_cannot_supply_a_codegen_root {
     use engine.DriverEngine;
     let path = std.fmt.format("/tmp/luna-codegen-decl-{}.fl", std.process.id());
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let req = requests.SemanticRequest { path: path.as_str(), entry: "calculate" }
     engine.set_overlay(req.path, "^attrs.abi(.c)\npub fn calculate(value: i32) -> i32;").unwrap();
     let broken = engine.execute_semantic(.dump_cmd(.iir), req).unwrap();

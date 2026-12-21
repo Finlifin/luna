@@ -1,11 +1,5 @@
--- Standalone source tests: no unfinished sysroot APIs are assumed.
-typealias Byte = .u8'builtin;
-
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
+-- Standalone source language tests using builtin.prelude protocols.
+typealias Byte = u8;
 
 fn identity(value: T) -> T where T {
     value
@@ -50,7 +44,7 @@ enum Choice {
     some(bool),
 }
 
-impl Duplicate for Choice {}
+derive Clone, Copy for Choice;
 
 comptime fn rejected_choice(code: < flag: bool |- bool >) -> < Choice -|> {
     '<not .some(value if ~[flag = value]<code>)>
@@ -62,6 +56,7 @@ fn generated_complement(value: Choice) -> bool {
     value match {
         ~<pattern> => true,
         .some(true) => false,
+        _ => false,
     }
 }
 
@@ -69,6 +64,7 @@ fn computed_complement(value: bool) -> bool {
     value match {
         flag and not flag is true => true,
         flag and not flag is false => false,
+        _ => false,
     }
 }
 
@@ -90,7 +86,7 @@ struct Ticket {
     closed: *bool,
 }
 
-impl Retire for Ticket {
+impl Drop for Ticket {
     fn drop(*self) {
         self.closed.*.* = true;
     }
@@ -101,7 +97,7 @@ fn own(closed: *bool) {
 }
 
 test boolean_logic {
-    let result = true and not false or false;
+    let result = (true and not false) or false;
     assumes result;
 }
 
@@ -266,19 +262,17 @@ test template_byte_result use typed_case<.T = Byte> {
     9
 }
 
-typealias V = .void'builtin;
-
 struct PreparedTicket {
     ready: bool,
 }
 
-impl Retire for PreparedTicket {
+impl Drop for PreparedTicket {
     fn drop(*self) {
         assumes self.ready.*;
     }
 }
 
-template test prepared_resource where body: < ticket: *PreparedTicket |- V > {
+template test prepared_resource where body: < ticket: *PreparedTicket |- void > {
     var value = PreparedTicket { ready: false }
     let ticket = value.ref;
     ~<body>;

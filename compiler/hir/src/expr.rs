@@ -50,6 +50,7 @@ pub enum ExprKind<'hir> {
     /// Obtain a comptime code value and connect its runtime interface here.
     CodeSplice(&'hir Expr<'hir>, Vec<CodeSubstitution<'hir>>),
     ContextualExprType(Vec<CodeContextBinding<'hir>>, &'hir Expr<'hir>),
+    UnsafeContextualExprType(Vec<CodeContextBinding<'hir>>, &'hir Expr<'hir>),
     ContextualPatternType(&'hir Expr<'hir>, Vec<CodeContextBinding<'hir>>),
     /// A request for the literal-conversion protocol, selected in elaboration.
     /// The suffix identifies the protocol request, not a resolved value name.
@@ -266,6 +267,8 @@ pub enum ExprKind<'hir> {
     TakeReach(&'hir Expr<'hir>),
     /// Projected memory effects of a specification-context call `f(a1, ...)'call_outcomes`.
     TakeCallOutcomes(&'hir Expr<'hir>),
+    /// Projected cleanup memory effects of a value `value'drop_outcomes`.
+    TakeDropOutcomes(&'hir Expr<'hir>),
     /// Projected return reachability view of a specification-context call `f(a1, ...)'call_view`.
     TakeCallView(&'hir Expr<'hir>),
     TakeBitVec(&'hir Expr<'hir>),

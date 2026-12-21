@@ -27,7 +27,7 @@ fn constrained(file: UnitInput, owner: HirNodeId) -> bool {
 
 fn bind_branch(
     scope: *Binder,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     file: UnitInput,
     terms: Slice<HirNodeId>,
     phase: StagePhase,
@@ -42,7 +42,7 @@ fn bind_branch(
 -- the caller. Every alternative has a separate trial, including failures.
 fn by_cases(
     source: UnitInput,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     frames: u32,
     lambda prove: %c fn() -> !ElabErr bool,
 ) -> !ElabErr bool where quote fc: *Fcu, c: Type.vars.Closure {
@@ -232,7 +232,7 @@ impl OriginScope {
 struct Requirements where quote fc: *Fcu {
     construction: ?*derivation.Construction = null,
     pt: *PerThread<fc>,
-    u: *UnitElab<>,
+    u: *UnitElab,
     binder: *Binder,
     inputs: Slice<TypeRef>,
     receiver: ?TypeRef = null,
@@ -320,6 +320,83 @@ impl Requirements<fc> where quote fc: *Fcu {
                 e => return error e,
             }
 
+            return;
+        }
+        if op == "not" {
+            let inner = b.child(id, 0usize)!;
+            return while not infra_contracts.is_proposition<fc>(file, inner, b.decl.*);
+            let inner_op = infra_contracts.op<fc>(file, inner);
+            if inner_op == "not" {
+                return self.clause(b.child(inner, 0usize)!, depth + 1u32);
+            }
+            if inner_op == "==" or inner_op == "!=" {
+                let lhs = self.actual(b.child(inner, 0usize)!)!;
+                return while fc.pool.sort(lhs.core) != .ty;
+                let rhs = self.actual(b.child(inner, 1usize)!)!;
+                return error ElabErr.TypeMismatch while fc.pool.sort(rhs.core) != .ty;
+                let flipped = if inner_op == "==" { "!=" } else { "==" }
+                if lhs.env == rhs.env {
+                    return while self.proved(flipped, lhs.core, rhs.core)!;
+                }
+                return error ElabErr.TypeMismatch;
+            }
+            if inner_op == ":-" {
+                let left = b.child(inner, 0usize)!;
+                let right = b.child(inner, 1usize)!;
+                var formal = Vec<TermId>.new();
+                let subject = b.resolve(left)!;
+                let iface = infra_impls.trait_head(b, right, formal.ref, .subject = subject)!;
+                let actual = self.normalize(self.instantiate(subject)!)!;
+                var args = Vec<TypeRef>.new();
+                for i in 0usize..formal.len() {
+                    let argument = self.normalize(self.instantiate(formal.get(i).unwrap())!)!;
+                    args.push(argument);
+                }
+                let phase = infra_contracts.trait_phase(fc, iface, self.phase.*);
+                let mark = self.u.*.ptc.checkpoint();
+                let range = self.u.*.ptc.arguments(args.as_slice());
+                let prop = luna_resolution
+                    .PtcProp
+                    .trait_sat { subject: actual, trait_decl: iface, args: range, phase: phase }
+                let proof = self.u.*.ptc.prove(prop, .pool = fc.pool);
+                self.u.*.ptc.rollback(mark);
+                proof match {
+                    .refuted(_) => return,
+                    .proved(_) => return error ElabErr.TypeMismatch,
+                    .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
+                    .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
+                    _ => {},
+                }
+                let pick =
+                    select_trait_impl(
+                        self.pt.*,
+                        actual,
+                        iface,
+                        args.as_slice(),
+                        phase,
+                        self.u.*.overlay,
+                        self.u.*.inf,
+                        self.u.*.ptc,
+                    );
+                pick match {
+                    .selected(_) => return error ElabErr.TypeMismatch,
+                    .no_matching_impl => {
+                        let tag = fc.pool.tag_of(actual.core);
+                        let is_abs =
+                            tag
+                                matches .rigid_type
+                                or .associated_type
+                                or .associated_type_call
+                                or .bound
+                                or .bound_large;
+                        return while not is_abs;
+                        return error ElabErr.TypeMismatch;
+                    },
+                    .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
+                    .budget_exceeded => return error ElabErr.BudgetExhausted,
+                    _ => return error ElabErr.TypeMismatch,
+                }
+            }
             return;
         }
         return while op != ":-" and op != "==" and op != "!=";
@@ -426,7 +503,7 @@ impl Requirements<fc> where quote fc: *Fcu {
 struct TraitQuery where quote fc: *Fcu {
     construction: ?*derivation.Construction = null,
     pt: *PerThread<fc>,
-    u: *UnitElab<>,
+    u: *UnitElab,
 }
 
 impl TraitQuery<fc> where quote fc: *Fcu {
@@ -451,7 +528,21 @@ impl TraitQuery<fc> where quote fc: *Fcu {
             _ => return error ElabErr.TypeMismatch,
         }
 
-        let answer = select_trait_impl(self.pt.*, subject, iface, args, phase, u.overlay, u.inf, u.ptc);
+        var answer = select_trait_impl(self.pt.*, subject, iface, args, phase, u.overlay, u.inf, u.ptc);
+        if
+            (answer matches .no_matching_impl)
+                and args.is_empty()
+                and phase == .runtime_phase
+                and u.overlay.lookup(.resource(.linear)) == iface
+        {
+            if u.overlay.lookup(.resource(.once)) is once_id? do {
+                let entailed =
+                    select_trait_impl(self.pt.*, subject, once_id, args, phase, u.overlay, u.inf, u.ptc);
+                if not (entailed matches .no_matching_impl) {
+                    answer = entailed;
+                }
+            }
+        }
         answer match {
             .selected(record) => {
                 if self.construction.* is check? do {
@@ -471,32 +562,49 @@ impl TraitQuery<fc> where quote fc: *Fcu {
 
 fn check(
     pt: *PerThread<fc>,
-    u: *UnitElab<>,
+    u: *UnitElab,
     b: *Binder,
     owner: HirNodeId,
     args: Slice<TypeRef>,
     .frames: u32 = 0u32,
+    .receiver: ?TypeRef = null,
+    .parent_inputs: Slice<TypeRef> = Slice<TypeRef>.empty(),
 ) -> !ElabErr void
 where
     quote fc: *Fcu,
     outcomes
         modify(pt, u, b, fc)
-            and read(args, .heap, .external)
+            and read(args, parent_inputs, .heap, .external)
             and write(.heap, .external)
             and kill(.heap, .external)
             and system(),
 {
     let phase: StagePhase = if b.owner.modifiers.is_comptime.* { .comptime_phase } else { .runtime_phase }
-    var req = Requirements<
-        fc> { pt: pt, u: u, binder: b, inputs: args, phase: phase, caller_frames: frames }
+    var req = Requirements<fc> {
+        pt: pt,
+        u: u,
+        binder: b,
+        inputs: args,
+        receiver: receiver,
+        parent_inputs: parent_inputs,
+        phase: phase,
+        caller_frames: frames,
+    }
     req.check(owner)
 }
 
-fn application(caller: *Binder, callee: *Binder, owner: HirNodeId, args: Slice<TypeRef>) -> !ElabErr void
+fn application(
+    caller: *Binder,
+    callee: *Binder,
+    owner: HirNodeId,
+    args: Slice<TypeRef>,
+    .receiver: ?TypeRef = null,
+    .parent_inputs: Slice<TypeRef> = Slice<TypeRef>.empty(),
+) -> !ElabErr void
 where
     outcomes
         modify(caller, callee)
-            and read(args, .heap, .external)
+            and read(args, parent_inputs, .heap, .external)
             and write(.heap, .external)
             and kill(.heap, .external)
             and system(),
@@ -505,16 +613,34 @@ where
     let fc = caller.fc.*;
     var pt = PerThread<fc>.new(0u8);
     if caller.evidence.* is live? do {
-        return check(pt.ref, live, callee, owner, args, .frames = caller.frames.*);
+        return check(
+            pt.ref,
+            live,
+            callee,
+            owner,
+            args,
+            .frames = caller.frames.*,
+            .receiver = receiver,
+            .parent_inputs = parent_inputs,
+        );
     }
-    var unit = UnitElab<>.new(caller.decl.*);
+    var unit = UnitElab.new(caller.decl.*);
     infra_contracts.bind<fc>(unit.ref, caller.input.*, caller.decl.*, .frames = caller.frames.*)!;
-    check(pt.ref, unit.ref, callee, owner, args, .frames = caller.frames.*)
+    check(
+        pt.ref,
+        unit.ref,
+        callee,
+        owner,
+        args,
+        .frames = caller.frames.*,
+        .receiver = receiver,
+        .parent_inputs = parent_inputs,
+    )
 }
 
 fn dynamic(
     pt: *PerThread<fc>,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     file: UnitInput,
     id: DeclId,
     term: TermId,
@@ -540,7 +666,7 @@ fn dynamic(
 -- clauses refer to the substitution retained by its committed witness.
 fn parent_arguments(
     b: *Binder,
-    body: *luna_body_ir.BodyIr<>,
+    body: *luna_body_ir.BodyIr,
     invoke: expr_methods.Invocation,
 ) -> !ElabErr Vec<TypeRef> {
     let subject? = invoke.subject else { return Vec<TypeRef>.new(); }
@@ -572,7 +698,7 @@ fn parent_arguments(
 
 fn call(
     pt: *PerThread<fc>,
-    u: *UnitElab<>,
+    u: *UnitElab,
     input: UnitInput,
     d: DeclId,
     invoke: expr_methods.Invocation,
@@ -636,7 +762,7 @@ where
 -- slot even when only later type arguments occur in a proposition.
 fn append_formals(
     b: *Binder,
-    body: *luna_body_ir.BodyIr<>,
+    body: *luna_body_ir.BodyIr,
     args: Slice<calls.Argument>,
     inputs: *Vec<TypeRef>,
 ) -> !ElabErr void {

@@ -1,7 +1,7 @@
 # Issue 0127: Second-Order Bypass of `0103` Option (a) Non-Borrowing Callable Contract — Storing/Returning Parameter-Borrowing Fn-Ptrs in Struct/Optional/Array/Return Value Escapes `with_cstr` Stack Buffer (`O0=65 | O2=90`)
 
 - **Severity**: Sev-0 (100% Safe Stack Use-After-Free & Live Stack Overwrite on `sound/fixes@99431fc7` / `luna-s1-w5`)
-- **Status**: Open (reproduced on `sound/fixes@99431fc7` / `luna-s1-w5` + `library-s1-w5`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@99431fc7` / `luna-s1-w5` + `library-s1-w5`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs` (Option (a) non-borrowing callable contract from Wave 5 `#140`: enforces `callable_borrows_of_expr` ONLY at direct HOF callsites like `with_cstr("...", id_u8)`, NOT when a parameter-borrowing function/closure is coerced to an unannotated `fn(*u8) -> *u8` function-pointer value in a struct field, return value, `?Fn`, or `Array<Fn, N>`!)
 

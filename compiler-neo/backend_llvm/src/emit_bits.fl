@@ -235,14 +235,14 @@ use luna_iir.{CodegenDecl, CodegenInfo, RawIirOp}
 use luna_pool.{RuntimeEnvId, SemanticPool, TypeId, TypeRef}
 
 test packed_read_modify_write_crosses_a_machine_word {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
         fields: Vec<TermId>.new(),
         digest: Digest256.ZERO,
     }
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let inside = pool.alloc_term(RawTermTag.nominal_nullary, 0u32);
     let outside = pool.alloc_term(RawTermTag.nominal_nullary, 1u32);
     info.fields.push(TermId.ty_bool);
@@ -339,7 +339,7 @@ test packed_read_modify_write_crosses_a_machine_word {
 }
 
 test bit_views_reinterpret_float_encoding_without_rounding {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var u = emit_data.test_unit(pool.ref);
     let t = pool.alloc_term(RawTermTag.primitive_bitvec, 32u32);
     let bit_type = TypeId.from_term(pool.ref, t).unwrap();

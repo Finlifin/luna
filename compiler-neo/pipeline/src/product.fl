@@ -1,0 +1,562 @@
+{-
+    `luna_pipeline.product` — Canonical Layer 3A single source of truth for the
+    4 KiB mmap-aligned `.flprod` 3-region wire PODs and `CguProduct` container
+    shared across producers (`luna_mach_ir`, `luna_target_x86_64`, `luna_target_wasm`)
+    and consumers (`luna_hydrate`).
+
+    Exact byte sizes (verified in `tests.fl`):
+    - `FlprodHeader`:     128 bytes (`^attrs.packed.byte`)
+    - `SectionToc`:        56 bytes (`^attrs.packed.byte`, 32B content hash for zero-payload Safe ICF)
+    - `BbLayoutEntry`:     16 bytes (`^attrs.packed.byte`, Propeller Ext-TSP BB summary)
+    - `BbEdgeSummary`:     16 bytes (`^attrs.packed.byte`, `DiskHandle` intra/inter-CGU target)
+    - `IpraFnSummary`:     16 bytes (`^attrs.packed.byte`, bottom-up IPRA clobber mask + frame bound)
+    - `CompactReloc`:      16 bytes (`^attrs.packed.byte`, `DiskHandle` target + 32-bit addend)
+    - `PatchPointEntry`:   16 bytes (`^attrs.packed.byte`, max-opt IPRA prologue shrink site)
+-}
+use atom.CguAtomKey;
+use ids.HydrateGroupId;
+use luna_base.{Digest128, Digest256, DiskHandle, SymId}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub const FLPROD_MAGIC: u64 = 0x0100_444F_5250_4C46u64; -- "FLPROD\0\1"
+pub const FLPROD_FORMAT_VERSION: u32 = 1u32;
+pub const FLPROD_PAGE_ALIGN: u64 = 4096u64;
+
+-- Sharded `.flpack` multi-CGU bundle constants (O(1) VMA / fd scaling for 100k+ CGUs)
+pub const FLPACK_MAGIC: u32 = 0x504B_4C46u32; -- "FLKP"
+pub const FLPACK_VERSION: u32 = 1u32;
+pub const FLPACK_HEADER_BYTES: usize = 32usize;
+pub const FLPACK_TOC_ENTRY_BYTES: usize = 40usize;
+pub const DEFAULT_FLPACK_SHARD_CGUS: usize = 128usize;
+pub const MAX_FLPACK_SLIDING_WINDOWS: usize = 16usize;
+
+-- 32B packed `.flpack` shard header at file offset 0
+^attrs.packed.byte
+pub struct FlpackHeader {
+    pub magic: u32,
+    pub version: u32,
+    pub entry_count: u32,
+    pub flags: u32,
+    pub toc_offset: u64,
+    pub total_bytes: u64,
+}
+
+derive Clone, Copy, Eq, Debug for FlpackHeader;
+
+unsafe impl Send for FlpackHeader {}
+
+unsafe impl Sync for FlpackHeader {}
+
+-- 40B packed `.flpack` per-CGU TOC entry locating Region 0/1/2 inside a shard without touching payload
+^attrs.packed.byte
+pub struct FlpackTocEntry {
+    pub cgu_offset: u64,
+    pub cgu_bytes: u64,
+    pub region0_bytes: u32,
+    pub _pad0: u32,
+    pub region1_rel_off: u64,
+    pub region1_bytes: u64,
+}
+
+derive Clone, Copy, Eq, Debug for FlpackTocEntry;
+
+unsafe impl Send for FlpackTocEntry {}
+
+unsafe impl Sync for FlpackTocEntry {}
+
+-- FlprodHeader.flags bit positions
+pub const FLPROD_FLAG_HAS_FROZEN_MACH_IR: u32 = 1u32;
+pub const FLPROD_FLAG_HAS_DEBUG: u32 = 2u32;
+pub const FLPROD_FLAG_HAS_TLS_CFFI: u32 = 4u32;
+
+-- SectionToc.icf_flags bit positions
+pub const SECTION_FLAG_ICF_ELIGIBLE: u8 = 1u8;
+pub const SECTION_FLAG_ADDRESS_TAKEN: u8 = 2u8;
+pub const SECTION_FLAG_EXECUTABLE: u8 = 4u8;
+pub const SECTION_FLAG_WRITABLE: u8 = 8u8;
+
+-- BbLayoutEntry.flags bit positions
+pub const BB_FLAG_COLD: u16 = 1u16;
+pub const BB_FLAG_LOOP_HEADER: u16 = 2u16;
+pub const BB_FLAG_CAN_FALLTHROUGH: u16 = 4u16;
+
+-- IpraFnSummary.abi_flags bit positions
+pub const IPRA_FLAG_FLURRY_FAST: u8 = 1u8;
+pub const IPRA_FLAG_YMM_UPPER_DIRTY: u8 = 2u8;
+pub const IPRA_FLAG_INDIRECT_CALL: u8 = 4u8;
+pub const IPRA_FLAG_EXTERN_C: u8 = 8u8;
+pub const IPRA_FLAG_HAS_CERTIFIED_BOUND: u8 = 16u8;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum ProductPayloadKind {
+    native_sections = 0,
+    frozen_mach_ir = 1,
+    wasm_module = 2,
+    llvm_bitcode = 3,
+    ext_blob = 4,
+}
+
+impl Clone for ProductPayloadKind {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for ProductPayloadKind {}
+
+impl Eq for ProductPayloadKind {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+unsafe impl Send for ProductPayloadKind {}
+
+unsafe impl Sync for ProductPayloadKind {}
+
+impl ProductPayloadKind {
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u8) -> ?Self = Self.try_from(raw);
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum SectionKind {
+    text_hot = 0,
+    text_normal = 1,
+    text_cold = 2,
+    rodata = 3,
+    data_rw = 4,
+    bss_zero = 5,
+    eh_frame = 6,
+    flurry_meta = 7,
+    custom_named = 8,
+}
+
+impl Clone for SectionKind {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for SectionKind {}
+
+impl Eq for SectionKind {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+unsafe impl Send for SectionKind {}
+
+unsafe impl Sync for SectionKind {}
+
+impl SectionKind {
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u8) -> ?Self = Self.try_from(raw);
+}
+
+-- 128B mmap-aligned Region 0 wire header (explicit padding, zero implicit alignment gaps)
+^attrs.packed.byte
+pub struct FlprodHeader {
+    pub magic: u64,
+    pub format_version: u32,
+    pub flags: u32,
+    pub payload_kind: ProductPayloadKind,
+    pub target_arch: u8,
+    pub target_os: u8,
+    pub _pad0: u8,
+    pub region0_bytes: u32,
+    pub region1_offset: u64,
+    pub region1_bytes: u64,
+    pub region2_offset: u64,
+    pub region2_bytes: u64,
+    pub cgu_digest: Digest256,
+    pub interface_hash: Digest128,
+    pub target_feature_mask: u64,
+    pub section_count: u16,
+    pub export_count: u16,
+    pub import_count: u16,
+    pub contract_count: u16,
+    pub bb_count: u32,
+    pub bb_edge_count: u32,
+}
+
+impl Clone for FlprodHeader {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlprodHeader {}
+
+unsafe impl Send for FlprodHeader {}
+
+unsafe impl Sync for FlprodHeader {}
+
+impl FlprodHeader {
+    pub pure fn empty(payload_kind: ProductPayloadKind) -> Self {
+        Self {
+            magic: FLPROD_MAGIC,
+            format_version: FLPROD_FORMAT_VERSION,
+            flags: 0u32,
+            payload_kind: payload_kind,
+            target_arch: 0u8,
+            target_os: 0u8,
+            _pad0: 0u8,
+            region0_bytes: 128u32,
+            region1_offset: FLPROD_PAGE_ALIGN,
+            region1_bytes: 0u64,
+            region2_offset: 0u64,
+            region2_bytes: 0u64,
+            cgu_digest: Digest256.ZERO,
+            interface_hash: Digest128.ZERO,
+            target_feature_mask: 0u64,
+            section_count: 0u16,
+            export_count: 0u16,
+            import_count: 0u16,
+            contract_count: 0u16,
+            bb_count: 0u32,
+            bb_edge_count: 0u32,
+        }
+    }
+
+    pub pure fn is_valid_alignment(self) -> bool {
+        let magic_ok = self.magic == FLPROD_MAGIC and self.format_version == FLPROD_FORMAT_VERSION;
+        let r1_ok =
+            (self.region1_offset % FLPROD_PAGE_ALIGN) == 0u64
+                and self.region1_offset >= self.region0_bytes.as(u64);
+        let r2_ok =
+            self.region2_offset == 0u64
+                or ((self.region2_offset % FLPROD_PAGE_ALIGN) == 0u64
+                    and self.region2_offset >= self.region1_offset + self.region1_bytes);
+        magic_ok and r1_ok and r2_ok
+    }
+}
+
+-- 56B section table-of-contents entry (zero-payload Safe ICF via 32B canonical_content_hash)
+^attrs.packed.byte
+pub struct SectionToc {
+    pub kind: SectionKind,
+    pub align_log2: u8,
+    pub icf_flags: u8,
+    pub _pad0: u8,
+    pub name_str_off: u32,
+    pub payload_rel_off: u32,
+    pub byte_len: u32,
+    pub reloc_start: u32,
+    pub reloc_count: u32,
+    pub canonical_content_hash: Digest256,
+}
+
+impl Clone for SectionToc {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for SectionToc {}
+
+unsafe impl Send for SectionToc {}
+
+unsafe impl Sync for SectionToc {}
+
+-- 16B zero-disassembly Ext-TSP basic-block summary (ASPLOS '23 Propeller)
+^attrs.packed.byte
+pub struct BbLayoutEntry {
+    pub section_idx: u16,
+    pub flags: u16,
+    pub rel_offset: u32,
+    pub byte_len: u32,
+    pub exec_weight: u32,
+}
+
+impl Clone for BbLayoutEntry {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for BbLayoutEntry {}
+
+unsafe impl Send for BbLayoutEntry {}
+
+unsafe impl Sync for BbLayoutEntry {}
+
+-- 16B basic-block control/call edge summary (`DiskHandle` local BB or imported symbol)
+^attrs.packed.byte
+pub struct BbEdgeSummary {
+    pub from_bb: u32,
+    pub to_target: DiskHandle,
+    pub weight: u32,
+    pub kind: u8,
+    pub _pad: Array<u8, 3usize>,
+}
+
+impl Clone for BbEdgeSummary {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for BbEdgeSummary {}
+
+unsafe impl Send for BbEdgeSummary {}
+
+unsafe impl Sync for BbEdgeSummary {}
+
+-- 16B compact bottom-up IPRA register-clobber & frame-bound summary
+^attrs.packed.byte
+pub struct IpraFnSummary {
+    pub gpr_clobber_mask: u16,
+    pub vec_clobber_mask: u16,
+    pub kmask_clobber: u8,
+    pub abi_flags: u8,
+    pub callee_count: u16,
+    pub actual_frame_bytes: u32,
+    pub certified_bound_bytes: u32,
+}
+
+impl Clone for IpraFnSummary {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for IpraFnSummary {}
+
+unsafe impl Send for IpraFnSummary {}
+
+unsafe impl Sync for IpraFnSummary {}
+
+impl IpraFnSummary {
+    pub pure fn empty() -> Self {
+        Self {
+            gpr_clobber_mask: 0u16,
+            vec_clobber_mask: 0u16,
+            kmask_clobber: 0u8,
+            abi_flags: 0u8,
+            callee_count: 0u16,
+            actual_frame_bytes: 0u32,
+            certified_bound_bytes: 0u32,
+        }
+    }
+
+    pub pure fn has_certified_bound(self) -> bool =
+        (self.abi_flags'bitvec and IPRA_FLAG_HAS_CERTIFIED_BOUND'bitvec).as(u8) != 0u8;
+
+    pub pure fn satisfies_bound(self) -> bool {
+        if not self.has_certified_bound() {
+            return true;
+        }
+        self.actual_frame_bytes <= self.certified_bound_bytes
+    }
+}
+
+-- 16B compact relocation record (wide 64-bit addends spill to aux_addend64 table)
+^attrs.packed.byte
+pub struct CompactReloc {
+    pub section_idx: u16,
+    pub kind: u8,
+    pub _pad0: u8,
+    pub offset: u32,
+    pub target: DiskHandle,
+    pub addend: i32,
+}
+
+impl Clone for CompactReloc {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for CompactReloc {}
+
+unsafe impl Send for CompactReloc {}
+
+unsafe impl Sync for CompactReloc {}
+
+-- 16B max-opt IPRA prologue shrink patch-point record
+^attrs.packed.byte
+pub struct PatchPointEntry {
+    pub section_idx: u16,
+    pub reg_id: u8,
+    pub patch_kind: u8,
+    pub offset: u32,
+    pub byte_len: u16,
+    pub frame_delta_bytes: u16,
+    pub _pad0: u32,
+}
+
+impl Clone for PatchPointEntry {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for PatchPointEntry {}
+
+unsafe impl Send for PatchPointEntry {}
+
+unsafe impl Sync for PatchPointEntry {}
+
+pub enum SymbolVisibility {
+    local_internal,
+    package_hidden,
+    global_export,
+    extern_dynamic,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for SymbolVisibility;
+
+unsafe impl Send for SymbolVisibility {}
+
+unsafe impl Sync for SymbolVisibility {}
+
+pub struct ExportedSymbol {
+    pub name: SymId,
+    pub section_idx: u16,
+    pub visibility: SymbolVisibility,
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for ExportedSymbol;
+
+unsafe impl Send for ExportedSymbol {}
+
+unsafe impl Sync for ExportedSymbol {}
+
+pub struct ImportedRef {
+    pub symbol: SymId,
+    pub expected_interface: ?Digest128,
+    pub is_extern_c: bool,
+    pub is_weak_extern: bool,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for ImportedRef;
+
+unsafe impl Send for ImportedRef {}
+
+unsafe impl Sync for ImportedRef {}
+
+pub enum HydrationContract {
+    interface_match { expected: Digest128 },
+    certified_max_frame { bound_bytes: u32 },
+    layout_match { type_id: Digest128, bytes: u32, align: u32 },
+    target_feature_gate { required_mask: u64 },
+}
+
+derive Clone, Copy, Eq, Hash, Debug for HydrationContract;
+
+unsafe impl Send for HydrationContract {}
+
+unsafe impl Sync for HydrationContract {}
+
+pub struct CguProductHeader
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub key: CguAtomKey,
+    pub hydrate_group: HydrateGroupId,
+    pub wire: FlprodHeader,
+    pub ipra: IpraFnSummary,
+    pub section_tocs: Vec<SectionToc, .A = A, .allocator = allocator>,
+    pub section_names: Vec<SymId, .A = A, .allocator = allocator>,
+    pub bb_layout: Vec<BbLayoutEntry, .A = A, .allocator = allocator>,
+    pub bb_edges: Vec<BbEdgeSummary, .A = A, .allocator = allocator>,
+    pub patch_points: Vec<PatchPointEntry, .A = A, .allocator = allocator>,
+    pub exports: Vec<ExportedSymbol, .A = A, .allocator = allocator>,
+    pub imports: Vec<ImportedRef, .A = A, .allocator = allocator>,
+    pub contracts: Vec<HydrationContract, .A = A, .allocator = allocator>,
+}
+
+impl CguProductHeader<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(key: CguAtomKey, hydrate_group: HydrateGroupId, payload_kind: ProductPayloadKind) -> Self {
+        Self {
+            key: key,
+            hydrate_group: hydrate_group,
+            wire: FlprodHeader.empty(payload_kind),
+            ipra: IpraFnSummary.empty(),
+            section_tocs: Vec<SectionToc, .A = A, .allocator = alloc>.new(),
+            section_names: Vec<SymId, .A = A, .allocator = alloc>.new(),
+            bb_layout: Vec<BbLayoutEntry, .A = A, .allocator = alloc>.new(),
+            bb_edges: Vec<BbEdgeSummary, .A = A, .allocator = alloc>.new(),
+            patch_points: Vec<PatchPointEntry, .A = A, .allocator = alloc>.new(),
+            exports: Vec<ExportedSymbol, .A = A, .allocator = alloc>.new(),
+            imports: Vec<ImportedRef, .A = A, .allocator = alloc>.new(),
+            contracts: Vec<HydrationContract, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn try_add_contract(*self, contract: HydrationContract) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.contracts.buffer(), .heap)
+                and system(),
+    {
+        self.contracts.try_push(contract)!;
+        var header = self.wire.*;
+        header.contract_count = self.contracts.len().as(u16);
+        self.wire.* = header;
+    }
+
+    pub fn add_contract(*self, contract: HydrationContract) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.contracts.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_add_contract(contract))
+    }
+
+    pub fn certified_max_frame(*self) -> ?u32 {
+        var bound: ?u32 = null;
+        for i in 0usize..self.contracts.len() {
+            if self.contracts.get(i).unwrap() is .certified_max_frame { bound_bytes } do {
+                if bound is prev? do {
+                    bound = bound_bytes.min(prev);
+                } else {
+                    bound = bound_bytes;
+                }
+            }
+        }
+        bound
+    }
+}
+
+pub struct SectionBlob
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub toc: SectionToc,
+    pub bytes: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+pub enum ProductPayload
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    native_sections {
+        sections: Vec<SectionBlob<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+        relocs: Vec<CompactReloc, .A = A, .allocator = allocator>,
+        debug_bytes: Vec<u8, .A = A, .allocator = allocator>,
+    },
+    frozen_mach_ir { bytes: Vec<u8, .A = A, .allocator = allocator> },
+    wasm_module { bytes: Vec<u8, .A = A, .allocator = allocator> },
+    llvm_bitcode { bytes: Vec<u8, .A = A, .allocator = allocator> },
+    ext_blob { format: SymId, bytes: Vec<u8, .A = A, .allocator = allocator> },
+}
+
+pub struct CguProduct
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub header: CguProductHeader<.A = A, .allocator = allocator>,
+    pub payload: ProductPayload<.A = A, .allocator = allocator>,
+}

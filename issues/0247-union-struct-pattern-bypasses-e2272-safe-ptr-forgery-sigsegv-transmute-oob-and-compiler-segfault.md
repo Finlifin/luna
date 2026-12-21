@@ -1,7 +1,7 @@
 # Issue 0247 · `union` struct-pattern destructuring bypasses `E2272` (`unsafe` check) -> 100%-safe arbitrary pointer forgery `SIGSEGV` (`O0=139 | O2=139`), universal `Copy` transmute (`O0=42 | O2=42`), OOB stack GEP, and `luna build` compiler `SIGSEGV` (`exit 139`)
 
 - **Severity**: **Sev-0** (Complete bypass of `unsafe` boundary on untagged `union` reads — 4-line 100%-safe arbitrary pointer forgery `SIGSEGV`, universal `Copy` bit-punning transmute, OOB stack read on field index `>= 1`, and compiler `SIGSEGV` crash on by-value union patterns)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Resolved — `fcu_elab` `E2272` `unsafe` check for union struct patterns (`swarm/fix-elab`) and `fcu_iir/src/llvm_emit.rs` offset-0 by-value & `*union` pattern lowering (`cac142b4`) both landed on `dev` with O0/O2 E2E regression tests.
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:1683-1800, 5008-5059` (`OwnedPatternKind::Struct` & `resolve_struct_or_variant_fields` omit `DeclKind::Union` `IN_UNSAFE` / `E2272` check)
   - `compiler/fcu_iir/src/llvm_emit.rs` (by-value `DeclKind::Union` pattern lowering segfaults LLVM C emission; `*union` pattern for field `i >= 1` emits OOB GEP on 1-field `{ [N x i8] }` union representation)

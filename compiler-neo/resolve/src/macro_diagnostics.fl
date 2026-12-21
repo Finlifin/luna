@@ -138,12 +138,12 @@ fn describe(err: MacroErr) -> Tuple<DiagCode, str, str> {
     }
 }
 
-fn forward(diag: CompilerDiag<>, trace: Slice<ExpansionRecord>) -> #emit_diag void {
+fn forward(diag: CompilerDiag, trace: Slice<ExpansionRecord>) -> #emit_diag void {
     if trace.is_empty() {
         emit_diag(diag)#;
         return;
     }
-    var batch = Vec<CompilerDiag<>>.new();
+    var batch = Vec<CompilerDiag>.new();
     batch.push(diag);
     restore_expansion_diagnostics(batch.ref, trace);
     var mapped = batch.pop().unwrap();

@@ -1,0 +1,119 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave3_synthesis_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave3_synthesis_e2e::docs_comptime_value_reference_examples_compile_and_reject_comptime_pointers::comptime_val_ref_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse builtin.{Integer, bool, i32};\n\nstruct Cell { value: bool }\n\nimpl Cell {\n    comptime fn set(self, next: bool) {\n        self.value = next;\n    }\n}\n\ncomptime fn compute_cell() -> bool {\n    var cell = Cell { value: false };\n    cell.set(true);\n    cell.value\n}\n\nstruct Counter { value: Integer }\n\nimpl Counter {\n    comptime fn increment(self) {\n        self.value = self.value + 1;\n    }\n}\n\ncomptime fn count_big() -> bool {\n    var c = Counter { value: 1000000000000000000000000000000000000000000 };\n    c.increment();\n    c.value == 1000000000000000000000000000000000000000001\n}\n\npub fn main() -> i32 {\n    const ok1: bool = compute_cell();\n    const ok2: bool = count_big();\n    if ok1 and ok2 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_synthesis_e2e::docs_comptime_value_reference_examples_compile_and_reject_comptime_pointers::sub2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse builtin.bool;\n\nstruct BadCell { value: bool }\n\nimpl BadCell {\n    comptime fn set(*self, next: bool) {\n        self.value.* = next;\n    }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_synthesis_e2e::e2e_float_str_and_symbol_pattern_matching",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse builtin.{Symbol, f64, i32, str};\n\nfn classify_str(method: str) -> i32 {\n    method match {\n        \"GET\" => 1i32,\n        \"POST\" => 2i32,\n        _ => 9i32,\n    }\n}\n\nfn classify_sym(tag: Symbol) -> i32 {\n    tag match {\n        .ok => 10i32,\n        .err => 20i32,\n        _ => 30i32,\n    }\n}\n\nfn classify_float(x: f64) -> i32 {\n    x match {\n        0.0 => 100i32,\n        1.5 => 200i32,\n        _ => 300i32,\n    }\n}\n\npub fn main() -> i32 {\n    let s1 = classify_str(\"GET\");\n    let s2 = classify_str(\"POST\");\n    let s3 = classify_str(\"HEAD\");\n    let y1 = classify_sym(.ok);\n    let y2 = classify_sym(.err);\n    let y3 = classify_sym(.other);\n    let neg_zero: f64 = -0.0;\n    let nan: f64 = 0.0 / 0.0;\n    let f1 = classify_float(neg_zero);\n    let f2 = classify_float(1.5);\n    let f3 = classify_float(nan);\n\n    if s1 == 1i32 and s2 == 2i32 and s3 == 9i32\n        and y1 == 10i32 and y2 == 20i32 and y3 == 30i32\n        and f1 == 100i32 and f2 == 200i32 and f3 == 300i32\n    {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave3_synthesis_e2e::e2e_static_tensor_shape_algebra_and_combinator_emit_fusion",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse builtin.{Integer, Type, bool, i32, i64, void};\nuse builtin.iterator.emit_item;\nuse meta.List;\n\npure comptime fn shape_count(dims: List<Integer>) -> Integer {\n    let n = dims.len();\n    var prod: Integer = 1;\n    var i: Integer = 0;\n    while i < n {\n        prod = prod * dims[i];\n        i = i + 1;\n    }\n    prod\n}\n\npure comptime fn broadcastable(a: List<Integer>, b: List<Integer>) -> bool {\n    let la = a.len();\n    let lb = b.len();\n    let r = if la >= lb { la } else { lb };\n    var off: Integer = 0;\n    while off < r {\n        let ia = la - 1 - off;\n        let ib = lb - 1 - off;\n        let da = if ia >= 0 { a[ia] } else { 1 };\n        let db = if ib >= 0 { b[ib] } else { 1 };\n        if da != db and da != 1 and db != 1 {\n            return false;\n        }\n        off = off + 1;\n    }\n    true\n}\n\ninline fn emit_range(n: i64) -> #emit_item<i64> void {\n    var i: i64 = 0i64;\n    while i < n {\n        emit_item<i64>(i)#;\n        i = i + 1i64;\n    }\n}\n\npub fn main() -> i32 {\n    const ok_shape: bool = broadcastable([4, 1, 8], [3, 8]) and not broadcastable([4, 8], [5]);\n    const total_elems: bool = shape_count([4, 3, 8]) == 96;\n\n    -- Single-pass fused push-style map + filter + fold over `#emit_item<i64>`\n    var acc: i64 = 0i64;\n    emit_range(10i64)# {\n        emit_item<i64>(x) => {\n            let y = x * 2i64 + 1i64;\n            if y > 5i64 and y < 16i64 {\n                acc = acc + y;\n            }\n        },\n    }\n    -- x=3 -> 7, x=4 -> 9, x=5 -> 11, x=6 -> 13, x=7 -> 15; sum = 55\n    if ok_shape and total_elems and acc == 55i64 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

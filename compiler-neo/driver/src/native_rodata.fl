@@ -1,0 +1,1022 @@
+{-
+    `luna_driver.native_rodata` — Data-section (`AtomKind.data_unit` /
+    `EntryRole.data_blob`) CGU synthesis for:
+    - Deduplicated read-only `.rodata` string literals (`RawIirOp.lit_str` / `val_str`)
+      and immutable constant storage (`RawIirOp.const_addr`);
+    - Per-declaration, non-deduplicated writable `.data` (`SectionKind.data_rw`) and
+      zero-initialized `.bss` (`SectionKind.bss_zero`) static storage (`RawIirOp.static_addr`
+      and `unit.statics`), preserving distinct runtime addresses for every static
+      (e.g. multiple zero-initialized `AtomicU64` statics) and emitting `R_X86_64_64`
+      relocations for embedded `str` / `runtime_global` pointers.
+
+    Guarantees:
+    - Layout-aware `encode_frozen_image` mirrors `backend_llvm.emit_globals` across
+      scalars, big ints, floats, strings, structs, tuples, arrays, enums (`EnumRepr`
+      and tagged), optionals (niche and tagged), error rows, and `runtime_global` pointers.
+    - Writable globals carry `SECTION_FLAG_WRITABLE` and NEVER `SECTION_FLAG_ICF_ELIGIBLE`.
+    - Zero ELF TLS; directly consumed by `luna_hydrate` Path 1 / Path 2 / Path 3.
+-}
+use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, DiskHandle, SymId, str_as_bytes}
+use luna_fcu.Fcu;
+use luna_hydrate.{R_X86_64_64, compute_canonical_section_hash}
+use luna_iir.{
+    CodegenDecl,
+    CodegenInfo,
+    EnvAbiKind,
+    IirInstId,
+    IirInstView,
+    IirUnit,
+    PhysicalCodegenKey,
+    RawIirOp,
+}
+use luna_pipeline.{
+    AtomKind,
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    DomainId,
+    EntryRole,
+    ExportedSymbol,
+    FLPROD_PAGE_ALIGN,
+    HydrateGroupId,
+    ImportedRef,
+    IpraFnSummary,
+    ProductPayload,
+    ProductPayloadKind,
+    SECTION_FLAG_ICF_ELIGIBLE,
+    SECTION_FLAG_WRITABLE,
+    SectionBlob,
+    SectionKind,
+    SectionToc,
+    SymbolVisibility,
+}
+use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId, TypeRef}
+use requests.DriverErr;
+use std.prelude.*;
+
+struct DataRelocEntry {
+    byte_off: u32,
+    target_sym: SymId,
+}
+
+derive Clone, Copy for DataRelocEntry;
+
+struct RodataEntry {
+    sym: SymId,
+    digest: Digest256,
+    bytes: Vec<u8>,
+    relocs: Vec<DataRelocEntry>,
+    align_bytes: u32,
+    is_mutable: bool,
+}
+
+struct RodataTable {
+    entries: Vec<RodataEntry>,
+    str_syms: Vec<Tuple<SymId, SymId>>,
+    static_syms: Vec<Tuple<DeclId, SymId>>,
+}
+
+fn rodata_align_up_8(n: u32) -> u32 {
+    (n + 7u32) / 8u32 * 8u32
+}
+
+fn rodata_nominal_decl(fc: *Fcu, info: *CodegenInfo, term: TermId) -> ?CodegenDecl {
+    let pool = fc.pool;
+    let raw = pool.tag_of(term) match {
+        .nominal_nullary => pool.data_of(term),
+        .nominal or .normal_form_type => pool.extra_word(term, 0usize)?,
+        _ => return null,
+    }
+    let idx = raw.as(usize);
+    return null while idx >= info.declarations.len();
+    info.declarations[idx].*
+}
+
+fn rodata_member_term(fc: *Fcu, info: *CodegenInfo, base_term: TermId, field_idx: usize) -> TermId {
+    let pool = fc.pool;
+    let tag = pool.tag_of(base_term);
+    if tag == RawTermTag.record {
+        if pool.extra_word(base_term, field_idx * 2usize + 2usize) is raw? do {
+            return TermId.from_raw(raw).unwrap_or(TermId.ty_u64);
+        }
+        return TermId.ty_u64;
+    }
+    let d? = rodata_nominal_decl(fc, info, base_term) else { return TermId.ty_u64; }
+    if d.kind == .array or d.kind == .vector {
+        if pool.extra_word(base_term, 2usize) is raw? do {
+            return TermId.from_raw(raw).unwrap_or(TermId.ty_u64);
+        }
+        return TermId.ty_u64;
+    }
+    return TermId.ty_u64 while field_idx >= d.fields.len_usize();
+    let input? = info.fields.get(d.fields.start_usize() + field_idx) else { return TermId.ty_u64; }
+    return input while tag == RawTermTag.nominal_nullary;
+    let count? = pool.extra_word(base_term, 1usize) else { return input; }
+    var args = Vec<TypeRef>.new();
+    for i in 0usize..count.as(usize) {
+        let rw? = pool.extra_word(base_term, 2usize + i) else { continue; }
+        if TermId.from_raw(rw) is at? do {
+            args.push(TypeRef.pure_core(at));
+        }
+    }
+    let inst = pool.try_instantiate(TypeRef.pure_core(input), args.as_slice())! {
+        _ => return input,
+    }
+    inst.core
+}
+
+fn rodata_error_tag(pool: *SemanticPool, row: TermId, err_ty: TermId) -> u32 {
+    let n = pool.extra_slice(row).len_usize();
+    for i in 2usize..n {
+        if pool.extra_word(row, i) is raw? do {
+            if TermId.from_raw(raw) == err_ty {
+                return (i - 1usize).as(u32);
+            }
+        }
+    }
+    1u32
+}
+
+fn rodata_plain_size_and_align(layouts: *PoolLayoutWorld, term: TermId) -> Tuple<u32, u32> {
+    let layout = layouts.layout_of(term)! {
+        _ => return (8u32, 8u32),
+    }
+    if layout.is_zst {
+        return (0u32, layout.align.max(1u32));
+    }
+    let sz = if layout.size == 0u64 or layout.size > u32.MAX.as(u64) { 8u32 } else { layout.size.as(u32) }
+    let align = layout.align.max(1u32);
+    (sz, align)
+}
+
+fn rodata_type_size_and_align(
+    pool: *SemanticPool,
+    layouts: *PoolLayoutWorld,
+    term: TermId,
+) -> Tuple<u32, u32> {
+    if pool.tag_of(term) == RawTermTag.error_qualified {
+        let n = pool.extra_slice(term).len_usize();
+        var terms = Vec<TermId>.with_capacity(n);
+        if pool.extra_word(term, 0usize) is ok_raw? do {
+            if TermId.from_raw(ok_raw) is ok_t? do {
+                terms.push(ok_t);
+            }
+        }
+        for i in 2usize..n {
+            if pool.extra_word(term, i) is er_raw? do {
+                if TermId.from_raw(er_raw) is er_t? do {
+                    terms.push(er_t);
+                }
+            }
+        }
+        var max_pay = 0u32;
+        for k in 0usize..terms.len() {
+            let (sz, _) = rodata_plain_size_and_align(layouts, terms.get(k).unwrap());
+            if sz > max_pay {
+                max_pay = sz;
+            }
+        }
+        let total = (8u32 + rodata_align_up_8(max_pay)).max(16u32);
+        return (total, 8u32);
+    }
+    rodata_plain_size_and_align(layouts, term)
+}
+
+fn write_le_bits(bytes: *Vec<u8>, bit_off: u32, width_bits: u32, val: u64) {
+    return while width_bits == 0u32;
+    let clamped = width_bits.min(64u32);
+    let end_byte = ((bit_off + clamped + 7u32) / 8u32).as(usize);
+    while bytes.len() < end_byte {
+        bytes.push(0u8);
+    }
+    if bit_off % 8u32 == 0u32 {
+        let base = (bit_off / 8u32).as(usize);
+        let full_bytes = (clamped / 8u32).as(usize);
+        for bi in 0usize..full_bytes {
+            let b = builtin.math.bit_and(val.wrapping_shr((bi * 8usize).as(u32)), 0xFFu64).as(u8);
+            bytes.set(base + bi, b);
+        }
+        let rem_bits = clamped % 8u32;
+        if rem_bits > 0u32 {
+            let mask = ((1u64.wrapping_shl(rem_bits)) - 1u64).as(u8);
+            let shifted =
+                builtin.math.bit_and(val.wrapping_shr((full_bytes * 8usize).as(u32)), mask.as(u64)).as(u8);
+            let prev = bytes.get(base + full_bytes).unwrap();
+            let cleared = builtin.math.bit_and(prev, builtin.math.bit_xor(mask, 0xFFu8));
+            bytes.set(base + full_bytes, builtin.math.bit_or(cleared, shifted));
+        }
+        return;
+    }
+    for k in 0u32..clamped {
+        let bit = builtin.math.bit_and(val.wrapping_shr(k), 1u64);
+        continue while bit == 0u64;
+        let pos = bit_off + k;
+        let byte_i = (pos / 8u32).as(usize);
+        let bit_i = pos % 8u32;
+        let cur = bytes.get(byte_i).unwrap();
+        bytes.set(byte_i, builtin.math.bit_or(cur, (1u8).wrapping_shl(bit_i)));
+    }
+}
+
+fn write_u64_at_byte(bytes: *Vec<u8>, byte_off: u32, val: u64) {
+    write_le_bits(bytes, byte_off * 8u32, 64u32, val);
+}
+
+fn format_digest_prefix_sym(fc: *Fcu, prefix: str, digest: Digest256) -> !DriverErr SymId {
+    var name = String.from_str(prefix);
+    let dbytes = digest.bytes;
+    for i in 0usize..8usize {
+        let b = dbytes[i].*;
+        name.push_char(char.from_digit((b / 16u8).as(u32), 16u32).unwrap());
+        name.push_char(char.from_digit((b % 16u8).as(u32), 16u32).unwrap());
+    }
+    fc.strings.intern(name.as_str())! {
+        _ => error DriverErr.CompilationFailed,
+    }
+}
+
+fn format_static_decl_sym(fc: *Fcu, decl: DeclId, is_mutable: bool) -> !DriverErr SymId {
+    let prefix = if is_mutable { "__flurry_static_" } else { "__flurry_const_" }
+    let name = std.fmt.format("{}{}", prefix, decl.raw_u32());
+    fc.strings.intern(name.as_str())! {
+        _ => error DriverErr.CompilationFailed,
+    }
+}
+
+fn is_all_zero_bytes(bytes: Slice<u8>) -> bool {
+    for i in 0usize..bytes.len() {
+        return false while bytes[i].* != 0u8;
+    }
+    true
+}
+
+fn align_bytes_log2(align_bytes: u32) -> u8 {
+    let a = align_bytes.max(1u32);
+    var p = 0u8;
+    var v = 1u32;
+    while v < a and p < 12u8 {
+        v = v * 2u32;
+        p += 1u8;
+    }
+    p
+}
+
+struct FrozenCollector {
+    table: RodataTable,
+    fc: *Fcu,
+    info: *CodegenInfo,
+    layouts: *PoolLayoutWorld,
+}
+
+struct FrozenImageEncoder {
+    col: *FrozenCollector,
+    bytes: Vec<u8>,
+    relocs: Vec<DataRelocEntry>,
+}
+
+impl FrozenCollector {
+    fn intern_ro_blob(
+        *self,
+        prefix: str,
+        bytes: Vec<u8>,
+        relocs: Vec<DataRelocEntry>,
+        align_bytes: u32,
+    ) -> !DriverErr SymId {
+        let digest = do {
+            var h = Blake3Hasher.new();
+            h.write_str("luna.rodata.blob.v2");
+            h.write_u64(bytes.len().as(u64));
+            h.write_bytes(bytes.as_slice());
+            h.write_u64(relocs.len().as(u64));
+            for ri in 0usize..relocs.len() {
+                let r = relocs.get(ri).unwrap();
+                h.write_u32(r.byte_off);
+                h.write_u32(r.target_sym.raw_u32());
+            }
+            h.finish_256()
+        }
+        for i in 0usize..self.table.entries.len() {
+            let e = self.table.entries[i];
+            if
+                not e.is_mutable.*
+                    and e.digest.* == digest
+                    and e.bytes.len() == bytes.len()
+                    and e.relocs.len() == relocs.len()
+            {
+                return e.sym.*;
+            }
+        }
+        let sym = format_digest_prefix_sym(self.fc.*, prefix, digest)!;
+        self
+            .table
+            .entries
+            .push(
+                RodataEntry {
+                    sym: sym,
+                    digest: digest,
+                    bytes: bytes,
+                    relocs: relocs,
+                    align_bytes: align_bytes.max(1u32),
+                    is_mutable: false,
+                },
+            );
+        sym
+    }
+
+    fn intern_string_literal(*self, lit_sym: SymId) -> !DriverErr SymId {
+        if self.table.lookup_str_sym(lit_sym) is existing? do {
+            return existing;
+        }
+        var bytes = Vec<u8>.new();
+        do {
+            let text = self.fc.*.strings.get(lit_sym).unwrap_or("");
+            bytes.extend_from_slice(str_as_bytes(text));
+        }
+        bytes.push(0u8);
+        let ro_sym = self.intern_ro_blob("__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 1u32)!;
+        self.table.str_syms.push((lit_sym, ro_sym));
+        ro_sym
+    }
+
+    fn intern_static_decl(
+        *self,
+        decl: DeclId,
+        pointee_ty: TermId,
+        source_unit: ?*IirUnit,
+        is_mutable: bool,
+        source_inst: ?IirInstId,
+    ) -> !DriverErr SymId {
+        if self.table.lookup_static_sym(decl) is existing? do {
+            return existing;
+        }
+        let effective_ty = if decl.index() < self.info.*.declarations.len() {
+            self.info.*.declarations[decl.index()].*.signature.unwrap_or(pointee_ty)
+        } else {
+            pointee_ty
+        }
+        let (raw_sz, raw_align) = rodata_type_size_and_align(self.fc.*.pool, self.layouts.*, effective_ty);
+        let alloc_sz = raw_sz.max(1usize.as(u32));
+        var init_bytes = Vec<u8>.with_capacity(alloc_sz.as(usize));
+        for _ in 0u32..alloc_sz {
+            init_bytes.push(0u8);
+        }
+
+        -- Pre-register symbol BEFORE encoding initializer so self-referential statics terminate cleanly.
+        if is_mutable {
+            let sym = format_static_decl_sym(self.fc.*, decl, true)!;
+            self.table.static_syms.push((decl, sym));
+            var enc = FrozenImageEncoder { col: self, bytes: init_bytes, relocs: Vec<DataRelocEntry>.new() }
+            if decl.index() < enc.col.info.*.declarations.len() {
+                if enc.col.info.*.declarations[decl.index()].*.value is term? do {
+                    enc.ref.encode_image(term, effective_ty, 0u32, 0u32)!;
+                }
+            }
+            let digest = do {
+                var h = Blake3Hasher.new();
+                h.write_str("luna.static.rw.v1");
+                h.write_u32(decl.raw_u32());
+                h.write_u64(enc.bytes.len().as(u64));
+                h.write_bytes(enc.bytes.as_slice());
+                h.finish_256()
+            }
+            let out_bytes = enc.bytes;
+            let out_relocs = enc.relocs;
+            self
+                .table
+                .entries
+                .push(
+                    RodataEntry {
+                        sym: sym,
+                        digest: digest,
+                        bytes: out_bytes,
+                        relocs: out_relocs,
+                        align_bytes: raw_align.max(8u32),
+                        is_mutable: true,
+                    },
+                );
+            return sym;
+        }
+
+        -- Immutable `const_addr`: encode from `meta.value` or fallback `source_inst` literal.
+        var enc = FrozenImageEncoder { col: self, bytes: init_bytes, relocs: Vec<DataRelocEntry>.new() }
+        var encoded = false;
+        if decl.index() < enc.col.info.*.declarations.len() {
+            if enc.col.info.*.declarations[decl.index()].*.value is term? do {
+                enc.ref.encode_image(term, effective_ty, 0u32, 0u32)!;
+                encoded = true;
+            }
+        }
+        if not encoded {
+            if source_unit is su? do {
+                if source_inst is child? do {
+                    let view = IirInstView<.unit = su> { id: child }
+                    let width_bits = raw_sz * 8u32;
+                    view match {
+                        .unit_op => {},
+                        .lit_bool(b) => write_le_bits(enc.bytes.ref, 0u32, 8u32, b.select(1u64, 0u64)),
+                        .lit_char(c) => write_le_bits(enc.bytes.ref, 0u32, 32u32, c.as(u64)),
+                        .lit_i64(x) => {
+                            write_le_bits(enc.bytes.ref, 0u32, width_bits.min(64u32), x'bitvec.as(u64));
+                            if width_bits > 64u32 and x < 0i64 {
+                                write_le_bits(enc.bytes.ref, 64u32, width_bits - 64u32, u64.MAX);
+                            }
+                        },
+                        .lit_u64(x)
+                        or .lit_f16(x)
+                        or .lit_bf16(x)
+                        or .lit_f32(x)
+                        or .lit_f64(x) => write_le_bits(enc.bytes.ref, 0u32, width_bits.min(64u32), x),
+                        .lit_str(s) or .lit_sym(s) => {
+                            let ro_sym = enc.col.intern_string_literal(s)!;
+                            let slen = enc.col.fc.*.strings.get(s).unwrap_or("").byte_length().as(u64);
+                            enc.relocs.push(DataRelocEntry { byte_off: 0u32, target_sym: ro_sym });
+                            write_u64_at_byte(enc.bytes.ref, 0u32, 0u64);
+                            write_u64_at_byte(enc.bytes.ref, 8u32, slen);
+                        },
+                        .lit_term(t) => enc.ref.encode_image(t, effective_ty, 0u32, 0u32)!,
+                        _ => {},
+                    }
+                }
+            }
+        }
+        let out_bytes = enc.bytes;
+        let out_relocs = enc.relocs;
+        let ro_sym = self.intern_ro_blob("__flurry_const_", out_bytes, out_relocs, raw_align.max(8u32))!;
+        self.table.static_syms.push((decl, ro_sym));
+        ro_sym
+    }
+
+    fn intern_term_strings(*self, term: TermId, depth: u32) -> !DriverErr void {
+        return while depth > 256u32 or not self.fc.*.pool.contains(term);
+        let tag = self.fc.*.pool.tag_of(term);
+        tag match {
+            .val_str => {
+                if SymId.new(self.fc.*.pool.data_of(term)) is sym? do {
+                    let _ = self.intern_string_literal(sym)!;
+                }
+            },
+            .val_opt_some or .val_err_success => {
+                if self.fc.*.pool.extra_word(term, 1usize).and_then(|r| TermId.from_raw(r)) is child? do {
+                    self.intern_term_strings(child, depth + 1u32)!;
+                }
+            },
+            .val_err_label => {
+                if self.fc.*.pool.extra_word(term, 2usize).and_then(|r| TermId.from_raw(r)) is child? do {
+                    self.intern_term_strings(child, depth + 1u32)!;
+                }
+            },
+            .val_record => {
+                let count = self.fc.*.pool.extra_word(term, 0usize).unwrap_or(0u32).as(usize);
+                for i in 0usize..count {
+                    if
+                        self
+                            .fc
+                            .*
+                            .pool
+                            .extra_word(term, i * 2usize + 2usize)
+                            .and_then(|r| TermId.from_raw(r)) is child? do
+                    {
+                        self.intern_term_strings(child, depth + 1u32)!;
+                    }
+                }
+            },
+            .val_nominal => {
+                let count = self.fc.*.pool.extra_word(term, 2usize).unwrap_or(0u32).as(usize);
+                for i in 0usize..count {
+                    if
+                        self
+                            .fc
+                            .*
+                            .pool
+                            .extra_word(term, i + 3usize)
+                            .and_then(|r| TermId.from_raw(r)) is child? do
+                    {
+                        self.intern_term_strings(child, depth + 1u32)!;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+impl FrozenImageEncoder {
+    fn encode_fields(*self, term: TermId, ty: TermId, bit_at: u32, depth: u32) -> !DriverErr void {
+        let tag = self.col.*.fc.*.pool.tag_of(term);
+        let named = tag == RawTermTag.val_record;
+        let count =
+            self.col.*.fc.*.pool.extra_word(term, if named { 0usize } else { 2usize }).unwrap_or(0u32);
+        let variant_idx = if named {
+            u32.MAX
+        } else {
+            self.col.*.fc.*.pool.extra_word(term, 1usize).unwrap_or(u32.MAX)
+        }
+        let extra_len = self.col.*.fc.*.pool.extra_slice(term).len_usize();
+        let typed_record = named and extra_len == 1usize + 3usize * count.as(usize);
+
+        var core = ty;
+        var base = bit_at;
+        var direct = false;
+        if variant_idx != u32.MAX {
+            if rodata_nominal_decl(self.col.*.fc.*, self.col.*.info.*, ty) is decl? do {
+                if decl.encoding is repr? do {
+                    if repr.frozen_word(self.col.*.fc.*.pool, term) is raw? do {
+                        write_le_bits(self.bytes, bit_at, repr.width.min(64u32), raw'bitvec[0..64].as(u64));
+                        if repr.width > 64u32 {
+                            write_le_bits(
+                                self.bytes,
+                                bit_at + 64u32,
+                                repr.width - 64u32,
+                                raw'bitvec[64..128].as(u64),
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+            let (_, align) = rodata_type_size_and_align(self.col.*.fc.*.pool, self.col.*.layouts.*, ty);
+            let off_bits = align * 8u32;
+            write_le_bits(self.bytes, base, off_bits.min(64u32), variant_idx.as(u64));
+            base += off_bits;
+            core = rodata_member_term(self.col.*.fc.*, self.col.*.info.*, ty, variant_idx.as(usize));
+            direct = self.col.*.fc.*.pool.tag_of(core) != RawTermTag.record;
+        }
+
+        let elem_layout = self.col.*.layouts.*.layout_of(core)! {
+            _ => {
+                for i in 0usize..count.as(usize) {
+                    let word_idx = if named { i * 2usize + 2usize } else { i + 3usize }
+                    let child_raw? = self.col.*.fc.*.pool.extra_word(term, word_idx) else { continue; }
+                    let child? = TermId.from_raw(child_raw) else { continue; }
+                    let field_ty = if direct {
+                        core
+                    } else if typed_record {
+                        self
+                            .col
+                            .*
+                            .fc
+                            .*
+                            .pool
+                            .extra_word(term, extra_len - count.as(usize) + i)
+                            .and_then(|r| TermId.from_raw(r))
+                            .unwrap_or(rodata_member_term(self.col.*.fc.*, self.col.*.info.*, core, i))
+                    } else {
+                        rodata_member_term(self.col.*.fc.*, self.col.*.info.*, core, i)
+                    }
+                    let shift = if direct { 0u32 } else { (i * 64usize).as(u32) }
+                    self.encode_image(child, field_ty, base + shift, depth + 1u32)!;
+                }
+                return;
+            },
+        }
+
+        for i in 0usize..count.as(usize) {
+            let word_idx = if named { i * 2usize + 2usize } else { i + 3usize }
+            let child_raw? = self.col.*.fc.*.pool.extra_word(term, word_idx) else { continue; }
+            let child? = TermId.from_raw(child_raw) else { continue; }
+            let field_ty = if direct {
+                core
+            } else if typed_record {
+                self
+                    .col
+                    .*
+                    .fc
+                    .*
+                    .pool
+                    .extra_word(term, extra_len - count.as(usize) + i)
+                    .and_then(|r| TermId.from_raw(r))
+                    .unwrap_or(rodata_member_term(self.col.*.fc.*, self.col.*.info.*, core, i))
+            } else {
+                rodata_member_term(self.col.*.fc.*, self.col.*.info.*, core, i)
+            }
+            let shift_bits = if direct {
+                0u32
+            } else if self.col.*.layouts.*.field_offset(elem_layout, i) is off? do {
+                (off * 8u64).as(u32)
+            } else {
+                (i * 64usize).as(u32)
+            }
+            self.encode_image(child, field_ty, base + shift_bits, depth + 1u32)!;
+        }
+    }
+
+    fn encode_image(*self, term: TermId, ty: TermId, bit_at: u32, depth: u32) -> !DriverErr void {
+        return while depth > 256u32 or not self.col.*.fc.*.pool.contains(term);
+        let tag = self.col.*.fc.*.pool.tag_of(term);
+        let data = self.col.*.fc.*.pool.data_of(term);
+        let (ty_bytes, _) = rodata_type_size_and_align(self.col.*.fc.*.pool, self.col.*.layouts.*, ty);
+        let width_bits = if self.col.*.fc.*.pool.tag_of(ty) == RawTermTag.primitive_bitvec {
+            self.col.*.fc.*.pool.data_of(ty)
+        } else if ty == TermId.ty_bool {
+            8u32
+        } else {
+            ty_bytes * 8u32
+        }
+
+        tag match {
+            .val_unit => {},
+            .val_err_success or .val_err_label => {
+                let is_ok = tag == RawTermTag.val_err_success;
+                let child_ty = if is_ok {
+                    self
+                        .col
+                        .*
+                        .fc
+                        .*
+                        .pool
+                        .extra_word(ty, 0usize)
+                        .and_then(|r| TermId.from_raw(r))
+                        .unwrap_or(TermId.ty_u64)
+                } else {
+                    self
+                        .col
+                        .*
+                        .fc
+                        .*
+                        .pool
+                        .extra_word(term, 1usize)
+                        .and_then(|r| TermId.from_raw(r))
+                        .unwrap_or(TermId.ty_u64)
+                }
+                let err_tag = if is_ok {
+                    0u32
+                } else {
+                    rodata_error_tag(self.col.*.fc.*.pool, ty, child_ty)
+                }
+                write_le_bits(self.bytes, bit_at, 64u32, err_tag.as(u64));
+                let payload_idx = if is_ok { 1usize } else { 2usize }
+                if self.col.*.fc.*.pool.extra_word(term, payload_idx) is p_raw? do {
+                    if TermId.from_raw(p_raw) is p_term? do {
+                        self.encode_image(p_term, child_ty, bit_at + 64u32, depth + 1u32)!;
+                    }
+                }
+            },
+            .val_str or .val_symbol => {
+                if SymId.new(data) is sym? do {
+                    let ro_sym = self.col.*.intern_string_literal(sym)!;
+                    let byte_off = bit_at / 8u32;
+                    let slen = self.col.*.fc.*.strings.get(sym).unwrap_or("").byte_length().as(u64);
+                    self.relocs.push(DataRelocEntry { byte_off: byte_off, target_sym: ro_sym });
+                    write_u64_at_byte(self.bytes, byte_off, 0u64);
+                    write_u64_at_byte(self.bytes, byte_off + 8u32, slen);
+                }
+            },
+            .val_bool
+            or .val_char
+            or .val_f16
+            or .val_bf16
+            or .val_f32 => write_le_bits(self.bytes, bit_at, width_bits.max(8u32), data.as(u64)),
+            .val_int => {
+                let eff_w = if width_bits == 0u32 { 64u32 } else { width_bits }
+                write_le_bits(self.bytes, bit_at, eff_w.min(32u32), data.as(u64));
+                if data >= 0x8000_0000u32 and eff_w > 32u32 {
+                    var i = 32u32;
+                    while i < eff_w {
+                        write_le_bits(self.bytes, bit_at + i, (eff_w - i).min(64u32), u64.MAX);
+                        i += 64u32;
+                    }
+                }
+            },
+            .val_f64 or .val_int_big or .val_bitvec => {
+                let eff_w = if width_bits == 0u32 { 64u32 } else { width_bits }
+                let head = self.col.*.fc.*.pool.extra_word(term, 0usize).unwrap_or(0u32);
+                let negative = tag == RawTermTag.val_int_big and head >= 0x8000_0000u32;
+                let bias = if tag == RawTermTag.val_f64 { 0usize } else { 1usize }
+                var carry = negative.select(1u64, 0u64);
+                let limbs = (eff_w + 31u32) / 32u32;
+                for i in 0u32..limbs {
+                    let raw = self.col.*.fc.*.pool.extra_word(term, bias + i.as(usize)).unwrap_or(0u32);
+                    let limb = if negative { (u32.MAX - raw).as(u64) + carry } else { raw.as(u64) }
+                    write_le_bits(self.bytes, bit_at + i * 32u32, (eff_w - i * 32u32).min(32u32), limb);
+                    carry = limb.wrapping_shr(32u32);
+                }
+            },
+            .val_record or .val_nominal => self.encode_fields(term, ty, bit_at, depth)!,
+            .val_opt_none or .val_opt_some => {
+                if TermId.from_raw(self.col.*.fc.*.pool.data_of(ty)) is inner? do {
+                    let inner_layout = self.col.*.layouts.*.layout_of(inner)! {
+                        _ => return,
+                    }
+                    if tag == RawTermTag.val_opt_none {
+                        if inner_layout.niche == .discrete_sentinel {
+                            if self.col.*.layouts.*.discrete_niche(inner) is dn? do {
+                                let pos = bit_at + dn.bit_offset;
+                                write_le_bits(
+                                    self.bytes,
+                                    pos,
+                                    dn.bit_width.min(64u32),
+                                    dn.sentinel'bitvec[0..64].as(u64),
+                                );
+                                if dn.bit_width > 64u32 {
+                                    write_le_bits(
+                                        self.bytes,
+                                        pos + 64u32,
+                                        dn.bit_width - 64u32,
+                                        dn.sentinel'bitvec[64..128].as(u64),
+                                    );
+                                }
+                            }
+                        } else {
+                            let sentinel = inner_layout.niche match {
+                                .bool_niche => 2u64,
+                                .u32_max => u32.MAX.as(u64),
+                                _ => 0u64,
+                            }
+                            write_le_bits(self.bytes, bit_at, width_bits.max(8u32), sentinel);
+                        }
+                    } else {
+                        var offset = bit_at;
+                        if inner_layout.niche == .none {
+                            write_le_bits(self.bytes, bit_at, 8u32, 1u64);
+                            offset += inner_layout.align * 8u32;
+                        }
+                        if self.col.*.fc.*.pool.extra_word(term, 1usize) is p_raw? do {
+                            if TermId.from_raw(p_raw) is p_term? do {
+                                self.encode_image(p_term, inner, offset, depth + 1u32)!;
+                            }
+                        }
+                    }
+                }
+            },
+            .runtime_global => {
+                if DeclId.new(data) is target_decl? do {
+                    let target_ty = if target_decl.index() < self.col.*.info.*.declarations.len() {
+                        self
+                            .col
+                            .*
+                            .info
+                            .*
+                            .declarations[target_decl.index()]
+                            .*
+                            .signature
+                            .unwrap_or(TermId.ty_u64)
+                    } else {
+                        TermId.ty_u64
+                    }
+                    let target_sym =
+                        self.col.*.intern_static_decl(target_decl, target_ty, null, true, null)!;
+                    let byte_off = bit_at / 8u32;
+                    self.relocs.push(DataRelocEntry { byte_off: byte_off, target_sym: target_sym });
+                    write_u64_at_byte(self.bytes, byte_off, 0u64);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+impl RodataTable {
+    fn new() -> Self {
+        Self {
+            entries: Vec<RodataEntry>.new(),
+            str_syms: Vec<Tuple<SymId, SymId>>.new(),
+            static_syms: Vec<Tuple<DeclId, SymId>>.new(),
+        }
+    }
+
+    fn entry_count(*self) -> usize = self.entries.len();
+
+    fn lookup_str_sym(*self, lit_sym: SymId) -> ?SymId {
+        for i in 0usize..self.str_syms.len() {
+            let (k, v) = self.str_syms.get(i).unwrap();
+            return v while k == lit_sym;
+        }
+        null
+    }
+
+    fn lookup_static_sym(*self, decl: DeclId) -> ?SymId {
+        for i in 0usize..self.static_syms.len() {
+            let (k, v) = self.static_syms.get(i).unwrap();
+            return v while k == decl;
+        }
+        null
+    }
+
+    fn collect_from_units(
+        fc: *Fcu,
+        units: Slice<IirUnit>,
+        info: *CodegenInfo,
+        layouts: *PoolLayoutWorld,
+    ) -> !DriverErr Self
+    where
+        requires separated(fc, info),
+        requires separated(fc, layouts),
+        requires separated(info, layouts),
+    {
+        var col = FrozenCollector { table: Self.new(), fc: fc, info: info, layouts: layouts }
+        for ui in 0usize..units.len() {
+            let u = units[ui];
+            for si in 0usize..u.statics.len() {
+                let sdecl = u.statics.get(si).unwrap();
+                let sty = if sdecl.index() < info.declarations.len() {
+                    info.declarations[sdecl.index()].*.signature.unwrap_or(TermId.ty_u64)
+                } else {
+                    TermId.ty_u64
+                }
+                let _ = col.ref.intern_static_decl(sdecl, sty, null, true, null)!;
+            }
+            for i in 0usize..u.inst_count() {
+                let iid = IirInstId.from_index(i).unwrap();
+                let op? = u.op_of(iid) else { continue; }
+                op match {
+                    .lit_str => {
+                        let view = IirInstView<.unit = u> { id: iid }
+                        if view is .lit_str(sym) do {
+                            let _ = col.ref.intern_string_literal(sym)!;
+                        }
+                    },
+                    .lit_term => {
+                        let view = IirInstView<.unit = u> { id: iid }
+                        if view is .lit_term(term) do {
+                            col.ref.intern_term_strings(term, 0u32)!;
+                        }
+                    },
+                    .static_addr => {
+                        let view = IirInstView<.unit = u> { id: iid }
+                        if view is .static_addr(decl) do {
+                            let ptr_term = u.ty_of(iid).map(|t| t.term()).unwrap_or(TermId.ty_ptr_u8);
+                            let pointee = if fc.pool.tag_of(ptr_term) == RawTermTag.pointer {
+                                TermId.from_raw(fc.pool.data_of(ptr_term)).unwrap_or(TermId.ty_u64)
+                            } else {
+                                TermId.ty_u64
+                            }
+                            let _ = col.ref.intern_static_decl(decl, pointee, null, true, null)!;
+                        }
+                    },
+                    .const_addr => {
+                        let view = IirInstView<.unit = u> { id: iid }
+                        if view is .const_addr(ca) do {
+                            let pointee = u.ty_of(ca.value).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+                            let _ = col.ref.intern_static_decl(ca.decl, pointee, u, false, ca.value)!;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        col.table
+    }
+
+    fn emit_products(*self, fc: *Fcu, domain: DomainId) -> !DriverErr Vec<CguProduct>
+    where
+        requires separated(self, fc),
+    {
+        var products = Vec<CguProduct>.new();
+        return products while self.entries.is_empty();
+        let rodata_sec_sym = fc.strings.intern(".rodata")! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let data_sec_sym = fc.strings.intern(".data")! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let bss_sec_sym = fc.strings.intern(".bss")! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+
+        for i in 0usize..self.entries.len() {
+            let entry = self.entries[i];
+            let sym = entry.sym.*;
+            var data = Vec<u8>.new();
+            data.extend_from_slice(entry.bytes.as_slice());
+
+            let is_mut = entry.is_mutable.*;
+            let all_zero = is_mut and entry.relocs.is_empty() and is_all_zero_bytes(data.as_slice());
+            let sec_kind = when {
+                not is_mut => SectionKind.rodata,
+                all_zero => SectionKind.bss_zero,
+                else => SectionKind.data_rw,
+            }
+            let sec_sym = when {
+                not is_mut => rodata_sec_sym,
+                all_zero => bss_sec_sym,
+                else => data_sec_sym,
+            }
+            let sec_flags = if is_mut { SECTION_FLAG_WRITABLE } else { SECTION_FLAG_ICF_ELIGIBLE }
+
+            let align_bytes = entry.align_bytes.*.max(if data.len() >= 16usize { 16u32 } else { 8u32 });
+            let align_log2 = align_bytes_log2(align_bytes);
+
+            var imports = Vec<ImportedRef>.new();
+            var relocs = Vec<CompactReloc>.new();
+            for ri in 0usize..entry.relocs.len() {
+                let dr = entry.relocs.get(ri).unwrap();
+                var imp_idx: ?u32 = null;
+                for ii in 0usize..imports.len() {
+                    if imports.get(ii).unwrap().symbol == dr.target_sym {
+                        imp_idx = ii.as(u32);
+                        break;
+                    }
+                }
+                let idx = if imp_idx is found? do {
+                    found
+                } else {
+                    let next = imports.len().as(u32);
+                    imports
+                        .push(
+                            ImportedRef {
+                                symbol: dr.target_sym,
+                                expected_interface: null,
+                                is_extern_c: false,
+                                is_weak_extern: false,
+                            },
+                        );
+                    next
+                }
+                relocs
+                    .push(
+                        CompactReloc {
+                            section_idx: 0u16,
+                            kind: R_X86_64_64,
+                            _pad0: 0u8,
+                            offset: dr.byte_off,
+                            target: DiskHandle.imported_at(idx).unwrap(),
+                            addend: 0i32,
+                        },
+                    );
+            }
+
+            let icf_digest =
+                compute_canonical_section_hash(
+                    sec_kind,
+                    align_log2,
+                    sec_flags,
+                    data.as_slice(),
+                    relocs.as_slice(),
+                );
+
+            let data_decl = DeclId.new(0x7FFF_F000u32 - i.as(u32)).unwrap();
+            let key = CguAtomKey {
+                domain: domain,
+                role: EntryRole.data_blob,
+                kind: AtomKind.data_unit,
+                augment_hash: Digest128.ZERO,
+                physical: PhysicalCodegenKey {
+                    decl: data_decl,
+                    erased_abi_args: Digest128.ZERO,
+                    env_abi_kind: EnvAbiKind.zero_default_alloc,
+                    dispatch_hash: Digest128.hash_str(fc.strings.get(sym).unwrap_or("__flurry_data")),
+                },
+            }
+
+            let byte_len = data.len().as(u32);
+            let toc = SectionToc {
+                kind: sec_kind,
+                align_log2: align_log2,
+                icf_flags: sec_flags,
+                _pad0: 0u8,
+                name_str_off: 0u32,
+                payload_rel_off: 0u32,
+                byte_len: byte_len,
+                reloc_start: 0u32,
+                reloc_count: relocs.len().as(u32),
+                canonical_content_hash: icf_digest,
+            }
+
+            var header =
+                CguProductHeader.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
+            var wire = header.wire;
+            wire.region1_offset = FLPROD_PAGE_ALIGN;
+            wire.region1_bytes = if all_zero { 0u64 } else { byte_len.as(u64) }
+            wire.cgu_digest = icf_digest;
+            wire.section_count = 1u16;
+            wire.export_count = 1u16;
+            wire.import_count = imports.len().as(u16);
+            header.wire = wire;
+            header.ipra = IpraFnSummary.empty();
+            header.section_tocs.push(toc);
+            header.section_names.push(sec_sym);
+            for ii in 0usize..imports.len() {
+                header.imports.push(imports.get(ii).unwrap());
+            }
+            header
+                .exports
+                .push(
+                    ExportedSymbol {
+                        name: sym,
+                        section_idx: 0u16,
+                        visibility: SymbolVisibility.package_hidden,
+                        offset: 0u32,
+                        size: byte_len,
+                        align: align_bytes,
+                    },
+                );
+
+            var sections = Vec<SectionBlob>.new();
+            sections.push(SectionBlob { toc: toc, bytes: if all_zero { Vec<u8>.new() } else { data } });
+
+            products
+                .push(
+                    CguProduct {
+                        header: header,
+                        payload: ProductPayload.native_sections {
+                            sections: sections,
+                            relocs: relocs,
+                            debug_bytes: Vec<u8>.new(),
+                        },
+                    },
+                );
+        }
+        products
+    }
+}

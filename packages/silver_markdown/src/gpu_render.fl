@@ -29,7 +29,7 @@ use silver_gui.{ScrollStyle, ScrollView, Size}
 use silver_i18n.Direction;
 use silver_layout.{CornerRadii, Rect, Vec2, f32_max}
 use silver_raster.FillStyle;
-use silver_text.{GlyphAtlas, TextShaper, TextStyle}
+use silver_text.{FontErr, GlyphAtlas, TextShaper, TextStyle}
 use std.collections.Vec;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -238,19 +238,17 @@ fn emit_scene_inner(
             let px = run.font_px.*;
             let tstyle = TextStyle.new(px).with_direction(run.direction.*);
             let wrap = run.max_width.*;
-            var tl = shaper.layout_text(atlas, txt, tstyle, wrap).use(font_to_markdown_err)!;
-            tl.set_inks(run.inks);
             let pos = Vec2.new(((ox + run.origin.x.*) * scale).round(), (oy + run.origin.y.*) * scale);
             let col = run.color.*;
 
             -- Synthetic GPU bold: one device pixel of reinforcement when bold is active.
             if run.synthetic_bold.* {
-                var bold_tl = shaper.layout_text(atlas, txt, tstyle, wrap).use(font_to_markdown_err)!;
-                bold_tl.set_inks(run.inks);
-                stream.emit_text(bold_tl, Vec2.new(pos.x + 1.0f32, pos.y), col.with_alpha(col.a * 0.72f32));
+                stream
+                    .emit_shaped(shaper, atlas, txt, tstyle, wrap, run.inks, Vec2.new(pos.x + 1.0f32, pos.y), col.with_alpha(col.a * 0.72f32))
+                    .use(font_to_markdown_err)!;
                 emitted_texts += 1usize;
             }
-            stream.emit_text(tl, pos, col);
+            stream.emit_shaped(shaper, atlas, txt, tstyle, wrap, run.inks, pos, col).use(font_to_markdown_err)!;
             emitted_texts += 1usize;
         }
     }
@@ -409,8 +407,30 @@ impl MarkdownGpuRenderer {
                 and system(),
     {
         let logical_w = self.width.*.as(f32) / self.scale.*;
-        layout_markdown_inner(doc, logical_w, self.theme.*, self.shaper, self.atlas, self.scene, direction)!;
+        layout_markdown_inner(doc, logical_w, self.theme.*, self.shaper, self.atlas, self.scene, direction, .recycle_atlas = true)!;
         self.scroll.resize(Size.new(logical_w, self.height.*.as(f32) / self.scale.*), self.scene.content_height.*);
+    }
+
+    fn emit_viewport(*self) -> !MarkdownErr GpuRenderStats {
+        self.stream.clear_commands();
+        self.stream.emit_clear(linear_rgb(self.theme.*.surface));
+        let logical_w = self.width.*.as(f32) / self.scale.*;
+        let logical_h = self.height.*.as(f32) / self.scale.*;
+        let vp = Rect.new(0.0f32, 0.0f32, logical_w, logical_h);
+        emit_scene_inner(
+            self.scene,
+            self.stream,
+            self.shaper,
+            self.atlas,
+            vp,
+            self.scroll.*,
+            self.theme.*,
+            self.scale.*,
+            self.hovered.*,
+            self.sel_rects.as_slice(),
+            true,
+            true,
+        )
     }
 
     -- Compile the visible viewport into a single-pass std430 `SdfInstance` GPU batch.
@@ -427,26 +447,17 @@ impl MarkdownGpuRenderer {
                 and kill(.heap)
                 and system(),
     {
-        self.stream.clear_commands();
-        self.stream.emit_clear(linear_rgb(self.theme.*.surface));
-        let logical_w = self.width.*.as(f32) / self.scale.*;
-        let logical_h = self.height.*.as(f32) / self.scale.*;
-        let vp = Rect.new(0.0f32, 0.0f32, logical_w, logical_h);
-        var stats =
-            emit_scene_inner(
-                self.scene,
-                self.stream,
-                self.shaper,
-                self.atlas,
-                vp,
-                self.scroll.*,
-                self.theme.*,
-                self.scale.*,
-                self.hovered.*,
-                self.sel_rects.as_slice(),
-                true,
-                true,
-            )!;
+        -- Commands in a batch must all reference the same atlas generation.
+        -- Rebuild the entire frame once. A viewport that cannot fit even
+        -- in an empty atlas still returns the original capacity error.
+        var stats = self.emit_viewport() match {
+            error MarkdownErr.FontFailed(FontErr.AtlasFull) => {
+                self.atlas.reset();
+                self.emit_viewport()!
+            },
+            error reason => return error reason,
+            ready! => ready,
+        }
         self.frame_number.* += 1u64;
         let plan = self.batch.compile_stream(self.stream, self.width.*, self.height.*, damage, self.frame_number.*);
         stats.sdf_instances = plan.instance_count().as(usize);
@@ -478,4 +489,58 @@ impl MarkdownGpuRenderer {
 
     pub fn pixel_srgb(*self, x: u32, y: u32) -> Array<u8, 4> = self.backend.pixel_srgb(x, y);
     pub fn encode_ppm_rgb(*self) -> Vec<u8> = self.backend.encode_ppm_rgb();
+}
+
+test scrolling_replays_complete_frames_after_private_atlas_rollover {
+    var source = String.new();
+    for i in 0u32..640u32 {
+        source.push_char(char.from_u32(19968u32 + i).unwrap());
+        if i % 10u32 == 9u32 {
+            source.push_str("\n\n");
+        }
+    }
+    let doc = parser.parse_markdown(source.as_str())! {
+        _ => std.panic.panic("document"),
+    }
+    var view = MarkdownGpuRenderer.new_offscreen(320u32, 100u32)! {
+        _ => std.panic.panic("view"),
+    }
+    view.atlas = GlyphAtlas.new(256u32, 256u32, 64u32, 64u32)! {
+        _ => std.panic.panic("atlas"),
+    }
+    view.prepare(doc.ref)! {
+        _ => std.panic.panic("measure"),
+    }
+    let generation = view.atlas.generation();
+    assert(generation > 0u32);
+    var reference = MarkdownGpuRenderer.new_offscreen(320u32, 100u32)! {
+        _ => std.panic.panic("reference"),
+    }
+    reference.prepare(doc.ref)! {
+        _ => std.panic.panic("reference measure"),
+    }
+    var y = 0.0f32;
+    while y < view.scene().total_height() {
+        view.set_scroll_y(y);
+        reference.set_scroll_y(y);
+        let _ = view.render_frame()! {
+            _ => std.panic.panic("frame"),
+        }
+        let _ = reference.render_frame()! {
+            _ => std.panic.panic("reference frame"),
+        }
+        let actual = view.encode_ppm_rgb();
+        let expected = reference.encode_ppm_rgb();
+        assert(actual.len() == expected.len());
+        for i in 0usize..actual.len() {
+            assert(actual[i].* == expected[i].*);
+        }
+        y += 100.0f32;
+    }
+    assert(view.atlas.generation() > generation);
+    view.atlas = GlyphAtlas.new(2u32, 2u32, 2u32, 2u32)! {
+        _ => std.panic.panic("tiny atlas"),
+    }
+    assert(view.render_frame() matches error MarkdownErr.FontFailed(FontErr.AtlasFull));
+    assert(view.atlas.generation() == 1u32);
 }

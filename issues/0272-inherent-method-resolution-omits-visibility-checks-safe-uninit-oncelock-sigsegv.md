@@ -1,7 +1,7 @@
 # Issue 0272: Inherent Method Resolution Omits Visibility Checks Across Packages and Modules — Safe Uninitialized `OnceLock` Deref `SIGSEGV` via Private `finish_init`
 
 - **Severity**: Sev-0 (Complete cross-package and cross-module visibility bypass on inherent receiver and static methods; calling private `std.sync.OnceLock.finish_init(2u32)` causes 100%-safe uninitialized memory dereference `SIGSEGV` at both `-O0` and `-O2`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on `swarm/fix-elab` (persisted `DeclFlags::IS_PRIVATE` during HIR ingestion and enforced three-tier inherent member visibility `E2271` across static, receiver, and associated member lookups)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:11724-11731` (static associated method lookup `Type.method(...)` via `inherent_members` omits visibility check)
   - `compiler/fcu_elab/src/exprs.rs:12512-12523` (receiver method lookup `val.method(...)` via `inherent_members` omits visibility check)

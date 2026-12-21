@@ -141,3 +141,7 @@ where
 2. **默认分配器零 `AllocErr` 噪声**：`Id<allocator> == Id<DefaultAllocator.default>` 时，`DecideAllocErr(allocator)` 归约为空错误行 `[]`（纯分配接口直接返回 `T`，含领域错误返回 `!DomainErr T`），OOM 时由 `deliver_alloc` 调用 `builtin.control.runtime_abort()` 中止；自定义/竞技场分配器路径自动保留 `![AllocErr]`（或 `![AllocErr, DomainErr]`）供调用方恢复。
 3. **身份级类型安全**：不同运行时实例（如两个独立 `ArenaAllocator`）通过 `quote .allocator` 的身份在类型层区分，杜绝跨分配器混放与错误释放。
 4. **结构精度特化（Precision 0 + Precision 1+）**：在编解码库中，用 Precision 0 泛化 blanket `impl` 桥接任意用户类型，再为原语、`str`/`String`/`Vec`/`Slice`/`?T` 提供 Precision 1+ 特化直通快路径，兼顾生态通用性与极限吞吐。
+5. **分配器安全边界与复位／泄漏契约（DR-0012）**：
+   - `std.mem.Allocator` 为 `pub unsafe trait`，`RawBlock.from_raw_parts` 为 `unsafe fn`；自定义高性能分配器须通过 `unsafe impl Allocator` 承担独占与对齐契约。
+   - `Box.leak(self)` 与 `Box.into_raw(self)` 返回 `&alloc *T`：`DefaultAllocator.default` 下指针可自由跨函数返回并写入，局部 `ArenaAllocator` 等分配器下则受 `alloc` 生命周期约束（越界逃逸报 `E7306`）。
+   - `ArenaAllocator` / `PoolAllocator` / `ScratchAllocator` / `FixedBufferAllocator` / `CursorAllocator` 的批量 `reset` / `reset_retain` / `rewind` 在长期设计中通过 HO-DOSL `outcomes kill(self.alloc_state_view())` 与 `quote .allocator` 容器隐式视图依赖实现零开销安全复位；在 HO-DOSL 分配器视图接线完成前，调用方须在确认所有该分配器上的活跃容器已析构后于 `unsafe` 块内调用。

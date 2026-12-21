@@ -1,0 +1,756 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_abi_round4_volatile_and_cabi_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_volatile_struct_field_and_static_preserve_volatile_ops_at_o2::v1_struct",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.mem.volatile\nstruct Reg { val: i32 }\n\nfn mmio_write(r: *Reg) -> i32 {\n    r.val.* = 1i32;\n    r.val.* = 2i32;\n    r.val.*\n}\n\npub fn main() -> i32 {\n    var r = Reg { val: 0i32 };\n    mmio_write(r.ref)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_volatile_struct_field_and_static_preserve_volatile_ops_at_o2::v1_struct_o2_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.mem.volatile\nstruct Reg { val: i32 }\n\nfn mmio_write(r: *Reg) -> i32 {\n    r.val.* = 1i32;\n    r.val.* = 2i32;\n    r.val.*\n}\n\npub fn main() -> i32 {\n    var r = Reg { val: 0i32 };\n    mmio_write(r.ref)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "store volatile i32 1,",
+          "store volatile i32 2,",
+          "load volatile i32,"
+        ],
+        "ir_absent": [
+          "memory(none)",
+          "memory(argmem: write)"
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_volatile_struct_field_and_static_preserve_volatile_ops_at_o2::v2_field",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct MixedReg {\n    normal: i32,\n    ^attrs.mem.volatile\n    val: i32,\n}\n\nfn mmio_field(r: *MixedReg) -> i32 {\n    r.normal.* = 10i32;\n    r.val.* = 1i32;\n    r.val.* = 2i32;\n    r.val.*\n}\n\npub fn main() -> i32 {\n    var r = MixedReg { normal: 0i32, val: 0i32 };\n    mmio_field(r.ref)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_volatile_struct_field_and_static_preserve_volatile_ops_at_o2::v2_field_o2_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nstruct MixedReg {\n    normal: i32,\n    ^attrs.mem.volatile\n    val: i32,\n}\n\nfn mmio_field(r: *MixedReg) -> i32 {\n    r.normal.* = 10i32;\n    r.val.* = 1i32;\n    r.val.* = 2i32;\n    r.val.*\n}\n\npub fn main() -> i32 {\n    var r = MixedReg { normal: 0i32, val: 0i32 };\n    mmio_field(r.ref)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "store volatile i32 1,",
+          "store volatile i32 2,",
+          "load volatile i32,"
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_volatile_struct_field_and_static_preserve_volatile_ops_at_o2::v2b_local",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.volatile\nstruct LocalReg { val: i32 }\n\npub fn main() -> i32 {\n    var r = LocalReg { val: 0i32 };\n    r.val = 1i32;\n    r.val = 2i32;\n    r.val\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_volatile_struct_field_and_static_preserve_volatile_ops_at_o2::v2b_local_o2_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.volatile\nstruct LocalReg { val: i32 }\n\npub fn main() -> i32 {\n    var r = LocalReg { val: 0i32 };\n    r.val = 1i32;\n    r.val = 2i32;\n    r.val\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "store volatile i32 1,",
+          "store volatile i32 2,",
+          "load volatile i32,"
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_volatile_struct_field_and_static_preserve_volatile_ops_at_o2::v3_static",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.mem.volatile\nstatic MMIO: i32 = 7i32;\n\nfn mmio_read() -> i32 {\n    let a = MMIO;\n    let b = MMIO;\n    a + b\n}\n\npub fn main() -> i32 { mmio_read() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 14,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_volatile_struct_field_and_static_preserve_volatile_ops_at_o2::v3_static_o2_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.mem.volatile\nstatic MMIO: i32 = 7i32;\n\nfn mmio_read() -> i32 {\n    let a = MMIO;\n    let b = MMIO;\n    a + b\n}\n\npub fn main() -> i32 { mmio_read() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [
+          "memory(read,"
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_rejects_volatile_packed_combinations_and_bare_volatile_key::v4_packed_byte",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.mem.volatile\n^attrs.packed.byte\nstruct BadReg { a: u8, b: i32 }\npub fn main() -> i32 { let r = BadReg { a: 1u8, b: 2i32 }; r.b }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_rejects_volatile_packed_combinations_and_bare_volatile_key::v4_packed_bit",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.mem.volatile\n^attrs.packed.bit\nstruct BadBit { a: bool, b: u3 }\npub fn main() -> i32 { let r = BadBit { a: true, b: 2u3 }; r.b.as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_rejects_volatile_packed_combinations_and_bare_volatile_key::v4_packed_with_volatile_field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.packed.byte\nstruct BadField {\n    pad: u8,\n    ^attrs.mem.volatile\n    reg: i32,\n}\npub fn main() -> i32 { let r = BadField { pad: 1u8, reg: 2i32 }; r.reg }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_rejects_volatile_packed_combinations_and_bare_volatile_key::v4_bare_key_struct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^{ __flurry_volatile: true }\nstruct BareReg { val: i32 }\npub fn main() -> i32 { let r = BareReg { val: 2i32 }; r.val }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0054_rejects_volatile_packed_combinations_and_bare_volatile_key::v4_bare_key_field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct BareField {\n    ^{ __flurry_volatile: true }\n    val: i32,\n}\npub fn main() -> i32 { let r = BareField { val: 2i32 }; r.val }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0042_c_abi_valid_interop_and_backend_aggregate_rejection::cabi_valid",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Handle { raw: *i32 }\n\n^attrs.abi(.c)\npub fn c_add(a: i32, b: i32) -> i32 { a + b }\n\n^attrs.abi(.c)\npub fn c_read_handle(h: Handle) -> i32 { h.raw.* }\n\npub fn main() -> i32 {\n    let x = 40i32;\n    let h = Handle { raw: x.ref };\n    let res = c_add(c_read_handle(h), 2i32);\n    if res == 42i32 { 0i32 } else { res }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0042_c_abi_valid_interop_and_backend_aggregate_rejection::cabi_valid_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nstruct Handle { raw: *i32 }\n\n^attrs.abi(.c)\npub fn c_add(a: i32, b: i32) -> i32 { a + b }\n\n^attrs.abi(.c)\npub fn c_read_handle(h: Handle) -> i32 { h.raw.* }\n\npub fn main() -> i32 {\n    let x = 40i32;\n    let h = Handle { raw: x.ref };\n    let res = c_add(c_read_handle(h), 2i32);\n    if res == 42i32 { 0i32 } else { res }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "@c_add(",
+          "@c_read_handle("
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0042_c_abi_valid_interop_and_backend_aggregate_rejection::cabi_bad_big",
+      "mode": "build_fail",
+      "files": {
+        "main.fl": "\nstruct Big { a: i64, b: i64, c: i64 }\n\n^attrs.abi(.c)\npub fn take_big(b: Big) -> Big { b }\n\npub fn main() -> i32 {\n    let b = take_big(Big { a: 1i64, b: 2i64, c: 3i64 });\n    b.a.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0042_c_abi_valid_interop_and_backend_aggregate_rejection::cabi_bad_empty",
+      "mode": "build_fail",
+      "files": {
+        "main.fl": "\nstruct Empty {}\n\n^attrs.abi(.c)\npub fn take_empty(e: Empty) -> Empty { e }\n\npub fn main() -> i32 {\n    let _ = take_empty(Empty {});\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0042_sysv_amd64_c_abi_struct_aggregate_interop_with_real_c::c_abi_link",
+      "mode": "c_abi_link",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub struct S8Mix {\n    a: i32,\n    b: f32,\n}\n\n^attrs.abi(.c)\npub struct S8Flt {\n    a: f32,\n    b: f32,\n}\n\n^attrs.abi(.c)\npub struct S16Mix {\n    a: i64,\n    b: f64,\n}\n\n^attrs.abi(.c)\npub struct S24Big {\n    a: i64,\n    b: i64,\n    c: i64,\n}\n\n^attrs.abi(.c)\npub struct Nested {\n    inner: S8Mix,\n    tag: i64,\n}\n\n^attrs.abi(.c)\nfn c_mix8(x: S8Mix) -> S8Mix;\n\n^attrs.abi(.c)\nfn c_flt8(x: S8Flt) -> S8Flt;\n\n^attrs.abi(.c)\nfn c_mix16(x: S16Mix) -> S16Mix;\n\n^attrs.abi(.c)\nfn c_big24(x: S24Big) -> S24Big;\n\n^attrs.abi(.c)\nfn c_nested(x: Nested) -> Nested;\n\n^attrs.abi(.c)\nfn c_verify_flurry_exports() -> i32;\n\n^attrs.abi(.c)\npub fn fl_mix8(x: S8Mix) -> S8Mix {\n    S8Mix { a: x.a + 3i32, b: x.b + 1.5f32 }\n}\n\n^attrs.abi(.c)\npub fn fl_flt8(x: S8Flt) -> S8Flt {\n    S8Flt { a: x.a * 2.0f32, b: x.b + 3.0f32 }\n}\n\n^attrs.abi(.c)\npub fn fl_mix16(x: S16Mix) -> S16Mix {\n    S16Mix { a: x.a + 100i64, b: x.b * 2.0f64 }\n}\n\n^attrs.abi(.c)\npub fn fl_big24(x: S24Big) -> S24Big {\n    S24Big { a: x.a + 1i64, b: x.b + 2i64, c: x.c + 3i64 }\n}\n\n^attrs.abi(.c)\npub fn fl_nested(x: Nested) -> Nested {\n    Nested {\n        inner: S8Mix { a: x.inner.a + 5i32, b: x.inner.b + 2.5f32 },\n        tag: x.tag + 10i64,\n    }\n}\n\nfn call_indirect_big(\n    cb: ^attrs.abi(.c) unsafe fn(S24Big) -> S24Big,\n    v: S24Big,\n) -> S24Big {\n    unsafe { cb(v) }\n}\n\nfn call_indirect_mix16(\n    cb: ^attrs.abi(.c) unsafe fn(S16Mix) -> S16Mix,\n    v: S16Mix,\n) -> S16Mix {\n    unsafe { cb(v) }\n}\n\npub fn main() -> i32 {\n    let m8 = unsafe { c_mix8(S8Mix { a: 7i32, b: 2.5f32 }) };\n    if m8.a != 17i32 or m8.b != 5.0f32 { return 1i32; }\n\n    let f8 = unsafe { c_flt8(S8Flt { a: 1.5f32, b: 4.5f32 }) };\n    if f8.a != 3.5f32 or f8.b != 9.0f32 { return 2i32; }\n\n    let m16 = unsafe { c_mix16(S16Mix { a: 1000i64, b: 12.25f64 }) };\n    if m16.a != 1042i64 or m16.b != 24.5f64 { return 3i32; }\n\n    let b24 = unsafe { c_big24(S24Big { a: 10i64, b: 20i64, c: 30i64 }) };\n    if b24.a != 110i64 or b24.b != 220i64 or b24.c != 330i64 { return 4i32; }\n\n    let n = unsafe { c_nested(Nested { inner: S8Mix { a: 4i32, b: 1.25f32 }, tag: 99i64 }) };\n    if n.inner.a != 14i32 or n.inner.b != 3.75f32 or n.tag != 199i64 { return 5i32; }\n\n    let ib = call_indirect_big(c_big24, S24Big { a: 1i64, b: 2i64, c: 3i64 });\n    if ib.a != 101i64 or ib.b != 202i64 or ib.c != 303i64 { return 6i32; }\n\n    let im = call_indirect_mix16(c_mix16, S16Mix { a: 5i64, b: 3.5f64 });\n    if im.a != 47i64 or im.b != 7.0f64 { return 7i32; }\n\n    let c_side = unsafe { c_verify_flurry_exports() };\n    if c_side != 0i32 { return 10i32 + c_side; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {
+        "harness.c": "\n#include <stdint.h>\n\ntypedef struct { int32_t a; float b; } S8Mix;\ntypedef struct { float a; float b; } S8Flt;\ntypedef struct { int64_t a; double b; } S16Mix;\ntypedef struct { int64_t a; int64_t b; int64_t c; } S24Big;\ntypedef struct { S8Mix inner; int64_t tag; } Nested;\n\nextern S8Mix fl_mix8(S8Mix x);\nextern S8Flt fl_flt8(S8Flt x);\nextern S16Mix fl_mix16(S16Mix x);\nextern S24Big fl_big24(S24Big x);\nextern Nested fl_nested(Nested x);\n\nS8Mix c_mix8(S8Mix x) {\n    S8Mix r = { x.a + 10, x.b * 2.0f };\n    return r;\n}\n\nS8Flt c_flt8(S8Flt x) {\n    S8Flt r = { x.a + 2.0f, x.b * 2.0f };\n    return r;\n}\n\nS16Mix c_mix16(S16Mix x) {\n    S16Mix r = { x.a + 42, x.b * 2.0 };\n    return r;\n}\n\nS24Big c_big24(S24Big x) {\n    S24Big r = { x.a + 100, x.b + 200, x.c + 300 };\n    return r;\n}\n\nNested c_nested(Nested x) {\n    Nested r = { { x.inner.a + 10, x.inner.b + 2.5f }, x.tag + 100 };\n    return r;\n}\n\nint32_t c_verify_flurry_exports(void) {\n    S8Mix m8 = fl_mix8((S8Mix){ 9, 2.0f });\n    if (m8.a != 12 || m8.b != 3.5f) return 1;\n\n    S8Flt f8 = fl_flt8((S8Flt){ 2.5f, 1.0f });\n    if (f8.a != 5.0f || f8.b != 4.0f) return 2;\n\n    S16Mix m16 = fl_mix16((S16Mix){ 23, 6.25 });\n    if (m16.a != 123 || m16.b != 12.5) return 3;\n\n    S24Big b24 = fl_big24((S24Big){ 10, 20, 30 });\n    if (b24.a != 11 || b24.b != 22 || b24.c != 33) return 4;\n\n    Nested n = fl_nested((Nested){ { 2, 0.5f }, 7 });\n    if (n.inner.a != 7 || n.inner.b != 3.0f || n.tag != 17) return 5;\n\n    return 0;\n}\n"
+      },
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Live C-ABI cross-language link & execution test from issue_0042_sysv_amd64_c_abi_struct_aggregate_interop_with_real_c (O0 & O2)."
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0042_sysv_amd64_c_abi_struct_aggregate_interop_with_real_c::cabi_sysv_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub struct S8Mix {\n    a: i32,\n    b: f32,\n}\n\n^attrs.abi(.c)\npub struct S8Flt {\n    a: f32,\n    b: f32,\n}\n\n^attrs.abi(.c)\npub struct S16Mix {\n    a: i64,\n    b: f64,\n}\n\n^attrs.abi(.c)\npub struct S24Big {\n    a: i64,\n    b: i64,\n    c: i64,\n}\n\n^attrs.abi(.c)\npub struct Nested {\n    inner: S8Mix,\n    tag: i64,\n}\n\n^attrs.abi(.c)\nfn c_mix8(x: S8Mix) -> S8Mix;\n\n^attrs.abi(.c)\nfn c_flt8(x: S8Flt) -> S8Flt;\n\n^attrs.abi(.c)\nfn c_mix16(x: S16Mix) -> S16Mix;\n\n^attrs.abi(.c)\nfn c_big24(x: S24Big) -> S24Big;\n\n^attrs.abi(.c)\nfn c_nested(x: Nested) -> Nested;\n\n^attrs.abi(.c)\nfn c_verify_flurry_exports() -> i32;\n\n^attrs.abi(.c)\npub fn fl_mix8(x: S8Mix) -> S8Mix {\n    S8Mix { a: x.a + 3i32, b: x.b + 1.5f32 }\n}\n\n^attrs.abi(.c)\npub fn fl_flt8(x: S8Flt) -> S8Flt {\n    S8Flt { a: x.a * 2.0f32, b: x.b + 3.0f32 }\n}\n\n^attrs.abi(.c)\npub fn fl_mix16(x: S16Mix) -> S16Mix {\n    S16Mix { a: x.a + 100i64, b: x.b * 2.0f64 }\n}\n\n^attrs.abi(.c)\npub fn fl_big24(x: S24Big) -> S24Big {\n    S24Big { a: x.a + 1i64, b: x.b + 2i64, c: x.c + 3i64 }\n}\n\n^attrs.abi(.c)\npub fn fl_nested(x: Nested) -> Nested {\n    Nested {\n        inner: S8Mix { a: x.inner.a + 5i32, b: x.inner.b + 2.5f32 },\n        tag: x.tag + 10i64,\n    }\n}\n\nfn call_indirect_big(\n    cb: ^attrs.abi(.c) unsafe fn(S24Big) -> S24Big,\n    v: S24Big,\n) -> S24Big {\n    unsafe { cb(v) }\n}\n\nfn call_indirect_mix16(\n    cb: ^attrs.abi(.c) unsafe fn(S16Mix) -> S16Mix,\n    v: S16Mix,\n) -> S16Mix {\n    unsafe { cb(v) }\n}\n\npub fn main() -> i32 {\n    let m8 = unsafe { c_mix8(S8Mix { a: 7i32, b: 2.5f32 }) };\n    if m8.a != 17i32 or m8.b != 5.0f32 { return 1i32; }\n\n    let f8 = unsafe { c_flt8(S8Flt { a: 1.5f32, b: 4.5f32 }) };\n    if f8.a != 3.5f32 or f8.b != 9.0f32 { return 2i32; }\n\n    let m16 = unsafe { c_mix16(S16Mix { a: 1000i64, b: 12.25f64 }) };\n    if m16.a != 1042i64 or m16.b != 24.5f64 { return 3i32; }\n\n    let b24 = unsafe { c_big24(S24Big { a: 10i64, b: 20i64, c: 30i64 }) };\n    if b24.a != 110i64 or b24.b != 220i64 or b24.c != 330i64 { return 4i32; }\n\n    let n = unsafe { c_nested(Nested { inner: S8Mix { a: 4i32, b: 1.25f32 }, tag: 99i64 }) };\n    if n.inner.a != 14i32 or n.inner.b != 3.75f32 or n.tag != 199i64 { return 5i32; }\n\n    let ib = call_indirect_big(c_big24, S24Big { a: 1i64, b: 2i64, c: 3i64 });\n    if ib.a != 101i64 or ib.b != 202i64 or ib.c != 303i64 { return 6i32; }\n\n    let im = call_indirect_mix16(c_mix16, S16Mix { a: 5i64, b: 3.5f64 });\n    if im.a != 47i64 or im.b != 7.0f64 { return 7i32; }\n\n    let c_side = unsafe { c_verify_flurry_exports() };\n    if c_side != 0i32 { return 10i32 + c_side; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "define i64 @fl_mix8(i64",
+          "define double @fl_flt8(double",
+          "define { i64, double } @fl_mix16(i64",
+          "double",
+          "define void @fl_big24(ptr noalias sret(",
+          "byval("
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0224_sysv_noclass_live_c_interop_and_cross_target_signatures::c_abi_link",
+      "mode": "c_abi_link",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\n^attrs.layout.align(16)\npub struct AlignedI32 { x: i32 }\n\n^attrs.abi(.c)\n^attrs.layout.align(16)\npub struct AlignedF32 { x: f32 }\n\n^attrs.abi(.c)\n^attrs.layout.align(16)\npub struct AlignedF64 { x: f64 }\n\n^attrs.abi(.c)\n^attrs.layout.align(8)\npub struct Aligned8F32 { b: f32 }\n\n^attrs.abi(.c)\npub struct TwoF32Padded { a: f32, s: Aligned8F32 }\n\n^attrs.abi(.c)\npub unsafe fn c_take_aligned_i32(a: AlignedI32, sentinel: i32) -> i32;\n\n^attrs.abi(.c)\npub unsafe fn c_take_aligned_f32(a: AlignedF32, sentinel: i32) -> i32;\n\n^attrs.abi(.c)\npub unsafe fn c_take_aligned_f64(a: AlignedF64, sentinel: i32) -> i32;\n\n^attrs.abi(.c)\npub unsafe fn c_ret_aligned_f32(x: f32) -> AlignedF32;\n\n^attrs.abi(.c)\npub unsafe fn c_echo_two_padded(v: TwoF32Padded) -> TwoF32Padded;\n\n^attrs.abi(.c)\npub fn fl_ret_aligned_i32(x: i32) -> AlignedI32 {\n    AlignedI32 { x }\n}\n\n^attrs.abi(.c)\npub fn fl_ret_aligned_f32(x: f32) -> AlignedF32 {\n    AlignedF32 { x }\n}\n\n^attrs.abi(.c)\npub fn fl_echo_two_padded(v: TwoF32Padded) -> TwoF32Padded {\n    TwoF32Padded { a: v.a + 1.0f32, s: Aligned8F32 { b: v.s.b + 2.0f32 } }\n}\n\n^attrs.abi(.c)\npub unsafe fn c_verify_flurry_aligned() -> i32;\n\npub fn main() -> i32 {\n    let r1 = unsafe { c_take_aligned_i32(AlignedI32 { x: 3i32 }, 77i32) };\n    let r2 = unsafe { c_take_aligned_f32(AlignedF32 { x: 4.0f32 }, 88i32) };\n    let r3 = unsafe { c_take_aligned_f64(AlignedF64 { x: 5.0f64 }, 99i32) };\n    let rf = unsafe { c_ret_aligned_f32(6.5f32) };\n    let tp = unsafe { c_echo_two_padded(TwoF32Padded { a: 1.5f32, s: Aligned8F32 { b: 9.25f32 } }) };\n    let r4 = unsafe { c_verify_flurry_aligned() };\n    var mask = 0i32;\n    if r1 != 0i32 { mask = mask + 1i32; }\n    if r2 != 0i32 { mask = mask + 2i32; }\n    if r3 != 0i32 { mask = mask + 4i32; }\n    if rf.x != 6.5f32 { mask = mask + 8i32; }\n    if tp.a != 11.5f32 or tp.s.b != 29.25f32 { mask = mask + 16i32; }\n    if r4 != 0i32 { mask = mask + 32i32; }\n    mask\n}\n"
+      },
+      "c_sources": {
+        "harness.c": "\n#include <stdint.h>\n\nstruct __attribute__((aligned(16))) AlignedI32 { int32_t x; };\nstruct __attribute__((aligned(16))) AlignedF32 { float x; };\nstruct __attribute__((aligned(16))) AlignedF64 { double x; };\nstruct __attribute__((aligned(8))) Aligned8F32 { float b; };\nstruct TwoF32Padded { float a; struct Aligned8F32 s; };\n\nextern struct AlignedI32 fl_ret_aligned_i32(int32_t x);\nextern struct AlignedF32 fl_ret_aligned_f32(float x);\nextern struct TwoF32Padded fl_echo_two_padded(struct TwoF32Padded v);\n\nint32_t c_take_aligned_i32(struct AlignedI32 a, int32_t sentinel) {\n    return (a.x == 3 && sentinel == 77) ? 0 : 1;\n}\nint32_t c_take_aligned_f32(struct AlignedF32 a, int32_t sentinel) {\n    return (a.x == 4.0f && sentinel == 88) ? 0 : 2;\n}\nint32_t c_take_aligned_f64(struct AlignedF64 a, int32_t sentinel) {\n    return (a.x == 5.0 && sentinel == 99) ? 0 : 3;\n}\nstruct AlignedF32 c_ret_aligned_f32(float x) {\n    struct AlignedF32 r = { x };\n    return r;\n}\nstruct TwoF32Padded c_echo_two_padded(struct TwoF32Padded v) {\n    struct TwoF32Padded r = { v.a + 10.0f, { v.s.b + 20.0f } };\n    return r;\n}\nint32_t c_verify_flurry_aligned(void) {\n    struct AlignedI32 ai = fl_ret_aligned_i32(42);\n    if (ai.x != 42) return 1;\n    struct AlignedF32 af = fl_ret_aligned_f32(7.5f);\n    if (af.x != 7.5f) return 2;\n    struct TwoF32Padded tp = fl_echo_two_padded((struct TwoF32Padded){ 3.0f, { 5.0f } });\n    if (tp.a != 4.0f || tp.s.b != 7.0f) return 3;\n    return 0;\n}\n"
+      },
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Live C-ABI cross-language link & execution test from issue_0224_sysv_noclass_live_c_interop_and_cross_target_signatures (O0 & O2)."
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0224_sysv_noclass_live_c_interop_and_cross_target_signatures::issue_0224_sysv_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\n^attrs.layout.align(16)\npub struct AlignedI32 { x: i32 }\n\n^attrs.abi(.c)\n^attrs.layout.align(16)\npub struct AlignedF32 { x: f32 }\n\n^attrs.abi(.c)\n^attrs.layout.align(16)\npub struct AlignedF64 { x: f64 }\n\n^attrs.abi(.c)\n^attrs.layout.align(8)\npub struct Aligned8F32 { b: f32 }\n\n^attrs.abi(.c)\npub struct TwoF32Padded { a: f32, s: Aligned8F32 }\n\n^attrs.abi(.c)\npub unsafe fn c_take_aligned_i32(a: AlignedI32, sentinel: i32) -> i32;\n\n^attrs.abi(.c)\npub unsafe fn c_take_aligned_f32(a: AlignedF32, sentinel: i32) -> i32;\n\n^attrs.abi(.c)\npub unsafe fn c_take_aligned_f64(a: AlignedF64, sentinel: i32) -> i32;\n\n^attrs.abi(.c)\npub unsafe fn c_ret_aligned_f32(x: f32) -> AlignedF32;\n\n^attrs.abi(.c)\npub unsafe fn c_echo_two_padded(v: TwoF32Padded) -> TwoF32Padded;\n\n^attrs.abi(.c)\npub fn fl_ret_aligned_i32(x: i32) -> AlignedI32 {\n    AlignedI32 { x }\n}\n\n^attrs.abi(.c)\npub fn fl_ret_aligned_f32(x: f32) -> AlignedF32 {\n    AlignedF32 { x }\n}\n\n^attrs.abi(.c)\npub fn fl_echo_two_padded(v: TwoF32Padded) -> TwoF32Padded {\n    TwoF32Padded { a: v.a + 1.0f32, s: Aligned8F32 { b: v.s.b + 2.0f32 } }\n}\n\n^attrs.abi(.c)\npub unsafe fn c_verify_flurry_aligned() -> i32;\n\npub fn main() -> i32 {\n    let r1 = unsafe { c_take_aligned_i32(AlignedI32 { x: 3i32 }, 77i32) };\n    let r2 = unsafe { c_take_aligned_f32(AlignedF32 { x: 4.0f32 }, 88i32) };\n    let r3 = unsafe { c_take_aligned_f64(AlignedF64 { x: 5.0f64 }, 99i32) };\n    let rf = unsafe { c_ret_aligned_f32(6.5f32) };\n    let tp = unsafe { c_echo_two_padded(TwoF32Padded { a: 1.5f32, s: Aligned8F32 { b: 9.25f32 } }) };\n    let r4 = unsafe { c_verify_flurry_aligned() };\n    var mask = 0i32;\n    if r1 != 0i32 { mask = mask + 1i32; }\n    if r2 != 0i32 { mask = mask + 2i32; }\n    if r3 != 0i32 { mask = mask + 4i32; }\n    if rf.x != 6.5f32 { mask = mask + 8i32; }\n    if tp.a != 11.5f32 or tp.s.b != 29.25f32 { mask = mask + 16i32; }\n    if r4 != 0i32 { mask = mask + 32i32; }\n    mask\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "declare i32 @c_take_aligned_i32(i32, i32)",
+          "declare i32 @c_take_aligned_f32(float, i32)",
+          "declare i32 @c_take_aligned_f64(double, i32)",
+          "declare float @c_ret_aligned_f32(float)"
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0224_sysv_noclass_live_c_interop_and_cross_target_signatures::sub3",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub struct WrapI32 { x: i32 }\n\n^attrs.abi(.c)\npub struct WrapF32 { x: f32 }\n\n^attrs.abi(.c)\npub unsafe fn c_ret_wrap_i32(x: i32) -> WrapI32;\n\n^attrs.abi(.c)\npub unsafe fn c_ret_wrap_f32(x: f32) -> WrapF32;\n\npub fn main() -> i32 {\n    let a = unsafe { c_ret_wrap_i32(1i32) };\n    let b = unsafe { c_ret_wrap_f32(2.0f32) };\n    a.x + b.x.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "i686-unknown-linux-gnu"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "declare void @c_ret_wrap_i32(ptr noalias sret(",
+          "declare void @c_ret_wrap_f32(ptr noalias sret("
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0224_sysv_noclass_live_c_interop_and_cross_target_signatures::sub4",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub struct WrapI128 { x: i128 }\n\n^attrs.abi(.c)\npub unsafe fn take_i128_wrap(pad: i32, w: WrapI128, k: i32) -> i64;\n\npub fn main() -> i32 {\n    unsafe { take_i128_wrap(1i32, WrapI128 { x: 2i128 }, 3i32) }.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "aarch64-unknown-linux-gnu"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "declare i64 @take_i128_wrap(i32, i128, i32)"
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0286_nested_float_union_live_c_interop_o0_and_o2::c_abi_link",
+      "mode": "c_abi_link",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub union FloatUnion {\n    a: f64,\n    b: f32,\n}\n\nimpl Clone for FloatUnion {\n    fn clone(*self) -> Self {\n        unsafe { FloatUnion { a: self.a.* } }\n    }\n}\nimpl Copy for FloatUnion {}\n\n^attrs.abi(.c)\npub struct WrapUnion {\n    u: FloatUnion,\n}\n\n^attrs.abi(.c)\npub union OuterUnion {\n    inner: FloatUnion,\n    y: f32,\n}\n\n^attrs.abi(.c)\npub struct PairUnion {\n    u: FloatUnion,\n    tag: i64,\n}\n\n^attrs.abi(.c)\npub fn fl_id_union(u: FloatUnion) -> FloatUnion { u }\n\n^attrs.abi(.c)\npub fn fl_id_wrap_union(w: WrapUnion) -> WrapUnion { w }\n\n^attrs.abi(.c)\npub fn fl_id_outer_union(o: OuterUnion) -> OuterUnion { o }\n\n^attrs.abi(.c)\npub unsafe fn c_add_union(u: FloatUnion) -> FloatUnion;\n\n^attrs.abi(.c)\npub unsafe fn c_add_wrap_union(w: WrapUnion) -> WrapUnion;\n\n^attrs.abi(.c)\npub unsafe fn c_add_outer_union(o: OuterUnion) -> OuterUnion;\n\n^attrs.abi(.c)\npub unsafe fn c_bump_pair_union(p: PairUnion) -> PairUnion;\n\n^attrs.abi(.c)\npub unsafe fn c_verify_flurry_unions() -> i32;\n\npub fn main() -> i32 {\n    let u = unsafe { c_add_union(FloatUnion { a: 10.0f64 }) };\n    let w = unsafe { c_add_wrap_union(WrapUnion { u: FloatUnion { a: 20.0f64 } }) };\n    let o = unsafe { c_add_outer_union(OuterUnion { inner: FloatUnion { a: 30.0f64 } }) };\n    let p = unsafe { c_bump_pair_union(PairUnion { u: FloatUnion { a: 40.0f64 }, tag: 7i64 }) };\n    let c_ok = unsafe { c_verify_flurry_unions() };\n    var mask = 0i32;\n    if unsafe { u.a } != 11.5f64 { mask = mask + 1i32; }\n    if unsafe { w.u.a } != 22.5f64 { mask = mask + 2i32; }\n    if unsafe { o.inner.a } != 33.5f64 { mask = mask + 4i32; }\n    if unsafe { p.u.a } != 44.5f64 or p.tag != 17i64 { mask = mask + 8i32; }\n    if c_ok != 0i32 { mask = mask + 16i32; }\n    mask\n}\n"
+      },
+      "c_sources": {
+        "harness.c": "\n#include <stdint.h>\n\nunion FloatUnion { double a; float b; };\nstruct WrapUnion { union FloatUnion u; };\nunion OuterUnion { union FloatUnion inner; float y; };\nstruct PairUnion { union FloatUnion u; int64_t tag; };\n\nextern union FloatUnion fl_id_union(union FloatUnion u);\nextern struct WrapUnion fl_id_wrap_union(struct WrapUnion w);\nextern union OuterUnion fl_id_outer_union(union OuterUnion o);\n\nunion FloatUnion c_add_union(union FloatUnion u) {\n    union FloatUnion r;\n    r.a = u.a + 1.5;\n    return r;\n}\nstruct WrapUnion c_add_wrap_union(struct WrapUnion w) {\n    struct WrapUnion r;\n    r.u.a = w.u.a + 2.5;\n    return r;\n}\nunion OuterUnion c_add_outer_union(union OuterUnion o) {\n    union OuterUnion r;\n    r.inner.a = o.inner.a + 3.5;\n    return r;\n}\nstruct PairUnion c_bump_pair_union(struct PairUnion p) {\n    struct PairUnion r;\n    r.u.a = p.u.a + 4.5;\n    r.tag = p.tag + 10;\n    return r;\n}\nint32_t c_verify_flurry_unions(void) {\n    union FloatUnion u; u.a = 42.0;\n    if (fl_id_union(u).a != 42.0) return 1;\n    struct WrapUnion w; w.u.a = 43.0;\n    if (fl_id_wrap_union(w).u.a != 43.0) return 2;\n    union OuterUnion o; o.inner.a = 44.0;\n    if (fl_id_outer_union(o).inner.a != 44.0) return 3;\n    return 0;\n}\n"
+      },
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Live C-ABI cross-language link & execution test from issue_0286_nested_float_union_live_c_interop_o0_and_o2 (O0 & O2)."
+    },
+    {
+      "id": "fcu_abi_round4_volatile_and_cabi_e2e::issue_0286_nested_float_union_live_c_interop_o0_and_o2::issue_0286_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.abi(.c)\npub union FloatUnion {\n    a: f64,\n    b: f32,\n}\n\nimpl Clone for FloatUnion {\n    fn clone(*self) -> Self {\n        unsafe { FloatUnion { a: self.a.* } }\n    }\n}\nimpl Copy for FloatUnion {}\n\n^attrs.abi(.c)\npub struct WrapUnion {\n    u: FloatUnion,\n}\n\n^attrs.abi(.c)\npub union OuterUnion {\n    inner: FloatUnion,\n    y: f32,\n}\n\n^attrs.abi(.c)\npub struct PairUnion {\n    u: FloatUnion,\n    tag: i64,\n}\n\n^attrs.abi(.c)\npub fn fl_id_union(u: FloatUnion) -> FloatUnion { u }\n\n^attrs.abi(.c)\npub fn fl_id_wrap_union(w: WrapUnion) -> WrapUnion { w }\n\n^attrs.abi(.c)\npub fn fl_id_outer_union(o: OuterUnion) -> OuterUnion { o }\n\n^attrs.abi(.c)\npub unsafe fn c_add_union(u: FloatUnion) -> FloatUnion;\n\n^attrs.abi(.c)\npub unsafe fn c_add_wrap_union(w: WrapUnion) -> WrapUnion;\n\n^attrs.abi(.c)\npub unsafe fn c_add_outer_union(o: OuterUnion) -> OuterUnion;\n\n^attrs.abi(.c)\npub unsafe fn c_bump_pair_union(p: PairUnion) -> PairUnion;\n\n^attrs.abi(.c)\npub unsafe fn c_verify_flurry_unions() -> i32;\n\npub fn main() -> i32 {\n    let u = unsafe { c_add_union(FloatUnion { a: 10.0f64 }) };\n    let w = unsafe { c_add_wrap_union(WrapUnion { u: FloatUnion { a: 20.0f64 } }) };\n    let o = unsafe { c_add_outer_union(OuterUnion { inner: FloatUnion { a: 30.0f64 } }) };\n    let p = unsafe { c_bump_pair_union(PairUnion { u: FloatUnion { a: 40.0f64 }, tag: 7i64 }) };\n    let c_ok = unsafe { c_verify_flurry_unions() };\n    var mask = 0i32;\n    if unsafe { u.a } != 11.5f64 { mask = mask + 1i32; }\n    if unsafe { w.u.a } != 22.5f64 { mask = mask + 2i32; }\n    if unsafe { o.inner.a } != 33.5f64 { mask = mask + 4i32; }\n    if unsafe { p.u.a } != 44.5f64 or p.tag != 17i64 { mask = mask + 8i32; }\n    if c_ok != 0i32 { mask = mask + 16i32; }\n    mask\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "define double @fl_id_union(double",
+          "define double @fl_id_wrap_union(double",
+          "define double @fl_id_outer_union(double"
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

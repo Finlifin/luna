@@ -106,7 +106,7 @@ description: >-
 - **热点零分配与零拷贝**：优先返回借用视图（`&input str`、`Slice<T>`、`std.string.CowStr`）并提供复用调用方缓冲区的 `*_into` 接口；避免在热循环里每次创建多个临时 `Vec` 或用 `remove(0)` 做 O(N²) 队列弹出。
 - **编译期前移与快慢路径隔离**：常量表、协议帧字（SWAR `u64`）与固定字节预算用 `pure comptime fn` 在编译期烘焙；热路径用紧凑寄存器游标 + `inline if W == FastSink` 静态特化 + 短串 SWAR / 长串 `std.simd`（按 `build.target.has_feature` 分派）；扩容、转义与罕见错误抽到 `^cold` / `^inline_never` 独立函数（详读 [references/performance-and-lowlevel.md](references/performance-and-lowlevel.md)）。
 - **状态机 vs 代数效应**：多步交互/流式推送/协程控制流优先评估 `effect` / `^attrs.effects.direct_passing` / `BoundedStackPool` 协程（如 `tmp/silver_term/src/controller.fl`），减少手工维护巨大状态机枚举与上下文传参。
-- **模块化与零孤岛**：拆清 `lib.fl`（仅显式 `pub use`）、`errors.fl`、`types.fl` 与各子职责模块；与类型强绑定的方法放固有 `impl`，不写 10 参数自由 C 函数；大型 `impl` 用包私有 `impl:name` + `impl use @submod.name;` 拆分；对外类型补齐标准 trait 与对应 `ecosystem/` 协议。
+- **模块化与零孤岛**：拆清 `lib.fl`（仅显式 `pub use`）、`errors.fl`、`types.fl` 与各子职责模块；与类型强绑定的方法放固有 `impl`，不写 10 参数自由 C 函数；大型 `impl` 用包私有 `impl:name` + `impl use submod.name;`（被字段或局部名遮蔽时用前导 `.`）拆分；对外类型补齐标准 trait 与对应 `ecosystem/` 协议。
 
 ---
 
@@ -156,3 +156,4 @@ description: >-
 - [references/performance-and-lowlevel.md](references/performance-and-lowlevel.md) — SOTA 性能模式、BitVec/模式枚举超优化友好写法、SIMD/SWAR 与安全 FFI 手册。
 - [references/syntax-and-traps.md](references/syntax-and-traps.md) — Flurry 语法速查、全部 `'view` 与官方 `^attrs.*` 清单、以及当前编译器阶段性注意点。
 - 设计库接口、trait/effect 架构与三层生态边界时，阅读 [`flurry-api-design`](../flurry-api-design/SKILL.md)。
+- 构建高吞吐 SoA/池化/零拷贝/IR/引擎等面向数据（DOD）架构时，阅读 [`flurry-dod-programming`](../flurry-dod-programming/SKILL.md)。

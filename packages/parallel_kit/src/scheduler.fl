@@ -41,7 +41,7 @@ struct State where T :- Task {
 
 -- Only the submitting thread lends the lanes. Workers take ownership
 -- of individual Send jobs exactly once while holding the mutex.
-impl Send for State<T> where T :- Task {}
+unsafe impl Send for State<T> where T :- Task {}
 
 impl State<T> where T :- Task {
     fn start(*self, lanes: Slice<Lane>, jobs: JobSlots<T>, cancelled: bool) -> !PoolErr void {
@@ -100,9 +100,9 @@ struct Shared where T :- Task {
     done: Condvar,
 }
 
-impl Send for Shared<T> where T :- Task {}
+unsafe impl Send for Shared<T> where T :- Task {}
 
-impl Sync for Shared<T> where T :- Task {}
+unsafe impl Sync for Shared<T> where T :- Task {}
 
 impl Shared<T> where T :- Task {
     fn new() -> Self {

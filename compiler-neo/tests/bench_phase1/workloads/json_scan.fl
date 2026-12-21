@@ -1,0 +1,273 @@
+{-
+    Phase 1 Benchmark Workload: `json_scan`
+
+    Exercises Stage-1 structural JSON scanning with:
+    - Portable native-width `std.simd.Simd<u8, N>` + `Mask<N>` lane scanning
+    - Carry-less `std.simd.bytes.prefix_xor` for branchless in-string masking
+    - Escape-run parity tracking across SIMD chunk boundaries (`\"` vs `\\`)
+    - Declarative `discrete_tag` `pattern enum` structural token classification
+      and balanced nesting-depth verification
+
+    Self-contained ~128 KiB realistic JSON corpus generated deterministically in
+    memory; prints a deterministic checksum for cross-backend equivalence checks.
+-}
+use attrs.compilation.inline_always;
+use std.prelude.*;
+use std.simd.bytes.prefix_xor;
+use std.simd.{Mask, Simd, native_lanes}
+
+const FNV_OFFSET: u64 = 0xCBF29CE484222325u64;
+const FNV_PRIME: u64 = 0x100000001B3u64;
+const BENCH_ITERS: usize = 64usize;
+const RECORD_COUNT: usize = 768usize;
+const N: usize = native_lanes(u8);
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum JsonStructByte {
+    ws.{
+        tab = 0x09,
+        lf = 0x0A,
+        cr = 0x0D,
+        space = 0x20,
+    },
+    lbrace = 0x7B,
+    rbrace = 0x7D,
+    lbracket = 0x5B,
+    rbracket = 0x5D,
+    colon = 0x3A,
+    comma = 0x2C,
+    dquote = 0x22,
+    backslash = 0x5C,
+}
+
+^inline_always
+pure fn fnv_mix(h: u64, v: u64) -> u64 {
+    builtin.math.bit_xor(h, v) *% FNV_PRIME
+}
+
+fn append_str(buf: *Vec<u8>, s: str) {
+    let n = s.byte_length();
+    var i: u64 = 0u64;
+    while i < n {
+        if s.byte(i) is b? do {
+            buf.push(b);
+        }
+        i += 1u64;
+    }
+}
+
+fn append_u32_dec(buf: *Vec<u8>, v: u32) {
+    if v == 0u32 {
+        buf.push(0x30u8);
+        return;
+    }
+    var digits = Vec<u8>.with_capacity(12usize);
+    var rem = v;
+    while rem > 0u32 {
+        let d = (rem % 10u32).as(u8);
+        digits.ref.push(0x30u8 +% d);
+        rem = rem / 10u32;
+    }
+    while digits.len() > 0usize {
+        if digits.ref.pop() is ch? do {
+            buf.push(ch);
+        }
+    }
+}
+
+fn build_json_corpus(records: usize) -> Vec<u8> {
+    var buf = Vec<u8>.with_capacity(records * 180usize + 64usize);
+    append_str(buf.ref, "{\"version\":1,\"items\":[");
+    var i: usize = 0usize;
+    while i < records {
+        if i > 0usize {
+            buf.ref.push(0x2Cu8);
+        }
+        append_str(buf.ref, "{\"id\":");
+        append_u32_dec(buf.ref, i.as(u32));
+        append_str(buf.ref, ",\"name\":\"item_");
+        append_u32_dec(buf.ref, (i * 7usize + 3usize).as(u32));
+        when {
+            (i % 5usize) == 0usize => append_str(buf.ref, "_\\\"quoted\\\"\\\\ok\""),
+            (i % 5usize) == 1usize => append_str(buf.ref, "_path\\\\a\\\\b\""),
+            else => append_str(buf.ref, "_plain\""),
+        }
+        append_str(buf.ref, ",\"active\":");
+        if (i % 2usize) == 0usize {
+            append_str(buf.ref, "true");
+        } else {
+            append_str(buf.ref, "false");
+        }
+        append_str(buf.ref, ",\"tags\":[");
+        append_u32_dec(buf.ref, (i % 97usize).as(u32));
+        buf.ref.push(0x2Cu8);
+        append_u32_dec(buf.ref, (i * 13usize % 1009usize).as(u32));
+        append_str(buf.ref, "],\"meta\":{\"score\":");
+        append_u32_dec(buf.ref, (i * 31usize % 10000usize).as(u32));
+        append_str(buf.ref, ",\"note\":null}}");
+        i += 1usize;
+    }
+    append_str(buf.ref, "]}");
+    buf
+}
+
+{-
+    Computes the bitmask of unescaped quote characters in a chunk of `<= 64`
+    bytes, propagating odd trailing backslash parity across chunk boundaries.
+-}
+^inline_always
+pure fn compute_unescaped_quotes(bs_mask: u64, q_mask: u64, prev_escaped: u64) -> Tuple<u64, u64> {
+    -- Fast path when no backslashes exist in this chunk or entering from previous chunk
+    if bs_mask == 0u64 and prev_escaped == 0u64 {
+        return (q_mask, 0u64);
+    }
+    var escaped: u64 = 0u64;
+    var carry: u64 = prev_escaped;
+    var bit: u32 = 0u32;
+    while bit < N.as(u32) {
+        let mask_bit = builtin.math.wrapping_shl(1u64, bit);
+        let is_bs = (bs_mask'bitvec and mask_bit'bitvec).as(u64) != 0u64;
+        if carry != 0u64 {
+            escaped = (escaped'bitvec or mask_bit'bitvec).as(u64);
+            carry = 0u64;
+        } else if is_bs {
+            carry = 1u64;
+        }
+        bit += 1u32;
+    }
+    ((q_mask'bitvec and (not escaped'bitvec)).as(u64), carry)
+}
+
+struct ScanSummary {
+    structurals: u64,
+    quotes: u64,
+    max_depth: u32,
+    end_depth: i32,
+    digest: u64,
+}
+
+fn scan_json_simd(bytes: Slice<u8>) -> ScanSummary {
+    let base = bytes.as_addr();
+    let len = bytes.len();
+
+    let v_quote = Simd<u8, N>.splat(0x22u8);
+    let v_bs = Simd<u8, N>.splat(0x5Cu8);
+    let v_lb = Simd<u8, N>.splat(0x7Bu8);
+    let v_rb = Simd<u8, N>.splat(0x7Du8);
+    let v_lbr = Simd<u8, N>.splat(0x5Bu8);
+    let v_rbr = Simd<u8, N>.splat(0x5Du8);
+    let v_col = Simd<u8, N>.splat(0x3Au8);
+    let v_com = Simd<u8, N>.splat(0x2Cu8);
+
+    var prev_escaped: u64 = 0u64;
+    var prev_in_string: u64 = 0u64;
+    var structurals: u64 = 0u64;
+    var quotes: u64 = 0u64;
+    var depth: i32 = 0i32;
+    var max_depth: u32 = 0u32;
+    var digest: u64 = FNV_OFFSET;
+
+    var off: usize = 0usize;
+    while off < len {
+        let rem = len - off;
+        let valid_mask = if rem >= N { Mask<N>.all_set() } else { Mask<N>.first_n(rem) }
+        let chunk = if rem >= N {
+            unsafe { Simd<u8, N>.load_unaligned_addr(base +% off) }
+        } else {
+            unsafe { Simd<u8, N>.load_masked_addr(base +% off, valid_mask, Simd<u8, N>.zero()) }
+        }
+
+        let q_bits = chunk.eq(v_quote).bit_and(valid_mask).to_bitmask();
+        let bs_bits = chunk.eq(v_bs).bit_and(valid_mask).to_bitmask();
+        let (unescaped_q, next_escaped) = compute_unescaped_quotes(bs_bits, q_bits, prev_escaped);
+        prev_escaped = next_escaped;
+        quotes = quotes +% unescaped_q.count_ones().as(u64);
+
+        let raw_in_str = prefix_xor(unescaped_q);
+        let in_str_bits = if prev_in_string != 0u64 { (not raw_in_str'bitvec).as(u64) } else { raw_in_str }
+        let top_bit = builtin.math.wrapping_shl(1u64, (N - 1usize).as(u32));
+        prev_in_string = if (in_str_bits'bitvec and top_bit'bitvec).as(u64) != 0u64 { 1u64 } else { 0u64 }
+
+        let op_mask =
+            chunk
+                .eq(v_lb)
+                .bit_or(chunk.eq(v_rb))
+                .bit_or(chunk.eq(v_lbr))
+                .bit_or(chunk.eq(v_rbr))
+                .bit_or(chunk.eq(v_col))
+                .bit_or(chunk.eq(v_com))
+                .bit_and(valid_mask);
+
+        let outside_str =
+            Mask<N>.from_bitmask((op_mask.to_bitmask()'bitvec and (not in_str_bits'bitvec)).as(u64));
+        var cur = outside_str;
+        while cur.any() {
+            let lane = cur.first_set().unwrap();
+            let pos = off + lane;
+            let b = bytes[pos].*;
+            let tag_code: u64 = JsonStructByte.try_from(b) match {
+                .lbrace? => {
+                    depth += 1i32;
+                    if depth > 0i32 and depth.as(u32) > max_depth {
+                        max_depth = depth.as(u32);
+                    }
+                    1u64
+                },
+                .rbrace? => {
+                    depth -= 1i32;
+                    2u64
+                },
+                .lbracket? => {
+                    depth += 1i32;
+                    if depth > 0i32 and depth.as(u32) > max_depth {
+                        max_depth = depth.as(u32);
+                    }
+                    3u64
+                },
+                .rbracket? => {
+                    depth -= 1i32;
+                    4u64
+                },
+                .colon? => 5u64,
+                .comma? => 6u64,
+                _ => 7u64,
+            }
+            structurals = structurals +% 1u64;
+            digest = fnv_mix(digest, builtin.math.wrapping_shl(pos.as(u64), 4u32) +% tag_code);
+            cur = cur.clear_lowest();
+        }
+        off += N;
+    }
+
+    ScanSummary {
+        structurals: structurals,
+        quotes: quotes,
+        max_depth: max_depth,
+        end_depth: depth,
+        digest: digest,
+    }
+}
+
+pub fn main() -> i32 {
+    let corpus = build_json_corpus(RECORD_COUNT);
+    let slice = corpus.as_slice();
+
+    var checksum: u64 = FNV_OFFSET;
+    var iter: usize = 0usize;
+    while iter < BENCH_ITERS {
+        let s = scan_json_simd(slice);
+        if s.end_depth != 0i32 or s.max_depth != 4u32 or (s.quotes % 2u64) != 0u64 {
+            return 2i32;
+        }
+        checksum = fnv_mix(checksum, s.digest);
+        checksum = fnv_mix(checksum, s.structurals +% s.quotes +% iter.as(u64));
+        iter += 1usize;
+    }
+
+    println("bench=json_scan iters={} checksum={}", BENCH_ITERS, checksum)! {
+        _ => return 1i32,
+    }
+    0i32
+}

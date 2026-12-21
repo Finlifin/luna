@@ -817,7 +817,12 @@ pub pure comptime fn integer_to_float(value: Integer) -> Float {
 pub const tuple_len: pure comptime fn(Type) -> ?usize = .tuple_len'builtin;
 pub const tuple_elem: pure comptime fn(Type, usize) -> ?Type = .tuple_elem'builtin;
 
-pub fn tuple_elem_ptr(ptr: *T, comptime index: usize) -> &ptr *U where T: Type, U: Type {
+pub fn tuple_elem_ptr(ptr: *T, comptime index: usize) -> &ptr *U
+where
+    T: Type,
+    U: Type,
+    outcomes empty_effect(),
+{
     .tuple_elem_ptr'builtin(ptr, index)
 }
 

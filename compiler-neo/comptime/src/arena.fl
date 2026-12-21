@@ -73,8 +73,8 @@ where
     values: usize = 0usize,
     words: usize = 0usize,
 
-    impl use @freeze.boundary;
-    impl use @numbers.numbers;
+    impl use freeze.boundary;
+    impl use numbers.numbers;
 }
 
 impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {

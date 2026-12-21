@@ -1,7 +1,7 @@
 # Issue 0116: Coercing Contract-Bearing `verified fn` / `fn` (`where requires ...`) to Plain Function Pointer `fn(...) -> ...` Silently Strips Preconditions (`docs/traits/declarations.md:74`)
 
 - **Severity**: High / Critical (Contract Soundness — strips `requires` preconditions on `verified fn` and `fn` when coerced to plain callable `fn(...) -> ...`, directly violating `docs/traits/declarations.md:74`)
-- **Status**: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs` (function-value elaboration `ExprView::Function` / coercion to `TermData::Function` does not reject functions carrying non-empty `requires` program contracts)
 

@@ -29,7 +29,7 @@ test protocol_normalization {
     let engine = Normalization<.nfkc> {}
     std.panic.assert(not engine.is_normalized("ﬁ"));
     std.panic.assert(engine.is_normalized("fi"));
-    var buf = String<>.new();
+    var buf = String.new();
     engine.normalize_into("Ａe\x{301}", buf.ref)! {
         _ => std.process.abort(),
     }

@@ -1,17 +1,8 @@
--- Build with --copy-protocol Duplicate --drop-protocol Retire.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 struct Cell where T {
     value: T,
 }
 
-impl Duplicate for Cell<bool> {}
+derive Clone, Copy for Cell<T> where T :- Clone + Copy;
 
 impl Cell<bool> {
     fn enable(*self) {

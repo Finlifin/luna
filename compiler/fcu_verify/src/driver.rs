@@ -651,20 +651,7 @@ impl CalleeOracle for SingleFlightOracle<'_> {
                     iface_sig,
                     iface_contract,
                 );
-                view.flags = VerifyFlags(view.flags.0 & iface_view.flags.0);
-                view.purity_tier =
-                    crate::codec::join_purity_tier(view.purity_tier, iface_view.purity_tier);
-                view.memory_effect =
-                    crate::codec::join_memory_effect(view.memory_effect, iface_view.memory_effect);
-                view.stack_bound_kind = crate::codec::join_stack_bound_kind(
-                    view.stack_bound_kind,
-                    iface_view.stack_bound_kind,
-                );
-                for pair in iface_view.separated_pairs {
-                    if !view.separated_pairs.contains(&pair) {
-                        view.separated_pairs.push(pair);
-                    }
-                }
+                crate::provider::reconcile_overridable_trait_contract(&mut view, &iface_view);
             }
             return Ok(view);
         }
@@ -704,6 +691,28 @@ impl CalleeOracle for SingleFlightOracle<'_> {
             ));
         };
         Ok(CalleeContractView::from_published(pt.fcu, summary))
+    }
+
+    fn resolve_concrete_trait_impl_callee(
+        &mut self,
+        pt: &mut PerThread<'_>,
+        _caller_module: fcu::ModuleId,
+        callee: DeclId,
+    ) -> Result<CalleeContractView, DiagId> {
+        pt.record_dep(Dependee::DeclSig(callee));
+        let meta = self.provider.resolve_meta(pt.fcu, callee);
+        let sig = self.provider.resolve_decl_sig(pt, callee);
+        let contract = self.provider.resolve_contract(pt, callee);
+        let mut view =
+            CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
+        if view.flags.contains(VerifyFlags::TERMINATES)
+            && meta.is_some_and(|m| self.caller_pkg.map_or(true, |p| p == m.pkg))
+            && discover_same_pkg_mutual_cycle(pt, callee, self.provider)
+        {
+            view.flags = VerifyFlags(view.flags.0 & !VerifyFlags::TERMINATES);
+            view.stack_bound_kind = StackBoundKind::Unbounded;
+        }
+        Ok(view)
     }
 
     fn resolve_drop_glue(

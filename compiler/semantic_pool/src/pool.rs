@@ -1056,7 +1056,7 @@ impl SemanticPool {
                 }
             }
             RawTag::CODE_EXPR => {
-                let ctx_len = self.read_term_extra_word(id, data, 1);
+                let ctx_len = self.read_term_extra_word(id, data, 1) & !CODE_EXPR_UNSAFE_BIT;
                 let w = self.read_term_extra_exact(id, data, 2 + ctx_len * 2);
                 let mut context = SmallVec::with_capacity(ctx_len as usize);
                 for i in 0..ctx_len as usize {
@@ -2413,6 +2413,21 @@ impl SemanticPool {
                 }
                 (RawTag::CODE_EXPR, 0)
             }
+            TermKey::UnsafeCodeExpr { context, result } => {
+                h.write_u8(RawTag::CODE_EXPR.0);
+                h.write_u8(1);
+                h.write_u64(self.stable_hash(result));
+                h.write_u32(context.len() as u32);
+                extra.push(result.0);
+                extra.push((context.len() as u32) | CODE_EXPR_UNSAFE_BIT);
+                for &(name, ty) in context {
+                    extra.push(name.0);
+                    extra.push(ty.0);
+                    h.write_u64(self.sym_hash(name));
+                    h.write_u64(self.stable_hash(ty));
+                }
+                (RawTag::CODE_EXPR, 0)
+            }
             TermKey::CodePattern { subject, context } => {
                 h.write_u8(RawTag::CODE_PATTERN.0);
                 h.write_u64(self.stable_hash(subject));
@@ -2844,7 +2859,8 @@ impl SemanticPool {
             | RawTag::VAL_LIST_CONCAT
             | RawTag::VAL_FN
             | RawTag::VAL_CLOSURE_SNAP => 2 + w(1),
-            RawTag::CODE_EXPR | RawTag::CODE_PATTERN => 2 + w(1) * 2,
+            RawTag::CODE_EXPR => 2 + (w(1) & !CODE_EXPR_UNSAFE_BIT) * 2,
+            RawTag::CODE_PATTERN => 2 + w(1) * 2,
             RawTag::FUNCTION | RawTag::TYPE_CORE => {
                 let n = w(1);
                 2 + n + (n as usize).div_ceil(16) as u32
@@ -2927,6 +2943,9 @@ impl SemanticPool {
         let mut re_extra: SmallVec<[u32; 16]> = SmallVec::new();
         let mut dummy_h = StableHasher::new(domains::TERM);
         let (re_tag, re_inline) = self.encode_term_data(&decoded, &mut re_extra, &mut dummy_h);
+        if re_tag == RawTag::CODE_EXPR && self.is_code_expr_unsafe(cand) && re_extra.len() >= 2 {
+            re_extra[1] |= CODE_EXPR_UNSAFE_BIT;
+        }
         re_tag == tag && re_inline == inline_data && re_extra.as_slice() == extra
     }
 
@@ -3838,4 +3857,32 @@ impl SemanticPool {
     pub fn is_valid_local_idx(idx: u32) -> bool {
         idx <= LOCAL_IDX_MASK
     }
+
+    /// Returns `true` if `id` is an `unsafe < Ψ |- R >` contextual expression code type (DR-0019).
+    #[inline]
+    pub fn is_code_expr_unsafe(&self, id: TermId) -> bool {
+        let (tag, data) = self.term_header(id);
+        if tag != RawTag::CODE_EXPR {
+            return false;
+        }
+        (self.read_term_extra_word(id, data, 1) & CODE_EXPR_UNSAFE_BIT) != 0
+    }
+
+    /// Intern a `CodeExpr` term preserving `is_unsafe` (`< Ψ |- R >` vs `unsafe < Ψ |- R >`).
+    #[inline]
+    pub fn intern_code_expr(
+        &self,
+        tid: ThreadId,
+        context: &[(SymId, TermId)],
+        result: TermId,
+        is_unsafe: bool,
+    ) -> TermId {
+        if is_unsafe {
+            self.intern_term(tid, &TermKey::UnsafeCodeExpr { context, result })
+        } else {
+            self.intern_term(tid, &TermKey::CodeExpr { context, result })
+        }
+    }
 }
+
+const CODE_EXPR_UNSAFE_BIT: u32 = 1 << 31;

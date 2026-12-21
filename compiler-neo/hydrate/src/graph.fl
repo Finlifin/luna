@@ -1,0 +1,561 @@
+{-
+    `luna_hydrate.graph` — 5-primitive Hydration DAG (`Merge`, `Embed`, `Sidecar`,
+    `ExtractMeta`, `Bridge`), topological cycle verification, `HydrationManifest`
+    (single-file & multi-file emission), and CPUID multiversion dispatch bridge synthesis.
+
+    Zero-recompile guarantee: switching a downstream node from `Sidecar` to `Embed`
+    changes only the hydration graph digest; upstream CGU digests stay 100% identical.
+-}
+use errors.HydrateErr;
+use ids.HydrationNodeId;
+use luna_base.{
+    Blake3Hasher,
+    Digest128,
+    Digest256,
+    ExtraSlice,
+    Sha256Hasher,
+    StringPool,
+    SymId,
+    deliver_domain_alloc,
+    str_as_bytes,
+}
+use luna_pipeline.DomainId;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum MergeFormat {
+    elf64_executable,
+    elf64_shared,
+    elf64_static_archive,
+    wasm32_module,
+}
+
+derive Clone, Copy, Eq, Debug for MergeFormat;
+
+unsafe impl Send for MergeFormat {}
+
+unsafe impl Sync for MergeFormat {}
+
+pub enum BridgeKind {
+    cpuid_multiversion_dispatch,
+    wasm_host_guest_trampoline,
+}
+
+derive Clone, Copy, Eq, Debug for BridgeKind;
+
+unsafe impl Send for BridgeKind {}
+
+unsafe impl Sync for BridgeKind {}
+
+pub enum HydrationOp {
+    merge {
+        domain: DomainId,
+        hydrate_group: ?SymId,
+        format: MergeFormat,
+        separate_debug: bool,
+        inputs: ExtraSlice,
+    },
+    embed { source: HydrationNodeId, target_section: SymId, symbol_prefix: SymId },
+    sidecar { source: HydrationNodeId, relative_path: SymId, embed_sha256_manifest: bool },
+    extract_meta { source: HydrationNodeId, meta_kind: SymId },
+    bridge { kind: BridgeKind, interface_hash: Digest128, meta_inputs: ExtraSlice },
+}
+
+derive Clone, Copy, Eq, Debug for HydrationOp;
+
+unsafe impl Send for HydrationOp {}
+
+unsafe impl Sync for HydrationOp {}
+
+pub struct EmitSlot {
+    pub node: HydrationNodeId,
+    pub output_rel_path: SymId,
+    pub role: SymId,
+    pub executable_perm: bool,
+}
+
+derive Clone, Copy, Eq, Debug for EmitSlot;
+
+unsafe impl Send for EmitSlot {}
+
+unsafe impl Sync for EmitSlot {}
+
+pub struct ManifestArtifact {
+    pub node: HydrationNodeId,
+    pub rel_path: SymId,
+    pub role: SymId,
+    pub byte_len: u64,
+    pub sha256: Digest256,
+    pub executable_perm: bool,
+}
+
+derive Clone, Copy, Eq, Debug for ManifestArtifact;
+
+unsafe impl Send for ManifestArtifact {}
+
+unsafe impl Sync for ManifestArtifact {}
+
+pub struct HydrationManifest
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub graph_digest: Digest256,
+    pub entries: Vec<ManifestArtifact, .A = A, .allocator = allocator>,
+}
+
+impl HydrationManifest<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
+
+    pub fn new(graph_digest: Digest256) -> Self {
+        Self {
+            graph_digest: graph_digest,
+            entries: Vec<ManifestArtifact, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn try_push_artifact(*self, art: ManifestArtifact) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.entries_view(), .heap)
+                and system(),
+    {
+        self.entries.try_push(art)
+    }
+
+    pub fn push_artifact(*self, art: ManifestArtifact) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.entries_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push_artifact(art))
+    }
+
+    pub fn is_single_file(*self) -> bool = self.entries.len() == 1usize;
+
+    pub fn artifact_count(*self) -> usize = self.entries.len();
+}
+
+pub struct HydrationGraph
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<HydrationOp, .A = A, .allocator = allocator>,
+    inputs_extra: Vec<HydrationNodeId, .A = A, .allocator = allocator>,
+    emits: Vec<EmitSlot, .A = A, .allocator = allocator>,
+}
+
+impl HydrationGraph<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
+
+    pub spec fn extra_view(*self) -> MemoryView = self.inputs_extra.buffer();
+
+    pub spec fn emits_view(*self) -> MemoryView = self.emits.buffer();
+
+    pub fn new() -> Self {
+        Self {
+            nodes: Vec<HydrationOp, .A = A, .allocator = alloc>.new(),
+            inputs_extra: Vec<HydrationNodeId, .A = A, .allocator = alloc>.new(),
+            emits: Vec<EmitSlot, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn node_count(*self) -> usize = self.nodes.len();
+
+    pub fn node_at(*self, idx: usize) -> ?HydrationOp = self.nodes.get(idx);
+
+    pub fn emits_slice(*self) -> &self.emits_view() Slice<EmitSlot> = self.emits.as_slice();
+
+    pub fn extra_slice(*self, span: ExtraSlice) -> &self.extra_view() Slice<HydrationNodeId> {
+        let s = span.start_usize();
+        let e = span.end_usize();
+        let all = self.inputs_extra.as_slice();
+        all.slice(s, e).unwrap_or(Slice<HydrationNodeId>.empty())
+    }
+
+    pub fn try_push_inputs(*self, deps: Slice<HydrationNodeId>) -> ![AllocErr, HydrateErr] ExtraSlice
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(deps, .heap)
+                and write(.heap)
+                and kill(self.extra_view(), .heap)
+                and system(),
+    {
+        let start = self.inputs_extra.len();
+        self.inputs_extra.try_reserve(deps.len())!;
+        for i in 0usize..deps.len() {
+            self.inputs_extra.try_push(deps[i].*)!;
+        }
+        let span? = ExtraSlice.new(start.as(u32), deps.len().as(u32)) else {
+            return error HydrateErr.BudgetExhausted;
+        }
+        span
+    }
+
+    pub fn push_inputs(*self, deps: Slice<HydrationNodeId>) -> !DecideAllocErr(alloc) !HydrateErr ExtraSlice
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(deps, .heap)
+                and write(.heap)
+                and kill(self.extra_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(HydrateErr, self.try_push_inputs(deps))
+    }
+
+    pub fn try_add_node(*self, op: HydrationOp) -> ![AllocErr, HydrateErr] HydrationNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), .heap)
+                and system(),
+    {
+        let id? = HydrationNodeId.from_index(self.nodes.len()) else {
+            return error HydrateErr.BudgetExhausted;
+        }
+        self.nodes.try_push(op)!;
+        id
+    }
+
+    pub fn add_node(*self, op: HydrationOp) -> !DecideAllocErr(alloc) !HydrateErr HydrationNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(HydrateErr, self.try_add_node(op))
+    }
+
+    pub fn try_add_emit(*self, slot: EmitSlot) -> ![AllocErr, HydrateErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.emits_view(), .heap)
+                and system(),
+    {
+        return error HydrateErr.HydrationGraphCycle while slot.node.index() >= self.nodes.len();
+        self.emits.try_push(slot)!;
+    }
+
+    pub fn add_emit(*self, slot: EmitSlot) -> !DecideAllocErr(alloc) !HydrateErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.emits_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(HydrateErr, self.try_add_emit(slot))
+    }
+
+    {-
+        Iterative 3-color DFS cycle detection and deterministic topological sort.
+        Returns nodes ordered dependencies-first, or `HydrateErr.HydrationGraphCycle`
+        if any cycle or out-of-range node edge exists.
+    -}
+    pub fn topo_order(*self) -> ![AllocErr, HydrateErr] Vec<HydrationNodeId> {
+        let n = self.nodes.len();
+        var indegree = Vec<u32>.try_with_capacity(n)!;
+        for _ in 0usize..n {
+            indegree.try_push(0u32)!;
+        }
+
+        -- Validate edges and build reverse adjacency counts
+        for u in 0usize..n {
+            let op = self.nodes.get(u).unwrap();
+            op match {
+                .merge { domain: _, hydrate_group: _, format: _, separate_debug: _, inputs } => {
+                    let deps = self.extra_slice(inputs);
+                    for j in 0usize..deps.len() {
+                        let d = deps[j].*.index();
+                        return error HydrateErr.HydrationGraphCycle while d >= n or d == u;
+                        indegree.set(u, indegree.get(u).unwrap() + 1u32);
+                    }
+                },
+                .embed { source, target_section: _, symbol_prefix: _ } => {
+                    let d = source.index();
+                    return error HydrateErr.HydrationGraphCycle while d >= n or d == u;
+                    indegree.set(u, indegree.get(u).unwrap() + 1u32);
+                },
+                .sidecar { source, relative_path: _, embed_sha256_manifest: _ } => {
+                    let d = source.index();
+                    return error HydrateErr.HydrationGraphCycle while d >= n or d == u;
+                    indegree.set(u, indegree.get(u).unwrap() + 1u32);
+                },
+                .extract_meta { source, meta_kind: _ } => {
+                    let d = source.index();
+                    return error HydrateErr.HydrationGraphCycle while d >= n or d == u;
+                    indegree.set(u, indegree.get(u).unwrap() + 1u32);
+                },
+                .bridge { kind: _, interface_hash: _, meta_inputs } => {
+                    let deps = self.extra_slice(meta_inputs);
+                    for j in 0usize..deps.len() {
+                        let d = deps[j].*.index();
+                        return error HydrateErr.HydrationGraphCycle while d >= n or d == u;
+                        indegree.set(u, indegree.get(u).unwrap() + 1u32);
+                    }
+                },
+            }
+        }
+
+        -- Kahn's algorithm with deterministic lowest-index selection
+        var visited = Vec<bool>.try_with_capacity(n)!;
+        for _ in 0usize..n {
+            visited.try_push(false)!;
+        }
+        var order = Vec<HydrationNodeId>.try_with_capacity(n)!;
+
+        for _ in 0usize..n {
+            var picked: ?usize = null;
+            for i in 0usize..n {
+                if not visited.get(i).unwrap() and indegree.get(i).unwrap() == 0u32 {
+                    picked = i;
+                    break;
+                }
+            }
+            let cur? = picked else { return error HydrateErr.HydrationGraphCycle; }
+            visited.set(cur, true);
+            order.try_push(HydrationNodeId.from_index(cur).unwrap())!;
+
+            -- Decrement indegree of every node depending on `cur`
+            for v in 0usize..n {
+                continue while visited.get(v).unwrap();
+                let op = self.nodes.get(v).unwrap();
+                var dep_hits: u32 = 0u32;
+                op match {
+                    .merge { domain: _, hydrate_group: _, format: _, separate_debug: _, inputs } => {
+                        let deps = self.extra_slice(inputs);
+                        for j in 0usize..deps.len() {
+                            if deps[j].*.index() == cur {
+                                dep_hits += 1u32;
+                            }
+                        }
+                    },
+                    .embed { source, target_section: _, symbol_prefix: _ } => {
+                        if source.index() == cur {
+                            dep_hits = 1u32;
+                        }
+                    },
+                    .sidecar { source, relative_path: _, embed_sha256_manifest: _ } => {
+                        if source.index() == cur {
+                            dep_hits = 1u32;
+                        }
+                    },
+                    .extract_meta { source, meta_kind: _ } => {
+                        if source.index() == cur {
+                            dep_hits = 1u32;
+                        }
+                    },
+                    .bridge { kind: _, interface_hash: _, meta_inputs } => {
+                        let deps = self.extra_slice(meta_inputs);
+                        for j in 0usize..deps.len() {
+                            if deps[j].*.index() == cur {
+                                dep_hits += 1u32;
+                            }
+                        }
+                    },
+                }
+                if dep_hits > 0u32 {
+                    indegree.set(v, indegree.get(v).unwrap() - dep_hits);
+                }
+            }
+        }
+        order
+    }
+
+    {-
+        Deterministic content digest over the entire hydration graph structure.
+        Changing `Sidecar` <-> `Embed` changes ONLY this graph digest (zero upstream CGU recompile).
+    -}
+    pub fn graph_digest(*self, strings: *StringPool) -> Digest256 {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.hydrate.graph.v1");
+        h.write_u32(self.nodes.len().as(u32));
+        for i in 0usize..self.nodes.len() {
+            let op = self.nodes.get(i).unwrap();
+            op match {
+                .merge { domain, hydrate_group, format, separate_debug, inputs } => {
+                    h.write_str("merge");
+                    h.write_u32(domain.raw_u16().as(u32));
+                    if hydrate_group is g? do {
+                        h.write_str(strings.get(g).unwrap_or(""));
+                    }
+                    h.write_str(format'tag_name);
+                    h.write_u32(if separate_debug { 1u32 } else { 0u32 });
+                    let deps = self.extra_slice(inputs);
+                    h.write_u32(deps.len().as(u32));
+                    for j in 0usize..deps.len() {
+                        h.write_u32(deps[j].*.raw_u32());
+                    }
+                },
+                .embed { source, target_section, symbol_prefix } => {
+                    h.write_str("embed");
+                    h.write_u32(source.raw_u32());
+                    h.write_str(strings.get(target_section).unwrap_or(""));
+                    h.write_str(strings.get(symbol_prefix).unwrap_or(""));
+                },
+                .sidecar { source, relative_path, embed_sha256_manifest } => {
+                    h.write_str("sidecar");
+                    h.write_u32(source.raw_u32());
+                    h.write_str(strings.get(relative_path).unwrap_or(""));
+                    h.write_u32(if embed_sha256_manifest { 1u32 } else { 0u32 });
+                },
+                .extract_meta { source, meta_kind } => {
+                    h.write_str("extract_meta");
+                    h.write_u32(source.raw_u32());
+                    h.write_str(strings.get(meta_kind).unwrap_or(""));
+                },
+                .bridge { kind, interface_hash, meta_inputs } => {
+                    h.write_str("bridge");
+                    h.write_str(kind'tag_name);
+                    let iface_arr = interface_hash.bytes;
+                    h.write_bytes(iface_arr.as_slice());
+                    let deps = self.extra_slice(meta_inputs);
+                    h.write_u32(deps.len().as(u32));
+                    for j in 0usize..deps.len() {
+                        h.write_u32(deps[j].*.raw_u32());
+                    }
+                },
+            }
+        }
+        h.write_u32(self.emits.len().as(u32));
+        for i in 0usize..self.emits.len() {
+            let s = self.emits.get(i).unwrap();
+            h.write_u32(s.node.raw_u32());
+            h.write_str(strings.get(s.output_rel_path).unwrap_or(""));
+            h.write_str(strings.get(s.role).unwrap_or(""));
+            h.write_u32(if s.executable_perm { 1u32 } else { 0u32 });
+        }
+        h.finish_256()
+    }
+}
+
+{-
+    Synthetic payload produced by `Embed`, `Sidecar`, `ExtractMeta`, or `Bridge` nodes
+    ready to be injected into a downstream `Merge` node.
+-}
+pub struct HydratedArtifact {
+    pub node: HydrationNodeId,
+    pub bytes: Vec<u8>,
+    pub sha256: Digest256,
+    pub meta_symbols: Vec<SymId>,
+}
+
+pub fn make_hydrated_artifact(node: HydrationNodeId, bytes: Vec<u8>) -> HydratedArtifact {
+    let sha = Digest256.sha256_bytes(bytes.as_slice());
+    HydratedArtifact { node: node, bytes: bytes, sha256: sha, meta_symbols: Vec<SymId>.new() }
+}
+
+{-
+    Build a `Sidecar` SHA-256 manifest blob (`rel_path\0 + 32B sha256 + 8B byte_len`)
+    suitable for embedding into the host binary's `.rodata`.
+-}
+pub fn build_sidecar_manifest_blob(rel_path: str, payload: Slice<u8>) -> !AllocErr Vec<u8> {
+    let sha = Digest256.sha256_bytes(payload);
+    let sha_arr = sha.bytes;
+    let path_bytes = str_as_bytes(rel_path);
+    var out = Vec<u8>.try_with_capacity(path_bytes.len() + 41usize)!;
+    for i in 0usize..path_bytes.len() {
+        out.try_push(path_bytes[i].*)!;
+    }
+    out.try_push(0u8)!;
+    for i in 0usize..32usize {
+        out.try_push(sha_arr[i].*)!;
+    }
+    let len_le = payload.len().as(u64).to_le_bytes();
+    for i in 0usize..8usize {
+        out.try_push(len_le[i].*)!;
+    }
+    out
+}
+
+{-
+    Synthesize a compact x86-64 CPUID multiversion dispatch stub for a `Bridge` node:
+    tests feature mask bits in `eax` against `required_mask` and falls through or jumps
+    to the fallback variant (honoring interface-first `interface_hash`).
+-}
+pub fn synthesize_cpuid_bridge_stub(feature_masks: Slice<u64>) -> !AllocErr Vec<u8> {
+    var code = Vec<u8>.new();
+
+    -- mov eax, [rip + 0] (relocatable load of __flurry_cpu_features low 32 bits): 8b 05 00 00 00 00
+    code.try_push(0x8Bu8)!;
+    code.try_push(0x05u8)!;
+    for _ in 0usize..4usize {
+        code.try_push(0x00u8)!;
+    }
+
+    -- For each non-scalar variant: verify ALL required feature bits are set:
+    --   mov ecx, eax          ; 89 c1
+    --   and ecx, imm32        ; 81 e1 <imm32>
+    --   cmp ecx, imm32        ; 81 f9 <imm32>
+    --   je rel32              ; 0f 84 00 00 00 00  (patched by linker)
+    for i in 0usize..feature_masks.len() {
+        let mask32 = builtin.math.bit_and(feature_masks[i].*, 0xFFFF_FFFFu64).as(u32);
+        if mask32 != 0u32 {
+            let mb = mask32.to_le_bytes();
+
+            -- mov ecx, eax
+            code.try_push(0x89u8)!;
+            code.try_push(0xC1u8)!;
+
+            -- and ecx, imm32
+            code.try_push(0x81u8)!;
+            code.try_push(0xE1u8)!;
+            for j in 0usize..4usize {
+                code.try_push(mb[j].*)!;
+            }
+
+            -- cmp ecx, imm32
+            code.try_push(0x81u8)!;
+            code.try_push(0xF9u8)!;
+            for j in 0usize..4usize {
+                code.try_push(mb[j].*)!;
+            }
+
+            -- je rel32
+            code.try_push(0x0Fu8)!;
+            code.try_push(0x84u8)!;
+            for _ in 0usize..4usize {
+                code.try_push(0x00u8)!;
+            }
+        }
+    }
+
+    -- Fallback scalar jump: jmp rel32 (E9 00 00 00 00)
+    code.try_push(0xE9u8)!;
+    for _ in 0usize..4usize {
+        code.try_push(0x00u8)!;
+    }
+    code
+}

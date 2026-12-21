@@ -1,7 +1,7 @@
 # Issue 0251 · `type_is_enum` omits `TermData::Optional` (`?T`) and `TermData::ErrorResult` (`!E T`), bypassing `E7303`/`E7403` on `opt = null` -> 100%-safe null-pointer dereference `SIGSEGV` (`O0=139 | O2=232`)
 
 - **Severity**: **Sev-0** (100%-safe null-pointer dereference `SIGSEGV` via overwriting an active `*?T` optional with `null` in 6 lines of safe code — zero `unsafe`)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`type_is_enum` handles `Optional`, `ErrorResult`, and `DeferredErrorResult`, and `bind_pattern_deps` propagates `LayoutStable` inside `OptionalPresent` and `ErrorResult` payload patterns).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/provider.rs:1958-1971` (`type_is_enum` only checks `DeclKind::Enum | DeclKind::SyntheticEnum`, returning `false` for `TermData::Optional` and `TermData::ErrorResult`)
   - `compiler/fcu_verify/src/memory_effects.rs:815, 836, 3661, 3727, 4401` (relies on `is_enum` / `type_is_enum` to call `state.invalidate_layout` and `bump_interior_generation`)

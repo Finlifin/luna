@@ -25,14 +25,14 @@ use source_map.SourceMap;
 use std.prelude.*;
 
 struct Document {
-    file: String<>,
+    file: String,
     version: i64,
-    client_uri: String<>,
+    client_uri: String,
     last: ?luna_base.Digest128 = null,
 }
 
-fn initialize() -> String<> {
-    String<>
+fn initialize() -> String {
+    String
         .from_str(
             "{\"capabilities\":{\"positionEncoding\":\"utf-16\","
             "\"textDocumentSync\":{\"openClose\":true,\"change\":2},\"hoverProvider\":true,"
@@ -49,9 +49,9 @@ fn find(session: *Session, file: str) -> ?usize {
     null
 }
 
-fn publish(uri: str, version: ?i64, items: str) -> String<> {
+fn publish(uri: str, version: ?i64, items: str) -> String {
     var out =
-        String<>
+        String
             .from_str(
                 "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":",
             );
@@ -67,7 +67,7 @@ fn publish(uri: str, version: ?i64, items: str) -> String<> {
 
 -- A change in one document can create or clear errors in another.
 -- Fan out the same checked snapshot, keeping each document's own version.
-fn neighbors(session: *Session, checked: *requests.DriverResponse<>, changed: str, root: str) {
+fn neighbors(session: *Session, checked: *requests.DriverResponse, changed: str, root: str) {
     for i in 0usize..session.documents.len() {
         let doc = session.documents[i];
         let file = doc.file.as_str();
@@ -81,7 +81,7 @@ fn neighbors(session: *Session, checked: *requests.DriverResponse<>, changed: st
     }
 }
 
-fn refresh_after_close(session: *Session, engine: *DriverEngine<>, file: str) {
+fn refresh_after_close(session: *Session, engine: *DriverEngine, file: str) {
     let root = project_root(file);
     for i in 0usize..session.documents.len() {
         continue while project_root(session.documents[i].file.as_str()) != root;
@@ -100,14 +100,14 @@ fn refresh_after_close(session: *Session, engine: *DriverEngine<>, file: str) {
 
 fn update(
     session: *Session,
-    engine: *DriverEngine<>,
+    engine: *DriverEngine,
     json: *Json,
     method: str,
     p: usize,
     doc: usize,
     file: str,
-) -> !RpcErr String<> {
-    let requested = String<>.from_str(json.text(doc, "uri").unwrap());
+) -> !RpcErr String {
+    let requested = String.from_str(json.text(doc, "uri").unwrap());
     let name = requested.as_str();
     let existing = find(session, file);
 
@@ -124,7 +124,7 @@ fn update(
     let version = i64.from_str(raw).ok().ok_or(RpcErr.InvalidParams)!;
     let text = if method == "textDocument/didOpen" {
         return error RpcErr.InvalidParams while existing.is_some();
-        String<>.from_str(json.text(doc, "text").ok_or(RpcErr.InvalidParams)!)
+        String.from_str(json.text(doc, "text").ok_or(RpcErr.InvalidParams)!)
     } else {
         let index = existing.ok_or(RpcErr.InvalidParams)!;
         return error RpcErr.ContentModified while session.documents[index].version.* >= version;
@@ -150,9 +150,9 @@ fn update(
             .documents
             .push(
                 Document {
-                    file: String<>.from_str(file),
+                    file: String.from_str(file),
                     version: version,
-                    client_uri: String<>.from_str(name),
+                    client_uri: String.from_str(name),
                 },
             );
     }
@@ -180,7 +180,7 @@ fn update(
     publish(name, version, items.as_str())
 }
 
-fn item_range(items: *Json, i: usize, out: *String<>) -> !RpcErr void {
+fn item_range(items: *Json, i: usize, out: *String) -> !RpcErr void {
     let start = Position {
         line: items.natural(i, "line").ok_or(RpcErr.Internal)!,
         column: items.natural(i, "character").ok_or(RpcErr.Internal)!,
@@ -204,9 +204,9 @@ fn symbol_kind(kind: str) -> u32 {
     }
 }
 
-fn workspace_edit(items: *Json, list: usize, new_name: str) -> !RpcErr String<> {
-    var out = String<>.from_str("{\"changes\":{");
-    var files = Vec<String<>>.new();
+fn workspace_edit(items: *Json, list: usize, new_name: str) -> !RpcErr String {
+    var out = String.from_str("{\"changes\":{");
+    var files = Vec<String>.new();
     var item = items.first(list);
 
     while item is i? do {
@@ -223,7 +223,7 @@ fn workspace_edit(items: *Json, list: usize, new_name: str) -> !RpcErr String<> 
             out.push_str(",");
         }
 
-        files.push(String<>.from_str(file));
+        files.push(String.from_str(file));
         json_quote(out.ref, uri(file).as_str());
         out.push_str(":[");
 
@@ -251,13 +251,7 @@ fn workspace_edit(items: *Json, list: usize, new_name: str) -> !RpcErr String<> 
     out
 }
 
-fn render(
-    cmd: DriverCommand,
-    file: str,
-    payload: str,
-    replacement: str,
-    include: bool,
-) -> !RpcErr String<> {
+fn render(cmd: DriverCommand, file: str, payload: str, replacement: str, include: bool) -> !RpcErr String {
     let json = Json.parse(payload).ok_or(RpcErr.Internal)!;
     let list = json.field(0usize, "items").ok_or(RpcErr.Internal)!;
     return error RpcErr.Internal while json.kind(list) != .array;
@@ -267,15 +261,15 @@ fn render(
     }
 
     if cmd == .query_cmd(.type_q) {
-        let i? = json.first(list) else { return String<>.from_str("null"); }
-        var result = String<>.from_str("{\"contents\":{\"kind\":\"plaintext\",\"value\":");
+        let i? = json.first(list) else { return String.from_str("null"); }
+        var result = String.from_str("{\"contents\":{\"kind\":\"plaintext\",\"value\":");
         let detail = json.text(i, "detail").unwrap_or("");
         json_quote(result.ref, if detail.is_empty() { json.text(i, "name").unwrap_or("") } else { detail });
         result.push_str("}}");
 
         return result;
     }
-    var out = String<>.from_str("[");
+    var out = String.from_str("[");
     var item = json.first(list);
     var first = true;
 
@@ -315,12 +309,12 @@ fn render(
     out
 }
 
-fn format_edits(before: str, after: str) -> !RpcErr String<> {
-    return String<>.from_str("[]") while before == after;
-    var map = SourceMap<>.new(.line_breaks = .editor);
+fn format_edits(before: str, after: str) -> !RpcErr String {
+    return String.from_str("[]") while before == after;
+    var map = SourceMap.new(.line_breaks = .editor);
     let file = map.add("editor", before);
     let end = byte_to_utf16(map.ref, file, before.len()).ok_or(RpcErr.Internal)!;
-    var out = String<>.from_str("[{\"range\":");
+    var out = String.from_str("[{\"range\":");
     range(out.ref, origin(), end);
     out.push_str(",\"newText\":");
     json_quote(out.ref, after);
@@ -330,14 +324,14 @@ fn format_edits(before: str, after: str) -> !RpcErr String<> {
 
 fn route(
     session: *Session,
-    engine: *DriverEngine<>,
+    engine: *DriverEngine,
     json: *Json,
     method: str,
     params: ?usize,
     notification: bool,
-) -> !RpcErr String<> {
+) -> !RpcErr String {
     let sync = method matches "textDocument/didOpen" or "textDocument/didChange" or "textDocument/didClose";
-    return String<>.new() while notification and not sync;
+    return String.new() while notification and not sync;
     return error RpcErr.InvalidRequest while sync and not notification;
 
     let cmd: DriverCommand = method match {
@@ -401,9 +395,9 @@ fn route(
 
 test one_snapshot_updates_all_and_only_changed_open_diagnostics {
     var session = Session {
-        protocol: String<>.from_str("lsp"),
-        sysroot: String<>.new(),
-        cache_dir: String<>.new(),
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
     }
     let root = "compiler-neo/driver/fixtures/wave6_query";
     let file = "compiler-neo/driver/fixtures/wave6_query/src/api.fl";
@@ -414,26 +408,24 @@ test one_snapshot_updates_all_and_only_changed_open_diagnostics {
             .documents
             .push(
                 Document {
-                    file: String<>.from_str(path),
+                    file: String.from_str(path),
                     client_uri: uri(path),
                     version: 12i64,
                     last: empty,
                 },
             );
     }
-    var response = requests.DriverResponse<> {
+    var response = requests.DriverResponse {
         exit_code: 1i32,
-        sources: SourceMap<>.new(),
-        diagnostics: Vec<luna_base.CompilerDiag<>>.new(),
-        payload: String<>.new(),
+        sources: SourceMap.new(),
+        diagnostics: Vec<luna_base.CompilerDiag>.new(),
+        payload: String.new(),
     }
     let id = response.sources.add(caller, "load()");
     let span = luna_base.DiagSpan.new(id, 0u32, 4u32);
     response
         .diagnostics
-        .push(
-            luna_base.CompilerDiag<>.new(luna_base.diag_codes.E4005, .error_sev, span, "unknown function"),
-        );
+        .push(luna_base.CompilerDiag.new(luna_base.diag_codes.E4005, .error_sev, span, "unknown function"));
     neighbors(session.ref, response.ref, file, root);
     std.panic.assert_eq(session.notifications.len(), 1usize);
     std.panic.assert(session.notifications[0usize].as_str().contains("src/lib.fl\""));
@@ -448,18 +440,18 @@ test one_snapshot_updates_all_and_only_changed_open_diagnostics {
 
 test navigable_items_survive_an_unrelated_editor_diagnostic {
     var session = Session {
-        protocol: String<>.from_str("lsp"),
-        sysroot: String<>.new(),
-        cache_dir: String<>.new(),
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
     }
     var opts = requests.SessionOptions.default_options();
     opts.format = .json;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
     let root = project.absolute("compiler-neo/driver/fixtures/wave6_query").unwrap();
     let caller = std.path.join_paths(root.as_str(), "src/lib.fl");
     let callee = std.path.join_paths(root.as_str(), "src/api.fl");
     let path = uri(caller.as_str());
-    var json = String<>.from_str("{\"textDocument\":{\"uri\":");
+    var json = String.from_str("{\"textDocument\":{\"uri\":");
     json_quote(json.ref, path.as_str());
     json.push_str("},\"position\":{\"line\":5,\"character\":6}}");
     let packet = Json.parse(json.as_str()).unwrap();

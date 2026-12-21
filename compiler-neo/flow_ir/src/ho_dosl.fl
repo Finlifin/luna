@@ -1,0 +1,257 @@
+{-
+    `luna_flow_ir.ho_dosl` — HO-DOSL `FnVerificationSummary` 与参数契约驱动的细粒度线性状态链拆分。
+
+    核心不变量（对齐 Proposal 0012 与 Design Spec 02 §4.2）：
+    - 严格遵守 default-deny：仅对前端证明 `separated` / `noalias` 的可变根分配互异的
+      `StateChainKind.mem_disjoint(k)`；未知或可能别名的可变根保守合入共享兜底槽；
+    - 被证为 `ReadOnly` 或 `.constant` 的访问点返回 `null`（零写状态链，纯化允许自由重排与 CSE）；
+    - `volatile_mmio`、`system_io`、`effect_token(eff_id)` 与 `unwind_drop_state` 严格彼此隔离，
+      压缩下游 OOPSLA '26 `Statewalk DP` 的 `statewalk width`。
+-}
+use builtin.math.bit_and;
+use graph.FlowGraph;
+use ids.StateChainId;
+use luna_base.PurityTier;
+use luna_fcu.{FnVerificationSummary, VerifyFlags}
+use luna_iir.{IirParam, IirUnit}
+use ops.{StateChainKind, purity_from_u3}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub const MAX_DISJOINT_MEM_CHAINS: u32 = 16u32;
+
+pub enum MemRootAccess {
+    pure_readonly,
+    disjoint_chain(StateChainId),
+    shared_mutable(StateChainId),
+    volatile_chain(StateChainId),
+}
+
+derive Clone, Copy, Eq, Debug for MemRootAccess;
+
+unsafe impl Send for MemRootAccess {}
+
+unsafe impl Sync for MemRootAccess {}
+
+pub struct ParamMemPartition {
+    pub param_index: u32,
+    pub access: MemRootAccess,
+}
+
+derive Clone, Copy, Eq, Debug for ParamMemPartition;
+
+unsafe impl Send for ParamMemPartition {}
+
+unsafe impl Sync for ParamMemPartition {}
+
+pub struct StatePartitionPlan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub fn_purity: PurityTier,
+    pub is_conservative: bool,
+    pub io_chain: StateChainId,
+    pub shared_mem_chain: ?StateChainId,
+    pub volatile_chain: ?StateChainId,
+    pub unwind_chain: ?StateChainId,
+    pub effect_chain: ?StateChainId,
+    pub disjoint_count: u32,
+    pub param_partitions: Vec<ParamMemPartition, .A = A, .allocator = allocator>,
+}
+
+impl StatePartitionPlan<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn params_view(*self) -> MemoryView = self.param_partitions.buffer();
+
+    pub fn access_for_param(*self, param_index: u32) -> ?MemRootAccess {
+        for i in 0usize..self.param_partitions.len() {
+            let entry = self.param_partitions[i].*;
+            return entry.access while entry.param_index == param_index;
+        }
+        null
+    }
+
+    -- 两个参数索引在静态期是否已被 HO-DOSL 证明为分离状态链（或至少其一为纯只读）
+    pub fn are_params_separated(*self, a: u32, b: u32) -> bool {
+        return false while a == b;
+        let acc_a? = self.access_for_param(a) else { return false; }
+        let acc_b? = self.access_for_param(b) else { return false; }
+        (acc_a, acc_b) match {
+            (.pure_readonly, _) or (_, .pure_readonly) => true,
+            (.disjoint_chain(ca), .disjoint_chain(cb)) => ca.raw_u32() != cb.raw_u32(),
+            (.disjoint_chain(_), .shared_mutable(_)) or (.shared_mutable(_), .disjoint_chain(_)) => true,
+            _ => false,
+        }
+    }
+
+    pub fn fallback_mem_chain(*self) -> StateChainId {
+        self.shared_mem_chain.*.unwrap_or(self.io_chain.*)
+    }
+}
+
+fn purity_from_summary(summary: ?FnVerificationSummary, unit: *IirUnit) -> PurityTier {
+    if summary is s? do {
+        let clamped = if s.purity > 5u8 { 5u8 } else { s.purity }
+        return purity_from_u3(clamped'bitvec[0..3].as(u3));
+    }
+    if unit.behavior.readnone_mem.* {
+        return .p5;
+    }
+    if unit.behavior.readonly_mem.* {
+        return .p3;
+    }
+    .p1
+}
+
+-- 检查 summary.param_contracts 中是否编码了显式 separated 标志（位 0 = separated，位 1 = readonly）
+fn contract_word_for_param(
+    summary: ?FnVerificationSummary,
+    summary_extra: Slice<u32>,
+    param_idx: usize,
+) -> u32 {
+    let s? = summary else { return 0u32; }
+    let words? = s.words(summary_extra, 2usize) else { return 0u32; }
+    words.get(param_idx).unwrap_or(0u32)
+}
+
+pub fn try_build_state_partition(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    unit: *IirUnit,
+    summary: ?FnVerificationSummary,
+    summary_extra: Slice<u32>,
+) -> !AllocErr StatePartitionPlan<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, unit, A.as(Allocator).alloc_state_view(alloc))
+            and read(summary_extra, .heap)
+            and write(.heap)
+            and kill(graph.state_view(), .heap)
+            and system(),
+{
+    let fn_purity = purity_from_summary(summary, unit);
+    let flags = if summary is s? do { s.flags } else { VerifyFlags.EMPTY }
+    let is_conservative = flags.conservative_fallback;
+    let io_chain = StateChainId.root_io;
+
+    var parts = Vec<ParamMemPartition, .A = A, .allocator = alloc>.try_with_capacity(unit.params.len())!;
+    var next_disjoint: u32 = 0u32;
+    var shared_mem: ?StateChainId = null;
+
+    let need_shared = not unit.behavior.readnone_mem.*;
+    if need_shared {
+        let sid = graph.try_push_state_chain(StateChainKind.mem_disjoint(0u32))!;
+        shared_mem = sid;
+        next_disjoint = 1u32;
+    }
+
+    for i in 0usize..unit.params.len() {
+        let param = unit.params[i].*;
+        let cword = contract_word_for_param(summary, summary_extra, i);
+        let contract_sep = bit_and(cword, 1u32) != 0u32;
+        let contract_ro = bit_and(cword, 2u32) != 0u32;
+        let is_separated = (param.ptr_attrs.noalias or contract_sep) and not is_conservative;
+        let fn_no_writes = unit.behavior.readonly_mem.* or unit.behavior.readnone_mem.*;
+        let is_readonly = param.ptr_attrs.readonly or contract_ro;
+
+        -- Soundness (default-deny): 仅当整函数只读/无内存写，或参数同时具备 readonly + separated/noalias 证明时
+        -- 才允许升格为 pure_readonly（脱离可变状态链）；无分离证明的 readonly 参数可能与可变参数别名，保守归入 shared_mutable！
+        let access = if fn_no_writes or (is_readonly and is_separated) {
+            MemRootAccess.pure_readonly
+        } else if is_separated and next_disjoint < MAX_DISJOINT_MEM_CHAINS {
+            let sid = graph.try_push_state_chain(StateChainKind.mem_disjoint(next_disjoint))!;
+            next_disjoint += 1u32;
+            MemRootAccess.disjoint_chain(sid)
+        } else {
+            let sid = if shared_mem is s? do {
+                s
+            } else {
+                let created = graph.try_push_state_chain(StateChainKind.mem_disjoint(0u32))!;
+                shared_mem = created;
+                if next_disjoint == 0u32 {
+                    next_disjoint = 1u32;
+                }
+                created
+            }
+            MemRootAccess.shared_mutable(sid)
+        }
+        parts.try_push(ParamMemPartition { param_index: i.as(u32), access: access })!;
+    }
+
+    let unwind_chain = if flags.has_drop_across_unwind or unit.needs_drop_frame() {
+        graph.try_push_state_chain(StateChainKind.unwind_drop_state)!
+    } else {
+        null
+    }
+
+    let effect_chain = if flags.has_non_direct_effect or unit.behavior.has_capturing_effect.* {
+        graph.try_push_state_chain(StateChainKind.effect_token(0u32))!
+    } else {
+        null
+    }
+
+    StatePartitionPlan<.A = A, .allocator = alloc> {
+        fn_purity: fn_purity,
+        is_conservative: is_conservative,
+        io_chain: io_chain,
+        shared_mem_chain: shared_mem,
+        volatile_chain: null,
+        unwind_chain: unwind_chain,
+        effect_chain: effect_chain,
+        disjoint_count: next_disjoint,
+        param_partitions: parts,
+    }
+}
+
+pub fn build_state_partition(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    unit: *IirUnit,
+    summary: ?FnVerificationSummary,
+    summary_extra: Slice<u32>,
+) -> !DecideAllocErr(alloc) StatePartitionPlan<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, unit, A.as(Allocator).alloc_state_view(alloc))
+            and read(summary_extra, .heap)
+            and write(.heap)
+            and kill(graph.state_view(), .heap)
+            and system(),
+{
+    deliver_alloc<alloc>(try_build_state_partition(graph, unit, summary, summary_extra))
+}
+
+-- 懒惰分配 volatile_mmio 独占状态链（仅当函数体内实际触碰 volatile 指针时创建）
+pub fn ensure_volatile_chain(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    plan: *StatePartitionPlan<.A = A, .allocator = alloc>,
+) -> !AllocErr StateChainId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, plan, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(graph.state_view(), .heap)
+            and system(),
+{
+    if plan.volatile_chain.* is v? do {
+        return v;
+    }
+    let sid = graph.try_push_state_chain(StateChainKind.volatile_mmio)!;
+    plan.volatile_chain.* = sid;
+    sid
+}

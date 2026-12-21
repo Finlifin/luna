@@ -1,0 +1,132 @@
+use csv_kit.CsvWriter;
+use luna_base.{PackageId, StringPool, emit_diag}
+use luna_hir.{FileHir, lower_file_to_hir}
+use luna_lex.tokenize_file;
+use luna_resolve.resolve_file;
+use luna_syntax.{AstTree, parse_file}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+-- An index can be useful even when external imports are unavailable.
+-- Track all diagnostics for each stage alongside its partial results.
+struct Diagnostics {
+    lex: usize,
+    parse: usize,
+    resolve: usize,
+    lower: usize,
+}
+
+fn lower(ast: *AstTree<map, file>, strings: *StringPool, diags: *Diagnostics) -> ?FileHir where quote map: *SourceMap, quote file: FileId {
+    let pkg = PackageId.new(0u16)?;
+    let root = strings.intern("root")! {
+        _ => return null,
+    }
+    let resolved = resolve_file(ast, strings, pkg, root)# {
+        emit_diag(_) => {
+            diags.resolve.* += 1usize;
+        },
+    }
+    var scope = resolved! {
+        _ => return null,
+    }
+    let module = scope.tree.module_for_file(file)?;
+    lower_file_to_hir(ast, scope.ref, strings, pkg, module)# {
+        emit_diag(_) => {
+            diags.lower.* += 1usize;
+        },
+    }
+}
+
+fn analyze(path: str, strings: *StringPool, diags: *Diagnostics) -> ?FileHir {
+    var map = SourceMap.new();
+    let file = map.load(path)! {
+        _ => return null,
+    }
+    let scanned = tokenize_file<map.ref, file>(strings)# {
+        emit_diag(_) => {
+            diags.lex.* += 1usize;
+        },
+    }
+    var tokens = scanned! {
+        _ => return null,
+    }
+    var tree = parse_file(tokens.ref, strings)# {
+        emit_diag(_) => {
+            diags.parse.* += 1usize;
+        },
+    }
+    lower(tree.ref, strings, diags)
+}
+
+fn write_index(hir: *FileHir, d: Diagnostics, path: str, strings: *StringPool, symbols: *String, files: *String) -> bool {
+    var writer = CsvWriter.new();
+    let owners = hir.owners_slice();
+    for i in 0usize..hir.owner_count() {
+        let owner = owners[i].*;
+        let span? = hir.diag_span(owner.node) else { return false; }
+        let name = strings.get(owner.name).unwrap_or("");
+        writer.write_field(path, symbols)! {
+            _ => return false,
+        }
+        writer.write_field(name, symbols)! {
+            _ => return false,
+        }
+        writer.write_field(std.fmt.format("{format: .debug}", owner.item_tag).as_str(), symbols)! {
+            _ => return false,
+        }
+        writer.write_field(std.fmt.format("{format: .debug}", owner.visibility).as_str(), symbols)! {
+            _ => return false,
+        }
+        writer.write_field(std.fmt.format("{}", span.start).as_str(), symbols)! {
+            _ => return false,
+        }
+        writer.write_field(std.fmt.format("{}", span.len).as_str(), symbols)! {
+            _ => return false,
+        }
+        writer.end_record(symbols)! {
+            _ => return false,
+        }
+    }
+    writer.write_field(path, files)! {
+        _ => return false,
+    }
+    files.push_str(std.fmt.format(",{},{},{},{},{},{}\n", hir.owner_count(), hir.node_count(), d.lex, d.parse, d.resolve, d.lower).as_str());
+    true
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 1i32,
+    }
+    return 2i32 while args.len() != 3usize;
+    let manifest = std.fs.read_to_string(args[1].as_str())! {
+        _ => return 3i32,
+    }
+    var strings = StringPool.new();
+    var symbols = String.from_str("file,name,kind,visibility,offset,length\n");
+    var files = String.from_str("file,owners,nodes,lex,parse,resolve,lower\n");
+    for path in manifest.as_str().lines() {
+        continue while path.len() == 0usize;
+        var d = Diagnostics { lex: 0usize, parse: 0usize, resolve: 0usize, lower: 0usize }
+        let hir? = analyze(path, strings.ref, d.ref) else {
+            eprintln("cannot analyze {}", path)! {
+                _ => return 4i32,
+            }
+            return 4i32;
+        }
+        if not write_index(hir.ref, d, path, strings.ref, symbols.ref, files.ref) {
+            eprintln("cannot index {}", path)! {
+                _ => return 4i32,
+            }
+            return 4i32;
+        }
+    }
+    let prefix = args[2].as_str();
+    std.fs.write_str(std.fmt.format("{}-symbols.csv", prefix).as_str(), symbols.as_str())! {
+        _ => return 5i32,
+    }
+    std.fs.write_str(std.fmt.format("{}-files.csv", prefix).as_str(), files.as_str())! {
+        _ => return 5i32,
+    }
+    0i32
+}

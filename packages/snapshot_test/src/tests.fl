@@ -7,22 +7,22 @@ fn fail() -> NoReturn = std.process.abort();
 
 test normalized_snapshot {
     let rules = Rules.new(.newlines = true, .trim_trailing = true, .path_separators = true);
-    let same = Snapshot<>.compare("C:\\dir\\a\r\n水  \r", "C:/dir/a\n水\n", .rules = rules)! {
+    let same = Snapshot.compare("C:\\dir\\a\r\n水  \r", "C:/dir/a\n水\n", .rules = rules)! {
         _ => fail(),
     }
     std.panic.assert(same.matches_snapshot() and same.unified().is_empty());
-    let changed = Snapshot<>.compare("x\ny\n", "x\nz\n")! {
+    let changed = Snapshot.compare("x\ny\n", "x\nz\n")! {
         _ => fail(),
     }
     std.panic.assert(not changed.matches_snapshot());
     let patch = changed.unified();
     std.panic.assert(patch.as_str().contains("--- expected\n+++ actual\n") and patch.as_str().contains("-y\n+z\n"));
     std.panic.assert(changed.edit(0usize).contains(EditOp.equal(0usize, 0usize)));
-    std.panic.assert(Snapshot<>.compare("a\nb", "", .max_lines = 1usize) matches error SnapshotErr.TooManyLines);
+    std.panic.assert(Snapshot.compare("a\nb", "", .max_lines = 1usize) matches error SnapshotErr.TooManyLines);
 }
 
 test exact_final_newline {
-    let diff = Snapshot<>.compare("x", "x\n")! {
+    let diff = Snapshot.compare("x", "x\n")! {
         _ => fail(),
     }
     std.panic.assert(not diff.matches_snapshot() and diff.edit_count() == 2usize);
@@ -31,9 +31,9 @@ test exact_final_newline {
     std.panic.assert(diff.unified().as_str().contains("No newline"));
 }
 
-fn fixture(name: str, implicit __file__: str) -> String<> {
+fn fixture(name: str, implicit __file__: str) -> String {
     let (src, file)? = __file__.rsplit_once("/") else { fail() }
-    var path = String<>.from_str(src)! {
+    var path = String.from_str(src)! {
         _ => fail(),
     }
     path.push_str("/../fixtures/")! {
@@ -48,10 +48,10 @@ fn fixture(name: str, implicit __file__: str) -> String<> {
 test directory_changes {
     let before = fixture("before");
     let after = fixture("after");
-    let a = Fixtures<>.load(before.as_str())! {
+    let a = Fixtures.load(before.as_str())! {
         _ => fail(),
     }
-    let b = Fixtures<>.load(after.as_str())! {
+    let b = Fixtures.load(after.as_str())! {
         _ => fail(),
     }
     std.panic.assert(a.len() == 3usize and b.len() == 3usize);
@@ -65,29 +65,29 @@ test directory_changes {
     }
     std.panic.assert(single.unified().as_str().contains("-水\n+雪\n"));
     std.panic.assert(b.compare("absent.snap", "x") matches error SnapshotErr.MissingFixture);
-    std.panic.assert(Fixtures<>.load(before.as_str(), .max_files = 1usize) matches error SnapshotErr.TooManyFiles);
+    std.panic.assert(Fixtures.load(before.as_str(), .max_files = 1usize) matches error SnapshotErr.TooManyFiles);
     let file = fixture("after/new.snap");
-    let equal = Snapshot<>.from_file(file.as_str(), "added\n")! {
+    let equal = Snapshot.from_file(file.as_str(), "added\n")! {
         _ => fail(),
     }
     std.panic.assert(equal.matches_snapshot());
 }
 
 test terminal_line_relocation_and_limits {
-    let moved = Snapshot<>.compare("a", "a\nb")! {
+    let moved = Snapshot.compare("a", "a\nb")! {
         _ => fail(),
     }
     std.panic.assert(moved.edit_count() == 3usize);
     std.panic.assert(moved.edit(0usize).contains(EditOp.delete(0usize)) and moved.edit(1usize).contains(EditOp.insert(0usize)));
     std.panic.assert(moved.edit(2usize).contains(EditOp.insert(1usize)));
-    let empty = Snapshot<>.compare("", "", .max_lines = 0usize)! {
+    let empty = Snapshot.compare("", "", .max_lines = 0usize)! {
         _ => fail(),
     }
     std.panic.assert(empty.matches_snapshot() and empty.edit_count() == 0usize);
-    std.panic.assert(Snapshot<>.from_file("\x{0}", "input") matches error SnapshotErr.InvalidPath);
-    std.panic.assert(Fixtures<>.load("") matches error SnapshotErr.InvalidPath);
+    std.panic.assert(Snapshot.from_file("\x{0}", "input") matches error SnapshotErr.InvalidPath);
+    std.panic.assert(Fixtures.load("") matches error SnapshotErr.InvalidPath);
     let missing = fixture("not-there");
-    std.panic.assert(Fixtures<>.load(missing.as_str()) matches error std.io.IoErr.Os(_));
+    std.panic.assert(Fixtures.load(missing.as_str()) matches error std.io.IoErr.Os(_));
 }
 
 use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
@@ -131,7 +131,7 @@ test custom_fixture_storage {
 
 test apply_normalized_patch {
     let rules = Rules.new(.newlines = true);
-    let result = Snapshot<>.compare("a\r\nb", "a", .rules = rules)! {
+    let result = Snapshot.compare("a\r\nb", "a", .rules = rules)! {
         _ => fail(),
     }
     let patch = result.unified(.context = 1usize);

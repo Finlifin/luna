@@ -1,7 +1,7 @@
 # Issue 0310: `type_carries_continuation` Performs Only Shallow `Bound` Substitution (and Misses `Array`), Dropping `ptr %ctx` on Generic Continuation Wrappers — `SIGILL` Crash at `-O0` and `-O2`
 
 - **Severity**: Sev-0 (Functions taking nested/compound generic types containing `builtin.Continuation` omit hidden `ptr %ctx`, silently losing caller's enclosing effect handlers and crashing with `SIGILL (132)` at both `-O0` and `-O2` upon resuming the continuation)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `a68d3be2`. Originally: Open on `luna-s1-upstream1` (`dev@6db02240`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/unit.rs:3516-3572` (`type_carries_continuation`: `subst` at lines 3542-3547 only replaces top-level `TermData::Bound { index, .. }` and leaves nested `Bound` inside `Nominal`, `Optional`, `Tuple`, `Record`, `ErrorResult` unsubstituted; `TermData::Array` is also completely unhandled)
 

@@ -1,7 +1,7 @@
 # Issue 0119: Float Range Patterns Lower to Wildcard (Unconditionally Matching All Floats & NaN), Suppress NaN Exhaustiveness, and `not` Patterns Emit `PaPattern::Wild` Causing Exhaustiveness Bypass & O0/O2 UB
 
 - **Severity**: Sev-0 (Silent Runtime Miscompilation + Exhaustiveness Soundness Failure + O0-vs-O2 UB Divergence)
-- **Status**: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:1796-2023` (`OwnedPatternKind::Range` — omits `f16`/`f32`/`f64`, parses only integer/char bounds, and silently lowers any unparsed range to `elab.body.pat_wild(span)`!)
   - `compiler/fcu_elab/src/patterns.rs:2058-2095` (`OwnedPatternKind::Not` — emits `PaPattern::Wild` for exhaustiveness checking, treating `not p` as unconditionally exhaustive!)

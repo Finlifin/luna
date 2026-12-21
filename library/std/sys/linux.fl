@@ -82,7 +82,7 @@ pub fn close_handle(handle: i64) -> !IoErr void {
         if handle < 0 {
             return;
         }
-        let _ = check(raw_linux.close(handle.as(i32)))!;
+        let _ = check(unsafe { raw_linux.close(handle.as(i32)) })!;
     } else {
         posix_unix.close_handle(handle)
     }

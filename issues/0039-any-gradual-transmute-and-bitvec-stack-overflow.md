@@ -1,5 +1,6 @@
 # Issue 0039: `Any` Gradual Parameter/Return Acts as Safe Universal `transmute<A, B>` and `'bitvec` Causes Safe Stack Buffer Overflow (SIGSEGV)
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
 - **Severity**: Critical (Safe Arbitrary Pointer Forgery, Universal Type Transmutation, `Drop` Skipping & Safe Stack Buffer Overflow)
 - **Category**: Type Soundness / Gradual Typing (`Any`) / BitVec View Validation
 - **Baseline Binary**: `/home/fin/luna/tmp/formals/row-layout-consistency/temp/luna`
