@@ -240,6 +240,13 @@ impl Draft {
                 d.behavior.flags.is_spec = true;
                 d.behavior.purity = d.behavior.purity.max(3u8);
             }
+        } else if fc.summary(id) is found! do {
+            if found is s? do {
+                if s.flags.is_spec {
+                    d.behavior.flags.is_spec = true;
+                    d.behavior.purity = d.behavior.purity.max(3u8);
+                }
+            }
         }
         var contract = fc.contract_words(id)! {
             _ => return error VerifyErr.CfgMalformed,
@@ -444,9 +451,12 @@ struct Oracle {
 -- group; interface bodies run after the private publication barrier,
 -- and mounted `.flimg` images are already sealed before verification.
 fn published_scope(fc: *Fcu, caller: DeclId, callee: DeclId) -> !VerifyErr bool {
-    let a = fc.decls.metadata(caller).ok_or(VerifyErr.CfgMalformed)!;
+    let a = fc.metadata(caller)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
     let b? = fc.decls.metadata(callee) else { return true; }
     return true while boundary(fc, caller);
+    return false while fc.decls.metadata(caller).is_none();
     if fc.decls.source(caller) is owner? do {
         if fc.decls.source(callee) is target? do {
             return owner.pkg == target.pkg;

@@ -78,7 +78,10 @@ impl:values Lower {
         if a.kind == .global_singleton {
             let storage = luna_base.DeclId.new(a.payload_a).ok_or(IirVerifyErr.MalformedTypeRef)!;
 
-            if self.fc.*.decls.signature(storage) == f.ty {
+            let saved: ?luna_pool.TypeId = self.fc.*.signature(storage)! {
+                _ => null,
+            }
+            if saved == f.ty {
                 let ptr = self.fc.*.pool.alloc_term(RawTermTag.pointer, f.ty.term().raw_u32());
                 var address = f;
                 address.ty =

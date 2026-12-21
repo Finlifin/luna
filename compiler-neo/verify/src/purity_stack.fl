@@ -372,6 +372,10 @@ fn certify(
 
     if fc.decls.source(body.owner.*) is src? do {
         flags.is_spec = src.owner.modifiers.is_spec;
+    } else if fc.summary(body.owner.*) is found! do {
+        if found is s? do {
+            flags.is_spec = s.flags.is_spec;
+        }
     }
 
     if nonreturning(fc, sig.effects.*) {

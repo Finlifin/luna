@@ -206,6 +206,9 @@ impl DeclColumns {
                 let index = base + item.index();
                 if owner.item_tag == .impl_def {
                     self.meta[index].inherent_member.* = true;
+                    if owners[item.index()].visibility.* == Visibility.public {
+                        self.meta[index].public_member.* = true;
+                    }
                 } else {
                     var source = self.sources.get(index).unwrap().unwrap();
                     source.trait_impl = DeclId.new(start + i.as(u32)).unwrap();

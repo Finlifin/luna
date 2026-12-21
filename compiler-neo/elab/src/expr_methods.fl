@@ -728,7 +728,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         _ => return error ElabErr.InvalidDeclaration,
                     }
 
-                    continue while not row.exported;
+                    continue while not row.exported and not row.public_member;
                 }
                 let result =
                     luna_resolution
@@ -804,7 +804,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             let row = fc.metadata(id)! {
                                 _ => return error ElabErr.InvalidDeclaration,
                             }
-                            continue while not row.exported;
+                            continue while not row.exported and not row.public_member;
                         }
 
                         let words = fc.pool.extra_slice(entry.subject);

@@ -42,28 +42,37 @@ const STATIC_STORAGE: u32 = 4096u32;
 const MUTABLE_STATIC: u32 = 8192u32;
 const UNINIT_STATIC: u32 = 16384u32;
 
+-- Bit fifteen persists public visibility for associated members (`impl`
+-- methods/consts) that stay out of `export_swiss_table` (`exported == false`).
+const PUBLIC_MEMBER: u32 = 32768u32;
+
 fn check_roles(attributes: u32, flags: u32, fields: u32) -> !FlimgErr void {
-    return error FlimgErr.InvalidRecord while attributes >= 2u32 * UNINIT_STATIC;
-    if attributes >= STATIC_STORAGE {
-        let has_static = attributes % MUTABLE_STATIC >= STATIC_STORAGE;
-        let other = attributes % STATIC_STORAGE;
+    return error FlimgErr.InvalidRecord while attributes >= 2u32 * PUBLIC_MEMBER;
+    let is_public_member = attributes >= PUBLIC_MEMBER;
+    let base = attributes % PUBLIC_MEMBER;
+    if is_public_member {
+        return error FlimgErr.InvalidRecord while base >= MODULE or flags % 2u32 == 1u32;
+    }
+    if base >= STATIC_STORAGE {
+        let has_static = base % MUTABLE_STATIC >= STATIC_STORAGE;
+        let other = base % STATIC_STORAGE;
         return error FlimgErr.InvalidRecord while not has_static
             or (other != 0u32 and other != PACKAGE_SOURCE)
             or flags % 64u32 > 1u32
             or fields != 0u32;
-    } else if attributes >= MODULE {
+    } else if base >= MODULE {
         -- A module may carry package provenance, but never a storage
         -- role, an operation ABI or any runtime fields.
-        let other = attributes % MODULE;
+        let other = base % MODULE;
         return error FlimgErr.InvalidRecord while (other != 0u32 and other != PACKAGE_SOURCE)
             or flags > 1u32
             or fields != 0u32;
-    } else if attributes >= INTRINSIC_ENUM {
-        return error FlimgErr.InvalidRecord while (attributes % PACKAGE_SOURCE != role(.enumeration)
-            and attributes % PACKAGE_SOURCE != ENCODED_ENUM)
-            or attributes % INTRINSIC_ENUM >= C_VARIADIC;
+    } else if base >= INTRINSIC_ENUM {
+        return error FlimgErr.InvalidRecord while (base % PACKAGE_SOURCE != role(.enumeration)
+            and base % PACKAGE_SOURCE != ENCODED_ENUM)
+            or base % INTRINSIC_ENUM >= C_VARIADIC;
     } else {
-        return error FlimgErr.InvalidRecord while attributes >= C_VARIADIC and flags < 64u32;
+        return error FlimgErr.InvalidRecord while base >= C_VARIADIC and flags < 64u32;
     }
 }
 
@@ -233,6 +242,10 @@ fn declarations(
             }
         } else {
             return error FlimgErr.InvalidRecord while row.is_mutable_static or row.is_uninit_static;
+        }
+        if row.public_member {
+            return error FlimgErr.InvalidRecord while row.exported or row.is_module or row.is_static;
+            kind += PUBLIC_MEMBER;
         }
         check_roles(kind, flags, row.fields.len)!;
         out.word(kind);
@@ -470,12 +483,15 @@ impl:decl_access MappedFlimg {
             _ => return error FlimgErr.InvalidRecord,
         }
 
-        let attrs = col(v, 4usize);
+        let raw_attrs = col(v, 4usize);
+        let public_member = raw_attrs >= PUBLIC_MEMBER;
+        let attrs = raw_attrs % PUBLIC_MEMBER;
         DeclMeta {
             name: pool.mapped_symbol(self.lane.*, col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             module: col(v, 1usize),
             exported: flags % 2u32 == 1u32,
             transparent: flags % 4u32 >= 2u32,
+            public_member: public_member,
             abi: abi,
             c_variadic: attrs % INTRINSIC_ENUM >= C_VARIADIC,
             intrinsic_enum: attrs % MODULE >= INTRINSIC_ENUM,
@@ -707,12 +723,15 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
 
 test module_predicate_preserves_v4_reserved_bit_checks {
     check_roles(PACKAGE_SOURCE, 1u32, 0u32).unwrap();
+    check_roles(PUBLIC_MEMBER + PACKAGE_SOURCE, 0u32, 0u32).unwrap();
     check_roles(MODULE + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
     check_roles(STATIC_STORAGE + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
     check_roles(STATIC_STORAGE + MUTABLE_STATIC + UNINIT_STATIC, 65u32, 0u32).unwrap();
     let invalid =
         [
-            UNINIT_STATIC * 2u32,
+            PUBLIC_MEMBER * 2u32,
+            PUBLIC_MEMBER + MODULE,
+            PUBLIC_MEMBER + STATIC_STORAGE,
             MUTABLE_STATIC,
             UNINIT_STATIC,
             MUTABLE_STATIC + UNINIT_STATIC,
@@ -727,6 +746,7 @@ test module_predicate_preserves_v4_reserved_bit_checks {
     for i in 0usize..invalid.len() {
         std.panic.assert(check_roles(invalid[i].*, 0u32, 0u32) matches error FlimgErr.InvalidRecord);
     }
+    std.panic.assert(check_roles(PUBLIC_MEMBER, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(MODULE, 0u32, 1u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(MODULE, 64u32, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(STATIC_STORAGE, 0u32, 1u32) matches error FlimgErr.InvalidRecord);

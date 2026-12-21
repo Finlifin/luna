@@ -19,6 +19,7 @@ pub struct DeclMeta {
     pub module: u32,
     pub exported: bool,
     pub transparent: bool,
+    pub public_member: bool = false,
 
     -- The containing module index is shared by all its members.
     -- Only the declaration introducing a namespace has this identity.
@@ -461,8 +462,11 @@ impl DenseDeclTable {
         let guard = self.storage.read();
         let slot = do {
             let cols = unsafe { guard.as_ptr() }
-            let index = cols.local_index(id)?;
-            cols.body_indices.get(index).unwrap()?
+            if cols.local_index(id) is index? do {
+                cols.body_indices.get(index).unwrap()?
+            } else {
+                cols.upstream_body_slot(id)?
+            }
         }
         BodyRead { guard: guard, slot: slot.as(usize) }
     }

@@ -1997,10 +1997,18 @@ fn analyze(
     let requirement = conformance.requirement(fc, id)!;
     sig.missing.clear();
 
+    let is_interface = if fc.decls.metadata(id).is_some() {
+        boundary(fc, id)
+    } else if fc.summary(id) is found! do {
+        if found is s? do { s.contract_boundary != 0u8 } else { true }
+    } else {
+        true
+    }
+
     var resources = ResourceGraph {
         obligations: bounds,
         explicit: not body.contracts.outcomes_exprs.*.is_empty(),
-        interface: boundary(fc, id),
+        interface: is_interface,
         explicit_return: sig.declares_reach.*,
         pure_call: sig.pure_call.*,
         requirement: requirement,

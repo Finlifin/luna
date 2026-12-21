@@ -18,6 +18,83 @@ struct Bindings {
     pipeline: pipeline_session.Plan = pipeline_session.Plan {},
 }
 
+struct MemoryBodyWire {
+    words: Vec<u32>,
+    pos: usize = 0usize,
+}
+
+impl luna_body_ir.BodyWordSink for MemoryBodyWire {
+    assoc Err: Type = DriverErr;
+
+    fn put(*self, word: u32) -> !DriverErr void {
+        self.words.push(word);
+    }
+
+    fn put_term(*self, term: luna_pool.TermId) -> !DriverErr void {
+        self.words.push(term.raw_u32());
+    }
+
+    fn put_env(*self, env: luna_pool.RuntimeEnvId) -> !DriverErr void {
+        self.words.push(env.raw_u32());
+    }
+
+    fn put_decl(*self, decl: DeclId) -> !DriverErr void {
+        self.words.push(decl.raw_u32());
+    }
+
+    fn put_symbol(*self, symbol: luna_base.SymId) -> !DriverErr void {
+        self.words.push(symbol.raw_u32());
+    }
+}
+
+impl luna_body_ir.BodyWordSource for MemoryBodyWire {
+    assoc Err: Type = DriverErr;
+
+    fn get(*self) -> !DriverErr u32 {
+        let idx = self.pos.*;
+        let w = self.words.get(idx).ok_or(DriverErr.CacheCorrupted)!;
+        self.pos.* = idx + 1usize;
+        w
+    }
+
+    fn resolve_term(*self, raw: u32) -> !DriverErr luna_pool.TermId {
+        luna_pool.TermId.from_raw(raw).ok_or(DriverErr.CacheCorrupted)
+    }
+
+    fn resolve_env(*self, raw: u32) -> !DriverErr luna_pool.RuntimeEnvId {
+        luna_pool.RuntimeEnvId.new(raw).ok_or(DriverErr.CacheCorrupted)
+    }
+
+    fn resolve_decl(*self, raw: u32) -> !DriverErr DeclId {
+        DeclId.new(raw).ok_or(DriverErr.CacheCorrupted)
+    }
+
+    fn resolve_symbol(*self, raw: u32) -> !DriverErr luna_base.SymId {
+        luna_base.SymId.new(raw).ok_or(DriverErr.CacheCorrupted)
+    }
+}
+
+fn clone_body_owned(body: *luna_body_ir.BodyIr) -> !DriverErr luna_body_ir.BodyIr {
+    var wire = MemoryBodyWire { words: Vec<u32>.with_capacity(128usize) }
+    body.write_words(wire.ref)! {
+        _ => return error DriverErr.CacheCorrupted,
+    }
+    luna_body_ir.BodyIr.read_words(wire.ref)! {
+        _ => return error DriverErr.CacheCorrupted,
+    }
+}
+
+-- Load a demand-decoded body and release the declaration read guard before
+-- entering lowering/discovery, preventing RwLock self-deadlock and Vec
+-- reallocation hazards when subsequent callees trigger lazy `.flimg` loads.
+fn load_owned_body(fc: *Fcu, id: DeclId) -> !DriverErr luna_body_ir.BodyIr {
+    let loaded = fc.body_or_load(id)! {
+        _ => return error DriverErr.CacheCorrupted,
+    }
+    let guard? = loaded else { return error DriverErr.CompilationFailed; }
+    clone_body_owned(guard.view())
+}
+
 fn failure(
     fc: *Fcu,
     id: DeclId,
@@ -56,6 +133,23 @@ fn failure(
         d.try_add_note("code generation stopped before emitting this instance").unwrap();
         d.try_add_help(help).unwrap();
         fc.report(d);
+    } else {
+        var message = std.fmt.format("{} failed", stage);
+        fc.metadata(id) match {
+            row! => {
+                let name = fc.strings.get(row.name).unwrap_or("");
+                if not name.is_empty() {
+                    std.fmt.format_into(message.ref, " for `{}`", name);
+                }
+            },
+            error _ => {},
+        }
+        std.fmt.format_into(message.ref, " ({})", reason);
+        let span = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
+        var d = CompilerDiag.new(code, .error_sev, span, message.as_str());
+        d.try_add_note("code generation stopped before emitting this instance").unwrap();
+        d.try_add_help(help).unwrap();
+        fc.report(d);
     }
     DriverErr.CompilationFailed
 }
@@ -89,8 +183,15 @@ fn expand(
         let sources? = bindings.pipeline.sources else {
             return error failure(fc, id, "specialization", "the declaration source is unavailable");
         }
-        let input = sources.input(id).ok_or(DriverErr.CompilationFailed)!;
         let actuals = queue.arguments(item.key).ok_or(DriverErr.CompilationFailed)!;
+        var recv_ty: ?luna_pool.TermId = null;
+        var recv_iface: ?DeclId = null;
+        if item.key.receiver is r? do {
+            recv_ty = r.subject.core;
+            recv_iface = r.iface;
+        }
+        sources.ensure_hydrated(fc, id, .actuals = actuals, .receiver = recv_ty, .iface = recv_iface)!;
+        let input = sources.input(id).ok_or(DriverErr.CompilationFailed)!;
         var pt = luna_fcu.PerThread<fc>.new(0u8);
         let expanded = luna_elab
             .elaborate_verified_instance(pt.ref, input, id, actuals, .runtime = item.runtime)# {
@@ -132,6 +233,12 @@ fn expand(
         let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
         return lower_verified(queue, item, bindings, body.ref, local.ref);
     }
+    if fc.mounted_image_count() > 0usize {
+        let owned = load_owned_body(fc, id)! {
+            _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
+        }
+        return lower_verified(queue, item, bindings, owned.ref, cert.ref);
+    }
     let guard? = fc.decls.body(id) else {
         return error failure(fc, id, "lowering", "the verified body is unavailable");
     }
@@ -140,7 +247,10 @@ fn expand(
 
 -- Release the declaration read guard before instantiating a new body.
 fn deferred(fc: *Fcu, id: DeclId) -> bool {
-    let guard? = fc.decls.body(id) else { return false; }
+    let loaded = fc.body_or_load(id)! {
+        _ => return false,
+    }
+    let guard? = loaded else { return false; }
     let body = guard.view();
     return true while body.flags.*.has_inline_control or body.flags.*.has_residual_comptime;
 
@@ -159,6 +269,7 @@ fn deferred(fc: *Fcu, id: DeclId) -> bool {
 }
 
 fn needs_sources(fc: *Fcu) -> bool {
+    return true while fc.mounted_image_count() > 0usize;
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
         return true while deferred(fc, id);
@@ -221,9 +332,19 @@ fn lower_verified(
         e => return error failure(fc, id, "function reference discovery", e.description()),
     }
 
-    let source = fc.decls.source(id).ok_or(DriverErr.CompilationFailed)!;
-    unit.owner_pkg = source.pkg;
-    unit.link_attrs.is_test = source.owner.item_tag == .test_def;
+    if fc.decls.source(id) is source? do {
+        unit.owner_pkg = source.pkg;
+        unit.link_attrs.is_test = source.owner.item_tag == .test_def;
+    } else {
+        var owner_pkg = PackageId.new(0u16).unwrap();
+        if bindings.pipeline.sources is srcs? do {
+            if srcs.pkg_for_decl(id) is p? do {
+                owner_pkg = p;
+            }
+        }
+        unit.owner_pkg = owner_pkg;
+        unit.link_attrs.is_test = false;
+    }
     return unit while unit.instance_drops.is_empty();
 
     queue.discover_drops(body, unit.ref)! {
@@ -285,7 +406,7 @@ fn instances(
         continue while not job.standalone.*;
 
         let id = job.target.*;
-        let source = fc.decls.source(id).ok_or(DriverErr.CompilationFailed)!;
+        let source? = fc.decls.source(id) else { continue; }
         if source.pkg == pkg {
             root(queue.ref, id)!;
         }

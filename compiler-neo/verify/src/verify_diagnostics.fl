@@ -160,9 +160,11 @@ impl Context {
 
         -- The signature stores an unnamed unary payload directly. The
         -- memory path still includes the variant's argument position.
-        let unary =
-            self.fc.decls.metadata(decl)?.kind == .enumeration
-                and pool.tag_of(payload) != RawTermTag.record;
+        let is_enum = self.fc.metadata(decl) match {
+            m! => m.kind == .enumeration,
+            error _ => false,
+        }
+        let unary = is_enum and pool.tag_of(payload) != RawTermTag.record;
         (name, payload, unary)
     }
 
@@ -170,7 +172,7 @@ impl Context {
         let local? = self.local(p) else {
             if p.root == .global {
                 if DeclId.new(p.ordinal) is d? do {
-                    if self.fc.decls.metadata(d) is m? do {
+                    if self.fc.metadata(d) is m! do {
                         return String.from_str(self.fc.strings.get(m.name).unwrap_or(".global"));
                     }
                 }

@@ -62,8 +62,17 @@ fn resolve_impl_member(
             return (decl, false) while item.name == required.name;
         }
     }
+    let has_upstream_body = if fc.upstream(member) is img? do {
+        img.body(member.raw_u32() - img.decl_base.*) match {
+            mapped! => mapped.is_some(),
+            error _ => false,
+        }
+    } else {
+        false
+    }
     let has_body =
         fc.decls.body(member).is_some()
+            or has_upstream_body
             or (if fc.decls.source(member) is src? do { src.owner.body.is_some() } else { false });
     return error IirVerifyErr.UnresolvedMetaOrEvidence while not has_body;
     let inherited = discovery.default_body(fc, iface, member)! {

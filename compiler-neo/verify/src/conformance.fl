@@ -56,20 +56,29 @@ fn member_for(fc: *Fcu, implementation: DeclId, iface: DeclId, member: DeclId) -
 -- HIR declaration keys are not dense offsets. Use the parent recorded
 -- during registration, then check its actual associated member table.
 -- Imported and synthetic declarations can lack local source information.
-fn owner_rows(fc: *Fcu, member: DeclId) -> Tuple<usize, usize> {
+fn owner_lane(fc: *Fcu, member: DeclId) -> !VerifyErr Tuple<u8, usize, usize> {
+    if fc.upstream(member) is img? do {
+        let lane = img.lane.*;
+        let count = fc.impl_count(lane)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        return (lane, 0usize, count);
+    }
     if fc.decls.source(member) is source? do {
-        let owner? = source.trait_impl else { return (0usize, 0usize); }
+        let owner? = source.trait_impl else { return (0u8, 0usize, 0usize); }
         if fc.impl_index.unique_row(owner) is row? do {
-            return (row, row + 1usize);
+            return (0u8, row, row + 1usize);
         }
     }
-    (0usize, fc.impl_index.len())
+    (0u8, 0usize, fc.impl_index.len())
 }
 
 pub fn requirement(fc: *Fcu, member: DeclId) -> !VerifyErr ?DeclId {
-    let (start, end) = owner_rows(fc, member);
+    let (lane, start, end) = owner_lane(fc, member)!;
     for i in start..end {
-        let owner = fc.impl_index.entry(i).ok_or(VerifyErr.CfgMalformed)!;
+        let owner = fc.impl_entry(lane, i)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
         continue while owner.inherent or owner.negative;
         let mapped = member_for(fc, owner.impl_decl, owner.trait_decl, member)!;
         let required? = mapped else { continue; }
@@ -81,9 +90,11 @@ pub fn requirement(fc: *Fcu, member: DeclId) -> !VerifyErr ?DeclId {
 -- A Self projection uses the implementation that owns the verified
 -- method. Do not take the default when the override is opaque.
 fn view_member(fc: *Fcu, member: DeclId, view_decl: DeclId) -> !VerifyErr ?DeclId {
-    let (start, end) = owner_rows(fc, member);
+    let (lane, start, end) = owner_lane(fc, member)!;
     for i in start..end {
-        let entry = fc.impl_index.entry(i).ok_or(VerifyErr.CfgMalformed)!;
+        let entry = fc.impl_entry(lane, i)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
         continue while entry.inherent or entry.negative;
         let owner = entry.impl_decl;
         let iface = entry.trait_decl;

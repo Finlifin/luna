@@ -6,15 +6,776 @@
 -}
 use frontend.has_errors;
 use jobs.analyze;
-use luna_base.{CompilerDiag, DeclId, DiagSpan, ModuleId, SymId, diag_codes}
+use luna_base.{CompilerDiag, DeclId, DiagSpan, Digest256, ExtraSlice, ModuleId, SymId, diag_codes}
 use luna_elab.{UnitInput, ingest_file}
-use luna_fcu.{Fcu, mount_cache_entry, publish_cache_entry}
+use luna_fcu.{Fcu, compiler_abi_hash, mount_cache_entry, publish_cache_entry}
 use project.{Project, link_owners, lower_inputs, read_project, resolve_inputs}
 use requests.{DriverCommand, DriverErr, DriverResponse, SemanticRequest, SessionOptions}
 use revisions.Revision;
 use source_map.SourceMap;
 use std.path.join_paths;
 use std.prelude.*;
+
+const UP_PROTO_LINK: u32 = 10u32;
+const UP_PROTO_FILE_RANGE: u32 = 11u32;
+const UP_PROTO_DERIVER_FILE: u32 = 12u32;
+const UP_PROTO_DERIVED_RANGE: u32 = 13u32;
+
+struct UpstreamTier {
+    upstream_count: usize,
+    key: Digest256,
+}
+
+derive Clone, Copy, Eq for UpstreamTier;
+
+enum MountAttempt {
+    miss,
+    compiled(?DeclId),
+}
+
+fn select_upstream_tier(project: *Project) -> ?UpstreamTier {
+    let total = project.packages.len();
+    return null while total <= 1usize;
+
+    let primary_idx = project.primary.*.index();
+    let sysroot_count = project.sysroot_count.*;
+    let single_primary_root =
+        project.roots.is_empty()
+            or (project.roots.len() == 1usize and project.roots.get(0usize) == project.primary.*);
+
+    if primary_idx == total - 1usize and single_primary_root {
+        let up_count = total - 1usize;
+        let key = if up_count == sysroot_count { project.sysroot_key.* } else { project.upstream_key.* }
+        return UpstreamTier { upstream_count: up_count, key: key }
+    }
+
+    if sysroot_count > 0usize and primary_idx >= sysroot_count {
+        for i in 0usize..project.roots.len() {
+            return null while project.roots.get(i).unwrap().index() < sysroot_count;
+        }
+        return UpstreamTier { upstream_count: sysroot_count, key: project.sysroot_key.* }
+    }
+    null
+}
+
+fn upstream_hex(key: Digest256) -> String {
+    var bytes = key.bytes;
+    crypto_hash.to_hex(bytes.as_slice())
+}
+
+fn upstream_flimg_path(cache_dir: str, key: Digest256) -> String {
+    let hex = upstream_hex(key);
+    std.fmt.format("{}/{}.up.flimg", cache_dir, hex.as_str())
+}
+
+fn upstream_flres_path(cache_dir: str, key: Digest256) -> String {
+    let hex = upstream_hex(key);
+    std.fmt.format("{}/{}.up.flres", cache_dir, hex.as_str())
+}
+
+fn file_has_deriver(fc: *Fcu, file: *luna_hir.FileHir) -> bool {
+    let owners = file.owners_slice();
+    for i in 0usize..owners.len() {
+        let owner = owners[i].*;
+        return true while owner.item_tag == .deriver_def;
+        continue while owner.item_tag != .const_def;
+        let body? = owner.body else { continue; }
+        file.element(body) match {
+            .expr(e)? => {
+                continue while file.expr_tag(e) != .object_expr;
+                if file.node(body) is obj? do {
+                    for k in 0usize..obj.children.len_usize() {
+                        let child? = file.child(body, k) else { continue; }
+                        let child_node? = file.node(child) else { continue; }
+                        let name? = child_node.name else { continue; }
+                        return true while fc.strings.get(name) == "__flurry_derivation_default";
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+fn publish_upstream_cache(
+    project: *Project,
+    sources: *SourceMap,
+    main_strings: *luna_base.StringPool,
+    opts: SessionOptions,
+    fuel: u64,
+    tier: UpstreamTier,
+    cache_dir: str,
+) -> bool {
+    std.fs.create_dir_all(cache_dir)! {
+        _ => return false,
+    }
+
+    var up_fc = Fcu.new(opts.target);
+    for si in 1usize..main_strings.len() {
+        let sid = SymId.new(si.as(u32)).unwrap();
+        let text = main_strings.get(sid).unwrap_or("");
+        let _ = up_fc.ref.strings.intern(text)! {
+            _ => return false,
+        }
+    }
+
+    let pkgs_slice = project.packages.as_slice();
+    let upstream_pkgs? = pkgs_slice.slice(0usize, tier.upstream_count) else { return false; }
+    var up_diags = Vec<CompilerDiag>.new();
+    let built_res = luna_resolve
+        .build_package_set_base_with_asts(upstream_pkgs, sources, up_fc.ref.strings)# {
+        luna_base.emit_diag(d) => frontend.record(up_diags.ref, d),
+    }
+    let built = built_res! {
+        _ => return false,
+    }
+    return false while has_errors(up_diags.ref) or not built.base.tree.expansions.is_empty();
+
+    let next_decl_raw = built.base.next_decl_raw;
+    let next_scope_raw = built.base.next_scope_raw;
+    var up_scope = luna_resolve.ResolvedPackageSet { tree: built.base.tree, upstream_decl_end: 0u32 }
+    var up_asts = built.asts;
+
+    var up_files = Vec<luna_hir.FileHir>.new();
+    for i in 0usize..project.original_files.* {
+        let raw = source_map.FileId.from_raw(i.as(u32)).unwrap();
+        let file = up_scope.tree.expanded_file(raw);
+        let module? = up_scope.tree.module_for_file(file) else { continue; }
+        let pkg = up_scope.tree.get(module).unwrap().pkg;
+        continue while pkg.index() >= tier.upstream_count;
+
+        if up_asts.take<sources, file>(module) is cached? do {
+            var tree = cached;
+            up_files
+                .push(lowering.lower(tree.ref, up_scope.ref, up_fc.ref.strings, pkg, module, up_diags.ref));
+            continue;
+        }
+        var parsed = Vec<CompilerDiag>.new();
+        var tokens = frontend.scan<sources, file>(up_fc.ref.strings, parsed.ref)! {
+            _ => return false,
+        }
+        var tree = frontend.parse(tokens.ref, up_fc.ref.strings, parsed.ref);
+        up_files.push(lowering.lower(tree.ref, up_scope.ref, up_fc.ref.strings, pkg, module, up_diags.ref));
+    }
+    up_asts.clear();
+    return false while has_errors(up_diags.ref) or up_files.is_empty();
+
+    let orig_file_count = up_files.len();
+    var attrs_root: ?ModuleId = null;
+    var builtin_root: ?ModuleId = null;
+    var standard: ?luna_base.PackageId = null;
+    let sysroot_count = project.sysroot_count.*;
+    let up_sysroot_count = if sysroot_count <= tier.upstream_count {
+        sysroot_count
+    } else {
+        tier.upstream_count
+    }
+
+    for i in 0usize..up_sysroot_count {
+        let pkg = project.packages[i];
+        let name = up_fc.ref.strings.get(pkg.name.*).unwrap_or("");
+        name match {
+            "builtin" => builtin_root = up_scope.tree.package_root(pkg.pkg.*),
+            "attrs" => attrs_root = up_scope.tree.package_root(pkg.pkg.*),
+            "std" => standard = pkg.pkg.*,
+            _ => {},
+        }
+    }
+
+    var names = Vec<SymId>.new();
+    for i in 0usize..tier.upstream_count {
+        names.push(project.packages[i].name.*);
+    }
+
+    let paths = module_paths<up_scope.ref>(up_fc.ref)! {
+        _ => return false,
+    }
+
+    var problems = Vec<CompilerDiag>.new();
+    var generated = derivations.expand(up_fc.ref, up_files.as_slice(), problems.ref)! {
+        _ => return false,
+    }
+    return false while not problems.is_empty();
+    up_files.append(generated.ref);
+
+    var links = Vec<?DeclId>.new();
+    var ranges = Vec<ExtraSlice>.new();
+    var memo = luna_comptime.ComptimeMemo.new();
+    var items = luna_elab.LanguageItems.new();
+    var deferred_sources = Vec<luna_resolve.FlresDeferredSource>.new();
+    var protocols = Vec<luna_resolve.FlresProtocolEntry>.new();
+
+    for i in 0usize..up_files.len() {
+        let range = ingest_file(up_fc.ref, up_files[i]);
+        let input = UnitInput.new(up_files[i], range).unwrap();
+        link_owners(input, links.ref)! {
+            _ => return false,
+        }
+        luna_elab.prepare_literals(up_fc.ref, input);
+        ranges.push(range);
+
+        if range.len > 0u32 {
+            let start_decl = DeclId.new(range.start).unwrap();
+            let f = up_files[i];
+            deferred_sources
+                .push(
+                    luna_resolve.FlresDeferredSource {
+                        decl: start_decl,
+                        file: f.file.*,
+                        pkg: f.pkg.*,
+                        module: f.module.*,
+                    },
+                );
+            if i < orig_file_count {
+                protocols
+                    .push(
+                        luna_resolve.FlresProtocolEntry {
+                            kind: UP_PROTO_FILE_RANGE,
+                            key: SymId.empty,
+                            decl: start_decl,
+                            aux: range.len,
+                        },
+                    );
+                if file_has_deriver(up_fc.ref, f) {
+                    protocols
+                        .push(
+                            luna_resolve.FlresProtocolEntry {
+                                kind: UP_PROTO_DERIVER_FILE,
+                                key: SymId.empty,
+                                decl: start_decl,
+                                aux: 1u32,
+                            },
+                        );
+                }
+            } else {
+                protocols
+                    .push(
+                        luna_resolve.FlresProtocolEntry {
+                            kind: UP_PROTO_DERIVED_RANGE,
+                            key: SymId.empty,
+                            decl: start_decl,
+                            aux: range.len,
+                        },
+                    );
+            }
+        }
+    }
+
+    let snapshot = luna_elab.BuildInputs.capture(up_fc.ref, project.build_mode.*)! {
+        _ => return false,
+    }
+    let source_names = luna_elab.SourceNames.collect(up_files.as_slice(), ranges.as_slice());
+
+    var alloc_meta: ?luna_resolve.FlresAllocationMeta = null;
+    let ok = do {
+        var inputs = Vec<UnitInput>.new();
+        for i in 0usize..up_files.len() {
+            var input = UnitInput.new(up_files[i], ranges[i].*).unwrap();
+            input.build_inputs = snapshot;
+            input.source_names = source_names.ref;
+            input.links = links.ref;
+            input.memo = memo.ref;
+            input.files = up_files.as_slice();
+            input.ranges = ranges.as_slice();
+            input.sysroot_count = up_sysroot_count;
+            input.builtin_root = builtin_root;
+            input.attrs_root = attrs_root;
+            input.package_names = names.as_slice();
+            input.module_names = paths.as_slice();
+            input.package_name = names.get(up_files[i].pkg.*.index());
+            input.module_name = paths.get(up_files[i].module.*.index());
+            if i == 0usize {
+                items = luna_elab.LanguageItems.collect(up_fc.ref, input);
+            }
+            input.language_items = items.ref;
+            inputs.push(input);
+        }
+
+        analyze(up_fc.ref, inputs.as_slice(), opts.jobs, fuel, false)! {
+            _ => return false,
+        }
+        if standard is spkg? do {
+            alloc_meta = allocation.policy_meta(up_fc.ref, spkg, inputs.as_slice());
+        }
+        true
+    }
+    return false while not ok;
+
+    var up_reported = up_fc.ref.take_diagnostics().sorted(sources);
+    return false while has_errors(up_reported.ref);
+
+    let item_records = items.export_records();
+    for i in 0usize..item_records.len() {
+        let (kind, key, decl, aux) = item_records.get(i).unwrap();
+        protocols.push(luna_resolve.FlresProtocolEntry { kind: kind, key: key, decl: decl, aux: aux });
+    }
+    for i in 0usize..links.len() {
+        let mapped? = links.get(i).unwrap() else { continue; }
+        protocols
+            .push(
+                luna_resolve.FlresProtocolEntry {
+                    kind: UP_PROTO_LINK,
+                    key: SymId.empty,
+                    decl: mapped,
+                    aux: i.as(u32),
+                },
+            );
+    }
+
+    let last_up_pkg = project.packages[tier.upstream_count - 1usize].pkg.*;
+    let flimg_path = upstream_flimg_path(cache_dir, tier.key);
+    let flimg_merkle = up_fc
+        .ref
+        .export_flimg(last_up_pkg, flimg_path.as_str(), .include_all_bodies = true)! {
+        _ => return false,
+    }
+
+    var up_base = luna_resolve.PackageSetBase {
+        tree: up_scope.tree,
+        next_decl_raw: next_decl_raw,
+        next_scope_raw: next_scope_raw,
+    }
+    var meta = luna_resolve.FlresMeta {
+        abi_hash: compiler_abi_hash(opts.target),
+        upstream_key: tier.key,
+        flimg_merkle: flimg_merkle,
+        standalone: items.is_standalone(),
+        sysroot_count: up_sysroot_count.as(u32),
+        upstream_decl_end: up_fc.ref.decls.len().as(u32),
+        builtin_root: builtin_root,
+        attrs_root: attrs_root,
+        std_pkg: standard,
+        allocation: alloc_meta,
+        protocols: protocols,
+        deferred_sources: deferred_sources,
+        package_names: names,
+        module_paths: paths,
+    }
+    let flres_path = upstream_flres_path(cache_dir, tier.key);
+    luna_resolve.write_flres_file(flres_path.as_str(), up_base.ref, meta.ref, sources, up_fc.ref.strings)! {
+        _ => return false,
+    }
+    true
+}
+
+fn evict_upstream_files(flres_path: str, flimg_path: str) {
+    std.fs.remove_file(flres_path)! {
+        _ => {},
+    }
+    std.fs.remove_file(flimg_path)! {
+        _ => {},
+    }
+}
+
+fn compile_mounted(
+    fc: *Fcu,
+    project: *Project,
+    sources: *SourceMap,
+    diags: *Vec<CompilerDiag>,
+    jobs: u16,
+    fuel: u64,
+    entry: str,
+    discard: bool,
+    bindings: ?*codegen.Bindings,
+    origins_out: *Vec<luna_resolve.ExpansionRecord>,
+    tier: UpstreamTier,
+    cache_dir: str,
+    target: luna_base.TargetSpec,
+    .keep_sources: bool = false,
+    .prof: ?*timings.PhaseTimings = null,
+) -> !DriverErr MountAttempt
+where
+    requires separated(fc, project),
+    requires separated(fc, sources),
+    requires separated(fc, diags),
+    requires separated(fc, origins_out),
+{
+    let flres_path = upstream_flres_path(cache_dir, tier.key);
+    let flimg_path = upstream_flimg_path(cache_dir, tier.key);
+    return .miss while not std.fs.path_exists(flres_path.as_str())
+        or not std.fs.path_exists(flimg_path.as_str());
+
+    let t_res = timings.mark_opt(prof);
+    let abi = compiler_abi_hash(target);
+    let bundle = luna_resolve
+        .read_flres_file(
+            flres_path.as_str(),
+            sources,
+            fc.strings,
+            .expected_abi = abi,
+            .expected_key = tier.key,
+        )! {
+        _ => {
+            evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
+            return .miss;
+        },
+    }
+
+    fc.mount_upstream_flimg(flimg_path.as_str(), bundle.meta.flimg_merkle)! {
+        _ => {
+            evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
+            return .miss;
+        },
+    }
+
+    let upstream_decl_end = bundle.meta.upstream_decl_end;
+    if fc.decls.first_local() != upstream_decl_end {
+        evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
+        return error DriverErr.CacheCorrupted;
+    }
+
+    let pkgs_slice = project.packages.as_slice();
+    let user_pkgs =
+        pkgs_slice.slice(tier.upstream_count, project.packages.len()).ok_or(DriverErr.CompilationFailed)!;
+    var base = bundle.base;
+    let next_decl_raw = base.next_decl_raw;
+    let extend_res = luna_resolve.extend_package_set(base.ref, user_pkgs, sources, fc.strings)# {
+        luna_base.emit_diag(d) => frontend.record(diags, d),
+    }
+    var scope = extend_res! {
+        _ => {
+            if not has_errors(diags) {
+                let primary_file = project.packages[project.primary.*.index()].entry.*;
+                let msg = "could not complete name resolution for this package";
+                diags
+                    .push(
+                        CompilerDiag
+                            .new(diag_codes.E4009, .error_sev, DiagSpan.new(primary_file, 0u32, 0u32), msg),
+                    );
+            }
+            return error DriverErr.CompilationFailed;
+        },
+    }
+    origins_out.extend_from_slice(scope.tree.expansions.as_slice());
+    timings.add_resolve_us(prof, t_res);
+
+    let t_hir = timings.mark_opt(prof);
+    var user_files = Vec<luna_hir.FileHir>.new();
+    for i in 0usize..project.original_files.* {
+        let raw = source_map.FileId.from_raw(i.as(u32)).unwrap();
+        let file = scope.tree.expanded_file(raw);
+        let module? = scope.tree.module_for_file(file) else { continue; }
+        let pkg = scope.tree.get(module).unwrap().pkg;
+        continue while pkg.index() < tier.upstream_count;
+
+        var parsed = Vec<CompilerDiag>.new();
+        var tokens = frontend.scan<sources, file>(fc.strings, parsed.ref)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        var tree = frontend.parse(tokens.ref, fc.strings, parsed.ref);
+        user_files.push(lowering.lower(tree.ref, scope.ref, fc.strings, pkg, module, diags));
+    }
+    return error DriverErr.CompilationFailed while has_errors(diags);
+    timings.add_hir_us(prof, t_hir);
+
+    let t_elab = timings.mark_opt(prof);
+
+    -- Reconstruct links, LanguageItems, AllocationContract, and upstream file tables from `.flres`.
+    var links = Vec<?DeclId>.with_capacity(next_decl_raw.as(usize));
+    for _ in 0usize..next_decl_raw.as(usize) {
+        links.push(null);
+    }
+    var item_records = Vec<Tuple<u32, SymId, DeclId, u32>>.new();
+    var deriver_starts = std.collections.HashMap<u32, bool>.new();
+    for i in 0usize..bundle.meta.protocols.len() {
+        let p = bundle.meta.protocols.get(i).unwrap();
+        if p.kind <= 5u32 {
+            item_records.push((p.kind, p.key, p.decl, p.aux));
+        } else if p.kind == UP_PROTO_LINK {
+            let idx = p.aux.as(usize);
+            while links.len() <= idx {
+                links.push(null);
+            }
+            links[idx].* = p.decl;
+        } else if p.kind == UP_PROTO_DERIVER_FILE {
+            let _ = deriver_starts.insert(p.decl.raw_u32(), true);
+        }
+    }
+
+    var upstream_files = Vec<pipeline_session.UpstreamFileEntry>.new();
+    var upstream_derived = Vec<pipeline_session.UpstreamDerivedEntry>.new();
+    var derived_ordinals = std.collections.HashMap<u32, usize>.new();
+    var def_cursor = 0usize;
+    for i in 0usize..bundle.meta.protocols.len() {
+        let p = bundle.meta.protocols.get(i).unwrap();
+        if p.kind == UP_PROTO_FILE_RANGE {
+            continue while def_cursor >= bundle.meta.deferred_sources.len();
+            let def = bundle.meta.deferred_sources.get(def_cursor).unwrap();
+            def_cursor += 1usize;
+            let range? = ExtraSlice.new(p.decl.raw_u32(), p.aux) else { continue; }
+            let path = String.from_str(sources.name(def.file).unwrap_or(""));
+            upstream_files
+                .push(
+                    pipeline_session.UpstreamFileEntry {
+                        range: range,
+                        file: def.file,
+                        pkg: def.pkg,
+                        module: def.module,
+                        path: path,
+                        is_deriver: deriver_starts.contains_key(p.decl.raw_u32()),
+                    },
+                );
+        } else if p.kind == UP_PROTO_DERIVED_RANGE {
+            continue while def_cursor >= bundle.meta.deferred_sources.len();
+            let def = bundle.meta.deferred_sources.get(def_cursor).unwrap();
+            def_cursor += 1usize;
+            let range? = ExtraSlice.new(p.decl.raw_u32(), p.aux) else { continue; }
+            let mut_key = def.module.raw_u32();
+            var file_key = 0u32;
+            for ui in 0usize..upstream_files.len() {
+                if upstream_files[ui].file.* == def.file {
+                    file_key = ui.as(u32) + 1u32;
+                    break;
+                }
+            }
+            let ord_key = if file_key != 0u32 { file_key } else { mut_key }
+            let ord = derived_ordinals.get(ord_key).unwrap_or(0usize);
+            let _ = derived_ordinals.insert(ord_key, ord + 1usize);
+            upstream_derived
+                .push(
+                    pipeline_session.UpstreamDerivedEntry {
+                        range: range,
+                        source_file: def.file,
+                        pkg: def.pkg,
+                        module: def.module,
+                        ordinal: ord,
+                    },
+                );
+        }
+    }
+
+    var all_files = Vec<luna_hir.FileHir>.new();
+    var all_ranges = Vec<ExtraSlice>.new();
+
+    -- Only hydrate upstream deriver files upfront when user code actually contains `derive`.
+    var has_user_derive = false;
+    for i in 0usize..user_files.len() {
+        let owners = user_files[i].owners_slice();
+        for j in 0usize..owners.len() {
+            if owners[j].item_tag.* == .derive_def {
+                has_user_derive = true;
+                break;
+            }
+        }
+        break while has_user_derive;
+    }
+
+    if has_user_derive {
+        for ui in 0usize..upstream_files.len() {
+            continue while not upstream_files[ui].is_deriver.*;
+            let u_file = upstream_files[ui].file.*;
+            let u_pkg = upstream_files[ui].pkg.*;
+            let u_mod = upstream_files[ui].module.*;
+            let u_range = upstream_files[ui].range.*;
+            let u_path = String.from_str(upstream_files[ui].path.as_str());
+            let u_hir =
+                pipeline_session
+                    .hydrate_single_file(
+                        scope.ref,
+                        fc.strings,
+                        u_file,
+                        u_pkg,
+                        u_mod,
+                        u_path.as_str(),
+                        sources,
+                        project.original_files.*,
+                    )!;
+            pipeline_session.insert_sorted_hir(all_files.ref, all_ranges.ref, u_hir, u_range);
+            upstream_files[ui].hydrated.* = true;
+        }
+    }
+
+    let pre_user_count = all_files.len();
+    all_files.append(user_files.ref);
+
+    if has_user_derive {
+        var problems = Vec<CompilerDiag>.new();
+        var generated = derivations.expand(fc, all_files.as_slice(), problems.ref)!;
+        var user_problem = false;
+        while problems.pop() is d? do {
+            if scope.tree.module_for_file(d.primary.file) is mod_id? do {
+                if scope.tree.get(mod_id) is mmeta? do {
+                    if mmeta.pkg.index() >= tier.upstream_count {
+                        fc.report(d);
+                        user_problem = true;
+                    }
+                }
+            }
+        }
+        return error DriverErr.CompilationFailed while user_problem;
+        let gen_len = generated.len();
+        for _ in 0usize..gen_len {
+            let cand = generated.remove(0usize).unwrap();
+            if cand.pkg.index() >= tier.upstream_count {
+                all_files.push(cand);
+            }
+        }
+    }
+
+    let user_file_count = all_files.len() - pre_user_count;
+    let primary = project.primary.*;
+    var selected: ?DeclId = null;
+    var seeds = Vec<DeclId>.new();
+    var ref_names = std.collections.HashMap<SymId, bool>.new();
+
+    for i in pre_user_count..all_files.len() {
+        let range = ingest_file(fc, all_files[i]);
+        let input = UnitInput.new(all_files[i], range).unwrap();
+        link_owners(input, links.ref)!;
+        luna_elab.prepare_literals(fc, input);
+
+        if not entry.is_empty() and input.hir.pkg.* == primary {
+            for j in 0usize..range.len_usize() {
+                let owner = input.hir.owners_slice()[j].*;
+                continue while owner.lexical_parent.is_some();
+                continue while fc.strings.get(owner.name).unwrap_or("") != entry;
+                return error DriverErr.InvalidRequest while selected.is_some();
+                selected = input.decl(j);
+            }
+        }
+
+        all_ranges.push(range);
+        pipeline_session
+            .scan_hir_refs(
+                all_files[i],
+                links.as_slice(),
+                upstream_decl_end,
+                true,
+                seeds.ref,
+                ref_names.ref,
+            );
+    }
+
+    -- Seed language items, allocation contract, and SIMD storage decls for elab lookup.
+    for i in 0usize..item_records.len() {
+        let (kind, _, decl, aux) = item_records.get(i).unwrap();
+        if kind <= 3u32 {
+            if aux == 0u32 {
+                seeds.push(decl);
+            }
+        } else {
+            seeds.push(decl);
+            if kind == 5u32 {
+                if DeclId.new(aux) is rt_decl? do {
+                    seeds.push(rt_decl);
+                }
+            }
+        }
+    }
+    if bundle.meta.allocation is ameta? do {
+        seeds.push(ameta.decider);
+        seeds.push(ameta.default_allocator);
+        seeds.push(ameta.alloc_err_decl);
+    }
+    if fc.simd_storage() is simd_d? do {
+        seeds.push(simd_d);
+    }
+
+    -- Demand-hydrate ONLY referenced upstream files needed by user elaboration (zero disk reads).
+    let _ =
+        pipeline_session
+            .hydrate_closure(
+                fc,
+                scope.ref,
+                all_files.ref,
+                all_ranges.ref,
+                links.as_slice(),
+                upstream_files.ref,
+                upstream_derived.ref,
+                upstream_decl_end,
+                seeds.as_slice(),
+                ref_names.ref,
+                sources,
+                project.original_files.*,
+                false,
+            )!;
+
+    let items = luna_elab.LanguageItems.from_records(bundle.meta.standalone, item_records.as_slice());
+    let alloc_contract = if bundle.meta.allocation is ameta? do {
+        allocation.from_meta(fc, ameta)
+    } else {
+        null
+    }
+
+    var names = Vec<SymId>.new();
+    for i in 0usize..project.packages.len() {
+        names.push(project.packages[i].name.*);
+    }
+    let paths = module_paths<scope.ref>(fc)!;
+    let snapshot = luna_elab.BuildInputs.capture(fc, project.build_mode.*)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    let source_names = luna_elab.SourceNames.collect(all_files.as_slice(), all_ranges.as_slice());
+
+    let user_start = all_files.len() - user_file_count;
+    let sysroot_count = bundle.meta.sysroot_count.as(usize);
+    let builtin_root = bundle.meta.builtin_root;
+    let attrs_root = bundle.meta.attrs_root;
+    var memo = luna_comptime.ComptimeMemo.new();
+
+    let projections = do {
+        var user_inputs = Vec<UnitInput>.new();
+        for i in user_start..all_files.len() {
+            var input = UnitInput.new(all_files[i], all_ranges[i].*).unwrap();
+            input.build_inputs = snapshot;
+            input.source_names = source_names.ref;
+            input.links = links.ref;
+            input.memo = memo.ref;
+            input.files = all_files.as_slice();
+            input.ranges = all_ranges.as_slice();
+            input.sysroot_count = sysroot_count;
+            input.builtin_root = builtin_root;
+            input.attrs_root = attrs_root;
+            input.package_names = names.as_slice();
+            input.module_names = paths.as_slice();
+            input.package_name = names.get(all_files[i].pkg.*.index());
+            input.module_name = paths.get(all_files[i].module.*.index());
+            input.language_items = items.ref;
+            user_inputs.push(input);
+        }
+
+        analyze(fc, user_inputs.as_slice(), jobs, fuel, discard)!;
+        let projections = pipeline_session.discover(fc, user_inputs.as_slice())!;
+        if bindings is output? do {
+            if not user_inputs.is_empty() {
+                output.world.* = luna_elab.protocol_overlay<fc>(user_inputs.get(0usize).unwrap());
+            }
+            output.allocation.* = alloc_contract;
+        }
+        projections
+    }
+
+    if bindings is output? do {
+        if keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
+            output.pipeline.jobs.* = projections;
+            output.pipeline.sources.* =
+                pipeline_session
+                    .Sources
+                    .take(
+                        all_files,
+                        all_ranges,
+                        links,
+                        names,
+                        paths,
+                        source_names,
+                        items,
+                        snapshot,
+                        attrs_root,
+                        builtin_root,
+                        sysroot_count,
+                        fuel,
+                        .upstream_scope = scope,
+                        .upstream_files = upstream_files,
+                        .upstream_derived = upstream_derived,
+                        .upstream_decl_end = upstream_decl_end,
+                    );
+        }
+    }
+
+    timings.add_elab_us(prof, t_elab);
+    MountAttempt.compiled(selected)
+}
 
 fn non_empty_env_var(key: str) -> ?String {
     std.env.env_var(key) match {
@@ -498,27 +1259,121 @@ fn process(
     var bindings = codegen.Bindings {}
     var expansions = Vec<luna_resolve.ExpansionRecord>.new();
 
-    let selected = compile(
-        fc.ref,
-        project.ref,
-        sources.ref,
-        diags.ref,
-        opts.jobs,
-        req.fuel,
-        entry,
-        cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp),
-        if native or cmd == .dump_cmd(.iir) { bindings.ref } else { null },
-        expansions.ref,
-        .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
-        .keep_sources = use_p13_stack,
-        .prof = prof.ref,
-    )! {
-        .CompilationFailed => {
-            code = 1i32;
-            null
-        },
+    let discard_bodies = cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp);
+    let maybe_bindings: ?*codegen.Bindings = if native or cmd == .dump_cmd(.iir) {
+        bindings.ref
+    } else {
+        null
+    }
+    var selected: ?DeclId = null;
+    var compiled_via_mount = false;
+    let upstream_cache_dir = effective_cache_dir(req, opts);
 
-        _ as err => return error err,
+    if not cache and vfs.is_none() and not edit.incremental {
+        if upstream_cache_dir is udir? do {
+            if select_upstream_tier(project.ref) is tier? do {
+                let first_try = compile_mounted(
+                    fc.ref,
+                    project.ref,
+                    sources.ref,
+                    diags.ref,
+                    opts.jobs,
+                    req.fuel,
+                    entry,
+                    discard_bodies,
+                    maybe_bindings,
+                    expansions.ref,
+                    tier,
+                    udir.as_str(),
+                    opts.target,
+                    .keep_sources = use_p13_stack,
+                    .prof = prof.ref,
+                )! {
+                    .CompilationFailed => {
+                        code = 1i32;
+                        compiled_via_mount = true;
+                        MountAttempt.compiled(null)
+                    },
+                    _ as err => return error err,
+                }
+                first_try match {
+                    .compiled(sel) => {
+                        selected = sel;
+                        compiled_via_mount = true;
+                    },
+                    .miss => {
+                        if
+                            publish_upstream_cache(
+                                project.ref,
+                                sources.ref,
+                                fc.ref.strings,
+                                opts,
+                                req.fuel,
+                                tier,
+                                udir.as_str(),
+                            )
+                        {
+                            let second_try = compile_mounted(
+                                fc.ref,
+                                project.ref,
+                                sources.ref,
+                                diags.ref,
+                                opts.jobs,
+                                req.fuel,
+                                entry,
+                                discard_bodies,
+                                maybe_bindings,
+                                expansions.ref,
+                                tier,
+                                udir.as_str(),
+                                opts.target,
+                                .keep_sources = use_p13_stack,
+                                .prof = prof.ref,
+                            )! {
+                                .CompilationFailed => {
+                                    code = 1i32;
+                                    compiled_via_mount = true;
+                                    MountAttempt.compiled(null)
+                                },
+                                _ as err => return error err,
+                            }
+                            second_try match {
+                                .compiled(sel) => {
+                                    selected = sel;
+                                    compiled_via_mount = true;
+                                },
+                                .miss => {},
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    if not compiled_via_mount {
+        selected = compile(
+            fc.ref,
+            project.ref,
+            sources.ref,
+            diags.ref,
+            opts.jobs,
+            req.fuel,
+            entry,
+            discard_bodies,
+            maybe_bindings,
+            expansions.ref,
+            .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
+            .keep_sources = use_p13_stack,
+            .prof = prof.ref,
+        )! {
+            .CompilationFailed => {
+                code = 1i32;
+                null
+            },
+
+            _ as err => return error err,
+        }
     }
 
     var payload = String.new();
@@ -750,4 +1605,212 @@ test default_and_effective_flimg_cache_dir_resolution {
             effective_cache_dir(SemanticRequest { path: "", cache_dir: "/tmp/custom-cache" }, disabled)
                 .is_none(),
         );
+}
+
+fn upstream_cache_fixture(tag: str) -> String {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-up-cache-{}-{}-{}", tag, std.process.id(), stamp);
+    std.fs.create_dir_all(std.fmt.format("{}/dep/src", root.as_str()).as_str()).unwrap();
+    std.fs.create_dir_all(std.fmt.format("{}/app/src", root.as_str()).as_str()).unwrap();
+    std.fs.create_dir_all(std.fmt.format("{}/cache", root.as_str()).as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/package.fl", root.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"mathdep\", version: \"1.0.0\", entry: \"src/lib.fl\" }",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/src/lib.fl", root.as_str()).as_str(),
+            "pub struct Pair { pub a: u32, pub b: u32 } "
+            "impl Pair { pub fn sum(*self) -> u32 { self.a.* + self.b.* } } "
+            "pub fn add_const(comptime k: u32, x: u32) -> u32 { x + k } "
+            "pub fn helper(x: u32) -> u32 { x + 1u32 }",
+        )
+        .unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/package.fl", root.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"app\", version: \"1.0.0\", entry: \"src/lib.fl\", "
+            "dependencies: { mathdep: { path: \"../dep\" } } }",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/src/lib.fl", root.as_str()).as_str(),
+            "use mathdep.{Pair, add_const, helper}; "
+            "pub fn main() -> u32 { let p = Pair { a: 20u32, b: 20u32 }; helper(add_const(1u32, p.sum())) }",
+        )
+        .unwrap();
+    root
+}
+
+fn cleanup_upstream_fixture(root: str) {
+    let cache = std.fmt.format("{}/cache", root);
+    std.fs.read_dir(cache.as_str()) match {
+        entries! => {
+            for i in 0usize..entries.len() {
+                let p = join_paths(cache.as_str(), entries[i].file_name());
+                std.fs.remove_file(p.as_str())! {
+                    _ => {},
+                }
+            }
+        },
+        error _ => {},
+    }
+    let files = ["dep/package.fl", "dep/src/lib.fl", "app/package.fl", "app/src/lib.fl"];
+    for i in 0usize..files.as_slice().len() {
+        std.fs.remove_file(std.fmt.format("{}/{}", root, files[i].*).as_str())! {
+            _ => {},
+        }
+    }
+    let dirs = ["cache", "dep/src", "app/src", "dep", "app"];
+    for i in 0usize..dirs.as_slice().len() {
+        std.fs.remove_dir(std.fmt.format("{}/{}", root, dirs[i].*).as_str())! {
+            _ => {},
+        }
+    }
+    std.fs.remove_dir(root)! {
+        _ => {},
+    }
+}
+
+fn assert_ok_response(res: *DriverResponse, label: str) {
+    if res.exit_code.* != 0i32 {
+        if not res.diagnostics.is_empty() {
+            let d = res.diagnostics[0usize];
+            std
+                .fmt
+                .eprintln(
+                    "{}: exit={} diag[0]=[E{}] {}",
+                    label,
+                    res.exit_code.*,
+                    d.code.*.number,
+                    d.message.as_str(),
+                )! {
+                _ => {},
+            }
+            std.panic.panic("upstream cache response returned diagnostics");
+        }
+        std.fmt.eprintln("{}: exit={} (no diagnostics)", label, res.exit_code.*)! {
+            _ => {},
+        }
+        std.panic.panic("upstream cache response failed");
+    }
+}
+
+test upstream_cache_publishes_mounts_and_skips_upstream_elaboration {
+    let root = upstream_cache_fixture("warm");
+    let app = std.fmt.format("{}/app", root.as_str());
+    let cache = std.fmt.format("{}/cache", root.as_str());
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+
+    -- Cold dump publishes upstream `.up.flimg` + `.up.flres` and lowers via mounted demand-decoded bodies.
+    let req = SemanticRequest { path: app.as_str(), cache_dir: cache.as_str() }
+    let cold = process(.dump_cmd(.iir), req, opts).unwrap();
+    assert_ok_response(cold.ref, "cold");
+    std.panic.assert(cold.payload.as_str().contains("(iir-program"));
+
+    var has_flimg = false;
+    var has_flres = false;
+    let entries = std.fs.read_dir(cache.as_str()).unwrap();
+    for i in 0usize..entries.len() {
+        let name = entries[i].file_name();
+        if name.ends_with(".up.flimg") {
+            has_flimg = true;
+        } else if name.ends_with(".up.flres") {
+            has_flres = true;
+        }
+    }
+    std.panic.assert(has_flimg and has_flres);
+
+    -- Edit ONLY the user package and verify warm mount skips upstream elaboration (`mounted_image_count == 1`).
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/src/lib.fl", root.as_str()).as_str(),
+            "use mathdep.{Pair, add_const, helper}; "
+            "pub fn main() -> u32 { let p = Pair { a: 10u32, b: 30u32 }; helper(add_const(1u32, p.sum())) }",
+        )
+        .unwrap();
+
+    var sources = SourceMap.new();
+    var diags = Vec<CompilerDiag>.new();
+    var fc = Fcu.new(opts.target);
+    let proj = read_project(req, opts, sources.ref, fc.ref.strings).unwrap();
+    let tier = select_upstream_tier(proj.ref).unwrap();
+    var bindings = codegen.Bindings {}
+    var exps = Vec<luna_resolve.ExpansionRecord>.new();
+    let attempt =
+        compile_mounted(
+            fc.ref,
+            proj.ref,
+            sources.ref,
+            diags.ref,
+            opts.jobs,
+            req.fuel,
+            "",
+            false,
+            bindings.ref,
+            exps.ref,
+            tier,
+            cache.as_str(),
+            opts.target,
+        )
+            .unwrap();
+    std.panic.assert(attempt matches .compiled(_));
+    std.panic.assert_eq(fc.ref.mounted_image_count(), 1usize);
+    std.panic.assert(fc.ref.decls.first_local() > 0u32);
+    std.panic.assert(diags.is_empty());
+
+    let warm = process(.dump_cmd(.iir), req, opts).unwrap();
+    assert_ok_response(warm.ref, "warm");
+    std.panic.assert(warm.payload.as_str().contains("(iir-program"));
+
+    cleanup_upstream_fixture(root.as_str());
+}
+
+test upstream_cache_invalidates_on_upstream_edit_and_honors_no_cache {
+    let root = upstream_cache_fixture("inval");
+    let app = std.fmt.format("{}/app", root.as_str());
+    let cache = std.fmt.format("{}/cache", root.as_str());
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+
+    -- `--no-cache` must never populate cache files.
+    var no_cache_opts = opts;
+    no_cache_opts.no_cache = true;
+    let req = SemanticRequest { path: app.as_str(), cache_dir: cache.as_str() }
+    let bypassed = process(.dump_cmd(.iir), req, no_cache_opts).unwrap();
+    assert_ok_response(bypassed.ref, "no-cache");
+    std.panic.assert_eq(std.fs.read_dir(cache.as_str()).unwrap().len(), 0usize);
+
+    -- First cached build writes 2 files (`.up.flimg` + `.up.flres`).
+    let first = process(.dump_cmd(.iir), req, opts).unwrap();
+    assert_ok_response(first.ref, "first");
+    std.panic.assert_eq(std.fs.read_dir(cache.as_str()).unwrap().len(), 2usize);
+
+    -- Editing upstream `dep/src/lib.fl` changes `upstream_key` and publishes a new pair (4 files).
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/src/lib.fl", root.as_str()).as_str(),
+            "pub struct Pair { pub a: u32, pub b: u32 } "
+            "impl Pair { pub fn sum(*self) -> u32 { self.a.* + self.b.* } } "
+            "pub fn add_const(comptime k: u32, x: u32) -> u32 { x + k } "
+            "pub fn helper(x: u32) -> u32 { x + 2u32 }",
+        )
+        .unwrap();
+    let second = process(.dump_cmd(.iir), req, opts).unwrap();
+    assert_ok_response(second.ref, "second");
+    std.panic.assert_eq(std.fs.read_dir(cache.as_str()).unwrap().len(), 4usize);
+
+    cleanup_upstream_fixture(root.as_str());
 }

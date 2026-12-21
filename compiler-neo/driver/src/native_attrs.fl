@@ -630,6 +630,7 @@ fn resolve_item_attrs(
 where
     requires separated(fc, groups),
     requires separated(fc, bindings),
+    requires separated(bindings, groups),
 {
     var merged_plan = AugmentPlan.new();
     merged_plan.profile = profile_for_options(backend, opts);
@@ -689,7 +690,7 @@ where
             while idx > 0usize {
                 idx -= 1usize;
                 let scope_decl = chain.get(idx).unwrap();
-                if input.for_decl(scope_decl) is sfile? do {
+                if srcs.input(scope_decl) is sfile? do {
                     var scope_plan = AugmentPlan.new();
                     scan_owner_attrs(fc, sfile, scope_decl, attrs_pkg, scope_plan.ref, hint.ref, groups)!;
                     merged_plan = AugmentPlan.merge_child(merged_plan.ref, scope_plan.ref)! {

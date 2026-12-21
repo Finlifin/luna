@@ -296,6 +296,10 @@ fn contract_kind(fc: *Fcu, id: DeclId) -> u8 {
     if fc.decls.source(id) is source? do {
         return 2u8 while source.owner.item_tag == .case_def;
         return 3u8 while source.owner.lexical_parent.is_some() and boundary(fc, id);
+    } else if fc.summary(id) is found! do {
+        if found is s? do {
+            return s.contract_boundary;
+        }
     }
     boundary(fc, id).select(1u8, 0u8)
 }
@@ -1085,6 +1089,20 @@ fn default_trait_site_is_read_only(
     true
 }
 
+fn is_impl_decl(fc: *Fcu, lane: u8, cand: DeclId) -> bool {
+    return fc.impl_index.unique_row(cand).is_some() while lane == 0u8;
+    let count = fc.impl_count(lane)! {
+        _ => return false,
+    }
+    for i in 0usize..count {
+        let entry = fc.impl_entry(lane, i)! {
+            _ => break,
+        }
+        return true while entry.impl_decl == cand;
+    }
+    false
+}
+
 -- Resolve the enclosing trait declaration owning a trait `spec fn` member.
 -- HIR lowers associated members before their enclosing trait (post-order),
 -- while synthetic or pre-order registration can place the trait before its
@@ -1129,14 +1147,14 @@ fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
         return null;
     }
 
-    let (start, end) = if fc.upstream(member) is img? do {
+    let (lane, start, end) = if fc.upstream(member) is img? do {
         let base = img.decl_base.*;
         let count = img.section(.decl_table).entry_count;
         let clamped: u32 = if count > u32.MAX.as(u64) { u32.MAX } else { count.as(u32) };
-        (base, base.saturating_add(clamped))
+        (img.lane.*, base, base.saturating_add(clamped))
     } else if fc.decls.local_index(member).is_some() {
         let base = fc.decls.first_local();
-        (base, base.saturating_add(fc.decls.len().as(u32)))
+        (0u8, base, base.saturating_add(fc.decls.len().as(u32)))
     } else {
         return null;
     }
@@ -1148,13 +1166,12 @@ fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
         let meta = fc.metadata(cand)! {
             _ => continue,
         }
-        continue while meta.associated.is_empty()
-            or not meta.fields.is_empty()
-            or fc.impl_index.unique_row(cand).is_some();
+        continue while meta.associated.is_empty() or not meta.fields.is_empty();
         if fc.decls.source(cand) is cs? do {
             continue while cs.owner.item_tag != .trait_def;
         }
-        return cand while trait_owns_member(fc, cand, member);
+        continue while not trait_owns_member(fc, cand, member);
+        return cand while not is_impl_decl(fc, lane, cand);
     }
 
     raw = member.raw_u32();
@@ -1164,13 +1181,12 @@ fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
         let meta = fc.metadata(cand)! {
             _ => continue,
         }
-        continue while meta.associated.is_empty()
-            or not meta.fields.is_empty()
-            or fc.impl_index.unique_row(cand).is_some();
+        continue while meta.associated.is_empty() or not meta.fields.is_empty();
         if fc.decls.source(cand) is cs? do {
             continue while cs.owner.item_tag != .trait_def;
         }
-        return cand while trait_owns_member(fc, cand, member);
+        continue while not trait_owns_member(fc, cand, member);
+        return cand while not is_impl_decl(fc, lane, cand);
     }
     null
 }
@@ -1448,7 +1464,10 @@ fn select_empty_views(
         if not handled_private {
             let views? = fc.decls.effect_views(callee) else { continue; }
             return error VerifyErr.CfgMalformed while views.len() % 3usize != 0usize;
-            let words = fc.decls.contract_words(callee).ok_or(VerifyErr.CfgMalformed)!;
+            let words_opt = fc.contract_words(callee)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            let words = words_opt.ok_or(VerifyErr.CfgMalformed)!;
             for j in 0usize..views.len() / 3usize {
                 let index = views.get(3usize * j).unwrap().as(usize);
                 let fact = Fact.decode(words.as_slice(), index * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;

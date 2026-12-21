@@ -11,6 +11,7 @@ use luna_fcu.Fcu;
 use luna_hir.FileHir;
 use luna_iir.AllocationContract;
 use luna_pool.{FrozenConstant, RawTermTag, TypeId}
+use luna_resolve.FlresAllocationMeta;
 use source_map.SourceMap;
 use std.prelude.*;
 
@@ -72,6 +73,11 @@ fn singleton(fc: *Fcu, file: UnitInput, alias: DeclId) -> ?GlobalRuntimeId {
 }
 
 fn bound_policy(fc: *Fcu, pkg: PackageId, files: Slice<UnitInput>) -> ?AllocationContract {
+    let meta = policy_meta(fc, pkg, files)?;
+    from_meta(fc, meta)
+}
+
+fn policy_meta(fc: *Fcu, pkg: PackageId, files: Slice<UnitInput>) -> ?FlresAllocationMeta {
     for i in 0usize..files.len() {
         let input = files[i].*;
         continue while input.hir.pkg.* != pkg;
@@ -94,13 +100,28 @@ fn bound_policy(fc: *Fcu, pkg: PackageId, files: Slice<UnitInput>) -> ?Allocatio
             }
         }
 
-        return AllocationContract {
+        let default_global = singleton(fc, input, allocator?)?;
+        let default_decl = DeclId.new(default_global.raw_u32())?;
+        return FlresAllocationMeta {
             decider: policy?,
-            default_allocator: singleton(fc, input, allocator?)?,
-            allocation_error: fc.decls.signature(failure?)?,
+            default_allocator: default_decl,
+            alloc_err_decl: failure?,
         }
     }
     null
+}
+
+fn from_meta(fc: *Fcu, meta: FlresAllocationMeta, .decl_base: u32 = 0u32) -> ?AllocationContract {
+    let decider_raw = meta.decider.raw_u32().checked_add(decl_base)?;
+    let default_raw = meta.default_allocator.raw_u32().checked_add(decl_base)?;
+    let err_raw = meta.alloc_err_decl.raw_u32().checked_add(decl_base)?;
+    let decider = DeclId.new(decider_raw)?;
+    let default_allocator = GlobalRuntimeId.new(default_raw)?;
+    let alloc_err_decl = DeclId.new(err_raw)?;
+    let sig = fc.signature(alloc_err_decl)! {
+        _ => return null,
+    }
+    AllocationContract { decider: decider, default_allocator: default_allocator, allocation_error: sig? }
 }
 
 fn lower_test_allocator(fc: *Fcu, pkg: PackageId, source: str) -> FileHir {
@@ -224,4 +245,41 @@ test bound_policy_rejects_external_storage_singleton {
             .unwrap();
     std.panic.assert(fc.decls.set_const_value(default_const, saved));
     std.panic.assert(bound_policy(fc.ref, pkg, files.as_slice()).is_none());
+}
+
+test allocation_meta_round_trip_matches_bound_policy_and_rebases {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pkg = PackageId.new(2u16).unwrap();
+    let source =
+        "pub enum AllocErr { OutOfMemory } "
+        "pub struct SystemAllocator { "
+        "const GLOBAL: SystemAllocator = SystemAllocator {} "
+        "pub const default: *SystemAllocator = GLOBAL.ref; "
+        "} "
+        "pub typealias DefaultAllocator = SystemAllocator; "
+        "pub pure comptime fn DecideAllocErr(quote allocator: lift u8) -> u8 { 0u8 }";
+    let hir = lower_test_allocator(fc.ref, pkg, source);
+    let range = ingest_file(fc.ref, hir.ref);
+    var input = UnitInput.new(hir.ref, range).unwrap();
+    input.module_name = fc.strings.intern("std.mem.allocator").unwrap();
+
+    let alloc_err = find_owner(fc.ref, input, "AllocErr", true);
+    let sys_alloc = find_owner(fc.ref, input, "SystemAllocator", true);
+    let alias = find_owner(fc.ref, input, "DefaultAllocator", true);
+    let sys_ty =
+        TypeId
+            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.nominal_nullary, sys_alloc.raw_u32()))
+            .unwrap();
+    let err_ty =
+        TypeId
+            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.nominal_nullary, alloc_err.raw_u32()))
+            .unwrap();
+    std.panic.assert(fc.decls.set_signature(alias, sys_ty));
+    std.panic.assert(fc.decls.set_signature(alloc_err, err_ty));
+
+    let files = [input];
+    let direct = bound_policy(fc.ref, pkg, files.as_slice()).unwrap();
+    let meta = policy_meta(fc.ref, pkg, files.as_slice()).unwrap();
+    let restored = from_meta(fc.ref, meta).unwrap();
+    std.panic.assert_eq(restored, direct);
 }
