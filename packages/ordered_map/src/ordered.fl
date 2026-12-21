@@ -63,7 +63,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
+                and verification.read(key'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)
@@ -92,7 +92,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
+                and verification.read(key'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)
@@ -108,7 +108,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(key'cell, .heap)
+                and verification.read(key'reach, .heap)
                 and verification.write(.heap)
                 and kill(self.buffer())
                 and kill(self.positions.buffer())
@@ -167,9 +167,10 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(key'cell, .heap)
+                and verification.read(key'reach, .heap)
                 and verification.write(.heap)
                 and kill(self.entries.buffer())
+                and kill(self.entries.positions.buffer())
                 and kill(.heap)
                 and system(),
     {
@@ -183,6 +184,7 @@ where
                 and verification.read(.heap)
                 and verification.write(.heap)
                 and kill(self.entries.buffer())
+                and kill(self.entries.positions.buffer())
                 and kill(.heap)
                 and system(),
     {
@@ -193,10 +195,11 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and verification.read(.heap)
+                and verification.read(key'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and kill(self.entries.buffer())
+                and kill(self.entries.positions.buffer())
                 and kill(.heap)
                 and system(),
     {
@@ -208,10 +211,11 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and verification.read(.heap)
+                and verification.read(key'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and kill(self.entries.buffer())
+                and kill(self.entries.positions.buffer())
                 and kill(.heap)
                 and system(),
     {

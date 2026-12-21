@@ -98,6 +98,7 @@ where
         SA: Type,
         requires SA :- Allocator,
         quote salloc: lift *SA,
+        requires separated(strings, self),
     {
         let byte_len = text.len();
         return error LexErr.SpanOverflow while byte_len > u32.MAX.as(usize);

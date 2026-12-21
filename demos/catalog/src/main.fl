@@ -16,7 +16,13 @@ struct Diagnostics {
     lower: usize,
 }
 
-fn lower(ast: *AstTree<map, file>, strings: *StringPool, diags: *Diagnostics) -> ?FileHir where quote map: *SourceMap, quote file: FileId {
+fn lower(ast: *AstTree<map, file>, strings: *StringPool, diags: *Diagnostics) -> ?FileHir
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    requires separated(ast, strings.buffer()),
+    requires separated(ast, strings.meta_view()),
+{
     let pkg = PackageId.new(0u16)?;
     let root = strings.intern("root")! {
         _ => return null,

@@ -280,7 +280,7 @@ impl Builder {
         module: ModuleId,
         .standalone: bool = false,
     ) -> #emit_diag !ResolveErr void where quote map: *SourceMap, quote file: FileId {
-        self.register_ast(AstInput<map, file> { tree: tree }, module, .standalone = standalone)
+        self.register_ast(AstInput<map, file> { tree: tree }, module, .standalone = standalone)#
     }
 
     fn register_ast(
@@ -709,7 +709,7 @@ where
             and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
             and system(),
 {
-    build_package_set_internal(packages, sources, strings, recover, macro_limits, macro_registry, true)
+    build_package_set_internal(packages, sources, strings, recover, macro_limits, macro_registry, true)#
 }
 
 pub fn extend_package_set(

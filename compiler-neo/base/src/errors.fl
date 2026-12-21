@@ -26,10 +26,12 @@ pub enum BaseErr {
 
 derive Clone, Copy, Eq, Debug for BaseErr;
 
-pub fn deliver_domain_alloc(
-    comptime D: Type,
-    result: ![AllocErr, D] T,
-) -> !DecideAllocErr(allocator) !D T where quote allocator: lift Type.vars.Any, T: Type {
+pub fn deliver_domain_alloc(comptime D: Type, result: ![AllocErr, D] T) -> !DecideAllocErr(allocator) !D T
+where
+    quote allocator: lift Type.vars.Any,
+    T: Type,
+    outcomes system(),
+{
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         result! {
             AllocErr.OutOfMemory => {

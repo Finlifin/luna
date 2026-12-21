@@ -234,7 +234,7 @@ pub unsafe fn from_utf8_unchecked(bytes: *Slice<u8>) -> &bytes.* str {
     raw.borrow_str<u8>(ptr, bytes.as_addr(), bytes.len())
 }
 
-pub fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> {
+pub pure fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> {
     let len = str_byte_length(text);
     if pos >= len {
         return null;
@@ -337,7 +337,7 @@ pub fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> {
     null
 }
 
-pub fn decode_utf8_char_back(text: str, end: u64) -> ?Tuple<char, u64> {
+pub pure fn decode_utf8_char_back(text: str, end: u64) -> ?Tuple<char, u64> {
     let len = str_byte_length(text);
     if end == 0 or end > len {
         return null;

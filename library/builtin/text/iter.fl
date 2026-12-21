@@ -10,7 +10,7 @@ use types.tuple.Tuple;
     both push-based `Iterator.drive` and pull-based `StepIterator.next`
     (plus `DoubleEndedIterator` / `ExactSizeIterator` where structurally exact).
 -}
-fn slice_or_empty(text: str, start: u64, end: u64) -> str {
+pure fn slice_or_empty(text: str, start: u64, end: u64) -> &text str {
     str_slice(text, start, end) match {
         s? => s,
         null => "",
@@ -126,7 +126,10 @@ impl Iterator for BytesIter {
 }
 
 impl StepIterator for BytesIter {
-    fn next(*self) -> ?u8 {
+    fn next(*self) -> ?u8
+    where
+        outcomes read(self) and write(self.start),
+    {
         let pos = self.start.*;
         if pos >= self.end.* {
             return null;
@@ -207,7 +210,10 @@ impl Iterator for CharsIter {
 }
 
 impl StepIterator for CharsIter {
-    fn next(*self) -> ?char {
+    fn next(*self) -> ?char
+    where
+        outcomes read(self) and write(self.start),
+    {
         if self.start.* >= self.end.* {
             return null;
         }
@@ -291,7 +297,10 @@ impl Iterator for CharIndicesIter {
 }
 
 impl StepIterator for CharIndicesIter {
-    fn next(*self) -> ?Tuple<u64, char> {
+    fn next(*self) -> ?Tuple<u64, char>
+    where
+        outcomes read(self) and write(self.start),
+    {
         let pos = self.start.*;
         if pos >= self.end.* {
             return null;
@@ -376,7 +385,10 @@ impl StepIterator for LinesIter {
         self.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos),
+    {
         let len = self.len.*;
         let start = self.pos.*;
         if start >= len {
@@ -458,7 +470,10 @@ impl StepIterator for SplitWhitespaceIter {
         self.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos),
+    {
         let text = self.text.*;
         let len = self.len.*;
         var cur = self.pos.*;
@@ -542,7 +557,10 @@ impl StepIterator for SplitAsciiWhitespaceIter {
         self.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos),
+    {
         let text = self.text.*;
         let len = self.len.*;
         var cur = self.pos.*;
@@ -627,7 +645,10 @@ impl StepIterator for SplitIter {
         self.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos, self.finished),
+    {
         if self.finished.* {
             return null;
         }
@@ -728,7 +749,10 @@ impl StepIterator for RSplitIter {
         self.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.end, self.finished),
+    {
         if self.finished.* {
             return null;
         }
@@ -815,7 +839,10 @@ impl StepIterator for SplitInclusiveIter {
         self.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos),
+    {
         let len = self.len.*;
         let start = self.pos.*;
         if start >= len {
@@ -901,7 +928,10 @@ impl StepIterator for SplitNIter {
         self.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos, self.remaining, self.finished),
+    {
         if self.finished.* or self.remaining.* == 0 {
             self.finished.* = true;
             return null;
@@ -994,7 +1024,10 @@ impl StepIterator for RSplitNIter {
         self.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.end, self.remaining, self.finished),
+    {
         if self.finished.* or self.remaining.* == 0 {
             self.finished.* = true;
             return null;
@@ -1086,7 +1119,10 @@ impl StepIterator for SplitTerminatorIter {
         self.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos),
+    {
         let len = self.len.*;
         let start = self.pos.*;
         if start >= len {
@@ -1172,7 +1208,10 @@ impl StepIterator for RSplitTerminatorIter {
         self.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.end, self.finished),
+    {
         if self.finished.* {
             return null;
         }
@@ -1261,7 +1300,10 @@ impl StepIterator for MatchIndicesIter {
         self.text.*
     }
 
-    fn next(*self) -> ?Tuple<u64, str> {
+    fn next(*self) -> ?Tuple<u64, str>
+    where
+        outcomes read(self) and write(self.pos, self.finished),
+    {
         if self.finished.* {
             return null;
         }
@@ -1348,7 +1390,10 @@ impl StepIterator for RMatchIndicesIter {
         self.text.*
     }
 
-    fn next(*self) -> ?Tuple<u64, str> {
+    fn next(*self) -> ?Tuple<u64, str>
+    where
+        outcomes read(self) and write(self.end, self.finished),
+    {
         if self.finished.* {
             return null;
         }
@@ -1431,7 +1476,10 @@ impl StepIterator for MatchesIter {
         self.inner.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.inner.pos, self.inner.finished),
+    {
         self.inner.as(StepIterator).next() match {
             (_, s)? => s,
             null => null,
@@ -1485,7 +1533,10 @@ impl StepIterator for RMatchesIter {
         self.inner.text.*
     }
 
-    fn next(*self) -> ?str {
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.inner.end, self.inner.finished),
+    {
         self.inner.as(StepIterator).next() match {
             (_, s)? => s,
             null => null,

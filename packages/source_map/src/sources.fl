@@ -354,13 +354,13 @@ where
     where
         c: Type.vars.Closure,
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, read'cell)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), read'reach)
+                and verification.read(name, .heap, .external)
+                and write(.heap, .external)
+                and connect(name, .external)
                 and kill(self.files.buffer())
                 and kill(self.names.buffer())
-                and verification.read(.heap)
-                and write(.heap)
-                and kill(.heap)
+                and kill(.heap, .external)
                 and system(),
     {
         if self.latest(name) is cached? do {
