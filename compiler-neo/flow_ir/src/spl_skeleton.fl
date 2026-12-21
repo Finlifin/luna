@@ -1149,6 +1149,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     var ctx = SplProjectCtx<.A = A, .allocator = alloc> {
         skel: SplSkeleton<.A = A, .allocator = alloc>.new(),
@@ -1176,6 +1182,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let proj = try_project_flow_to_spl_with_defs(graph)!;
     proj.skel

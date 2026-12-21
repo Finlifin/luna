@@ -63,7 +63,7 @@ impl FlowTx {
         requires A :- Allocator,
         quote alloc: lift *A,
         outcomes
-            modify(graph)
+            modify(graph, A.as(Allocator).alloc_state_view(alloc))
                 and kill(
                     graph.hot_view(),
                     graph.cold_view(),
@@ -71,6 +71,7 @@ impl FlowTx {
                     graph.extra_view(),
                     graph.state_view(),
                     graph.undo_view(),
+                    graph.env_view(),
                     .heap,
                 )
                 and read(.heap)
