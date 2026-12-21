@@ -106,8 +106,19 @@ fn transported_element_buffer_disjoint(kill_place: Place, view_place: Place) -> 
     builtin.math.bit_and(kill_place.indirect, tail_mask) != 0u32
 }
 
-fn param_type_ref(body: *luna_body_ir.BodyIr, ordinal: u32) -> ?TypeRef {
+fn formal_type_ref(body: *luna_body_ir.BodyIr, root: places.Root, ordinal: u32) -> ?TypeRef {
     let locals = body.locals_slice();
+    if root == .env_param {
+        let envs = body.env_params_slice();
+        for i in 0usize..envs.len() {
+            if envs[i].hole_index.*.as(u32) == ordinal {
+                let meta? = locals.get(envs[i].local.*.index()) else { return null; }
+                return meta.ty;
+            }
+        }
+        return null;
+    }
+    return null while root != .param;
     var current = 0u32;
     for i in 0usize..locals.len() {
         if locals[i].is_param.* and not locals[i].is_env_param.* {
@@ -116,6 +127,190 @@ fn param_type_ref(body: *luna_body_ir.BodyIr, ordinal: u32) -> ?TypeRef {
         }
     }
     null
+}
+
+fn param_type_ref(body: *luna_body_ir.BodyIr, ordinal: u32) -> ?TypeRef =
+    formal_type_ref(body, .param, ordinal);
+
+fn param_binds_env_param(
+    pool: *SemanticPool,
+    body: *luna_body_ir.BodyIr,
+    ty_env: RuntimeEnvId,
+    env_ordinal: u32,
+) -> bool {
+    return false while ty_env.is_empty();
+    let count = pool.env_len(ty_env);
+    var env_local: ?u32 = null;
+    let envs = body.env_params_slice();
+    for i in 0usize..envs.len() {
+        if envs[i].hole_index.*.as(u32) == env_ordinal {
+            env_local = envs[i].local.*.raw_u32();
+            break;
+        }
+    }
+    for i in 0usize..count {
+        let atom? = pool.env_atom(ty_env, i) else { continue; }
+        atom.kind match {
+            .bound_var if atom.inherited_slot().is_none() and atom.payload_a == env_ordinal => return true,
+            .rigid_param
+                if atom.payload_a == body.owner.*.raw_u32()
+                    and atom.payload_b == env_ordinal => return true,
+            .local_slot if atom.payload_b == 0u32 and env_local == atom.payload_a => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+fn collect_open_trait_bounds(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    ptc: ?*luna_resolution.PtcSolver,
+    open_ty: TermId,
+    out: *Vec<DeclId>,
+) {
+    let wits = body.witnesses_slice();
+    for i in 0usize..wits.len() {
+        let w = wits[i].*;
+        continue while not (w.kind matches .caller_assumption(_));
+        continue while peel_type(fc.pool, w.subject.core) != open_ty;
+        if not out.as_slice().contains(w.trait_decl.ref) {
+            out.push(w.trait_decl);
+        }
+    }
+    let solver? = ptc else { return; }
+    var seen = Vec<DeclId>.new();
+    let total_lanes = 1usize + fc.mounted_image_count();
+    for k in 0usize..total_lanes {
+        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+        let count = fc.impl_count(lane)! {
+            _ => continue,
+        }
+        for i in 0usize..count {
+            let entry = fc.impl_entry(lane, i)! {
+                _ => break,
+            }
+            continue while entry.inherent or entry.negative;
+            let tr = entry.trait_decl;
+            continue while seen.as_slice().contains(tr.ref) or out.as_slice().contains(tr.ref);
+            seen.push(tr);
+            let prop = luna_resolution.PtcProp.trait_sat {
+                subject: TypeRef.pure_core(open_ty),
+                trait_decl: tr,
+                args: luna_base.ExtraSlice.EMPTY,
+                phase: .runtime_phase,
+            }
+            if solver.prove(prop, .pool = fc.pool, .fuel = 4096u32) matches .proved(_) {
+                out.push(tr);
+            }
+        }
+    }
+}
+
+fn trait_has_blanket_impl(fc: *luna_fcu.Fcu, trait_decl: DeclId) -> bool {
+    let total_lanes = 1usize + fc.mounted_image_count();
+    for k in 0usize..total_lanes {
+        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+        let bucket = fc.impl_bucket(lane, trait_decl, luna_fcu.BLANKET)! {
+            _ => return true,
+        }
+        for i in bucket.start_usize()..bucket.end_usize() {
+            let entry = fc.impl_entry(lane, i)! {
+                _ => return true,
+            }
+            continue while entry.trait_decl != trait_decl or entry.inherent or entry.negative;
+            return true;
+        }
+    }
+    false
+}
+
+fn closed_type_has_direct_impl(fc: *luna_fcu.Fcu, trait_decl: DeclId, core: TermId) -> bool {
+    let total_lanes = 1usize + fc.mounted_image_count();
+    for k in 0usize..total_lanes {
+        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+        let bucket = fc.impl_bucket_for(lane, trait_decl, core)! {
+            _ => return true,
+        }
+        for i in bucket.start_usize()..bucket.end_usize() {
+            let entry = fc.impl_entry(lane, i)! {
+                _ => return true,
+            }
+            continue while entry.trait_decl != trait_decl or entry.inherent or entry.negative;
+            return true;
+        }
+    }
+    false
+}
+
+-- True iff a closed concrete type (or any by-value subobject within depth 8)
+-- has a matching impl of `trait_decl`, or is opaque/non-closed/corrupt
+-- (fail-closed). Never crosses pointer indirections for subobjects.
+fn closed_type_may_satisfy_trait(
+    fc: *luna_fcu.Fcu,
+    trait_decl: DeclId,
+    raw_ty: TermId,
+    env: Slice<TermId>,
+    depth: u32,
+) -> bool {
+    return true while depth >= 8u32;
+    let rt = resolve_in_env(fc.pool, raw_ty, env);
+    let pool = fc.pool;
+    return true while is_opaque_or_raw(pool, rt.core, false);
+    let tag = pool.tag_of(rt.core);
+    return true while tag matches .contextual_closure or .closure_qualified or .closure_context_value;
+    return true while closed_type_has_direct_impl(fc, trait_decl, rt.core);
+    return false while tag == RawTermTag.pointer;
+    var step = SubobjectStep {}
+    return true while not expand_subobjects(fc, rt, step.ref);
+    let child_env = step.env_kind match {
+        .inherit => rt.env,
+        .empty => Slice<TermId>.empty(),
+        .nominal_args => step.nominal_args.as_slice(),
+    }
+    for i in 0usize..step.items.len() {
+        return true while closed_type_may_satisfy_trait(
+            fc,
+            trait_decl,
+            step.items.get(i).unwrap(),
+            child_env,
+            depth + 1u32,
+        );
+    }
+    false
+}
+
+-- Orphan-rule closed-world disjointness for a structural `quote` env handle
+-- whose pointee is a trait-bounded open type parameter (`requires A :- Tr`):
+-- if `Tr` has no blanket impl and every buffer element type is closed and
+-- neither it nor any by-value subobject implements `Tr`, then no valid
+-- instantiation of `A` can reside inside that buffer.
+fn typed_buffer_may_invalidate_open_env(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    ptc: ?*luna_resolution.PtcSolver,
+    elems: Slice<TermId>,
+    q_inner: TermId,
+) -> bool {
+    var traits = Vec<DeclId>.new();
+    collect_open_trait_bounds(fc, body, ptc, q_inner, traits.ref);
+    for t in 0usize..traits.len() {
+        let tr = traits.get(t).unwrap();
+        continue while trait_has_blanket_impl(fc, tr);
+        var all_excluded = true;
+        for i in 0usize..elems.len() {
+            let e_p = elems[i].*;
+            if
+                not luna_pool.all_closed(fc.pool, [e_p].as_slice())
+                    or closed_type_may_satisfy_trait(fc, tr, e_p, Slice<TermId>.empty(), 0u32)
+            {
+                all_excluded = false;
+                break;
+            }
+        }
+        return false while all_excluded;
+    }
+    true
 }
 
 fn slot_type(body: *luna_body_ir.BodyIr, slot: graphs.Slot) -> ?TermId {
@@ -738,8 +933,8 @@ fn resolve_place_storage(
     place: Place,
     out: *PlaceStorage,
 ) -> bool {
-    return false while place.root != .param;
-    let tref? = param_type_ref(body, place.ordinal) else { return false; }
+    return false while not (place.root matches .param or .env_param);
+    let tref? = formal_type_ref(body, place.root, place.ordinal) else { return false; }
     let pool = fc.pool;
     let ty_env = tref.env;
     var cur = peel_type(pool, tref.core);
@@ -1159,32 +1354,71 @@ fn pointee_types_may_alias(
 
 -- Type- and storage-region-based aliasing check: decides whether killing `p`
 -- can invalidate the recorded view `link` across same-param sibling buffers
--- or distinct parameters, falling back to cross-parameter pointee/view parity.
+-- or distinct parameters/env-params, falling back to cross-parameter pointee/view parity.
 fn kill_may_invalidate_view(
     fc: *luna_fcu.Fcu,
     body: *luna_body_ir.BodyIr,
     p: Place,
     link: graphs.Link,
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> bool {
     let q = link.place;
-    return true while p.root != .param or q.root != .param;
-    let same_param = p.ordinal == q.ordinal;
+    return true while not (p.root matches .param or .env_param)
+        or not (q.root matches .param or .env_param);
+    let same_param = p.root == q.root and p.ordinal == q.ordinal;
     if same_param and not sibling_indirect_kill(p, q, .require_direct_view = false) {
         return true;
     }
-    let raw_p? = param_type_ref(body, p.ordinal) else { return true; }
-    let raw_q? = param_type_ref(body, q.ordinal) else { return true; }
+    let raw_p? = formal_type_ref(body, p.root, p.ordinal) else { return true; }
+    let raw_q? = formal_type_ref(body, q.root, q.ordinal) else { return true; }
     let p_ty = peel_type(fc.pool, raw_p.core);
     let q_ty = peel_type(fc.pool, raw_q.core);
     let p_is_ptr = fc.pool.tag_of(p_ty) == RawTermTag.pointer;
     let q_is_ptr = fc.pool.tag_of(q_ty) == RawTermTag.pointer;
     return false while not same_param and p_is_ptr and memory_flow.read_only_view_type(fc, q_ty);
 
+    -- A container parameter whose own runtime-dependent type binds `quote`
+    -- handle `q` (`env_param`) strictly depends on `q`; reallocating or freeing
+    -- an indirect buffer owned by that container cannot destroy `q` itself.
+    if
+        not same_param
+            and p.root == .param
+            and p.indirect != 0u32
+            and p.depth > 0u32
+            and q.root == .env_param
+            and q.depth == 0u32
+            and link.structural
+            and param_binds_env_param(fc.pool, body, raw_p.env, q.ordinal)
+    {
+        return false;
+    }
+
     var sp = PlaceStorage {}
     if resolve_place_storage(fc, body, p, sp.ref) {
         sp.region match {
             .opaque_buffer => return true,
             .typed_buffer { owner: _ } => {
+                if
+                    not same_param
+                        and p.root == .param
+                        and q.root == .env_param
+                        and q.depth == 0u32
+                        and link.structural
+                        and q_is_ptr
+                {
+                    if TermId.from_raw(fc.pool.data_of(q_ty)) is raw_qi? do {
+                        let q_inner = peel_type(fc.pool, raw_qi);
+                        if is_type_var(fc.pool, q_inner) {
+                            return typed_buffer_may_invalidate_open_env(
+                                fc,
+                                body,
+                                ptc,
+                                sp.elems.as_slice(),
+                                q_inner,
+                            );
+                        }
+                    }
+                }
                 var sq = PlaceStorage {}
                 if resolve_place_storage(fc, body, q, sq.ref) {
                     return regions_may_alias(fc, body, sp.ref, sq.ref, link);

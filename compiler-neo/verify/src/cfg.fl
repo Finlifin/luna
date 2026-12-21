@@ -311,6 +311,25 @@ impl Builder {
         }
     }
 
+    -- Attach lexical parents for executable expressions inside an unreachable
+    -- arm's pattern without introducing any CFG edge from the scrutinee.
+    fn attach_pattern_children(*self, body: *BodyIr, id: PatId, depth: usize) -> !VerifyErr void {
+        return error VerifyErr.CfgMalformed while depth > 256usize;
+        let node = pattern_tree.Node.read(body, id)!;
+        if node.op matches .guard or .then_op {
+            let raw = if node.op == RawPatOp.guard {
+                node.first.as(u32)
+            } else {
+                body.pat_extra_slice().get(node.first).ok_or(VerifyErr.CfgMalformed)!
+            }
+            let value = ExprId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+            let _ = self.child(value)!;
+        }
+        for i in 0usize..node.children {
+            self.attach_pattern_children(body, node.child(body, i)!, depth + 1usize)!;
+        }
+    }
+
     fn alternatives(*self, body: *BodyIr, source: ExprId, pi: MatchPlanIdx) -> !VerifyErr void {
         let plan = body.plan_of(pi).ok_or(VerifyErr.CfgMalformed)!;
         return error VerifyErr.CfgMalformed while plan.arms.end_usize() > body.arms_slice().len();
@@ -319,7 +338,14 @@ impl Builder {
 
         for i in plan.arms.start_usize()..plan.arms.end_usize() {
             let arm = body.arms_slice()[i].*;
-            continue while not arm.reachable;
+            if not arm.reachable {
+                let _ = self.child(arm.body)!;
+                if arm.guard is g? do {
+                    let _ = self.child(g)!;
+                }
+                self.attach_pattern_children(body, arm.pattern, 0usize)!;
+                continue;
+            }
 
             let entry = self.child(arm.body)!;
             var first = entry;

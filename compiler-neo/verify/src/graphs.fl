@@ -59,6 +59,58 @@ fn immutable_storage(fc: ?*luna_fcu.Fcu, p: Place) -> bool {
     element_origins.scalar(unit.pool, ty.term())
 }
 
+-- An immutable zero-sized nominal struct singleton (e.g. `DefaultAllocator.default`
+-- backed by `SystemAllocator.GLOBAL`) occupies zero mutable bytes and cannot alias
+-- any distinct non-overlapping storage root.
+fn stateless_global_singleton(fc: ?*luna_fcu.Fcu, p: Place) -> bool {
+    return false while p.root != .global or p.depth != 0u32 or p.indirect != 0u32;
+    let unit? = fc else { return false; }
+    let decl? = luna_base.DeclId.new(p.ordinal) else { return false; }
+    if unit.decls.source(decl) is source? do {
+        if source.owner.item_tag != .const_def {
+            return false while source.owner.item_tag != .static_def
+                or source.owner.modifiers.is_mutable
+                or source.owner.body.is_none();
+        }
+    } else {
+        let meta = unit.metadata(decl)! {
+            _ => return false,
+        }
+        if not meta.is_static {
+            let val = unit.const_value(decl)! {
+                _ => return false,
+            }
+            return false while val.is_none();
+        } else {
+            return false while meta.is_mutable_static or meta.is_uninit_static;
+        }
+    }
+    let saved = unit.signature(decl)! {
+        _ => return false,
+    }
+    let sig_ty? = saved else { return false; }
+    var core = alias_domain.peel_type(unit.pool, sig_ty.term());
+    if unit.pool.tag_of(core) == luna_pool.RawTermTag.pointer {
+        let inner? = luna_pool.TermId.from_raw(unit.pool.data_of(core)) else { return false; }
+        core = alias_domain.peel_type(unit.pool, inner);
+    }
+    return false while not (unit.pool.tag_of(core) matches .nominal or .nominal_nullary);
+    let ty_decl? = luna_resolution.nominal_head(unit, core) else { return false; }
+    let ty_meta = unit.metadata(ty_decl)! {
+        _ => return false,
+    }
+    return false while ty_meta.kind != .structure or not ty_meta.fields.is_empty();
+    if unit.decls.source(ty_decl) is src? do {
+        return src.owner.item_tag == .struct_def;
+    }
+    return true while unit.upstream(ty_decl).is_some();
+    let ty_layout = unit.layout(ty_decl)! {
+        _ => return false,
+    }
+    let lay? = ty_layout else { return false; }
+    lay.size == 0u64
+}
+
 impl ResourceGraph {
     fn permits_indirect_return(
         *self,
@@ -212,8 +264,10 @@ impl ResourceGraph {
         self.sites.push(id);
     }
 
-    fn separated(*self, a: Place, b: Place) -> bool {
+    fn separated(*self, a: Place, b: Place, .fc: ?*luna_fcu.Fcu = null) -> bool {
         return true while a.disjoint(b);
+        return true while not a.overlaps(b)
+            and (stateless_global_singleton(fc, a) or stateless_global_singleton(fc, b));
         view_relations.separated(self.obligations.as_slice(), a, b)
     }
 
@@ -255,8 +309,14 @@ impl ResourceGraph {
         return error VerifyErr.SeparationUnproven(MemoryIssue { id: id, fact: f });
     }
 
-    fn require_separation(*self, a: Place, b: Place, id: ExprId) -> !VerifyErr void {
-        return while self.separated(a, b);
+    fn require_separation(
+        *self,
+        a: Place,
+        b: Place,
+        id: ExprId,
+        .fc: ?*luna_fcu.Fcu = null,
+    ) -> !VerifyErr void {
+        return while self.separated(a, b, .fc = fc);
         let f = Fact { action: .separated, place: a, target: b }
         return error VerifyErr.SeparationUnproven(MemoryIssue { id: id, fact: f });
     }
@@ -648,6 +708,7 @@ impl DependencyGraph {
         .resources: ?*ResourceGraph = null,
         .fc: ?*luna_fcu.Fcu = null,
         .body: ?*luna_body_ir.BodyIr = null,
+        .ptc: ?*luna_resolution.PtcSolver = null,
     ) {
         self.clear_isolated_place(p);
         return while self.edges.is_empty();
@@ -678,14 +739,13 @@ impl DependencyGraph {
                 continue while link.killed.is_some()
                     or not (p.root matches .param or .env_param)
                     or not (link.place.root matches .param or .env_param)
-                    or proof.separated(p, link.place);
+                    or proof.separated(p, link.place, .fc = fc);
                 if fc is unit? do {
                     if body is ir? do {
                         continue while alias_domain.param_is_open_by_value(unit, ir, p)
                             or alias_domain.param_is_open_by_value(unit, ir, link.place);
-                        continue while p.root == .param
-                            and link.place.root == .param
-                            and not alias_domain.kill_may_invalidate_view(unit, ir, p, link);
+                        continue while not alias_domain
+                            .kill_may_invalidate_view(unit, ir, p, link, .ptc = ptc);
                     }
                 }
                 link.alias = p;
@@ -709,9 +769,11 @@ impl DependencyGraph {
         resources: *ResourceGraph,
         .fc: ?*luna_fcu.Fcu = null,
         .body: ?*luna_body_ir.BodyIr = null,
+        .ptc: ?*luna_resolution.PtcSolver = null,
     ) -> !VerifyErr void {
         fact.action match {
-            .kill => self.invalidate(fact.place, at, .resources = resources, .fc = fc, .body = body),
+            .kill =>
+                self.invalidate(fact.place, at, .resources = resources, .fc = fc, .body = body, .ptc = ptc),
             .move => self.invalidate(fact.place, at),
             .write => self.invalidate(fact.place, at, .layout_only = true),
             .connect => {

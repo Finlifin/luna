@@ -1008,6 +1008,63 @@ struct Forward {
     no: Cases,
 }
 
+fn skip_recipe_projection(words: Slice<u32>, at: usize) -> ?usize {
+    return null while at + 3usize > words.len();
+    let depth = words[at + 2usize].*;
+    return null while depth > Place.MAX_DEPTH;
+    let next = at + 3usize + depth.as(usize);
+    return null while next > words.len();
+    next
+}
+
+fn skip_recipe_limit(words: Slice<u32>, at: usize, depth: u32) -> ?usize {
+    return null while depth >= 64u32;
+    let p1 = skip_recipe_projection(words, at)?;
+    let conv = words.get(p1)?;
+    let p2 = if conv == 0u32 { p1 + 1usize } else { p1 + 2usize }
+    return null while p2 > words.len();
+    let p3 = skip_recipe_operand(words, p2, depth + 1u32)?;
+    let has_exc = words.get(p3)?;
+    if has_exc == 0u32 {
+        return p3 + 1usize;
+    }
+    return null while has_exc != 1u32;
+    skip_recipe_condition(words, p3 + 1usize, depth + 1u32)
+}
+
+fn skip_recipe_operand(words: Slice<u32>, at: usize, depth: u32) -> ?usize {
+    return null while depth >= 64u32;
+    let tag = words.get(at)?;
+    tag match {
+        0u32 or 5u32 => if at + 2usize <= words.len() { at + 2usize } else { null },
+        1u32 => if at + 5usize <= words.len() { at + 5usize } else { null },
+        2u32 => skip_recipe_projection(words, at + 1usize),
+        3u32 => {
+            let p1 = skip_recipe_projection(words, at + 1usize)?;
+            skip_recipe_projection(words, p1)
+        },
+        4u32 => if at + 3usize <= words.len() { at + 3usize } else { null },
+        6u32 => skip_recipe_limit(words, at + 1usize, depth + 1u32),
+        7u32 => {
+            let p1 = skip_recipe_limit(words, at + 1usize, depth + 1u32)?;
+            skip_recipe_projection(words, p1)
+        },
+        _ => null,
+    }
+}
+
+fn skip_recipe_condition(words: Slice<u32>, at: usize, depth: u32) -> ?usize {
+    return null while depth >= 64u32;
+    let tag = words.get(at)?;
+    if tag == 8u32 or tag == 9u32 {
+        let p1 = skip_recipe_condition(words, at + 1usize, depth + 1u32)?;
+        return skip_recipe_condition(words, p1, depth + 1u32);
+    }
+    return null while tag > 7u32;
+    let p1 = skip_recipe_operand(words, at + 1usize, depth + 1u32)?;
+    skip_recipe_operand(words, p1, depth + 1u32)
+}
+
 -- Match before simplifying. At a call inside a branch, the caller
 -- and callee may already state exactly the same compound condition.
 struct Recipe {
@@ -1106,6 +1163,8 @@ impl Recipe {
 
     -- A conjunction implies each of its conjuncts. A disjunction
     -- implies neither operand unless the path excludes the other.
+    -- Conversely, implying either disjunct of a disjunction target
+    -- implies the disjunction target itself.
     fn implied(*self, body: *BodyIr, id: ExprId, encoding: *Encoding, depth: u32) -> bool {
         return false while depth >= 64u32 or self.fuel.* == 0u32;
         self.fuel.* -= 1u32;
@@ -1120,9 +1179,38 @@ impl Recipe {
                 return true while self.same(body, id, exact.ref);
             }
         }
+        return true while self.upper_bound(body, id, encoding);
+        let target = self.words.*;
+        if target.len() > 1usize and target[0usize].* == 9u32 {
+            if skip_recipe_condition(target, 1usize, 0u32) is mid? do {
+                if skip_recipe_condition(target, mid, 0u32) == target.len() {
+                    var left_part = Recipe {
+                        bits: self.bits.*,
+                        words: target.slice(1usize, mid).unwrap(),
+                        fuel: self.fuel.*,
+                    }
+                    if
+                        left_part.ref.same(body, id, encoding)
+                            or left_part.ref.implied(body, id, encoding, depth + 1u32)
+                    {
+                        self.fuel.* = left_part.fuel;
+                        return true;
+                    }
+                    var right_part = Recipe {
+                        bits: self.bits.*,
+                        words: target.slice(mid, target.len()).unwrap(),
+                        fuel: left_part.fuel,
+                    }
+                    let matched =
+                        right_part.ref.same(body, id, encoding)
+                            or right_part.ref.implied(body, id, encoding, depth + 1u32);
+                    self.fuel.* = right_part.fuel;
+                    return true while matched;
+                }
+            }
+        }
         let view = BodyExprView<.body = body> { id: id }
         let .arithmetic(.binary { op, left, right }) = view else { return false; }
-        return true while self.upper_bound(body, id, encoding);
         if op == RawOp.and_op {
             return self.implied(body, left, encoding, depth + 1u32)
                 or self.implied(body, right, encoding, depth + 1u32);
@@ -1386,4 +1474,61 @@ test entry_guards_constrain_operations_and_preserve_first_match {
     std.panic.assert(conditional_write(null, null) matches error VerifyErr.FootprintExceeded(_));
     conditional_write(null, true).unwrap();
     std.panic.assert(conditional_write(null, false) matches error VerifyErr.FootprintExceeded(_));
+}
+
+test wave29b_recipe_disjunction_implication_and_negative_controls {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let decl = fc.ref.decls.add();
+    var b = BodyIrBuilder.new(decl);
+    let usize_ty = TypeRef.pure_core(TermId.ty_usize);
+    let bit = TypeRef.pure_core(TermId.ty_bool);
+    let type_ty = TypeRef.pure_core(TermId.ty_type);
+    let p_len = b.push_local(memory_tests.param(usize_ty)).unwrap();
+    let p_max = b.push_local(memory_tests.param(usize_ty)).unwrap();
+    let p_cap = b.push_local(memory_tests.param(usize_ty)).unwrap();
+
+    let t_var = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let t_expr = b.push_expr(RawOp.type_value, t_var.raw_u32().as(u64), type_ty);
+    let size_of_t = b.push_expr(RawOp.type_layout, pack2(0u32, t_expr.raw_u32()), usize_ty);
+    let zero = b.push_expr(RawOp.lit_u64, 0u64, usize_ty);
+    let one = b.push_expr(RawOp.lit_u64, 1u64, usize_ty);
+    let is_zst = b.push_expr(RawOp.int_eq, pack2(size_of_t.raw_u32(), zero.raw_u32()), bit);
+    let len0 = b.local_read(p_len).unwrap();
+    let max0 = b.local_read(p_max).unwrap();
+    let cap0 = b.local_read(p_cap).unwrap();
+    let lt_max = b.push_expr(RawOp.int_lt, pack2(len0.raw_u32(), max0.raw_u32()), bit);
+    let lt_cap = b.push_expr(RawOp.int_lt, pack2(len0.raw_u32(), cap0.raw_u32()), bit);
+    let le_cap = b.push_expr(RawOp.int_le, pack2(len0.raw_u32(), cap0.raw_u32()), bit);
+    let zst_and = b.push_expr(RawOp.and_op, pack2(is_zst.raw_u32(), lt_max.raw_u32()), bit);
+    let generic_cond = b.push_expr(RawOp.or_op, pack2(zst_and.raw_u32(), lt_cap.raw_u32()), bit);
+
+    -- Specialized non-ZST condition: `(1usize == 0usize and len < max) or len < cap`.
+    let one_eq_zero = b.push_expr(RawOp.int_eq, pack2(one.raw_u32(), zero.raw_u32()), bit);
+    let spec_and = b.push_expr(RawOp.and_op, pack2(one_eq_zero.raw_u32(), lt_max.raw_u32()), bit);
+    let spec_cond = b.push_expr(RawOp.or_op, pack2(spec_and.raw_u32(), lt_cap.raw_u32()), bit);
+    let body = b.finish(spec_cond).unwrap();
+
+    var encoded = Vec<u32>.new();
+    let enc = Encoding { pool: pool }
+    std.panic.assert(encode_condition(body.ref, generic_cond, encoded.ref, 0u32, enc.ref));
+    std.panic.assert_eq(skip_recipe_condition(encoded.as_slice(), 0usize, 0u32).unwrap(), encoded.len());
+
+    -- Positive 1: `len < cap` implies `(size_of(T) == 0 and len < max) or len < cap`.
+    var r1 = Recipe { bits: 64u8, words: encoded.as_slice() }
+    std.panic.assert(not r1.ref.same(body.ref, lt_cap, enc.ref));
+    std.panic.assert(r1.ref.implied(body.ref, lt_cap, enc.ref, 0u32));
+
+    -- Positive 2: specialized non-ZST `(1 == 0 and len < max) or len < cap` implies generic recipe.
+    var r2 = Recipe { bits: 64u8, words: encoded.as_slice() }
+    std.panic.assert(not r2.ref.same(body.ref, spec_cond, enc.ref));
+    std.panic.assert(r2.ref.implied(body.ref, spec_cond, enc.ref, 0u32));
+
+    -- Negative 1: `len <= cap` MUST NOT imply the disjunction recipe.
+    var r3 = Recipe { bits: 64u8, words: encoded.as_slice() }
+    std.panic.assert(not r3.ref.implied(body.ref, le_cap, enc.ref, 0u32));
+
+    -- Negative 2: `len < max` alone (without `size_of(T) == 0`) MUST NOT imply the disjunction recipe.
+    var r4 = Recipe { bits: 64u8, words: encoded.as_slice() }
+    std.panic.assert(not r4.ref.implied(body.ref, lt_max, enc.ref, 0u32));
 }

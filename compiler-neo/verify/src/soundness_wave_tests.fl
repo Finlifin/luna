@@ -7535,3 +7535,358 @@ test wave28a_direct_effect_allows_empty_outcomes_while_capturing_async_and_pure_
     }
     std.panic.assert(res6b.is_ok());
 }
+
+-- ── Wave 29B Add-on + #1681 (CFG unreachable arm jumps, env_param aliasing, async sync write) ──
+test wave29b_unreachable_match_arm_jump_builds_cfg_without_making_arm_reachable {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let owner = fc.decls.add();
+    let u32_t = ty(TermId.ty_u32);
+    let unit_t = ty(TermId.ty_unit);
+    let noreturn_t = ty(TermId.ty_noreturn);
+
+    -- Positive: `loop { match x { _ => break, _ if cond => continue } }` where the
+    -- second arm is unreachable (`arm.reachable == false`) and contains both a guard
+    -- and a `continue` targeting the enclosing loop. `build_cfg` must attach lexical
+    -- parents so `resolve_jumps` succeeds while keeping the unreachable arm dead.
+    var b = BodyIrBuilder.new(owner);
+    let lbl = b.push_local(local_meta(unit_t)).unwrap();
+    let scrut = b.push_expr(RawOp.lit_u64, 0u64, u32_t);
+    let live_brk = b.push_expr(RawOp.break_op, pack2(lbl.raw_u32(), 0u32), noreturn_t);
+    let dead_guard = b.push_expr(RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
+    let dead_cont = b.push_expr(RawOp.continue_op, lbl.raw_u32().as(u64), noreturn_t);
+    let w0 = b.push_pattern(RawPatOp.wild, 0u64);
+    let w1 = b.push_pattern(RawPatOp.wild, 0u64);
+    let arms =
+        [
+            MatchArm { pattern: w0, body: live_brk },
+            MatchArm { pattern: w1, guard: dead_guard, body: dead_cont },
+        ];
+    let plan = b.compile_match(u32_t, arms.as_slice()).unwrap();
+    let m = b.match_expr(scrut, plan, unit_t).unwrap();
+    let lp = b.push_expr(RawOp.loop_op, pack2(lbl.raw_u32(), m.raw_u32()), unit_t);
+    let body = b.finish(lp).unwrap();
+    std.panic.assert(not body.arms_slice()[1usize].reachable.*);
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert(graph.reachable(live_brk));
+    std.panic.assert(not graph.reachable(dead_cont));
+    std.panic.assert(not graph.reachable(dead_guard));
+
+    -- Negative control: a `continue` inside an unreachable arm with NO enclosing loop
+    -- must still fail `VerifyErr.CfgMalformed`.
+    var b_bad = BodyIrBuilder.new(owner);
+    let orphan_lbl = b_bad.push_local(local_meta(unit_t)).unwrap();
+    let s_bad = b_bad.push_expr(RawOp.lit_u64, 0u64, u32_t);
+    let ok_val = b_bad.push_expr(RawOp.unit, 0u64, unit_t);
+    let bad_cont = b_bad.push_expr(RawOp.continue_op, orphan_lbl.raw_u32().as(u64), noreturn_t);
+    let bw0 = b_bad.push_pattern(RawPatOp.wild, 0u64);
+    let bw1 = b_bad.push_pattern(RawPatOp.wild, 0u64);
+    let bad_arms = [MatchArm { pattern: bw0, body: ok_val }, MatchArm { pattern: bw1, body: bad_cont }];
+    let bad_plan = b_bad.compile_match(u32_t, bad_arms.as_slice()).unwrap();
+    let bad_m = b_bad.match_expr(s_bad, bad_plan, unit_t).unwrap();
+    let bad_body = b_bad.finish(bad_m).unwrap();
+    std.panic.assert(build_cfg(bad_body.ref) matches error VerifyErr.CfgMalformed);
+}
+
+test wave29b_env_param_alias_filtering_and_stateless_global_separation {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let pkg0 = luna_base.PackageId.new(0u16).unwrap();
+    let site = ExprId.new(0u32).unwrap();
+
+    -- Trait `AllocTrait`, concrete `Arena` (implements `AllocTrait`), closed non-alloc
+    -- struct `Quad { x: f32 }`, and `FakeVec<T> { raw_addr: usize, len: usize }`.
+    let alloc_trait = fc.decls.add(.exported = true);
+    let blanket_trait = fc.decls.add(.exported = true);
+    let arena_decl = fc.decls.add(.exported = true);
+    let arena_ty = pool.alloc_term(RawTermTag.nominal_nullary, arena_decl.raw_u32());
+    std.panic.assert(fc.decls.set_fields(arena_decl, [TermId.ty_usize].as_slice()));
+    let quad_decl = fc.decls.add(.exported = true);
+    let quad_ty = pool.alloc_term(RawTermTag.nominal_nullary, quad_decl.raw_u32());
+    std.panic.assert(fc.decls.set_fields(quad_decl, [TermId.ty_f32].as_slice()));
+    let vec_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(vec_decl, [TermId.ty_usize, TermId.ty_usize].as_slice()));
+
+    let a_open = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let t_open = pool.try_bound(0u32, 1u32, 0u32).unwrap();
+    let ptr_a = pool.alloc_term(RawTermTag.pointer, a_open.raw_u32());
+    let lift_ptr_a = pool.alloc_term(RawTermTag.lift_op, ptr_a.raw_u32());
+    let ptr_t = pool.alloc_term(RawTermTag.pointer, t_open.raw_u32());
+    let lift_ptr_t = pool.alloc_term(RawTermTag.lift_op, ptr_t.raw_u32());
+    let ptr_arena = pool.alloc_term(RawTermTag.pointer, arena_ty.raw_u32());
+    let lift_ptr_arena = pool.alloc_term(RawTermTag.lift_op, ptr_arena.raw_u32());
+
+    let vec_u8 = pool.application(RawTermTag.nominal, vec_decl, [TermId.ty_u8].as_slice());
+    let vec_quad = pool.application(RawTermTag.nominal, vec_decl, [quad_ty].as_slice());
+    let vec_arena = pool.application(RawTermTag.nominal, vec_decl, [arena_ty].as_slice());
+    let vec_open_a = pool.application(RawTermTag.nominal, vec_decl, [a_open].as_slice());
+    let ptr_vec_u8 = pool.alloc_term(RawTermTag.pointer, vec_u8.raw_u32());
+    let ptr_vec_quad = pool.alloc_term(RawTermTag.pointer, vec_quad.raw_u32());
+    let ptr_vec_arena = pool.alloc_term(RawTermTag.pointer, vec_arena.raw_u32());
+    let ptr_vec_open_a = pool.alloc_term(RawTermTag.pointer, vec_open_a.raw_u32());
+
+    -- Register `impl AllocTrait for Arena` and a blanket `impl BlanketTrait for T`.
+    let impl_arena = fc.decls.add();
+    let impl_blanket = fc.decls.add();
+    var idx = ImplIndexBuilder.new();
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: impl_arena,
+                        trait_decl: alloc_trait,
+                        subject: arena_ty,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: impl_blanket,
+                        trait_decl: blanket_trait,
+                        subject: a_open,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    fc.impl_index.* = idx.freeze();
+
+    -- PTC scope asserting `A :- AllocTrait` (no `T :- AllocTrait`).
+    var ptc = luna_resolution.PtcSolver.new();
+    ptc
+        .assume(
+            luna_resolution
+                .PtcProp
+                .trait_sat {
+                subject: ty(a_open),
+                trait_decl: alloc_trait,
+                args: ExtraSlice.EMPTY,
+                phase: .runtime_phase,
+            },
+        );
+
+    -- Build a body with:
+    --   param 0: `*Vec<u8>` whose `TypeRef.env` binds `env_param(0)` (`alloc`)
+    --   param 1: `*Vec<Quad>` (unrelated container)
+    --   param 2: `*Vec<Arena>` (unrelated container storing `Arena :- AllocTrait`)
+    --   param 3: `*Vec<A>` (unrelated container storing open `A`)
+    --   param 4: `*Arena` (for direct whole-object kill negative control)
+    --   env_param 0: `lift *A` (`A :- AllocTrait`)
+    --   env_param 1: `lift *T` (unbounded `T`)
+    --   env_param 2: `lift *Arena` (concrete `Arena`)
+    let owner = fc.decls.add();
+    var b = BodyIrBuilder.new(owner);
+    let env_binds_0 =
+        pool.intern_env([RuntimeAtom { kind: .bound_var, payload_a: 0u32, payload_b: 0u32 }].as_slice());
+    let _p0 = b.push_local(param_meta(TypeRef.with_env(ptr_vec_u8, env_binds_0))).unwrap();
+    let _p1 = b.push_local(param_meta(ty(ptr_vec_quad))).unwrap();
+    let _p2 = b.push_local(param_meta(ty(ptr_vec_arena))).unwrap();
+    let _p3 = b.push_local(param_meta(ty(ptr_vec_open_a))).unwrap();
+    let _p4 = b.push_local(param_meta(ty(ptr_arena))).unwrap();
+    let e0 = b.push_local(param_meta(ty(lift_ptr_a), .env = true)).unwrap();
+    let e1 = b.push_local(param_meta(ty(lift_ptr_t), .env = true)).unwrap();
+    let e2 = b.push_local(param_meta(ty(lift_ptr_arena), .env = true)).unwrap();
+    b
+        .push_env_param(RuntimeEnvParam { local: e0, hole_index: 0u16, by_pointer: false, ty: lift_ptr_a })
+        .unwrap();
+    b
+        .push_env_param(RuntimeEnvParam { local: e1, hole_index: 1u16, by_pointer: false, ty: lift_ptr_t })
+        .unwrap();
+    b
+        .push_env_param(
+            RuntimeEnvParam { local: e2, hole_index: 2u16, by_pointer: false, ty: lift_ptr_arena },
+        )
+        .unwrap();
+    let root = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
+    let body = b.finish(root).unwrap();
+
+    let kill_p0_buf =
+        Place { root: .param, ordinal: 0u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    let kill_p1_buf =
+        Place { root: .param, ordinal: 1u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    let kill_p2_buf =
+        Place { root: .param, ordinal: 2u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    let kill_p3_buf =
+        Place { root: .param, ordinal: 3u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    let kill_p4_direct = Place { root: .param, ordinal: 4u32 }
+    let env0 = Place { root: .env_param, ordinal: 0u32 }
+    let env1 = Place { root: .env_param, ordinal: 1u32 }
+    let env2 = Place { root: .env_param, ordinal: 2u32 }
+    var res = ResourceGraph {}
+
+    -- Positive 1 (columns.fl / copy_prop.fl / ra_spl.fl shape): killing a container's own
+    -- indirect buffer `p0.raw_addr.*` (`Vec<u8>`) must NOT invalidate its own bound `env_param(0)`.
+    var g1 = graphs.DependencyGraph {}
+    g1.depend(.local(e0), env0, .structural = true);
+    g1.invalidate(kill_p0_buf, site, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref);
+    std.panic.assert(g1.origins(.local(e0), site).is_ok());
+
+    -- Positive 2 (gpu_layout.fl shape): killing `p1.raw_addr.*` (`Vec<Quad>`) must NOT invalidate
+    -- structural `env_param(0)` (`lift *A` with `A :- AllocTrait`, where `Quad` cannot implement `AllocTrait`).
+    var g2 = graphs.DependencyGraph {}
+    g2.depend(.local(e0), env0, .structural = true);
+    g2.invalidate(kill_p1_buf, site, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref);
+    std.panic.assert(g2.origins(.local(e0), site).is_ok());
+
+    -- Negative A: killing `p2.raw_addr.*` (`Vec<Arena>` where `Arena :- AllocTrait`) MUST invalidate `env_param(0)`.
+    var g_neg_a = graphs.DependencyGraph {}
+    g_neg_a.depend(.local(e0), env0, .structural = true);
+    g_neg_a.invalidate(kill_p2_buf, site, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref);
+    std.panic.assert(g_neg_a.origins(.local(e0), site) matches error VerifyErr.UseAfterKill(_));
+
+    -- Negative B: killing `p3.raw_addr.*` (`Vec<A>`) MUST invalidate `env_param(0)`.
+    var g_neg_b = graphs.DependencyGraph {}
+    g_neg_b.depend(.local(e0), env0, .structural = true);
+    g_neg_b.invalidate(kill_p3_buf, site, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref);
+    std.panic.assert(g_neg_b.origins(.local(e0), site) matches error VerifyErr.UseAfterKill(_));
+
+    -- Negative C: unbounded `env_param(1)` (`lift *T`, no non-blanket trait bound) MUST fail closed on `Vec<Quad>`.
+    var g_neg_c = graphs.DependencyGraph {}
+    g_neg_c.depend(.local(e1), env1, .structural = true);
+    g_neg_c.invalidate(kill_p1_buf, site, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref);
+    std.panic.assert(g_neg_c.origins(.local(e1), site) matches error VerifyErr.UseAfterKill(_));
+
+    -- Negative D: direct whole-object kill `kill(p4)` (`*Arena`) MUST invalidate `env_param(2)` (`lift *Arena`),
+    -- and a non-structural view derived from `env_param(0)` MUST still be invalidated by `kill(p0.raw_addr.*)`.
+    var g_neg_d1 = graphs.DependencyGraph {}
+    g_neg_d1.depend(.local(e2), env2, .structural = true);
+    g_neg_d1
+        .invalidate(kill_p4_direct, site, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref);
+    std.panic.assert(g_neg_d1.origins(.local(e2), site) matches error VerifyErr.UseAfterKill(_));
+
+    var g_neg_d2 = graphs.DependencyGraph {}
+    g_neg_d2.depend(.local(e0), env0, .structural = false);
+    g_neg_d2
+        .invalidate(kill_p0_buf, site, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref);
+    std.panic.assert(g_neg_d2.origins(.local(e0), site) matches error VerifyErr.UseAfterKill(_));
+
+    -- Stateless ZST global singleton separation (`DefaultAllocator.default` shape):
+    -- Immutable 0-field ZST struct global separates from `.param`, while same-global
+    -- self-separation and stateful non-ZST global vs `.param` still fail `SeparationUnproven`.
+    let zst_decl = fc.decls.add(.exported = true);
+    let zst_ty = pool.alloc_term(RawTermTag.nominal_nullary, zst_decl.raw_u32());
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_layout(
+                    zst_decl,
+                    luna_pool.TypeLayout {
+                        size: 0u64,
+                        align: 1u32,
+                        niche: luna_pool.NicheKind.none,
+                        fields: ExtraSlice.EMPTY,
+                        is_zst: true,
+                    },
+                    Slice<u64>.empty(),
+                ),
+        );
+    let zst_global = fc.decls.add(.exported = false);
+    std.panic.assert(fc.decls.set_signature(zst_global, TypeId.from_term(pool, zst_ty).unwrap()));
+    std.panic.assert(fc.decls.set_source(zst_global, make_const_source(pkg0, zst_global)));
+
+    let stateful_global = fc.decls.add(.exported = false);
+    std.panic.assert(fc.decls.set_signature(stateful_global, TypeId.from_term(pool, arena_ty).unwrap()));
+    std.panic.assert(fc.decls.set_source(stateful_global, make_const_source(pkg0, stateful_global)));
+
+    let g_zst = Place { root: .global, ordinal: zst_global.raw_u32() }
+    let g_stateful = Place { root: .global, ordinal: stateful_global.raw_u32() }
+    let p0_place = Place { root: .param, ordinal: 0u32 }
+    res.require_separation(g_zst, p0_place, site, .fc = fc).unwrap();
+    std
+        .panic
+        .assert(
+            res.require_separation(g_zst, g_zst, site, .fc = fc)
+                matches error VerifyErr.SeparationUnproven(_),
+        );
+    std
+        .panic
+        .assert(
+            res.require_separation(g_stateful, p0_place, site, .fc = fc)
+                matches error VerifyErr.SeparationUnproven(_),
+        );
+}
+
+test wave29b_async_arm_allows_synchronized_call_write_rejects_unsync_and_kill {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let u32_t = ty(TermId.ty_u32);
+    let ptr_u32 = ptr_of(fc, TermId.ty_u32);
+    let unit_t = ty(TermId.ty_unit);
+    let fn_sig = make_fn_sig_exact(fc, [ptr_u32.core].as_slice(), TermId.ty_unit);
+
+    -- Build 4 private callees differing only in `no_sync` and footprint action (`write` / `kill` / `move`):
+    --   0: synchronized write (`no_sync = false`, `write(param(0))`) -> PASS in async arm
+    --   1: unsynchronized write (`no_sync = true`, `write(param(0))`) -> FAIL MutableConflict
+    --   2: synchronized kill (`no_sync = false`, `kill(param(0))`) -> FAIL MutableConflict
+    --   3: synchronized move (`no_sync = false`, `move(param(0))`) -> FAIL MutableConflict
+    for mode in 0u32..4u32 {
+        let callee = fc.decls.add(.exported = false);
+        std.panic.assert(fc.decls.set_signature(callee, TypeId.from_term(pool, fn_sig).unwrap()));
+        let act: places.Action = when {
+            mode == 2u32 => .kill,
+            mode == 3u32 => .move,
+            else => .write,
+        }
+        var enc = Vec<u32>.new();
+        Fact { action: act, place: Place { root: .param, ordinal: 0u32 } }.encode(enc.ref);
+        var sum = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+        sum.contract_boundary = 0u8;
+        sum.flags = luna_fcu.VerifyFlags.EMPTY;
+        sum.flags.no_sync = mode == 1u32;
+        sum.flags.no_free = mode != 2u32;
+        sum.footprint = ExtraSlice.new(0u32, enc.len().as(u32)).unwrap();
+        var cert = VerifyOutput {
+            summary: sum,
+            effect_members: Vec<u32>.new(),
+            extra_words: enc,
+            cleanup_sites: Vec<CleanupSite>.new(),
+            drop_glue_roots: Vec<TermId>.new(),
+        }
+        publish_cert(fc, callee, cert.ref);
+
+        let owner = fc.decls.add();
+        var b = BodyIrBuilder.new(owner);
+        let p = b.push_local(param_meta(ptr_u32)).unwrap();
+        let comp = b.push_expr(RawOp.unit, 0u64, unit_t);
+        let wild = b.push_pattern(RawPatOp.wild, 0u64);
+        let arg = b.local_read(p).unwrap();
+        let fref = b.push_expr(RawOp.function, callee.raw_u32().as(u64), ty(fn_sig));
+        let call = b.call(fref, [arg].as_slice(), unit_t).unwrap();
+        let arm = b.block([call].as_slice(), null, unit_t).unwrap();
+        let packet =
+            [
+                BodyOperand.word(1u32),
+                .word(0u32),
+                .decl(owner),
+                .word(0u32),
+                .word(3u32),
+                .absent,
+                .ty(u32_t),
+                .word(1u32),
+                .pat(wild),
+                .absent,
+                .expr(arm),
+            ];
+        let root = b.packet_expr(RawOp.effect_handle, .expr(comp), packet.as_slice(), unit_t).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let res = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty());
+        if mode == 0u32 {
+            std.panic.assert(res.is_ok());
+        } else {
+            std.panic.assert(res matches error VerifyErr.MutableConflict(_));
+        }
+    }
+}

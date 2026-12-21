@@ -256,7 +256,16 @@ where
                     and kill(.heap)
                     and system(),
     {
-        deliver_alloc<alloc>(self.try_reserve(additional))
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if Type.size_of(T) == 0usize {
+            let _? = builtin.mem.checked_add_usize(len, additional) else { return deliver_alloc<alloc>(error AllocErr.InvalidLayout); }
+            let _? = Layout.of(T) else { return deliver_alloc<alloc>(error AllocErr.InvalidLayout); }
+        } else if len > cap {
+            return deliver_alloc<alloc>(self.reserve_slow(len, cap, additional));
+        } else if additional > cap - len {
+            return deliver_alloc<alloc>(self.reserve_slow(len, cap, additional));
+        }
     }
 
     fn growth_capacity(cap: usize, required: usize) -> usize {
@@ -385,7 +394,16 @@ where
                     and kill(.heap)
                     and system(),
     {
-        self.push_raw(value)
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len >= cap {
+            if Type.size_of(T) != 0usize {
+                self.reserve_slow(len, cap, 1usize)!;
+            } else if len >= usize.MAX {
+                self.reserve_slow(len, cap, 1usize)!;
+            }
+        }
+        self.push_reserved(len, value);
     }
 
     pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void

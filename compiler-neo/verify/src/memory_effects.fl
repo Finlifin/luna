@@ -1131,6 +1131,7 @@ impl Analysis {
         pending: *Vec<Fact>,
         .elements: bool = false,
         .result_view: bool = false,
+        .callee_no_sync: bool = true,
     ) -> !VerifyErr void {
         return while f.action == .empty;
         if self.empty_views.* is evidence? do {
@@ -1204,7 +1205,7 @@ impl Analysis {
                             and ((graph.is_isolated_indirect(p) and isolated_disjoint(t, p.ordinal))
                                 or (graph.is_isolated_indirect(t) and isolated_disjoint(p, t.ordinal)));
                     if not isolated_sep {
-                        self.output.resources.require_separation(p, t, id)!;
+                        self.output.resources.require_separation(p, t, id, .fc = self.fc.*)!;
                     }
                     continue;
                 }
@@ -1219,7 +1220,10 @@ impl Analysis {
                         );
                 let relocated = Fact { action: f.action, place: p, target: t }
 
-                if relocated.action matches .write or .move or .kill {
+                if
+                    (relocated.action matches .move or .kill)
+                        or (relocated.action == .write and callee_no_sync)
+                {
                     self.check_mutation(id, p)!;
                 }
 
@@ -1647,6 +1651,7 @@ impl Analysis {
                     pending.ref,
                     .elements = d.transports_elements,
                     .result_view = result_view,
+                    .callee_no_sync = behavior.flags.no_sync,
                 )!;
         }
 
@@ -1664,6 +1669,7 @@ impl Analysis {
                             self.output.resources,
                             .fc = fc,
                             .body = body,
+                            .ptc = self.ptc.*,
                         )!;
                 }
                 for i in 0usize..results.len() {
@@ -1680,7 +1686,7 @@ impl Analysis {
             for i in 0usize..pending.len() {
                 let f = pending.get(i).unwrap();
                 continue while pass == 1usize != (f.action matches .kill or .move);
-                graph.apply(f, id, self.output.resources, .fc = fc, .body = body)!;
+                graph.apply(f, id, self.output.resources, .fc = fc, .body = body, .ptc = self.ptc.*)!;
             }
         }
         if
