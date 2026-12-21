@@ -68,7 +68,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             return error ElabErr.UnknownName;
         }
-        let decl? = self.nominal(t.core) else { return error ElabErr.InvalidType; }
+        let decl? = self.nominal(t.core) else {
+            if self.proven_concrete_type(t) is concrete? do {
+                return self
+                    .field(concrete, name, .constructing = constructing, .scope = scope, .access = access);
+            }
+            return error ElabErr.InvalidType;
+        }
         let input? = self.input.*.for_decl(decl) else {
             let names? = fc.decls.generated_names(decl) else { return error ElabErr.InvalidDeclaration; }
             let count = fc.field_count(decl);
@@ -671,9 +677,9 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in start..n.children.len_usize() {
             let at = self.child(n, i)!;
             let entry = self.node(at);
-            let source = self.child(entry, 0usize)!;
 
             if entry.element matches .clause(.expand_argument) {
+                let source = self.child(entry, 0usize)!;
                 let value = self.check(source, null)!;
                 let origin = self.value_type(value);
                 let fields = self.field_names(origin)!;
@@ -694,9 +700,23 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         self.emit(entry, op, pack2(temp.value.raw_u32(), from.index.as(u32)), from.t);
                     self.route_field(slots.ref, at, t, key, .projected(projected, group))!;
                 }
-            } else {
+            } else if entry.element matches .clause(.property) {
+                let source = self.child(entry, 0usize)!;
                 let key = entry.name.ok_or(ElabErr.InvalidExpression)!;
                 self.route_field(slots.ref, at, t, key, .explicit(source))!;
+            } else if
+                entry.children.is_empty()
+                    and (self.kind(at)
+                        matches .resolved_local
+                        or .resolved_param
+                        or .resolved_def
+                        or .resolved_clause_param
+                        or .path)
+            {
+                let key = entry.name.ok_or(ElabErr.InvalidExpression)!;
+                self.route_field(slots.ref, at, t, key, .explicit(at))!;
+            } else {
+                return error ElabErr.InvalidExpression;
             }
         }
 
@@ -827,7 +847,22 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             err => return error err,
                         }
 
-                        let value = self.check(self.child(entry, 0usize)!, field.t)!;
+                        let expr_id = if entry.element matches .clause(.property) {
+                            self.child(entry, 0usize)!
+                        } else if
+                            entry.children.is_empty()
+                                and (self.kind(id)
+                                    matches .resolved_local
+                                    or .resolved_param
+                                    or .resolved_def
+                                    or .resolved_clause_param
+                                    or .path)
+                        {
+                            id
+                        } else {
+                            return error ElabErr.InvalidExpression;
+                        }
+                        let value = self.check(expr_id, field.t)!;
                         let operands = [BodyOperand.word(1u32), BodyOperand.expr(value)];
                         return self.packet(n, RawOp.record, .decl(decl), operands.as_slice(), t);
                     }
@@ -892,8 +927,23 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             let named = child.element matches .clause(.property);
-            return error ElabErr.InvalidExpression while not named and not dynamic_object;
-            let key: ?SymId = if named { child.name.ok_or(ElabErr.InvalidExpression)! } else { null }
+            let shorthand =
+                not named
+                    and not dynamic_object
+                    and child.children.is_empty()
+                    and child.name.is_some()
+                    and (self.kind(item)
+                        matches .resolved_local
+                        or .resolved_param
+                        or .resolved_def
+                        or .resolved_clause_param
+                        or .path);
+            return error ElabErr.InvalidExpression while not named and not shorthand and not dynamic_object;
+            let key: ?SymId = if named or shorthand {
+                child.name.ok_or(ElabErr.InvalidExpression)!
+            } else {
+                null
+            }
             let expression = if named { self.child(child, 0usize)! } else { item }
             var value = self.check(expression, null)!;
 
@@ -1215,4 +1265,26 @@ test leading_dot_tuple_variant_constructor_unwraps_optional_expected_type {
         "struct Report { code: ?Code, } "
         "fn make() -> Report { Report { code: .missing(3usize) } }";
     std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.InvalidPattern);
+}
+
+test struct_and_record_field_shorthand_binds_matching_names {
+    var code = 0u16;
+    let ok =
+        "struct Rgb8 { r: u8, g: u8, b: u8, } "
+        "fn make(r: u8, g: u8, b: u8) -> Rgb8 { Rgb8 { r, g, b } }";
+    let _ = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("struct shorthand failed {} {}", code, err'tag_name),
+    }
+
+    let mixed =
+        "struct Rgb8 { r: u8, g: u8, b: u8, } "
+        "fn make(r: u8, b: u8) -> Rgb8 { Rgb8 { r, g: 1u8, b } }";
+    let _ = expr_tests.program(mixed, code.ref)! {
+        err => std.panic.panic("mixed shorthand failed {} {}", code, err'tag_name),
+    }
+
+    let dup =
+        "struct Rgb8 { r: u8, g: u8, b: u8, } "
+        "fn make(r: u8, g: u8, b: u8) -> Rgb8 { Rgb8 { r, r: 0u8, g, b } }";
+    std.panic.assert(expr_tests.program(dup, code.ref).is_err());
 }

@@ -190,7 +190,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         name: str,
         associated: str,
     ) -> !ElabErr Tuple<ExprId, TypeRef> {
-        let subject = self.value_type(value);
+        let subject = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
         let key = fc.strings.lookup(name).ok_or(ElabErr.InvalidCall)!;
         let call = self.commit_method(n, subject, key, value, iface, Slice<TypeRef>.empty())!;
         let slot = call.witness.ok_or(ElabErr.InvalidCall)!;
@@ -328,12 +328,15 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         var setup = Vec<ExprId>.new();
         var iterator = self.materialize(n, source)!.append(setup.ref);
 
-        if self.trial_method(self.value_type(iterator), iface, Slice<TypeRef>.empty(), false)!.is_none() {
+        let iter_ty = self.value_operand(self.value_type(iterator)).ok_or(ElabErr.InvalidType)!;
+        if self.trial_method(iter_ty, iface, Slice<TypeRef>.empty(), false)!.is_none() {
             let conversion =
                 ingest.builtin_trait(fc, self.input.*, "IntoIterator").ok_or(ElabErr.InvalidCall)!;
             let (converted, expected) =
                 self.iteration_member(n, iterator, conversion, "into_iter", "Iter")!;
-            return error ElabErr.TypeMismatch while self.value_type(converted) != expected;
+            let actual_iter = self.value_operand(self.value_type(converted)).ok_or(ElabErr.InvalidType)!;
+            let expected_iter = self.value_operand(expected).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while actual_iter != expected_iter;
             iterator = self.materialize(n, converted)!.append(setup.ref);
         }
 
@@ -1131,4 +1134,28 @@ test static_methods_with_an_open_receiver_are_checked_before_folding {
     std.panic.assert(loop_source(std.fmt.format("{}{}", api, bad).as_str()) matches error _);
     let unknown = "fn read()->usize where T:Type { T.width() }";
     std.panic.assert(loop_source(std.fmt.format("{}{}", api, unknown).as_str()) matches error _);
+}
+
+test for_loop_peels_reachability_refinement_on_iterable {
+    var code = 0u16;
+    let source =
+        "inline effect give(v: T) where T; "
+        "trait Iterator { assoc Item: Type; inline fn iterate(self) -> #give<Item> void; } "
+        "trait IntoIterator { assoc Iter: Type; fn into_iter(self) -> Iter; } "
+        "struct ViewIter { n: u32, } "
+        "impl Iterator for ViewIter { "
+        "    assoc Item: Type = u32; "
+        "    inline fn iterate(self) -> #give<u32> void { give(self.n)#; } "
+        "} "
+        "struct View { n: u32, } "
+        "impl IntoIterator for View { "
+        "    assoc Iter: Type = ViewIter; "
+        "    fn into_iter(self) -> ViewIter { ViewIter { n: self.n } } "
+        "} "
+        "struct Owner { v: u32, } "
+        "impl Owner { fn items(*self) -> &self View { View { n: self.v.* } } } "
+        "fn sum(o: *Owner) -> u32 { var total = 0u32; for x in o.items() { total += x; } total }";
+    let _ = expr_tests.program(source, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("reachability for-loop failed {} {}", code, err'tag_name),
+    }
 }

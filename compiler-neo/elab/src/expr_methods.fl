@@ -29,6 +29,7 @@ struct Invocation {
     -- A shape proof permits signature checking before the receiver's
     -- actual constructor arguments are available to the VM.
     open_receiver: bool = false,
+    narrowed_receiver: ?TypeRef = null,
 }
 
 derive Copy, Clone for Invocation;
@@ -52,6 +53,19 @@ struct Inherent {
     parent: DeclId,
     inputs: Vec<TypeRef>,
     open_receiver: bool = false,
+    receiver_type: ?TypeRef = null,
+}
+
+fn is_abstract_type_tag(tag: RawTermTag) -> bool {
+    tag
+        matches .bound
+        or .bound_large
+        or .rigid_type
+        or .comptime_call
+        or .field_type
+        or .variant_field_type
+        or .associated_type
+        or .associated_type_call
 }
 
 impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
@@ -636,6 +650,45 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         false
     }
 
+    fn proven_concrete_type(*self, t: TypeRef) -> ?TypeRef {
+        return null while not is_abstract_type_tag(fc.pool.tag_of(t.core));
+        let tests = self.unit.*.type_tests.as_slice();
+        var i = tests.len();
+        while i > 0usize {
+            i -= 1usize;
+            let fact = tests[i].*;
+            continue while not fact.equal;
+            var candidate: ?TypeRef = null;
+            if fact.lhs == t and not is_abstract_type_tag(fc.pool.tag_of(fact.rhs.core)) {
+                candidate = fact.rhs;
+            } else if fact.rhs == t and not is_abstract_type_tag(fc.pool.tag_of(fact.lhs.core)) {
+                candidate = fact.lhs;
+            } else if
+                not t.has_runtime_env()
+                    and not fact.rhs.has_runtime_env()
+                    and not is_abstract_type_tag(fc.pool.tag_of(fact.rhs.core))
+                    and (self.unit.*.ptc.prove(.ty_eq(t.core, fact.rhs.core), .pool = fc.pool)
+                        matches .proved(_))
+            {
+                candidate = fact.rhs;
+            } else if
+                not t.has_runtime_env()
+                    and not fact.lhs.has_runtime_env()
+                    and not is_abstract_type_tag(fc.pool.tag_of(fact.lhs.core))
+                    and (self.unit.*.ptc.prove(.ty_eq(t.core, fact.lhs.core), .pool = fc.pool)
+                        matches .proved(_))
+            {
+                candidate = fact.lhs;
+            }
+            if candidate is concrete? do {
+                if concrete != t {
+                    return concrete;
+                }
+            }
+        }
+        null
+    }
+
     fn inherent_member(*self, t: TypeRef, name: SymId, constant: bool) -> !ElabErr ?Inherent {
         var picked: ?Inherent = null;
         var depth: ?u32 = null;
@@ -697,6 +750,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 tied = depth == precision;
                 depth = precision;
                 picked = Inherent { id: id, parent: entry.impl_decl, inputs: inputs }
+            }
+        }
+
+        if picked matches null {
+            if self.proven_concrete_type(t) is concrete? do {
+                if self.inherent_member(concrete, name, constant)! is found? do {
+                    var narrowed = found;
+                    if narrowed.receiver_type.is_none() {
+                        narrowed.receiver_type = concrete;
+                    }
+                    picked = narrowed;
+                }
             }
         }
 
@@ -859,7 +924,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             owner.evidence = self.unit.*;
             requirements.check(self.pt.*, self.unit.*, owner.ref, owner.owner.node, inputs)!;
         }
-        let specialized = self.instance_signature(sig, parent, t, inputs, member.id.*)!;
+        let subject = member.receiver_type.*.unwrap_or(t);
+        let specialized = self.instance_signature(sig, parent, subject, inputs, member.id.*)!;
         return specialized while not member.open_receiver.*;
 
         -- An inherent impl on `Tuple<.Es = Es>` spells `Self` as `Tuple<.Es = Es>`.
@@ -1116,6 +1182,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 by_ref: by_ref,
                 subject: t,
                 open_receiver: member.open_receiver,
+                narrowed_receiver: member.receiver_type,
             }
         }
         let static_member =
@@ -1187,24 +1254,40 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- A generic method keeps its own frame until its arguments
         -- have been inferred. Compare Self in that frame, but take
         -- the address of the actual receiver in the caller's frame.
-        var expected = subject.core;
+        let resolved = invocation.narrowed_receiver.unwrap_or(subject);
+        let narrowed = invocation.narrowed_receiver.is_some() and resolved != subject;
+        var expected = resolved.core;
         if fc.pool.tag_of(first) == RawTermTag.pointer {
             let member =
                 calls
                     .static_target(self.unit.*.body.body, invocation.callee, invocation.witness.is_some())!;
             if member is decl? do {
                 if (self.member_binder(decl)!) {
-                    expected = fc.pool.try_lift_under_binders(subject.core, 1u32).unwrap();
+                    expected = fc.pool.try_lift_under_binders(resolved.core, 1u32).unwrap();
                 }
             }
         }
         if fc.pool.tag_of(first) == RawTermTag.pointer and fc.pool.data_of(first) == expected.raw_u32() {
             let target = self.pointer_to(subject);
-            call.receiver = if actual == subject {
+            let adapted = if actual == subject {
                 return error self.packed_address() while self.projects_packed_field(receiver);
                 self.emit(n, RawOp.address_of, receiver.raw_u32().as(u64), target)
             } else {
                 self.coerce(n, receiver, target)!
+            }
+            if narrowed {
+                return error ElabErr.TypeMismatch while subject.env != resolved.env
+                    or not (self.unit.*.ptc.prove(.ty_eq(subject.core, resolved.core), .pool = fc.pool)
+                        matches .proved(_));
+                call.receiver = self
+                    .unit
+                    .*
+                    .body
+                    .block(Slice<ExprId>.empty(), adapted, self.pointer_to(resolved), .span = n.span)! {
+                    _ => return error ElabErr.InvalidExpression,
+                }
+            } else {
+                call.receiver = adapted;
             }
         } else {
             if
@@ -1215,9 +1298,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             {
                 self.reject_static_move(actual)!;
             }
-            if actual != subject {
-                call.receiver = self.coerce(n, receiver, subject)!;
+            var adapted = if actual != subject { self.coerce(n, receiver, subject)! } else { receiver }
+            if narrowed {
+                adapted = self.coerce(n, adapted, resolved)!;
             }
+            call.receiver = adapted;
         }
         call
     }
@@ -1589,5 +1674,70 @@ test proven_tuple_receiver_resolves_parametric_tuple_inherent_methods {
     std
         .panic
         .assert(expr_tests.program(specialized.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+}
+
+test inline_type_equality_narrows_inherent_methods_fields_and_optional_patterns {
+    var code = 0u16;
+    let compound =
+        "pub trait Copy {} "
+        "struct Color { r: u32, } "
+        "impl Copy for Color {} "
+        "struct Linear { r: u32, } "
+        "impl Color { "
+        "    fn to_linear(self) -> Linear { Linear { r: self.r } } "
+        "    fn red_ref(*self) -> u32 { self.r.* } "
+        "} "
+        "struct Fill { c: Linear, } "
+        "fn assign(target: *D, value: *F) where F :- Copy, D { "
+        "    inline if D == ?Fill and F == Color { "
+        "        let _ = value.*.r; "
+        "        let _ = value.red_ref(); "
+        "        let _ = value.*.red_ref(); "
+        "        let out: ?Fill = Fill { c: value.*.to_linear() }; "
+        "        target.* = out; "
+        "    } "
+        "}";
+    let _ = expr_tests.program(compound, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("compound inline equality failed {} {}", code, err'tag_name),
+    }
+
+    let field_narrow =
+        "pub trait Copy {} "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "pure fn field_ptr(ptr: *S, comptime k: Symbol) -> &ptr *FieldType(S, k) where S; "
+        "struct Score { x: u32, } "
+        "impl Copy for Score {} "
+        "impl Score { fn eq_score(self, other: Score) -> bool { self.x == other.x } } "
+        "struct Pair { a: Score, b: ?Score, } "
+        "fn check_field(p: *Pair, q: *Pair, comptime flag: bool, comptime k: Symbol) -> bool { "
+        "    inline if flag { "
+        "        const F = FieldType(Pair, k); "
+        "        let a = field_ptr(p, k); "
+        "        let b = field_ptr(q, k); "
+        "        inline if F == Score { "
+        "            a.*.eq_score(b.*) "
+        "        } else { "
+        "            inline if F == ?Score { "
+        "                a.* match { "
+        "                    x? => b.* match { y? => x.eq_score(y), null => false }, "
+        "                    null => b.* match { _? => false, null => true }, "
+        "                } "
+        "            } else { false } "
+        "        } "
+        "    } else { false } "
+        "}";
+    let _ = expr_tests.program(field_narrow, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("field_narrow failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: calling inherent method without an active type equality stays rejected.
+    code = 0u16;
+    let unguarded =
+        "pub trait Copy {} "
+        "struct Color { r: u32, } "
+        "impl Color { fn to_linear(self) -> u32 { self.r } } "
+        "fn bad(value: *F) -> u32 where F :- Copy { value.*.to_linear() }";
+    std.panic.assert(expr_tests.program(unguarded, code.ref, .builtin_protocols = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
 }
