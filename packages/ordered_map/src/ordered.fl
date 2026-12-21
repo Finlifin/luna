@@ -33,7 +33,14 @@ where
     pub fn len(*self) -> usize = self.rows.len();
     pub fn is_empty(*self) -> bool = self.rows.is_empty();
     pub spec fn buffer(*self) -> MemoryView = self.rows.buffer();
-    pub fn index_of(*self, key: K) -> ?usize = self.positions.get(key);
+
+    pub fn index_of(*self, key: K) -> ?usize
+    where
+        outcomes modify(self) and verification.read(key'reach, .heap) and verification.write(.heap) and system(),
+    {
+        self.positions.get(key)
+    }
+
     pub fn contains(*self, key: K) -> bool = self.index_of(key).is_some();
 
     pub fn key_at(*self, i: usize) -> ?K {

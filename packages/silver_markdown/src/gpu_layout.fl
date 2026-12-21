@@ -792,6 +792,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(doc, scene),
 {
     let th = ctx.theme.*;
     let m = th.metrics;
@@ -980,6 +981,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(doc, scene),
 {
     let th = ctx.theme.*;
     let m = th.metrics;

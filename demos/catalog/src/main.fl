@@ -22,6 +22,8 @@ where
     quote file: FileId,
     requires separated(ast, strings.buffer()),
     requires separated(ast, strings.meta_view()),
+    requires separated(map, strings.buffer()),
+    requires separated(map, strings.meta_view()),
 {
     let pkg = PackageId.new(0u16)?;
     let root = strings.intern("root")! {

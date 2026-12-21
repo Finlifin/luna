@@ -1129,13 +1129,7 @@ where
     where
         c: Type.vars.Closure,
         requires nonescaping_args(f),
-        outcomes
-            modify(self)
-                and read(self.map_storage(), .external)
-                and write(.external)
-                and kill(self.buffer())
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(self.map_storage(), .external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         self match {
             .occupied(entry) => {
@@ -1160,7 +1154,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn get_ref(*self, key: *K) -> ?V {
+    fn lookup_copy(*self, key: *K) -> ?V {
         let target_hash = self.hash_key(key);
         let slot? = self.find_slot(key, target_hash) else { return null; }
         let cap = self.raw_cap.*;
@@ -1169,9 +1163,14 @@ where
         unsafe { builtin.mem.raw_read(V, val_addr_fast(V, self.raw_addr.*, v_off, slot)) }
     }
 
-    pub fn get(*self, key: K) -> ?V {
+    pub fn get_ref(*self, key: *K) -> ?V = self.lookup_copy(key);
+
+    pub fn get(*self, key: K) -> ?V
+    where
+        outcomes modify(self) and read(key'reach, .heap) and write(.heap) and system(),
+    {
         var needle = key;
-        let found = self.get_ref(needle.ref);
+        let found = self.lookup_copy(needle.ref);
         retire_value(needle);
         found
     }

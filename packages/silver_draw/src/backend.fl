@@ -274,6 +274,7 @@ impl FrameArena {
 
     pub fn capture(*self, stream: *PrimitiveStream, atlas: *GlyphAtlas, width: u32, height: u32, scale: f32)
     where
+        requires separated(self, atlas),
         outcomes
             modify(self)
                 and modify(stream)

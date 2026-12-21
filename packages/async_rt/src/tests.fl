@@ -170,7 +170,8 @@ test cooperative_yield_interleaving_across_three_tasks {
     }# {
         async ping_pong(id, rounds) => {
             for _ in 0u32..rounds {
-                record_event(log_ptr, id);
+                let idx = unsafe { builtin.atomics.atomic_fetch_add(log_ptr.len, 1usize, 0u8) }
+                unsafe { builtin.atomics.atomic_store(log_ptr.values[idx], id, 2u8) }
                 yield_now()#;
             }
         },
@@ -204,7 +205,8 @@ test virtual_clock_sleep_deterministic_ordering {
     }# {
         async delayed_tag(delay_ns, tag) => {
             sleep_ns(delay_ns)#;
-            record_event(order_ptr, tag);
+            let idx = unsafe { builtin.atomics.atomic_fetch_add(order_ptr.len, 1usize, 0u8) }
+            unsafe { builtin.atomics.atomic_store(order_ptr.values[idx], tag, 2u8) };
         },
     })
         .use(rt.ref);

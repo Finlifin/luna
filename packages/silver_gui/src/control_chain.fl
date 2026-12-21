@@ -546,7 +546,7 @@ impl SilverLoopDriver {
     pub fn run_component(
         *self,
         body: %c fn() -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] R,
-    ) -> #AsyncRuntimeOps R where R, c: Type.vars.Closure {
+    ) -> #AsyncRuntimeOps &self.rx.* &body R where R, c: Type.vars.Closure {
         body()# {
             async SilverLoopOps.next_vsync() => self.next_vsync_now()#,
             async SilverLoopOps.next_event() => self.next_event_now()#,
