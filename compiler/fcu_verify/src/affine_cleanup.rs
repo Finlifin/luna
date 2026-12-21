@@ -1933,7 +1933,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                         self.check_nested_custom_drop_pattern(arm.pattern, scrut_ty, expr, false);
                     }
-                    self.bind_pattern(&mut arm_state, arm.pattern, expr);
+                    let arm_init_site = if arm.body.is_some() { arm.body } else { expr };
+                    self.bind_pattern(&mut arm_state, arm.pattern, arm_init_site);
                     let pat_binding_count = arm_state.scopes.last().map_or(0, |f| f.locals.len());
                     if arm.guard.is_some() {
                         // Issue 0192: pin `direct_affine_local` with a temporary borrow during
@@ -2314,7 +2315,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         "before breaking out of loop",
                     );
                     while exit_state.scopes.len() > depth {
-                        self.exit_top_scope(&mut exit_state, expr);
+                        self.exit_top_scope_with_mode(&mut exit_state, expr, false);
                     }
                     if let Some(frame) = self.loop_stack.iter_mut().rev().find(|f| f.label == label)
                     {
@@ -2341,7 +2342,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         "before continuing loop",
                     );
                     while cont_state.scopes.len() > depth {
-                        self.exit_top_scope(&mut cont_state, expr);
+                        self.exit_top_scope_with_mode(&mut cont_state, expr, false);
                     }
                     if let Some(frame) = self.loop_stack.iter_mut().rev().find(|f| f.label == label)
                     {
@@ -3580,7 +3581,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             arm_ret_ty = self.body.ty(arm.body).core;
                         }
                         state.push_scope();
-                        self.bind_pattern(state, arm.pattern, expr);
+                        let arm_init_site = if arm.body.is_some() { arm.body } else { expr };
+                        self.bind_pattern(state, arm.pattern, arm_init_site);
                         if arm.guard.is_some() {
                             self.check_expr(state, arm.guard);
                         }
@@ -3702,7 +3704,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         arm_state.push_scope();
                         let scope_before = arm_state.scopes.last().map_or(0, |f| f.locals.len());
                         self.check_handler_arm_pattern(arm.pattern, h.signature.core, expr);
-                        self.bind_pattern(&mut arm_state, arm.pattern, expr);
+                        let arm_init_site = if arm.body.is_some() { arm.body } else { expr };
+                        self.bind_pattern(&mut arm_state, arm.pattern, arm_init_site);
                         let k_local_opt = if h.abi == body_ir::EffectAbi::Capturing {
                             arm_state.scopes.last().and_then(|f| {
                                 f.locals[scope_before..].iter().rev().copied().find(|l| {
@@ -5857,6 +5860,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     }
 
     fn exit_top_scope(&mut self, state: &mut FlowState, exit_expr: ExprId) {
+        self.exit_top_scope_with_mode(state, exit_expr, true);
+    }
+
+    fn exit_top_scope_with_mode(
+        &mut self,
+        state: &mut FlowState,
+        exit_expr: ExprId,
+        include_moved_unwind_drops: bool,
+    ) {
         if state.prep_scopes.last() == Some(&state.scopes.len()) {
             state.prep_scopes.pop();
         }
@@ -5922,7 +5934,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.emit_partial_field_drops(exit_expr, local, ty, &moved_copy, &maybe_copy);
                 }
                 InitState::Moved { .. }
-                    if state.locals[idx].live_across_unwind
+                    if include_moved_unwind_drops
+                        && state.locals[idx].live_across_unwind
                         && state.locals[idx].drop_flag_emitted =>
                 {
                     self.emit_cleanup_site(exit_expr, CleanupAction::DropConditional, local, ty);
@@ -6181,17 +6194,6 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             ty,
                             &moved_copy,
                             &maybe_copy,
-                        );
-                    }
-                    InitState::Moved { .. }
-                        if state.locals[idx].live_across_unwind
-                            && state.locals[idx].drop_flag_emitted =>
-                    {
-                        self.emit_cleanup_site(
-                            return_expr,
-                            CleanupAction::DropConditional,
-                            local,
-                            ty,
                         );
                     }
                     InitState::Moved { .. } | InitState::Uninitialized => {}
