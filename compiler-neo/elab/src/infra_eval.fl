@@ -252,6 +252,7 @@ fn builtin_kind(symbol: str) -> ?NominalKind {
         "Array" => .array,
         "Tuple" => .product,
         "SimdStorage" => .vector,
+        "MaybeUninitStorage" or "ManuallyDropStorage" => .shared_storage,
         _ => null,
     }
 }
@@ -279,9 +280,16 @@ fn builtin_value(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNod
     return error ElabErr.InvalidType while sigs.function_core(fc, sig).is_none();
     if builtin_kind(symbol) is k? do {
         return error ElabErr.InvalidDeclaration while ingest.builtin_binding(fc, input, symbol) != decl;
+        var members = Vec<TermId>.new();
+        if k == .shared_storage {
+            let elem = fc.pool.try_bound(0u32, 0u32, 0u32)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            members.push(elem);
+        }
         return error ElabErr.InvalidDeclaration while not fc
             .decls
-            .set_fields(decl, Slice<TermId>.empty(), .kind = k);
+            .set_fields(decl, members.as_slice(), .kind = k);
     }
     fc.pool.alloc_term(RawTermTag.val_fn_nullary, decl.raw_u32())
 }
@@ -469,6 +477,55 @@ test vector_layout_follows_only_a_unique_trusted_constructor_binding {
                 .decls
                 .set_fields(source.decl(1usize).unwrap(), Slice<TermId>.empty(), .kind = .vector),
         );
+}
+
+test storage_builtins_register_shared_storage_with_element_field_and_layout {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let hir =
+        expr_tests
+            .frontend(
+                "pub const MaybeUninitStorage: pure comptime fn<T: Type> -> Type = .MaybeUninitStorage'builtin; "
+                "pub const ManuallyDropStorage: pure comptime fn<T: Type> -> Type = .ManuallyDropStorage'builtin;",
+                fc.ref.strings,
+            );
+    var source = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+    let mu_decl = source.decl(0usize).unwrap();
+    let md_decl = source.decl(1usize).unwrap();
+    let mu_body = source.owner(mu_decl).unwrap().body.unwrap();
+    let md_body = source.owner(md_decl).unwrap().body.unwrap();
+
+    -- Untrusted modules cannot bind builtin storage constructors.
+    std.panic.assert(builtin_value(fc.ref, source, mu_decl, mu_body).is_err());
+    std.panic.assert(builtin_value(fc.ref, source, md_decl, md_body).is_err());
+
+    source.builtin_root = hir.module;
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(source, pt.ref);
+    let _ = builtin_value(fc.ref, source, mu_decl, mu_body).unwrap();
+    let _ = builtin_value(fc.ref, source, md_decl, md_body).unwrap();
+
+    let bound_t = fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    for decl in [mu_decl, md_decl] {
+        let meta = fc.ref.metadata(decl).unwrap();
+        std.panic.assert_eq(meta.kind, NominalKind.shared_storage);
+        std.panic.assert_eq(meta.fields.len, 1u32);
+        std.panic.assert_eq(fc.ref.field_type(decl, 0usize), bound_t);
+    }
+
+    -- Layout of `ManuallyDropStorage<u64>` and `MaybeUninitStorage<u64>` matches `u64` (8 bytes, align 8, no niche).
+    var world = luna_pool.PoolLayoutWorld.new(fc.ref.pool, .pointer_bytes = 8u32);
+    world.register(mu_decl, .shared_storage, [bound_t].as_slice());
+    world.register(md_decl, .shared_storage, [bound_t].as_slice());
+    let mu_u64 = fc.ref.pool.application(RawTermTag.normal_form_type, mu_decl, [TermId.ty_u64].as_slice());
+    let md_u64 = fc.ref.pool.application(RawTermTag.normal_form_type, md_decl, [TermId.ty_u64].as_slice());
+    let mu_layout = world.ref.layout_of(mu_u64).unwrap();
+    let md_layout = world.ref.layout_of(md_u64).unwrap();
+    std.panic.assert_eq(mu_layout.size, 8u64);
+    std.panic.assert_eq(mu_layout.align, 8u32);
+    std.panic.assert_eq(mu_layout.niche, luna_pool.NicheKind.none);
+    std.panic.assert_eq(md_layout.size, 8u64);
+    std.panic.assert_eq(md_layout.align, 8u32);
+    std.panic.assert_eq(md_layout.niche, luna_pool.NicheKind.none);
 }
 
 test reflect_callable_abi_fn_type_and_build_impl_synthesize_callable_methods {

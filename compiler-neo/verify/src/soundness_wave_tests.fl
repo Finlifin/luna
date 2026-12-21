@@ -4009,3 +4009,236 @@ test wave18_temporary_deref_return_path_unwraps_origins_without_escaping_stack {
     }
     std.panic.assert(res4 matches error VerifyErr.StackEscape(_));
 }
+
+-- ── Wave 19B: view_step unit/unsafe_scope, cross-package sealed private certs,
+--    and normal_form_type storage element transport + view-carrier tracking ──
+test wave19_view_step_accepts_unit_and_unsafe_scope_while_rejecting_opaque_steps {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let site = ExprId.new(0u32).unwrap();
+
+    let err_decl = fc.decls.add(.exported = true);
+    let err_ty = ty(pool.alloc_term(RawTermTag.nominal_nullary, err_decl.raw_u32()));
+    let ptr_err = ptr_of(fc, err_ty.core);
+    let ptr_str = ptr_of(fc, TermId.ty_str);
+    let opt_ptr_str = ty(pool.alloc_term(RawTermTag.optional, ptr_str.core.raw_u32()));
+    let mv_ty = ty(TermId.ty_memory_view);
+
+    let cv_decl = fc.decls.add(.exported = true);
+    var b = BodyIrBuilder.new(cv_decl);
+    let p_self = b.push_local(param_meta(ptr_err)).unwrap();
+    let l_acc = b.push_local(local_meta(mv_ty, .mutable = true)).unwrap();
+    let l_fp = b.push_local(local_meta(ptr_str)).unwrap();
+
+    let empty1 = b.push_expr(RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), mv_ty);
+    let init_acc = b.push_expr(RawOp.let_op, pack2(l_acc.raw_u32(), empty1.raw_u32()), ty(TermId.ty_void));
+
+    -- Unit statement from `inline if field_count > 0` on fieldless unit variants.
+    let noop_unit = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
+
+    let r_self = b.local_read(p_self).unwrap();
+    let c_var = b.push_expr(RawOp.lit_u64, 6u64, ty(TermId.ty_usize));
+    let c_fld = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
+    let scrut =
+        b
+            .packet_expr(
+                RawOp.enum_variant_field_ptr,
+                .expr(r_self),
+                [BodyOperand.expr(c_var), .expr(c_fld)].as_slice(),
+                opt_ptr_str,
+            )
+            .unwrap();
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let bind_fp = b.bind_pattern(l_fp, wild).unwrap();
+    let some_pat = b.push_pattern(RawPatOp.optional_present, bind_fp.raw_u32().as(u64));
+    let none_pat = b.push_pattern(RawPatOp.optional_absent, 0u64);
+    let r_fp = b.local_read(l_fp).unwrap();
+    let deref_fp = b.push_expr(RawOp.read_ptr, r_fp.raw_u32().as(u64), ty(TermId.ty_str));
+    let empty2 = b.push_expr(RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), mv_ty);
+    let arms =
+        [MatchArm { pattern: some_pat, body: deref_fp }, MatchArm { pattern: none_pat, body: empty2 }];
+    let plan = b.compile_match(opt_ptr_str, arms.as_slice()).unwrap();
+    let sel = b.match_expr(scrut, plan, mv_ty).unwrap();
+    let r_acc1 = b.local_read(l_acc).unwrap();
+    let joined =
+        b
+            .packet_expr(
+                RawOp.mem_view_union,
+                .word(2u32),
+                [BodyOperand.expr(r_acc1), .expr(sel)].as_slice(),
+                mv_ty,
+            )
+            .unwrap();
+    let assign_acc =
+        b.push_expr(RawOp.assign_local, pack2(l_acc.raw_u32(), joined.raw_u32()), ty(TermId.ty_void));
+    let wrapped_step = b.push_expr(RawOp.unsafe_scope, assign_acc.raw_u32().as(u64), ty(TermId.ty_void));
+    let r_acc2 = b.local_read(l_acc).unwrap();
+    let root = b.block([init_acc, noop_unit, wrapped_step].as_slice(), r_acc2, mv_ty).unwrap();
+    let body = b.finish(root).unwrap();
+
+    var words = Vec<u32>.new();
+    let decision = contracts.append_view_decision(pool, body.ref, root, words.ref).unwrap();
+    std.panic.assert(decision.is_none());
+    std.panic.assert_eq(words.len(), Fact.WIDTH);
+    let fact = Fact.decode(words.as_slice(), 0usize).unwrap();
+    let expected =
+        Place { root: .param, ordinal: 0u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    std.panic.assert_eq(fact, Fact { action: .returned, place: expected });
+
+    -- Adversarial negative control: an opaque non-unit statement in `view_step` MUST fail closed.
+    var b_bad = BodyIrBuilder.new(cv_decl);
+    let p_self_bad = b_bad.push_local(param_meta(ptr_err)).unwrap();
+    let r_self_bad = b_bad.local_read(p_self_bad).unwrap();
+    let opaque_stmt = b_bad.push_expr(RawOp.lit_u64, 1u64, ty(TermId.ty_u64));
+    let root_bad = b_bad.block([opaque_stmt].as_slice(), r_self_bad, ptr_err).unwrap();
+    let body_bad = b_bad.finish(root_bad).unwrap();
+    var bad_words = Vec<u32>.new();
+    let bad_dec = contracts.append_view_decision(pool, body_bad.ref, root_bad, bad_words.ref).unwrap();
+    std.panic.assert(bad_dec.is_none());
+    std.panic.assert(bad_words.is_empty());
+}
+
+test wave19_cross_package_interface_reads_sealed_private_certificate_without_escape {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    var pt = luna_fcu.PerThread<fc>.new(0u8);
+    var ov = luna_resolution.ImplOverlay.new();
+
+    let ptr_usize = ptr_of(fc, TermId.ty_usize);
+    let helper_sig = make_fn_sig_exact(fc, [ptr_usize.core].as_slice(), TermId.ty_void);
+    let caller_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_usize);
+
+    -- Private helper in module 0: writes `*max_align = 8usize` with ZERO capture, verified and sealed.
+    let helper = fc.decls.add(.module = 0u32, .exported = false);
+    std.panic.assert(fc.decls.set_signature(helper, TypeId.from_term(pool, helper_sig).unwrap()));
+    var bh = BodyIrBuilder.new(helper);
+    let ph = bh.push_local(param_meta(ptr_usize)).unwrap();
+    let rh = bh.local_read(ph).unwrap();
+    let eight = bh.push_expr(RawOp.lit_u64, 8u64, ty(TermId.ty_usize));
+    let wr = bh.push_expr(RawOp.write_ptr, pack2(rh.raw_u32(), eight.raw_u32()), ty(TermId.ty_void));
+    let body_h = bh.finish(wr).unwrap();
+    let out_h =
+        verify_fn_unit(pt.ref, helper, body_h.ref, ov.ref)# {
+            emit_diag(_) => {},
+        }
+            .unwrap();
+    std.panic.assert_eq(out_h.summary.contract_boundary, 0u8);
+    publish_cert(fc, helper, out_h.ref);
+
+    -- 1. Exported interface caller in another module (after private publication barrier):
+    --    passes `&local_max_align` to `helper`; must read sealed cert and pass with NO StackEscape.
+    let pub_caller = fc.decls.add(.module = 1u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(pub_caller, TypeId.from_term(pool, caller_sig).unwrap()));
+    var b1 = BodyIrBuilder.new(pub_caller);
+    let l_align = b1.push_local(local_meta(ty(TermId.ty_usize), .mutable = true)).unwrap();
+    let one = b1.push_expr(RawOp.lit_u64, 1u64, ty(TermId.ty_usize));
+    let init_a = b1.push_expr(RawOp.let_op, pack2(l_align.raw_u32(), one.raw_u32()), ty(TermId.ty_void));
+    let r_a1 = b1.local_read(l_align).unwrap();
+    let addr_a = b1.push_expr(RawOp.address_of, r_a1.raw_u32().as(u64), ptr_usize);
+    let h_fn = b1.push_expr(RawOp.function, helper.raw_u32().as(u64), ty(helper_sig));
+    let call_h = b1.call(h_fn, [addr_a].as_slice(), ty(TermId.ty_void)).unwrap();
+    let r_a2 = b1.local_read(l_align).unwrap();
+    let root1 = b1.block([init_a, call_h].as_slice(), r_a2, ty(TermId.ty_usize)).unwrap();
+    let body1 = b1.finish(root1).unwrap();
+    let res1 = verify_fn_unit(pt.ref, pub_caller, body1.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res1.is_ok());
+
+    -- 2. Adversarial negative control: a private caller in a DIFFERENT module (before the private
+    --    publication barrier) MUST NOT read another module's private certificate (`published_scope == false`).
+    let priv_caller = fc.decls.add(.module = 1u32, .exported = false);
+    std.panic.assert(fc.decls.set_signature(priv_caller, TypeId.from_term(pool, caller_sig).unwrap()));
+    std.panic.assert(not oracle.published_scope(fc, priv_caller, helper).unwrap());
+    std.panic.assert(oracle.published_scope(fc, pub_caller, helper).unwrap());
+
+    -- 3. Adversarial negative control: a public exported callee with a sealed certificate still uses
+    --    its declared signature contract (never bypassing `boundary(callee)`).
+    let pub_callee = fc.decls.add(.module = 0u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(pub_callee, TypeId.from_term(pool, helper_sig).unwrap()));
+    var bp = BodyIrBuilder.new(pub_callee);
+    let pp = bp.push_local(param_meta(ptr_usize)).unwrap();
+    let rp = bp.local_read(pp).unwrap();
+    let nine = bp.push_expr(RawOp.lit_u64, 9u64, ty(TermId.ty_usize));
+    let wrp = bp.push_expr(RawOp.write_ptr, pack2(rp.raw_u32(), nine.raw_u32()), ty(TermId.ty_void));
+    let body_p = bp.finish(wrp).unwrap();
+    let out_p =
+        verify_fn_unit(pt.ref, pub_callee, body_p.ref, ov.ref)# {
+            emit_diag(_) => {},
+        }
+            .unwrap();
+    std.panic.assert_eq(out_p.summary.contract_boundary, 1u8);
+    publish_cert(fc, pub_callee, out_p.ref);
+    var orcl = oracle.Oracle {}
+    let d_pub = orcl.ref.resolve(fc, pub_caller, pub_callee).unwrap();
+    std.panic.assert(d_pub.default_bound);
+    let d_priv = orcl.ref.resolve(fc, pub_caller, helper).unwrap();
+    std.panic.assert(not d_priv.default_bound);
+}
+
+test wave19_normal_form_storage_transports_elements_and_tracks_views_soundly {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let t_param = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+
+    -- 1. Registered `.shared_storage` normal-form type (`ManuallyDropStorage<T>` with field `[T]`).
+    let md_storage = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(md_storage, [t_param].as_slice(), .kind = .shared_storage));
+    let md_t = pool.application(RawTermTag.normal_form_type, md_storage, [t_param].as_slice());
+    let md_u32 = pool.application(RawTermTag.normal_form_type, md_storage, [TermId.ty_u32].as_slice());
+    let md_str = pool.application(RawTermTag.normal_form_type, md_storage, [TermId.ty_str].as_slice());
+
+    let wrap_sig = make_fn_sig_exact(fc, [t_param].as_slice(), md_t);
+    let roots = element_origins.transport(fc, md_t, wrap_sig).unwrap();
+    std.panic.assert_eq(roots.len(), 1usize);
+    std.panic.assert_eq(roots.get(0usize).unwrap(), Place { root: .param, ordinal: 0u32 });
+    std.panic.assert(memory_effects.carries_view(fc, ty(md_t), 0u32));
+    std.panic.assert(memory_effects.carries_view(fc, ty(md_str), 0u32));
+    std.panic.assert(not memory_effects.carries_view(fc, ty(md_u32), 0u32));
+
+    -- 2. Registered `.vector` normal-form type (`SimdStorage<T, 4>` / `SimdStorage<i32, 4>`):
+    --    lane `T` transports & carries views, concrete scalar `i32` stays view-free.
+    let simd_nf = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(simd_nf, Slice<TermId>.empty(), .kind = .vector));
+    let four = pool.alloc_term(RawTermTag.val_int, 4u32);
+    let nf_t = pool.application(RawTermTag.normal_form_type, simd_nf, [t_param, four].as_slice());
+    let nf_i32 = pool.application(RawTermTag.normal_form_type, simd_nf, [TermId.ty_i32, four].as_slice());
+    let nf_sig = make_fn_sig_exact(fc, [t_param].as_slice(), nf_t);
+    let nf_roots = element_origins.transport(fc, nf_t, nf_sig).unwrap();
+    std.panic.assert_eq(nf_roots.len(), 1usize);
+    std.panic.assert(memory_effects.carries_view(fc, ty(nf_t), 0u32));
+    std.panic.assert(not memory_effects.carries_view(fc, ty(nf_i32), 0u32));
+
+    -- 3. Adversarial negative controls:
+    --    (a) `struct Phantom<T> {}` (`nominal`, 0 fields) MUST NOT transport `T`.
+    let phantom = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(phantom, Slice<TermId>.empty()));
+    let phantom_t = pool.application(RawTermTag.nominal, phantom, [t_param].as_slice());
+    let phantom_sig = make_fn_sig_exact(fc, [t_param].as_slice(), phantom_t);
+    std.panic.assert(element_origins.transport(fc, phantom_t, phantom_sig).unwrap().is_empty());
+
+    --    (b) Opaque/phantom `normal_form_type` (`PhantomNf<T>`) fails closed:
+    --        `carries_view == true` (conservative) and `transport == []` (no unauthorized return).
+    let phantom_nf = fc.decls.add(.exported = true);
+    let ph_nf_t = pool.application(RawTermTag.normal_form_type, phantom_nf, [t_param].as_slice());
+    let ph_nf_sig = make_fn_sig_exact(fc, [t_param].as_slice(), ph_nf_t);
+    std.panic.assert(memory_effects.carries_view(fc, ty(ph_nf_t), 0u32));
+    std.panic.assert(element_origins.transport(fc, ph_nf_t, ph_nf_sig).unwrap().is_empty());
+
+    --    (c) Open `Tuple<.Es = Es>` (`.product` with comptime-val type list param) fails closed
+    --        in `carries_view` (returns `true`, never silently skipping `.comptime_val`).
+    let tuple_nf = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(tuple_nf, Slice<TermId>.empty(), .kind = .product));
+    let es_param = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let open_tuple = pool.application(RawTermTag.normal_form_type, tuple_nf, [es_param].as_slice());
+    std.panic.assert(memory_effects.carries_view(fc, ty(open_tuple), 0u32));
+
+    --    (d) `fn bad<T>(x: *T) -> ManuallyDropStorage<*T>` MUST NOT implicitly authorize returning `*T`.
+    let ptr_t = pool.alloc_term(RawTermTag.pointer, t_param.raw_u32());
+    let md_ptr_t = pool.application(RawTermTag.normal_form_type, md_storage, [ptr_t].as_slice());
+    let bad_sig = make_fn_sig_exact(fc, [ptr_t].as_slice(), md_ptr_t);
+    std.panic.assert(element_origins.transport(fc, md_ptr_t, bad_sig).unwrap().is_empty());
+}

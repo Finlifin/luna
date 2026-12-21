@@ -50,9 +50,11 @@ struct Aggregate {
 derive Clone, Copy for Aggregate;
 
 impl Aggregate {
-    fn include(*self, field: ResourceTraits) {
+    fn include(*self, field: ResourceTraits, .auto_drop: bool = true) {
         self.must_consume.* = self.must_consume.* or field.is_linear;
-        self.drop_fields.* = self.drop_fields.* or field.needs_drop;
+        if auto_drop {
+            self.drop_fields.* = self.drop_fields.* or field.needs_drop;
+        }
         self.copy.* = self.copy.* and field.is_copy;
         self.send.* = self.send.* and field.is_send;
         self.sync.* = self.sync.* and field.is_sync;
@@ -221,7 +223,7 @@ where
         pool.try_instantiate(TypeRef.with_env(id, subject.env), empty.as_slice()).unwrap()
     }
 
-    fn owned_fields(*self, subject: TypeRef) -> !ResourceErr Aggregate {
+    fn owned_fields(*self, subject: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr Aggregate {
         let repr = fields.representation(self.search.unit.*, subject)!;
         var acc = Aggregate { owns: not repr.unresolved, unresolved_layout: repr.unresolved }
         for i in 0usize..repr.owned.len() {
@@ -237,7 +239,7 @@ where
                 if pool.tag_of(item.core) == RawTermTag.record {
                     for j in 0usize..pool.extra_slice(item.core).len_usize() {
                         continue while not pool.extra_is_term(item.core, j);
-                        acc.include(self.walk(self.child(item, j)!)!);
+                        acc.include(self.walk(self.child(item, j)!, drops)!);
                     }
                     continue;
                 }
@@ -245,16 +247,23 @@ where
 
             if repr.unresolved {
                 continue while self.search.unit.*.pool.sort(item.core) != .ty;
-                let field = self.walk(item)!;
+                var ignored = Vec<TypeRef>.new();
+                let field = self.walk(item, ignored.ref)!;
                 acc.must_consume = acc.must_consume or field.is_linear;
+            } else if repr.kind == .shared_storage {
+                -- Unions, `ManuallyDropStorage<T>`, and `MaybeUninitStorage<T>`
+                -- inhibit automatic field destruction while preserving linearity,
+                -- Copy, Send, and Sync obligations of their stored fields.
+                var ignored = Vec<TypeRef>.new();
+                acc.include(self.walk(item, ignored.ref)!, .auto_drop = false);
             } else {
-                acc.include(self.walk(item)!);
+                acc.include(self.walk(item, drops)!);
             }
         }
         acc
     }
 
-    fn aggregate(*self, subject: TypeRef) -> !ResourceErr Aggregate {
+    fn aggregate(*self, subject: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr Aggregate {
         let pool = self.search.unit.*.pool;
         let tag = pool.tag_of(subject.core);
         let n = pool.extra_slice(subject.core).len_usize();
@@ -265,10 +274,10 @@ where
             or .normal_form_type
             or .contextual_closure
             or .closure_qualified
-            or .closure_context_value => return self.owned_fields(subject),
+            or .closure_context_value => return self.owned_fields(subject, drops),
             .optional or .lift_op => {
                 let payload = TermId.from_raw(pool.data_of(subject.core)).unwrap();
-                acc.include(self.walk(TypeRef.with_env(payload, subject.env))!);
+                acc.include(self.walk(TypeRef.with_env(payload, subject.env), drops)!);
             },
 
             .trait_object_nullary
@@ -287,13 +296,13 @@ where
                     continue while not pool.extra_is_term(subject.core, i);
 
                     let field = self.child(subject, i)!;
-                    acc.include(self.walk(field)!);
+                    acc.include(self.walk(field, drops)!);
                 }
             },
 
             .effect_qualified or .refinement => {
                 let payload = self.child(subject, 0usize)!;
-                acc.include(self.walk(payload)!);
+                acc.include(self.walk(payload, drops)!);
             },
 
             _ => acc.owns = false,
@@ -335,7 +344,8 @@ where
         self.cached_drops.clear();
         self.declared_linear.* = false;
         self.representation.* = null;
-        self.walk(ty)! {
+        var root_drops = Vec<TypeRef>.new();
+        let outcome = self.walk(ty, root_drops.ref)! {
             reason => {
                 let .Unresolved(_, key, .unresolved_requirement(.unprovable)) = reason else {
                     return error reason;
@@ -361,7 +371,7 @@ where
                 for i in 0usize..drops.len() {
                     return error reason while drops.get(i) != self.custom_drops.get(i);
                 }
-                ResourceTraits {
+                return ResourceTraits {
                     is_linear: yes.is_linear,
                     is_once: yes.is_once,
                     has_custom_drop: yes.has_custom_drop,
@@ -373,9 +383,11 @@ where
                 }
             },
         }
+        self.custom_drops.* = root_drops;
+        outcome
     }
 
-    fn walk(*self, annotated: TypeRef) -> !ResourceErr ResourceTraits {
+    fn walk(*self, annotated: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr ResourceTraits {
         -- A reachability annotation constrains the origins of a value,
         -- not its ownership protocol. Project the underlying type only
         -- for evidence lookup. Keep predicate refinements intact.
@@ -429,16 +441,18 @@ where
         if self.cache.get(subject) is cached? do {
             for k in cached.drop_start..cached.drop_start + cached.drop_len {
                 let d = self.cached_drops.get(k).unwrap();
-                if not self.custom_drops.as_slice().contains(d.ref) {
-                    self.custom_drops.push(d);
+                if not drops.as_slice().contains(d.ref) {
+                    drops.push(d);
                 }
             }
             return cached.traits;
         }
 
-        let drop_mark = self.custom_drops.len();
+        -- Collect this subtree's own drops independently of sibling visits so
+        -- cached entries stay sound across shared diamonds and `.shared_storage`.
+        var own = Vec<TypeRef>.new();
         self.path.push(subject);
-        let fields = self.aggregate(subject)!;
+        let fields = self.aggregate(subject, own.ref)!;
         let _ = self.path.pop().unwrap();
 
         -- The root is visited last. Keep its own obligation distinct
@@ -454,8 +468,8 @@ where
 
         let linear = self.declared_linear.* or fields.must_consume;
         let custom = self.evidence(subject, .drop)!;
-        if custom and not self.custom_drops.as_slice().contains(subject.ref) {
-            self.custom_drops.push(subject);
+        if custom and not own.as_slice().contains(subject.ref) {
+            own.push(subject);
         }
 
         let copy = self.evidence(subject, .copy)!;
@@ -482,8 +496,12 @@ where
             is_sync: sync or (fields.owns and fields.sync),
         }
         let drop_start = self.cached_drops.len();
-        for k in drop_mark..self.custom_drops.len() {
-            self.cached_drops.push(self.custom_drops.get(k).unwrap());
+        for k in 0usize..own.len() {
+            let d = own.get(k).unwrap();
+            self.cached_drops.push(d);
+            if not drops.as_slice().contains(d.ref) {
+                drops.push(d);
+            }
         }
         let drop_len = self.cached_drops.len() - drop_start;
         let _ =
@@ -1053,5 +1071,129 @@ test once_supertrait_entails_linear_requirement_without_relaxing_linear_conflict
         .assert(
             classify_resource_traits(pt.ref, cont, world.ref, inf.ref, ptc.ref)
                 matches error ResourceErr.LinearConflict,
+        );
+}
+
+test shared_storage_suppresses_auto_drop_while_preserving_linear_and_copy_rules {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let decls = unit.ref.decls;
+    let pool = unit.ref.pool;
+    var world = ImplOverlay.new();
+
+    let copy_trait = decls.add();
+    let clone_trait = decls.add();
+    let drop_trait = decls.add();
+    let linear_trait = decls.add();
+    let once_trait = decls.add();
+    let send_trait = decls.add();
+    let sync_trait = decls.add();
+    world.ref.register(.resource(.copy), copy_trait);
+    world.ref.register(.resource(.clone), clone_trait);
+    world.ref.register(.resource(.drop), drop_trait);
+    world.ref.register(.resource(.linear), linear_trait);
+    world.ref.register(.resource(.once), once_trait);
+    world.ref.register(.resource(.send), send_trait);
+    world.ref.register(.resource(.sync), sync_trait);
+
+    let bound_t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let storage_decl = decls.add();
+    std.panic.assert(decls.set_fields(storage_decl, [bound_t].as_slice(), .kind = .shared_storage));
+    let wrapper_decl = decls.add();
+    let storage_t = pool.application(RawTermTag.normal_form_type, storage_decl, [bound_t].as_slice());
+    std.panic.assert(decls.set_fields(wrapper_decl, [storage_t].as_slice()));
+
+    -- 1. `ManuallyDrop<DropType>` suppresses automatic drop and custom_drops propagation.
+    let drop_decl = decls.add();
+    let drop_ty = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, drop_decl.raw_u32()));
+    protocol_tests.bind(world.ref, .resource(.drop), drop_trait, drop_ty);
+    let md_drop =
+        TypeRef.pure_core(pool.application(RawTermTag.nominal, wrapper_decl, [drop_ty.core].as_slice()));
+
+    -- 2. `ManuallyDrop<OpenT>` with open type parameter `T` has `needs_drop == false` (no opaque drop).
+    let md_open =
+        TypeRef.pure_core(pool.application(RawTermTag.nominal, wrapper_decl, [bound_t].as_slice()));
+
+    -- 3. `ManuallyDrop<LinearType>` STILL propagates `is_linear == true` (cannot discard Linear via ManuallyDrop).
+    let lin_decl = decls.add();
+    let lin_ty = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, lin_decl.raw_u32()));
+    protocol_tests.bind(world.ref, .resource(.linear), linear_trait, lin_ty);
+    let md_lin =
+        TypeRef.pure_core(pool.application(RawTermTag.nominal, wrapper_decl, [lin_ty.core].as_slice()));
+
+    -- 4. `ManuallyDropStorage<u64>` with `Copy`/`Clone` is `Copy`, `Send`, `Sync`, and `!needs_drop`.
+    let u64_ty = TypeRef.pure_core(TermId.ty_u64);
+    protocol_tests.bind(world.ref, .resource(.copy), copy_trait, u64_ty);
+    protocol_tests.bind(world.ref, .resource(.clone), clone_trait, u64_ty);
+    protocol_tests.bind(world.ref, .resource(.send), send_trait, u64_ty);
+    protocol_tests.bind(world.ref, .resource(.sync), sync_trait, u64_ty);
+    let stor_u64 =
+        TypeRef
+            .pure_core(
+                pool.application(RawTermTag.normal_form_type, storage_decl, [TermId.ty_u64].as_slice()),
+            );
+    protocol_tests.bind(world.ref, .resource(.copy), copy_trait, stor_u64);
+    protocol_tests.bind(world.ref, .resource(.clone), clone_trait, stor_u64);
+
+    -- 5. An explicit `impl Drop` on a wrapper around `shared_storage` STILL preserves its own `Drop`.
+    let custom_wrap = decls.add();
+    let stor_drop =
+        TypeRef
+            .pure_core(
+                pool.application(RawTermTag.normal_form_type, storage_decl, [drop_ty.core].as_slice()),
+            );
+    std.panic.assert(decls.set_fields(custom_wrap, [stor_drop.core].as_slice()));
+    let custom_ty = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, custom_wrap.raw_u32()));
+    protocol_tests.bind(world.ref, .resource(.drop), drop_trait, custom_ty);
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+
+    let rep_drop = resource_report(pt.ref, md_drop, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not rep_drop.traits.needs_drop and not rep_drop.traits.has_custom_drop);
+    std.panic.assert(not rep_drop.traits.is_copy and not rep_drop.traits.is_linear);
+    std.panic.assert(rep_drop.custom_drops.is_empty());
+
+    let rep_open = resource_report(pt.ref, md_open, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not rep_open.traits.needs_drop and not rep_open.traits.is_linear);
+
+    let rep_lin = resource_report(pt.ref, md_lin, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(rep_lin.traits.is_linear and not rep_lin.traits.needs_drop);
+
+    let rep_u64 = resource_report(pt.ref, stor_u64, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(rep_u64.traits.is_copy and rep_u64.traits.is_clone and not rep_u64.traits.needs_drop);
+    std.panic.assert(rep_u64.traits.is_send and rep_u64.traits.is_sync);
+
+    let rep_custom = resource_report(pt.ref, custom_ty, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(rep_custom.traits.needs_drop and rep_custom.traits.has_custom_drop);
+    std.panic.assert_eq(rep_custom.custom_drops.len(), 1usize);
+    std.panic.assert_eq(rep_custom.custom_drops.get(0usize).unwrap(), custom_ty);
+
+    -- 6. Adversarial diamond regression: `struct Evil { a: ManuallyDrop<Box3>, b: Box2 }`
+    --    where `Box2 { x: DropLeaf }` and `Box3 { l: DropLeaf, b: Box2 }`. Visiting `Box2`
+    --    first inside `ManuallyDrop` MUST NOT poison `cache[Box2]` or lose `DropLeaf` from `Evil`.
+    let box2_decl = decls.add();
+    std.panic.assert(decls.set_fields(box2_decl, [drop_ty.core].as_slice()));
+    let box2_ty = pool.alloc_term(RawTermTag.nominal_nullary, box2_decl.raw_u32());
+    let box3_decl = decls.add();
+    std.panic.assert(decls.set_fields(box3_decl, [drop_ty.core, box2_ty].as_slice()));
+    let box3_ty = pool.alloc_term(RawTermTag.nominal_nullary, box3_decl.raw_u32());
+    let md_box3_ty = pool.application(RawTermTag.nominal, wrapper_decl, [box3_ty].as_slice());
+    let evil_decl = decls.add();
+    std.panic.assert(decls.set_fields(evil_decl, [md_box3_ty, box2_ty].as_slice()));
+    let evil_ty = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, evil_decl.raw_u32()));
+    let rep_evil = resource_report(pt.ref, evil_ty, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(rep_evil.traits.needs_drop and not rep_evil.traits.has_custom_drop);
+    std.panic.assert_eq(rep_evil.custom_drops.len(), 1usize);
+    std.panic.assert_eq(rep_evil.custom_drops.get(0usize).unwrap(), drop_ty);
+
+    -- 7. Adversarial negative control: `impl Copy` on `ManuallyDropStorage<DropType>` MUST fail `InvalidCopy`.
+    protocol_tests.bind(world.ref, .resource(.copy), copy_trait, stor_drop);
+    protocol_tests.bind(world.ref, .resource(.clone), clone_trait, stor_drop);
+    std
+        .panic
+        .assert(
+            classify_resource_traits(pt.ref, stor_drop, world.ref, inf.ref, ptc.ref)
+                matches error ResourceErr.InvalidCopy(_, .affine_field),
         );
 }

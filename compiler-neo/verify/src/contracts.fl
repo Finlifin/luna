@@ -248,6 +248,10 @@ fn view_step(
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let node = BodyExprView<.body = body> { id: id }
     node match {
+        .unit_val => {},
+        .control_flow(
+            .scope { op: .unsafe_scope, child },
+        ) => view_step(pool, body, child, scope, depth + 1u32, symbolic)!,
         .control_flow(.block { statements, result, ... }) => {
             for i in 0usize..statements.len_usize() {
                 view_step(pool, body, extra_expr(body, statements, i)!, scope, depth + 1u32, symbolic)!;

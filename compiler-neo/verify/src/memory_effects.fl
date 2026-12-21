@@ -136,7 +136,20 @@ where
     return false while tag != RawTermTag.nominal
         and tag != RawTermTag.nominal_nullary
         and tag != RawTermTag.normal_form_type;
-    let fields = luna_resolution.resource_fields(fc, ty, .all_layouts = true)! {
+    let fields = luna_resolution.resource_fields(fc, ty, .all_layouts = true, .require_resolved = true)! {
+        .MissingLayout => {
+            return true while tag != RawTermTag.normal_form_type;
+            let raw? = fc.pool.extra_word(ty.core, 0usize) else { return true; }
+            let decl? = DeclId.new(raw) else { return true; }
+            let meta = fc.metadata(decl)! {
+                _ => return true,
+            }
+            return true while meta.kind != .vector;
+            let elem_raw? = fc.pool.extra_word(ty.core, 2usize) else { return true; }
+            let elem? = TermId.from_raw(elem_raw) else { return true; }
+            return true while fc.pool.sort(elem) != .ty;
+            return carries_view(fc, luna_pool.TypeRef.with_env(elem, ty.env), depth + 1u32, .ptc = ptc);
+        },
         _ => return true,
     }
 

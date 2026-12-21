@@ -391,14 +391,16 @@ struct Oracle {
 }
 
 -- Never make a private fixed point depend on which other module ran
--- first. Interface bodies run after the private publication barrier.
+-- first. Interface bodies run after the private publication barrier,
+-- and mounted `.flimg` images are already sealed before verification.
 fn published_scope(fc: *Fcu, caller: DeclId, callee: DeclId) -> !VerifyErr bool {
     let a = fc.decls.metadata(caller).ok_or(VerifyErr.CfgMalformed)!;
-    let b = fc.decls.metadata(callee).ok_or(VerifyErr.CfgMalformed)!;
-    let same = a.module == b.module;
-    let owner? = fc.decls.source(caller) else { return same; }
-    let target? = fc.decls.source(callee) else { return same; }
-    owner.pkg == target.pkg and (same or boundary(fc, caller))
+    let b? = fc.decls.metadata(callee) else { return true; }
+    return true while boundary(fc, caller);
+    return false while a.module != b.module;
+    let owner? = fc.decls.source(caller) else { return true; }
+    let target? = fc.decls.source(callee) else { return true; }
+    owner.pkg == target.pkg
 }
 
 impl Oracle {
@@ -415,22 +417,33 @@ impl Oracle {
             d.facts.extend_from_slice(item.facts.as_slice());
             return d;
         }
-        if not boundary(fc, id) {
+        let local_private = not boundary(fc, id);
+        let mounted = fc.decls.metadata(id).is_none();
+        if local_private or mounted {
             if (published_scope(fc, caller, id)!) {
                 let cert = fc.certificate(id)! {
                     _ => return error VerifyErr.CfgMalformed,
                 }
                 if cert is value? do {
                     let s = value.summary;
-                    let bytes: ?u32 = if s.stack_bound_kind != 0u8 { s.stack_bytes } else { null }
-                    var d = Draft { behavior: Behavior { purity: s.purity, flags: s.flags, stack: bytes } }
-                    let physical = s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
-                    d.decode(physical, .views = value.ref.effect_members)!;
-                    d.decode(s.words(value.words.as_slice(), 1usize).ok_or(VerifyErr.CfgMalformed)!)!;
-                    if s.contract_boundary == 0u8 and s.reachability.len != 0u32 {
-                        d.restore_projection(fc, id)!;
+
+                    -- Mounted declarations include public exports and trait methods
+                    -- (`contract_boundary != 0`), which remain checked against their
+                    -- declared interface contracts rather than their body summaries.
+                    if local_private or s.contract_boundary == 0u8 {
+                        let bytes: ?u32 = if s.stack_bound_kind != 0u8 { s.stack_bytes } else { null }
+                        var d = Draft {
+                            behavior: Behavior { purity: s.purity, flags: s.flags, stack: bytes },
+                        }
+                        let physical =
+                            s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
+                        d.decode(physical, .views = value.ref.effect_members)!;
+                        d.decode(s.words(value.words.as_slice(), 1usize).ok_or(VerifyErr.CfgMalformed)!)!;
+                        if s.contract_boundary == 0u8 and s.reachability.len != 0u32 {
+                            d.restore_projection(fc, id)!;
+                        }
+                        return d;
                     }
-                    return d;
                 }
             }
         }
