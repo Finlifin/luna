@@ -479,6 +479,7 @@ impl:origins Analysis {
             }
 
             if not observe and unknown_contract {
+                graph.clear_isolated_place(p);
                 self
                     .output
                     .resources
@@ -701,6 +702,7 @@ impl:origins Analysis {
             let target = targets.get(i).unwrap();
             for j in 0usize..snapshot.len() {
                 let link = snapshot.get(j).unwrap();
+                graph.clear_isolated_place(link.place);
                 self
                     .output
                     .resources

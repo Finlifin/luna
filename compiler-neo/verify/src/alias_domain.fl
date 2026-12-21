@@ -533,9 +533,23 @@ fn extract_quote_handle_ty(
     return null while data / 65_536u32 != 2u32;
     let hole_idx = (data % 65_536u32).as(usize);
     let atom? = pool.env_atom(ty_env, hole_idx) else { return null; }
-    return null while atom.kind != RuntimeAtomKind.local_slot;
-    let local? = ir.locals_slice().get(atom.payload_a.as(usize)) else { return null; }
-    let peeled = peel_type(pool, local.ty.core);
+    let raw_ty: ?TermId = atom.kind match {
+        .local_slot => {
+            let local? = ir.locals_slice().get(atom.payload_a.as(usize)) else { return null; }
+            local.ty.core
+        },
+        .bound_var if atom.inherited_slot().is_none() => {
+            let tref? = formal_type_ref(ir, .env_param, atom.payload_a) else { return null; }
+            tref.core
+        },
+        .rigid_param if atom.payload_a == ir.owner.*.raw_u32() => {
+            let tref? = formal_type_ref(ir, .env_param, atom.payload_b) else { return null; }
+            tref.core
+        },
+        _ => null,
+    }
+    let handle_core? = raw_ty else { return null; }
+    let peeled = peel_type(pool, handle_core);
     return null while pool.tag_of(peeled) != RawTermTag.pointer;
     TermId.from_raw(pool.data_of(peeled))
 }
@@ -1378,12 +1392,11 @@ fn kill_may_invalidate_view(
     return false while not same_param and p_is_ptr and memory_flow.read_only_view_type(fc, q_ty);
 
     -- A container parameter whose own runtime-dependent type binds `quote`
-    -- handle `q` (`env_param`) strictly depends on `q`; reallocating or freeing
-    -- an indirect buffer owned by that container cannot destroy `q` itself.
+    -- handle `q` (`env_param`) strictly depends on `q`; killing a descendant
+    -- field or buffer owned by that container cannot destroy `q` itself.
     if
         not same_param
             and p.root == .param
-            and p.indirect != 0u32
             and p.depth > 0u32
             and q.root == .env_param
             and q.depth == 0u32

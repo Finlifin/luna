@@ -479,6 +479,19 @@ impl DependencyGraph {
         builtin.math.bit_and(self.isolated_mask.*, 1u64.wrapping_shl(p.ordinal)) != 0u64
     }
 
+    fn is_isolated_direct(*self, p: Place) -> bool {
+        return false while p.root != .stack or p.indirect != 0u32 or p.ordinal >= 64u32;
+        return false while builtin.math.bit_and(self.isolated_mask.*, 1u64.wrapping_shl(p.ordinal)) == 0u64;
+        for i in 0usize..self.edges.len() {
+            let link = self.edges[i].*;
+            continue while link.place.root != .stack or link.place.ordinal != p.ordinal;
+            if link.slot is .local(other) do {
+                return false while other.raw_u32() != p.ordinal;
+            }
+        }
+        true
+    }
+
     fn insert(*self, link: Link) -> bool {
         let n = self.edges.len();
         for i in 0usize..n {
@@ -607,7 +620,10 @@ impl DependencyGraph {
             link.validate(id)!;
             var p = link.place;
             if project is idx? do {
-                p = p.project(idx, id)!;
+                p = p.project(idx, id)! {
+                    .MemoryBudgetExceeded(_) => p,
+                    err => return error err,
+                }
             }
             if link.structural {
                 if component is path? do {
@@ -687,7 +703,10 @@ impl DependencyGraph {
             let link = self.edges[i].*;
             continue while link.slot != slot;
             self.edges[i].layout_owner.* = link.place;
-            self.edges[i].place.* = link.place.project(index, at)!;
+            self.edges[i].place.* = link.place.project(index, at)! {
+                .MemoryBudgetExceeded(_) => link.place,
+                err => return error err,
+            }
         }
     }
 
@@ -696,7 +715,10 @@ impl DependencyGraph {
         for i in 0usize..self.edges.len() {
             let link = self.edges[i].*;
             continue while link.slot != slot;
-            self.edges[i].place.* = link.place.project(index, at)!;
+            self.edges[i].place.* = link.place.project(index, at)! {
+                .MemoryBudgetExceeded(_) => link.place,
+                err => return error err,
+            }
         }
     }
 
@@ -822,7 +844,10 @@ fn contract_declares_receiver_sub_view(
         _ => return false,
     }
     let words? = words_opt else { return false; }
-    let views? = fc.decls.effect_views(decl) else { return false; }
+    let views_opt = fc.effect_views(decl)! {
+        _ => return false,
+    }
+    let views? = views_opt else { return false; }
     return false while words.len() % Fact.WIDTH != 0usize or views.len() % 3usize != 0usize;
     let fact_count = words.len() / Fact.WIDTH;
     for j in 0usize..views.len() / 3usize {
@@ -860,7 +885,10 @@ fn obligations_bound_view(obligations: Slice<Fact>, p: Place, id: ExprId) -> boo
 
 fn transparent_spec_bounded_by_receiver(fc: *luna_fcu.Fcu, member: DeclId) -> bool {
     return false while is_overridable_trait_member(fc, member);
-    if fc.decls.forwarded_views(member) is paths? do {
+    let paths_opt = fc.forwarded_views(member)! {
+        _ => return false,
+    }
+    if paths_opt is paths? do {
         return paths.is_empty();
     }
     let words_opt = fc.contract_words(member)! {

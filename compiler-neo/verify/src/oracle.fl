@@ -269,7 +269,13 @@ impl Draft {
 
             -- Projection templates belong to signature resolution.
             -- Never widen an explicit implementation return constraint.
-            let views: ?Vec<u32> = if method_bound { null } else { fc.decls.effect_views(id) }
+            let views: ?Vec<u32> = if method_bound {
+                null
+            } else {
+                fc.effect_views(id)! {
+                    _ => return error VerifyErr.CfgMalformed,
+                }
+            }
             if views is list? do {
                 d.decode(words.as_slice(), .spec_projection = true, .views = list.ref)!;
             } else {
@@ -298,7 +304,10 @@ impl Draft {
                 }
                 if req_words is bound? do {
                     var applied = Self { behavior: d.behavior }
-                    if fc.decls.effect_views(required) is list? do {
+                    let req_views = fc.effect_views(required)! {
+                        _ => return error VerifyErr.CfgMalformed,
+                    }
+                    if req_views is list? do {
                         applied.decode(bound.as_slice(), .spec_projection = true, .views = list.ref)!;
                     } else {
                         applied.decode(bound.as_slice(), .spec_projection = true)!;
@@ -343,23 +352,34 @@ impl Draft {
         if (conformance.receiver_input(fc, id)!) {
             d.facts.push(Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } });
         }
-        d.add_returns(sig.ref);
-        if not method_bound and not sig.declares_reach and sig.function.is_some() {
-            let inputs = element_origins.abstract_inputs(fc, sig.function.unwrap())!;
+        var resolved_sig = sig;
+        if not method_bound and not resolved_sig.declares_reach and resolved_sig.function.is_some() {
+            let inputs = element_origins.abstract_inputs(fc, resolved_sig.function.unwrap())!;
+            let was_parametric =
+                not resolved_sig.transports_elements and not resolved_sig.returns.is_empty();
             for i in 0usize..inputs.len() {
-                d.facts.push(Fact { action: .returned, place: inputs.get(i).unwrap() });
+                let item = inputs.get(i).unwrap();
+                if not resolved_sig.returns.as_slice().contains(item.ref) {
+                    resolved_sig.returns.push(item);
+                }
             }
-            if not inputs.is_empty() and not d.parametric_returns {
-                d.transports_elements = true;
+            if not inputs.is_empty() and not was_parametric {
+                resolved_sig.transports_elements = true;
             }
         }
+        d.add_returns(resolved_sig.ref);
 
         -- A default effect bound does not imply a default borrow. When
         -- every input type is closed, a checked interface with no result
         -- sources cannot hide an element of a still-open type parameter.
         -- Preserve opaque dispatch for unresolved formal types.
-        if d.declared_bound and not sig.declares_reach and sig.returns.is_empty() and sig.result.is_some() {
-            if sig.function is callable? do {
+        if
+            d.declared_bound
+                and not resolved_sig.declares_reach
+                and resolved_sig.returns.is_empty()
+                and resolved_sig.result.is_some()
+        {
+            if resolved_sig.function is callable? do {
                 let n = fc.pool.extra_word(callable, 1usize).ok_or(VerifyErr.CfgMalformed)!;
                 var formals = Vec<luna_pool.TermId>.new();
                 for i in 0usize..n.as(usize) {

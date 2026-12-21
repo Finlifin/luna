@@ -940,7 +940,10 @@ fn empty_override(
             _ => return error VerifyErr.CfgMalformed,
         }
         continue while conformance.member_for(fc, owner, iface, candidate)! != member;
-        let paths? = fc.decls.forwarded_views(candidate) else { return false; }
+        let paths_opt = fc.forwarded_views(candidate)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let paths? = paths_opt else { return false; }
         let selected? = signatures.selected_projections(fc, paths.as_slice())! else { return false; }
         return selected.is_empty();
     }
@@ -1462,7 +1465,10 @@ fn select_empty_views(
         }
 
         if not handled_private {
-            let views? = fc.decls.effect_views(callee) else { continue; }
+            let views_opt = fc.effect_views(callee)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            let views? = views_opt else { continue; }
             return error VerifyErr.CfgMalformed while views.len() % 3usize != 0usize;
             let words_opt = fc.contract_words(callee)! {
                 _ => return error VerifyErr.CfgMalformed,

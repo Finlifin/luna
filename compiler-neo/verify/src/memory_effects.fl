@@ -304,6 +304,16 @@ fn isolated_disjoint(other: Place, local_ordinal: u32) -> bool {
     other.direct_private() and (other.root != .stack or other.ordinal != local_ordinal)
 }
 
+-- A fresh direct stack local whose address has never been stored into any
+-- other local, mutated, killed, moved, connected, or captured cannot alias
+-- any distinct stack local's indirect heap buffer or external formal root.
+-- Reject `.temporary`, `.heap`, `.external`, and `.tls` to stay fail-closed
+-- against inline temporary aggregates constructed in the same call expression.
+fn isolated_direct_disjoint(other: Place, local_ordinal: u32) -> bool {
+    return true while other.root matches .global or .constant or .param or .env_param or .impl_quote;
+    other.root == .stack and other.ordinal != local_ordinal
+}
+
 fn isolated_facts(facts: Slice<Fact>) -> bool {
     for i in 0usize..facts.len() {
         let act = facts[i].action.*;
@@ -382,6 +392,7 @@ impl Analysis {
 
             for j in 0usize..origins.len() {
                 let origin = origins.get(j).unwrap();
+                graph.clear_isolated_place(origin);
                 self
                     .output
                     .resources
@@ -591,12 +602,14 @@ impl Analysis {
                 let origins = graph.origins(.register(value), id)!;
 
                 for i in 0usize..origins.len() {
+                    let origin = origins.get(i).unwrap();
+                    graph.clear_isolated_place(origin);
                     let target = Place { root: .env_param, ordinal: capture.raw_u32() }
                     self
                         .output
                         .resources
                         .record(
-                            Fact { action: .connect, place: origins.get(i).unwrap(), target: target },
+                            Fact { action: .connect, place: origin, target: target },
                             id,
                             .fc = self.fc.*,
                         )!;
@@ -1203,7 +1216,10 @@ impl Analysis {
                     let isolated_sep =
                         not p.overlaps(t)
                             and ((graph.is_isolated_indirect(p) and isolated_disjoint(t, p.ordinal))
-                                or (graph.is_isolated_indirect(t) and isolated_disjoint(p, t.ordinal)));
+                                or (graph.is_isolated_indirect(t) and isolated_disjoint(p, t.ordinal))
+                                or (graph.is_isolated_direct(p) and isolated_direct_disjoint(t, p.ordinal))
+                                or (graph.is_isolated_direct(t)
+                                    and isolated_direct_disjoint(p, t.ordinal)));
                     if not isolated_sep {
                         self.output.resources.require_separation(p, t, id, .fc = self.fc.*)!;
                     }
@@ -1672,15 +1688,17 @@ impl Analysis {
                             .ptc = self.ptc.*,
                         )!;
                 }
-                for i in 0usize..results.len() {
-                    self
-                        .return_path(
-                            graph,
-                            id,
-                            results.get(i).unwrap(),
-                            4u32,
-                            .elements = d.transports_elements,
-                        )!;
+                if not empty_elements {
+                    for i in 0usize..results.len() {
+                        self
+                            .return_path(
+                                graph,
+                                id,
+                                results.get(i).unwrap(),
+                                4u32,
+                                .elements = d.transports_elements,
+                            )!;
+                    }
                 }
             }
             for i in 0usize..pending.len() {
