@@ -8,6 +8,7 @@ use luna_fcu.{Fcu, ImplRequirement}
 use luna_pool.{TermId, TypeRef}
 use ptc.{Evidence, PtcProp}
 use search.{Query, Search, TrialErr}
+use solver.TermNormalizer;
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -30,7 +31,7 @@ fn contains_rigid_type(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) 
     false
 }
 
-impl:requirements Search<OA, oa, IA, ia, PA, pa>
+impl:requirements Search<OA, oa, IA, ia, PA, pa, .N = N>
 where
     OA :- Allocator,
     quote oa: lift *OA,
@@ -38,6 +39,8 @@ where
     quote ia: lift *IA,
     PA :- Allocator,
     quote pa: lift *PA,
+    N: Type,
+    requires N :- TermNormalizer,
 {
     fn prove(*self, prop: PtcProp) -> Evidence {
         let result = self.ptc.*.prove_in(prop, self.unit.*.pool, self.fuel.*);
@@ -788,12 +791,85 @@ where
         }
     }
 
-    -- A concrete substitution can make a rigid projection reducible.
-    -- Resolve its declared interface and member under the current trial
+    fn normalize_comptime_calls(*self, term: TermId, depth: u32) -> !TrialErr TermId {
+        let norm? = self.normalizer.* else { return term; }
+        return error TrialErr.Budget while depth >= 64u32;
+        let pool = self.unit.*.pool;
+        var current = term;
+        let tag = pool.tag_of(current);
+
+        if luna_pool.data_is_term(tag) {
+            let inner = TermId.from_raw(pool.data_of(current)).unwrap();
+            let next = self.normalize_comptime_calls(inner, depth + 1u32)!;
+            if next != inner {
+                current = pool.try_alloc_term(tag, next.raw_u32())! {
+                    _ => return error TrialErr.Allocation,
+                }
+            }
+        } else {
+            let count = pool.extra_slice(current).len_usize();
+            if count > 0usize {
+                var words = Vec<u32>.new();
+                var changed = false;
+                for i in 0usize..count {
+                    let raw = pool.extra_word(current, i).unwrap();
+                    var w = raw;
+                    if pool.extra_is_term(current, i) {
+                        let child = TermId.from_raw(raw).unwrap();
+                        let next = self.normalize_comptime_calls(child, depth + 1u32)!;
+                        if next != child {
+                            w = next.raw_u32();
+                            changed = true;
+                        }
+                    }
+                    words.push(w);
+                }
+                if changed {
+                    current = pool.try_intern(tag, 0u32, words.as_slice())! {
+                        _ => return error TrialErr.Allocation,
+                    }
+                }
+            }
+        }
+
+        if pool.tag_of(current) == luna_pool.RawTermTag.comptime_call {
+            let total = pool.extra_slice(current).len_usize();
+            if total >= 4usize {
+                var args = Vec<TermId>.new();
+                var closed = true;
+                for i in 4usize..total {
+                    if TermId.from_raw(pool.extra_word(current, i).unwrap()) is arg? do {
+                        args.push(arg);
+                    } else {
+                        closed = false;
+                        break;
+                    }
+                }
+                if closed and luna_pool.all_closed(pool, args.as_slice()) {
+                    self.spend()!;
+                    if norm.as(TermNormalizer).normalize_comptime_call(current) is reduced? do {
+                        if reduced != current {
+                            return self.normalize_comptime_calls(reduced, depth + 1u32);
+                        }
+                    }
+                }
+            }
+        }
+        current
+    }
+
+    -- A concrete substitution can make a rigid projection or closed
+    -- comptime call reducible. Resolve them under the current trial
     -- before testing the candidate's type, equality or trait predicate.
     fn requirement_term(*self, term: TermId, inputs: Slice<TypeRef>, depth: u32) -> !TrialErr TypeRef {
         let unit = self.unit.*;
-        let value = unit.pool.subst_term(term, inputs);
+        var value = unit.pool.subst_term(term, inputs);
+        if self.normalizer.*.is_some() {
+            let reduced = self.normalize_comptime_calls(value.core, 0u32)!;
+            if reduced != value.core {
+                value = TypeRef.with_env(reduced, value.env);
+            }
+        }
         return value while not (unit.pool.tag_of(value.core)
             matches .associated_type or .associated_type_call);
         self.spend()!;
@@ -833,7 +909,7 @@ where
                 let known_axis = if axis < 16u32 {
                     type_predicates.type_qualifier(tag, axis).is_some()
                 } else {
-                    axis < 32u32
+                    axis < 33u32
                 }
                 if open_term {
                     return while self.ptc.*.proven_type_pred(pool, raw, code);

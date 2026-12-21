@@ -9,10 +9,11 @@ use overlay.{Candidate, abstract_head}
 use precision.Shape;
 use ptc.PtcProp;
 use search.{Query, Search, TrialErr}
+use solver.TermNormalizer;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
-impl:matching Search<OA, oa, IA, ia, PA, pa>
+impl:matching Search<OA, oa, IA, ia, PA, pa, .N = N>
 where
     OA :- Allocator,
     quote oa: lift *OA,
@@ -20,6 +21,8 @@ where
     quote ia: lift *IA,
     PA :- Allocator,
     quote pa: lift *PA,
+    N: Type,
+    requires N :- TermNormalizer,
 {
     -- A suspended equality can expose a constructor after resumption.
     -- Keep those matches on the full PTC path to preserve blocked results.

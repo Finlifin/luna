@@ -10,7 +10,7 @@ use luna_pool.{InferenceArena, TypeRef}
 use overlay.{Candidate, ImplOverlay, WaitKey, abstract_head}
 use precision.Shape;
 use ptc.PtcSolver;
-use solver.SelectOutcome;
+use solver.{NoNormalizer, SelectOutcome, TermNormalizer}
 use std.mem.Allocator;
 use std.prelude.*;
 use two_phase.{available, complementary}
@@ -35,12 +35,15 @@ where
     quote ia: lift *IA,
     PA :- Allocator,
     quote pa: lift *PA,
+    .N: Type = NoNormalizer,
+    requires N :- TermNormalizer,
 {
     unit: *Fcu,
     world: *ImplOverlay<.A = OA, .allocator = oa>,
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     fuel: u32,
+    normalizer: ?*N = null,
 
     -- Counterexample candidate for resource case analysis, never evidence.
     open_qualifier: ?ImplRequirement = null,
@@ -215,7 +218,7 @@ impl Ranking {
     }
 }
 
-impl Search<OA, oa, IA, ia, PA, pa>
+impl Search<OA, oa, IA, ia, PA, pa, .N = N>
 where
     OA :- Allocator,
     quote oa: lift *OA,
@@ -223,6 +226,8 @@ where
     quote ia: lift *IA,
     PA :- Allocator,
     quote pa: lift *PA,
+    N: Type,
+    requires N :- TermNormalizer,
 {
     fn spend(*self) -> !TrialErr void {
         return error TrialErr.Budget while self.fuel.* == 0u32;

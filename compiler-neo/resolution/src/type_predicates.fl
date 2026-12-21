@@ -93,6 +93,7 @@ pub fn type_kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool {
             }
             false
         },
+        16u32 => tag == RawTermTag.primitive_bitvec,
 
         _ => null,
     }
@@ -124,4 +125,7 @@ test numeric_type_kinds_use_the_same_integer_descriptor_at_all_widths {
     std.panic.assert(type_kind(fc.ref, TermId.ty_integer, 3u32).unwrap());
     std.panic.assert(not type_kind(fc.ref, TermId.ty_integer, 4u32).unwrap());
     std.panic.assert(not type_kind(fc.ref, TermId.ty_bool, 3u32).unwrap());
+    let bv31 = fc.ref.pool.alloc_term(RawTermTag.primitive_bitvec, 31u32);
+    std.panic.assert(type_kind(fc.ref, bv31, 16u32).unwrap());
+    std.panic.assert(not type_kind(fc.ref, TermId.ty_u32, 16u32).unwrap());
 }

@@ -12,7 +12,7 @@ use luna_fcu.Fcu;
 use luna_fcu.ImplIndexBuilder;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{EnvDeliverySource, RawTermTag, RuntimeEnvId, TermId, TypeRef}
-use luna_resolution.{LocalImplEntry, SelectOutcome, select_trait_impl}
+use luna_resolution.{LocalImplEntry, SelectOutcome, select_trait_impl_with_normalizer}
 use sigs.Binder;
 use std.prelude.*;
 use unit_elab.ElabErr;
@@ -186,8 +186,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let u = self.unit.*;
         let plans = self.delivery(t)!;
         let items = plans.as_slice();
+        var norm = requirements
+            .ElabNormalizer<
+                fc> {
+            pt: pt,
+            input: self.input.*,
+            steps: u.budgets.steps.*,
+            caller: self.source_owner(),
+            site: self.site.*,
+        }
         let trial = u.probe(commit) do || -> #[emit_diag, comptime_side_effect] ?SelectOutcome {
-            select_trait_impl(
+            select_trait_impl_with_normalizer(
                 pt,
                 t,
                 iface,
@@ -196,6 +205,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 u.overlay,
                 u.inf,
                 u.ptc,
+                norm.ref,
                 .builder = u.body,
                 .delivery = items,
             )

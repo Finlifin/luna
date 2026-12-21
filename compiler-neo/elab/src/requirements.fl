@@ -10,7 +10,7 @@ use luna_base.{DeclId, StagePhase}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
 use luna_pool.{RawTermTag, TermId, TypeRef, data_is_term}
-use luna_resolution.{PtcProp, select_trait_impl}
+use luna_resolution.{PtcProp, select_trait_impl_with_normalizer}
 use sigs.Binder;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -309,7 +309,14 @@ impl Requirements<fc> where quote fc: *Fcu {
             let argument = self.instantiate(formal.get(i).unwrap())!;
             args.push(self.normalize(argument)!);
         }
-        var query = TraitQuery<fc> { pt: self.pt.*, u: self.u.*, construction: self.construction.* }
+        var query = TraitQuery<fc> {
+            pt: self.pt.*,
+            u: self.u.*,
+            construction: self.construction.*,
+            input: b.input.*,
+            caller: b.decl.*,
+            site: b.owner.node.*,
+        }
         query
             .check_trait(
                 actual,
@@ -390,8 +397,16 @@ impl Requirements<fc> where quote fc: *Fcu {
                     .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
                     _ => {},
                 }
+                var norm = ElabNormalizer<
+                    fc> {
+                    pt: self.pt.*,
+                    input: b.input.*,
+                    steps: self.u.*.budgets.steps.*,
+                    caller: b.decl.*,
+                    site: b.owner.node.*,
+                }
                 let pick =
-                    select_trait_impl(
+                    select_trait_impl_with_normalizer(
                         self.pt.*,
                         actual,
                         iface,
@@ -400,6 +415,7 @@ impl Requirements<fc> where quote fc: *Fcu {
                         self.u.*.overlay,
                         self.u.*.inf,
                         self.u.*.ptc,
+                        norm.ref,
                     );
                 pick match {
                     .selected(_) => return error ElabErr.TypeMismatch,
@@ -523,10 +539,117 @@ impl Requirements<fc> where quote fc: *Fcu {
     }
 }
 
+fn reduce_comptime_call(
+    pt: *PerThread<fc>,
+    input: ?UnitInput,
+    steps: u64,
+    caller: ?DeclId,
+    site: ?HirNodeId,
+    call: TermId,
+) -> ?TermId where quote fc: *Fcu {
+    let pool = fc.pool;
+    return null while pool.tag_of(call) != RawTermTag.comptime_call;
+    let d? = DeclId.new(pool.extra_word(call, 0usize)?) else { return null; }
+    let domain? = TermId.from_raw(pool.extra_word(call, 1usize)?) else { return null; }
+    let n = pool.extra_word(call, 2usize)?.as(usize);
+    let count = pool.extra_word(call, 3usize)?.as(usize);
+    return null while pool.extra_slice(call).len_usize() != 4usize + n + count;
+
+    var terms = Vec<TermId>.new();
+    var args = Vec<TermId>.new();
+    for i in 0usize..n + count {
+        let actual? = TermId.from_raw(pool.extra_word(call, 4usize + i)?) else { return null; }
+        terms.push(actual);
+        if i >= n {
+            args.push(actual);
+        }
+    }
+    return null while not luna_pool.all_closed(pool, terms.as_slice());
+
+    -- Fast path: evaluate an already-published pure comptime body directly.
+    -- Works even when `input` is absent (e.g. deferred `Bound` goals in `call_goals`).
+    if n == 0usize {
+        if fc.decls.body(d) is read? do {
+            if not read.view().flags.*.has_inline_control {
+                var budget = luna_comptime.VmBudget.default_budget();
+                budget.max_steps = steps;
+                var messages = Vec<luna_base.CompilerDiag>.new();
+                let memo = if input is src? do { src.memo } else { null }
+                let res = infra_eval
+                    .eval_frozen(
+                        pt,
+                        read.view(),
+                        args.as_slice(),
+                        budget.ref,
+                        .memo = memo,
+                        .input = input,
+                        .caller = caller,
+                    )# {
+                    luna_base.emit_diag(diag) => host.capture(messages.ref, diag),
+                }
+                if res is value! do {
+                    return value;
+                }
+                return null;
+            }
+        }
+    }
+
+    -- General path: elaborate & evaluate via `infra_invocations.Invocations` using
+    -- the call's declared result `domain` (`bool`, `Type`, `List<Type>`, etc.).
+    let source? = input else { return null; }
+    let file? = source.for_decl(d) else { return null; }
+    let target? = file.owner(d) else { return null; }
+    return null while target.item_tag != .fn_def
+        or not target.modifiers.is_comptime
+        or not target.modifiers.is_pure
+        or target.body.is_none();
+
+    var invocation = infra_invocations.Invocations.new();
+    for i in 0usize..n {
+        invocation.substitutions.push(TypeRef.pure_core(terms.get(i).unwrap()));
+    }
+    invocation.args.extend_from_slice(args.as_slice());
+    invocation.remaining = steps;
+    invocation.pending = infra_invocations.Site {
+        caller: caller.unwrap_or(d),
+        expression: site.unwrap_or(target.node),
+        callee: d,
+        domain: domain,
+    }
+    var messages = Vec<luna_base.CompilerDiag>.new();
+    let evaluated = invocation.ref.evaluate(pt, source)# {
+        luna_base.emit_diag(diag) => host.capture(messages.ref, diag),
+    }
+    if evaluated is _! do {
+        if invocation.done.get(0usize) is ans? do {
+            return ans.value;
+        }
+    }
+    null
+}
+
+struct ElabNormalizer where quote fc: *Fcu {
+    pt: *PerThread<fc>,
+    input: ?UnitInput = null,
+    steps: u64,
+    caller: ?DeclId = null,
+    site: ?HirNodeId = null,
+}
+
+impl luna_resolution.TermNormalizer for ElabNormalizer<fc> where quote fc: *Fcu {
+    fn normalize_comptime_call(*self, call: TermId) -> ?TermId {
+        reduce_comptime_call<fc>(self.pt.*, self.input.*, self.steps.*, self.caller.*, self.site.*, call)
+    }
+}
+
 struct TraitQuery where quote fc: *Fcu {
     construction: ?*derivation.Construction = null,
     pt: *PerThread<fc>,
     u: *UnitElab,
+    input: ?UnitInput = null,
+    caller: ?DeclId = null,
+    site: ?HirNodeId = null,
 }
 
 impl TraitQuery<fc> where quote fc: *Fcu {
@@ -551,7 +674,26 @@ impl TraitQuery<fc> where quote fc: *Fcu {
             _ => return error ElabErr.TypeMismatch,
         }
 
-        var answer = select_trait_impl(self.pt.*, subject, iface, args, phase, u.overlay, u.inf, u.ptc);
+        var norm = ElabNormalizer<
+            fc> {
+            pt: self.pt.*,
+            input: self.input.*,
+            steps: u.budgets.steps.*,
+            caller: self.caller.*,
+            site: self.site.*,
+        }
+        var answer =
+            select_trait_impl_with_normalizer(
+                self.pt.*,
+                subject,
+                iface,
+                args,
+                phase,
+                u.overlay,
+                u.inf,
+                u.ptc,
+                norm.ref,
+            );
         if
             (answer matches .no_matching_impl)
                 and args.is_empty()
@@ -560,7 +702,17 @@ impl TraitQuery<fc> where quote fc: *Fcu {
         {
             if u.overlay.lookup(.resource(.once)) is once_id? do {
                 let entailed =
-                    select_trait_impl(self.pt.*, subject, once_id, args, phase, u.overlay, u.inf, u.ptc);
+                    select_trait_impl_with_normalizer(
+                        self.pt.*,
+                        subject,
+                        once_id,
+                        args,
+                        phase,
+                        u.overlay,
+                        u.inf,
+                        u.ptc,
+                        norm.ref,
+                    );
                 if not (entailed matches .no_matching_impl) {
                     answer = entailed;
                 }
@@ -1112,4 +1264,97 @@ test dependent_quote_struct_domain_uses_struct_own_requirements {
                 defs,
             );
     std.panic.assert(expr_tests.program(bad_trait.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test recursive_comptime_predicate_impl_and_is_bitvec_blanket {
+    var code = 0u16;
+
+    -- 1. Recursive trait impl with comptime-call boolean predicate and type/list reducers
+    --    (mirroring `library/builtin/types/equality.fl` `impl Eq for Tuple<.Es = Es>`).
+    let tuple_defs =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "const list_len: comptime fn(comptime T: Type, List<T>) -> Integer = .list_length'builtin; "
+        "const list_cat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> = .list_concat'builtin; "
+        "pub pure comptime fn TupleElemType(es: List<Type>, idx: Integer) -> Type { es[idx] } "
+        "pure comptime fn non_empty(es: List<Type>) -> bool { list_len(Type, es) > 0 } "
+        "pure comptime fn tail_types(es: List<Type>) -> List<Type> { "
+        "    let n = list_len(Type, es); "
+        "    var out: List<Type> = []; "
+        "    var i: Integer = 1; "
+        "    while i < n { out = list_cat(Type, out, [es[i]]); i += 1; } "
+        "    out "
+        "} "
+        "pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
+        "impl Eq for u64 { fn eq(*self, other: *Self) -> bool { self.* == other.* } } "
+        "impl Eq for Tuple<> { fn eq(*self, _other: *Self) -> bool { true } } "
+        "impl Eq for Tuple<.Es = Es> "
+        "where Es: List<Type>, requires non_empty(Es), "
+        "requires TupleElemType(Es, 0) :- Eq, "
+        "requires Tuple<.Es = tail_types(Es)> :- Eq "
+        "{ fn eq(*self, _other: *Self) -> bool { true } } "
+        "struct NoEq { x: u64 } "
+        "fn check_eq(a: T, b: T) -> bool where T: Type, requires T :- Eq { a.as(Eq).eq(b.ref) } ";
+
+    -- Positive: inferred generic `check_eq` (deferred Bound goal in `call_goals`) + direct `.as(Eq)`.
+    let ok_tuple =
+        std
+            .fmt
+            .format(
+                "{}fn run(a: Tuple<u64, u64>, b: Tuple<u64, u64>) -> bool {{ "
+                "check_eq(a, b) and a.as(Eq).eq(b.ref) }}",
+                tuple_defs,
+            );
+    let _ = expr_tests
+        .program(ok_tuple.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("recursive tuple Eq failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: `Tuple<u64, NoEq>` fails the recursive element bound (`NoEq :- Eq`).
+    let bad_tuple =
+        std
+            .fmt
+            .format(
+                "{}fn run(a: Tuple<u64, NoEq>, b: Tuple<u64, NoEq>) -> bool {{ check_eq(a, b) }}",
+                tuple_defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_tuple.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- 2. `Type.predicates.is_bitvec(T)` Precision-0 blanket impls satisfy arbitrary widths
+    --    (`BitVec<31>`) without conflicting with concrete `BitVec<32>` and reject non-BitVec types.
+    let bv_defs =
+        "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
+        "pub trait Clone { fn clone(*self) -> Self; } "
+        "pub trait Copy :- Clone {} "
+        "impl Clone for T where T, requires Type.predicates.is_bitvec(T) { fn clone(*self) -> Self { self.* } } "
+        "impl Copy for T where T, requires Type.predicates.is_bitvec(T) {} "
+        "impl Clone for BitVec<32> { fn clone(*self) -> Self { self.* } } "
+        "impl Copy for BitVec<32> {} "
+        "struct Opaque { x: u32 } "
+        "fn dup(x: *T) -> T where T, requires T :- Copy { x.as(Clone).clone() } ";
+
+    let ok_bv =
+        std
+            .fmt
+            .format(
+                "{}fn run(a: *BitVec<31>, b: *BitVec<32>) -> BitVec<31> {{ let _ = dup(b); dup(a) }}",
+                bv_defs,
+            );
+    let _ = expr_tests.program(ok_bv.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("is_bitvec blanket failed {} {}", code, err'tag_name),
+    }
+
+    let bad_bv = std.fmt.format("{}fn run(o: *Opaque) -> Opaque {{ dup(o) }}", bv_defs);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_bv.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

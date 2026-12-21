@@ -440,7 +440,11 @@ pub enum DiskHandle {
     imported: 0b1 (index: BitVec<31>),
 }
 
-derive Clone, Copy for DiskHandle;
+impl Clone for DiskHandle {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for DiskHandle {}
 
 impl Eq for DiskHandle {
     fn eq(*self, other: *Self) -> bool = self.*.to_u32() == other.*.to_u32();

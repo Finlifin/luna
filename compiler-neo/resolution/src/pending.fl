@@ -8,7 +8,7 @@ use luna_base.{DeclId, ExtraSlice}
 use luna_pool.{InferTermId, MetaId, RawTermTag, TermId, TypeRef, data_is_term}
 use overlay.abstract_head;
 use search.{Search, TrialErr}
-use solver.SelectOutcome;
+use solver.{SelectOutcome, TermNormalizer}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -27,7 +27,7 @@ enum Fit {
 
 derive Clone, Copy, Eq for Fit;
 
-impl:pending Search<OA, oa, IA, ia, PA, pa>
+impl:pending Search<OA, oa, IA, ia, PA, pa, .N = N>
 where
     OA :- Allocator,
     quote oa: lift *OA,
@@ -35,6 +35,8 @@ where
     quote ia: lift *IA,
     PA :- Allocator,
     quote pa: lift *PA,
+    N: Type,
+    requires N :- TermNormalizer,
 {
     fn inspect(*self, term: InferTermId) -> !TrialErr ?Open {
         let arena = self.inf.*;
