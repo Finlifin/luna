@@ -403,6 +403,15 @@ pub fn verify_fn_unit(
     }
 }
 
+fn body_hir(fallback: ?*FileHir, hirs: ?Slice<*FileHir>, index: usize) -> ?*FileHir {
+    if hirs is list? do {
+        if index < list.len() {
+            return list[index].*;
+        }
+    }
+    fallback
+}
+
 fn round(
     fc: *Fcu,
     bodies: Slice<*BodyIr>,
@@ -410,6 +419,7 @@ fn round(
     component: *Component,
     oracle: *Oracle,
     hir: ?*FileHir,
+    hirs: ?Slice<*FileHir>,
     assumptions: ?Slice<BodyAssumptions>,
 ) -> #emit_diag !VerifyErr bool {
     var next = Vec<Draft>.new();
@@ -417,13 +427,14 @@ fn round(
         let index = component.members.get(i).unwrap();
         let body = bodies[index].*;
         let proof = proofs.get_ref(index).unwrap();
+        let member_hir = body_hir(hir, hirs, index);
         let ptc: ?*luna_resolution.PtcSolver = if assumptions is scopes? do {
             scopes[index].ptc
         } else {
             null
         }
         let result = solve(fc, body, proof, oracle, component.cyclic.*, .ptc = ptc)! {
-            e => return error diagnostic(fc, body, e, hir, .sig = proof.sig)#,
+            e => return error diagnostic(fc, body, e, member_hir, .sig = proof.sig)#,
         }
         let c = result.certification;
         let behavior = Behavior { purity: c.purity_tag(), flags: c.flags, stack: c.bounded_stack_bytes }
@@ -462,14 +473,15 @@ fn stabilize(
     component: *Component,
     oracle: *Oracle,
     hir: ?*FileHir,
+    hirs: ?Slice<*FileHir>,
     assumptions: ?Slice<BodyAssumptions>,
 ) -> #emit_diag !VerifyErr void {
     for _ in 0u32..MAX_SCC_FIXPOINT_ROUNDS {
-        let changed = round(fc, bodies, proofs, component, oracle, hir, assumptions)#!;
+        let changed = round(fc, bodies, proofs, component, oracle, hir, hirs, assumptions)#!;
         return while not component.cyclic.* or not changed;
     }
     let first = component.members.get(0usize).unwrap();
-    error diagnostic(fc, bodies[first].*, VerifyErr.SccBudgetExceeded, hir)#
+    error diagnostic(fc, bodies[first].*, VerifyErr.SccBudgetExceeded, body_hir(hir, hirs, first))#
 }
 
 pub fn verify_group(
@@ -477,19 +489,24 @@ pub fn verify_group(
     bodies: Slice<*BodyIr>,
     overlay: *ImplOverlay,
     .hir: ?*FileHir = null,
+    .hirs: ?Slice<*FileHir> = null,
     .checks: ?*callbacks.CallbackChecks = null,
     .assumptions: ?Slice<BodyAssumptions> = null,
 ) -> #emit_diag !VerifyErr Vec<VerifyOutput> where quote fc: *Fcu {
     if assumptions is scopes? do {
         return error VerifyErr.CfgMalformed while scopes.len() != bodies.len();
     }
+    if hirs is files? do {
+        return error VerifyErr.CfgMalformed while files.len() != bodies.len();
+    }
     var proofs = Vec<LocalEvidence>.new();
     var recursive = Vec<bool>.new();
     for i in 0usize..bodies.len() {
         let body = bodies[i].*;
+        let member_hir = body_hir(hir, hirs, i);
         let facts = if assumptions is scopes? do { scopes[i] } else { null }
         let evidence = prepare(pt, body, overlay, .private_group = true, .assumptions = facts)! {
-            e => return error diagnostic(fc, body, e, hir)#,
+            e => return error diagnostic(fc, body, e, member_hir)#,
         }
 
         proofs.push(evidence);
@@ -505,7 +522,7 @@ pub fn verify_group(
         e => {
             return error e while bodies.is_empty();
 
-            return error diagnostic(fc, bodies[0usize].*, e, hir)#;
+            return error diagnostic(fc, bodies[0usize].*, e, body_hir(hir, hirs, 0usize))#;
         },
     }
 
@@ -516,7 +533,7 @@ pub fn verify_group(
 
     for i in 0usize..groups.order.len() {
         let component = groups.order.get_ref(i).unwrap();
-        stabilize(fc, bodies, proofs.ref, component, oracle.ref, hir, assumptions)#!;
+        stabilize(fc, bodies, proofs.ref, component, oracle.ref, hir, hirs, assumptions)#!;
 
         if component.cyclic.* {
             for j in 0usize..component.members.len() {
@@ -530,6 +547,7 @@ pub fn verify_group(
     for i in 0usize..bodies.len() {
         let body = bodies[i].*;
         let proof = proofs.get_ref(i).unwrap();
+        let member_hir = body_hir(hir, hirs, i);
         let ptc: ?*luna_resolution.PtcSolver = if assumptions is scopes? do { scopes[i].ptc } else { null }
         let solved = solve(
             fc,
@@ -540,11 +558,11 @@ pub fn verify_group(
             .checks = checks,
             .ptc = ptc,
         )! {
-            e => return error diagnostic(fc, body, e, hir, .sig = proof.sig)#,
+            e => return error diagnostic(fc, body, e, member_hir, .sig = proof.sig)#,
         }
 
         let out = publish(fc, body, proof, solved.ref, .oracle = oracle.ref)! {
-            e => return error diagnostic(fc, body, e, hir)#,
+            e => return error diagnostic(fc, body, e, member_hir)#,
         }
 
         outputs.push(out);

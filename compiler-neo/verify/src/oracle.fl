@@ -356,20 +356,41 @@ impl Draft {
     -- A view may select disjoint subobjects of a single formal, for
     -- example the backing store of either variant. Require the complete
     -- set of alternatives to have an explicit replacement contract.
+    -- A mutating container operation returning a transported element
+    -- (e.g. `insert` returning `?V`) renews only its replaced indirect
+    -- receiver paths while keeping non-replaced inputs subject to kills.
     fn collect_renewals(*self, sig: *Signature) {
-        return while not self.declared_bound.*
-            or self.default_bound.*
-            or not sig.declares_reach.*
-            or not sig.views.is_empty();
-        let first? = sig.returns.get(0usize) else { return; }
+        return while not self.declared_bound.* or self.default_bound.* or not sig.views.is_empty();
+        if sig.declares_reach.* {
+            let first? = sig.returns.get(0usize) else { return; }
+            for i in 0usize..sig.returns.len() {
+                let path = sig.returns.get(i).unwrap();
+                return while path.ordinal != first.ordinal or not self.replaces(path);
+                for j in 0usize..i {
+                    return while path.overlaps(sig.returns.get(j).unwrap());
+                }
+            }
+            self.renewed_results.extend_from_slice(sig.returns.as_slice());
+            return;
+        }
+        return while not sig.transports_elements.*;
+
+        var owner: ?u32 = null;
+        var replaced = Vec<Place>.new();
         for i in 0usize..sig.returns.len() {
             let path = sig.returns.get(i).unwrap();
-            return while path.ordinal != first.ordinal or not self.replaces(path);
-            for j in 0usize..i {
-                return while path.overlaps(sig.returns.get(j).unwrap());
+            continue while not self.replaces(path);
+            if owner is prev? do {
+                return while prev != path.ordinal;
+            } else {
+                owner = path.ordinal;
             }
+            for j in 0usize..replaced.len() {
+                return while path.overlaps(replaced.get(j).unwrap());
+            }
+            replaced.push(path);
         }
-        self.renewed_results.extend_from_slice(sig.returns.as_slice());
+        self.renewed_results.extend_from_slice(replaced.as_slice());
     }
 
     fn add_returns(*self, sig: *Signature) {
@@ -390,17 +411,22 @@ struct Oracle {
     table: Vec<Draft> = Vec<Draft>.new(),
 }
 
--- Never make a private fixed point depend on which other module ran
--- first. Interface bodies run after the private publication barrier,
+-- Never make a private fixed point depend on which other package ran
+-- first. Private helpers within one package are batched into one SCC
+-- group; interface bodies run after the private publication barrier,
 -- and mounted `.flimg` images are already sealed before verification.
 fn published_scope(fc: *Fcu, caller: DeclId, callee: DeclId) -> !VerifyErr bool {
     let a = fc.decls.metadata(caller).ok_or(VerifyErr.CfgMalformed)!;
     let b? = fc.decls.metadata(callee) else { return true; }
     return true while boundary(fc, caller);
-    return false while a.module != b.module;
-    let owner? = fc.decls.source(caller) else { return true; }
-    let target? = fc.decls.source(callee) else { return true; }
-    owner.pkg == target.pkg
+    if fc.decls.source(caller) is owner? do {
+        if fc.decls.source(callee) is target? do {
+            return owner.pkg == target.pkg;
+        }
+        return false;
+    }
+    return false while fc.decls.source(callee).is_some();
+    a.module == b.module
 }
 
 impl Oracle {

@@ -48,6 +48,7 @@ struct Pending {
     source: usize,
     module: usize,
     decl: DeclId,
+    pkg: usize = usize.MAX,
 }
 
 derive Clone, Copy for Pending;
@@ -309,7 +310,8 @@ fn analyze_single_worker(
             }
             continue while owner.body.is_none() or owner.item_tag == .fn_decl;
 
-            let job = Pending { source: i, module: input.hir.module.*.index(), decl: id }
+            let pkg = if fc.decls.source(id) is src? do { src.pkg.index() } else { usize.MAX }
+            let job = Pending { source: i, module: input.hir.module.*.index(), decl: id, pkg: pkg }
             if verify_units.exit_candidate(input, id) {
                 exits.push(job);
             }
@@ -329,6 +331,11 @@ fn analyze_single_worker(
         .sort_unstable_by(
             |a, b|
                 do {
+                    let left_pkg = a.pkg.*;
+                    let right_pkg = b.pkg.*;
+                    if left_pkg != right_pkg {
+                        return left_pkg.cmp(right_pkg.ref);
+                    }
                     let left = a.module.*;
                     let right = b.module.*;
 
@@ -346,10 +353,10 @@ fn analyze_single_worker(
     var checks = luna_verify.CallbackChecks.new();
     var unavailable = Vec<usize>.new();
     while start < local.len() {
-        let module = local[start].module.*;
+        let pkg = local[start].pkg.*;
         var end = start + 1usize;
 
-        while end < local.len() and local[end].module.* == module {
+        while end < local.len() and local[end].pkg.* == pkg {
             end += 1usize;
         }
 
@@ -376,7 +383,12 @@ fn analyze_single_worker(
             }
         }
         if not complete {
-            unavailable.push(module);
+            for bi in 0usize..batch.len() {
+                let m = batch[bi].module.*;
+                if not unavailable.as_slice().contains(m.ref) {
+                    unavailable.push(m);
+                }
+            }
         }
         start = end;
     }
@@ -417,7 +429,8 @@ fn analyze_single_worker(
             continue while needs_group;
         }
         let one_input = [src];
-        let one_batch = [Pending { source: 0usize, module: src.hir.module.*.index(), decl: item.decl }];
+        let one_batch =
+            [Pending { source: 0usize, module: src.hir.module.*.index(), decl: item.decl, pkg: item.pkg }];
         verify_units.publish(pt.ref, one_input.as_slice(), one_batch.as_slice(), false, discard)! {
             _ => any_failed = true,
         }
@@ -496,7 +509,8 @@ fn analyze(
                 );
             continue while owner.body.is_none() or owner.item_tag == .fn_decl;
 
-            let job = Pending { source: i, module: input.hir.module.*.index(), decl: id }
+            let pkg = if fc.decls.source(id) is src? do { src.pkg.index() } else { usize.MAX }
+            let job = Pending { source: i, module: input.hir.module.*.index(), decl: id, pkg: pkg }
             if verify_units.exit_candidate(input, id) {
                 exits.push(job);
             }
@@ -523,6 +537,11 @@ fn analyze(
         .sort_unstable_by(
             |a, b|
                 do {
+                    let left_pkg = a.pkg.*;
+                    let right_pkg = b.pkg.*;
+                    if left_pkg != right_pkg {
+                        return left_pkg.cmp(right_pkg.ref);
+                    }
                     let left = a.module.*;
                     let right = b.module.*;
 
@@ -540,10 +559,10 @@ fn analyze(
     var checks = luna_verify.CallbackChecks.new();
     var unavailable = Vec<usize>.new();
     while start < local.len() {
-        let module = local[start].module.*;
+        let pkg = local[start].pkg.*;
         var end = start + 1usize;
 
-        while end < local.len() and local[end].module.* == module {
+        while end < local.len() and local[end].pkg.* == pkg {
             end += 1usize;
         }
 
@@ -563,7 +582,12 @@ fn analyze(
             }
         }
         if not complete {
-            unavailable.push(module);
+            for bi in 0usize..batch.len() {
+                let m = batch[bi].module.*;
+                if not unavailable.as_slice().contains(m.ref) {
+                    unavailable.push(m);
+                }
+            }
         }
         start = end;
     }
@@ -717,6 +741,66 @@ test package_private_effects_are_sealed_before_interface_checks {
         }
     }
     std.fs.remove_file(provider.as_str()).unwrap();
+    std.fs.remove_file(entry.as_str()).unwrap();
+    std.fs.remove_file(manifest.as_str()).unwrap();
+    std.fs.remove_dir(src.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}
+
+test package_private_cross_module_calls_share_one_scc_group {
+    let root = std.fmt.format("/tmp/luna-pkg-private-scc-{}", std.process.id());
+    let src = std.fmt.format("{}/src", root.as_str());
+    let manifest = std.fmt.format("{}/package.fl", root.as_str());
+    let entry = std.fmt.format("{}/lib.fl", src.as_str());
+    let helper = std.fmt.format("{}/helper.fl", src.as_str());
+    let peer = std.fmt.format("{}/peer.fl", src.as_str());
+    std.fs.create_dir_all(src.as_str()).unwrap();
+    std
+        .fs
+        .write_str(
+            manifest.as_str(),
+            "pub const PACKAGE = {name:\"pkg_scc\",version:\"1.0.0\",entry:\"src/lib.fl\"}",
+        )
+        .unwrap();
+    let lib_src =
+        "mod helper; mod peer; use helper.{write_local, ping}; "
+        "fn caller() -> u32 { var n = 1u32; write_local(n.ref); ping(2u32) + n } "
+        "pub fn entry() -> u32 { caller() }";
+    let peer_src =
+        "use helper.ping; "
+        "fn pong(k: u32) -> u32 { if k == 0u32 { 0u32 } else { ping(k - 1u32) } }";
+    let helper_ok =
+        "use peer.pong; "
+        "fn write_local(p: *u32) { p.* = 42u32; } "
+        "fn ping(k: u32) -> u32 { if k == 0u32 { 1u32 } else { pong(k - 1u32) } }";
+    let helper_bad =
+        "use peer.pong; "
+        "fn write_local(p: *u32) { p.* = 42u32; } "
+        "fn ping(k: u32) -> u32 { if k == 0u32 { 1u32 } else { pong(k - 1u32) } } "
+        "fn bad_escape() -> *u32 { let n = 1u32; n.ref }";
+    std.fs.write_str(entry.as_str(), lib_src).unwrap();
+    std.fs.write_str(peer.as_str(), peer_src).unwrap();
+    let req = requests.SemanticRequest { path: root.as_str() }
+    let workers = [1u16, 4u16];
+    for i in 0usize..workers.len() {
+        var opts = requests.SessionOptions.default_options();
+        opts.jobs = workers[i].*;
+        var compiler = engine.DriverEngine.new(opts);
+
+        -- Positive: private `caller` in `lib.fl` passes `&local` to private `write_local`
+        -- in `helper.fl` and participates in cross-module private mutual recursion (`ping`/`pong`).
+        std.fs.write_str(helper.as_str(), helper_ok).unwrap();
+        let ok = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(ok.exit_code, 0i32);
+
+        -- Negative: stack escape in `helper.fl` fails with E7306 attributed to `helper.fl`.
+        std.fs.write_str(helper.as_str(), helper_bad).unwrap();
+        let bad = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(bad.exit_code, 1i32);
+        std.panic.assert_eq(bad.diagnostics[0usize].code.number.*, 7306u16);
+    }
+    std.fs.remove_file(peer.as_str()).unwrap();
+    std.fs.remove_file(helper.as_str()).unwrap();
     std.fs.remove_file(entry.as_str()).unwrap();
     std.fs.remove_file(manifest.as_str()).unwrap();
     std.fs.remove_dir(src.as_str()).unwrap();

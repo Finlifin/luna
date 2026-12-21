@@ -7,7 +7,7 @@ use calls.Call;
 use cfg.Cfg;
 use contracts.boundary;
 use graph_kit.{Csr, Graph}
-use luna_base.DeclId;
+use luna_base.{DeclId, PackageId}
 use luna_body_ir.{BodyIr, ExprId}
 use luna_fcu.Fcu;
 use passes.VerifyErr;
@@ -121,6 +121,7 @@ pub fn uses_local_summary(fc: *Fcu, owner: DeclId, .unavailable: ?Slice<usize> =
     let guard = fc.decls.body(owner).ok_or(VerifyErr.CfgMalformed)!;
     let body = guard.view();
     let module = fc.decls.metadata(body.owner.*).ok_or(VerifyErr.CfgMalformed)!.module;
+    let owner_src = fc.decls.source(body.owner.*);
     for i in 0usize..body.expr_count() {
         let id = ExprId.new(i.as(u32)).ok_or(VerifyErr.CfgMalformed)!;
         let call? = Call.read(body, id)! else { continue; }
@@ -130,6 +131,12 @@ pub fn uses_local_summary(fc: *Fcu, owner: DeclId, .unavailable: ?Slice<usize> =
         if unavailable is failed? do {
             return true while failed.contains(info.module.as(usize).ref);
         } else {
+            if owner_src is a? do {
+                if fc.decls.source(target) is b? do {
+                    return true while a.pkg == b.pkg;
+                    continue;
+                }
+            }
             return true while info.module == module;
         }
     }
@@ -140,15 +147,27 @@ fn private_group(fc: *Fcu, bodies: Slice<*BodyIr>, graphs: Slice<*Cfg>) -> !Veri
     var indices = HashMap<DeclId, usize>.new();
     var graph = Graph<DeclId, ExprId>.new();
     var owners = Vec<DeclId>.new();
+    var pkg: ?PackageId = null;
     var module: ?u32 = null;
+    var saw_source = false;
+    var saw_unsourced = false;
 
     for i in 0usize..bodies.len() {
         let id = bodies[i].*.owner.*;
         return error VerifyErr.CfgMalformed while boundary(fc, id);
 
         let m = fc.decls.metadata(id).ok_or(VerifyErr.CfgMalformed)!.module;
-        return error VerifyErr.CfgMalformed while module.is_some() and module != m;
-        module = m;
+        if fc.decls.source(id) is src? do {
+            return error VerifyErr.CfgMalformed while saw_unsourced;
+            saw_source = true;
+            return error VerifyErr.CfgMalformed while pkg.is_some() and pkg != src.pkg;
+            pkg = src.pkg;
+        } else {
+            return error VerifyErr.CfgMalformed while saw_source;
+            saw_unsourced = true;
+            return error VerifyErr.CfgMalformed while module.is_some() and module != m;
+            module = m;
+        }
         return error VerifyErr.CfgMalformed while indices.insert(id, i).is_some();
         owners.push(id);
 

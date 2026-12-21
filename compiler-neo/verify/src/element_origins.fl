@@ -5,7 +5,7 @@
 -}
 use luna_body_ir.ExprId;
 use luna_fcu.Fcu;
-use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use luna_pool.{RawTermTag, RuntimeAtomKind, RuntimeEnvId, SemanticPool, TermId, TypeRef}
 use luna_resolution.PtcSolver;
 use passes.VerifyErr;
 use places.Place;
@@ -33,18 +33,50 @@ fn scalar(pool: *SemanticPool, result: TermId) -> bool {
     false
 }
 
+fn env_all_global_singletons(pool: *SemanticPool, env: RuntimeEnvId) -> bool {
+    return true while env.is_empty();
+    let n = pool.env_len(env);
+    for i in 0usize..n {
+        let atom? = pool.env_atom(env, i) else { return false; }
+        return false while atom.kind != RuntimeAtomKind.global_singleton;
+    }
+    true
+}
+
+fn quote_runtime_args_all_global(pool: *SemanticPool, core: TermId, env: RuntimeEnvId) -> bool {
+    return false while pool.tag_of(core) != RawTermTag.nominal;
+    let n = pool.extra_slice(core).len_usize();
+    for i in 2usize..n.max(2usize) {
+        let item = term(pool, core, i)! {
+            _ => return false,
+        }
+        continue while pool.sort(item) != .runtime_val;
+        let itag = pool.tag_of(item);
+        continue while itag == RawTermTag.runtime_global;
+        return false while itag != RawTermTag.hole or env.is_empty();
+        let data = pool.data_of(item);
+        return false while data / 65_536u32 != 2u32;
+        let atom? = pool.env_atom(env, (data % 65_536u32).as(usize)) else { return false; }
+        return false while atom.kind != RuntimeAtomKind.global_singleton;
+    }
+    true
+}
+
 -- Prove emptiness from the closed representation. Never infer it from
 -- missing graph edges or an unresolved normal form. Visit each kind of
 -- array element once and bound the work for recursive or shared layouts.
 fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
-    return false while not ty.env.is_empty();
+    return false while not ty.env.is_empty()
+        and not (transported and env_all_global_singletons(fc.pool, ty.env));
     return true while scalar(fc.pool, ty.core);
 
     var pending = Vec<TypeRef>.new();
     pending.push(ty);
     var remaining = 4096usize;
     while pending.pop() is member? do {
-        return false while not member.env.is_empty() or remaining == 0usize;
+        return false while remaining == 0usize;
+        return false while not member.env.is_empty()
+            and not (transported and env_all_global_singletons(fc.pool, member.env));
         remaining -= 1usize;
         let core = fc.pool.callback_base(member.core);
         continue while scalar(fc.pool, core);
@@ -58,7 +90,7 @@ fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
             }
             return false while children.len() > remaining - pending.len();
             for i in 0usize..children.len() {
-                pending.push(TypeRef.pure_core(children.get(i).unwrap()));
+                pending.push(TypeRef.with_env(children.get(i).unwrap(), member.env));
             }
             continue;
         }
@@ -81,12 +113,20 @@ fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
 
         -- A nominal carrying `quote` runtime parameters can bind a global
         -- singleton (empty local `env`) while still referencing storage.
+        -- For transported owned values (`transported == true`), global
+        -- singleton allocator handles (such as `DefaultAllocator.default`)
+        -- do not borrow caller/receiver storage, while local/param/field
+        -- quote handles remain strictly rejected.
         if tag matches .nominal or .nominal_nullary {
             let decl? = luna_resolution.nominal_head(fc, core) else { return false; }
             let meta = fc.metadata(decl)! {
                 _ => return false,
             }
-            return false while meta.has_quote_params;
+            if meta.has_quote_params {
+                return false while not transported
+                    or not env_all_global_singletons(fc.pool, member.env)
+                    or not quote_runtime_args_all_global(fc.pool, core, member.env);
+            }
         }
 
         -- A generic result can be an owning descriptor with no pointer
@@ -100,11 +140,16 @@ fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
                 }
                 continue while fc.pool.sort(item) != .ty;
                 return false while pending.len() >= remaining;
-                pending.push(TypeRef.pure_core(item));
+                pending.push(TypeRef.with_env(item, member.env));
             }
         }
         let all = luna_resolution
-            .resource_fields(fc, TypeRef.pure_core(core), .all_layouts = true, .require_resolved = true)! {
+            .resource_fields(
+                fc,
+                TypeRef.with_env(core, member.env),
+                .all_layouts = true,
+                .require_resolved = true,
+            )! {
             _ => return false,
         }
         return false while all.len() > remaining - pending.len();
@@ -134,6 +179,17 @@ fn fields(fc: *Fcu, t: TermId) -> !VerifyErr Vec<TermId> {
             let n = pool.extra_word(t, 0usize).ok_or(VerifyErr.CfgMalformed)!;
             for i in 0usize..n.as(usize) {
                 items.push(term(pool, t, 2usize + 2usize * i)!);
+            }
+        },
+        .field_type or .variant_field_type => items.push(term(pool, t, 0usize)!),
+        .comptime_call => {
+            if pool.extra_word(t, 1usize) == TermId.ty_type.raw_u32() {
+                for i in 4usize..pool.extra_slice(t).len_usize() {
+                    let arg = term(pool, t, i)!;
+                    if pool.sort(arg) == .ty {
+                        items.push(arg);
+                    }
+                }
             }
         },
         .nominal or .normal_form_type => {

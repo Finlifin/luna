@@ -338,6 +338,7 @@ fn certify(
     }
 
     var bodies = Vec<*BodyIr>.new();
+    var hirs = Vec<*luna_hir.FileHir>.new();
     var scopes = Vec<luna_resolution.BodyAssumptions>.new();
     for i in 0usize..guards.len() {
         let job = batch[i].*;
@@ -351,6 +352,7 @@ fn certify(
         }
         scopes.push(facts);
         bodies.push(guards[i].view());
+        hirs.push(input.hir);
     }
 
     var overlay = luna_elab.protocol_overlay<fc>(inputs[batch[0usize].source.*].*);
@@ -363,6 +365,7 @@ fn certify(
                     bodies.as_slice(),
                     overlay.ref,
                     .hir = hir,
+                    .hirs = hirs.as_slice(),
                     .checks = checks,
                     .assumptions = scopes.as_slice(),
                 )#;

@@ -531,6 +531,24 @@ fn views(
                 }
             }
         },
+        -- `ptr_from_addr<T>(slice.raw_addr)` (spec unary kind 1) constructs
+        -- a cell pointer from an aggregate's raw `usize` address field (e.g.
+        -- `Slice.as_cell`). Normalize that single `usize` address-field
+        -- extraction to the owning aggregate value so `read(slice)` matches
+        -- `read(slice.as_cell())`, without widening pointer-field derefs or
+        -- `Vec.buffer()` (`self.raw_addr.*`, whose operand is `read_ptr`).
+        .spec_op(.unary { kind: 1u8, operand: x }) => {
+            var target = x;
+            let op_view = BodyExprView<.body = body> { id: x }
+            if op_view is .aggregate(.field { op: _, value: owner, index: _ }) do {
+                if body.ty_of(x) is x_ty? do {
+                    if x_ty.core == luna_pool.TermId.ty_usize {
+                        target = owner;
+                    }
+                }
+            }
+            views(pool, body, target, out, depth + 1u32, .bindings = bindings)!;
+        },
         .spec_op(.unary { kind: _, operand: x })
         or .spec_op(.cell { target: x, range: _ })
         or .memory(

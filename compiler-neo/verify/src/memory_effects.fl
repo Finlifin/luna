@@ -186,6 +186,7 @@ fn returned(ctx: *Analysis, graph: *DependencyGraph, value: ExprId, at: ExprId) 
                 .projected = graph.projected_result(.register(value), p),
                 .created = graph.origin(.register(value), p),
                 .fc = ctx.fc.*,
+                .body = ctx.body.*,
             )!;
     }
 }
@@ -1627,7 +1628,14 @@ impl Analysis {
                         )!;
                 }
                 for i in 0usize..results.len() {
-                    self.return_path(graph, id, results.get(i).unwrap(), 4u32)!;
+                    self
+                        .return_path(
+                            graph,
+                            id,
+                            results.get(i).unwrap(),
+                            4u32,
+                            .elements = d.transports_elements,
+                        )!;
                 }
             }
             for i in 0usize..pending.len() {
