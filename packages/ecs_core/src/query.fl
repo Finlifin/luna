@@ -17,6 +17,7 @@ where
     quote b: lift *B,
     c: Type.vars.Closure,
     requires repeatable(system_fn),
+    requires nonescaping_args(system_fn),
     requires separated(entities, column),
     outcomes
         modify(entities, column)

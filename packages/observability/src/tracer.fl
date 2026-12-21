@@ -152,7 +152,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, target, fields'cell, .heap)
+                and verification.read(name, target, fields, fields'cell, fields'reach, .heap)
                 and verification.write(.heap)
                 and kill(self.spans.buffer())
                 and kill(self.active_stack.buffer())
@@ -268,7 +268,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(field'cell, .heap)
+                and verification.read(field'cell, field'reach, .heap)
                 and verification.write(.heap)
                 and kill(self.spans.buffer())
                 and kill(.heap)

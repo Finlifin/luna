@@ -118,7 +118,9 @@ impl:intrinsics Module {
         let exponent = self.context.*.integer(32u32)!;
         let overloads = [ty.raw, exponent.raw];
         let count = if op matches .powi or .ldexp { 2usize } else { 1usize }
-        let raw = unsafe { api.LLVMGetIntrinsicDeclaration.get()(self.raw.*, id, overloads[0usize], count) }
+        let raw = unsafe {
+            api.LLVMGetIntrinsicDeclaration.get()(self.raw.*, id, c.ConstPtr<Handle>.from_raw_unchecked(overloads[0usize].addr()), count)
+        }
         let arity = unsafe { api.LLVMCountParams.get()(raw) }
         let result = unsafe { api.LLVMGetReturnType.get()(api.LLVMGlobalGetValueType.get()(raw)) }
         Function { module: self, raw: raw, arity: arity, ty: result, convention: .c }
@@ -176,21 +178,30 @@ impl:assembly Builder {
             values.push(arg.raw);
         }
         let count = args.len().as(u32);
-        let signature = api.LLVMFunctionType.get()(result, types.as_ptr(), count, 0i32);
+        let signature = api.LLVMFunctionType.get()(result, c.ConstPtr<Handle>.from_raw_unchecked(types.as_ptr().addr()), count, 0i32);
         let body =
             api
                 .LLVMGetInlineAsm
                 .get()(
                     signature,
-                    c.ConstPtr<u8>.from_flurry_ptr(code.as_ptr()),
+                    c.ConstPtr<u8>.from_raw_unchecked(code.as_ptr().addr()),
                     asm.source.len(),
-                    c.ConstPtr<u8>.from_flurry_ptr(constraints.as_ptr()),
+                    c.ConstPtr<u8>.from_raw_unchecked(constraints.as_ptr().addr()),
                     asm.constraints.len(),
                     asm.side_effects.as(i32),
                     asm.align_stack.as(i32),
                     (asm.dialect == .intel).as(i32),
                     0i32,
                 );
-        api.LLVMBuildCall2.get()(self.raw.*, signature, body, values.as_ptr(), count, "\0".ptr())
+        api
+            .LLVMBuildCall2
+            .get()(
+                self.raw.*,
+                signature,
+                body,
+                c.ConstPtr<Handle>.from_raw_unchecked(values.as_ptr().addr()),
+                count,
+                c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()),
+            )
     }
 }

@@ -172,7 +172,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(bytes'cell, .heap)
+                and verification.read(bytes, bytes'cell, .heap)
                 and verification.write(.heap)
                 and kill(self.string_slab.buffer())
                 and kill(self.raw_bytes.buffer())

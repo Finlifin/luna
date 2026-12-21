@@ -68,7 +68,15 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn from_scalar(key: str, scalar: FieldScalar) -> !AllocErr Self {
+    pub fn from_scalar(key: str, scalar: FieldScalar) -> !AllocErr Self
+    where
+        outcomes
+            modify(A.as(Allocator).alloc_state_view(alloc))
+                and verification.read(key, scalar'cell, scalar'reach, .heap)
+                and verification.write(.heap)
+                and kill(.heap)
+                and system(),
+    {
         let k = String<.A = A, .allocator = alloc>.from_str(key)!;
         var kind = OwnedFieldKind.bool_val;
         var bool_v = false;
@@ -117,7 +125,15 @@ where
         OwnedField<.A = A, .allocator = alloc> { key: k, kind: kind, bool_v: bool_v, i64_v: i64_v, u64_v: u64_v, f64_v: f64_v, str_v: str_v }
     }
 
-    pub fn from_wire(field: WireField) -> !AllocErr Self {
+    pub fn from_wire(field: WireField) -> !AllocErr Self
+    where
+        outcomes
+            modify(A.as(Allocator).alloc_state_view(alloc))
+                and verification.read(field'cell, .heap)
+                and verification.write(.heap)
+                and kill(.heap)
+                and system(),
+    {
         let k = field.key.to_string<.A = A, .allocator = alloc>()!;
         let wkind = field.kind();
         let kind: OwnedFieldKind = wkind match {
@@ -175,6 +191,12 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
+    outcomes
+        modify(A.as(Allocator).alloc_state_view(allocator))
+            and verification.read(fields, fields'cell, fields'reach, .heap)
+            and verification.write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let n = fields.len();
     var out = Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.with_capacity(n)!;
@@ -196,6 +218,12 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
+    outcomes
+        modify(A.as(Allocator).alloc_state_view(allocator))
+            and verification.read(batch'cell, .heap)
+            and verification.write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let n = batch.len();
     var out = Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.with_capacity(n)!;

@@ -77,7 +77,10 @@ impl Clone for DenseEntry<V> where V :- Clone {
 }
 
 impl DenseEntry<V> where V {
-    pub fn new(key: SlotKey, value: V) -> Self {
+    pub fn new(key: SlotKey, value: V) -> Self
+    where
+        outcomes read(value'cell, value'reach),
+    {
         DenseEntry<V> { key: key, value: value }
     }
 

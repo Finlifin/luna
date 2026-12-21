@@ -125,7 +125,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(message, target, fields'cell, .heap)
+                and verification.read(message, target, fields, fields'cell, fields'reach, .heap)
                 and verification.write(.heap)
                 and kill(self.records.buffer())
                 and kill(.heap)

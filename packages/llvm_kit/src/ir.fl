@@ -225,7 +225,15 @@ impl Module {
             return error LlvmErr.ContextMismatch while param.context.raw.* != self.context.*.raw.*;
             params.push(param.raw);
         }
-        let sig = unsafe { self.context.*.api.*.LLVMFunctionType.get()(ty.raw, params.as_ptr(), arity, variadic.as(i32)) }
+        let sig = unsafe {
+            self
+                .context
+                .*
+                .api
+                .*
+                .LLVMFunctionType
+                .get()(ty.raw, c.ConstPtr<Handle>.from_raw_unchecked(params.as_ptr().addr()), arity, variadic.as(i32))
+        }
         let raw = with_cstr(
             name,
             |p| {
@@ -624,8 +632,21 @@ impl Builder {
         }
         let count = args.len().as(u32);
         return error LlvmErr.Parameter while fixed.unwrap_or(count) > count;
-        let sig = api.LLVMFunctionType.get()(result, types.as_ptr(), fixed.unwrap_or(count), fixed.is_some().as(i32));
-        let call = api.LLVMBuildCall2.get()(self.raw.*, sig, pointer.raw, values.as_ptr(), count, "\0".ptr());
+        let sig =
+            api
+                .LLVMFunctionType
+                .get()(result, c.ConstPtr<Handle>.from_raw_unchecked(types.as_ptr().addr()), fixed.unwrap_or(count), fixed.is_some().as(i32));
+        let call =
+            api
+                .LLVMBuildCall2
+                .get()(
+                    self.raw.*,
+                    sig,
+                    pointer.raw,
+                    c.ConstPtr<Handle>.from_raw_unchecked(values.as_ptr().addr()),
+                    count,
+                    c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()),
+                );
         api.LLVMSetInstructionCallConv.get()(call, convention.code());
         call
     }
@@ -661,7 +682,17 @@ impl Builder {
         }
         let raw = unsafe {
             let sig = api.LLVMGlobalGetValueType.get()(callee.raw);
-            let call = api.LLVMBuildCall2.get()(self.raw.*, sig, callee.raw, params.as_ptr(), args.len().as(u32), "\0".ptr());
+            let call =
+                api
+                    .LLVMBuildCall2
+                    .get()(
+                        self.raw.*,
+                        sig,
+                        callee.raw,
+                        c.ConstPtr<Handle>.from_raw_unchecked(params.as_ptr().addr()),
+                        args.len().as(u32),
+                        c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()),
+                    );
             api.LLVMSetInstructionCallConv.get()(call, callee.convention.code());
             call
         }

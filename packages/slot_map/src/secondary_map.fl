@@ -104,7 +104,7 @@ where
     pub fn try_insert(*self, key: SlotKey, value: V) -> !AllocErr ?V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
                 and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
@@ -139,7 +139,7 @@ where
     pub fn insert(*self, key: SlotKey, value: V) -> !DecideAllocErr(alloc) ?V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
                 and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
@@ -166,7 +166,7 @@ where
     pub fn replace(*self, key: SlotKey, value: V) -> ?V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
                 and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
@@ -182,7 +182,7 @@ where
     pub fn set(*self, key: SlotKey, value: V) -> bool
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
                 and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)

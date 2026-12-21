@@ -25,7 +25,7 @@ typealias LLVMIntTypeInContextFn =
     unsafe fn(Handle, u32) -> Handle;
 typealias LLVMFunctionTypeFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, *Handle, u32, i32) -> Handle;
+    unsafe fn(Handle, c.ConstPtr<Handle>, u32, i32) -> Handle;
 typealias LLVMGetNamedFunctionFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, *u8) -> ?Handle;
@@ -73,7 +73,7 @@ typealias LLVMTypeOfFn =
     unsafe fn(Handle) -> Handle;
 typealias LLVMBuildCall2Fn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, Handle, Handle, *Handle, u32, *u8) -> Handle;
+    unsafe fn(Handle, Handle, Handle, c.ConstPtr<Handle>, u32, c.ConstPtr<u8>) -> Handle;
 typealias LLVMSetFunctionCallConvFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, u32) -> void;
@@ -627,7 +627,7 @@ typealias LLVMLookupIntrinsicIDFn =
     unsafe fn(c.ConstPtr<u8>, usize) -> u32;
 typealias LLVMGetIntrinsicDeclarationFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, u32, *Handle, usize) -> Handle;
+    unsafe fn(Handle, u32, c.ConstPtr<Handle>, usize) -> Handle;
 typealias LLVMGetInlineAsmFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, c.ConstPtr<u8>, usize, c.ConstPtr<u8>, usize, i32, i32, i32, i32) -> Handle;
