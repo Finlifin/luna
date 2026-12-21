@@ -6,7 +6,7 @@
 -}
 use lower.Lower;
 use luna_base.{DeclId, GlobalRuntimeId}
-use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
+use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
 use pipeline.IirVerifyErr;
 use std.prelude.*;
 
@@ -25,11 +25,29 @@ struct Resolved {
 
 derive Clone, Copy for Resolved;
 
+struct Rewrite {
+    core: TermId,
+    changed: bool = false,
+    abort_oom: bool = false,
+}
+
+derive Clone, Copy for Rewrite;
+
 fn item(pool: *SemanticPool, core: TermId, index: usize) -> !IirVerifyErr TermId {
     let raw = pool.extra_word(core, index).ok_or(IirVerifyErr.MalformedTypeRef)!;
     let t = TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)!;
     return error IirVerifyErr.MalformedTypeRef while not pool.contains(t);
     t
+}
+
+fn replace_first(pool: *SemanticPool, core: TermId, tag: RawTermTag, first: TermId) -> TermId {
+    let count = pool.extra_slice(core).len_usize();
+    var words = Vec<u32>.with_capacity(count);
+    words.push(first.raw_u32());
+    for i in 1usize..count {
+        words.push(pool.extra_word(core, i).unwrap());
+    }
+    pool.intern(tag, pool.data_of(core), words.as_slice())
 }
 
 impl AllocationContract {
@@ -50,11 +68,41 @@ impl AllocationContract {
         atom.kind == .global_singleton and atom.payload_a == self.default_allocator.raw_u32()
     }
 
-    fn resolve(self, pool: *SemanticPool, ty: TypeRef) -> !IirVerifyErr Resolved {
-        let outer = pool.tag_of(ty.core);
+    fn rewrite(
+        self,
+        pool: *SemanticPool,
+        core: TermId,
+        env: RuntimeEnvId,
+        depth: usize,
+    ) -> !IirVerifyErr Rewrite {
+        return error IirVerifyErr.MalformedTypeRef while depth >= 128usize;
+        let outer = pool.tag_of(core);
+        if outer == RawTermTag.effect_qualified {
+            let inner = item(pool, core, 0usize)!;
+            let next = self.rewrite(pool, inner, env, depth + 1usize)!;
+            return Rewrite { core: core } while not next.changed;
+            let rebuilt = replace_first(pool, core, RawTermTag.effect_qualified, next.core);
+            return Rewrite { core: rebuilt, changed: true, abort_oom: next.abort_oom }
+        }
+        if outer == RawTermTag.function {
+            let ret = item(pool, core, 0usize)!;
+            let next = self.rewrite(pool, ret, env, depth + 1usize)!;
+            return Rewrite { core: core } while not next.changed;
+            let rebuilt = replace_first(pool, core, RawTermTag.function, next.core);
+            return Rewrite { core: rebuilt, changed: true, abort_oom: false }
+        }
+        if outer matches .pure_function or .unsafe_function or .optional or .pointer {
+            let inner = TermId.from_raw(pool.data_of(core)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            return error IirVerifyErr.MalformedTypeRef while not pool.contains(inner);
+            let next = self.rewrite(pool, inner, env, depth + 1usize)!;
+            return Rewrite { core: core } while not next.changed;
+            let rebuilt = pool.alloc_term(outer, next.core.raw_u32());
+            return Rewrite { core: rebuilt, changed: true, abort_oom: false }
+        }
+
         let row = outer == RawTermTag.error_row;
-        return Resolved {
-            ty: ty,
+        return Rewrite {
+            core: core,
         } while not row
             and outer != RawTermTag.error_qualified
             and outer != RawTermTag.deferred_error_result;
@@ -62,16 +110,19 @@ impl AllocationContract {
         return error IirVerifyErr.MalformedTypeRef while TypeId.from_term(pool, alloc).is_none();
 
         var members = Vec<TermId>.new();
-        var base = ty.core;
+        var base = core;
         var removed = false;
         var required = false;
         var changed = false;
 
         for _ in 0usize..128usize {
+            if not row {
+                base = value_core(pool, base)!;
+            }
             let tag = pool.tag_of(base);
             if tag == RawTermTag.deferred_error_result {
                 let recipe = item(pool, base, 0usize)!;
-                let singleton = self.defaulted(pool, recipe, ty.env)!;
+                let singleton = self.defaulted(pool, recipe, env)!;
                 required = required or not singleton;
                 removed = removed or singleton;
                 changed = true;
@@ -85,7 +136,7 @@ impl AllocationContract {
                 let t = item(pool, base, i)!;
 
                 if row and pool.tag_of(t) == RawTermTag.comptime_call {
-                    let singleton = self.defaulted(pool, t, ty.env)!;
+                    let singleton = self.defaulted(pool, t, env)!;
                     required = required or not singleton;
                     removed = removed or singleton;
                     changed = true;
@@ -102,13 +153,26 @@ impl AllocationContract {
             base = item(pool, base, 0usize)!;
         }
 
-        return Resolved { ty: ty } while not changed;
+        if not row and pool.tag_of(base) == RawTermTag.effect_qualified {
+            let inner = self.rewrite(pool, base, env, depth + 1usize)!;
+            if inner.changed {
+                base = inner.core;
+                changed = true;
+                removed = removed or inner.abort_oom;
+            }
+        }
+
+        return Rewrite { core: core } while not changed;
         if required {
             members.push(alloc);
         }
 
         if row {
-            return Resolved { ty: TypeRef.pure_core(TermId.val_empty_error_row) } while members.is_empty();
+            return Rewrite {
+                core: TermId.val_empty_error_row,
+                changed: true,
+                abort_oom: false,
+            } while members.is_empty();
             var words = Vec<u32>.new();
             words.push(members.len().as(u32));
 
@@ -121,9 +185,17 @@ impl AllocationContract {
             base = pool.error_result(base, members.as_slice());
         }
 
+        Rewrite { core: base, changed: true, abort_oom: removed and not required }
+    }
+
+    fn resolve(self, pool: *SemanticPool, ty: TypeRef) -> !IirVerifyErr Resolved {
+        let next = self.rewrite(pool, ty.core, ty.env, 0usize)!;
+        return Resolved { ty: ty } while not next.changed;
+
         -- Eliminating an allocator hole may renumber other holes.
-        let result = pool.try_instantiate(TypeRef.with_env(base, ty.env), Slice<TypeRef>.empty()).unwrap();
-        Resolved { ty: result, abort_oom: removed and not required }
+        let result =
+            pool.try_instantiate(TypeRef.with_env(next.core, ty.env), Slice<TypeRef>.empty()).unwrap();
+        Resolved { ty: result, abort_oom: next.abort_oom }
     }
 }
 
@@ -154,6 +226,81 @@ test runtime_carriers_discard_only_verified_reach_paths {
     let qualified = pool.intern(RawTermTag.refinement, 0u32, words.as_slice());
     std.panic.assert_eq(value_core(pool.ref, qualified).unwrap(), refined);
     std.panic.assert_eq(value_core(pool.ref, formal).unwrap(), formal);
+}
+
+test allocation_contract_resolves_nested_effect_and_callable_carriers {
+    var pool = SemanticPool.new();
+    let decider = DeclId.new(10u32).unwrap();
+    let other_decider = DeclId.new(11u32).unwrap();
+    let alloc_decl = DeclId.new(12u32).unwrap();
+    let op_decl = DeclId.new(13u32).unwrap();
+    let alloc_term = pool.alloc_term(RawTermTag.nominal_nullary, alloc_decl.raw_u32());
+    let policy = AllocationContract {
+        decider: decider,
+        default_allocator: GlobalRuntimeId.new(901u32).unwrap(),
+        allocation_error: TypeId.from_term(pool.ref, alloc_term).unwrap(),
+    }
+    let default_atoms = [RuntimeAtom.global(policy.default_allocator)];
+    let default_env = pool.intern_env(default_atoms.as_slice());
+    let custom_atoms = [RuntimeAtom.global(GlobalRuntimeId.new(902u32).unwrap())];
+    let custom_env = pool.intern_env(custom_atoms.as_slice());
+
+    let hole = pool.runtime_hole(0u16);
+    let recipe = [decider.raw_u32(), TermId.ty_error_row.raw_u32(), 0u32, 1u32, hole.raw_u32()];
+    let delayed = pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice());
+    let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let reach_words = [TermId.ty_u32.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
+    let reached = pool.intern(RawTermTag.refinement, 0u32, reach_words.as_slice());
+    let pair = [delayed.raw_u32(), reached.raw_u32()];
+    let deferred = pool.intern(RawTermTag.deferred_error_result, 0u32, pair.as_slice());
+
+    -- Effect-qualified deferred result preserves abort_oom and strips reachability.
+    let eff_deferred = pool.effect_result(deferred, op_decl, Slice<TermId>.empty());
+    let eff_default = policy.resolve(pool.ref, TypeRef.with_env(eff_deferred, default_env)).unwrap();
+    std.panic.assert(eff_default.abort_oom);
+    std.panic.assert(eff_default.ty.env.is_empty());
+    std.panic.assert_eq(pool.tag_of(eff_default.ty.core), RawTermTag.effect_qualified);
+    std.panic.assert_eq(pool.extra_word(eff_default.ty.core, 0usize), TermId.ty_u32.raw_u32());
+
+    let eff_custom = policy.resolve(pool.ref, TypeRef.with_env(eff_deferred, custom_env)).unwrap();
+    std.panic.assert(not eff_custom.abort_oom);
+    std.panic.assert(eff_custom.ty.env.is_empty());
+    let eff_custom_inner = TermId.from_raw(pool.extra_word(eff_custom.ty.core, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(eff_custom_inner), RawTermTag.error_qualified);
+    std.panic.assert_eq(pool.extra_word(eff_custom_inner, 2usize), alloc_term.raw_u32());
+
+    -- Pure function & optional carriers resolve deferred return types without leaking holes.
+    let fn_words = [deferred.raw_u32(), 0u32];
+    let fn_core = pool.intern(RawTermTag.function, 0u32, fn_words.as_slice());
+    let pure_fn = pool.alloc_term(RawTermTag.pure_function, fn_core.raw_u32());
+    let fn_default = policy.resolve(pool.ref, TypeRef.with_env(pure_fn, default_env)).unwrap();
+    std.panic.assert(not fn_default.abort_oom);
+    std.panic.assert(fn_default.ty.env.is_empty());
+    std.panic.assert_eq(pool.tag_of(fn_default.ty.core), RawTermTag.pure_function);
+    let inner_fn = TermId.from_raw(pool.data_of(fn_default.ty.core)).unwrap();
+    std.panic.assert_eq(pool.extra_word(inner_fn, 0usize), TermId.ty_u32.raw_u32());
+
+    let opt_deferred = pool.alloc_term(RawTermTag.optional, deferred.raw_u32());
+    let opt_default = policy.resolve(pool.ref, TypeRef.with_env(opt_deferred, default_env)).unwrap();
+    std.panic.assert(opt_default.ty.env.is_empty());
+    std.panic.assert_eq(pool.tag_of(opt_default.ty.core), RawTermTag.optional);
+    std.panic.assert_eq(pool.data_of(opt_default.ty.core), TermId.ty_u32.raw_u32());
+
+    -- Unrelated decider inside nested carrier stays fail-closed.
+    var unrelated = policy;
+    unrelated.decider = other_decider;
+    std
+        .panic
+        .assert(
+            unrelated.resolve(pool.ref, TypeRef.with_env(eff_deferred, default_env))
+                matches error IirVerifyErr.PendingComptimeType,
+        );
+    std
+        .panic
+        .assert(
+            unrelated.resolve(pool.ref, TypeRef.with_env(pure_fn, default_env))
+                matches error IirVerifyErr.PendingComptimeType,
+        );
 }
 
 ^attrs.compilation.inline_always

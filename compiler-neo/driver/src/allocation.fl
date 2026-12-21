@@ -3,18 +3,31 @@
     package. The singleton comes from the referenced static storage. Neither
     the address constant itself nor another global implies infallibility.
 -}
-use luna_base.PackageId;
-use luna_base.{DeclId, GlobalRuntimeId}
-use luna_elab.UnitInput;
+use frontend;
+use lowering;
+use luna_base.{CompilerDiag, DeclId, GlobalRuntimeId, PackageId, TargetSpec}
+use luna_elab.{UnitInput, ingest_file}
 use luna_fcu.Fcu;
+use luna_hir.FileHir;
 use luna_iir.AllocationContract;
-use luna_pool.RawTermTag;
+use luna_pool.{FrozenConstant, RawTermTag, TypeId}
+use source_map.SourceMap;
 use std.prelude.*;
+
+fn is_allocator_storage(input: UnitInput, allocator: DeclId, target: DeclId) -> bool {
+    let bound? = input.owner(target) else { return false; }
+    return false while not (bound.item_tag matches .const_def or .static_def);
+    let parent? = bound.lexical_parent else { return false; }
+    input.relocate(parent) == allocator
+}
 
 fn singleton(fc: *Fcu, file: UnitInput, alias: DeclId) -> ?GlobalRuntimeId {
     let ty = fc.decls.signature(alias)?.term();
-    return null while fc.pool.tag_of(ty) != RawTermTag.nominal;
-    let allocator = DeclId.new(fc.pool.extra_word(ty, 0usize)?)?;
+    let allocator = fc.pool.tag_of(ty) match {
+        .nominal_nullary => DeclId.new(fc.pool.data_of(ty))?,
+        .nominal => DeclId.new(fc.pool.extra_word(ty, 0usize)?)?,
+        _ => return null,
+    }
     let input = file.for_decl(allocator)?;
     let root = input.owner(allocator)?.node;
     let h = input.hir;
@@ -22,10 +35,30 @@ fn singleton(fc: *Fcu, file: UnitInput, alias: DeclId) -> ?GlobalRuntimeId {
         let .item(item) = h.element(h.child(root, i)?)? else { continue; }
         let owner = h.owner(item)?;
         continue while owner.item_tag != .const_def or fc.strings.get(owner.name) != "default";
+        if input.decl(item.index()) is default_decl? do {
+            let saved: ?FrozenConstant = fc.const_value(default_decl)! {
+                _ => null,
+            }
+            if saved is value? do {
+                let term = value.term();
+                if fc.pool.tag_of(term) == RawTermTag.runtime_global {
+                    if DeclId.new(fc.pool.data_of(term)) is target? do {
+                        if is_allocator_storage(input, allocator, target) {
+                            return GlobalRuntimeId.new(target.raw_u32());
+                        }
+                    }
+                }
+            }
+        }
         let value = owner.body?;
         let .expr(e) = h.element(value)? else { return null; }
         return null while h.expr_tag(e) != .refer;
         let slot = h.child(value, 0usize)?;
+        if input.resolved(slot) is target? do {
+            return GlobalRuntimeId
+                .new(target.raw_u32()) while is_allocator_storage(input, allocator, target);
+            return null;
+        }
         let name = h.node(slot)?.name?;
         for j in 0usize..h.node(root)?.children.len_usize() {
             let .item(member) = h.element(h.child(root, j)?)? else { continue; }
@@ -68,4 +101,127 @@ fn bound_policy(fc: *Fcu, pkg: PackageId, files: Slice<UnitInput>) -> ?Allocatio
         }
     }
     null
+}
+
+fn lower_test_allocator(fc: *Fcu, pkg: PackageId, source: str) -> FileHir {
+    var map = SourceMap.new();
+    let file = map.add("allocator.fl", source);
+    var diags = Vec<CompilerDiag>.new();
+    let mod_name = fc.strings.intern("allocator").unwrap();
+    var tokens = frontend.scan<map.ref, file>(fc.strings, diags.ref).unwrap();
+    var tree = frontend.parse<map.ref, file>(tokens.ref, fc.strings, diags.ref);
+    var resolved = lowering.resolve<map.ref, file>(tree.ref, fc.strings, pkg, mod_name, diags.ref).unwrap();
+    let module = resolved.tree.module_for_file(file).unwrap();
+    lowering.lower<map.ref, file>(tree.ref, resolved.ref, fc.strings, pkg, module, diags.ref)
+}
+
+fn find_owner(fc: *Fcu, input: UnitInput, name: str, top_level: bool) -> DeclId {
+    for j in 0usize..input.range.len_usize() {
+        let owner = input.hir.owners_slice()[j].*;
+        continue while top_level and owner.lexical_parent.is_some();
+        continue while not top_level and owner.lexical_parent.is_none();
+        return input.decl(j).unwrap() while fc.strings.get(owner.name).unwrap_or("") == name;
+    }
+    std.panic.panic("missing test declaration")
+}
+
+test bound_policy_binds_nullary_system_allocator_singleton {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pkg = PackageId.new(2u16).unwrap();
+    let source =
+        "pub enum AllocErr { OutOfMemory } "
+        "pub struct SystemAllocator { "
+        "const GLOBAL: SystemAllocator = SystemAllocator {} "
+        "pub const default: *SystemAllocator = GLOBAL.ref; "
+        "} "
+        "pub typealias DefaultAllocator = SystemAllocator; "
+        "pub pure comptime fn DecideAllocErr(quote allocator: lift u8) -> u8 { 0u8 }";
+    let hir = lower_test_allocator(fc.ref, pkg, source);
+    let range = ingest_file(fc.ref, hir.ref);
+    var input = UnitInput.new(hir.ref, range).unwrap();
+    input.module_name = fc.strings.intern("std.mem.allocator").unwrap();
+
+    let alloc_err = find_owner(fc.ref, input, "AllocErr", true);
+    let sys_alloc = find_owner(fc.ref, input, "SystemAllocator", true);
+    let alias = find_owner(fc.ref, input, "DefaultAllocator", true);
+    let decider = find_owner(fc.ref, input, "DecideAllocErr", true);
+    let global_slot = find_owner(fc.ref, input, "GLOBAL", false);
+    let default_const = find_owner(fc.ref, input, "default", false);
+
+    let sys_ty =
+        TypeId
+            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.nominal_nullary, sys_alloc.raw_u32()))
+            .unwrap();
+    let err_ty =
+        TypeId
+            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.nominal_nullary, alloc_err.raw_u32()))
+            .unwrap();
+    std.panic.assert(fc.decls.set_signature(alias, sys_ty));
+    std.panic.assert(fc.decls.set_signature(alloc_err, err_ty));
+
+    let files = [input];
+    let bound = bound_policy(fc.ref, pkg, files.as_slice()).unwrap();
+    std.panic.assert_eq(bound.decider, decider);
+    std.panic.assert_eq(bound.default_allocator, GlobalRuntimeId.new(global_slot.raw_u32()).unwrap());
+    std.panic.assert_eq(bound.allocation_error, err_ty);
+
+    let saved =
+        FrozenConstant
+            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.runtime_global, global_slot.raw_u32()))
+            .unwrap();
+    std.panic.assert(fc.decls.set_const_value(default_const, saved));
+    let from_const = bound_policy(fc.ref, pkg, files.as_slice()).unwrap();
+    std.panic.assert_eq(from_const, bound);
+
+    let other_pkg = PackageId.new(9u16).unwrap();
+    std.panic.assert(bound_policy(fc.ref, other_pkg, files.as_slice()).is_none());
+
+    var wrong_mod = input;
+    wrong_mod.module_name = fc.strings.intern("std.mem.other").unwrap();
+    let wrong_files = [wrong_mod];
+    std.panic.assert(bound_policy(fc.ref, pkg, wrong_files.as_slice()).is_none());
+}
+
+test bound_policy_rejects_external_storage_singleton {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pkg = PackageId.new(2u16).unwrap();
+    let source =
+        "pub enum AllocErr { OutOfMemory } "
+        "const OUTSIDE: SystemAllocator = SystemAllocator {} "
+        "pub struct SystemAllocator { "
+        "pub const default: *SystemAllocator = OUTSIDE.ref; "
+        "} "
+        "pub typealias DefaultAllocator = SystemAllocator; "
+        "pub pure comptime fn DecideAllocErr(quote allocator: lift u8) -> u8 { 0u8 }";
+    let hir = lower_test_allocator(fc.ref, pkg, source);
+    let range = ingest_file(fc.ref, hir.ref);
+    var input = UnitInput.new(hir.ref, range).unwrap();
+    input.module_name = fc.strings.intern("std.mem.allocator").unwrap();
+
+    let alloc_err = find_owner(fc.ref, input, "AllocErr", true);
+    let sys_alloc = find_owner(fc.ref, input, "SystemAllocator", true);
+    let alias = find_owner(fc.ref, input, "DefaultAllocator", true);
+    let outside = find_owner(fc.ref, input, "OUTSIDE", true);
+    let default_const = find_owner(fc.ref, input, "default", false);
+
+    let sys_ty =
+        TypeId
+            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.nominal_nullary, sys_alloc.raw_u32()))
+            .unwrap();
+    let err_ty =
+        TypeId
+            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.nominal_nullary, alloc_err.raw_u32()))
+            .unwrap();
+    std.panic.assert(fc.decls.set_signature(alias, sys_ty));
+    std.panic.assert(fc.decls.set_signature(alloc_err, err_ty));
+
+    let files = [input];
+    std.panic.assert(bound_policy(fc.ref, pkg, files.as_slice()).is_none());
+
+    let saved =
+        FrozenConstant
+            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.runtime_global, outside.raw_u32()))
+            .unwrap();
+    std.panic.assert(fc.decls.set_const_value(default_const, saved));
+    std.panic.assert(bound_policy(fc.ref, pkg, files.as_slice()).is_none());
 }

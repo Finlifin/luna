@@ -135,7 +135,11 @@ impl:types Lower {
 
         let selected = self.specialize(ty)!;
         var base = selected.core;
-        while fc.pool.tag_of(base) == RawTermTag.error_qualified {
+        for _ in 0usize..128usize {
+            let tag = fc.pool.tag_of(base);
+            break while tag != RawTermTag.error_qualified
+                and tag != RawTermTag.effect_qualified
+                and tag != RawTermTag.refinement;
             base = first(fc.pool, base)!;
         }
 
