@@ -12,6 +12,7 @@ use protocols.ResourceKind;
 use ptc.PtcSolver;
 use search.{Query, Search}
 use solver.{ResourceTraits, SelectOutcome}
+use std.collections.HashMap;
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -71,6 +72,14 @@ fn copyable_scalar(pool: *SemanticPool, t: TermId) -> bool =
         or pool.tag_of(t) == RawTermTag.primitive_bitvec
         or pool.function_core(t).is_some();
 
+struct CachedWalk {
+    traits: ResourceTraits,
+    drop_start: usize,
+    drop_len: usize,
+}
+
+derive Clone, Copy for CachedWalk;
+
 struct Classifier
 where
     OA :- Allocator,
@@ -83,6 +92,8 @@ where
     search: Search<OA, oa, IA, ia, PA, pa>,
     path: Vec<TypeRef>,
     custom_drops: Vec<TypeRef>,
+    cache: HashMap<TypeRef, CachedWalk>,
+    cached_drops: Vec<TypeRef>,
     declared_linear: bool = false,
     representation: ?TypeRef = null,
 }
@@ -320,6 +331,8 @@ where
     fn universal(*self, ty: TypeRef, depth: u32) -> !ResourceErr ResourceTraits {
         self.path.clear();
         self.custom_drops.clear();
+        self.cache.clear();
+        self.cached_drops.clear();
         self.declared_linear.* = false;
         self.representation.* = null;
         self.walk(ty)! {
@@ -410,6 +423,20 @@ where
             return error ResourceErr.RecursiveByValue while self.path.get(i) == subject;
         }
 
+        -- Reuse already-classified field representations under the current PTC
+        -- assumption scope so wide/deep aggregates stay O(unique types) rather
+        -- than re-running 7 trait searches per duplicate field occurrence.
+        if self.cache.get(subject) is cached? do {
+            for k in cached.drop_start..cached.drop_start + cached.drop_len {
+                let d = self.cached_drops.get(k).unwrap();
+                if not self.custom_drops.as_slice().contains(d.ref) {
+                    self.custom_drops.push(d);
+                }
+            }
+            return cached.traits;
+        }
+
+        let drop_mark = self.custom_drops.len();
         self.path.push(subject);
         let fields = self.aggregate(subject)!;
         let _ = self.path.pop().unwrap();
@@ -427,7 +454,7 @@ where
 
         let linear = self.declared_linear.* or fields.must_consume;
         let custom = self.evidence(subject, .drop)!;
-        if custom {
+        if custom and not self.custom_drops.as_slice().contains(subject.ref) {
             self.custom_drops.push(subject);
         }
 
@@ -442,7 +469,7 @@ where
         }
         let send = self.evidence(subject, .send)!;
         let sync = self.evidence(subject, .sync)!;
-        ResourceTraits {
+        let result = ResourceTraits {
             is_copy: copy,
             is_clone: clone,
             is_linear: linear,
@@ -454,6 +481,16 @@ where
             is_send: send or (fields.owns and fields.send),
             is_sync: sync or (fields.owns and fields.sync),
         }
+        let drop_start = self.cached_drops.len();
+        for k in drop_mark..self.custom_drops.len() {
+            self.cached_drops.push(self.custom_drops.get(k).unwrap());
+        }
+        let drop_len = self.cached_drops.len() - drop_start;
+        let _ =
+            self
+                .cache
+                .insert(subject, CachedWalk { traits: result, drop_start: drop_start, drop_len: drop_len });
+        result
     }
 }
 
@@ -509,13 +546,13 @@ where
         ia,
         PA,
         pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
-    var classifier = Classifier<
-        OA,
-        oa,
-        IA,
-        ia,
-        PA,
-        pa> { search: search, path: Vec<TypeRef>.new(), custom_drops: Vec<TypeRef>.new() }
+    var classifier = Classifier<OA, oa, IA, ia, PA, pa> {
+        search: search,
+        path: Vec<TypeRef>.new(),
+        custom_drops: Vec<TypeRef>.new(),
+        cache: HashMap<TypeRef, CachedWalk>.new(),
+        cached_drops: Vec<TypeRef>.new(),
+    }
     let result = classifier.universal(ty, 0u32)!;
     ResourceReport {
         representation: classifier.representation.unwrap_or(ty),
@@ -913,4 +950,108 @@ test copy_marker_follows_resource_evidence_after_explicit_selection {
         std.panic.panic("missing override");
     }
     std.panic.assert(explicit.kind matches .local_impl(8u32));
+}
+
+test resource_classifier_memoizes_diamond_aggregates_without_exhausting_fuel {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let decls = unit.ref.decls;
+    let leaf = decls.add();
+    let leaf_ty = pool.alloc_term(RawTermTag.nominal_nullary, leaf.raw_u32());
+    std.panic.assert(decls.set_fields(leaf, [TermId.ty_u32].as_slice()));
+
+    -- Build a 20-level binary DAG (2^20 leaves if unmemoized, only 21 unique types).
+    var prev = leaf_ty;
+    for _ in 0usize..20usize {
+        let level = decls.add();
+        std.panic.assert(decls.set_fields(level, [prev, prev].as_slice()));
+        prev = pool.alloc_term(RawTermTag.nominal_nullary, level.raw_u32());
+    }
+
+    var world = ImplOverlay.new();
+    let drop_trait = decls.add();
+    protocol_tests.bind(world.ref, .resource(.drop), drop_trait, TypeRef.pure_core(leaf_ty));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+
+    let report =
+        resource_report(pt.ref, TypeRef.pure_core(prev), world.ref, inf.ref, ptc.ref, .fuel = 4096u32)
+            .unwrap();
+    std.panic.assert(report.traits.needs_drop);
+    std.panic.assert_eq(report.custom_drops.len(), 1usize);
+    std.panic.assert_eq(report.custom_drops.get(0usize), TypeRef.pure_core(leaf_ty));
+}
+
+test once_supertrait_entails_linear_requirement_without_relaxing_linear_conflict {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let decls = unit.ref.decls;
+    let linear_trait = decls.add();
+    let once_trait = decls.add();
+    let drop_trait = decls.add();
+    let write_trait = decls.add();
+    let cont_decl = decls.add();
+    let impl_decl = decls.add();
+    let cont = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, cont_decl.raw_u32()));
+
+    var world = ImplOverlay.new();
+    world.register(.resource(.linear), linear_trait);
+    world.register(.resource(.once), once_trait);
+    world.register(.resource(.drop), drop_trait);
+    protocol_tests.bind(world.ref, .resource(.drop), drop_trait, cont);
+    protocol_tests.bind(world.ref, .resource(.once), once_trait, cont);
+
+    -- Build a frozen impl `impl Write for T where T, requires T :- Linear`.
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let bound_t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let constraints = builder.requirements([ImplRequirement.satisfies(bound_t, linear_trait)].as_slice());
+    std
+        .panic
+        .assert(
+            builder
+                .add(
+                    luna_fcu.BLANKET,
+                    luna_fcu.ImplEntry {
+                        impl_decl: impl_decl,
+                        trait_decl: write_trait,
+                        subject: bound_t,
+                        params: 1u32,
+                        phase: .runtime,
+                        constraints: constraints,
+                    },
+                ),
+        );
+    unit.ref.impl_index.* = builder.freeze();
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+
+    -- Affine `Continuation` (Once + Drop) satisfies `requires T :- Linear`.
+    let ok =
+        solver
+            .select_trait_impl(
+                pt.ref,
+                cont,
+                write_trait,
+                Slice<TypeRef>.empty(),
+                .runtime_phase,
+                world.ref,
+                inf.ref,
+                ptc.ref,
+            );
+    std.panic.assert(ok matches .selected(_));
+
+    -- Classification still treats `Continuation` as affine (not linear), and
+    -- an explicit `impl Linear for Continuation` still triggers `LinearConflict`.
+    let affine = classify_resource_traits(pt.ref, cont, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(affine.is_once and not affine.is_linear and affine.needs_drop);
+    protocol_tests.bind(world.ref, .resource(.linear), linear_trait, cont);
+    std
+        .panic
+        .assert(
+            classify_resource_traits(pt.ref, cont, world.ref, inf.ref, ptc.ref)
+                matches error ResourceErr.LinearConflict,
+        );
 }

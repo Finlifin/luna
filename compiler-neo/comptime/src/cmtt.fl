@@ -103,6 +103,40 @@ impl CodeWitness {
         }
     }
 
+    pub fn relocated_pattern(
+        *self,
+        body: *BodyIr,
+        root: u32,
+        ports: Vec<CodePort>,
+    ) -> !ComptimeErr CodeWitness {
+        return error ComptimeErr.InvalidQuote while not self.is_pattern.*
+            or root.as(usize) >= body.pat_count()
+            or ports.len() != self.ports.len();
+        for i in 0usize..ports.len() {
+            let before = self.ports.get(i).unwrap();
+            let after = ports.get(i).unwrap();
+            let slot? = body.locals_slice().get(after.local.index()) else {
+                return error ComptimeErr.InvalidQuote;
+            }
+            return error ComptimeErr.InvalidQuote while before.name != after.name
+                or before.ty != after.ty
+                or slot.ty != after.ty
+                or after.local.index() != i;
+        }
+        CodeWitness {
+            owner: body.owner.*,
+            root: root,
+            is_pattern: true,
+            ty: self.ty.*,
+            result: self.result.*,
+            ports: ports,
+            local_count: body.locals_slice().len(),
+            snapshots: Vec<Snapshot>.new(),
+            splice_slot: null,
+            nested: Vec<CodeWitness>.new(),
+        }
+    }
+
     -- Binder indices name the same immutable slots as expression reads.
     -- Keep the snapshot's domain private and check its sort on retrieval.
     pub fn binder_snapshot(*self, slot: LocalIdx, type_slot: bool) -> !ComptimeErr ?TermId {
@@ -450,8 +484,7 @@ impl:code Vm {
             and pool.tag_of(ty) != RawTermTag.contextual_code;
         let _ = pool.extra_word(ty, 1usize).ok_or(ComptimeErr.InvalidQuote)!;
         let exposed = pool.code_port_count(ty);
-        return error ComptimeErr.InvalidQuote while exposed > count
-            or ((not quoted or pattern) and exposed != count);
+        return error ComptimeErr.InvalidQuote while exposed > count or (not quoted and exposed != count);
         if quoted {
             return error ComptimeErr.InvalidQuote while pattern and root >= tail[3usize].*;
             if not pattern {

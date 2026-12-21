@@ -311,6 +311,18 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if self.equal_operand(n, e, actual, target)! is equal? do {
             return equal;
         }
+        if
+            self.checking_inline.*
+                and actual.env == target.env
+                and fc.pool.tag_of(actual.core) == RawTermTag.comptime_call
+                and fc.pool.tag_of(target.core) == RawTermTag.comptime_call
+                and not luna_pool.all_closed(fc.pool, [actual.core].as_slice())
+                and not luna_pool.all_closed(fc.pool, [target.core].as_slice())
+        {
+            return self.unit.*.body.block(Slice<ExprId>.empty(), e, target, .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+        }
 
         if target == ty(TermId.ty_memory_view) and self.in_spec_context() {
             return self.adapt_memory_view(n, e, actual);

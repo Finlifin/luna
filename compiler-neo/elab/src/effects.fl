@@ -7,7 +7,7 @@ use exprs.{Expressions, ty}
 use infra_binders.has;
 use input.UnitInput;
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, PatId, RawOp}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, PatId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -934,10 +934,242 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.finish_steps(n, setup.as_slice(), matched)
     }
 
+    fn probe_async_runtime(*self, subject: TypeRef) -> !ElabErr bool {
+        let unit = self.unit.*;
+        let plans = self.delivery(subject)!;
+        let query =
+            luna_resolution
+                .resolve_capability(
+                    self.pt.*,
+                    subject,
+                    .async_runtime,
+                    self.phase(),
+                    unit.overlay,
+                    unit.inf,
+                    unit.ptc,
+                    .delivery = plans.as_slice(),
+                );
+        query match {
+            .selected(_) => true,
+            .missing_phase { impl_decl: decl, expected: phase } => error self.missing_phase(decl, phase),
+            .no_matching_impl => false,
+            .ambiguous { ... } => error ElabErr.Ambiguous,
+            .budget_exceeded => error ElabErr.BudgetExhausted,
+            _ => false,
+        }
+    }
+
+    fn async_runtime_application(
+        *self,
+        n: HirNode,
+        root: *expr_sequences.Temporary,
+        want: ?TypeRef,
+    ) -> !ElabErr ?ExprId {
+        let handler_type = self.value_type(root.value.*);
+        var subject = handler_type;
+        var depth = 0usize;
+        while not (self.probe_async_runtime(subject)!) {
+            let inner? = self.pointee(subject) else { return null; }
+            subject = inner;
+            depth += 1usize;
+            return error ElabErr.BudgetExhausted while depth > 128usize;
+        }
+
+        let async_trait =
+            self.unit.*.overlay.lookup(.capability(.async_runtime)).ok_or(ElabErr.InvalidCall)!;
+        let key = fc.strings.lookup("run_async").ok_or(ElabErr.InvalidCall)!;
+        let trait_run = self.method_id(async_trait, key).ok_or(ElabErr.InvalidCall)!;
+        let trait_sig = self.callable(self.signature(trait_run)!).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while fc.pool.extra_word(trait_sig, 1usize) != 2u32;
+
+        -- Extract `#AsyncRuntimeOps` directly from `AsyncRuntime.run_async`'s
+        -- `body: %c fn() -> #AsyncRuntimeOps R` parameter rather than hardcoding
+        -- operation names, and commit the witness only after `computation` succeeds.
+        let trait_body_param = self.signature_term(trait_sig, 3usize)!;
+        let trait_body_fn = self.callable(trait_body_param).ok_or(ElabErr.InvalidCall)!;
+        let trait_body_ret = self.signature_term(trait_body_fn, 0usize)!;
+        return error ElabErr.InvalidType while fc.pool.tag_of(trait_body_ret)
+            != RawTermTag.effect_qualified;
+        let async_ops = self.operations(ty(trait_body_ret))!;
+        let ambient_row = self.make_effect_row(ty(TermId.ty_void), async_ops.as_slice());
+
+        -- Elaborate `computation` inside a zero-argument thunk closure with
+        -- `#AsyncRuntimeOps` installed in `self.ambient`.
+        let computation = self.child(n, 0usize)!;
+        let mark = self.unit.*.slots.len();
+        let outer_result = self.returns.*;
+        let outer_loop = self.loop_floor.*;
+        let outer_effects = self.ambient.*;
+        let outer_exit = self.template_exit.*;
+        let outer_resume = self.resume_type.*;
+        self.template_exit.* = null;
+        self.resume_type.* = null;
+        self.ambient.* = ambient_row;
+        self.loop_floor.* = self.loops.len();
+
+        let inner_want: ?TypeRef = if want is w? do {
+            if fc.pool.tag_of(w.core) == RawTermTag.effect_qualified { self.operand_type(w) } else { w }
+        } else {
+            null
+        }
+        self.returns.* = inner_want;
+
+        let base = self.unit.*.body.body.locals_slice().len();
+        self.frames.push(closures.Frame { base: base, captures: Vec<LocalIdx>.new() });
+        let checked = self.check(computation, inner_want);
+
+        self.ambient.* = outer_effects;
+        self.resume_type.* = outer_resume;
+        self.template_exit.* = outer_exit;
+        self.returns.* = outer_result;
+        self.loop_floor.* = outer_loop;
+        self.unit.*.slots.truncate(mark);
+
+        let frame = self.frames.pop().unwrap();
+        let raw_body = checked!;
+        let val_ty = inner_want.unwrap_or(self.value_type(raw_body));
+
+        for i in 0usize..frame.pending.len() {
+            let obligation = frame.pending.get_ref(i).unwrap();
+            self.accepts_row(val_ty, obligation.row.*)! {
+                err => {
+                    self.site.* = obligation.site.*;
+                    return error self
+                        .propagate_failure(
+                            err,
+                            "inferred async computation result does not cover this error",
+                        );
+                },
+            }
+        }
+
+        let comp_row = self.make_effect_row(val_ty, async_ops.as_slice());
+        var comp_packet = Vec<BodyOperand>.new();
+        comp_packet.push(.word(async_ops.len().as(u32)));
+        for i in 0usize..async_ops.len() {
+            let op = async_ops.get(i).unwrap();
+            comp_packet.push(.decl(op.id));
+            comp_packet.push(.word(op.key));
+        }
+        let comp_body =
+            self
+                .packet(
+                    self.node(computation),
+                    RawOp.effect_computation,
+                    .expr(raw_body),
+                    comp_packet.as_slice(),
+                    comp_row,
+                )!;
+
+        var clos_packet = Vec<BodyOperand>.new();
+        clos_packet.push(.word(0u32));
+        clos_packet.push(.word(frame.captures.len().as(u32)));
+        var context = Vec<TypeRef>.new();
+        for j in 0usize..frame.captures.len() {
+            let local = frame.captures.get(j).unwrap();
+            let t = self.unit.*.body.body.locals_slice()[local.index()].ty.*;
+            clos_packet.push(.local(local));
+            clos_packet.push(.ty(t));
+            clos_packet.push(.absent);
+            context.push(t);
+        }
+
+        let fn_words = [fc.pool.try_bound(1u32, 0u32, 0u32).unwrap().raw_u32(), 0u32];
+        let fn_core = fc.pool.intern(RawTermTag.function, 0u32, fn_words.as_slice());
+        let fn_inputs = [comp_row];
+        let inferred = fc.pool.subst_term(fn_core, fn_inputs.as_slice());
+        let thunk_ty = closures.contextual(fc.pool, inferred, context.as_slice());
+        let thunk = self
+            .unit
+            .*
+            .body
+            .packet_expr(
+                RawOp.closure,
+                .expr(comp_body),
+                clos_packet.as_slice(),
+                thunk_ty,
+                .span = n.span,
+            )! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+
+        let closure_ctx = if fc.pool.tag_of(thunk_ty.core) == RawTermTag.contextual_closure {
+            let raw_ctx = TermId.from_raw(fc.pool.extra_word(thunk_ty.core, 0usize).unwrap()).unwrap();
+            self.component(thunk_ty, raw_ctx)
+        } else {
+            ty(TermId.val_empty_closure_ctx)
+        }
+
+        let call = self.protocol_call(subject, .async_runtime, self.phase(), Slice<TypeRef>.empty())!;
+        let record = call.record;
+        let owner = record.kind match {
+            .frozen_impl(d) or .mounted_named_impl(d) => d,
+            .local_impl(i) => DeclId.new(i).unwrap(),
+            _ => record.trait_decl,
+        }
+        let run_decl = self.method_id(owner, key).ok_or(ElabErr.InvalidCall)!;
+        let raw_sig = self.callable(self.signature(run_decl)!).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while fc.pool.extra_word(raw_sig, 1usize) != 2u32;
+
+        let body_param = self.signature_term(raw_sig, 3usize)!;
+        let ret_term = self.signature_term(raw_sig, 0usize)!;
+        return error ElabErr.InvalidType while not (fc.pool.tag_of(ret_term)
+            matches .bound or .bound_large);
+        let (r_depth, r_slot, _) = fc.pool.bound_parts(ret_term);
+        return error ElabErr.InvalidType while r_depth != 0u32;
+        let body_param_tag = fc.pool.tag_of(body_param);
+        var c_slot: ?u32 = null;
+        if body_param_tag == RawTermTag.contextual_closure {
+            let ctx_term = TermId.from_raw(fc.pool.extra_word(body_param, 0usize).unwrap()).unwrap();
+            if fc.pool.tag_of(ctx_term) matches .bound or .bound_large {
+                let (c_depth, slot, _) = fc.pool.bound_parts(ctx_term);
+                return error ElabErr.InvalidType while c_depth != 0u32;
+                c_slot = slot;
+            }
+        } else if body_param_tag == RawTermTag.closure_qualified {
+            let count = fc.pool.extra_word(body_param, 1usize).unwrap().as(usize);
+            if count == 1usize {
+                let ctx_term = TermId.from_raw(fc.pool.extra_word(body_param, 2usize).unwrap()).unwrap();
+                if fc.pool.tag_of(ctx_term) matches .bound or .bound_large {
+                    let (c_depth, slot, _) = fc.pool.bound_parts(ctx_term);
+                    return error ElabErr.InvalidType while c_depth != 0u32;
+                    c_slot = slot;
+                }
+            }
+        }
+
+        var method_args = Vec<TypeRef>.new();
+        if c_slot is cs? do {
+            if r_slot == 0u32 and cs == 1u32 {
+                method_args.push(val_ty);
+                method_args.push(closure_ctx);
+            } else if cs == 0u32 and r_slot == 1u32 {
+                method_args.push(closure_ctx);
+                method_args.push(val_ty);
+            } else {
+                return error ElabErr.InvalidType;
+            }
+        } else {
+            return error ElabErr.InvalidType while r_slot != 0u32;
+            method_args.push(val_ty);
+        }
+
+        let pointer = self.handler_pointer(n, root.value.*, handler_type, subject, depth)!;
+        let member = self.protocol_member_many(n, call, "run_async", method_args.as_slice())!;
+        let actuals = [pointer, thunk];
+        let dispatched = self.protocol_apply(n, call, member, actuals.as_slice())!;
+        let setup = [root.binding.*];
+        let done = self.finish_steps(n, setup.as_slice(), dispatched)!;
+        done
+    }
+
     fn handler_application(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         return error ElabErr.InvalidCall while self.phase() != .runtime_phase;
         let provider = self.check(self.child(n, 1usize)!, null)!;
         let root = self.materialize(n, provider)!;
+        if self.async_runtime_application(n, root.ref, want)! is dispatched? do {
+            return dispatched;
+        }
         let protocol = self.runtime_export("StackPool")! {
             .InvalidCall => return self.error_application(n, root),
             err => return error err,
@@ -1546,4 +1778,73 @@ test handle_error_translates_error_rows_and_preserves_residual_errors {
         expr_tests.program(diverging.as_str(), code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert(expr_tests.contains(diverging_body.ref, RawOp.match_op));
     std.panic.assert(expr_tests.contains(diverging_body.ref, RawOp.error_convert));
+}
+
+test async_runtime_use_installs_ops_row_and_dispatches_run_async {
+    var code = 0u16;
+    let defs =
+        "effect yield_now(); "
+        "effect task_id() -> u32; "
+        "pub trait AsyncRuntime { "
+        "fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> R where R, c: Type.vars.Closure; } "
+        "struct LocalRt {} "
+        "impl AsyncRuntime for LocalRt { "
+        "fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> R where R, c: Type.vars.Closure { "
+        "body()# { yield_now() => (), task_id() => 7u32 } } } "
+        "struct GenRt where A { tag: A } "
+        "impl AsyncRuntime for GenRt<A> where A { "
+        "fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> R where R, c: Type.vars.Closure { "
+        "body()# { yield_now() => (), task_id() => 9u32 } } } "
+        "struct NotARuntime {} "
+        "effect other_eff() -> u32; ";
+
+    -- Non-capturing, capturing, and generic-impl async computations dispatch through `AsyncRuntime.run_async`.
+    let capturing =
+        std
+            .fmt
+            .format(
+                "{}fn run(rt: LocalRt, base: u32) -> u32 {{ "
+                "(do {{ yield_now()#; base + task_id()# }}).use(rt) }}",
+                defs,
+            );
+    let cap_body = expr_tests.program(capturing.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(cap_body.ref, RawOp.closure));
+    std.panic.assert(expr_tests.contains(cap_body.ref, RawOp.effect_computation));
+    std.panic.assert(expr_tests.contains(cap_body.ref, RawOp.call_trait_witness));
+
+    let generic_rt =
+        std
+            .fmt
+            .format(
+                "{}fn run(rt: GenRt<u8>, base: u32) -> u32 {{ "
+                "(do {{ yield_now()#; base + task_id()# }}).use(rt) }}",
+                defs,
+            );
+    let gen_body = expr_tests.program(generic_rt.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(gen_body.ref, RawOp.closure));
+    std.panic.assert(expr_tests.contains(gen_body.ref, RawOp.effect_computation));
+    std.panic.assert(expr_tests.contains(gen_body.ref, RawOp.call_trait_witness));
+
+    let non_capturing = std.fmt.format("{}fn run(rt: *LocalRt) -> u32 {{ (task_id()#).use(rt) }}", defs);
+    let plain_body =
+        expr_tests.program(non_capturing.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(plain_body.ref, RawOp.closure));
+    std.panic.assert(expr_tests.contains(plain_body.ref, RawOp.call_trait_witness));
+
+    -- Unhandled non-AsyncRuntimeOps effect inside `.use(rt)` still fails with E2243.
+    code = 0u16;
+    let unhandled = std.fmt.format("{}fn bad(rt: LocalRt) -> u32 {{ (other_eff()#).use(rt) }}", defs);
+    std.panic.assert(expr_tests.program(unhandled.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
+
+    -- Non-AsyncRuntime provider on a non-error expression still rejects with E2220.
+    code = 0u16;
+    let bad_provider = std.fmt.format("{}fn bad(h: NotARuntime) -> u32 {{ (42u32).use(h) }}", defs);
+    std
+        .panic
+        .assert(expr_tests.program(bad_provider.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2220.number);
 }

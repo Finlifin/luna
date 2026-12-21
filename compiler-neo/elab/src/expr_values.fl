@@ -334,7 +334,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         null
     }
 
-    fn projection(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+    fn projection(*self, n: HirNode, want: ?TypeRef, .allow_packed: bool = false) -> !ElabErr ExprId {
         let site = self.site.*;
         let id = self.child(n, 0usize)!;
         let name? = n.name else { return error ElabErr.InvalidExpression; }
@@ -347,7 +347,17 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return self.constructor(n, enum_ty, leaf, null, .target = target);
         }
 
-        let base = self.check_place(id)!;
+        let base = if allow_packed and self.kind(id) == .projection {
+            let place = self.place_site.*;
+            self.site.* = id;
+            self.place_site.* = id;
+            let base_res = self.projection(self.node(id), null, .allow_packed = true);
+            self.place_site.* = place;
+            self.site.* = site;
+            base_res!
+        } else {
+            self.check_place(id)!
+        }
 
         -- Inspect the receiver's shape without rebuilding its expression.
         -- The original base carries the verified dependency into the field.
@@ -370,7 +380,10 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 err => return error err,
             }
 
-            return error self.packed_address() while self.packed_field(object);
+            -- Allow an immediate dereference (`p.field.*` / `p.field.* = v`)
+            -- to form a transient unaligned field address; reject escaping
+            -- packed-field pointers (`let q = p.field;`).
+            return error self.packed_address() while self.packed_field(object) and not allow_packed;
             let op = if field.decl.is_some() { RawOp.ptr_field } else { RawOp.ptr_anon_field }
             return self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), self.pointer_to(field.t));
         }

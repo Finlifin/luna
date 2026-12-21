@@ -528,7 +528,21 @@ impl TraitQuery<fc> where quote fc: *Fcu {
             _ => return error ElabErr.TypeMismatch,
         }
 
-        let answer = select_trait_impl(self.pt.*, subject, iface, args, phase, u.overlay, u.inf, u.ptc);
+        var answer = select_trait_impl(self.pt.*, subject, iface, args, phase, u.overlay, u.inf, u.ptc);
+        if
+            (answer matches .no_matching_impl)
+                and args.is_empty()
+                and phase == .runtime_phase
+                and u.overlay.lookup(.resource(.linear)) == iface
+        {
+            if u.overlay.lookup(.resource(.once)) is once_id? do {
+                let entailed =
+                    select_trait_impl(self.pt.*, subject, once_id, args, phase, u.overlay, u.inf, u.ptc);
+                if not (entailed matches .no_matching_impl) {
+                    answer = entailed;
+                }
+            }
+        }
         answer match {
             .selected(record) => {
                 if self.construction.* is check? do {

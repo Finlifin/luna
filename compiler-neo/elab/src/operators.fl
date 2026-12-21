@@ -544,7 +544,16 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
 
             let site = self.site.*;
-            let value = if tag == .refer { self.check_place(a)! } else { self.check(a, null)! }
+            let value = if tag == .refer {
+                self.check_place(a)!
+            } else if self.place_site.* != site and self.kind(a) == .projection {
+                self.site.* = a;
+                let deref_target = self.projection(self.node(a), null, .allow_packed = true);
+                self.site.* = site;
+                deref_target!
+            } else {
+                self.check(a, null)!
+            }
             self.site.* = site;
 
             let source = self.value_type(value);
@@ -555,8 +564,21 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
             let child = self.pointee(source).ok_or(ElabErr.TypeMismatch)!;
             let observe = want == ty(TermId.ty_memory_view) and self.in_spec_context();
+            let deferred_open_type =
+                self.checking_inline.*
+                    and (fc.pool.tag_of(child.core)
+                        matches .comptime_call
+                        or .associated_type_call
+                        or .field_type
+                        or .variant_field_type)
+                    and not luna_pool.all_closed(fc.pool, [child.core].as_slice());
 
-            if self.place_site.* != site and not observe and self.needs_move(child) {
+            if
+                self.place_site.* != site
+                    and not observe
+                    and not deferred_open_type
+                    and self.needs_move(child)
+            {
                 let msg =
                     std
                         .fmt
@@ -692,7 +714,16 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return error self
             .pointer_at_comptime() while self.phase() == .comptime_phase and self.kind(id) == .deref;
         let address = if self.kind(id) == .deref {
-            self.check(self.child(place, 0usize)!, null)!
+            let target_ptr = self.child(place, 0usize)!;
+            if self.kind(target_ptr) == .projection {
+                let saved = self.site.*;
+                self.site.* = target_ptr;
+                let ptr_res = self.projection(self.node(target_ptr), null, .allow_packed = true);
+                self.site.* = saved;
+                ptr_res!
+            } else {
+                self.check(target_ptr, null)!
+            }
         } else {
             let item = self.check_place(id)!;
             let op = self.unit.*.body.body.op_of(item);
@@ -1274,4 +1305,67 @@ test compound_assignment_dispatches_through_binary_operator_protocols {
             expr_tests.program(mismatch_output, code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test packed_field_pointer_deref_allowed_while_escaping_pointer_rejected {
+    var code = 0u16;
+    let header =
+        "pub const byte = { __flurry_packed_mode: .byte } "
+        "^attrs.packed.byte struct FontSet { count: i32, capacity: i32 } ";
+
+    -- Immediate deref read and write on a packed field pointer succeed.
+    let ok = std.fmt.format("{}fn run(set: *FontSet) -> i32 {{ set.count.* = 7i32; set.count.* }}", header);
+    let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.ptr_field));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.read_ptr));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.write_ptr));
+
+    -- Escaping pointer to a packed field still fails with E2211.
+    code = 0u16;
+    let escape = std.fmt.format("{}fn bad(set: *FontSet) -> *i32 {{ set.count }}", header);
+    std.panic.assert(expr_tests.program(escape.as_str(), code.ref, .attrs_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2211.number);
+
+    -- Taking `.ref` on a dereferenced packed field still fails with E2211.
+    code = 0u16;
+    let ref_deref = std.fmt.format("{}fn bad(set: *FontSet) -> *i32 {{ set.count.*.ref }}", header);
+    std.panic.assert(expr_tests.program(ref_deref.as_str(), code.ref, .attrs_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2211.number);
+}
+
+test open_inline_comptime_field_type_deref_defers_copy_check_until_instantiation {
+    var code = 0u16;
+    let source =
+        "pub trait Copy {} "
+        "impl Copy for u32 {} "
+        "pure comptime fn FieldTy(S: Type) -> Type { S } "
+        "fn field_ptr(p: *S) -> *FieldTy(S) where S; "
+        "fn read_inline(p: *S, comptime flag: bool) where S { inline if flag { let _v = field_ptr(p).*; } }";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.inline_control));
+
+    -- Concrete non-Copy deref, non-inline open comptime deref, and unconstrained generic `*T.*` still reject with E2225.
+    code = 0u16;
+    let bad =
+        "pub trait Copy {} "
+        "struct NonCopy {} "
+        "fn read_bad(p: *NonCopy) { inline if true { let _v = p.*; } }";
+    std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
+
+    code = 0u16;
+    let bad_non_inline =
+        "pub trait Copy {} "
+        "pure comptime fn FieldTy(S: Type) -> Type { S } "
+        "fn field_ptr(p: *S) -> *FieldTy(S) where S; "
+        "fn read_non_inline(p: *S) where S { let _v = field_ptr(p).*; }";
+    std.panic.assert(expr_tests.program(bad_non_inline, code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
+
+    code = 0u16;
+    let bad_generic = "pub trait Copy {} fn read_gen(p: *T) where T { let _v = p.*; }";
+    std.panic.assert(expr_tests.program(bad_generic, code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
 }

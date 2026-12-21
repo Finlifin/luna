@@ -658,7 +658,32 @@ where
                     .refuted(_) => return error TrialErr.Rejected,
                 }
 
-                let result = self.choose(query, depth + 1u32);
+                var result = self.choose(query, depth + 1u32);
+                if
+                    (result.outcome matches .no_matching_impl)
+                        and arguments.is_empty()
+                        and required == .runtime_phase
+                        and self.world.*.lookup(.resource(.linear)) == id
+                {
+                    -- `Once :- Linear` (`builtin.protocols.resources`): any affine
+                    -- type implementing `Once` satisfies a `Linear` requirement.
+                    if self.world.*.lookup(.resource(.once)) is once_id? do {
+                        let entailed =
+                            self
+                                .choose(
+                                    Query {
+                                        subject: subject,
+                                        trait_decl: once_id,
+                                        args: arguments.as_slice(),
+                                        phase: required,
+                                    },
+                                    depth + 1u32,
+                                );
+                        if not (entailed.outcome matches .no_matching_impl) {
+                            result = entailed;
+                        }
+                    }
+                }
                 result.outcome match {
                     .selected(_) => {},
                     .budget_exceeded => return error TrialErr.Budget,
