@@ -6,7 +6,7 @@
     - 将结构化 `FlowGraph` 线性投影为无 `goto` 的 SPL 骨架树（`try_project_flow_to_spl*`）并计算静态频率 `static_freq_q8`；
     - 提供纯 Lisp S-expression 打印视图 `SplSkeletonDisplay`。
 -}
-use builtin.fmt.{ByteWriter, Display}
+use builtin.fmt.{ByteWriter, Debug, Display}
 use builtin.math.{bit_and, bit_or}
 use errors.SplErr;
 use graph.FlowGraph;
@@ -43,6 +43,12 @@ impl Copy for SplNodeKind {}
 
 impl Eq for SplNodeKind {
     fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
+}
+
+impl Debug for SplNodeKind {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
 }
 
 unsafe impl Send for SplNodeKind {}
@@ -84,6 +90,15 @@ impl Copy for SplNodeFlags {}
 
 impl Eq for SplNodeFlags {
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+impl Debug for SplNodeFlags {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("SplNodeFlags(")!;
+        let bits = self.*'bitvec.as(u8);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
 }
 
 unsafe impl Send for SplNodeFlags {}

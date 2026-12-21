@@ -258,12 +258,12 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
     if args.has("opt-level") {
         let level? = args.number("opt-level") else { return false; }
         return false while level > 3u64;
-        plan.opts.opt_level = level.as(u8);
+        plan.opts.opt_level.* = level.as(u8);
     }
 
     if args.has("optimization") or args.has("release") {
         let level = args.text("optimization", .fallback = "2");
-        plan.opts.opt_level = level match {
+        plan.opts.opt_level.* = level match {
             "0" => 0u8,
             "1" => 1u8,
             "2" or "s" or "z" => 2u8,
@@ -271,13 +271,13 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
             _ => return false,
         }
 
-        plan.opts.opt_size = if level == "s" { 1u8 } else { (level == "z").select(2u8, 0u8) }
-        plan.opts.build_mode = if plan.opts.opt_size.* > 0u8 { .release_small } else { .release_safe }
+        plan.opts.opt_size.* = if level == "s" { 1u8 } else { (level == "z").select(2u8, 0u8) }
+        plan.opts.build_mode.* = if plan.opts.opt_size.* > 0u8 { .release_small } else { .release_safe }
     }
 
     return false while args.has("lto") and args.text("lto") != "thin";
-    plan.opts.thin_lto = args.has("thin-lto") or args.has("lto");
-    plan.opts.debug = args.text("debug") match {
+    plan.opts.thin_lto.* = args.has("thin-lto") or args.has("lto");
+    plan.opts.debug.* = args.text("debug") match {
         "lines" => .lines,
         "full" => .full,
         "" => if args.has("debug-full") { .full } else { .none },
@@ -286,29 +286,29 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
 
     if args.value("backend") is b? do {
         let kind? = parse_backend(b) else { return false; }
-        plan.opts.backend = kind;
+        plan.opts.backend.* = kind;
     }
 
     if args.value("target-cpu") is cpu? do {
         let prof? = parse_target_cpu(cpu) else { return false; }
-        plan.opts.target_cpu = prof;
+        plan.opts.target_cpu.* = prof;
     }
 
     if args.value("hydrate-mode") is mode? do {
         let parsed? = parse_hydrate_mode(mode) else { return false; }
-        plan.opts.hydrate_mode = parsed;
+        plan.opts.hydrate_mode.* = parsed;
     }
 
     if args.has("hydrate-streaming") {
         if plan.opts.hydrate_mode.* matches .hotpatch or .parallel {
             return false;
         }
-        plan.opts.hydrate_mode = .streaming;
+        plan.opts.hydrate_mode.* = .streaming;
     }
 
     if args.value("hydrate-mem-budget") is budget? do {
         let bytes? = parse_byte_budget(budget) else { return false; }
-        plan.opts.hydrate_mem_budget = bytes;
+        plan.opts.hydrate_mem_budget.* = bytes;
     }
 
     true

@@ -14,6 +14,7 @@
     - `PatchPointEntry`:   16 bytes (`^attrs.packed.byte`, max-opt IPRA prologue shrink site)
 -}
 use atom.CguAtomKey;
+use builtin.fmt.{ByteWriter, Debug}
 use ids.HydrateGroupId;
 use luna_base.{Digest128, Digest256, DiskHandle, SymId}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -143,6 +144,15 @@ impl Copy for SectionKind {}
 
 impl Eq for SectionKind {
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+impl Debug for SectionKind {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("SectionKind(")!;
+        let bits = self.*'bitvec.as(u8);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
 }
 
 unsafe impl Send for SectionKind {}

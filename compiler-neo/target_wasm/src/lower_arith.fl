@@ -148,6 +148,8 @@ where
     {
         let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
         let lhs_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
+        let rhs_opt = graph.packet_val_in(pkt, 1usize);
+        let third_opt = graph.packet_val_in(pkt, 2usize);
         let raw_op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let bin_op? = FlowIntBinOp.from_code(raw_op) else { return error WasmErr.UnsupportedFlowOp; }
         let l_loc = self.try_ensure_val(body, lhs_v)!;
@@ -181,9 +183,7 @@ where
                 body.try_op(WasmOp.i64_clz)!;
             },
             .bit_andn => {
-                let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
-                    return error WasmErr.MalformedFlowGraph;
-                }
+                let rhs_v? = rhs_opt else { return error WasmErr.MalformedFlowGraph; }
                 let r_loc = self.try_ensure_val(body, rhs_v)!;
                 body.try_local_get(l_loc)!;
                 body.try_i64_const(-1i64)!;
@@ -193,12 +193,8 @@ where
             },
             .simd_prefix_xor => self.try_emit_prefix_xor(body, l_loc, dst)!,
             .cmov_select => {
-                let then_v? = graph.packet_val_in(pkt, 1usize) else {
-                    return error WasmErr.MalformedFlowGraph;
-                }
-                let else_v? = graph.packet_val_in(pkt, 2usize) else {
-                    return error WasmErr.MalformedFlowGraph;
-                }
+                let then_v? = rhs_opt else { return error WasmErr.MalformedFlowGraph; }
+                let else_v? = third_opt else { return error WasmErr.MalformedFlowGraph; }
                 body.try_local_get(self.try_ensure_val(body, then_v)!)!;
                 body.try_local_get(self.try_ensure_val(body, else_v)!)!;
                 body.try_local_get(l_loc)!;
@@ -207,36 +203,26 @@ where
                 body.try_op(WasmOp.select)!;
             },
             .bit_pdep => {
-                let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
-                    return error WasmErr.MalformedFlowGraph;
-                }
+                let rhs_v? = rhs_opt else { return error WasmErr.MalformedFlowGraph; }
                 let r_loc = self.try_ensure_val(body, rhs_v)!;
                 self.try_emit_bit_pdep(body, l_loc, r_loc)!;
             },
             .int_mulhi_u or .int_mulhi_s => {
-                let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
-                    return error WasmErr.MalformedFlowGraph;
-                }
+                let rhs_v? = rhs_opt else { return error WasmErr.MalformedFlowGraph; }
                 let r_loc = self.try_ensure_val(body, rhs_v)!;
                 self.try_emit_mulhi_64(body, l_loc, r_loc, bin_op == .int_mulhi_s)!;
             },
             .int_mulhi_u32 => {
-                let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
-                    return error WasmErr.MalformedFlowGraph;
-                }
+                let rhs_v? = rhs_opt else { return error WasmErr.MalformedFlowGraph; }
                 self.try_emit_mulhi_u32(body, l_loc, self.try_ensure_val(body, rhs_v)!)!;
             },
             .int_mulhi_s32 => {
-                let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
-                    return error WasmErr.MalformedFlowGraph;
-                }
+                let rhs_v? = rhs_opt else { return error WasmErr.MalformedFlowGraph; }
                 self.try_emit_mulhi_s32(body, l_loc, self.try_ensure_val(body, rhs_v)!)!;
             },
             _ => {
                 let wop? = map_simple_binop_to_wasm(bin_op) else { return error WasmErr.UnsupportedFlowOp; }
-                let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
-                    return error WasmErr.MalformedFlowGraph;
-                }
+                let rhs_v? = rhs_opt else { return error WasmErr.MalformedFlowGraph; }
                 body.try_local_get(l_loc)!;
                 body.try_local_get(self.try_ensure_val(body, rhs_v)!)!;
                 body.try_op(wop)!;

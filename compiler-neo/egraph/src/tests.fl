@@ -5084,6 +5084,50 @@ test multi_root_dag_extraction_prefers_shared_subexpr {
     std.panic.assert_eq(chosen_r2_row.sub_op.code(), AeSubOp.bit_xor.code());
 }
 
+fn try_populate_rehash_tx_batch(
+    eg: *SlottedEGraph,
+    u64_ty: TypeId,
+    base_c: AppliedId,
+) -> ![AllocErr, EGraphErr] bool {
+    for k in 1u64..96u64 {
+        let ck = eg.try_add_const(u64_ty, k)!;
+        let a =
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_add,
+                    u64_ty,
+                    base_c,
+                    ck,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                )!;
+        let b =
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_add,
+                    u64_ty,
+                    ck,
+                    base_c,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                )!;
+        return false while a.class_id.raw_u32() != b.class_id.raw_u32();
+    }
+    true
+}
+
 test o1_hashcons_scale_and_tx_rollback_exactness {
     let pool = SemanticPool.new();
     let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
@@ -5125,47 +5169,9 @@ test o1_hashcons_scale_and_tx_rollback_exactness {
     let base_c = ok_eg(eg.try_add_const(u64_ty, 999u64));
     let before_nodes = eg.node_count();
     let tx = eg.begin_tx();
-    for k in 1u64..96u64 {
-        let ck = ok_eg(eg.try_add_const(u64_ty, k));
-        let a =
-            ok_eg(
-                eg
-                    .try_add_node(
-                        .int_binary,
-                        .int_add,
-                        u64_ty,
-                        base_c,
-                        ck,
-                        null,
-                        0u64,
-                        0u32,
-                        .p5,
-                        false,
-                        false,
-                        Digest128.ZERO,
-                    ),
-            );
-        let b =
-            ok_eg(
-                eg
-                    .try_add_node(
-                        .int_binary,
-                        .int_add,
-                        u64_ty,
-                        ck,
-                        base_c,
-                        null,
-                        0u64,
-                        0u32,
-                        .p5,
-                        false,
-                        false,
-                        Digest128.ZERO,
-                    ),
-            );
-        std.panic.assert_eq(a.class_id.raw_u32(), b.class_id.raw_u32());
-    }
+    let batch_res = try_populate_rehash_tx_batch(eg.ref, u64_ty, base_c);
     tx.rollback(eg.ref);
+    std.panic.assert(ok_eg(batch_res));
     std.panic.assert_eq(eg.node_count(), before_nodes);
 
     -- rollback 后重新添加已回滚常量必须干净分配新类，绝不命中过期 hashcons 桶！

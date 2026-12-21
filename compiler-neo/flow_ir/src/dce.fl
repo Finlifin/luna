@@ -394,6 +394,11 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(report, graph.hot_view()),
+    requires separated(report, graph.cold_view()),
+    requires separated(report, graph.region_view()),
+    requires separated(report, graph.extra_view()),
+    requires separated(report, graph.env_view()),
 {
     var any_changed = false;
 

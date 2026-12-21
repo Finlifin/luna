@@ -5,6 +5,7 @@
 -}
 use bindings.Handle;
 use ir.{BasicBlock, Builder, LlvmErr, Value, require_integer}
+use std.ffi.c;
 use std.prelude.*;
 
 impl:instructions Builder {
@@ -59,7 +60,14 @@ impl:instructions Builder {
         let head = self.block.*.head(true);
         let raw = unsafe {
             let join = api.LLVMBuildPhi.get()(head.raw, api.LLVMTypeOf.get()(first.raw), "\0".ptr());
-            api.LLVMAddIncoming.get()(join, mut_values.as_ptr(), blocks.as_ptr(), values.len().as(u32));
+            api
+                .LLVMAddIncoming
+                .get()(
+                    join,
+                    c.ConstPtr<Handle>.from_flurry_ptr(mut_values.as_ptr()),
+                    c.ConstPtr<Handle>.from_flurry_ptr(blocks.as_ptr()),
+                    values.len().as(u32),
+                );
             join
         }
         Value { module: self.block.*.module, function: self.block.*.function, raw: raw }

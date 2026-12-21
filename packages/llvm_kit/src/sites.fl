@@ -2,6 +2,7 @@
 -- exposing their handles as usable SSA results.
 use bindings.Handle;
 use ir.{BasicBlock, Builder, Function, LlvmErr, LlvmType, Module, Value}
+use std.ffi.c;
 use std.prelude.*;
 
 pub struct CallSite {
@@ -18,7 +19,8 @@ impl AsCell for CallSite {
 impl CallSite {
     pub fn result(self) -> &self !LlvmErr Value {
         let api = self.instruction.module.context.*.api.*;
-        return error LlvmErr.Width while unsafe { api.LLVMGetTypeKind.get()(api.LLVMTypeOf.get()(self.instruction.raw)) } == 0i32;
+        let ty = unsafe { api.LLVMTypeOf.get()(self.instruction.raw) }
+        return error LlvmErr.Width while unsafe { api.LLVMGetTypeKind.get()(ty) } == 0i32;
         self.instruction
     }
 
@@ -80,20 +82,20 @@ impl:sites Builder {
         return error LlvmErr.Width while unsafe { api.LLVMTypeOf.get()(value.raw) != api.LLVMTypeOf.get()(phi.raw) }
         var v = value.raw;
         var b = block.raw;
-        unsafe { api.LLVMAddIncoming.get()(phi.raw, v.ref, b.ref, 1u32) }
+        unsafe { api.LLVMAddIncoming.get()(phi.raw, c.ConstPtr<Handle>.from_flurry_ptr(v.ref), c.ConstPtr<Handle>.from_flurry_ptr(b.ref), 1u32) }
     }
 }
 
 impl:module_ops Module {
     pub fn set_inline_asm(*self, assembly: str) {
-        unsafe { self.context.*.api.*.LLVMSetModuleInlineAsm2.get()(self.raw.*, assembly.ptr(), assembly.len()) }
+        unsafe { self.context.*.api.*.LLVMSetModuleInlineAsm2.get()(self.raw.*, c.ConstPtr<u8>.from_flurry_ptr(assembly.ptr()), assembly.len()) }
     }
 }
 
 impl:data Function {
     pub fn constant_bytes(self, bytes: Slice<u8>) -> &self Value {
         let ctx = self.module.context.*;
-        let raw = unsafe { ctx.api.*.LLVMConstStringInContext2.get()(ctx.raw.*, bytes.as_ptr(), bytes.len(), 1i32) }
+        let raw = unsafe { ctx.api.*.LLVMConstStringInContext2.get()(ctx.raw.*, c.ConstPtr<u8>.from_flurry_ptr(bytes.as_ptr()), bytes.len(), 1i32) }
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
@@ -108,7 +110,7 @@ impl:data Function {
             return error LlvmErr.Parameter while unsafe { api.LLVMIsConstant.get()(item.raw) == 0i32 or api.LLVMTypeOf.get()(item.raw) != ty.raw }
             data.push(item.raw);
         }
-        let raw = unsafe { api.LLVMConstArray2.get()(ty.raw, data.as_ptr(), data.len().as(u64)) }
+        let raw = unsafe { api.LLVMConstArray2.get()(ty.raw, c.ConstPtr<Handle>.from_flurry_ptr(data.as_ptr()), data.len().as(u64)) }
         Value { module: self.module, function: self.raw, raw: raw }
     }
 }

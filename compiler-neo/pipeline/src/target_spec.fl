@@ -4,11 +4,13 @@
     Phase-1 domain presets (`host.native`, `wasm.plugin`, `llvm.oracle`),
     and the mandatory first-hop `ComplianceGate`.
 -}
+use builtin.fmt.{ByteWriter, Debug}
 use errors.ComplianceErr;
 use ids.DomainId;
 use luna_base.{Blake3Hasher, Digest128, SymId, TargetSpec}
 use luna_iir.{IirUnit, RawIirOp}
 use luna_pool.SemanticPool;
+use std.hash.{Hash, Hasher}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -41,6 +43,21 @@ impl Copy for IsaFeatureMask {}
 
 impl Eq for IsaFeatureMask {
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u64) == other.*'bitvec.as(u64);
+}
+
+impl Hash for IsaFeatureMask {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u64(self.*'bitvec.as(u64));
+    }
+}
+
+impl Debug for IsaFeatureMask {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("IsaFeatureMask(")!;
+        let bits = self.*'bitvec.as(u64);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
 }
 
 unsafe impl Send for IsaFeatureMask {}
@@ -193,6 +210,15 @@ impl Copy for DomainCapabilities {}
 
 impl Eq for DomainCapabilities {
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
+}
+
+impl Debug for DomainCapabilities {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("DomainCapabilities(")!;
+        let bits = self.*'bitvec.as(u16);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
 }
 
 unsafe impl Send for DomainCapabilities {}

@@ -116,7 +116,7 @@ fn symbol(api: *Llvm, raw: Handle, linkage: Linkage, visibility: Visibility) -> 
 }
 
 fn section(api: *Llvm, raw: Handle, name: str) -> !LlvmErr void {
-    with_cstr(name, |p| unsafe { api.LLVMSetSection.get()(raw, p) })! {
+    with_cstr(name, |p| unsafe { api.LLVMSetSection.get()(raw, c.ConstPtr<u8>.from_flurry_ptr(p)) })! {
         _ => return error LlvmErr.InvalidName,
     }
 }

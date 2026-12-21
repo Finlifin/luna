@@ -417,6 +417,15 @@ impl Clone for PointerParamAttrs {
 
 impl Copy for PointerParamAttrs {}
 
+impl Debug for PointerParamAttrs {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("PointerParamAttrs(")!;
+        let bits = self.*'bitvec.as(u8);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
 ^attrs.packed.bit
 pub struct BehaviorAttributes {
     pub terminates: bool,
@@ -434,6 +443,15 @@ impl Clone for BehaviorAttributes {
 }
 
 impl Copy for BehaviorAttributes {}
+
+impl Debug for BehaviorAttributes {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("BehaviorAttributes(")!;
+        let bits = self.*'bitvec.as(u8);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
 
 impl BehaviorAttributes {
     pub const CONSERVATIVE: Self = Self {

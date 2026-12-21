@@ -217,9 +217,9 @@ impl:types Program {
                         return self.kind(repr.base);
                     }
                     if d.kind == .vector {
-                        let size = self.layout(t)!.size.as(u32);
                         let lane = self.child(t, 2usize)!;
                         let count = p.data_of(self.child(t, 3usize)!);
+                        let size = self.layout(t)!.size.as(u32);
                         return .vector(
                             VectorShape {
                                 width: size * 8u32 / count,

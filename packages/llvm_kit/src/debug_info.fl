@@ -4,7 +4,7 @@
 -}
 use bindings.Handle;
 use ir.{Builder, LlvmErr, Module, StackSlot}
-use std.ffi.with_cstr;
+use std.ffi.{c, with_cstr}
 use std.prelude.*;
 
 pub enum DebugDetail {
@@ -42,15 +42,25 @@ impl:debug Module {
         let flag = if optimized { 1i32 } else { 0i32 }
         let raw = unsafe { api.LLVMCreateDIBuilder.get()(self.raw.*) }
         let metadata = unsafe {
-            if api.LLVMGetModuleFlag.get()(self.raw.*, key.ptr(), key.len()).is_none() {
+            let key_ptr = c.ConstPtr<u8>.from_raw_unchecked(key.ptr().addr());
+            if api.LLVMGetModuleFlag.get()(self.raw.*, key_ptr, key.len()).is_none() {
                 let word = api.LLVMIntTypeInContext.get()(self.context.*.raw.*, 32u32);
                 let version = api.LLVMConstInt.get()(word, api.LLVMDebugMetadataVersion.get()().as(u64), 0i32);
-                api.LLVMAddModuleFlag.get()(self.raw.*, 1i32, key.ptr(), key.len(), api.LLVMValueAsMetadata.get()(version));
+                api.LLVMAddModuleFlag.get()(self.raw.*, 1i32, key_ptr, key.len(), api.LLVMValueAsMetadata.get()(version));
             }
-            let source = api.LLVMDIBuilderCreateFile.get()(raw, file.ptr(), file.len(), directory.ptr(), directory.len());
+            let source =
+                api
+                    .LLVMDIBuilderCreateFile
+                    .get()(
+                        raw,
+                        c.ConstPtr<u8>.from_flurry_ptr(file.ptr()),
+                        file.len(),
+                        c.ConstPtr<u8>.from_flurry_ptr(directory.ptr()),
+                        directory.len(),
+                    );
 
             -- Use DW_LANG_C for interoperability with existing debuggers.
-            let empty = "\0".ptr();
+            let empty = c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr());
             let _ =
                 api
                     .LLVMDIBuilderCreateCompileUnit
@@ -58,7 +68,7 @@ impl:debug Module {
                         raw,
                         1i32,
                         source,
-                        producer.ptr(),
+                        c.ConstPtr<u8>.from_raw_unchecked(producer.ptr().addr()),
                         producer.len(),
                         flag,
                         empty,
@@ -157,7 +167,17 @@ impl DebugInfo {
         let source = if file.is_empty() {
             self.file.*
         } else {
-            unsafe { api.LLVMDIBuilderCreateFile.get()(self.raw.*, file.ptr(), file.len(), directory.ptr(), directory.len()) }
+            unsafe {
+                api
+                    .LLVMDIBuilderCreateFile
+                    .get()(
+                        self.raw.*,
+                        c.ConstPtr<u8>.from_flurry_ptr(file.ptr()),
+                        file.len(),
+                        c.ConstPtr<u8>.from_flurry_ptr(directory.ptr()),
+                        directory.len(),
+                    )
+            }
         }
         self.attach(fun, first_line, source)
     }

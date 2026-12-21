@@ -466,6 +466,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(region_nodes, graph.hot_view()),
+    requires separated(region_nodes, graph.cold_view()),
+    requires separated(region_nodes, graph.extra_view()),
+    requires separated(region_nodes, graph.env_view()),
     outcomes
         modify(graph, region_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
@@ -653,6 +657,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
     outcomes
         modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
@@ -696,6 +704,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
     outcomes
         modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
@@ -758,6 +770,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
     outcomes
         modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
@@ -818,6 +834,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
     outcomes
         modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
@@ -879,6 +899,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
     outcomes
         modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)

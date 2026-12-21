@@ -1,6 +1,6 @@
 use bindings.{Handle, Llvm, MessagePtr}
 use ir.{LlvmErr, LlvmType, Module}
-use std.ffi.with_cstr;
+use std.ffi.{c, with_cstr}
 use std.prelude.*;
 
 struct PassOptions {
@@ -112,7 +112,10 @@ impl TargetMachine {
         module.verify()!;
         let api = self.api.*;
         let options = PassOptions { api: api, raw: unsafe { api.LLVMCreatePassBuilderOptions.get()() } }
-        let failure = with_cstr(pipeline, |p| unsafe { api.LLVMRunPasses.get()(module.raw.*, p, self.raw.*, options.raw) })! {
+        let failure = with_cstr(
+            pipeline,
+            |p| unsafe { api.LLVMRunPasses.get()(module.raw.*, c.ConstPtr<u8>.from_flurry_ptr(p), self.raw.*, options.raw) },
+        )! {
             _ => return error LlvmErr.InvalidName,
         }
         if failure is reason? do {

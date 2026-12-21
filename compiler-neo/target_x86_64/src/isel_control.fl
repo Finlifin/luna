@@ -1470,7 +1470,7 @@ where
             bb.params.clear();
             bb.params.try_push(dst)!;
             bb.succs.clear();
-            bb.preds = join_preds;
+            bb.preds.* = join_preds;
             bb.edge_args.clear();
             bb.has_terminator.* = false;
         } else {
@@ -1601,7 +1601,7 @@ where
                     bb.insts.clear();
                     bb.params.clear();
                     bb.succs.clear();
-                    bb.preds = cont_preds;
+                    bb.preds.* = cont_preds;
                     bb.edge_args.clear();
                     bb.has_terminator.* = false;
                 }
@@ -1902,9 +1902,9 @@ where
             }
             bb.cur_bb.* = join_bb;
             bb.insts.clear();
-            bb.params = join_params;
+            bb.params.* = join_params;
             bb.succs.clear();
-            bb.preds = join_preds;
+            bb.preds.* = join_preds;
             bb.edge_args.clear();
             bb.has_terminator.* = false;
         }
@@ -2493,7 +2493,7 @@ where
                 bb.params.clear();
                 bb.params.try_push(dst)!;
                 bb.succs.clear();
-                bb.preds = join_preds;
+                bb.preds.* = join_preds;
                 bb.edge_args.clear();
                 bb.has_terminator.* = false;
                 return;
@@ -2774,7 +2774,7 @@ where
                 bb.params.clear();
                 bb.params.try_push(dst)!;
                 bb.succs.clear();
-                bb.preds = join_preds;
+                bb.preds.* = join_preds;
                 bb.edge_args.clear();
                 bb.has_terminator.* = false;
                 return;
@@ -3408,9 +3408,9 @@ where
         }
         bb.cur_bb.* = join_bb;
         bb.insts.clear();
-        bb.params = join_params;
+        bb.params.* = join_params;
         bb.succs.clear();
-        bb.preds = join_preds;
+        bb.preds.* = join_preds;
         bb.edge_args.clear();
         bb.has_terminator.* = false;
     }
@@ -3620,9 +3620,9 @@ where
         }
         bb.cur_bb.* = exit_bb;
         bb.insts.clear();
-        bb.params = exit_params;
+        bb.params.* = exit_params;
         bb.succs.clear();
-        bb.preds = exit_preds;
+        bb.preds.* = exit_preds;
         bb.edge_args.clear();
         bb.has_terminator.* = false;
     }

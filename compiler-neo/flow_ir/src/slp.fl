@@ -1040,6 +1040,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
 {
     return base_val while byte_off == 0i64;
     if byte_off >= -2147483648i64 and byte_off <= 2147483647i64 {

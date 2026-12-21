@@ -1,5 +1,5 @@
 use bindings.{Handle, Llvm, MessagePtr}
-use std.ffi.with_cstr;
+use std.ffi.{c, with_cstr}
 use std.prelude.*;
 use text.Message;
 
@@ -118,7 +118,7 @@ impl Context {
         return error LlvmErr.InvalidName while name.is_empty();
 
         -- LLVM copies the temporary module name during construction.
-        let raw = with_cstr(name, |p| unsafe { self.api.*.LLVMModuleCreateWithNameInContext.get()(p, self.raw.*) })! {
+        let raw = with_cstr(name, |p| unsafe { self.api.*.LLVMModuleCreateWithNameInContext.get()(c.ConstPtr<u8>.from_flurry_ptr(p), self.raw.*) })! {
             _ => return error LlvmErr.InvalidName,
         }
         Module { raw: raw, context: self }
@@ -291,7 +291,7 @@ impl Module {
         let raw = symbol match {
             null => {
                 let label = if readonly { "constant\0" } else { "variable\0" }
-                unsafe { api.LLVMAddGlobal.get()(self.raw.*, ty, label.ptr()) }
+                unsafe { api.LLVMAddGlobal.get()(self.raw.*, ty, c.ConstPtr<u8>.from_raw_unchecked(label.ptr().addr())) }
             },
             name? => {
                 return error LlvmErr.InvalidName while name.is_empty();
@@ -303,7 +303,7 @@ impl Module {
                                 let duplicate: ?Handle = null;
                                 return duplicate;
                             }
-                            let result: ?Handle = api.LLVMAddGlobal.get()(self.raw.*, ty, p);
+                            let result: ?Handle = api.LLVMAddGlobal.get()(self.raw.*, ty, c.ConstPtr<u8>.from_flurry_ptr(p));
                             result
                         }
                     },
@@ -449,8 +449,9 @@ impl Function {
         let ctx = self.module.context.*;
         let api = ctx.api.*;
         let raw = unsafe {
-            let data = api.LLVMConstStringInContext2.get()(ctx.raw.*, text.ptr(), text.len(), 0i32);
-            let global = api.LLVMAddGlobal.get()(self.module.raw.*, api.LLVMTypeOf.get()(data), "bytes\0".ptr());
+            let data = api.LLVMConstStringInContext2.get()(ctx.raw.*, c.ConstPtr<u8>.from_flurry_ptr(text.ptr()), text.len(), 0i32);
+            let global =
+                api.LLVMAddGlobal.get()(self.module.raw.*, api.LLVMTypeOf.get()(data), c.ConstPtr<u8>.from_raw_unchecked("bytes\0".ptr().addr()));
             api.LLVMSetInitializer.get()(global, data);
             api.LLVMSetGlobalConstant.get()(global, 1i32);
             api.LLVMSetLinkage.get()(global, 9i32); -- LLVMPrivateLinkage
@@ -472,14 +473,25 @@ impl Function {
             return error LlvmErr.Parameter while constant == 0i32;
             values.push(field.raw);
         }
-        let raw = unsafe { api.LLVMConstStructInContext.get()(ctx.raw.*, values.as_ptr(), fields.len().as(u32), packed.as(i32)) }
+        let raw = unsafe {
+            api.LLVMConstStructInContext.get()(ctx.raw.*, c.ConstPtr<Handle>.from_flurry_ptr(values.as_ptr()), fields.len().as(u32), packed.as(i32))
+        }
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
     pub fn block(self) -> &self BasicBlock {
         -- A successor created before entry() must never become the entry block.
         let entry_block = self.entry();
-        let raw = unsafe { self.module.context.*.api.*.LLVMAppendBasicBlockInContext.get()(self.module.context.*.raw.*, self.raw, "\0".ptr()) }
+        let raw = unsafe {
+            self
+                .module
+                .context
+                .*
+                .api
+                .*
+                .LLVMAppendBasicBlockInContext
+                .get()(self.module.context.*.raw.*, self.raw, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
+        }
         BasicBlock { module: self.module, function: self.raw, result: self.ty, raw: raw }
     }
 
@@ -488,7 +500,15 @@ impl Function {
         let raw = unsafe {
             self.module.context.*.api.*.LLVMGetFirstBasicBlock.get()(self.raw) match {
                 existing? => existing,
-                null => self.module.context.*.api.*.LLVMAppendBasicBlockInContext.get()(self.module.context.*.raw.*, self.raw, "entry\0".ptr()),
+                null =>
+                    self
+                        .module
+                        .context
+                        .*
+                        .api
+                        .*
+                        .LLVMAppendBasicBlockInContext
+                        .get()(self.module.context.*.raw.*, self.raw, c.ConstPtr<u8>.from_raw_unchecked("entry\0".ptr().addr())),
             }
         }
         BasicBlock { module: self.module, function: self.raw, result: self.ty, raw: raw }
@@ -510,7 +530,8 @@ pub struct Builder {
 impl Drop for Builder {
     fn drop(*self) {
         -- Builder ownership is independent of the generated instructions.
-        unsafe { self.block.*.module.context.*.api.*.LLVMDisposeBuilder.get()(self.raw.*) }
+        let api = self.block.*.module.context.*.api.*;
+        unsafe { api.LLVMDisposeBuilder.get()(self.raw.*) }
     }
 }
 
@@ -537,7 +558,7 @@ impl BasicBlock {
             self.module.context.*.api.*.LLVMPositionBuilderAtEnd.get()(b, self.raw);
             b
         }
-        Builder { raw: raw, block: self }
+        Builder { raw: raw, block: BasicBlock { module: self.module, function: self.function, result: self.result, raw: self.raw } }
     }
 }
 
@@ -819,7 +840,9 @@ impl Builder {
         let head = self.block.*.head(true);
         let raw = unsafe {
             let phi = api.LLVMBuildPhi.get()(head.raw, api.LLVMTypeOf.get()(a.raw), "\0".ptr());
-            api.LLVMAddIncoming.get()(phi, values.as_mut_ptr(), blocks.as_mut_ptr(), 2u32);
+            api
+                .LLVMAddIncoming
+                .get()(phi, c.ConstPtr<Handle>.from_flurry_ptr(values.as_mut_ptr()), c.ConstPtr<Handle>.from_flurry_ptr(blocks.as_mut_ptr()), 2u32);
             phi
         }
         Value { module: a.module, function: a.function, raw: raw }
