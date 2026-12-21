@@ -1105,7 +1105,7 @@ fn select_empty_views(
 
             -- An impl argument and a positional quote can both occupy
             -- slot zero. Consult the matching substitution for each root.
-            continue while fact.place.depth != 0u32;
+            continue while not (fact.action matches .read or .write or .kill) or fact.place.depth != 0u32;
             let slot = fact.place.ordinal.as(usize);
             let global = fact.place.root match {
                 .impl_quote => {

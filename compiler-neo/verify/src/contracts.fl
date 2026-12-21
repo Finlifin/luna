@@ -1092,7 +1092,7 @@ fn contract_data(body: *BodyIr, pool: ?*SemanticPool) -> !VerifyErr Tuple<Vec<u3
             -- its spelling. The portable record keeps the full place.
             if
                 (f.place.root matches .param or .impl_quote or .env_param)
-                    and (f.action matches .read or .write or .kill)
+                    and (f.action matches .read or .write or .kill or .sub_view)
             {
                 for j in 0usize..body.expr_count() {
                     let id = ExprId.new(j.as(u32)).unwrap();

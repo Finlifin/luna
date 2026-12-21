@@ -970,10 +970,12 @@ impl Analysis {
             let source = paths.get(i).unwrap();
             var mapped = if left == p.depth { p.rebase(source, id)! } else { p.tail(left, source, id)! }
 
-            -- Cloning through a pointer whose provenance is an abstract trait
-            -- view (`source.projection`) produces a value whose borrowed view is
-            -- bounded by that same abstract view rather than widening to the
-            -- entire owning field.
+            -- A view projection proven bounded by its receiver's reachable
+            -- storage (via explicit `sub_view` contract, non-overridable
+            -- transparent `spec fn` body, or canonical `Clone` fallback)
+            -- applied to a pointer whose provenance is an abstract trait view
+            -- (`source.projection`) stays bounded by that same abstract view
+            -- rather than widening to the entire owning field.
             if
                 left == p.depth
                     and p.depth == 0u32
@@ -981,10 +983,18 @@ impl Analysis {
                     and mapped.projection.is_none()
             {
                 if p.projection is member? do {
-                    if self.output.resources.clone_trait.* is ct? do {
-                        if pipeline.trait_owns_member(self.fc.*, ct, member) {
-                            mapped.projection = source.projection;
-                        }
+                    if
+                        graphs
+                            .view_bounded_by_receiver(
+                                self.fc.*,
+                                member,
+                                self.output.resources.clone_trait.*,
+                                .callee_decl = site.callee,
+                                .receiver_root = p.root,
+                                .receiver_ordinal = p.ordinal,
+                            )
+                    {
+                        mapped.projection = source.projection;
                     }
                 }
             }

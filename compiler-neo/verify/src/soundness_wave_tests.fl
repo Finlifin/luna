@@ -4249,6 +4249,8 @@ fn wave21a_source(
     decl: DeclId,
     .is_spec: bool = false,
     .has_body: bool = true,
+    .lexical_parent: ?DeclId = null,
+    .trait_impl: ?DeclId = null,
 ) -> luna_fcu.DeclSource {
     var mods = luna_base.FnModifiers.NONE;
     mods.is_spec = is_spec;
@@ -4261,7 +4263,7 @@ fn wave21a_source(
         item_tag: luna_hir.HirItemTag.fn_def,
         name: SymId.new(0u32).unwrap(),
         module: luna_base.ModuleId.new(module).unwrap(),
-        lexical_parent: null,
+        lexical_parent: lexical_parent,
         visibility: luna_base.Visibility.private_vis,
         modifiers: mods,
         named_impl_or_derive: null,
@@ -4274,7 +4276,14 @@ fn wave21a_source(
         configs: ExtraSlice.EMPTY,
     }
     let file = unsafe { builtin.mem.zeroed(meta.structs.FieldType(luna_fcu.DeclSource, .file)) }
-    luna_fcu.DeclSource { pkg: pkg, byte_origin: 0u32, declaration: null, file: file, owner: owner }
+    luna_fcu.DeclSource {
+        pkg: pkg,
+        byte_origin: 0u32,
+        declaration: null,
+        file: file,
+        owner: owner,
+        trait_impl: trait_impl,
+    }
 }
 
 test wave21a_rc1_package_private_scope_and_scc_group {
@@ -5664,4 +5673,595 @@ test wave22b_regressions_clone_rebase_scalar_unwrap_fn_ref_and_drop_choices {
     std.panic.assert_eq(p_opt, p1.payload(1u32, 0u32, u_end).unwrap());
     std.panic.assert_eq(ch_opt.len(), 1usize);
     std.panic.assert_eq(ch_opt.get(0usize).unwrap(), p1.project(1u32, u_end).unwrap());
+}
+
+test wave23f_view_bounded_by_receiver_and_alias_domain_regions {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let pkg0 = luna_base.PackageId.new(0u16).unwrap();
+    let site = ExprId.new(1u32).unwrap();
+    let p0 = Place { root: .param, ordinal: 0u32 }
+    let p1 = Place { root: .param, ordinal: 1u32 }
+    let p0_deref = p0.pointee(site).unwrap();
+    var p0_deref_carried = p0_deref;
+    p0_deref_carried.carried = true;
+    var p0_carried = p0;
+    p0_carried.carried = true;
+    let p0_field_deref = p0.project(0u32, site).unwrap().pointee(site).unwrap();
+
+    -- === Part 1: General `view_bounded_by_receiver` (explicit `sub_view` + transparent spec + fail-closed) ===
+    let clone_trait = fc.decls.add(.exported = true);
+    let clone_view = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(clone_trait, [clone_view].as_slice()));
+
+    -- Positive A: overridable trait `spec fn` carrying explicit `sub_view(my_view(self), self.*'reach)`
+    -- succeeds WITHOUT `clone_trait` in `view_bounded_by_receiver`, `ResourceGraph.record`, and end-to-end rebase!
+    let my_trait = fc.decls.add(.exported = true);
+    let my_view = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(my_trait, [my_view].as_slice()));
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    my_view,
+                    wave21a_source(pkg0, 0u32, my_view, .is_spec = true, .lexical_parent = my_trait),
+                ),
+        );
+    var sv_words = Vec<u32>.new();
+    Fact { action: .sub_view, place: p0, target: p0_deref_carried }.encode(sv_words.ref);
+    let sv_views = [0u32, my_view.raw_u32(), my_trait.raw_u32()];
+    std
+        .panic
+        .assert(fc.decls.set_contract(my_view, sv_words.as_slice(), .effect_views = sv_views.as_slice()));
+    std.panic.assert(graphs.view_bounded_by_receiver(fc, my_view, null));
+
+    var p0_my_view = p0;
+    p0_my_view.projection = my_view;
+    var rg_my = ResourceGraph { explicit_return: true }
+    rg_my.obligations.push(Fact { action: .returned, place: p0_deref });
+    std.panic.assert(rg_my.record(Fact { action: .returned, place: p0_my_view }, site, .fc = fc).is_ok());
+
+    -- Positive B: explicit `sub_view` on `callee_decl` (exact formal matching) and on `ResourceGraph.obligations`.
+    let callee_trait = fc.decls.add(.exported = true);
+    let callee_view = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(callee_trait, [callee_view].as_slice()));
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    callee_view,
+                    wave21a_source(
+                        pkg0,
+                        0u32,
+                        callee_view,
+                        .is_spec = true,
+                        .lexical_parent = callee_trait,
+                    ),
+                ),
+        );
+    let callee_decl = fc.decls.add(.exported = true);
+    let cv_effect_views = [0u32, callee_view.raw_u32(), callee_trait.raw_u32()];
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_contract(callee_decl, sv_words.as_slice(), .effect_views = cv_effect_views.as_slice()),
+        );
+    std.panic.assert(not graphs.view_bounded_by_receiver(fc, callee_view, null));
+    std.panic.assert(graphs.view_bounded_by_receiver(fc, callee_view, null, .callee_decl = callee_decl));
+
+    -- Adversarial formal-identity check: `callee_decl`'s `sub_view` on `param 0` MUST NOT apply to
+    -- `param 1` or `env_param 0`, whereas a `callee_decl_p1` with `sub_view` on `param 1` DOES match `param 1`
+    -- (and mismatched `sub_view(param 1, param 0.*)` stays rejected)!
+    std
+        .panic
+        .assert(
+            not graphs
+                .view_bounded_by_receiver(
+                    fc,
+                    callee_view,
+                    null,
+                    .callee_decl = callee_decl,
+                    .receiver_root = .param,
+                    .receiver_ordinal = 1u32,
+                ),
+        );
+    std
+        .panic
+        .assert(
+            not graphs
+                .view_bounded_by_receiver(
+                    fc,
+                    callee_view,
+                    null,
+                    .callee_decl = callee_decl,
+                    .receiver_root = .env_param,
+                    .receiver_ordinal = 0u32,
+                ),
+        );
+    let p1_deref = p1.pointee(site).unwrap();
+    var p1_deref_carried = p1_deref;
+    p1_deref_carried.carried = true;
+    let callee_decl_p1 = fc.decls.add(.exported = true);
+    var sv_p1_words = Vec<u32>.new();
+    Fact { action: .sub_view, place: p1, target: p1_deref_carried }.encode(sv_p1_words.ref);
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_contract(
+                    callee_decl_p1,
+                    sv_p1_words.as_slice(),
+                    .effect_views = cv_effect_views.as_slice(),
+                ),
+        );
+    std
+        .panic
+        .assert(
+            graphs
+                .view_bounded_by_receiver(
+                    fc,
+                    callee_view,
+                    null,
+                    .callee_decl = callee_decl_p1,
+                    .receiver_root = .param,
+                    .receiver_ordinal = 1u32,
+                ),
+        );
+    std
+        .panic
+        .assert(not graphs.view_bounded_by_receiver(fc, callee_view, null, .callee_decl = callee_decl_p1));
+    let callee_decl_mismatch = fc.decls.add(.exported = true);
+    var sv_mis_words = Vec<u32>.new();
+    Fact { action: .sub_view, place: p1, target: p0_deref_carried }.encode(sv_mis_words.ref);
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_contract(
+                    callee_decl_mismatch,
+                    sv_mis_words.as_slice(),
+                    .effect_views = cv_effect_views.as_slice(),
+                ),
+        );
+    std
+        .panic
+        .assert(
+            not graphs
+                .view_bounded_by_receiver(
+                    fc,
+                    callee_view,
+                    null,
+                    .callee_decl = callee_decl_mismatch,
+                    .receiver_root = .param,
+                    .receiver_ordinal = 1u32,
+                ),
+        );
+
+    var p0_callee_view = p0;
+    p0_callee_view.projection = callee_view;
+    var rg_ob = ResourceGraph { explicit_return: true }
+    rg_ob.obligations.push(Fact { action: .returned, place: p0_deref });
+    rg_ob.obligations.push(Fact { action: .sub_view, place: p0_callee_view, target: p0_deref_carried });
+    std
+        .panic
+        .assert(rg_ob.record(Fact { action: .returned, place: p0_callee_view }, site, .fc = fc).is_ok());
+
+    -- Positive C: non-overridable transparent `spec fn`s (free empty, inherent `self.*'reach`, impl `self.*`).
+    let free_empty = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(fc.decls.set_source(free_empty, wave21a_source(pkg0, 0u32, free_empty, .is_spec = true)));
+    std.panic.assert(fc.decls.set_contract(free_empty, Slice<u32>.empty(), .proved_empty = true));
+    std.panic.assert(graphs.view_bounded_by_receiver(fc, free_empty, null));
+
+    let inh_deref = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    inh_deref,
+                    wave21a_source(pkg0, 0u32, inh_deref, .is_spec = true, .lexical_parent = my_trait),
+                    .inherent_member = true,
+                ),
+        );
+    var ret_deref_words = Vec<u32>.new();
+    Fact { action: .returned, place: p0_deref_carried }.encode(ret_deref_words.ref);
+    std.panic.assert(fc.decls.set_contract(inh_deref, ret_deref_words.as_slice()));
+    std.panic.assert(graphs.view_bounded_by_receiver(fc, inh_deref, null));
+
+    let concrete_impl = fc.decls.add(.exported = true);
+    let impl_deref = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    impl_deref,
+                    wave21a_source(
+                        pkg0,
+                        0u32,
+                        impl_deref,
+                        .is_spec = true,
+                        .lexical_parent = my_trait,
+                        .trait_impl = concrete_impl,
+                    ),
+                ),
+        );
+    var ret_plain_deref_words = Vec<u32>.new();
+    Fact { action: .returned, place: p0_deref }.encode(ret_plain_deref_words.ref);
+    std.panic.assert(fc.decls.set_contract(impl_deref, ret_plain_deref_words.as_slice()));
+    std.panic.assert(graphs.view_bounded_by_receiver(fc, impl_deref, null));
+
+    -- Adversarial Negative A: overridable trait `spec fn` with default `empty_view()` MUST stay fail-closed!
+    let other_trait = fc.decls.add(.exported = true);
+    let default_empty = fc.decls.add(.exported = true);
+    let default_deref = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(other_trait, [default_empty, default_deref].as_slice()));
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    default_empty,
+                    wave21a_source(
+                        pkg0,
+                        0u32,
+                        default_empty,
+                        .is_spec = true,
+                        .lexical_parent = other_trait,
+                    ),
+                ),
+        );
+    std.panic.assert(fc.decls.set_contract(default_empty, Slice<u32>.empty(), .proved_empty = true));
+    std.panic.assert(not graphs.view_bounded_by_receiver(fc, default_empty, clone_trait));
+
+    var p0_default_empty = p0;
+    p0_default_empty.projection = default_empty;
+    std
+        .panic
+        .assert(
+            rg_ob.record(Fact { action: .returned, place: p0_default_empty }, site, .fc = fc)
+                matches error VerifyErr.UndeclaredReachability(_),
+        );
+
+    -- Adversarial Negative B: overridable trait `spec fn` with default `self.*'reach` body MUST stay fail-closed!
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    default_deref,
+                    wave21a_source(
+                        pkg0,
+                        0u32,
+                        default_deref,
+                        .is_spec = true,
+                        .lexical_parent = other_trait,
+                    ),
+                ),
+        );
+    std.panic.assert(fc.decls.set_contract(default_deref, ret_deref_words.as_slice()));
+    std.panic.assert(not graphs.view_bounded_by_receiver(fc, default_deref, clone_trait));
+
+    -- Adversarial Negative C: `self'reach` (depth 0, carried) MUST NOT discharge against `self.*` (depth 1,
+    -- indirect 1) — otherwise `fn launder(x: **u32) -> &x.* **u32` could return a dangling stack pointer!
+    let bad_carried = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    bad_carried,
+                    wave21a_source(
+                        pkg0,
+                        0u32,
+                        bad_carried,
+                        .is_spec = true,
+                        .lexical_parent = my_trait,
+                        .trait_impl = concrete_impl,
+                    ),
+                ),
+        );
+    var bad_carried_words = Vec<u32>.new();
+    Fact { action: .returned, place: p0_carried }.encode(bad_carried_words.ref);
+    std.panic.assert(fc.decls.set_contract(bad_carried, bad_carried_words.as_slice()));
+    std.panic.assert(not graphs.view_bounded_by_receiver(fc, bad_carried, null));
+
+    var p0_bad_carried = p0;
+    p0_bad_carried.projection = bad_carried;
+    var rg_carried = ResourceGraph { explicit_return: true }
+    rg_carried.obligations.push(Fact { action: .returned, place: p0_deref });
+    rg_carried.obligations.push(Fact { action: .sub_view, place: p0_bad_carried, target: p0_carried });
+    std
+        .panic
+        .assert(
+            rg_carried.record(Fact { action: .returned, place: p0_bad_carried }, site, .fc = fc)
+                matches error VerifyErr.UndeclaredReachability(_),
+        );
+
+    -- Adversarial Negative D: non-overridable `spec fn` returning bare `self` (not carried),
+    -- field indirection `self.0.*`, wrong param `p1.*`, or bare `sub_view(v(self), self)` MUST fail closed!
+    let bad_bare = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_source(bad_bare, wave21a_source(pkg0, 0u32, bad_bare, .is_spec = true)));
+    var bad_bare_words = Vec<u32>.new();
+    Fact { action: .returned, place: p0 }.encode(bad_bare_words.ref);
+    std.panic.assert(fc.decls.set_contract(bad_bare, bad_bare_words.as_slice()));
+    std.panic.assert(not graphs.view_bounded_by_receiver(fc, bad_bare, null));
+
+    let bad_field = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(fc.decls.set_source(bad_field, wave21a_source(pkg0, 0u32, bad_field, .is_spec = true)));
+    var bad_field_words = Vec<u32>.new();
+    Fact { action: .returned, place: p0_field_deref }.encode(bad_field_words.ref);
+    std.panic.assert(fc.decls.set_contract(bad_field, bad_field_words.as_slice()));
+    std.panic.assert(not graphs.view_bounded_by_receiver(fc, bad_field, null));
+
+    let bad_p1 = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_source(bad_p1, wave21a_source(pkg0, 0u32, bad_p1, .is_spec = true)));
+    var bad_p1_words = Vec<u32>.new();
+    Fact { action: .returned, place: p1.pointee(site).unwrap() }.encode(bad_p1_words.ref);
+    std.panic.assert(fc.decls.set_contract(bad_p1, bad_p1_words.as_slice()));
+    std.panic.assert(not graphs.view_bounded_by_receiver(fc, bad_p1, null));
+
+    let bad_sv = fc.decls.add(.exported = true);
+    var bad_sv_words = Vec<u32>.new();
+    Fact { action: .sub_view, place: p0, target: p0 }.encode(bad_sv_words.ref);
+    let bad_sv_views = [0u32, bad_sv.raw_u32(), other_trait.raw_u32()];
+    std
+        .panic
+        .assert(
+            fc.decls.set_contract(bad_sv, bad_sv_words.as_slice(), .effect_views = bad_sv_views.as_slice()),
+        );
+    std.panic.assert(not graphs.view_bounded_by_receiver(fc, bad_sv, null));
+
+    -- End-to-end rebase without `clone_trait`: `my_view` (explicit `sub_view`) passes while
+    -- `default_empty` (overridable default `empty_view()`) is rejected!
+    let open_i = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let open_inner = pool.try_bound(0u32, 1u32, 0u32).unwrap();
+    let ptr_i = pool.alloc_term(RawTermTag.pointer, open_i.raw_u32());
+    let ptr_inner = pool.alloc_term(RawTermTag.pointer, open_inner.raw_u32());
+    let iter_trait = fc.decls.add(.exported = true);
+    let item_view_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(iter_trait, [item_view_decl].as_slice()));
+    let recv_val = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let recv_f0 = pool.intern(RawTermTag.runtime_field, 0u32, [recv_val.raw_u32(), 0u32].as_slice());
+    let iv_p0 =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    item_view_decl.raw_u32(),
+                    TermId.ty_memory_view.raw_u32(),
+                    1u32,
+                    1u32,
+                    open_i.raw_u32(),
+                    recv_val.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    let iv_self_f0 =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    item_view_decl.raw_u32(),
+                    TermId.ty_memory_view.raw_u32(),
+                    1u32,
+                    1u32,
+                    open_i.raw_u32(),
+                    recv_f0.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    let mv_p0 =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    my_view.raw_u32(),
+                    TermId.ty_memory_view.raw_u32(),
+                    1u32,
+                    1u32,
+                    open_inner.raw_u32(),
+                    recv_val.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    let de_p0 =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    default_empty.raw_u32(),
+                    TermId.ty_memory_view.raw_u32(),
+                    1u32,
+                    1u32,
+                    open_inner.raw_u32(),
+                    recv_val.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    var read_p0_words = Vec<u32>.new();
+    Fact { action: .read, place: p0 }.encode(read_p0_words.ref);
+    let iter_next_ret =
+        pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [ptr_inner.raw_u32(), TermId.ty_reachability.raw_u32(), iv_p0.raw_u32()].as_slice(),
+            );
+    let iter_next_decl = fc.decls.add(.exported = true);
+    set_fn_sig(fc, iter_next_decl, [ptr_i].as_slice(), iter_next_ret);
+    std.panic.assert(fc.decls.set_contract(iter_next_decl, read_p0_words.as_slice()));
+    let iter_next_sig = ty(fc.signature(iter_next_decl).unwrap().unwrap().term());
+
+    let dup_ok_ret =
+        pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [open_inner.raw_u32(), TermId.ty_reachability.raw_u32(), mv_p0.raw_u32()].as_slice(),
+            );
+    let dup_ok_decl = fc.decls.add(.exported = true);
+    set_fn_sig(fc, dup_ok_decl, [ptr_inner].as_slice(), dup_ok_ret);
+    std.panic.assert(fc.decls.set_contract(dup_ok_decl, read_p0_words.as_slice()));
+    let dup_ok_sig = ty(fc.signature(dup_ok_decl).unwrap().unwrap().term());
+
+    let dup_bad_ret =
+        pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [open_inner.raw_u32(), TermId.ty_reachability.raw_u32(), de_p0.raw_u32()].as_slice(),
+            );
+    let dup_bad_decl = fc.decls.add(.exported = true);
+    set_fn_sig(fc, dup_bad_decl, [ptr_inner].as_slice(), dup_bad_ret);
+    std.panic.assert(fc.decls.set_contract(dup_bad_decl, read_p0_words.as_slice()));
+    let dup_bad_sig = ty(fc.signature(dup_bad_decl).unwrap().unwrap().term());
+
+    let wrap_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(wrap_decl, [open_i].as_slice()));
+    let wrap_t = pool.application(RawTermTag.nominal, wrap_decl, [open_i, open_inner].as_slice());
+    let ptr_wrap = pool.alloc_term(RawTermTag.pointer, wrap_t.raw_u32());
+    let ret_ok =
+        pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [open_inner.raw_u32(), TermId.ty_reachability.raw_u32(), iv_self_f0.raw_u32()].as_slice(),
+            );
+    let cases = [(dup_ok_decl, dup_ok_sig, true), (dup_bad_decl, dup_bad_sig, false)];
+    for ci in 0usize..cases.len() {
+        let (step_decl, step_sig, want_ok) = cases[ci].*;
+        let f_decl = fc.decls.add(.exported = true);
+        set_fn_sig(fc, f_decl, [ptr_wrap].as_slice(), ret_ok);
+        var b = BodyIrBuilder.new(f_decl);
+        let l_self = b.push_local(param_meta(ty(ptr_wrap))).unwrap();
+        let r_self = b.local_read(l_self).unwrap();
+        let z0 = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
+        let f_iter = b.push_expr(RawOp.field_ptr, pack2(r_self.raw_u32(), z0.raw_u32()), ty(ptr_i));
+        let fn_next = b.push_expr(RawOp.function, iter_next_decl.raw_u32().as(u64), iter_next_sig);
+        let c_next = b.call(fn_next, [f_iter].as_slice(), ty(ptr_inner)).unwrap();
+        let fn_step = b.push_expr(RawOp.function, step_decl.raw_u32().as(u64), step_sig);
+        let c_step = b.call(fn_step, [c_next].as_slice(), ty(open_inner)).unwrap();
+        let body = b.finish(c_step).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let sig = signatures.Signature.read(fc, f_decl).unwrap();
+        let orc = oracle.Oracle {}
+        let res =
+            memory_effects
+                .analyze(
+                    fc,
+                    body.ref,
+                    cfg.ref,
+                    orc.ref,
+                    Slice<CleanupSite>.empty(),
+                    Slice<u32>.empty(),
+                    sig.ref,
+                    .clone_trait = null,
+                );
+        if want_ok {
+            std.panic.assert(res.is_ok());
+        } else {
+            std.panic.assert(res matches error VerifyErr.UndeclaredReachability(_));
+        }
+    }
+
+    -- === Part 2: `alias_domain.StorageRegion` variants, symmetric `opaque_buffer` fail-closed, `peel_type` ===
+    let alloc_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(alloc_decl, Slice<TermId>.empty()));
+    let alloc_ty = pool.alloc_term(RawTermTag.nominal_nullary, alloc_decl.raw_u32());
+    let global_alloc = pool.alloc_term(RawTermTag.runtime_global, alloc_decl.raw_u32());
+
+    let vec_decl = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_fields(
+                    vec_decl,
+                    [TermId.ty_usize, TermId.ty_usize, TermId.ty_usize].as_slice(),
+                    .has_quote_params = true,
+                ),
+        );
+    let vec_u32 =
+        pool.application(RawTermTag.nominal, vec_decl, [TermId.ty_u32, alloc_ty, global_alloc].as_slice());
+
+    let raw_bytes_decl = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_fields(
+                    raw_bytes_decl,
+                    [TermId.ty_usize, TermId.ty_usize].as_slice(),
+                    .has_quote_params = true,
+                ),
+        );
+    let raw_bytes_ty =
+        pool.application(RawTermTag.nominal, raw_bytes_decl, [alloc_ty, global_alloc].as_slice());
+
+    let fn_alias = fc.decls.add();
+    var ba = BodyIrBuilder.new(fn_alias);
+    let _ = ba.push_local(param_meta(ptr_of(fc, vec_u32))).unwrap();
+    let l_raw = ba.push_local(param_meta(ptr_of(fc, raw_bytes_ty))).unwrap();
+    let _ = ba.push_local(param_meta(ptr_of(fc, TermId.ty_u32))).unwrap();
+    let ra_end = ba.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
+    let body_a = ba.finish(ra_end).unwrap();
+
+    let kill_vec = p0.project(0u32, site).unwrap().pointee(site).unwrap();
+    let view_raw = p1.project(0u32, site).unwrap().pointee(site).unwrap();
+    let p2 = Place { root: .param, ordinal: 2u32 }
+
+    var r_vec = alias_domain.PlaceStorage {}
+    std.panic.assert(alias_domain.resolve_place_storage(fc, body_a.ref, kill_vec, r_vec.ref));
+    r_vec.region match {
+        .typed_buffer { owner } => {
+            std.panic.assert_eq(r_vec.elems.len(), 1usize);
+            std.panic.assert_eq(r_vec.elems.get(0usize).unwrap(), TermId.ty_u32);
+            std.panic.assert_eq(owner, vec_u32);
+        },
+        _ => std.panic.panic("wave23f: expected typed_buffer for Vec<u32>.raw_addr.*"),
+    }
+    var r_raw = alias_domain.PlaceStorage {}
+    std.panic.assert(alias_domain.resolve_place_storage(fc, body_a.ref, view_raw, r_raw.ref));
+    std.panic.assert(r_raw.region == .opaque_buffer);
+    var r_slot = alias_domain.PlaceStorage {}
+    std.panic.assert(alias_domain.resolve_place_storage(fc, body_a.ref, p2, r_slot.ref));
+    r_slot.region match {
+        .direct_slot { ty: slot_ty, owner_ty: _ } => std.panic.assert_eq(slot_ty, TermId.ty_u32),
+        _ => std.panic.panic("wave23f: expected direct_slot for *u32"),
+    }
+
+    -- Symmetric fail-closed: killing `Vec<u32>` buffer against an `opaque_buffer` view MUST alias (`true`)!
+    let link_raw = graphs.Link { slot: .local(l_raw), place: view_raw, structural: false }
+    std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body_a.ref, kill_vec, link_raw));
+
+    -- `peel_type` preserves `.optional` by default and unwraps `.optional` when requested.
+    let opt_u32 = pool.alloc_term(RawTermTag.optional, TermId.ty_u32.raw_u32());
+    let lift_opt_u32 = pool.alloc_term(RawTermTag.lift_op, opt_u32.raw_u32());
+    std.panic.assert_eq(alias_domain.peel_type(pool, lift_opt_u32), opt_u32);
+    std.panic.assert_eq(alias_domain.peel_type(pool, lift_opt_u32, .unwrap_optional = true), TermId.ty_u32);
 }
