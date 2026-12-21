@@ -13,7 +13,36 @@ use project.{Project, link_owners, lower_inputs, read_project, resolve_inputs}
 use requests.{DriverCommand, DriverErr, DriverResponse, SemanticRequest, SessionOptions}
 use revisions.Revision;
 use source_map.SourceMap;
+use std.path.join_paths;
 use std.prelude.*;
+
+fn non_empty_env_var(key: str) -> ?String {
+    std.env.env_var(key) match {
+        val! => if val.is_empty() { null } else { val },
+        error _ => null,
+    }
+}
+
+pub fn default_flimg_cache_dir() -> String {
+    if non_empty_env_var("LUNA_CACHE_DIR") is dir? do {
+        return dir;
+    }
+    if non_empty_env_var("XDG_CACHE_HOME") is xdg? do {
+        return join_paths(xdg.as_str(), "luna/flimg").into_string();
+    }
+    if non_empty_env_var("HOME") is home? do {
+        return join_paths(home.as_str(), ".cache/luna/flimg").into_string();
+    }
+    String.from_str("/tmp/luna-flimg-cache")
+}
+
+pub fn effective_cache_dir(req: SemanticRequest, opts: SessionOptions) -> ?String {
+    return null while opts.no_cache;
+    if not req.cache_dir.is_empty() {
+        return String.from_str(req.cache_dir);
+    }
+    default_flimg_cache_dir()
+}
 
 fn module_paths(fc: *Fcu) -> !DriverErr Vec<SymId> where quote scope: *luna_resolve.ResolvedPackageSet {
     var paths = Vec<SymId>.new();
@@ -700,4 +729,25 @@ test evaluate_constant_expression {
             .unwrap();
     std.panic.assert_eq(value.exit_code, 0i32);
     std.panic.assert_eq(value.payload.as_str(), "42\n");
+}
+
+test default_and_effective_flimg_cache_dir_resolution {
+    let def = default_flimg_cache_dir();
+    std.panic.assert(not def.is_empty());
+
+    let opts = SessionOptions.default_options();
+    let explicit = effective_cache_dir(SemanticRequest { path: "", cache_dir: "/tmp/custom-cache" }, opts);
+    std.panic.assert_eq(explicit.unwrap().as_str(), "/tmp/custom-cache");
+
+    let fallback = effective_cache_dir(SemanticRequest { path: "" }, opts);
+    std.panic.assert_eq(fallback.unwrap().as_str(), def.as_str());
+
+    var disabled = SessionOptions.default_options();
+    disabled.no_cache = true;
+    std
+        .panic
+        .assert(
+            effective_cache_dir(SemanticRequest { path: "", cache_dir: "/tmp/custom-cache" }, disabled)
+                .is_none(),
+        );
 }

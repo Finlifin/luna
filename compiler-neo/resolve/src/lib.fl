@@ -39,6 +39,13 @@ pub use scopes.{
     BindingTarget,
     ExportEntry,
     ExportSlotKey,
+    FLRES_FORMAT_VERSION,
+    FlresAllocationMeta,
+    FlresBundle,
+    FlresDeferredSource,
+    FlresErr,
+    FlresMeta,
+    FlresProtocolEntry,
     ImportKind,
     ModuleMeta,
     ModuleTree,
@@ -48,6 +55,10 @@ pub use scopes.{
     ResolveErr,
     ResolvedPackageSet,
     ScopeId,
+    decode_flres,
+    encode_flres,
+    read_flres_file,
+    write_flres_file,
 }
 
 pub use sources.PackageSources;

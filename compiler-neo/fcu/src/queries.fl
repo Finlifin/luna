@@ -3,17 +3,52 @@
     upstream sections. Callers retain the lane on every ImplEntry so
     that substitution and constraint offsets cannot change domains.
 -}
-use decl_table.DeclMeta;
+use decl_table.{BodyRead, DeclMeta}
 use fcu.Fcu;
 use flimg.FlimgErr;
+use flimg_body.MappedBody;
 use flimg_reader.MappedFlimg;
+use flimg_terms.decode_term;
 use impl_index.{Head, ImplEntry, ImplRequirement, NAMED}
-use luna_base.{DeclId, ExtraSlice}
-use luna_pool.TermId;
-use luna_pool.TypeLayout;
+use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_body_ir.{BodyIr, BodyWordSource}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeLayout}
 use std.mem.Allocator;
 use std.prelude.*;
 use verify_summary.FnVerificationSummary;
+
+struct MappedBodySource where A :- Allocator, quote alloc: lift *A {
+    mapped: MappedBody,
+    pool: *SemanticPool<.A = A, .allocator = alloc>,
+    pos: usize = 0usize,
+}
+
+impl BodyWordSource for MappedBodySource<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    assoc Err: Type = FlimgErr;
+
+    fn get(*self) -> !FlimgErr u32 {
+        let idx = self.pos.*;
+        let word = self.mapped.*.word(idx)!;
+        self.pos.* = idx + 1usize;
+        word
+    }
+
+    fn resolve_term(*self, raw: u32) -> !FlimgErr TermId {
+        decode_term(self.pool.*, self.mapped.*.lane, raw)
+    }
+
+    fn resolve_env(*self, raw: u32) -> !FlimgErr RuntimeEnvId {
+        self.mapped.*.bind_env(raw, self.pool.*)
+    }
+
+    fn resolve_decl(*self, raw: u32) -> !FlimgErr DeclId {
+        self.pool.*.mapped_decl(self.mapped.*.lane, raw).ok_or(FlimgErr.InvalidHandle)
+    }
+
+    fn resolve_symbol(*self, raw: u32) -> !FlimgErr SymId {
+        self.pool.*.mapped_symbol(self.mapped.*.lane, raw).ok_or(FlimgErr.InvalidHandle)
+    }
+}
 
 impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn image(*self, lane: u8) -> &self ?*MappedFlimg {
@@ -150,4 +185,238 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         }
         self.decls.associated(id, index).ok_or(FlimgErr.InvalidHandle)
     }
+
+    fn cached_body(*self, id: DeclId) -> &self ?BodyRead {
+        let guard = self.decls.storage.read();
+        let slot = do {
+            let cols = unsafe { guard.as_ptr() }
+            if cols.local_index(id) is index? do {
+                cols.body_indices.get(index).unwrap()?
+            } else {
+                cols.upstream_body_slot(id)?
+            }
+        }
+        BodyRead { guard: guard, slot: slot.as(usize) }
+    }
+
+    fn install_upstream_body(*self, id: DeclId, body: BodyIr) -> u32
+    where
+        outcomes
+            modify(self, body'cell)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and connect(body'cell, self)
+                and kill(self.decls.storage, .heap, .external)
+                and system(),
+    {
+        let writer = self.decls.storage.write();
+        writer.as_ptr().cache_upstream_body(id, body)
+    }
+
+    -- Read a local body or demand-decode and cache an upstream .flimg body.
+    -- Upstream body chunks remain unverified until first accessed.
+    pub fn body_or_load(*self, id: DeclId) -> &self !FlimgErr ?BodyRead
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.decls.storage, self.pool, .heap, .external)
+                and system(),
+    {
+        if self.cached_body(id) is hit? do {
+            return hit;
+        }
+
+        let decoded = do {
+            let img? = self.upstream(id) else { return null; }
+            let local_idx = id.raw_u32() - img.decl_base.*;
+            let mapped? = img.body(local_idx)! else { return null; }
+            var src = MappedBodySource<A, alloc> { mapped: mapped, pool: self.pool }
+            let body = BodyIr.read_words(src.ref)! {
+                FlimgErr.InvalidMagic => return error FlimgErr.InvalidMagic,
+                FlimgErr.UnsupportedVersion => return error FlimgErr.UnsupportedVersion,
+                FlimgErr.AbiHashMismatch => return error FlimgErr.AbiHashMismatch,
+                FlimgErr.HeaderChecksumMismatch => return error FlimgErr.HeaderChecksumMismatch,
+                FlimgErr.ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
+                FlimgErr.SectionOutOfBounds => return error FlimgErr.SectionOutOfBounds,
+                FlimgErr.UnalignedSection => return error FlimgErr.UnalignedSection,
+                FlimgErr.IoFailed => return error FlimgErr.IoFailed,
+                FlimgErr.ChunkTableChecksumMismatch => return error FlimgErr.ChunkTableChecksumMismatch,
+                FlimgErr.PackageMerkleMismatch => return error FlimgErr.PackageMerkleMismatch,
+                FlimgErr.InvalidSectionOrder => return error FlimgErr.InvalidSectionOrder,
+                FlimgErr.InvalidHandle => return error FlimgErr.InvalidHandle,
+                FlimgErr.InvalidTerm => return error FlimgErr.InvalidTerm,
+                FlimgErr.NonPersistentTerm => return error FlimgErr.NonPersistentTerm,
+                FlimgErr.ImageTooLarge => return error FlimgErr.ImageTooLarge,
+                FlimgErr.InvalidRecord => return error FlimgErr.InvalidRecord,
+                FlimgErr.MissingImport => return error FlimgErr.MissingImport,
+                FlimgErr.LaneExhausted => return error FlimgErr.LaneExhausted,
+                _ => return error FlimgErr.InvalidRecord,
+            }
+            return error FlimgErr.InvalidRecord while body.owner != id
+                or src.pos != mapped.words.len() / 4usize;
+            body
+        }
+
+        let _ = self.install_upstream_body(id, decoded);
+        self.cached_body(id).ok_or(FlimgErr.InvalidRecord)!
+    }
+}
+
+test body_or_load_respects_include_all_bodies_and_verifies_chunks_lazily {
+    let path_default = std.fmt.format("/tmp/luna-fcu-body-default-{}.flimg", std.process.id());
+    let path_all = std.fmt.format("/tmp/luna-fcu-body-all-{}.flimg", std.process.id());
+
+    let (key_default, key_all) = do {
+        var src = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let sym_pub = src.ref.strings.intern("transparent_fn").unwrap();
+        let sym_priv = src.ref.strings.intern("ordinary_fn").unwrap();
+        let sym_big = src.ref.strings.intern("large_fn").unwrap();
+        let sym_tail = src.ref.strings.intern("tail_fn").unwrap();
+        let sym_arg = src.ref.strings.intern("x").unwrap();
+
+        let d_trans = src.ref.decls.add(.name = sym_pub, .exported = true);
+        let d_priv = src.ref.decls.add(.name = sym_priv, .exported = true);
+        let d_big = src.ref.decls.add(.name = sym_big, .exported = true);
+        let d_tail = src.ref.decls.add(.name = sym_tail, .exported = true);
+
+        -- Transparent body
+        var bt = luna_body_ir.BodyIrBuilder.new(d_trans);
+        let et =
+            bt.push_expr(luna_body_ir.RawOp.lit_i64, 11u64, luna_pool.TypeRef.pure_core(TermId.ty_i64));
+        std.panic.assert(src.ref.decls.set_body(d_trans, bt.finish(et).unwrap(), .transparent = true));
+
+        -- Non-transparent body with impl_frame, relocated decl, env, and symbol
+        let atoms =
+            [luna_pool.RuntimeAtom { kind: .rigid_param, payload_a: d_trans.raw_u32(), payload_b: 2u32 }];
+        let open_ty = luna_pool.TypeRef.with_env(TermId.ty_u8, src.ref.pool.intern_env(atoms.as_slice()));
+        var bp = luna_body_ir.BodyIrBuilder.new(d_priv);
+        bp.ref.body.impl_frame.* = luna_body_ir.ImplFrame { ordinary: 1u32, quotes: 2u32, nested: true }
+        let l0 =
+            bp
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: sym_arg,
+                        ty: open_ty,
+                        is_mutable: false,
+                        is_comptime: false,
+                        is_param: true,
+                        is_env_param: false,
+                    },
+                )
+                .unwrap();
+        let _ =
+            bp
+                .push_delivery(
+                    luna_body_ir.RuntimeDelivery {
+                        target_hole: 0u16,
+                        source: .from_global_static(
+                            luna_base.GlobalRuntimeId.new(d_trans.raw_u32()).unwrap(),
+                        ),
+                    },
+                )
+                .unwrap();
+        let e_ref = bp.push_expr(luna_body_ir.RawOp.function, d_trans.raw_u32().as(u64), open_ty);
+        let _ = l0;
+        std.panic.assert(src.ref.decls.set_body(d_priv, bp.finish(e_ref).unwrap(), .transparent = false));
+
+        -- Large non-transparent body (> 64 KiB) to span multiple verification chunks
+        var bb = luna_body_ir.BodyIrBuilder.new(d_big);
+        var last_big =
+            bb.push_expr(luna_body_ir.RawOp.lit_i64, 0u64, luna_pool.TypeRef.pure_core(TermId.ty_i64));
+        for i in 1u64..4200u64 {
+            last_big =
+                bb.push_expr(luna_body_ir.RawOp.lit_i64, i, luna_pool.TypeRef.pure_core(TermId.ty_i64));
+        }
+        std.panic.assert(src.ref.decls.set_body(d_big, bb.finish(last_big).unwrap(), .transparent = false));
+
+        -- Tail body placed after the large body in a later 64 KiB chunk
+        var btail = luna_body_ir.BodyIrBuilder.new(d_tail);
+        let etail =
+            btail.push_expr(luna_body_ir.RawOp.lit_i64, 99u64, luna_pool.TypeRef.pure_core(TermId.ty_i64));
+        std
+            .panic
+            .assert(src.ref.decls.set_body(d_tail, btail.finish(etail).unwrap(), .transparent = false));
+
+        let pkg = luna_base.PackageId.new(0u16).unwrap();
+        let kd = src.export_flimg(pkg, path_default.as_str()).unwrap();
+        let ka = src.export_flimg(pkg, path_all.as_str(), .include_all_bodies = true).unwrap();
+        (kd, ka)
+    }
+
+    -- Default export skips non-transparent bodies while preserving transparent ones.
+    var fc_default = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    fc_default.mount_upstream_flimg(path_default.as_str(), key_default).unwrap();
+    let d0 = DeclId.new(0u32).unwrap();
+    let d1 = DeclId.new(1u32).unwrap();
+    do {
+        let r_trans = fc_default.body_or_load(d0).unwrap().unwrap();
+        std.panic.assert_eq(r_trans.raw_data_of(r_trans.root().unwrap()).unwrap(), 11u64);
+    }
+    std.panic.assert((fc_default.body_or_load(d1).unwrap()).is_none());
+
+    -- Full-body export preserves non-transparent bodies, caches reads, and verifies chunks lazily.
+    var fc_all = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    fc_all.mount_upstream_flimg(path_all.as_str(), key_all).unwrap();
+    let img_chunks = fc_all.image(128u8).unwrap().chunks.*;
+    std.panic.assert(img_chunks >= 2usize);
+    let before_chunks = fc_all.image(128u8).unwrap().verified_chunks();
+    var priv_name = SymId.empty;
+    var priv_env = RuntimeEnvId.empty;
+    do {
+        let r_priv = fc_all.body_or_load(d1).unwrap().unwrap();
+        let view_priv = r_priv.view();
+        let frame = view_priv.impl_frame.*.unwrap();
+        std.panic.assert_eq(frame.ordinary, 1u32);
+        std.panic.assert_eq(frame.quotes, 2u32);
+        std.panic.assert(frame.nested);
+        std
+            .panic
+            .assert_eq(
+                view_priv.deliveries_slice()[0usize].source.*,
+                luna_pool
+                    .EnvDeliverySource
+                    .from_global_static(luna_base.GlobalRuntimeId.new(d0.raw_u32()).unwrap()),
+            );
+        let root_priv = view_priv.root.*.unwrap();
+        std.panic.assert_eq(view_priv.raw_data_of(root_priv).unwrap(), d0.raw_u32().as(u64));
+        let ty_priv = view_priv.ty_of(root_priv).unwrap();
+        priv_name = view_priv.locals_slice()[0usize].name.*;
+        priv_env = ty_priv.env;
+    }
+    std.panic.assert_eq(priv_name, fc_all.ref.strings.lookup("x").unwrap());
+    std.panic.assert_eq(fc_all.ref.pool.env_atom(priv_env, 0usize).unwrap().payload_a, d0.raw_u32());
+
+    -- Untouched chunks containing d_big/d_tail remain unverified after loading d_priv.
+    let after_first = fc_all.image(128u8).unwrap().verified_chunks();
+    std.panic.assert(after_first >= before_chunks);
+    std.panic.assert(after_first < img_chunks);
+
+    -- Second read hits the DeclColumns.upstream_bodies cache without touching more chunks.
+    do {
+        let r_cached = fc_all.body_or_load(d1).unwrap().unwrap();
+        std.panic.assert_eq(r_cached.expr_count(), 1usize);
+    }
+    std.panic.assert_eq(fc_all.image(128u8).unwrap().verified_chunks(), after_first);
+
+    -- Demand-loading the tail body verifies only the needed chunk(s) and decodes cleanly.
+    let d3 = DeclId.new(3u32).unwrap();
+    do {
+        let r_tail = fc_all.body_or_load(d3).unwrap().unwrap();
+        std.panic.assert_eq(r_tail.raw_data_of(r_tail.root().unwrap()).unwrap(), 99u64);
+    }
+
+    -- Local decls continue to use the direct local fast path and are never confused with upstream.
+    let local_decl = fc_all.ref.decls.add();
+    var bl = luna_body_ir.BodyIrBuilder.new(local_decl);
+    let el = bl.push_expr(luna_body_ir.RawOp.lit_i64, 77u64, luna_pool.TypeRef.pure_core(TermId.ty_i64));
+    std.panic.assert(fc_all.ref.decls.set_body(local_decl, bl.finish(el).unwrap()));
+    do {
+        let r_local = fc_all.body_or_load(local_decl).unwrap().unwrap();
+        std.panic.assert_eq(r_local.raw_data_of(r_local.root().unwrap()).unwrap(), 77u64);
+    }
+
+    std.fs.remove_file(path_default.as_str()).unwrap();
+    std.fs.remove_file(path_all.as_str()).unwrap();
 }

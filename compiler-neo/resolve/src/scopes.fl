@@ -12,14 +12,30 @@
     - 分层冻结 `PackageSetBase`（对应 `.flres`），热编译时直接 `extend_package_set` 复用上游 ID 分配。
 -}
 use expansion.ExpansionRecord;
-use luna_base.deliver_domain_alloc;
-use luna_base.{DeclId, DiagSpan, ExtraSlice, ModuleId, PackageId, SymId, Visibility}
+use luna_base.{
+    Blake3Hasher,
+    DeclId,
+    DiagSpan,
+    Digest128,
+    Digest256,
+    ExpansionId,
+    ExtraSlice,
+    ModuleId,
+    PackageId,
+    StringPool,
+    SymId,
+    Visibility,
+    deliver_domain_alloc,
+    str_as_bytes,
+}
 use luna_lex.TokenId;
 use macros.MacroErr;
 use ordered_map.OrderedMap;
 use preludes.Provider;
-use source_map.FileId;
+use source_map.{FileId, SourceMap}
+use std.fs.File;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.os.linux;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -499,4 +515,1314 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
                 },
             )
     }
+}
+
+pub const FLRES_FORMAT_VERSION: u32 = 1u32;
+
+pub enum FlresErr {
+    InvalidMagic,
+    UnsupportedVersion,
+    AbiMismatch,
+    KeyMismatch,
+    ChecksumMismatch,
+    Truncated,
+    InvalidRecord,
+    InvalidUtf8,
+    IoFailed,
+}
+
+derive Clone, Copy, Eq, Debug for FlresErr;
+
+pub struct FlresProtocolEntry {
+    pub kind: u32,
+    pub key: SymId,
+    pub decl: DeclId,
+    pub aux: u32 = 0u32,
+}
+
+derive Clone, Copy, Eq, Debug for FlresProtocolEntry;
+
+pub struct FlresAllocationMeta {
+    pub decider: DeclId,
+    pub default_allocator: DeclId,
+    pub alloc_err_decl: DeclId,
+}
+
+derive Clone, Copy, Eq, Debug for FlresAllocationMeta;
+
+pub struct FlresDeferredSource {
+    pub decl: DeclId,
+    pub file: FileId,
+    pub pkg: PackageId,
+    pub module: ModuleId,
+}
+
+derive Clone, Copy, Eq, Debug for FlresDeferredSource;
+
+pub struct FlresMeta {
+    pub abi_hash: Digest128,
+    pub upstream_key: Digest256,
+    pub flimg_merkle: Digest256,
+    pub standalone: bool,
+    pub sysroot_count: u32,
+    pub upstream_decl_end: u32,
+    pub builtin_root: ?ModuleId = null,
+    pub attrs_root: ?ModuleId = null,
+    pub std_pkg: ?PackageId = null,
+    pub allocation: ?FlresAllocationMeta = null,
+    pub protocols: Vec<FlresProtocolEntry>,
+    pub deferred_sources: Vec<FlresDeferredSource>,
+    pub package_names: Vec<SymId>,
+    pub module_paths: Vec<SymId>,
+}
+
+pub struct FlresBundle {
+    pub base: PackageSetBase,
+    pub meta: FlresMeta,
+}
+
+struct FlresWriter {
+    bytes: Vec<u8>,
+}
+
+impl FlresWriter {
+    fn new() -> Self = Self { bytes: Vec<u8>.new() }
+
+    fn put_u8(*self, v: u8) {
+        self.bytes.push(v);
+    }
+
+    fn put_bool(*self, v: bool) {
+        self.bytes.push(v.select(1u8, 0u8));
+    }
+
+    fn put_u16(*self, v: u16) {
+        var b = v.to_le_bytes();
+        self.bytes.extend_from_slice(b.as_slice());
+    }
+
+    fn put_u32(*self, v: u32) {
+        var b = v.to_le_bytes();
+        self.bytes.extend_from_slice(b.as_slice());
+    }
+
+    fn put_slice(*self, data: Slice<u8>) {
+        self.bytes.extend_from_slice(data);
+    }
+
+    fn put_vis(*self, v: Visibility) {
+        let code: u8 = v match {
+            .public => 0u8,
+            .package => 1u8,
+            .private_vis => 2u8,
+        }
+        self.put_u8(code);
+    }
+
+    fn put_extra(*self, r: ExtraSlice) {
+        self.put_u32(r.start);
+        self.put_u32(r.len);
+    }
+
+    fn put_opt_module(*self, m: ?ModuleId) {
+        self
+            .put_u32(
+                m match {
+                    id? => id.raw_u32(),
+                    null => u32.MAX,
+                },
+            );
+    }
+
+    fn put_opt_decl(*self, d: ?DeclId) {
+        self
+            .put_u32(
+                d match {
+                    id? => id.raw_u32(),
+                    null => u32.MAX,
+                },
+            );
+    }
+
+    fn put_opt_pkg(*self, p: ?PackageId) {
+        self
+            .put_u16(
+                p match {
+                    id? => id.raw_u16(),
+                    null => u16.MAX,
+                },
+            );
+    }
+}
+
+struct FlresReader {
+    data: Slice<u8>,
+    pos: usize,
+    end: usize,
+}
+
+impl FlresReader {
+    fn new(data: Slice<u8>, end: usize) -> Self = Self { data: data, pos: 0usize, end: end }
+
+    fn remaining(*self) -> usize = self.end.* - self.pos.*;
+
+    fn read_u8(*self) -> !FlresErr u8 {
+        return error FlresErr.Truncated while self.remaining() < 1usize;
+        let v = self.data[self.pos.*].*;
+        self.pos.* += 1usize;
+        v
+    }
+
+    fn read_bool(*self) -> !FlresErr bool {
+        self.read_u8()! match {
+            0u8 => false,
+            1u8 => true,
+            _ => error FlresErr.InvalidRecord,
+        }
+    }
+
+    fn read_u16(*self) -> !FlresErr u16 {
+        return error FlresErr.Truncated while self.remaining() < 2usize;
+        let p = self.pos.*;
+        let b0 = self.data[p].*.as(u16);
+        let b1 = self.data[p + 1usize].*.as(u16);
+        self.pos.* = p + 2usize;
+        builtin.math.bit_or(b0, b1.wrapping_shl(8u32))
+    }
+
+    fn read_u32(*self) -> !FlresErr u32 {
+        return error FlresErr.Truncated while self.remaining() < 4usize;
+        let p = self.pos.*;
+        let b0 = self.data[p].*.as(u32);
+        let b1 = self.data[p + 1usize].*.as(u32).wrapping_shl(8u32);
+        let b2 = self.data[p + 2usize].*.as(u32).wrapping_shl(16u32);
+        let b3 = self.data[p + 3usize].*.as(u32).wrapping_shl(24u32);
+        self.pos.* = p + 4usize;
+        builtin.math.bit_or(builtin.math.bit_or(b0, b1), builtin.math.bit_or(b2, b3))
+    }
+
+    fn read_digest128(*self) -> !FlresErr Digest128 {
+        return error FlresErr.Truncated while self.remaining() < 16usize;
+        let p = self.pos.*;
+        var out = Array<u8, 16usize>.from_repeat(0u8);
+        for i in 0usize..16usize {
+            out[i].* = self.data[p + i].*;
+        }
+        self.pos.* = p + 16usize;
+        Digest128 { bytes: out }
+    }
+
+    fn read_digest256(*self) -> !FlresErr Digest256 {
+        return error FlresErr.Truncated while self.remaining() < 32usize;
+        let p = self.pos.*;
+        var out = Array<u8, 32usize>.from_repeat(0u8);
+        for i in 0usize..32usize {
+            out[i].* = self.data[p + i].*;
+        }
+        self.pos.* = p + 32usize;
+        Digest256 { bytes: out }
+    }
+
+    fn read_utf8_string(*self, len: usize) -> !FlresErr String {
+        return error FlresErr.Truncated while self.remaining() < len;
+        let p = self.pos.*;
+        let s = self.data.slice(p, p + len).ok_or(FlresErr.Truncated)!;
+        self.pos.* = p + len;
+        let text = std.text.from_utf8(s.ref)! {
+            _ => return error FlresErr.InvalidUtf8,
+        }
+        String.from_str(text)
+    }
+
+    fn read_vis(*self) -> !FlresErr Visibility {
+        self.read_u8()! match {
+            0u8 => .public,
+            1u8 => .package,
+            2u8 => .private_vis,
+            _ => error FlresErr.InvalidRecord,
+        }
+    }
+
+    fn read_extra(*self) -> !FlresErr ExtraSlice {
+        let start = self.read_u32()!;
+        let len = self.read_u32()!;
+        ExtraSlice.new(start, len).ok_or(FlresErr.InvalidRecord)
+    }
+
+    fn read_module(*self) -> !FlresErr ModuleId {
+        ModuleId.new(self.read_u32()!).ok_or(FlresErr.InvalidRecord)
+    }
+
+    fn read_opt_module(*self) -> !FlresErr ?ModuleId {
+        let raw = self.read_u32()!;
+        return null while raw == u32.MAX;
+        ModuleId.new(raw).ok_or(FlresErr.InvalidRecord)!
+    }
+
+    fn read_decl(*self) -> !FlresErr DeclId {
+        DeclId.new(self.read_u32()!).ok_or(FlresErr.InvalidRecord)
+    }
+
+    fn read_opt_decl(*self) -> !FlresErr ?DeclId {
+        let raw = self.read_u32()!;
+        return null while raw == u32.MAX;
+        DeclId.new(raw).ok_or(FlresErr.InvalidRecord)!
+    }
+
+    fn read_pkg(*self) -> !FlresErr PackageId {
+        PackageId.new(self.read_u16()!).ok_or(FlresErr.InvalidRecord)
+    }
+
+    fn read_opt_pkg(*self) -> !FlresErr ?PackageId {
+        let raw = self.read_u16()!;
+        return null while raw == u16.MAX;
+        PackageId.new(raw).ok_or(FlresErr.InvalidRecord)!
+    }
+}
+
+struct FlresStringTable {
+    map: OrderedMap<SymId, u32>,
+    texts: Vec<String>,
+}
+
+impl FlresStringTable {
+    fn new() -> Self {
+        var map = OrderedMap<SymId, u32>.new();
+        var texts = Vec<String>.new();
+        let _ = map.insert(SymId.empty, 0u32);
+        texts.push(String.new());
+        Self { map: map, texts: texts }
+    }
+
+    fn intern_sym(*self, sym: SymId, pool: *StringPool) -> !FlresErr u32 {
+        return 0u32 while sym == SymId.empty;
+        if self.map.get(sym) is idx? do {
+            return idx;
+        }
+        let text? = pool.get(sym) else { return error FlresErr.InvalidRecord; }
+        let idx = self.texts.len().as(u32);
+        self.texts.push(String.from_str(text));
+        let _ = self.map.insert(sym, idx);
+        idx
+    }
+
+    fn intern_text(*self, text: str) -> u32 {
+        return 0u32 while text.is_empty();
+        for i in 1usize..self.texts.len() {
+            return i.as(u32) while self.texts[i].as_str() == text;
+        }
+        let idx = self.texts.len().as(u32);
+        self.texts.push(String.from_str(text));
+        idx
+    }
+}
+
+struct FlresFileTable {
+    ids: Vec<FileId>,
+    path_syms: Vec<u32>,
+    by_path_sym: OrderedMap<u32, u32>,
+}
+
+impl FlresFileTable {
+    fn new() -> Self {
+        Self { ids: Vec<FileId>.new(), path_syms: Vec<u32>.new(), by_path_sym: OrderedMap<u32, u32>.new() }
+    }
+
+    fn intern_file(*self, fid: FileId, sources: *SourceMap, strings: *FlresStringTable) -> !FlresErr u32
+    where
+        requires separated(self, strings) and separated(sources, strings) and separated(self, sources),
+    {
+        let name? = sources.name(fid) else { return error FlresErr.InvalidRecord; }
+        let path_sym = strings.intern_text(name);
+        if self.by_path_sym.get(path_sym) is first? do {
+            if self.ids[first.as(usize)].* == fid {
+                return first;
+            }
+            for i in 0usize..self.ids.len() {
+                return i.as(u32) while self.ids[i].* == fid;
+            }
+        }
+        let slot = self.ids.len().as(u32);
+        self.ids.push(fid);
+        self.path_syms.push(path_sym);
+        if not self.by_path_sym.contains(path_sym) {
+            let _ = self.by_path_sym.insert(path_sym, slot);
+        }
+        slot
+    }
+}
+
+fn write_diag_span(
+    w: *FlresWriter,
+    span: DiagSpan,
+    sources: *SourceMap,
+    strs: *FlresStringTable,
+    files: *FlresFileTable,
+) -> !FlresErr void
+where
+    requires
+        separated(w, files)
+            and separated(w, strs)
+            and separated(w, sources)
+            and separated(files, strs)
+            and separated(sources, strs)
+            and separated(files, sources),
+{
+    w.put_u32(files.intern_file(span.file, sources, strs)!);
+    w.put_u32(span.start);
+    w.put_u32(span.len);
+    w
+        .put_u32(
+            span.expansion match {
+                e? => e.raw_u32(),
+                null => u32.MAX,
+            },
+        );
+}
+
+fn write_opt_diag_span(
+    w: *FlresWriter,
+    span: ?DiagSpan,
+    sources: *SourceMap,
+    strs: *FlresStringTable,
+    files: *FlresFileTable,
+) -> !FlresErr void
+where
+    requires
+        separated(w, files)
+            and separated(w, strs)
+            and separated(w, sources)
+            and separated(files, strs)
+            and separated(sources, strs)
+            and separated(files, sources),
+{
+    span match {
+        s? => {
+            w.put_u8(1u8);
+            write_diag_span(w, s, sources, strs, files)!;
+        },
+        null => w.put_u8(0u8),
+    }
+}
+
+fn read_diag_span(r: *FlresReader, file_remap: Slice<FileId>) -> !FlresErr DiagSpan {
+    let fidx = r.read_u32()!.as(usize);
+    return error FlresErr.InvalidRecord while fidx >= file_remap.len();
+    let start = r.read_u32()!;
+    let len = r.read_u32()!;
+    let exp_raw = r.read_u32()!;
+    let exp: ?ExpansionId = if exp_raw == u32.MAX {
+        null
+    } else {
+        ExpansionId.new(exp_raw).ok_or(FlresErr.InvalidRecord)!
+    }
+    DiagSpan { file: file_remap[fidx].*, start: start, len: len, expansion: exp }
+}
+
+fn read_opt_diag_span(r: *FlresReader, file_remap: Slice<FileId>) -> !FlresErr ?DiagSpan {
+    let present = r.read_bool()!;
+    return null while not present;
+    read_diag_span(r, file_remap)!
+}
+
+fn remap_sym(sym_remap: Slice<SymId>, idx: u32) -> !FlresErr SymId {
+    return error FlresErr.InvalidRecord while idx.as(usize) >= sym_remap.len();
+    sym_remap[idx.as(usize)].*
+}
+
+fn remap_file(file_remap: Slice<FileId>, idx: u32) -> !FlresErr FileId {
+    return error FlresErr.InvalidRecord while idx.as(usize) >= file_remap.len();
+    file_remap[idx.as(usize)].*
+}
+
+fn flres_seal(payload: Slice<u8>) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.flres.v1");
+    h.write_bytes(payload);
+    h.finish_256()
+}
+
+pub fn encode_flres(
+    base: *PackageSetBase,
+    meta: *FlresMeta,
+    sources: *SourceMap,
+    strings: *StringPool,
+) -> !FlresErr Vec<u8> {
+    var strs = FlresStringTable.new();
+    var files = FlresFileTable.new();
+    var body = FlresWriter.new();
+
+    -- Scalar metadata
+    body.put_u32(base.next_decl_raw.*);
+    body.put_u32(base.next_scope_raw.*);
+    body.put_bool(meta.standalone.*);
+    body.put_u32(meta.sysroot_count.*);
+    body.put_u32(meta.upstream_decl_end.*);
+    body.put_opt_module(meta.builtin_root.*);
+    body.put_opt_module(meta.attrs_root.*);
+    body.put_opt_pkg(meta.std_pkg.*);
+    meta.allocation.* match {
+        alloc? => {
+            body.put_u8(1u8);
+            body.put_u32(alloc.decider.raw_u32());
+            body.put_u32(alloc.default_allocator.raw_u32());
+            body.put_u32(alloc.alloc_err_decl.raw_u32());
+        },
+        null => body.put_u8(0u8),
+    }
+
+    -- Metadata tables
+    body.put_u32(meta.protocols.len().as(u32));
+    for i in 0usize..meta.protocols.len() {
+        let p = meta.protocols.get(i).unwrap();
+        body.put_u32(p.kind);
+        body.put_u32(strs.ref.intern_sym(p.key, strings)!);
+        body.put_u32(p.decl.raw_u32());
+        body.put_u32(p.aux);
+    }
+
+    body.put_u32(meta.deferred_sources.len().as(u32));
+    for i in 0usize..meta.deferred_sources.len() {
+        let d = meta.deferred_sources.get(i).unwrap();
+        body.put_u32(d.decl.raw_u32());
+        body.put_u32(files.ref.intern_file(d.file, sources, strs.ref)!);
+        body.put_u16(d.pkg.raw_u16());
+        body.put_u32(d.module.raw_u32());
+    }
+
+    body.put_u32(meta.package_names.len().as(u32));
+    for i in 0usize..meta.package_names.len() {
+        body.put_u32(strs.ref.intern_sym(meta.package_names.get(i).unwrap(), strings)!);
+    }
+
+    body.put_u32(meta.module_paths.len().as(u32));
+    for i in 0usize..meta.module_paths.len() {
+        body.put_u32(strs.ref.intern_sym(meta.module_paths.get(i).unwrap(), strings)!);
+    }
+
+    -- All 11 ModuleTree collections
+    let tree = base.tree;
+    body.put_u32(tree.items.len().as(u32));
+    for i in 0usize..tree.items.len() {
+        let item = tree.items.get(i).unwrap();
+        body.put_u32(item.first_token.raw_u32());
+        item.canonical match {
+            key? => {
+                body.put_u8(1u8);
+                body.put_u32(key.module.raw_u32());
+                body.put_u32(strs.ref.intern_sym(key.name, strings)!);
+            },
+            null => body.put_u8(0u8),
+        }
+        body.put_opt_module(item.mount_scope);
+        body.put_opt_decl(item.mount_parent);
+    }
+
+    body.put_u32(tree.item_ranges.len().as(u32));
+    for i in 0usize..tree.item_ranges.len() {
+        let r = tree.item_ranges.get(i).unwrap();
+        body.put_u32(files.ref.intern_file(r.file, sources, strs.ref)!);
+        body.put_extra(r.items);
+    }
+
+    body.put_u32(tree.modules.len().as(u32));
+    for i in 0usize..tree.modules.len() {
+        let m = tree.modules.get(i).unwrap();
+        body.put_u32(m.id.raw_u32());
+        body.put_u16(m.pkg.raw_u16());
+        body.put_opt_module(m.parent);
+        body.put_u32(strs.ref.intern_sym(m.name, strings)!);
+        body.put_bool(m.is_pkg_root);
+        body.put_vis(m.visibility);
+        body.put_extra(m.files);
+    }
+
+    body.put_u32(tree.slots.len().as(u32));
+    for i in 0usize..tree.slots.len() {
+        let key = tree.slots.key_at(i).unwrap();
+        let slot = tree.slots.value_at(i).unwrap().*;
+        body.put_u32(key.module.raw_u32());
+        body.put_u32(strs.ref.intern_sym(key.name, strings)!);
+        slot.entry.target match {
+            .decl(d) => {
+                body.put_u8(0u8);
+                body.put_u32(d.raw_u32());
+            },
+            .module_ref(m) => {
+                body.put_u8(1u8);
+                body.put_u32(m.raw_u32());
+            },
+            .package_ref(p) => {
+                body.put_u8(2u8);
+                body.put_u32(p.raw_u16().as(u32));
+            },
+            .named_impl(d) => {
+                body.put_u8(3u8);
+                body.put_u32(d.raw_u32());
+            },
+            .named_derive(d) => {
+                body.put_u8(4u8);
+                body.put_u32(d.raw_u32());
+            },
+            .macro_def(d) => {
+                body.put_u8(5u8);
+                body.put_u32(d.raw_u32());
+            },
+        }
+        body.put_vis(slot.entry.decl_vis);
+        body.put_vis(slot.entry.entry_vis);
+        body.put_u32(slot.entry.entry_scope.raw_u32());
+        body.put_u32(slot.owner.raw_u32());
+        write_opt_diag_span(body.ref, slot.declaration, sources, strs.ref, files.ref)!;
+        write_opt_diag_span(body.ref, slot.imported, sources, strs.ref, files.ref)!;
+        body.put_bool(slot.recovered);
+    }
+
+    body.put_u32(tree.implicit_packages.len().as(u32));
+    for i in 0usize..tree.implicit_packages.len() {
+        let key = tree.implicit_packages.key_at(i).unwrap();
+        let pkg = tree.implicit_packages.value_at(i).unwrap().*;
+        body.put_u32(key.module.raw_u32());
+        body.put_u32(strs.ref.intern_sym(key.name, strings)!);
+        body.put_u16(pkg.raw_u16());
+    }
+
+    body.put_u32(tree.roots.len().as(u32));
+    for i in 0usize..tree.roots.len() {
+        let pkg = tree.roots.key_at(i).unwrap();
+        let root_mod = tree.roots.value_at(i).unwrap().*;
+        body.put_u16(pkg.raw_u16());
+        body.put_u32(root_mod.raw_u32());
+    }
+
+    body.put_u32(tree.globs.len().as(u32));
+    for i in 0usize..tree.globs.len() {
+        let g = tree.globs.get(i).unwrap();
+        body.put_u32(g.module.raw_u32());
+        body.put_u32(g.source.raw_u32());
+    }
+
+    body.put_u32(tree.files.len().as(u32));
+    for i in 0usize..tree.files.len() {
+        body.put_u32(files.ref.intern_file(tree.files.get(i).unwrap(), sources, strs.ref)!);
+    }
+
+    body.put_u32(tree.providers.len().as(u32));
+    for i in 0usize..tree.providers.len() {
+        let p = tree.providers.get(i).unwrap();
+        body.put_u16(p.pkg.raw_u16());
+        body.put_u32(p.module.raw_u32());
+    }
+
+    body.put_u32(tree.expansions.len().as(u32));
+    for i in 0usize..tree.expansions.len() {
+        let e = tree.expansions.get(i).unwrap();
+        body.put_u32(e.id.raw_u32());
+        write_diag_span(body.ref, e.call, sources, strs.ref, files.ref)!;
+        write_diag_span(body.ref, e.output, sources, strs.ref, files.ref)!;
+        write_opt_diag_span(body.ref, e.definition, sources, strs.ref, files.ref)!;
+        e.included_path match {
+            p? => {
+                body.put_u8(1u8);
+                body.put_u32(strs.ref.intern_sym(p, strings)!);
+            },
+            null => body.put_u8(0u8),
+        }
+    }
+
+    body.put_u32(tree.negative_deps.len().as(u32));
+    for i in 0usize..tree.negative_deps.len() {
+        let dep = tree.negative_deps.key_at(i).unwrap();
+        let val = tree.negative_deps.value_at(i).unwrap().*;
+        body.put_u32(dep.subscriber.raw_u32());
+        body.put_u32(dep.watched.raw_u32());
+        body.put_u32(strs.ref.intern_sym(dep.absent_name, strings)!);
+        body.put_bool(val);
+    }
+
+    -- Assemble header + string table + file table + payload + 32B BLAKE3 seal
+    var out = FlresWriter.new();
+    out.put_u8(70u8); -- 'F'
+    out.put_u8(76u8); -- 'L'
+    out.put_u8(82u8); -- 'R'
+    out.put_u8(83u8); -- 'S'
+    out.put_u32(FLRES_FORMAT_VERSION);
+    var abi = meta.abi_hash.*.bytes;
+    var ukey = meta.upstream_key.*.bytes;
+    var merkle = meta.flimg_merkle.*.bytes;
+    out.put_slice(abi.as_slice());
+    out.put_slice(ukey.as_slice());
+    out.put_slice(merkle.as_slice());
+
+    out.put_u32(strs.texts.len().as(u32));
+    for i in 0usize..strs.texts.len() {
+        let text = strs.texts[i].as_str();
+        let raw = str_as_bytes(text);
+        out.put_u32(raw.len().as(u32));
+        out.put_slice(raw);
+    }
+
+    out.put_u32(files.path_syms.len().as(u32));
+    for i in 0usize..files.path_syms.len() {
+        out.put_u32(files.path_syms.get(i).unwrap());
+    }
+
+    out.put_slice(body.bytes.as_slice());
+    var seal = flres_seal(out.bytes.as_slice()).bytes;
+    out.put_slice(seal.as_slice());
+    out.bytes
+}
+
+pub fn decode_flres(
+    bytes: Slice<u8>,
+    sources: *SourceMap,
+    strings: *StringPool,
+    .expected_abi: ?Digest128 = null,
+    .expected_key: ?Digest256 = null,
+) -> !FlresErr FlresBundle
+where
+    outcomes
+        modify(sources, strings)
+            and read(bytes, .heap, .external)
+            and write(.heap, .external)
+            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
+            and system(),
+{
+    -- Verify magic, version, and trailing BLAKE3 seal BEFORE allocating from untrusted counts.
+    return error FlresErr.Truncated while bytes.len() < 120usize;
+    return error FlresErr.InvalidMagic while bytes[0usize].* != 70u8
+        or bytes[1usize].* != 76u8
+        or bytes[2usize].* != 82u8
+        or bytes[3usize].* != 83u8;
+
+    let v0 = bytes[4usize].*.as(u32);
+    let v1 = bytes[5usize].*.as(u32).wrapping_shl(8u32);
+    let v2 = bytes[6usize].*.as(u32).wrapping_shl(16u32);
+    let v3 = bytes[7usize].*.as(u32).wrapping_shl(24u32);
+    let version = builtin.math.bit_or(builtin.math.bit_or(v0, v1), builtin.math.bit_or(v2, v3));
+    return error FlresErr.UnsupportedVersion while version != FLRES_FORMAT_VERSION;
+
+    let payload_end = bytes.len() - 32usize;
+    let computed = flres_seal(bytes.slice(0usize, payload_end).unwrap()).bytes;
+    for i in 0usize..32usize {
+        return error FlresErr.ChecksumMismatch while computed[i].* != bytes[payload_end + i].*;
+    }
+
+    var r = FlresReader.new(bytes, payload_end);
+    r.pos = 8usize;
+    let abi_hash = r.read_digest128()!;
+    let upstream_key = r.read_digest256()!;
+    let flimg_merkle = r.read_digest256()!;
+    if expected_abi is want_abi? do {
+        return error FlresErr.AbiMismatch while abi_hash != want_abi;
+    }
+    if expected_key is want_key? do {
+        return error FlresErr.KeyMismatch while upstream_key != want_key;
+    }
+
+    -- Local string table -> remap into caller's StringPool
+    let str_count = r.read_u32()!.as(usize);
+    return error FlresErr.InvalidRecord while str_count == 0usize;
+    var sym_remap = Vec<SymId>.with_capacity(str_count);
+    var text_table = Vec<String>.with_capacity(str_count);
+    for i in 0usize..str_count {
+        let len = r.read_u32()!.as(usize);
+        return error FlresErr.InvalidRecord while i == 0usize != (len == 0usize);
+        let text = r.read_utf8_string(len)!;
+        if i == 0usize {
+            sym_remap.push(SymId.empty);
+        } else {
+            let id = strings.intern(text.as_str())! {
+                _ => return error FlresErr.InvalidRecord,
+            }
+            sym_remap.push(id);
+        }
+        text_table.push(text);
+    }
+
+    -- Local file table -> register paths into caller's SourceMap with zero disk reads
+    let file_count = r.read_u32()!.as(usize);
+    var file_remap = Vec<FileId>.with_capacity(file_count);
+    for _ in 0usize..file_count {
+        let path_idx = r.read_u32()!.as(usize);
+        return error FlresErr.InvalidRecord while path_idx >= text_table.len();
+        let fid = sources.add(text_table[path_idx].as_str(), "");
+        file_remap.push(fid);
+    }
+
+    let sym_slice = sym_remap.as_slice();
+    let file_slice = file_remap.as_slice();
+
+    -- Scalar metadata
+    let next_decl_raw = r.read_u32()!;
+    let next_scope_raw = r.read_u32()!;
+    let standalone = r.read_bool()!;
+    let sysroot_count = r.read_u32()!;
+    let upstream_decl_end = r.read_u32()!;
+    let builtin_root = r.read_opt_module()!;
+    let attrs_root = r.read_opt_module()!;
+    let std_pkg = r.read_opt_pkg()!;
+    let has_alloc = r.read_bool()!;
+    let allocation: ?FlresAllocationMeta = if has_alloc {
+        FlresAllocationMeta {
+            decider: r.read_decl()!,
+            default_allocator: r.read_decl()!,
+            alloc_err_decl: r.read_decl()!,
+        }
+    } else {
+        null
+    }
+
+    -- Metadata tables
+    let proto_count = r.read_u32()!.as(usize);
+    var protocols = Vec<FlresProtocolEntry>.with_capacity(proto_count);
+    for _ in 0usize..proto_count {
+        let kind = r.read_u32()!;
+        let key = remap_sym(sym_slice, r.read_u32()!)!;
+        let decl = r.read_decl()!;
+        let aux = r.read_u32()!;
+        protocols.push(FlresProtocolEntry { kind: kind, key: key, decl: decl, aux: aux });
+    }
+
+    let def_count = r.read_u32()!.as(usize);
+    var deferred_sources = Vec<FlresDeferredSource>.with_capacity(def_count);
+    for _ in 0usize..def_count {
+        let decl = r.read_decl()!;
+        let file = remap_file(file_slice, r.read_u32()!)!;
+        let pkg = r.read_pkg()!;
+        let module = r.read_module()!;
+        deferred_sources.push(FlresDeferredSource { decl: decl, file: file, pkg: pkg, module: module });
+    }
+
+    let pkg_name_count = r.read_u32()!.as(usize);
+    var package_names = Vec<SymId>.with_capacity(pkg_name_count);
+    for _ in 0usize..pkg_name_count {
+        package_names.push(remap_sym(sym_slice, r.read_u32()!)!);
+    }
+
+    let mod_path_count = r.read_u32()!.as(usize);
+    var module_paths = Vec<SymId>.with_capacity(mod_path_count);
+    for _ in 0usize..mod_path_count {
+        module_paths.push(remap_sym(sym_slice, r.read_u32()!)!);
+    }
+
+    -- All 11 ModuleTree collections
+    var tree = ModuleTree.new();
+
+    let item_count = r.read_u32()!.as(usize);
+    tree.ref.items.reserve(item_count);
+    for _ in 0usize..item_count {
+        let first_token = TokenId.new(r.read_u32()!).ok_or(FlresErr.InvalidRecord)!;
+        let has_canonical = r.read_bool()!;
+        let canonical: ?ExportSlotKey = if has_canonical {
+            let m = r.read_module()!;
+            let name = remap_sym(sym_slice, r.read_u32()!)!;
+            ExportSlotKey { module: m, name: name }
+        } else {
+            null
+        }
+        let mount_scope = r.read_opt_module()!;
+        let mount_parent = r.read_opt_decl()!;
+        tree
+            .ref
+            .items
+            .push(
+                SourceItem {
+                    first_token: first_token,
+                    canonical: canonical,
+                    mount_scope: mount_scope,
+                    mount_parent: mount_parent,
+                },
+            );
+    }
+
+    let range_count = r.read_u32()!.as(usize);
+    tree.ref.item_ranges.reserve(range_count);
+    for _ in 0usize..range_count {
+        let file = remap_file(file_slice, r.read_u32()!)!;
+        let items = r.read_extra()!;
+        return error FlresErr.InvalidRecord while items.end_usize() > item_count;
+        tree.ref.item_ranges.push(ItemRange { file: file, items: items });
+    }
+
+    let mod_count = r.read_u32()!.as(usize);
+    tree.ref.modules.reserve(mod_count);
+    for _ in 0usize..mod_count {
+        let id = r.read_module()!;
+        let pkg = r.read_pkg()!;
+        let parent = r.read_opt_module()!;
+        let name = remap_sym(sym_slice, r.read_u32()!)!;
+        let is_pkg_root = r.read_bool()!;
+        let vis = r.read_vis()!;
+        let mod_files = r.read_extra()!;
+        tree
+            .ref
+            .modules
+            .push(
+                ModuleMeta {
+                    id: id,
+                    pkg: pkg,
+                    parent: parent,
+                    name: name,
+                    is_pkg_root: is_pkg_root,
+                    visibility: vis,
+                    files: mod_files,
+                },
+            );
+    }
+
+    let slot_count = r.read_u32()!.as(usize);
+    for _ in 0usize..slot_count {
+        let module = r.read_module()!;
+        let name = remap_sym(sym_slice, r.read_u32()!)!;
+        let tag = r.read_u8()!;
+        let raw_target = r.read_u32()!;
+        let target: BindingTarget = tag match {
+            0u8 => .decl(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
+            1u8 => .module_ref(ModuleId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
+            2u8 => {
+                return error FlresErr.InvalidRecord while raw_target > u16.MAX.as(u32);
+                .package_ref(PackageId.new(raw_target.as(u16)).ok_or(FlresErr.InvalidRecord)!)
+            },
+            3u8 => .named_impl(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
+            4u8 => .named_derive(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
+            5u8 => .macro_def(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
+            _ => return error FlresErr.InvalidRecord,
+        }
+        let decl_vis = r.read_vis()!;
+        let entry_vis = r.read_vis()!;
+        let entry_scope = ScopeId.new(r.read_u32()!).ok_or(FlresErr.InvalidRecord)!;
+        let owner = r.read_module()!;
+        let declaration = read_opt_diag_span(r.ref, file_slice)!;
+        let imported = read_opt_diag_span(r.ref, file_slice)!;
+        let recovered = r.read_bool()!;
+        let _ =
+            tree
+                .ref
+                .slots
+                .insert(
+                    ExportSlotKey { module: module, name: name },
+                    Slot {
+                        entry: ExportEntry {
+                            target: target,
+                            decl_vis: decl_vis,
+                            entry_vis: entry_vis,
+                            entry_scope: entry_scope,
+                        },
+                        owner: owner,
+                        declaration: declaration,
+                        imported: imported,
+                        recovered: recovered,
+                    },
+                );
+    }
+
+    let imp_count = r.read_u32()!.as(usize);
+    for _ in 0usize..imp_count {
+        let module = r.read_module()!;
+        let name = remap_sym(sym_slice, r.read_u32()!)!;
+        let pkg = r.read_pkg()!;
+        let _ = tree.ref.implicit_packages.insert(ExportSlotKey { module: module, name: name }, pkg);
+    }
+
+    let root_count = r.read_u32()!.as(usize);
+    for _ in 0usize..root_count {
+        let pkg = r.read_pkg()!;
+        let root_mod = r.read_module()!;
+        let _ = tree.ref.roots.insert(pkg, root_mod);
+    }
+
+    let glob_count = r.read_u32()!.as(usize);
+    tree.ref.globs.reserve(glob_count);
+    for _ in 0usize..glob_count {
+        let module = r.read_module()!;
+        let source = r.read_module()!;
+        tree.ref.globs.push(Glob { module: module, source: source });
+    }
+
+    let tree_file_count = r.read_u32()!.as(usize);
+    tree.ref.files.reserve(tree_file_count);
+    for _ in 0usize..tree_file_count {
+        tree.ref.files.push(remap_file(file_slice, r.read_u32()!)!);
+    }
+    for i in 0usize..tree.modules.len() {
+        return error FlresErr.InvalidRecord while tree.modules.get(i).unwrap().files.end_usize()
+            > tree_file_count;
+    }
+
+    let prov_count = r.read_u32()!.as(usize);
+    tree.ref.providers.reserve(prov_count);
+    for _ in 0usize..prov_count {
+        let pkg = r.read_pkg()!;
+        let module = r.read_module()!;
+        tree.ref.providers.push(Provider { pkg: pkg, module: module });
+    }
+
+    let exp_count = r.read_u32()!.as(usize);
+    tree.ref.expansions.reserve(exp_count);
+    for _ in 0usize..exp_count {
+        let id = ExpansionId.new(r.read_u32()!).ok_or(FlresErr.InvalidRecord)!;
+        let call = read_diag_span(r.ref, file_slice)!;
+        let output = read_diag_span(r.ref, file_slice)!;
+        let definition = read_opt_diag_span(r.ref, file_slice)!;
+        let has_included = r.read_bool()!;
+        let included_path: ?SymId = if has_included { remap_sym(sym_slice, r.read_u32()!)! } else { null }
+        tree
+            .ref
+            .expansions
+            .push(
+                ExpansionRecord {
+                    id: id,
+                    call: call,
+                    output: output,
+                    definition: definition,
+                    included_path: included_path,
+                },
+            );
+    }
+
+    let neg_count = r.read_u32()!.as(usize);
+    for _ in 0usize..neg_count {
+        let subscriber = r.read_module()!;
+        let watched = r.read_module()!;
+        let absent_name = remap_sym(sym_slice, r.read_u32()!)!;
+        let val = r.read_bool()!;
+        let _ =
+            tree
+                .ref
+                .negative_deps
+                .insert(
+                    NegativeExportDep {
+                        subscriber: subscriber,
+                        watched: watched,
+                        absent_name: absent_name,
+                    },
+                    val,
+                );
+    }
+
+    return error FlresErr.InvalidRecord while r.pos != payload_end;
+
+    FlresBundle {
+        base: PackageSetBase { tree: tree, next_decl_raw: next_decl_raw, next_scope_raw: next_scope_raw },
+        meta: FlresMeta {
+            abi_hash: abi_hash,
+            upstream_key: upstream_key,
+            flimg_merkle: flimg_merkle,
+            standalone: standalone,
+            sysroot_count: sysroot_count,
+            upstream_decl_end: upstream_decl_end,
+            builtin_root: builtin_root,
+            attrs_root: attrs_root,
+            std_pkg: std_pkg,
+            allocation: allocation,
+            protocols: protocols,
+            deferred_sources: deferred_sources,
+            package_names: package_names,
+            module_paths: module_paths,
+        },
+    }
+}
+
+fn persist_flres_atomic(file: *File, data: *Vec<u8>, temp: str, path: str) -> !std.io.IoErr void {
+    file.write_bytes(data)!;
+    file.sync_all()!;
+    std.fs.rename(temp, path)
+}
+
+pub fn write_flres_file(
+    path: str,
+    base: *PackageSetBase,
+    meta: *FlresMeta,
+    sources: *SourceMap,
+    strings: *StringPool,
+) -> !FlresErr void {
+    var data = encode_flres(base, meta, sources, strings)!;
+    let flags = linux.write_only + linux.create + linux.exclusive;
+    let identity = luna_base.stable_hash64_bytes(data.as_slice());
+    for attempt in 0usize..64usize {
+        let temp = std.fmt.format("{}.{}-{}-{}.tmp", path, identity, std.process.id(), attempt);
+        let file = File.open_with_flags(temp.as_str(), flags, 384u32)! {
+            .Os(17i64) => continue,
+            _ => return error FlresErr.IoFailed,
+        }
+        persist_flres_atomic(file.ref, data.ref, temp.as_str(), path)! {
+            _ => {
+                std.fs.remove_file(temp.as_str())! {
+                    _ => {},
+                }
+                return error FlresErr.IoFailed;
+            },
+        }
+        return;
+    }
+    error FlresErr.IoFailed
+}
+
+pub fn read_flres_file(
+    path: str,
+    sources: *SourceMap,
+    strings: *StringPool,
+    .expected_abi: ?Digest128 = null,
+    .expected_key: ?Digest256 = null,
+) -> !FlresErr FlresBundle
+where
+    outcomes
+        modify(sources, strings)
+            and read(path, .heap, .external)
+            and write(.heap, .external)
+            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
+            and system(),
+{
+    let bytes = std.fs.read_str(path)! {
+        _ => return error FlresErr.IoFailed,
+    }
+    decode_flres(
+        bytes.as_slice(),
+        sources,
+        strings,
+        .expected_abi = expected_abi,
+        .expected_key = expected_key,
+    )
+}
+
+test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
+    var src_map = SourceMap.new();
+    var src_pool = StringPool.new();
+    let _ = src_pool.intern("unused_noise").unwrap();
+    let f_builtin = src_map.add("library/builtin/lib.fl", "pub mod prelude;");
+    let f_std = src_map.add("library/std/lib.fl", "pub fn answer() -> u32 { 42u32 }");
+    let f_exp = src_map.add("library/std/expanded.fl", "");
+
+    let s_builtin = src_pool.intern("builtin").unwrap();
+    let s_prelude = src_pool.intern("prelude").unwrap();
+    let s_std = src_pool.intern("std").unwrap();
+    let s_answer = src_pool.intern("answer").unwrap();
+    let s_missing = src_pool.intern("absent_item").unwrap();
+    let s_inc = src_pool.intern("inc.fl").unwrap();
+    let s_proto = src_pool.intern("Copy").unwrap();
+
+    let pkg_builtin = PackageId.new(0u16).unwrap();
+    let pkg_std = PackageId.new(1u16).unwrap();
+
+    var tree = ModuleTree.new();
+    let m_builtin = tree.ref.add_module(pkg_builtin, null, s_builtin, .public)! {
+        _ => std.panic.panic("add_module builtin"),
+    }
+    let m_prelude = tree.ref.add_module(pkg_builtin, m_builtin, s_prelude, .public)! {
+        _ => std.panic.panic("add_module prelude"),
+    }
+    let m_std = tree.ref.add_module(pkg_std, null, s_std, .public)! {
+        _ => std.panic.panic("add_module std"),
+    }
+    tree.ref.files.push(f_builtin);
+    tree.ref.files.push(f_std);
+    tree.ref.modules.as_slice()[m_builtin.index()].files.* = ExtraSlice.new(0u32, 1u32).unwrap();
+    tree.ref.modules.as_slice()[m_std.index()].files.* = ExtraSlice.new(1u32, 1u32).unwrap();
+
+    let d_answer = DeclId.new(0u32).unwrap();
+    let d_decider = DeclId.new(1u32).unwrap();
+    let d_alloc = DeclId.new(2u32).unwrap();
+    let d_err = DeclId.new(3u32).unwrap();
+    tree
+        .ref
+        .items
+        .push(
+            SourceItem {
+                first_token: TokenId.new(4u32).unwrap(),
+                canonical: ExportSlotKey { module: m_std, name: s_answer },
+                mount_scope: m_std,
+                mount_parent: null,
+            },
+        );
+    tree.ref.item_ranges.push(ItemRange { file: f_std, items: ExtraSlice.new(0u32, 1u32).unwrap() });
+    tree.ref.declare(m_std, s_answer, .decl(d_answer), .public)! {
+        _ => std.panic.panic("declare answer"),
+    }
+    let _ =
+        tree.ref.implicit_packages.insert(ExportSlotKey { module: m_std, name: s_builtin }, pkg_builtin);
+    tree.ref.add_glob(m_std, m_prelude, .private_vis)! {
+        _ => std.panic.panic("add_glob"),
+    }
+    tree.ref.providers.push(Provider { pkg: pkg_builtin, module: m_prelude });
+    tree
+        .ref
+        .expansions
+        .push(
+            ExpansionRecord {
+                id: ExpansionId.new(1u32).unwrap(),
+                call: DiagSpan.new(f_std, 10u32, 4u32),
+                output: DiagSpan.new(f_exp, 0u32, 8u32),
+                definition: DiagSpan.new(f_builtin, 0u32, 5u32),
+                included_path: s_inc,
+            },
+        );
+    let _ =
+        tree
+            .ref
+            .negative_deps
+            .insert(
+                NegativeExportDep { subscriber: m_std, watched: m_prelude, absent_name: s_missing },
+                true,
+            );
+
+    let base = PackageSetBase { tree: tree, next_decl_raw: 4u32, next_scope_raw: 3u32 }
+    var protocols = Vec<FlresProtocolEntry>.new();
+    protocols.push(FlresProtocolEntry { kind: 7u32, key: s_proto, decl: d_answer, aux: 1u32 });
+    var deferred = Vec<FlresDeferredSource>.new();
+    deferred.push(FlresDeferredSource { decl: d_answer, file: f_std, pkg: pkg_std, module: m_std });
+    var pkg_names = Vec<SymId>.new();
+    pkg_names.push(s_builtin);
+    pkg_names.push(s_std);
+    var mod_paths = Vec<SymId>.new();
+    mod_paths.push(s_builtin);
+
+    let abi = Digest128.hash_str("flres-test-abi");
+    let ukey = Digest256.blake3_str("flres-test-upstream");
+    let merkle = Digest256.blake3_str("flres-test-merkle");
+    let meta = FlresMeta {
+        abi_hash: abi,
+        upstream_key: ukey,
+        flimg_merkle: merkle,
+        standalone: true,
+        sysroot_count: 2u32,
+        upstream_decl_end: 4u32,
+        builtin_root: m_builtin,
+        attrs_root: null,
+        std_pkg: pkg_std,
+        allocation: FlresAllocationMeta {
+            decider: d_decider,
+            default_allocator: d_alloc,
+            alloc_err_decl: d_err,
+        },
+        protocols: protocols,
+        deferred_sources: deferred,
+        package_names: pkg_names,
+        module_paths: mod_paths,
+    }
+
+    let path = std.fmt.format("/tmp/luna-resolve-flres-{}.flres", std.process.id());
+    write_flres_file(path.as_str(), base.ref, meta.ref, src_map.ref, src_pool.ref).unwrap();
+
+    -- Decode into a fresh SourceMap and StringPool with shifted initial entries.
+    var dst_map = SourceMap.new();
+    let _ = dst_map.add("preexisting/user.fl", "pub fn main() {}");
+    var dst_pool = StringPool.new();
+    let _ = dst_pool.intern("user_prefix_1").unwrap();
+    let _ = dst_pool.intern("user_prefix_2").unwrap();
+
+    var loaded =
+        read_flres_file(path.as_str(), dst_map.ref, dst_pool.ref, .expected_abi = abi, .expected_key = ukey)
+            .unwrap();
+    std.panic.assert_eq(loaded.base.next_decl_raw, 4u32);
+    std.panic.assert_eq(loaded.base.next_scope_raw, 3u32);
+    std.panic.assert(loaded.meta.standalone);
+    std.panic.assert_eq(loaded.meta.sysroot_count, 2u32);
+    std.panic.assert_eq(loaded.meta.upstream_decl_end, 4u32);
+    std.panic.assert_eq(loaded.meta.flimg_merkle, merkle);
+    std.panic.assert_eq(loaded.meta.builtin_root.unwrap(), m_builtin);
+    std.panic.assert(loaded.meta.attrs_root.is_none());
+    std.panic.assert_eq(loaded.meta.std_pkg.unwrap(), pkg_std);
+    std.panic.assert_eq(loaded.meta.allocation.unwrap().decider, d_decider);
+    std.panic.assert_eq(loaded.meta.allocation.unwrap().default_allocator, d_alloc);
+    std.panic.assert_eq(loaded.meta.allocation.unwrap().alloc_err_decl, d_err);
+    std.panic.assert_eq(loaded.ref.meta.protocols.len(), 1usize);
+    std.panic.assert_eq(loaded.ref.meta.protocols[0usize].key.*, dst_pool.lookup("Copy").unwrap());
+    std.panic.assert_eq(loaded.ref.meta.deferred_sources.len(), 1usize);
+    let remapped_std_file = loaded.ref.meta.deferred_sources[0usize].file.*;
+    std.panic.assert_eq(dst_map.name(remapped_std_file).unwrap(), "library/std/lib.fl");
+    std.panic.assert_eq(dst_map.text(remapped_std_file).unwrap(), "");
+    std.panic.assert(dst_pool.lookup("unused_noise").is_none());
+
+    let dst_answer = dst_pool.lookup("answer").unwrap();
+    std.panic.assert(dst_answer != s_answer);
+    std.panic.assert_eq(loaded.ref.base.tree.lookup(m_std, dst_answer).unwrap().unwrap(), .decl(d_answer));
+    std
+        .panic
+        .assert_eq(
+            loaded.ref.base.tree.decl_for_item(remapped_std_file, TokenId.new(4u32).unwrap()).unwrap(),
+            d_answer,
+        );
+    let (canon_mod, canon_name) = loaded.ref.base.tree.canonical_decl(d_answer).unwrap();
+    std.panic.assert_eq(canon_mod, m_std);
+    std.panic.assert_eq(canon_name, dst_answer);
+    std
+        .panic
+        .assert(
+            loaded
+                .ref
+                .base
+                .tree
+                .invalidated(
+                    m_std,
+                    ExportSlotKey { module: m_prelude, name: dst_pool.lookup("absent_item").unwrap() },
+                ),
+        );
+    std.panic.assert_eq(loaded.ref.base.tree.expansions.len(), 1usize);
+    std
+        .panic
+        .assert_eq(
+            loaded.ref.base.tree.expansions[0usize].included_path.*.unwrap(),
+            dst_pool.lookup("inc.fl").unwrap(),
+        );
+
+    -- Verify corruption, truncation, bad magic, bad version, ABI mismatch, and key mismatch.
+    var raw = encode_flres(base.ref, meta.ref, src_map.ref, src_pool.ref).unwrap();
+    std
+        .panic
+        .assert(
+            decode_flres(
+                raw.as_slice(),
+                dst_map.ref,
+                dst_pool.ref,
+                .expected_abi = Digest128.hash_str("wrong-abi"),
+            )
+                matches error FlresErr.AbiMismatch,
+        );
+    std
+        .panic
+        .assert(
+            decode_flres(
+                raw.as_slice(),
+                dst_map.ref,
+                dst_pool.ref,
+                .expected_key = Digest256.blake3_str("wrong-key"),
+            )
+                matches error FlresErr.KeyMismatch,
+        );
+
+    -- Tamper one payload byte -> ChecksumMismatch before any count allocation!
+    raw.as_slice()[90usize].* = builtin.math.bit_xor(raw.as_slice()[90usize].*, 1u8);
+    std
+        .panic
+        .assert(
+            decode_flres(raw.as_slice(), dst_map.ref, dst_pool.ref) matches error FlresErr.ChecksumMismatch,
+        );
+    raw.as_slice()[90usize].* = builtin.math.bit_xor(raw.as_slice()[90usize].*, 1u8);
+
+    -- Bad version
+    raw.as_slice()[4usize].* = 9u8;
+    std
+        .panic
+        .assert(
+            decode_flres(raw.as_slice(), dst_map.ref, dst_pool.ref)
+                matches error FlresErr.UnsupportedVersion,
+        );
+    raw.as_slice()[4usize].* = 1u8;
+
+    -- Bad magic
+    raw.as_slice()[0usize].* = 0u8;
+    std
+        .panic
+        .assert(
+            decode_flres(raw.as_slice(), dst_map.ref, dst_pool.ref) matches error FlresErr.InvalidMagic,
+        );
+    raw.as_slice()[0usize].* = 70u8;
+
+    -- Truncated
+    let raw_slice = raw.as_slice();
+    let short = raw_slice.slice(0usize, 32usize).unwrap();
+    std.panic.assert(decode_flres(short, dst_map.ref, dst_pool.ref) matches error FlresErr.Truncated);
+
+    std.fs.remove_file(path.as_str()).unwrap();
 }
