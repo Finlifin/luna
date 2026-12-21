@@ -187,7 +187,15 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn from_spec(cmd_spec: ArgSpec) -> !AllocErr Self {
+    pub fn from_spec(cmd_spec: ArgSpec) -> !AllocErr Self
+    where
+        outcomes
+            modify(A.as(Allocator).alloc_state_view(alloc))
+                and read(cmd_spec'cell, cmd_spec'reach, .heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
+    {
         let id = String<.A = A, .allocator = alloc>.from_str(cmd_spec.id)!;
         let has_long = cmd_spec.descriptor.long_name matches _?;
         let long_raw: str = cmd_spec.descriptor.long_name match {

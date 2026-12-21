@@ -67,8 +67,12 @@ pub struct DenseEntry where V {
 }
 
 impl Clone for DenseEntry<V> where V :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        V.as(Clone).clone_view(self.value)
+    }
+
     fn clone(*self) -> Self {
-        Self.new(self.key.*, V.clone(self.value))
+        DenseEntry<V> { key: self.key.*, value: V.clone(self.value) }
     }
 }
 

@@ -183,7 +183,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -218,7 +218,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -243,6 +243,7 @@ where
     where
         R,
         c: Type.vars.Closure,
+        requires nonescaping_args(f),
         outcomes
             modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
@@ -255,7 +256,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -272,7 +273,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -287,7 +288,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -340,6 +341,7 @@ where
     where
         c: Type.vars.Closure,
         requires repeatable(f),
+        requires nonescaping_args(f),
         outcomes
             modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {

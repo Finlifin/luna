@@ -111,7 +111,9 @@ impl DebugInfo {
             _ => return null,
         }
         let text = name.as_str();
-        unsafe { api.LLVMDIBuilderCreateBasicType.get()(self.raw.*, text.ptr(), text.len(), bits, encoding, 0i32) }
+        unsafe {
+            api.LLVMDIBuilderCreateBasicType.get()(self.raw.*, c.ConstPtr<u8>.from_raw_unchecked(text.ptr().addr()), text.len(), bits, encoding, 0i32)
+        }
     }
 
     fn attach(*self, function: Handle, line: u32, source: Handle) -> !LlvmErr void {
@@ -121,8 +123,10 @@ impl DebugInfo {
         return error LlvmErr.Parameter while first_block.is_none();
         return error LlvmErr.Duplicate while unsafe { api.LLVMGetSubprogram.get()(function) }.is_some();
         var size = 0usize;
-        let borrowed? = unsafe { api.LLVMGetValueName2.get()(function, size.ref) } else { return error LlvmErr.InvalidName; }
-        let name = unsafe { borrowed.as_flurry_ptr() }
+        let borrowed? = unsafe { api.LLVMGetValueName2.get()(function, c.Ptr<usize>.from_raw_unchecked(size.ref.addr())) } else {
+            return error LlvmErr.InvalidName;
+        }
+        let name = borrowed.as_const();
         let types = Vec<?Handle>.new();
         if self.detail.* == .full {
             let result = unsafe { api.LLVMGetReturnType.get()(api.LLVMGlobalGetValueType.get()(function)) }
@@ -134,7 +138,10 @@ impl DebugInfo {
             }
         }
         let location = unsafe {
-            let signature = api.LLVMDIBuilderCreateSubroutineType.get()(self.raw.*, source, types.as_ptr(), types.len().as(u32), 0i32);
+            let signature =
+                api
+                    .LLVMDIBuilderCreateSubroutineType
+                    .get()(self.raw.*, source, c.ConstPtr<?Handle>.from_raw_unchecked(types.as_ptr().addr()), types.len().as(u32), 0i32);
             let linkage = api.LLVMGetLinkage.get()(function);
             let local = if linkage == 8i32 or linkage == 9i32 { 1i32 } else { 0i32 }
             let sub =
@@ -242,20 +249,33 @@ impl DebugInfo {
         } else if unsafe { api.LLVMGetTypeKind.get()(slot.ty) } == 12i32 {
             return error LlvmErr.Width while pointer_bits != 32u32 and pointer_bits != 64u32;
             unsafe {
-                api.LLVMDIBuilderCreatePointerType.get()(self.raw.*, null, pointer_bits.as(u64), pointer_bits, 0u32, type_name.ptr(), type_name.len())
+                api
+                    .LLVMDIBuilderCreatePointerType
+                    .get()(
+                        self.raw.*,
+                        null,
+                        pointer_bits.as(u64),
+                        pointer_bits,
+                        0u32,
+                        c.ConstPtr<u8>.from_raw_unchecked(type_name.ptr().addr()),
+                        type_name.len(),
+                    )
             }
         } else {
             return error LlvmErr.InvalidName while type_name.is_empty();
-            unsafe { api.LLVMDIBuilderCreateUnspecifiedType.get()(self.raw.*, type_name.ptr(), type_name.len()) }
+            unsafe {
+                api.LLVMDIBuilderCreateUnspecifiedType.get()(self.raw.*, c.ConstPtr<u8>.from_raw_unchecked(type_name.ptr().addr()), type_name.len())
+            }
         }
 
         -- The metadata, scope and basic block all belong to the same
         -- module. LLVM copies the name and owns the completed declaration.
         unsafe {
+            let name_ptr = c.ConstPtr<u8>.from_raw_unchecked(name.ptr().addr());
             let variable = if argument is n? do {
-                api.LLVMDIBuilderCreateParameterVariable.get()(self.raw.*, scope, name.ptr(), name.len(), n, file, line, ty, 1i32, 0i32)
+                api.LLVMDIBuilderCreateParameterVariable.get()(self.raw.*, scope, name_ptr, name.len(), n, file, line, ty, 1i32, 0i32)
             } else {
-                api.LLVMDIBuilderCreateAutoVariable.get()(self.raw.*, scope, name.ptr(), name.len(), file, line, ty, 1i32, 0i32, 0u32)
+                api.LLVMDIBuilderCreateAutoVariable.get()(self.raw.*, scope, name_ptr, name.len(), file, line, ty, 1i32, 0i32, 0u32)
             }
             let expr = api.LLVMDIBuilderCreateExpression.get()(self.raw.*, null, 0usize);
             let loc = api.LLVMDIBuilderCreateDebugLocation.get()(module.context.*.raw.*, line, column, scope, null);

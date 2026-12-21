@@ -44,7 +44,7 @@ pub fn random_range_i64(low: i64, high_exclusive: i64) -> #Random !PrngErr i64 {
     return error PrngErr.InvalidRange while low >= high_exclusive;
     let low_u = low'bitvec.as(u64);
     let span = high_exclusive'bitvec.as(u64).wrapping_sub(low_u);
-    let off = random_bounded_u64(span)!;
+    let off = random_bounded_u64(span)#!;
     low_u.wrapping_add(off)'bitvec.as(i64)
 }
 
@@ -62,7 +62,7 @@ pub fn random_normal(.mean: f64 = 0.0, .std_dev: f64 = 1.0) -> #Random !PrngErr 
     while raw'bitvec[11..64].as(u64) == 0u64 {
         raw = Random()#;
     }
-    let (z0, _) = box_muller(u64_to_unit_f64(raw), random_f64());
+    let (z0, _) = box_muller(u64_to_unit_f64(raw), random_f64()#);
     mean + std_dev * z0
 }
 
@@ -70,12 +70,12 @@ pub fn random_bernoulli(p: f64) -> #Random !PrngErr bool {
     return error PrngErr.InvalidParameter while not math.isfinite(p) or p < 0.0 or p > 1.0;
     return false while p <= 0.0;
     return true while p >= 1.0;
-    random_f64() < p
+    random_f64()# < p
 }
 
 pub fn random_exponential(rate: f64) -> #Random !PrngErr f64 {
     return error PrngErr.InvalidParameter while not math.isfinite(rate) or rate <= 0.0;
-    -math.log(1.0 - random_f64()) / rate
+    -math.log(1.0 - random_f64()#) / rate
 }
 
 pub fn random_shuffle(slice: Slice<T>) -> #Random void
@@ -85,7 +85,7 @@ where
 {
     var remaining = slice.len();
     while remaining > 1usize {
-        let j = random_bounded_u64(remaining.as(u64))! {
+        let j = random_bounded_u64(remaining.as(u64))#! {
             _ => std.process.abort(),
         }
         remaining -= 1usize;
