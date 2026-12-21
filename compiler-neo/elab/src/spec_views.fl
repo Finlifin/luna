@@ -6,7 +6,7 @@
 use exprs.{Expressions, ty}
 use input.UnitInput;
 use luna_base.{DeclId, ExtraSlice, SymId, emit_diag}
-use luna_body_ir.{BodyExprView, BodyIr, ExprId, ImplFrame, RawOp, pack2, pack_sub}
+use luna_body_ir.{BodyExprView, BodyIr, BodyOperand, ExprId, ImplFrame, RawOp, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId, HirOwnerRecord}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -166,7 +166,7 @@ pub fn direct_view_root(
 ) -> ?TermId where quote fc: *Fcu {
     return null while input.builtin_root.is_none();
     let pool = fc.pool;
-    let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
+    let sig = sigs.function_core(fc, sigs.published_sig(fc, decl)?)?;
     let result = TermId.from_raw(pool.extra_word(sig, 0usize)?)?;
     return null while pool.tag_of(result) != RawTermTag.refinement
         or pool.extra_word(result, 1usize) != TermId.ty_reachability.raw_u32();
@@ -305,14 +305,125 @@ fn free_view_call(b: *sigs.Binder, id: HirNodeId, path: TermId) -> ?TermId {
         or pool.extra_word(call, 3usize) != 1u32
         or pool.extra_word(call, 4usize) != path.raw_u32();
     let decl = DeclId.new(pool.extra_word(call, 0usize)?)?;
-    let file = b.input.*.for_decl(decl)?;
-    let target = file.owner(decl)?;
-    return null while target.lexical_parent.is_some() or not target.modifiers.is_spec;
-    let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
+    if b.input.*.for_decl(decl) is file? do {
+        let target = file.owner(decl)?;
+        return null while target.lexical_parent.is_some() or not target.modifiers.is_spec;
+    } else {
+        return null while not sigs.is_spec_decl(fc, decl);
+        let meta = fc.metadata(decl)! {
+            _ => return null,
+        }
+        return null while meta.inherent_member;
+    }
+    let sig = sigs.function_core(fc, sigs.published_sig(fc, decl)?)?;
     return null while pool.extra_word(sig, 1usize) != 1u32;
     let formal = TermId.from_raw(pool.extra_word(sig, 2usize)?)?;
     return null while pool.tag_of(formal) != RawTermTag.pointer;
     call
+}
+
+fn mounted_body_root(body: *luna_body_ir.BodyIr) -> ?ExprId {
+    var cur = expr_stage.query_root(body)?;
+    for _ in 0usize..16usize {
+        let view = BodyExprView<.body = body> { id: cur }
+        if view is .control_flow(.ret(inner)) do {
+            cur = inner?;
+            continue;
+        }
+        return cur;
+    }
+    null
+}
+
+fn mounted_empty_view(fc: *Fcu, start: DeclId) -> ?DeclId {
+    var cur = start;
+    for _ in 0usize..128usize {
+        return null while not sigs.is_spec_decl(fc, cur);
+        let sig = sigs.function_core(fc, sigs.published_sig(fc, cur)?)?;
+        return null while fc.pool.extra_word(sig, 1usize) != 0u32
+            or fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
+        let next: ?DeclId = do {
+            let loaded = fc.body_or_load(cur)! {
+                _ => return null,
+            }
+            let guard = loaded?;
+            let body = guard.view();
+            let root = mounted_body_root(body)?;
+            let view = BodyExprView<.body = body> { id: root }
+            view match {
+                .spec_op(.root { empty: true, kind: 0u32 }) => return cur,
+                .call(.simple { callee, arguments }) if arguments.len == 0u32 => {
+                    let target = BodyExprView<.body = body> { id: callee }
+                    let .constant(.function(d)) = target else { return null; }
+                    d
+                },
+                .call(.function { decl: d, arguments }) if arguments.len() == 0usize => d,
+                _ => return null,
+            }
+        }
+        cur = next?;
+    }
+    null
+}
+
+fn mounted_empty_effect(fc: *Fcu, start: DeclId) -> bool {
+    var cur = start;
+    for _ in 0usize..128usize {
+        return false while not sigs.is_spec_decl(fc, cur);
+        let sig? = sigs.published_sig(fc, cur) else { return false; }
+        let core? = sigs.function_core(fc, sig) else { return false; }
+        return false while fc.pool.extra_word(core, 1usize) != 0u32
+            or fc.pool.extra_word(core, 0usize) != TermId.ty_memory_effect.raw_u32();
+        let next: ?DeclId = do {
+            let loaded = fc.body_or_load(cur)! {
+                _ => return false,
+            }
+            let guard? = loaded else { return false; }
+            let body = guard.view();
+            let root? = mounted_body_root(body) else { return false; }
+            let view = BodyExprView<.body = body> { id: root }
+            view match {
+                .spec_op(.atomic_effect { kind: 6u8, view: null, target: null }) => return true,
+                .call(.simple { callee, arguments }) if arguments.len == 0u32 => {
+                    let target = BodyExprView<.body = body> { id: callee }
+                    let .constant(.function(d)) = target else { return false; }
+                    d
+                },
+                .call(.function { decl: d, arguments }) if arguments.len() == 0usize => d,
+                _ => return false,
+            }
+        }
+        let follow? = next else { return false; }
+        cur = follow;
+    }
+    false
+}
+
+fn mounted_identity_pack(fc: *Fcu, decl: DeclId) -> bool {
+    return false while not sigs.is_spec_decl(fc, decl);
+    let saved? = sigs.published_sig(fc, decl) else { return false; }
+    let sig? = sigs.function_core(fc, saved) else { return false; }
+    return false while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32()
+        or fc.pool.extra_word(sig, 1usize) != 1u32
+        or fc.pool.extra_word(sig, 2usize) != TermId.ty_memory_view.raw_u32();
+    let loaded = fc.body_or_load(decl)! {
+        _ => return false,
+    }
+    let guard? = loaded else { return false; }
+    let body = guard.view();
+    let root? = mounted_body_root(body) else { return false; }
+    let view = BodyExprView<.body = body> { id: root }
+    view match {
+        .local_read(slot) => slot.index() == 0usize,
+        .spec_op(.union_views(items)) if items.len == 1u32 => {
+            let raw = body.extra_slice()[items.start_usize()].*;
+            let child? = ExprId.new(raw) else { return false; }
+            let inner = BodyExprView<.body = body> { id: child }
+            let .local_read(slot) = inner else { return false; }
+            slot.index() == 0usize
+        },
+        _ => false,
+    }
 }
 
 -- An unknown specification and a checked empty view have different
@@ -333,10 +444,15 @@ fn empty_projection(fc: *Fcu, input: UnitInput, expression: HirNodeId) -> ?TermI
             let data = [target.raw_u32(), TermId.ty_memory_view.raw_u32(), 0u32, 0u32];
             return fc.pool.intern(RawTermTag.comptime_call, 0u32, data.as_slice());
         }
-        file = input.for_decl(target)?;
+        let next_file? = input.for_decl(target) else {
+            let leaf = mounted_empty_view(fc, target)?;
+            let data = [leaf.raw_u32(), TermId.ty_memory_view.raw_u32(), 0u32, 0u32];
+            return fc.pool.intern(RawTermTag.comptime_call, 0u32, data.as_slice());
+        }
+        file = next_file;
         let owner = file.owner(target)?;
         return null while not owner.modifiers.is_spec;
-        let sig = sigs.function_core(fc, fc.decls.signature(target)?.term())?;
+        let sig = sigs.function_core(fc, sigs.published_sig(fc, target)?)?;
         return null while fc.pool.extra_word(sig, 1usize) != 0u32
             or fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
         id = single_expression(file, owner.body?)?;
@@ -380,7 +496,7 @@ fn forwarded_view(
             _ => return null,
         }
 
-        let sig = sigs.function_core(fc, fc.decls.signature(selected)?.term())?;
+        let sig = sigs.function_core(fc, sigs.published_sig(fc, selected)?)?;
         return null while fc.pool.extra_word(sig, 1usize) != 1u32;
         let formal = TermId.from_raw(fc.pool.extra_word(sig, 2usize)?)?;
         return null while fc.pool.tag_of(formal) != RawTermTag.pointer;
@@ -455,7 +571,7 @@ fn single_expression(input: UnitInput, body: HirNodeId) -> ?HirNodeId {
 fn identity_pack(fc: *Fcu, file: UnitInput, decl: DeclId) -> ?SymId {
     let owner = file.owner(decl)?;
     return null while not owner.modifiers.is_spec;
-    let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
+    let sig = sigs.function_core(fc, sigs.published_sig(fc, decl)?)?;
     return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32()
         or fc.pool.extra_word(sig, 1usize) != 1u32
         or fc.pool.extra_word(sig, 2usize) != TermId.ty_memory_view.raw_u32();
@@ -488,7 +604,7 @@ fn is_pack_call(fc: *Fcu, input: UnitInput, id: HirNodeId) -> bool {
     let .expr(e) = row.element else { return false; }
     return false while h.expr_tag(e) != .call or row.flags != 0u16;
     let target? = input.resolved(h.child(id, 0usize).unwrap()) else { return false; }
-    let file? = input.for_decl(target) else { return false; }
+    let file? = input.for_decl(target) else { return mounted_identity_pack(fc, target); }
     identity_pack(fc, file, target).is_some()
 }
 
@@ -526,7 +642,7 @@ fn inherited_view(
         _ => return null,
     }
     let required = binder.member(iface, method.name)?;
-    let sig = sigs.function_core(fc, fc.decls.signature(required)?.term())?;
+    let sig = sigs.function_core(fc, sigs.published_sig(fc, required)?)?;
     let pool = fc.pool;
     let result = TermId.from_raw(pool.extra_word(sig, 0usize)?)?;
     return null while pool.tag_of(result) != RawTermTag.refinement
@@ -604,7 +720,7 @@ pub fn view_decision(
         or .resolved_param
         or .projection
         or .deref);
-    let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
+    let sig = sigs.function_core(fc, sigs.published_sig(fc, decl)?)?;
     return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
 
     sigs.bind_parameters<fc>(input, unit)! {
@@ -906,8 +1022,8 @@ fn forwarded_method_views(
     let file? = input.for_decl(selected) else { return .rejected; }
     let target_owner? = file.owner(selected) else { return .rejected; }
     return .rejected while not target_owner.modifiers.is_spec;
-    let saved_sig? = fc.decls.signature(selected) else { return .rejected; }
-    let sig? = sigs.function_core(fc, saved_sig.term()) else { return .rejected; }
+    let saved_sig? = sigs.published_sig(fc, selected) else { return .rejected; }
+    let sig? = sigs.function_core(fc, saved_sig) else { return .rejected; }
     return .rejected while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
     let arity = fc.pool.extra_word(sig, 1usize).unwrap_or(0u32).as(usize);
     return .rejected while arity == 0usize or call.children.len_usize() != arity;
@@ -1028,8 +1144,8 @@ fn transparent_paths(
     return false while fuel == 0u32;
     let owner? = input.owner(decl) else { return false; }
     return false while not owner.modifiers.is_spec;
-    let sig_saved? = fc.decls.signature(decl) else { return false; }
-    let sig? = sigs.function_core(fc, sig_saved.term()) else { return false; }
+    let sig_saved? = sigs.published_sig(fc, decl) else { return false; }
+    let sig? = sigs.function_core(fc, sig_saved) else { return false; }
     return false while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
     var binder = sigs.Binder.open(fc, input, decl)! {
         _ => return false,
@@ -1438,7 +1554,20 @@ fn effect_result(
     let body = state.unit.*.body.body;
     let resolved? = invocation(body, value) else { return value; }
     let (call, bound_to_instance) = applied_spec(state, resolved)!;
-    let file? = state.input.*.for_decl(call.func) else { return value; }
+    let file? = state.input.*.for_decl(call.func) else {
+        if mounted_empty_effect(fc, call.func) {
+            let operands = [BodyOperand.word(u32.MAX), .word(u32.MAX)];
+            return state
+                .packet(
+                    state.node(state.site.*),
+                    RawOp.mem_effect_atomic,
+                    .word(6u32),
+                    operands.as_slice(),
+                    ty(TermId.ty_memory_effect),
+                );
+        }
+        return value;
+    }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
     let root? = owner.body else { return value; }
@@ -1750,7 +1879,12 @@ fn referent(
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let resolved? = invocation(state.unit.*.body.body, value) else { return value; }
     let (call, _) = applied_spec(state, resolved)!;
-    let file? = state.input.*.for_decl(call.func) else { return value; }
+    let file? = state.input.*.for_decl(call.func) else {
+        if mounted_empty_view(fc, call.func).is_some() {
+            return state.emit(n, RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), ty(TermId.ty_memory_view));
+        }
+        return value;
+    }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
 

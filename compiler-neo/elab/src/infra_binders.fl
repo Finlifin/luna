@@ -327,7 +327,7 @@ impl:binders Binder {
             modify(self, binder, values, substitutions)
                 and read(args, names, named, addresses, .heap, .external)
                 and write(.heap, .external)
-                and kill(.heap, .external)
+                and kill(self.fc.*.decls, self.fc.*.pool, .heap, .external)
                 and system(),
     {
         let fc = self.fc.*;

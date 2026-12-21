@@ -1295,7 +1295,7 @@ where
         modify(fc, builder, pending)
             and read(.heap, .external)
             and write(.heap, .external)
-            and kill(fc.pool.bindings_view(), builder, .heap, .external)
+            and kill(fc.decls, fc.pool, fc.pool.bindings_view(), builder, .heap, .external)
             and system(),
 {
     var first: ?ElabErr = null;

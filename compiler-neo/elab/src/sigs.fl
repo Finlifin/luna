@@ -336,10 +336,136 @@ pub fn initializer_reference(fc: *Fcu, input: UnitInput, id: HirNodeId) -> ?Decl
     let owner = file.owner(decl)?;
     return null while not (owner.item_tag
         matches .struct_def or .enum_def or .newtype_def or .union_def or .typealias_def);
-    let sig = fc.decls.signature(decl)?.term();
+    let sig = published_sig(fc, decl)?;
     let head = infra_reflect.head(fc, sig)?;
     let scope = input.for_decl(head)?;
     infra_scopes.child_named(scope, head, name)
+}
+
+fn published_sig(fc: *Fcu, id: DeclId) -> ?TermId {
+    let saved = fc.signature(id)! {
+        _ => return null,
+    }
+    saved?.term()
+}
+
+fn is_comptime_decl(fc: *Fcu, id: DeclId) -> bool {
+    if fc.decls.source(id) is src? do {
+        return src.owner.modifiers.is_comptime;
+    }
+    if fc.metadata(id) is meta! do {
+        return true while meta.comptime_phase;
+    }
+    let raw? = published_sig(fc, id) else { return false; }
+    let inner = if fc.pool.tag_of(raw) == RawTermTag.pure_function {
+        TermId.from_raw(fc.pool.data_of(raw)).unwrap_or(raw)
+    } else {
+        raw
+    }
+    fc.pool.tag_of(inner) matches .comptime_function or .nf_function or .nf_function_collected
+}
+
+fn is_pure_comptime_decl(fc: *Fcu, id: DeclId) -> bool {
+    if fc.decls.source(id) is src? do {
+        return src.owner.modifiers.is_comptime and src.owner.modifiers.is_pure;
+    }
+    let raw? = published_sig(fc, id) else { return false; }
+    return false while fc.pool.tag_of(raw) != RawTermTag.pure_function;
+    let inner? = TermId.from_raw(fc.pool.data_of(raw)) else { return false; }
+    fc.pool.tag_of(inner) matches .comptime_function or .nf_function or .nf_function_collected
+}
+
+fn is_spec_decl(fc: *Fcu, id: DeclId) -> bool {
+    if fc.decls.source(id) is src? do {
+        return src.owner.modifiers.is_spec;
+    }
+    let summary = fc.summary(id)! {
+        _ => return false,
+    }
+    if summary is info? do {
+        return info.flags.is_spec;
+    }
+    false
+}
+
+struct BodyCloneWire {
+    words: Vec<u32>,
+    pos: usize = 0usize,
+}
+
+impl luna_body_ir.BodyWordSink for BodyCloneWire {
+    assoc Err: Type = ElabErr;
+
+    fn put(*self, word: u32) -> !ElabErr void {
+        self.words.push(word);
+    }
+
+    fn put_term(*self, term: TermId) -> !ElabErr void {
+        self.words.push(term.raw_u32());
+    }
+
+    fn put_env(*self, env: luna_pool.RuntimeEnvId) -> !ElabErr void {
+        self.words.push(env.raw_u32());
+    }
+
+    fn put_decl(*self, decl: DeclId) -> !ElabErr void {
+        self.words.push(decl.raw_u32());
+    }
+
+    fn put_symbol(*self, sym: SymId) -> !ElabErr void {
+        self.words.push(sym.raw_u32());
+    }
+}
+
+impl luna_body_ir.BodyWordSource for BodyCloneWire {
+    assoc Err: Type = ElabErr;
+
+    fn get(*self) -> !ElabErr u32 {
+        let idx = self.pos.*;
+        let w = self.words.get(idx).ok_or(ElabErr.InvalidDeclaration)!;
+        self.pos.* = idx + 1usize;
+        w
+    }
+
+    fn resolve_term(*self, raw: u32) -> !ElabErr TermId {
+        TermId.from_raw(raw).ok_or(ElabErr.InvalidDeclaration)
+    }
+
+    fn resolve_env(*self, raw: u32) -> !ElabErr luna_pool.RuntimeEnvId {
+        luna_pool.RuntimeEnvId.new(raw).ok_or(ElabErr.InvalidDeclaration)
+    }
+
+    fn resolve_decl(*self, raw: u32) -> !ElabErr DeclId {
+        DeclId.new(raw).ok_or(ElabErr.InvalidDeclaration)
+    }
+
+    fn resolve_symbol(*self, raw: u32) -> !ElabErr SymId {
+        SymId.new(raw).ok_or(ElabErr.InvalidDeclaration)
+    }
+}
+
+-- Demand-load a local or mounted upstream body and drop the declaration read
+-- guard before returning, avoiding RwLock self-deadlock on nested lookups.
+fn load_owned_body(fc: *Fcu, id: DeclId) -> ?luna_body_ir.BodyIr {
+    let loaded = fc.body_or_load(id)! {
+        _ => return null,
+    }
+    let guard = loaded?;
+    var wire = BodyCloneWire { words: Vec<u32>.with_capacity(64usize) }
+    guard.view().write_words(wire.ref)! {
+        _ => return null,
+    }
+    luna_body_ir.BodyIr.read_words(wire.ref)! {
+        _ => return null,
+    }
+}
+
+fn body_has_inline_control(fc: *Fcu, id: DeclId) -> ?bool {
+    let loaded = fc.body_or_load(id)! {
+        _ => return null,
+    }
+    let guard = loaded?;
+    guard.view().flags.*.has_inline_control
 }
 
 use infra_binders.has;

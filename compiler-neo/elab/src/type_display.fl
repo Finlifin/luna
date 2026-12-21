@@ -134,7 +134,7 @@ impl TypePrinter {
             let (level, slot, sort) = pool.bound_parts(term);
             return null while level != 0u32 or sort != 2u32;
 
-            let signature = self.fc.decls.signature(owner)?.term();
+            let signature = sigs.published_sig(self.fc, owner)?;
             let function = sigs.function_core(self.fc, signature)?;
             let param = TermId.from_raw(pool.extra_word(function, 2usize + slot.as(usize))?)?;
 
@@ -432,8 +432,8 @@ impl TypePrinter {
 
     fn argument_label(self, out: *String, term: TermId, index: usize) {
         let id? = self.owner else { return; }
-        let sig? = self.fc.decls.signature(id) else { return; }
-        if sigs.function_core(self.fc, sig.term()) == term {
+        let sig? = sigs.published_sig(self.fc, id) else { return; }
+        if sigs.function_core(self.fc, sig) == term {
             out.push_str(self.parameter_name(id, .argument, index));
             out.push_str(": ");
         }

@@ -125,8 +125,7 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
                 );
         }
 
-        let info = fc.decls.source(member).ok_or(ElabErr.InvalidDeclaration)!;
-        return error ElabErr.InvalidCall while info.owner.modifiers.is_comptime
+        return error ElabErr.InvalidCall while sigs.is_comptime_decl(fc, member)
             or self.member_binder(member)!;
         var inputs = Vec<TypeRef>.new();
 

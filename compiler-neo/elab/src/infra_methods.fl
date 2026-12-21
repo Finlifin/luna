@@ -98,8 +98,8 @@ struct MethodPair {
 derive Clone, Copy for MethodPair;
 
 fn signature(b: *Binder) -> !ElabErr TermId {
-    if b.fc.*.decls.signature(b.decl.*) is published? do {
-        return published.term();
+    if sigs.published_sig(b.fc.*, b.decl.*) is published? do {
+        return published;
     }
     let declaration = b.owner.*;
     let attrs = infra_attrs.read(b)!;
@@ -303,11 +303,10 @@ where
         modify(b, pending)
             and read(args, slots, .heap, .external)
             and write(.heap, .external)
-            and kill(b.fc.*.pool.bindings_view(), .heap, .external)
+            and kill(b.fc.*.decls, b.fc.*.pool, b.fc.*.pool.bindings_view(), .heap, .external)
             and system(),
 {
     let fc = b.fc.*;
-    let pool = fc.pool;
     var declared = b.nested(pair.contract)!;
     var provided = b.nested(pair.implementation)!;
     let a = declared.owner.modifiers;
@@ -332,16 +331,16 @@ where
     declared.ref.check_applied_views()!;
     return while expected == given;
 
-    let count = pool.extra_word(expected, 1usize).unwrap().as(usize);
-    let width = pool.extra_slice(expected).len_usize();
-    return error ElabErr.TypeMismatch while pool.extra_word(given, 1usize).unwrap().as(usize) != count
-        or pool.extra_slice(given).len_usize() != width;
+    let count = fc.pool.extra_word(expected, 1usize).unwrap().as(usize);
+    let width = fc.pool.extra_slice(expected).len_usize();
+    return error ElabErr.TypeMismatch while fc.pool.extra_word(given, 1usize).unwrap().as(usize) != count
+        or fc.pool.extra_slice(given).len_usize() != width;
     var scope = b.nested(iface)!;
     var instance = Interface { scope: scope.ref, subject: subject, args: args, slots: slots }
 
     for i in 0usize..width {
-        let left = pool.extra_word(expected, i).unwrap();
-        let right = pool.extra_word(given, i).unwrap();
+        let left = fc.pool.extra_word(expected, i).unwrap();
+        let right = fc.pool.extra_word(given, i).unwrap();
         continue while left == right;
         return error ElabErr.TypeMismatch while i == 1usize or i >= count + 2usize;
         instance.delayed = false;

@@ -595,11 +595,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     -- again. Runtime state and unknown subjects retain both arms.
     fn selected_condition(*self, condition: ExprId) -> ?bool {
         return null while self.unit.*.subst.is_empty() or self.phase() != .comptime_phase;
-        let needs_expansion = do {
-            let checked = fc.decls.body(self.source_owner())?;
-            checked.view().flags.*.has_inline_control
-        }
-        return null while not needs_expansion;
+        let owner = self.source_owner();
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
         let .reflection(.query { op, selector, operand }) = view else { return null; }
@@ -608,6 +604,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let .constant(.type_value(t)) = argument else { return null; }
         let tag = fc.pool.tag_of(t.core);
         return null while (tag matches .bound or .bound_large or .rigid_type or .associated_type);
+        let needs_expansion = sigs.body_has_inline_control(fc, owner)?;
+        return null while not needs_expansion;
         luna_resolution.type_kind(fc, t.core, selector.as(u32))
     }
 

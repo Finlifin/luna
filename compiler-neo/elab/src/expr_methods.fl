@@ -424,11 +424,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
             continue while self.method_id(iface, name).is_none() or not self.visible_trait(iface);
 
-            let comptime_source = if fc.decls.source(iface) is row? do {
-                row.owner.modifiers.is_comptime
-            } else {
-                false
-            }
+            let comptime_source = sigs.is_comptime_decl(fc, iface);
 
             continue while comptime_source != staged;
             let instances = self.method_instances(iface, t)!;

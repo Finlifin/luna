@@ -566,7 +566,9 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let item = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!.owner(decl).unwrap();
         return error ElabErr.InvalidDeclaration while not item.modifiers.is_unsafe
             or item.modifiers.is_comptime;
-        let attrs = fc.decls.metadata(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let attrs = fc.metadata(decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
         let abi = attrs.abi.ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidDeclaration while fc.strings.get(abi) != "c";
 

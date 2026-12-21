@@ -231,10 +231,11 @@ pub fn validate_layouts(
 
     for i in 0usize..entries.len() {
         let id = entries.get(i).unwrap();
-        let sig? = fc.decls.signature(id) else { continue; }
+        let core? = sigs.published_sig(fc, id) else { continue; }
         let item = input.owner(id).unwrap();
-        let meta = fc.decls.metadata(id).unwrap();
-        let core = sig.term();
+        let meta = fc.metadata(id)! {
+            _ => continue,
+        }
         let direct = input.span(item.node);
 
         if world.layout_of(core) is error reason do {

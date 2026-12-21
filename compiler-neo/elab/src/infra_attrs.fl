@@ -235,7 +235,9 @@ pub fn pipeline_attributes(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -
 where
     quote fc: *Fcu,
     outcomes
-        modify(pt, fc, input'cell, .heap, .external) and kill(pt.scratch(), .heap, .external) and system(),
+        modify(pt, fc, input'cell, .heap, .external)
+            and kill(pt.scratch(), fc.decls, fc.pool, .heap, .external)
+            and system(),
 {
     var attrs = PipelineAttrs {}
     return attrs while not may_configure_pipeline(fc, input, decl);

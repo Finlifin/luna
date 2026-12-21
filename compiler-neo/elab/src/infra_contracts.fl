@@ -242,8 +242,7 @@ fn provide_trait(
 }
 
 fn trait_phase(fc: *Fcu, iface: DeclId, requested: StagePhase) -> StagePhase {
-    let item? = fc.decls.source(iface) else { return requested; }
-    if item.owner.modifiers.is_comptime { .comptime_phase } else { requested }
+    if sigs.is_comptime_decl(fc, iface) { .comptime_phase } else { requested }
 }
 
 fn conjuncts(
@@ -541,8 +540,8 @@ fn bind_associated(b: *Binder, unit: *UnitElab) -> !ElabErr void {
     }
 
     if families {
-        if fc.decls.signature(unit.owner.*) is published? do {
-            if sigs.function_core(fc, published.term()) is sig? do {
+        if sigs.published_sig(fc, unit.owner.*) is published? do {
+            if sigs.function_core(fc, published) is sig? do {
                 let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
 
                 for i in 0usize..count + 2usize {

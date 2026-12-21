@@ -710,20 +710,28 @@ fn stack_bound_of(
     visiting.push(decl);
     var outcome = StackBoundResult.unbounded;
     var resolved = false;
-    if fc.decls.body(decl) is published? do {
+    if fc.mounted_image_count() > 0usize {
+        if sigs.load_owned_body(fc, decl) is owned? do {
+            resolved = true;
+            outcome = inspect_body_stack(pt, input, owned.ref, subst, visiting, memo, depth);
+        }
+    } else if fc.decls.body(decl) is published? do {
         resolved = true;
         outcome = inspect_body_stack(pt, input, published.view(), subst, visiting, memo, depth);
-    } else if input is src? do {
-        if src.for_decl(decl) is file? do {
-            if file.owner(decl) is owner? do {
-                if owner.body.is_some() {
-                    resolved = true;
-                    let local = freeze.elaborate_fn_body(pt, file, decl)# {
-                        luna_base.emit_diag(_) => {},
-                    }
-                    outcome = local match {
-                        body! => inspect_body_stack(pt, input, body.ref, subst, visiting, memo, depth),
-                        error _ => .unavailable,
+    }
+    if not resolved {
+        if input is src? do {
+            if src.for_decl(decl) is file? do {
+                if file.owner(decl) is owner? do {
+                    if owner.body.is_some() {
+                        resolved = true;
+                        let local = freeze.elaborate_fn_body(pt, file, decl)# {
+                            luna_base.emit_diag(_) => {},
+                        }
+                        outcome = local match {
+                            body! => inspect_body_stack(pt, input, body.ref, subst, visiting, memo, depth),
+                            error _ => .unavailable,
+                        }
                     }
                 }
             }

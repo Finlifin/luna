@@ -184,8 +184,18 @@ impl:scopes Binder {
             source = reference(fc, file, node, sym);
         }
         let id? = source else { return error ElabErr.UnknownName; }
-        let item? = fc.decls.source(id) else { return error ElabErr.InvalidType; }
-        return error ElabErr.InvalidType while not (item.owner.item_tag matches .const_def or .static_def);
+        if fc.decls.source(id) is item? do {
+            return error ElabErr.InvalidType while not (item.owner.item_tag
+                matches .const_def or .static_def);
+        } else {
+            let meta = fc.metadata(id)! {
+                _ => return error ElabErr.InvalidType,
+            }
+            let has_const = fc.const_value(id)! {
+                _ => null,
+            }
+            return error ElabErr.InvalidType while not meta.is_static and has_const.is_none();
+        }
         fc.pool.alloc_term(RawTermTag.runtime_global, id.raw_u32())
     }
 
@@ -516,11 +526,10 @@ impl:scopes Binder {
         .replay: bool = false,
     ) -> !ElabErr TermId {
         let h = self.input.*.hir;
-        let pool = self.fc.*.pool;
         let subject = self.child(id, 0usize)!;
         let (base, domain) = self.reach_operand(subject, scope)!;
         let ty = domain.ok_or(ElabErr.InvalidPattern)!;
-        let tag = pool.tag_of(ty);
+        let tag = self.fc.*.pool.tag_of(ty);
         let .expr(expr)? = h.element(subject) else { return error ElabErr.InvalidPattern; }
         let deferred =
             tag == RawTermTag.rigid_type
@@ -555,7 +564,7 @@ impl:scopes Binder {
             seen[which].* = true;
             let value = self.child(arm, 1usize)!;
             let arm_words = [base.raw_u32(), which.as(u32)];
-            let prefix = pool.intern(RawTermTag.runtime_field, 0u32, arm_words.as_slice());
+            let prefix = self.fc.*.pool.intern(RawTermTag.runtime_field, 0u32, arm_words.as_slice());
             var binding = ReachBinding { parent: scope, guard: prefix, payload: null }
             if not optional or which == 1usize {
                 let child = self.child(pat, 0usize)!;
@@ -567,16 +576,16 @@ impl:scopes Binder {
                     var payload: ?TermId = null;
                     if not deferred {
                         let raw = if optional {
-                            pool.data_of(ty)
+                            self.fc.*.pool.data_of(ty)
                         } else {
                             return error ElabErr.InvalidType while which == 1usize
-                                and pool.extra_slice(ty).len != 3u32;
-                            pool.extra_word(ty, 2usize * which).ok_or(ElabErr.InvalidType)!
+                                and self.fc.*.pool.extra_slice(ty).len != 3u32;
+                            self.fc.*.pool.extra_word(ty, 2usize * which).ok_or(ElabErr.InvalidType)!
                         }
                         payload = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
                     }
                     let field = [prefix.raw_u32(), 0u32];
-                    let path = pool.intern(RawTermTag.runtime_field, 0u32, field.as_slice());
+                    let path = self.fc.*.pool.intern(RawTermTag.runtime_field, 0u32, field.as_slice());
                     binding.payload = ReachPayload { name: name, path: path, ty: payload }
                 }
             }

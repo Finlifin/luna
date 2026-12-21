@@ -144,20 +144,16 @@ fn open_comptime_call(
                 dependent = true;
             },
             .constant(.function(d)) if selector or not quoted.is_empty() => {
-                let is_comptime = if fc.decls.source(d) is src? do {
-                    src.owner.modifiers.is_comptime
-                } else {
-                    fc.pool.tag_of(body.ty_of(id).unwrap().core) == RawTermTag.comptime_function
-                }
+                let is_comptime =
+                    sigs.is_comptime_decl(fc, d)
+                        or fc.pool.tag_of(body.ty_of(id).unwrap().core) == RawTermTag.comptime_function;
                 return false while not is_comptime;
             },
             .call(.function { decl: d, arguments }) => {
                 if selector or not quoted.is_empty() {
-                    let is_comptime = if fc.decls.source(d) is src? do {
-                        src.owner.modifiers.is_comptime
-                    } else {
-                        fc.pool.tag_of(body.ty_of(id).unwrap().core) == RawTermTag.comptime_function
-                    }
+                    let is_comptime =
+                        sigs.is_comptime_decl(fc, d)
+                            or fc.pool.tag_of(body.ty_of(id).unwrap().core) == RawTermTag.comptime_function;
                     return false while not is_comptime;
                 }
                 for j in 0usize..arguments.len() {
@@ -182,6 +178,23 @@ fn open_comptime_call(
         }
     }
     open_quote or dependent
+}
+
+fn body_field_names_query(fc: *Fcu, decl: DeclId) -> ?u8 {
+    let loaded = fc.body_or_load(decl)! {
+        _ => return null,
+    }
+    let guard = loaded?;
+    let body = guard.view();
+    let id = query_root(body)?;
+    let query = BodyExprView<.body = body> { id: id }
+    let .reflection(.query { op: .reflect_unary, selector, operand }) = query else { return null; }
+    let param = BodyExprView<.body = body> { id: operand }
+    let .local_read(slot) = param else { return null; }
+    return null while slot.index() != 0usize;
+    let input = body.locals_slice()[slot.index()].*;
+    return null while not input.is_param or input.ty != ty(TermId.ty_type);
+    selector
 }
 
 impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
@@ -232,19 +245,8 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- the query on the incoming type. Inspect the published IR without
     -- executing an initializer or interpreting a function name.
     fn field_names_query(*self, decl: DeclId) -> ?u8 {
-        let src = fc.decls.source(decl)?;
-        return null while not src.owner.modifiers.is_comptime or not src.owner.modifiers.is_pure;
-        let guard = fc.decls.body(decl)?;
-        let body = guard.view();
-        let id = query_root(body)?;
-        let query = BodyExprView<.body = body> { id: id }
-        let .reflection(.query { op: .reflect_unary, selector, operand }) = query else { return null; }
-        let param = BodyExprView<.body = body> { id: operand }
-        let .local_read(slot) = param else { return null; }
-        return null while slot.index() != 0usize;
-        let input = body.locals_slice()[slot.index()].*;
-        return null while not input.is_param or input.ty != ty(TermId.ty_type);
-        selector
+        return null while not sigs.is_pure_comptime_decl(fc, decl);
+        body_field_names_query(fc, decl)
     }
 
     -- A shape determines its names. A shape and a known symbol can
@@ -264,12 +266,16 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 if arguments.len == 2u32 {
                     let key = ExprId.new(body.extra_slice()[first + 1usize].*)?;
                     let (subject, sym) = self.field_operands(arg, key, mark)?;
-                    let src = fc.decls.source(d)?;
-                    return null while not src.owner.modifiers.is_pure
-                        or not src.owner.modifiers.is_comptime;
+                    return null while not sigs.is_pure_comptime_decl(fc, d);
                     return self.open_field_query(d, [subject, sym].as_slice());
                 }
-                (self.field_names_query(d)?, arg)
+                let arg_view = BodyExprView<.body = body> { id: arg }
+                let .constant(.type_value(t)) = arg_view else { return null; }
+                return null while t.has_runtime_env() or arg.index() < mark.expr_len;
+                let tag = fc.pool.tag_of(t.core);
+                let found_sel = self.field_names_query(d)?;
+                return (found_sel == expr_intrinsics.STRUCT_NAMES and tag == .nominal)
+                    or (found_sel == expr_intrinsics.RECORD_NAMES and tag == .record);
             },
             _ => return null,
         }
@@ -461,6 +467,20 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         self.unit.*.body.rollback(mark);
         let ports = self.declare_pattern_ports(n, t.core, site, origin)!;
+        if fc.mounted_image_count() > 0usize {
+            let owned? = sigs.load_owned_body(fc, proof.owner) else {
+                return error ElabErr.InvalidDeclaration;
+            }
+            return copy_pattern_into(
+                self,
+                self.unit.*.body,
+                n.span,
+                proof.ref,
+                ports.as_slice(),
+                owned.ref,
+                null,
+            );
+        }
         let frozen? = fc.decls.body(proof.owner) else { return error ElabErr.InvalidDeclaration; }
         copy_pattern_into(self, self.unit.*.body, n.span, proof.ref, ports.as_slice(), frozen.view(), null)
     }
@@ -682,6 +702,19 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     u.body.body,
                     u.body.body,
                 )!
+            } else if fc.mounted_image_count() > 0usize {
+                let owned? = sigs.load_owned_body(fc, proof.owner.*) else {
+                    return error ElabErr.InvalidDeclaration;
+                }
+                copy_pattern_into(
+                    self,
+                    buffer.ref,
+                    n.span,
+                    proof,
+                    ports.as_slice(),
+                    owned.ref,
+                    u.body.body,
+                )!
             } else {
                 let frozen? = fc.decls.body(proof.owner.*) else { return error ElabErr.InvalidDeclaration; }
                 copy_pattern_into(
@@ -784,6 +817,10 @@ fn expand_fragment(
         if w.owner.* == body.owner.* {
             return copy_fragment(caller, dest, span, w, ports, body);
         }
+    }
+    if fc.mounted_image_count() > 0usize {
+        let owned? = sigs.load_owned_body(fc, w.owner.*) else { return error ElabErr.InvalidDeclaration; }
+        return copy_fragment(caller, dest, span, w, ports, owned.ref, .active = active);
     }
     let frozen? = fc.decls.body(w.owner.*) else { return error ElabErr.InvalidDeclaration; }
     copy_fragment(caller, dest, span, w, ports, frozen.view(), .active = active)

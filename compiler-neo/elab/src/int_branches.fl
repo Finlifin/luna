@@ -160,8 +160,8 @@ fn terminal(b: *Binder, id: HirNodeId) -> bool {
         return false while kind(b, file.hir.child(id, i).unwrap()) != .lit;
     }
     let fc = b.fc.*;
-    let raw? = fc.decls.signature(decl) else { return false; }
-    let sig? = sigs.function_core(fc, raw.term()) else { return false; }
+    let raw? = sigs.published_sig(fc, decl) else { return false; }
+    let sig? = sigs.function_core(fc, raw) else { return false; }
     fc.pool.extra_word(sig, 0usize) == TermId.ty_noreturn.raw_u32()
 }
 

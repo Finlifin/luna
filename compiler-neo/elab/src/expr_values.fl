@@ -284,8 +284,14 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     self.direct_target(base)
                 }
                 let d? = candidate else { return null; }
-                let row? = fc.decls.source(d) else { return null; }
-                return null while not (row.owner.item_tag matches .enum_def or .typealias_def);
+                if fc.decls.source(d) is row? do {
+                    return null while not (row.owner.item_tag matches .enum_def or .typealias_def);
+                } else {
+                    let meta = fc.metadata(d)! {
+                        _ => return null,
+                    }
+                    return null while meta.kind != .enumeration;
+                }
             }
             target_ty = self.local_type(cur)!;
         }
@@ -817,55 +823,59 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let site = self.site.*;
         if target is t? do {
             if self.nominal(t.core) is decl? do {
-                if fc.decls.source(decl) is source? do {
-                    if source.owner.item_tag == .union_def {
-                        if n.children.len_usize() != start + 1usize {
-                            return error self
-                                .reject(
-                                    .InvalidExpression,
-                                    luna_base.diag_codes.E2270,
-                                    "a union literal requires exactly one field initializer",
-                                );
-                        }
-
-                        let id = self.child(n, start)!;
-                        let entry = self.node(id);
-                        let name? = entry.name else {
-                            return error self
-                                .reject(
-                                    .InvalidExpression,
-                                    luna_base.diag_codes.E2270,
-                                    "a union literal requires a named field",
-                                );
-                        }
-
-                        self.site.* = id;
-                        let field = self.field(t, name, .constructing = true)! {
-                            .UnknownName =>
-                                return error self
-                                    .missing_member(id, t, name, "field", .construction = true),
-                            err => return error err,
-                        }
-
-                        let expr_id = if entry.element matches .clause(.property) {
-                            self.child(entry, 0usize)!
-                        } else if
-                            entry.children.is_empty()
-                                and (self.kind(id)
-                                    matches .resolved_local
-                                    or .resolved_param
-                                    or .resolved_def
-                                    or .resolved_clause_param
-                                    or .path)
-                        {
-                            id
-                        } else {
-                            return error ElabErr.InvalidExpression;
-                        }
-                        let value = self.check(expr_id, field.t)!;
-                        let operands = [BodyOperand.word(1u32), BodyOperand.expr(value)];
-                        return self.packet(n, RawOp.record, .decl(decl), operands.as_slice(), t);
+                let is_union = if fc.decls.source(decl) is source? do {
+                    source.owner.item_tag == .union_def
+                } else if fc.metadata(decl) is meta! do {
+                    meta.kind == .shared_storage
+                } else {
+                    false
+                }
+                if is_union {
+                    if n.children.len_usize() != start + 1usize {
+                        return error self
+                            .reject(
+                                .InvalidExpression,
+                                luna_base.diag_codes.E2270,
+                                "a union literal requires exactly one field initializer",
+                            );
                     }
+
+                    let id = self.child(n, start)!;
+                    let entry = self.node(id);
+                    let name? = entry.name else {
+                        return error self
+                            .reject(
+                                .InvalidExpression,
+                                luna_base.diag_codes.E2270,
+                                "a union literal requires a named field",
+                            );
+                    }
+
+                    self.site.* = id;
+                    let field = self.field(t, name, .constructing = true)! {
+                        .UnknownName =>
+                            return error self.missing_member(id, t, name, "field", .construction = true),
+                        err => return error err,
+                    }
+
+                    let expr_id = if entry.element matches .clause(.property) {
+                        self.child(entry, 0usize)!
+                    } else if
+                        entry.children.is_empty()
+                            and (self.kind(id)
+                                matches .resolved_local
+                                or .resolved_param
+                                or .resolved_def
+                                or .resolved_clause_param
+                                or .path)
+                    {
+                        id
+                    } else {
+                        return error ElabErr.InvalidExpression;
+                    }
+                    let value = self.check(expr_id, field.t)!;
+                    let operands = [BodyOperand.word(1u32), BodyOperand.expr(value)];
+                    return self.packet(n, RawOp.record, .decl(decl), operands.as_slice(), t);
                 }
             }
 
