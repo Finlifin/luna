@@ -6512,3 +6512,628 @@ test wave24_private_callee_empty_view_discharge_and_stateful_rejection {
                 matches error VerifyErr.ReadOnlyWrite(_),
         );
 }
+
+fn wave25e_source(
+    pkg: luna_base.PackageId,
+    file_raw: u32,
+    res_decl: DeclId,
+    item_tag: luna_hir.HirItemTag,
+    .is_spec: bool = false,
+    .lexical_parent: ?DeclId = null,
+    .trait_impl: ?DeclId = null,
+) -> luna_fcu.DeclSource {
+    typealias TestFileId = meta.structs.FieldType(luna_fcu.DeclSource, .file);
+    var mods = luna_base.FnModifiers.NONE;
+    mods.is_spec = is_spec;
+    let node = luna_hir.HirNodeId.new(0usize).unwrap();
+    let owner = luna_hir.HirOwnerRecord {
+        decl_id: res_decl,
+        item_id: luna_hir.HirItemId.new(0u32).unwrap(),
+        node: node,
+        body: node,
+        item_tag: item_tag,
+        name: SymId.new(0u32).unwrap(),
+        module: luna_base.ModuleId.new(0u32).unwrap(),
+        lexical_parent: lexical_parent,
+        visibility: luna_base.Visibility.public,
+        modifiers: mods,
+        named_impl_or_derive: null,
+        mount_parent: null,
+        mount_scopes: ExtraSlice.EMPTY,
+        is_transparent_body: false,
+        header_hash: luna_base.Digest128.ZERO,
+        body_hash: luna_base.Digest128.ZERO,
+        attrs: ExtraSlice.EMPTY,
+        configs: ExtraSlice.EMPTY,
+    }
+    luna_fcu.DeclSource {
+        pkg: pkg,
+        byte_origin: 0u32,
+        declaration: null,
+        file: TestFileId.from_raw(file_raw).unwrap(),
+        owner: owner,
+        trait_impl: trait_impl,
+    }
+}
+
+test wave25e_owning_trait_post_order_hir_source_and_empty_view_discharge {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let pkg0 = luna_base.PackageId.new(0u16).unwrap();
+
+    -- Post-order HIR registration in file 0: associated trait members precede the enclosing
+    -- `trait_def`, and resolver IDs (`owner.decl_id` / `lexical_parent`) differ from FCU `DeclId`.
+    let view_name = fc.strings.intern("alloc_state_view").unwrap();
+    let view_member = fc.decls.add(.name = view_name, .exported = true);
+    let sibling_method = fc.decls.add(.exported = true);
+    let iface = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(iface, [view_member, sibling_method].as_slice()));
+
+    let res_view = DeclId.new(9001u32).unwrap();
+    let res_sibling = DeclId.new(9002u32).unwrap();
+    let res_iface = DeclId.new(9010u32).unwrap();
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    view_member,
+                    wave25e_source(
+                        pkg0,
+                        10u32,
+                        res_view,
+                        luna_hir.HirItemTag.fn_def,
+                        .is_spec = true,
+                        .lexical_parent = res_iface,
+                    ),
+                ),
+        );
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    sibling_method,
+                    wave25e_source(
+                        pkg0,
+                        10u32,
+                        res_sibling,
+                        luna_hir.HirItemTag.fn_def,
+                        .lexical_parent = res_iface,
+                    ),
+                ),
+        );
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(iface, wave25e_source(pkg0, 10u32, res_iface, luna_hir.HirItemTag.trait_def)),
+        );
+    std.panic.assert_eq(pipeline.owning_trait(fc, view_member).unwrap(), iface);
+
+    -- Pre-order registration in file 1 still resolves via the backward scan, and a stray member
+    -- referencing file 0's `res_iface` must NOT cross the file boundary.
+    let pre_iface = fc.decls.add(.exported = true);
+    let pre_view = fc.decls.add(.name = view_name, .exported = true);
+    let stray_view = fc.decls.add(.name = view_name, .exported = true);
+    std.panic.assert(fc.decls.set_associated(pre_iface, [pre_view].as_slice()));
+    let res_pre_iface = DeclId.new(9100u32).unwrap();
+    let res_pre_view = DeclId.new(9101u32).unwrap();
+    let res_stray = DeclId.new(9102u32).unwrap();
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    pre_iface,
+                    wave25e_source(pkg0, 11u32, res_pre_iface, luna_hir.HirItemTag.trait_def),
+                ),
+        );
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    pre_view,
+                    wave25e_source(
+                        pkg0,
+                        11u32,
+                        res_pre_view,
+                        luna_hir.HirItemTag.fn_def,
+                        .is_spec = true,
+                        .lexical_parent = res_pre_iface,
+                    ),
+                ),
+        );
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_source(
+                    stray_view,
+                    wave25e_source(
+                        pkg0,
+                        11u32,
+                        res_stray,
+                        luna_hir.HirItemTag.fn_def,
+                        .is_spec = true,
+                        .lexical_parent = res_iface,
+                    ),
+                ),
+        );
+    std.panic.assert_eq(pipeline.owning_trait(fc, pre_view).unwrap(), pre_iface);
+    std.panic.assert(pipeline.owning_trait(fc, stray_view).is_none());
+
+    -- End-to-end verification against the post-order HIR trait: stateless empty override passes
+    -- for both `impl_quote` (`Vec.push_raw -> reserve_slow`) and `env_param` (`args -> args_alloc`),
+    -- while a stateful override and an unprojected write still fail with `ReadOnlyWrite`.
+    let stateless_decl = fc.decls.add(.exported = true);
+    let stateless_ty = pool.alloc_term(RawTermTag.nominal_nullary, stateless_decl.raw_u32());
+    let stateful_decl = fc.decls.add(.exported = true);
+    let stateful_ty = pool.alloc_term(RawTermTag.nominal_nullary, stateful_decl.raw_u32());
+
+    let global_stateless = fc.decls.add(.exported = false);
+    std
+        .panic
+        .assert(fc.decls.set_signature(global_stateless, TypeId.from_term(pool, stateless_ty).unwrap()));
+    std.panic.assert(fc.decls.set_source(global_stateless, make_const_source(pkg0, global_stateless)));
+
+    let global_stateful = fc.decls.add(.exported = false);
+    std.panic.assert(fc.decls.set_signature(global_stateful, TypeId.from_term(pool, stateful_ty).unwrap()));
+    std.panic.assert(fc.decls.set_source(global_stateful, make_const_source(pkg0, global_stateful)));
+
+    let impl_stateless = fc.decls.add();
+    let stateless_view = fc.decls.add(.name = view_name);
+    std.panic.assert(fc.decls.set_associated(impl_stateless, [stateless_view].as_slice()));
+    std.panic.assert(fc.decls.set_contract(stateless_view, Slice<u32>.empty(), .proved_empty = true));
+
+    let impl_stateful = fc.decls.add();
+    let stateful_view = fc.decls.add(.name = view_name);
+    std.panic.assert(fc.decls.set_associated(impl_stateful, [stateful_view].as_slice()));
+
+    var idx_builder = ImplIndexBuilder.new();
+    std
+        .panic
+        .assert(
+            idx_builder
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: impl_stateless,
+                        trait_decl: iface,
+                        subject: stateless_ty,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            idx_builder
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: impl_stateful,
+                        trait_decl: iface,
+                        subject: stateful_ty,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    fc.impl_index.* = idx_builder.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+
+    let fn_void_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_void);
+    let priv_impl = fc.decls.add(.module = 0u32, .exported = false);
+    std.panic.assert(fc.decls.set_signature(priv_impl, TypeId.from_term(pool, fn_void_sig).unwrap()));
+    publish_private_projected_cert(fc, priv_impl, Place { root: .impl_quote, ordinal: 1u32 }, view_member);
+
+    let priv_env = fc.decls.add(.module = 0u32, .exported = false);
+    std.panic.assert(fc.decls.set_signature(priv_env, TypeId.from_term(pool, fn_void_sig).unwrap()));
+    publish_private_projected_cert(fc, priv_env, Place { root: .env_param, ordinal: 0u32 }, view_member);
+
+    let priv_raw = fc.decls.add(.module = 0u32, .exported = false);
+    std.panic.assert(fc.decls.set_signature(priv_raw, TypeId.from_term(pool, fn_void_sig).unwrap()));
+    publish_private_projected_cert(fc, priv_raw, Place { root: .impl_quote, ordinal: 1u32 }, null);
+
+    var ov = ImplOverlay.new();
+    let rt_stateless = pool.alloc_term(RawTermTag.runtime_global, global_stateless.raw_u32());
+    let rt_stateful = pool.alloc_term(RawTermTag.runtime_global, global_stateful.raw_u32());
+    let env_stateless =
+        pool
+            .intern_env(
+                [
+                    RuntimeAtom {
+                        kind: .global_singleton,
+                        payload_a: global_stateless.raw_u32(),
+                        payload_b: 0u32,
+                    },
+                ]
+                    .as_slice(),
+            );
+    let env_stateful =
+        pool
+            .intern_env(
+                [
+                    RuntimeAtom {
+                        kind: .global_singleton,
+                        payload_a: global_stateful.raw_u32(),
+                        payload_b: 0u32,
+                    },
+                ]
+                    .as_slice(),
+            );
+
+    let pkt_impl_ok =
+        [
+            BodyOperand.word(2u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .ty(ty(stateless_ty)),
+            .ty(ty(rt_stateless)),
+        ];
+    let pkt_impl_bad =
+        [
+            BodyOperand.word(2u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .ty(ty(stateful_ty)),
+            .ty(ty(rt_stateful)),
+        ];
+    let pkt_env_ok = [BodyOperand.word(1u32), .env(env_stateless), .ty(ty(stateless_ty))];
+    let pkt_env_bad = [BodyOperand.word(1u32), .env(env_stateful), .ty(ty(stateful_ty))];
+
+    std
+        .panic
+        .assert(
+            run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_impl, pkt_impl_ok.as_slice()).is_ok(),
+        );
+    std
+        .panic
+        .assert(
+            run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_env, pkt_env_ok.as_slice()).is_ok(),
+        );
+    std
+        .panic
+        .assert(
+            run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_impl, pkt_impl_bad.as_slice())
+                matches error VerifyErr.ReadOnlyWrite(_),
+        );
+    std
+        .panic
+        .assert(
+            run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_env, pkt_env_bad.as_slice())
+                matches error VerifyErr.ReadOnlyWrite(_),
+        );
+    std
+        .panic
+        .assert(
+            run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_raw, pkt_impl_ok.as_slice())
+                matches error VerifyErr.ReadOnlyWrite(_),
+        );
+}
+
+fn run_specialized_sep_caller(
+    pt: *PerThread<fc>,
+    ov: *ImplOverlay,
+    ptr_u32: TypeRef,
+    ptr_alloc: TypeRef,
+    alloc_ty: TermId,
+    callee: DeclId,
+    callee_sig: TermId,
+    call_env: luna_pool.RuntimeEnvId,
+    spec_runtime: luna_pool.RuntimeEnvId,
+    declare_sep: bool,
+) -> !VerifyErr VerifyOutput where quote fc: *Fcu {
+    let caller = fc.decls.add(.module = 0u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(caller, TypeId.from_term(fc.pool, callee_sig).unwrap()));
+    var b = BodyIrBuilder.new(caller);
+    let target = b.push_local(param_meta(ptr_u32)).unwrap();
+    let env_a =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: ptr_alloc,
+                    is_mutable: false,
+                    is_comptime: false,
+                    is_param: false,
+                    is_env_param: true,
+                },
+            )
+            .unwrap();
+    b
+        .push_env_param(
+            RuntimeEnvParam { local: env_a, hole_index: 0u16, by_pointer: false, ty: ptr_alloc.core },
+        )
+        .unwrap();
+    if declare_sep {
+        let ra = b.local_read(env_a).unwrap();
+        let rt = b.local_read(target).unwrap();
+        let va =
+            b.push_expr(RawOp.mem_ref_cell_view, pack2(ra.raw_u32(), u32.MAX), ty(TermId.ty_memory_view));
+        let vt =
+            b.push_expr(RawOp.mem_ref_cell_view, pack2(rt.raw_u32(), u32.MAX), ty(TermId.ty_memory_view));
+        let sep = b.push_expr(RawOp.mem_separated, pack2(va.raw_u32(), vt.raw_u32()), ty(TermId.ty_bool));
+        var c = BodyContracts.EMPTY;
+        c.requires_exprs = b.push_exprs([sep].as_slice()).unwrap();
+        b.set_contracts(c).unwrap();
+    }
+    let pkt = [BodyOperand.word(1u32), .env(call_env), .ty(ty(alloc_ty))];
+    let f_ref =
+        b.packet_expr(RawOp.function_instance, .decl(callee), pkt.as_slice(), ty(callee_sig)).unwrap();
+    let arg = b.local_read(target).unwrap();
+    let call = b.call(f_ref, [arg].as_slice(), ty(TermId.ty_void)).unwrap();
+    let body = b.finish(call).unwrap();
+    verify_fn_unit(pt, caller, body.ref, ov, .runtime = spec_runtime)# {
+        emit_diag(_) => {},
+    }
+}
+
+test wave25e_specialized_global_env_param_discharges_declared_separation_only {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let pkg0 = luna_base.PackageId.new(0u16).unwrap();
+
+    let alloc_decl = fc.decls.add(.exported = true);
+    let alloc_ty = pool.alloc_term(RawTermTag.nominal_nullary, alloc_decl.raw_u32());
+    let ptr_alloc = ptr_of(fc, alloc_ty);
+    let ptr_u32 = ptr_of(fc, TermId.ty_u32);
+    let callee_sig = make_fn_sig_exact(fc, [ptr_u32.core].as_slice(), TermId.ty_void);
+    let fn_void_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_void);
+
+    let global_a = fc.decls.add(.exported = false);
+    std.panic.assert(fc.decls.set_signature(global_a, TypeId.from_term(pool, alloc_ty).unwrap()));
+    std.panic.assert(fc.decls.set_source(global_a, make_const_source(pkg0, global_a)));
+
+    let global_b = fc.decls.add(.exported = false);
+    std.panic.assert(fc.decls.set_signature(global_b, TypeId.from_term(pool, alloc_ty).unwrap()));
+    std.panic.assert(fc.decls.set_source(global_b, make_const_source(pkg0, global_b)));
+
+    let env_a =
+        pool
+            .intern_env(
+                [RuntimeAtom { kind: .global_singleton, payload_a: global_a.raw_u32(), payload_b: 0u32 }]
+                    .as_slice(),
+            );
+    let env_b =
+        pool
+            .intern_env(
+                [RuntimeAtom { kind: .global_singleton, payload_a: global_b.raw_u32(), payload_b: 0u32 }]
+                    .as_slice(),
+            );
+
+    -- `read_into`-shaped callee requiring `separated(env_param(0), param(0))`.
+    let callee = fc.decls.add(.module = 0u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(callee, TypeId.from_term(pool, callee_sig).unwrap()));
+    var enc_sep = Vec<u32>.new();
+    let sep_fact = Fact {
+        action: .separated,
+        place: Place { root: .env_param, ordinal: 0u32 },
+        target: Place { root: .param, ordinal: 0u32 },
+    }
+    sep_fact.encode(enc_sep.ref);
+    std.panic.assert(fc.decls.set_contract(callee, enc_sep.as_slice()));
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay.new();
+
+    -- 1. Positive (`Reader.read_to_end` shape): caller declares `requires separated(a, target)`
+    --    and is specialized with `.runtime = [GLOBAL_A]` -> PASS.
+    std
+        .panic
+        .assert(
+            run_specialized_sep_caller(
+                pt.ref,
+                ov.ref,
+                ptr_u32,
+                ptr_alloc,
+                alloc_ty,
+                callee,
+                callee_sig,
+                env_a,
+                env_a,
+                true,
+            )
+                .is_ok(),
+        );
+
+    -- 2. Adversarial negative: caller omits `requires separated(a, target)` -> MUST fail `SeparationUnproven`.
+    std
+        .panic
+        .assert(
+            run_specialized_sep_caller(
+                pt.ref,
+                ov.ref,
+                ptr_u32,
+                ptr_alloc,
+                alloc_ty,
+                callee,
+                callee_sig,
+                env_a,
+                env_a,
+                false,
+            )
+                matches error VerifyErr.SeparationUnproven(_),
+        );
+
+    -- 3. Adversarial negative: caller specialized with `GLOBAL_B` calls callee with `GLOBAL_A` -> MUST fail.
+    std
+        .panic
+        .assert(
+            run_specialized_sep_caller(
+                pt.ref,
+                ov.ref,
+                ptr_u32,
+                ptr_alloc,
+                alloc_ty,
+                callee,
+                callee_sig,
+                env_a,
+                env_b,
+                true,
+            )
+                matches error VerifyErr.SeparationUnproven(_),
+        );
+
+    -- 4. Adversarial negative: caller verified with empty runtime calls callee with `GLOBAL_A` -> MUST fail.
+    std
+        .panic
+        .assert(
+            run_specialized_sep_caller(
+                pt.ref,
+                ov.ref,
+                ptr_u32,
+                ptr_alloc,
+                alloc_ty,
+                callee,
+                callee_sig,
+                env_a,
+                luna_pool.RuntimeEnvId.empty,
+                true,
+            )
+                matches error VerifyErr.SeparationUnproven(_),
+        );
+
+    -- 5. Adversarial negative: contradictory identical globals `[GLOBAL_A, GLOBAL_A]` on
+    --    `requires separated(a, b)` MUST NOT fabricate `separated(GLOBAL_A, GLOBAL_A)`.
+    let env_same =
+        pool
+            .intern_env(
+                [
+                    RuntimeAtom { kind: .global_singleton, payload_a: global_a.raw_u32(), payload_b: 0u32 },
+                    RuntimeAtom { kind: .global_singleton, payload_a: global_a.raw_u32(), payload_b: 0u32 },
+                ]
+                    .as_slice(),
+            );
+    let pair_callee = fc.decls.add(.module = 0u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(pair_callee, TypeId.from_term(pool, fn_void_sig).unwrap()));
+    var enc_pair = Vec<u32>.new();
+    let pair_sep = Fact {
+        action: .separated,
+        place: Place { root: .env_param, ordinal: 0u32 },
+        target: Place { root: .env_param, ordinal: 1u32 },
+    }
+    pair_sep.encode(enc_pair.ref);
+    std.panic.assert(fc.decls.set_contract(pair_callee, enc_pair.as_slice()));
+
+    let pair_caller = fc.decls.add(.module = 0u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(pair_caller, TypeId.from_term(pool, fn_void_sig).unwrap()));
+    var bp = BodyIrBuilder.new(pair_caller);
+    let ea0 =
+        bp
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: ptr_alloc,
+                    is_mutable: false,
+                    is_comptime: false,
+                    is_param: false,
+                    is_env_param: true,
+                },
+            )
+            .unwrap();
+    let ea1 =
+        bp
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: ptr_alloc,
+                    is_mutable: false,
+                    is_comptime: false,
+                    is_param: false,
+                    is_env_param: true,
+                },
+            )
+            .unwrap();
+    bp
+        .push_env_param(
+            RuntimeEnvParam { local: ea0, hole_index: 0u16, by_pointer: false, ty: ptr_alloc.core },
+        )
+        .unwrap();
+    bp
+        .push_env_param(
+            RuntimeEnvParam { local: ea1, hole_index: 1u16, by_pointer: false, ty: ptr_alloc.core },
+        )
+        .unwrap();
+    let r0 = bp.local_read(ea0).unwrap();
+    let r1 = bp.local_read(ea1).unwrap();
+    let v0 = bp.push_expr(RawOp.mem_ref_cell_view, pack2(r0.raw_u32(), u32.MAX), ty(TermId.ty_memory_view));
+    let v1 = bp.push_expr(RawOp.mem_ref_cell_view, pack2(r1.raw_u32(), u32.MAX), ty(TermId.ty_memory_view));
+    let psep = bp.push_expr(RawOp.mem_separated, pack2(v0.raw_u32(), v1.raw_u32()), ty(TermId.ty_bool));
+    var pc = BodyContracts.EMPTY;
+    pc.requires_exprs = bp.push_exprs([psep].as_slice()).unwrap();
+    bp.set_contracts(pc).unwrap();
+    let pkt_pair = [BodyOperand.word(1u32), .env(env_same), .ty(ty(alloc_ty))];
+    let pf_ref =
+        bp
+            .packet_expr(RawOp.function_instance, .decl(pair_callee), pkt_pair.as_slice(), ty(fn_void_sig))
+            .unwrap();
+    let pcall = bp.call(pf_ref, Slice<ExprId>.empty(), ty(TermId.ty_void)).unwrap();
+    let pbody = bp.finish(pcall).unwrap();
+    let pres = verify_fn_unit(pt.ref, pair_caller, pbody.ref, ov.ref, .runtime = env_same)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(pres matches error VerifyErr.SeparationUnproven(_));
+
+    -- 6. Adversarial negative: declaring `outcomes write(a)` on a specialized read-only `const`
+    --    global MUST STILL fail with `ReadOnlyWrite` (immutable storage check is never bypassed).
+    let write_callee = fc.decls.add(.module = 0u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(write_callee, TypeId.from_term(pool, fn_void_sig).unwrap()));
+    var enc_wr = Vec<u32>.new();
+    let wr_fact = Fact { action: .write, place: Place { root: .env_param, ordinal: 0u32 } }
+    wr_fact.encode(enc_wr.ref);
+    std.panic.assert(fc.decls.set_contract(write_callee, enc_wr.as_slice()));
+
+    let write_caller = fc.decls.add(.module = 0u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(write_caller, TypeId.from_term(pool, fn_void_sig).unwrap()));
+    var bw = BodyIrBuilder.new(write_caller);
+    let ewa =
+        bw
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: ptr_alloc,
+                    is_mutable: false,
+                    is_comptime: false,
+                    is_param: false,
+                    is_env_param: true,
+                },
+            )
+            .unwrap();
+    bw
+        .push_env_param(
+            RuntimeEnvParam { local: ewa, hole_index: 0u16, by_pointer: false, ty: ptr_alloc.core },
+        )
+        .unwrap();
+    let rwa = bw.local_read(ewa).unwrap();
+    let wr_eff =
+        bw
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(1u32),
+                [BodyOperand.expr(rwa), .word(u32.MAX)].as_slice(),
+                ty(TermId.ty_memory_effect),
+            )
+            .unwrap();
+    var wc = BodyContracts.EMPTY;
+    wc.outcomes_exprs = bw.push_exprs([wr_eff].as_slice()).unwrap();
+    bw.set_contracts(wc).unwrap();
+    let pkt_wr = [BodyOperand.word(1u32), .env(env_a), .ty(ty(alloc_ty))];
+    let wf_ref =
+        bw
+            .packet_expr(RawOp.function_instance, .decl(write_callee), pkt_wr.as_slice(), ty(fn_void_sig))
+            .unwrap();
+    let wcall = bw.call(wf_ref, Slice<ExprId>.empty(), ty(TermId.ty_void)).unwrap();
+    let wbody = bw.finish(wcall).unwrap();
+    let wres = verify_fn_unit(pt.ref, write_caller, wbody.ref, ov.ref, .runtime = env_a)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(wres matches error VerifyErr.ReadOnlyWrite(_));
+}

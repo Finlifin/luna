@@ -122,6 +122,7 @@ fn expand(
                 bindings.world,
                 .hir = input.hir,
                 .assumptions = scope.ref,
+                .runtime = item.runtime,
             )# {
             luna_base.emit_diag(diag) => fc.report(diag),
         }

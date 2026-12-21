@@ -77,6 +77,7 @@ fn solve(
     cyclic: bool,
     .checks: ?*callbacks.CallbackChecks = null,
     .ptc: ?*luna_resolution.PtcSolver = null,
+    .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
 ) -> !VerifyErr Certified {
     let memory =
         analyze(
@@ -92,6 +93,7 @@ fn solve(
             .empty_views = proof.empty_views,
             .ptc = ptc,
             .clone_trait = proof.clone_trait.*,
+            .runtime = runtime,
         )!;
     let required =
         callbacks
@@ -388,6 +390,7 @@ pub fn verify_fn_unit(
     overlay: *ImplOverlay,
     .hir: ?*FileHir = null,
     .assumptions: ?*BodyAssumptions = null,
+    .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
 ) -> #emit_diag !VerifyErr VerifyOutput where quote fc: *Fcu {
     return error VerifyErr.CfgMalformed while body.owner.* != decl;
     let proof = prepare(pt, body, overlay, .assumptions = assumptions)! {
@@ -395,7 +398,7 @@ pub fn verify_fn_unit(
     }
     var oracle = Oracle {}
     let ptc: ?*luna_resolution.PtcSolver = if assumptions is scope? do { scope.ptc } else { null }
-    let solved = solve(fc, body, proof.ref, oracle.ref, false, .ptc = ptc)! {
+    let solved = solve(fc, body, proof.ref, oracle.ref, false, .ptc = ptc, .runtime = runtime)! {
         e => return error diagnostic(fc, body, e, hir, .sig = proof.ref.sig)#,
     }
     publish(fc, body, proof.ref, solved.ref)! {
@@ -1083,8 +1086,9 @@ fn default_trait_site_is_read_only(
 }
 
 -- Resolve the enclosing trait declaration owning a trait `spec fn` member.
--- File registration places a trait immediately before its associated members,
--- so local and mounted `.flimg` lookups typically hit on the first backward step.
+-- HIR lowers associated members before their enclosing trait (post-order),
+-- while synthetic or pre-order registration can place the trait before its
+-- members; scan forward first, then backward within the owning file or range.
 fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
     let member_meta = fc.metadata(member)! {
         _ => return null,
@@ -1095,7 +1099,22 @@ fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
         return null while src.trait_impl.is_some();
         let parent_res? = src.owner.lexical_parent else { return null; }
         let first = fc.decls.first_local();
+        let end = first.saturating_add(fc.decls.len().as(u32));
+
         var raw = member.raw_u32();
+        while end > 0u32 and raw < end - 1u32 {
+            raw += 1u32;
+            let cand = DeclId.new(raw)?;
+            let cand_src? = fc.decls.source(cand) else { break; }
+            break while cand_src.file != src.file;
+            if cand_src.owner.decl_id == parent_res {
+                return cand while cand_src.owner.item_tag == .trait_def
+                    and trait_owns_member(fc, cand, member);
+                return null;
+            }
+        }
+
+        raw = member.raw_u32();
         while raw > first {
             raw -= 1u32;
             let cand = DeclId.new(raw)?;
@@ -1123,8 +1142,8 @@ fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
     }
 
     var raw = member.raw_u32();
-    while raw > start {
-        raw -= 1u32;
+    while end > 0u32 and raw < end - 1u32 {
+        raw += 1u32;
         let cand = DeclId.new(raw)?;
         let meta = fc.metadata(cand)! {
             _ => continue,
@@ -1139,8 +1158,8 @@ fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
     }
 
     raw = member.raw_u32();
-    while raw + 1u32 < end {
-        raw += 1u32;
+    while raw > start {
+        raw -= 1u32;
         let cand = DeclId.new(raw)?;
         let meta = fc.metadata(cand)! {
             _ => continue,

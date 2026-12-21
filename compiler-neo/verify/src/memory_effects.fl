@@ -1933,6 +1933,50 @@ fn run_region(
     }
 }
 
+-- When verifying a specialized body whose `quote` env parameters were
+-- instantiated to compile-time `global_singleton` atoms, callers of the
+-- generic declaration already discharged its preconditions and bounds for
+-- those globals. Mirror matching `env_param` obligations onto the concrete
+-- global roots while keeping the original symbolic obligations for direct
+-- `local_read` references inside the body.
+fn specialize_env_place(
+    pool: *SemanticPool,
+    runtime: luna_pool.RuntimeEnvId,
+    p: Place,
+    id: ExprId,
+) -> !VerifyErr Place {
+    return p while p.root != .env_param or runtime.is_empty();
+    let slot = p.ordinal.as(usize);
+    let atom? = pool.env_atom(runtime, slot) else { return p; }
+    return p while atom.kind != .global_singleton;
+    let global = Place { root: .global, ordinal: atom.payload_a }
+    p.rebase(global, id)
+}
+
+fn append_specialized_obligations(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    runtime: luna_pool.RuntimeEnvId,
+    obligations: *Vec<Fact>,
+    id: ExprId,
+) -> !VerifyErr void {
+    return while runtime.is_empty() or pool.env_len(runtime) != body.env_params_slice().len();
+    let base_len = obligations.len();
+    for i in 0usize..base_len {
+        let f = obligations.get(i).unwrap();
+        let mp = specialize_env_place(pool, runtime, f.place, id)!;
+        let target_is_place = f.action matches .connect or .separated or .sub_view or .call_argument;
+        let mt = if target_is_place { specialize_env_place(pool, runtime, f.target, id)! } else { f.target }
+        continue while mp == f.place and mt == f.target;
+        continue while f.action == .separated and mp.overlaps(mt);
+        obligations.push(Fact { action: f.action, place: mp, target: mt });
+        if mp != f.place and mt != f.target {
+            obligations.push(Fact { action: f.action, place: mp, target: f.target });
+            obligations.push(Fact { action: f.action, place: f.place, target: mt });
+        }
+    }
+}
+
 fn analyze(
     fc: *Fcu,
     body: *BodyIr,
@@ -1946,6 +1990,7 @@ fn analyze(
     .empty_views: ?*pipeline.EmptyViews = null,
     .ptc: ?*luna_resolution.PtcSolver = null,
     .clone_trait: ?DeclId = null,
+    .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool)!;
     let id = body.owner.*;
@@ -1978,6 +2023,7 @@ fn analyze(
     for i in 0usize..sig.returns.len() {
         resources.obligations.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
     }
+    append_specialized_obligations(fc.pool, body, runtime, resources.obligations.ref, cfg.entry.*)!;
 
     let count = body.expr_count();
     let output = MemoryEffects {
