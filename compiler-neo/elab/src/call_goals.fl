@@ -464,6 +464,9 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         self.operand_type(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
                     self.infer_argument(inner.core, TypeRef.pure_core(fallback), metas, inner.env)!;
                     expected = self.apply_type(formal, metas, env);
+                    if expected is domain? do {
+                        expected = self.reduce_type_call(domain)!;
+                    }
                     return error ElabErr.UnresolvedMandatoryObligation while expected.is_none();
                 }
             }
@@ -751,4 +754,50 @@ test plain_callbacks_supply_inferred_result_without_captures {
     let captured = expr_tests.program(invalid, code.ref);
     std.panic.assert(captured matches error ElabErr.TypeMismatch);
     std.panic.assert_eq(code, luna_base.diag_codes.E2260.number);
+}
+
+test call_arguments_and_results_normalize_associated_type_projections {
+    let defs =
+        "trait Alloc {} struct Sys {} impl Alloc for Sys {} const SYS: Sys = Sys {} "
+        "trait GraphView { "
+        "    assoc NodeId: Type; "
+        "    assoc NodeWeight: Type; "
+        "    fn node_weight(*self, node: Self.NodeId) -> ?*Self.NodeWeight; "
+        "} "
+        "struct Graph where N, .A: Type = Sys, requires A :- Alloc, quote .allocator: lift *A = SYS.ref { "
+        "    item: N, "
+        "} "
+        "impl GraphView for Graph<N, .A = A, .allocator = alloc> "
+        "where N, A :- Alloc, quote alloc: lift *A { "
+        "    assoc NodeId: Type = usize; "
+        "    assoc NodeWeight: Type = N; "
+        "    fn node_weight(*self, _node: usize) -> ?*N { self.item } "
+        "} "
+        "fn view_node(graph: *G, index: G.NodeId) -> ?*G.NodeWeight where G :- GraphView { "
+        "    graph.node_weight(index) "
+        "} ";
+
+    var code = 0u16;
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ var g = Graph<u32> {{ item: 7u32 }}; "
+                "view_node(g.ref, 2usize) match {{ p? => p.*, null => 0u32 }} }}",
+                defs,
+            );
+    let body = expr_tests.program(ok.as_str(), code.ref)! {
+        err => std.panic.panic("assoc arg/return normalization failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.ty_u32);
+
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ var g = Graph<u32> {{ item: 7u32 }}; "
+                "view_node(g.ref, true) match {{ p? => p.*, null => 0u32 }} }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }

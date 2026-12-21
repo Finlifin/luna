@@ -28,6 +28,7 @@ use unit_elab.ElabErr;
 struct PatternDomains {
     variants: Vec<VariantDomain> = Vec<VariantDomain>.new(),
     errors: ErrorRows = ErrorRows {},
+    direct_view_tags: bool = false,
 }
 
 struct ErrorRows {
@@ -558,12 +559,30 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         }
                         group_pats.push(leaf_pat);
                     }
-                    if group_pats.len() == 1usize {
-                        return group_pats.get(0usize).unwrap();
+                    let group_pat = if group_pats.len() == 1usize {
+                        group_pats.get(0usize).unwrap()
+                    } else {
+                        self.unit.*.body.or_pattern(group_pats.as_slice(), .span = n.span)! {
+                            _ => return error ElabErr.InvalidPattern,
+                        }
                     }
-                    return self.unit.*.body.or_pattern(group_pats.as_slice(), .span = n.span)! {
-                        _ => return error ElabErr.InvalidPattern,
+                    if domains.direct_view_tags.* {
+                        if witness is w_slot? do {
+                            let (_, checked) =
+                                self
+                                    .variant_view_tag_check(
+                                        n,
+                                        target_subject,
+                                        shape,
+                                        w_slot,
+                                        group_pat,
+                                        tags,
+                                        borrowed,
+                                    )!;
+                            return checked;
+                        }
                     }
+                    return group_pat;
                 },
                 .leaf(leaf_id) => {
                     target_leaf = leaf_id;
@@ -598,12 +617,29 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         let bare = kind == .symbol;
         if witness is w_slot? do {
-            let tag_pat = self
+            let raw_tag_pat = self
                 .unit
                 .*
                 .body
                 .variant_pattern(decl, index, Slice<PatId>.empty(), .span = n.span)! {
                 _ => return error ElabErr.InvalidPattern,
+            }
+            var tag_pat = raw_tag_pat;
+            var observed_slot: ?LocalIdx = null;
+            if domains.direct_view_tags.* {
+                let (slot, checked) =
+                    self
+                        .variant_view_tag_check(
+                            n,
+                            target_subject,
+                            shape,
+                            w_slot,
+                            raw_tag_pat,
+                            tags,
+                            borrowed,
+                        )!;
+                observed_slot = slot;
+                tag_pat = checked;
             }
             return tag_pat while bare;
             return self
@@ -617,6 +653,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     tag_pat,
                     borrowed,
                     domains,
+                    .observed = observed_slot,
                 );
         }
 
@@ -1047,6 +1084,84 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
+    fn variant_view_tag_apply(
+        *self,
+        n: HirNode,
+        call: expr_protocol_calls.ProtocolCall,
+        method: ExprId,
+        args: Slice<ExprId>,
+        tags: TypeRef,
+    ) -> !ElabErr ExprId {
+        let signature = self.value_type(method);
+        let sig = self.callable(signature.core).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != args.len().as(u32);
+        var values = Vec<ExprId>.new();
+        values.push(method);
+        for i in 0usize..args.len() {
+            let value = args[i].*;
+            let term = self.signature_term(sig, 2usize + i)!;
+            let expected =
+                self.value_operand(TypeRef.with_env(term, signature.env)).ok_or(ElabErr.InvalidType)!;
+            let actual = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while self.component(actual, actual.core)
+                != self.component(expected, expected.core);
+            values.push(value);
+        }
+        self.unit.*.body.call_witness(call.slot, values.as_slice(), tags, .span = n.span)! {
+            _ => return error ElabErr.InvalidCall,
+        }
+    }
+
+    -- In `let_pattern` (`let .tag(...) = view else ...`), there is no compiled
+    -- `MatchPlan` decision tree to dispatch `variant_pattern_view_tag`. Observe
+    -- the scrutinee once and emit `then_op(obs, call_witness(tag), raw_tag_pat)`
+    -- so both tag matching and any chained payload extraction lower uniformly.
+    fn variant_view_tag_check(
+        *self,
+        n: HirNode,
+        target_subject: TypeRef,
+        shape: TypeRef,
+        w_slot: WitnessIdx,
+        raw_tag_pat: PatId,
+        tags: TypeRef,
+        borrowed: bool,
+    ) -> !ElabErr Tuple<LocalIdx, PatId> {
+        let record = self.unit.*.body.body.witness_of(w_slot).ok_or(ElabErr.InvalidPattern)!;
+        let call = expr_protocol_calls.ProtocolCall { slot: w_slot, record: record }
+        let tag_m = if self.phase() == .comptime_phase {
+            self.protocol_member(n, call, "variant_pattern_view_tag_comptime", null)! {
+                .InvalidCall => self.protocol_member(n, call, "variant_pattern_view_tag", null)!,
+                err => return error err,
+            }
+        } else {
+            self.protocol_member(n, call, "variant_pattern_view_tag", null)!
+        }
+        let local = luna_body_ir.LocalMeta {
+            name: SymId.empty,
+            ty: target_subject,
+            is_mutable: false,
+            is_comptime: self.phase() == .comptime_phase,
+            is_param: false,
+            is_env_param: false,
+        }
+        let obs_slot = self.unit.*.body.push_local(local)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+        let obs_pat = self.unit.*.body.bind_pattern(obs_slot, wild, .observe = true, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let scrut_read = self.emit(n, RawOp.local, obs_slot.raw_u32().as(u64), target_subject);
+        let borrowed_ty: ?TypeRef = if borrowed { shape } else { null }
+        let recv = self.list_receiver(n, tag_m, scrut_read, shape, borrowed_ty)!;
+        let call_args = [recv];
+        let tag_e = self.variant_view_tag_apply(n, call, tag_m, call_args.as_slice(), tags)!;
+        let checked = self.unit.*.body.then_pattern(obs_pat, tag_e, raw_tag_pat, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        };
+        (obs_slot, checked)
+    }
+
     fn variant_view_payload_pattern(
         *self,
         n: HirNode,
@@ -1058,6 +1173,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         tag_pat: PatId,
         borrowed: bool,
         domains: *PatternDomains,
+        .observed: ?LocalIdx = null,
     ) -> !ElabErr PatId {
         let record = self.unit.*.body.body.witness_of(w_slot).ok_or(ElabErr.InvalidPattern)!;
         let call = expr_protocol_calls.ProtocolCall { slot: w_slot, record: record }
@@ -1074,20 +1190,27 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         -- Observe the scrutinee after the tag check succeeds so payload
         -- extraction never runs on a mismatched variant and the match
-        -- matrix still merges all arms into one tag switch.
-        let local = luna_body_ir.LocalMeta {
-            name: SymId.empty,
-            ty: target_subject,
-            is_mutable: false,
-            is_comptime: self.phase() == .comptime_phase,
-            is_param: false,
-            is_env_param: false,
-        }
-        let obs_slot = self.unit.*.body.push_local(local)! {
-            _ => return error ElabErr.InvalidPattern,
-        }
-        let obs_pat = self.unit.*.body.bind_pattern(obs_slot, tag_pat, .observe = true, .span = n.span)! {
-            _ => return error ElabErr.InvalidPattern,
+        -- matrix still merges all arms into one tag switch. When a direct
+        -- `then_op` tag check already bound an observe local, reuse it.
+        var obs_slot = LocalIdx.new(0u32).unwrap();
+        var obs_pat = tag_pat;
+        if observed is existing? do {
+            obs_slot = existing;
+        } else {
+            let local = luna_body_ir.LocalMeta {
+                name: SymId.empty,
+                ty: target_subject,
+                is_mutable: false,
+                is_comptime: self.phase() == .comptime_phase,
+                is_param: false,
+                is_env_param: false,
+            }
+            obs_slot = self.unit.*.body.push_local(local)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+            obs_pat = self.unit.*.body.bind_pattern(obs_slot, tag_pat, .observe = true, .span = n.span)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
         }
         let scrut_read = self.emit(n, RawOp.local, obs_slot.raw_u32().as(u64), target_subject);
         let borrowed_ty: ?TypeRef = if borrowed { shape } else { null }
@@ -2360,7 +2483,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         value: ExprId,
         otherwise: ?ExprId,
     ) -> !ElabErr ExprId {
-        var domains = PatternDomains {}
+        var domains = PatternDomains { direct_view_tags: true }
         let p = self.pattern(pattern, self.value_type(value), domains.ref)!;
         let items = [BodyOperand.expr(value), BodyOperand.absent, BodyOperand.word(encoded(otherwise))];
         self
@@ -2609,19 +2732,102 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     -- computation once, before evaluating a candidate or its guard.
     fn pattern_if(*self, n: HirNode, want: ?TypeRef, .exit: ?LocalIdx = null) -> !ElabErr ExprId {
         let value = self.check(self.child(n, 0usize)!, null, .deliver_value = true)!;
+        let pat_id = self.child(n, 1usize)!;
+        let yes_id = self.child(n, 2usize)!;
+        let has_else = exit.is_none() and n.children.len == 4u32;
+
+        if has_else and want.is_none() {
+            let else_id = self.child(n, 3usize)!;
+            let yes_null = self.is_null_branch(yes_id);
+            let no_null = self.is_null_branch(else_id);
+            if yes_null and not no_null {
+                let no_raw = self.check(else_id, null)!;
+                let b = self.value_operand(self.value_type(no_raw)).ok_or(ElabErr.InvalidType)!;
+                let opt_ty: ?TypeRef = if b.core != TermId.ty_noreturn { self.optional_of(b) } else { null }
+                let no_val = if opt_ty is target? do {
+                    self.coerce(self.node(else_id), no_raw, target)!
+                } else {
+                    no_raw
+                }
+                let mark = self.unit.*.slots.len();
+                var domains = PatternDomains {}
+                let p = self.pattern(pat_id, self.value_type(value), domains.ref)!;
+                let yes_val = self.check(yes_id, opt_ty)!;
+                self.unit.*.slots.truncate(mark);
+                let out = self.joined(yes_val, no_val)!;
+                let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+                let arms =
+                    [MatchArm { pattern: p, body: yes_val }, MatchArm { pattern: wild, body: no_val }];
+                return self
+                    .finish_match(
+                        n,
+                        value,
+                        arms.as_slice(),
+                        domains.variants.as_slice(),
+                        out,
+                        false,
+                        .error_domains = domains.errors.view(),
+                    );
+            } else if not yes_null and no_null {
+                let mark = self.unit.*.slots.len();
+                var domains = PatternDomains {}
+                let p = self.pattern(pat_id, self.value_type(value), domains.ref)!;
+                let yes_raw = self.check(yes_id, null)!;
+                self.unit.*.slots.truncate(mark);
+                let a = self.value_operand(self.value_type(yes_raw)).ok_or(ElabErr.InvalidType)!;
+                let opt_ty: ?TypeRef = if a.core != TermId.ty_noreturn { self.optional_of(a) } else { null }
+                let yes_val = if opt_ty is target? do {
+                    self.coerce(self.node(yes_id), yes_raw, target)!
+                } else {
+                    yes_raw
+                }
+                let no_val = self.check(else_id, opt_ty)!;
+                let out = self.joined(yes_val, no_val)!;
+                let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+                let arms =
+                    [MatchArm { pattern: p, body: yes_val }, MatchArm { pattern: wild, body: no_val }];
+                return self
+                    .finish_match(
+                        n,
+                        value,
+                        arms.as_slice(),
+                        domains.variants.as_slice(),
+                        out,
+                        false,
+                        .error_domains = domains.errors.view(),
+                    );
+            }
+        }
+
         let mark = self.unit.*.slots.len();
         var domains = PatternDomains {}
-        let p = self.pattern(self.child(n, 1usize)!, self.value_type(value), domains.ref)!;
+        let p = self.pattern(pat_id, self.value_type(value), domains.ref)!;
         let two = exit.is_some() or n.children.len == 4u32;
         let expected = if two { want } else { null }
-        let yes = self.check(self.child(n, 2usize)!, expected)!;
+        var yes = self.check(yes_id, expected)!;
         self.unit.*.slots.truncate(mark);
-        let no = if exit is label? do {
+        var no = if exit is label? do {
             self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.ty_noreturn))
         } else if n.children.len == 4u32 {
-            self.check(self.child(n, 3usize)!, want)!
+            var other = want;
+            let a = self.value_type(yes);
+            if other.is_none() and a.core != TermId.ty_noreturn {
+                other = a;
+            }
+            self.check(self.child(n, 3usize)!, other)!
         } else {
             self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
+        }
+        if has_else {
+            let x = self.value_operand(self.value_type(yes)).ok_or(ElabErr.InvalidType)!;
+            let y = self.value_operand(self.value_type(no)).ok_or(ElabErr.InvalidType)!;
+            if x != y and x.core != TermId.ty_noreturn and y.core != TermId.ty_noreturn {
+                if fc.pool.tag_of(x.core) == RawTermTag.optional and self.operand_type(x) == y {
+                    no = self.coerce(n, no, x)!;
+                } else if fc.pool.tag_of(y.core) == RawTermTag.optional and self.operand_type(y) == x {
+                    yes = self.coerce(n, yes, y)!;
+                }
+            }
         }
         let out = self.joined(yes, no)!;
         let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
@@ -3972,23 +4178,36 @@ test variant_pattern_view_payload_tuple_struct_and_let_else {
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
     std.panic.assert(body.match_plans_slice()[0usize].is_exhaustive.*);
 
-    -- Positive 2: `let .item(info) = h else ...` and `let .pair { lhs, rhs } = h else ...`.
+    -- Positive 2: `let .empty = h else ...`, `let .item(info) = h else ...`, and
+    -- `let .pair { lhs, rhs } = h else ...` emit explicit `then_op` witness tag checks.
     let ok_let =
         std
             .fmt
             .format(
                 "{}fn pick(h: NodeHandle) -> u32 {{ "
                 "    let .item(info) = h else {{ "
-                "        let .pair {{ lhs, rhs }} = h else {{ return 0u32; }} "
+                "        let .pair {{ lhs, rhs }} = h else {{ "
+                "            let .empty = h else {{ return 9u32; }} "
+                "            return 0u32; "
+                "        }} "
                 "        return lhs + rhs; "
                 "    }} "
                 "    info.kind + info.id "
                 "}}",
                 defs,
             );
-    let _ = expr_tests.program(ok_let.as_str(), code.ref, .builtin_protocols = true)! {
+    let let_body = expr_tests.program(ok_let.as_str(), code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("variant view let-else failed {} {}", code, err'tag_name),
     }
+
+    -- 2 payload let-patterns (tag + payload = 2 then_ops each) + 1 unit let-pattern (1 then_op) = 5.
+    var then_ops = 0usize;
+    for pi in 0usize..let_body.pat_count() {
+        if let_body.pat_op(PatId.new(pi.as(u32)).unwrap()) == RawPatOp.then_op {
+            then_ops += 1usize;
+        }
+    }
+    std.panic.assert_eq(then_ops, 5usize);
 
     -- Negative 1: unknown struct field on payload type rejects.
     let bad_field =
@@ -4014,4 +4233,36 @@ test variant_pattern_view_payload_tuple_struct_and_let_else {
             expr_tests.program(bad_dead.as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.InvalidPattern,
         );
+}
+
+test pattern_if_joins_unannotated_optional_and_null_branches {
+    var code = 0u16;
+    let defs = "struct Meta { abi: ?u32, val: u32 } ";
+    let cases =
+        [
+            -- Already-optional `do` branch joined with `{ null }`
+            "fn run(existing: ?Meta) -> ?u32 { let abi = if existing is m? do { m.abi } else { null } abi }",
+            -- Plain non-optional `do` branch lifted to `?T` when joined with `{ null }`
+            "fn run(existing: ?Meta) -> ?u32 { let v = if existing is m? do { m.val } else { null } v }",
+            -- Reversed `{ null }` in `do` branch joined with plain `else` branch
+            "fn run(existing: ?Meta) -> ?u32 { let v = if existing is _? do { null } else { 7u32 } v }",
+            -- Unannotated `do` branch supplies context to untyped literal in `else`
+            "fn run(existing: ?Meta) -> u32 { let v = if existing is m? do { m.val } else { 0 } v }",
+        ];
+    for i in 0usize..cases.len() {
+        let src = std.fmt.format("{}{}", defs, cases[i].*);
+        let _ = expr_tests.program(src.as_str(), code.ref)! {
+            err => std.panic.panic("pattern_if optional join case {} failed {} {}", i, code, err'tag_name),
+        }
+    }
+
+    -- Negative: mismatched branch types still reject.
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn run(existing: ?Meta) {{ let _ = if existing is m? do {{ m.val }} else {{ true }} }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }

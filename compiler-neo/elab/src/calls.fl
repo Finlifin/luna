@@ -604,8 +604,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn reduce_type_call(*self, value: TypeRef) -> !ElabErr TypeRef {
-        let reduced? = self.type_calls(value.core, 0u32, false)! else { return value; }
-        self.component(value, reduced)
+        let normalized =
+            sigs
+                .normalize_instance_type<
+                    fc>(self.input.*, self.unit.*, value, 0u32, .owner = self.source_owner())!;
+        let reduced? = self.type_calls(normalized.core, 0u32, false)! else { return normalized; }
+        let out = self.component(normalized, reduced);
+        sigs.normalize_instance_type<fc>(self.input.*, self.unit.*, out, 0u32, .owner = self.source_owner())
     }
 
     -- A field projection substitutes the actual arguments into a declared

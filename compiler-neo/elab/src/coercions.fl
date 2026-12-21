@@ -229,7 +229,15 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
         }
 
-        var query = requirements.TraitQuery<fc> { pt: self.pt.*, u: self.unit.* }
+        var query = requirements
+            .TraitQuery<
+                fc> {
+            pt: self.pt.*,
+            u: self.unit.*,
+            input: self.input.*,
+            caller: self.source_owner(),
+            site: self.site.*,
+        }
         query
             .check_trait(
                 subject,

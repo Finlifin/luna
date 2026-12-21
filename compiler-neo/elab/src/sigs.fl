@@ -357,10 +357,13 @@ fn is_comptime_decl(fc: *Fcu, id: DeclId) -> bool {
         return true while meta.comptime_phase;
     }
     let raw? = published_sig(fc, id) else { return false; }
-    let inner = if fc.pool.tag_of(raw) == RawTermTag.pure_function {
-        TermId.from_raw(fc.pool.data_of(raw)).unwrap_or(raw)
-    } else {
-        raw
+    var inner = raw;
+    for _ in 0usize..4usize {
+        if fc.pool.tag_of(inner) matches .pure_function or .unsafe_function {
+            inner = TermId.from_raw(fc.pool.data_of(inner)).unwrap_or(inner);
+        } else {
+            break;
+        }
     }
     fc.pool.tag_of(inner) matches .comptime_function or .nf_function or .nf_function_collected
 }
@@ -371,7 +374,11 @@ fn is_pure_comptime_decl(fc: *Fcu, id: DeclId) -> bool {
     }
     let raw? = published_sig(fc, id) else { return false; }
     return false while fc.pool.tag_of(raw) != RawTermTag.pure_function;
-    let inner? = TermId.from_raw(fc.pool.data_of(raw)) else { return false; }
+    var inner? = TermId.from_raw(fc.pool.data_of(raw)) else { return false; }
+    if fc.pool.tag_of(inner) == RawTermTag.unsafe_function {
+        let next? = TermId.from_raw(fc.pool.data_of(inner)) else { return false; }
+        inner = next;
+    }
     fc.pool.tag_of(inner) matches .comptime_function or .nf_function or .nf_function_collected
 }
 
@@ -531,6 +538,7 @@ fn normalize_instance_type(
     unit: *UnitElab,
     ty: TypeRef,
     depth: u32,
+    .owner: ?DeclId = null,
 ) -> !ElabErr TypeRef where quote fc: *Fcu {
     let pool = fc.pool;
     return ty while not contains_associated_type(pool, ty.core, 0u32);
@@ -540,7 +548,7 @@ fn normalize_instance_type(
     if luna_pool.data_is_term(tag) {
         let child_raw = TermId.from_raw(pool.data_of(ty.core)).ok_or(ElabErr.InvalidType)!;
         let child = component_ref(pool, ty, child_raw);
-        let next = normalize_instance_type<fc>(input, unit, child, depth + 1u32)!;
+        let next = normalize_instance_type<fc>(input, unit, child, depth + 1u32, .owner = owner)!;
         return ty while next == child;
         return TypeRef.with_env(pool.alloc_term(tag, next.core.raw_u32()), next.env);
     }
@@ -549,7 +557,7 @@ fn normalize_instance_type(
     if tag == RawTermTag.error_qualified and n >= 3usize {
         let raw_ok = TermId.from_raw(pool.extra_word(ty.core, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
         let ok_in = component_ref(pool, ty, raw_ok);
-        let ok_out = normalize_instance_type<fc>(input, unit, ok_in, depth + 1u32)!;
+        let ok_out = normalize_instance_type<fc>(input, unit, ok_in, depth + 1u32, .owner = owner)!;
 
         var changed = ok_out != ok_in;
         var any_env = ok_out.has_runtime_env();
@@ -559,7 +567,7 @@ fn normalize_instance_type(
         for i in 2usize..n {
             let raw_err = TermId.from_raw(pool.extra_word(ty.core, i).unwrap()).ok_or(ElabErr.InvalidType)!;
             let err_in = component_ref(pool, ty, raw_err);
-            let err_out = normalize_instance_type<fc>(input, unit, err_in, depth + 1u32)!;
+            let err_out = normalize_instance_type<fc>(input, unit, err_in, depth + 1u32, .owner = owner)!;
             changed = changed or err_out != err_in;
             any_env = any_env or err_out.has_runtime_env();
             inputs.push(err_out);
@@ -607,7 +615,7 @@ fn normalize_instance_type(
             if pool.extra_is_term(ty.core, i) {
                 let child_raw = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
                 let child = component_ref(pool, ty, child_raw);
-                let next = normalize_instance_type<fc>(input, unit, child, depth + 1u32)!;
+                let next = normalize_instance_type<fc>(input, unit, child, depth + 1u32, .owner = owner)!;
                 changed = changed or next != child;
                 any_env = any_env or next.has_runtime_env();
                 words.push(next.core.raw_u32());
@@ -655,13 +663,15 @@ fn normalize_instance_type(
 
     return current while tag != RawTermTag.associated_type;
 
-    var scope = Binder.open(fc, input, unit.owner.*)!;
+    let target = owner.unwrap_or(unit.owner.*);
+    let owner_input = input.for_decl(target).unwrap_or(input);
+    var scope = Binder.open(fc, owner_input, target)!;
     let resolved = infra_methods.resolve_projection_ref(scope.ref, unit, current)! {
         .BudgetExhausted => return error ElabErr.BudgetExhausted,
         _ => return current,
     }
     return current while resolved == current;
-    normalize_instance_type<fc>(input, unit, resolved, depth + 1u32)
+    normalize_instance_type<fc>(input, unit, resolved, depth + 1u32, .owner = owner)
 }
 
 fn bind_parameters(input: UnitInput, unit: *UnitElab) -> !ElabErr void where quote fc: *Fcu {
