@@ -508,9 +508,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn reduce_type_call(*self, value: TypeRef) -> !ElabErr TypeRef {
-        return value while value.has_runtime_env();
         let reduced? = self.type_calls(value.core, 0u32, false)! else { return value; }
-        ty(reduced)
+        self.component(value, reduced)
     }
 
     -- A field projection substitutes the actual arguments into a declared
@@ -2085,4 +2084,46 @@ test unconstrained_extended_variadic_argument_infers_structural_record {
         "fn expect(a: T, b: T) -> T where T { b } "
         "fn run() -> bool { let b = { flag: true }; expect(b, build { flag: 1u32 }).flag }";
     std.panic.assert(expr_tests.program(mismatched, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test type_call_reduces_on_receiver_with_runtime_env {
+    var code = 0u16;
+    let common =
+        "pub pure comptime fn FieldType(comptime S: Type, comptime name: Symbol) -> Type "
+        "{ .struct_field_type'builtin(S, name) } "
+        "struct Particle { x: f32, id: u64, } "
+        "static GLOBAL_TAG: u32 = 0u32; "
+        "struct Soa where T: Type, quote alloc: lift *u32 { marker: u8, } "
+        "impl Soa<T, alloc> where T: Type, quote alloc: lift *u32 { "
+        "    fn col_get(*self, comptime field: Symbol) -> ?FieldType(T, field) { null } "
+        "    fn col_set(*self, comptime field: Symbol, value: FieldType(T, field)) -> bool { let _ = value; true } "
+        "} ";
+
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(s: *Soa<Particle, GLOBAL_TAG.ref>) -> bool {{ "
+                "let a = s.col_set(.x, 42.0f32); "
+                "let b = s.col_get(.id) matches 7u64?; "
+                "a and not b }}",
+                common,
+            );
+    let _ = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("runtime_env type_call failed {} {}", code, err'tag_name),
+    }
+
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn run(s: *Soa<Particle, GLOBAL_TAG.ref>) -> bool {{ s.col_set(.x, 7u64) }}",
+                common,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

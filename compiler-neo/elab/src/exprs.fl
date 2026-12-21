@@ -746,7 +746,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .opt_prop => self.optional_exit(n)!,
             .error_new => self.failure_value(n, want)!,
             .error_prop => self.propagate(n)!,
-            .error_handle => self.error_handler(n)!,
+            .error_handle => self.error_handler(n, want)!,
             .ext_call => self.product(n, want)!,
             .projection => self.projection(n, want)!,
             .object_expr => self.object_literal(n, want)!,

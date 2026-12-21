@@ -267,16 +267,24 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         self.pattern_assoc_type(subject, iface, name, null)!.ok_or(ElabErr.InvalidPattern)
     }
 
+    fn is_enum_decl(*self, decl: DeclId) -> bool {
+        if self.input.*.for_decl(decl) is source? do {
+            return source.owner(decl).unwrap().item_tag == .enum_def;
+        }
+        if fc.metadata(decl) is meta! do {
+            return meta.kind == .enumeration;
+        }
+        false
+    }
+
     fn variant_domain(
         *self,
         subject: TypeRef,
         domains: *PatternDomains,
     ) -> !ElabErr Tuple<TypeRef, ?WitnessIdx, bool> {
         if self.nominal(subject.core) is decl? do {
-            if self.input.*.for_decl(decl) is source? do {
-                if source.owner(decl).unwrap().item_tag == .enum_def {
-                    return (subject, null, true);
-                }
+            if self.is_enum_decl(decl) {
+                return (subject, null, true);
             }
         }
 
@@ -365,7 +373,19 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var path = Vec<SymId>.new();
         let prefix = self.pattern_variant_path(head_id, path.ref)!;
         let name = path.get(path.len() - 1usize).unwrap();
-        let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
+        var borrowed = false;
+        var target_subject = subject;
+        if self.pointee(subject) is pointee? do {
+            let inner = self.value_operand(pointee).ok_or(ElabErr.InvalidType)!;
+            if self.nominal(inner.core) is enum_decl? do {
+                if self.is_enum_decl(enum_decl) {
+                    return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
+                    borrowed = true;
+                    target_subject = pointee;
+                }
+            }
+        }
+        let shape = self.value_operand(target_subject).ok_or(ElabErr.InvalidType)!;
         let (tags, witness, stable) = self.variant_domain(shape, domains)!;
 
         if prefix is type_node? do {
@@ -498,7 +518,16 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         let bare = kind == .symbol;
         let named = kind == .app_struct;
-        return error ElabErr.InvalidPattern while not bare and named != v.named;
+        let decl_meta = fc.metadata(decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        return error ElabErr.InvalidPattern while borrowed
+            and decl_meta.encoding.is_some()
+            and not bare
+            and not v.children.is_empty();
+        let encoded_positional =
+            not named and v.named and kind == .app_tuple and decl_meta.encoding.is_some();
+        return error ElabErr.InvalidPattern while not bare and named != v.named and not encoded_positional;
         var fields = Vec<?PatId>.new();
 
         for i in 0usize..v.children.len() {
@@ -526,8 +555,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 return error ElabErr.InvalidPattern while at >= fields.len()
                     or fields.get(at).unwrap().is_some();
                 let t = self.payload_field(tags, decl, v.ref, at)!;
-                self.partial_move(shape, t, child)!;
-                fields[at].* = self.pattern(child, t, domains)!;
+                if not borrowed {
+                    self.partial_move(shape, t, child)!;
+                }
+                let field = if borrowed { self.pointer_to(t) } else { t }
+                fields[at].* = self.pattern(child, field, domains)!;
             }
         }
 
@@ -779,42 +811,43 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     }
 
     fn constant_pattern(*self, n: HirNode, subject: TypeRef) -> !ElabErr PatId {
+        let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
         let negative = fc.strings.get(n.token.ok_or(ElabErr.InvalidPattern)!) == "-";
         let literal = if negative { self.node(self.child(n, 0usize)!) } else { n }
         let text =
             fc.strings.get(literal.token.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.InvalidPattern)!;
         if literal.name is name? do {
             let suffix = sigs.primitive(fc.strings.get(name).unwrap()).ok_or(ElabErr.InvalidPattern)!;
-            return error ElabErr.TypeMismatch while suffix != subject.core;
+            return error ElabErr.TypeMismatch while suffix != shape.core;
         }
 
         let payload = when {
             text == "true" or text == "false" => {
-                return error ElabErr.InvalidPattern while negative or subject.core != TermId.ty_bool;
+                return error ElabErr.InvalidPattern while negative or shape.core != TermId.ty_bool;
                 pack_sub(0u8, (text == "true").select(1u32, 0u32))
             },
 
             text.starts_with("'") => {
-                return error ElabErr.InvalidPattern while negative or subject.core != TermId.ty_char;
+                return error ElabErr.InvalidPattern while negative or shape.core != TermId.ty_char;
                 pack_sub(1u8, character(text)!)
             },
 
             text.starts_with("\"") => {
-                return error ElabErr.InvalidPattern while negative or subject.core != TermId.ty_str;
+                return error ElabErr.InvalidPattern while negative or shape.core != TermId.ty_str;
                 let decoded = luna_lex.decode_string_literal(text)! {
                     _ => return error ElabErr.InvalidPattern,
                 }
 
-                let key = fc.strings.lookup(decoded.as_str()).ok_or(ElabErr.InvalidPattern)!;
+                let key = fc.strings.intern(decoded.as_str()).unwrap();
                 return self.literal_term(n, fc.pool.alloc_term(RawTermTag.val_str, key.raw_u32()));
             },
 
-            literals.is_float(subject.core) => {
+            literals.is_float(shape.core) => {
                 let (op, bits) = if negative {
                     let signed = std.fmt.format("-{}", text);
-                    literals.float_bits(signed.as_str(), subject.core)!
+                    literals.float_bits(signed.as_str(), shape.core)!
                 } else {
-                    literals.float_bits(text, subject.core)!
+                    literals.float_bits(text, shape.core)!
                 }
 
                 let term = when {
@@ -830,7 +863,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 return self.literal_term(n, term);
             },
             else => {
-                let (width, signed)? = int_info(fc, subject.core) else {
+                let (width, signed)? = int_info(fc, shape.core) else {
                     return error ElabErr.InvalidPattern;
                 }
 
@@ -3067,4 +3100,76 @@ test grouped_enum_constructors_patterns_and_whole_group_match {
                 code.ref,
             );
     std.panic.assert(bad_generic_prefix matches error ElabErr.TypeMismatch);
+}
+
+test view_qualified_str_pointer_enum_and_discrete_tag_bit_patterns {
+    var code = 0u16;
+
+    -- 1. View-qualified `&s str` literal pattern with newly decoded string literals.
+    let str_match =
+        "struct Holder { text: str, } "
+        "impl Holder { fn view(*self) -> &self str { self.text.* } } "
+        "fn run(h: *Holder) -> u32 { h.view() match { \"light\" => 1u32, \"dark\" => 2u32, _ => 0u32, } }";
+    let _ = expr_tests.program(str_match, code.ref)! {
+        err => std.panic.panic("str_match failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: string literal pattern on non-str scrutinee must still fail.
+    let bad_str = "fn run(x: u32) -> u32 { x match { \"light\" => 1u32, _ => 0u32, } }";
+    std.panic.assert(expr_tests.program(bad_str, code.ref) matches error ElabErr.InvalidPattern);
+
+    -- 2. Pointer-to-enum match borrows payload fields as pointers in place.
+    let ptr_enum =
+        "enum Part { unit, arg(usize), pair { a: u32, b: bool }, } "
+        "fn run(p: *Part) -> usize { "
+        "    p match { "
+        "        .unit => 0usize, "
+        "        .arg(idx) => idx.*, "
+        "        .pair { a, b } => if b.* { a.*.as(usize) } else { 1usize }, "
+        "    } "
+        "}";
+    let _ = expr_tests.program(ptr_enum, code.ref)! {
+        err => std.panic.panic("ptr_enum failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: ordinary struct variant still rejects positional pattern.
+    let bad_struct_pos =
+        "enum Part { pair { a: u32, b: bool }, } "
+        "fn run(p: Part) -> u32 { p match { .pair(a, _) => a, } }";
+    std.panic.assert(expr_tests.program(bad_struct_pos, code.ref) matches error ElabErr.InvalidPattern);
+
+    -- 3. Encoded discrete_tag bit-pattern variant accepts both positional and named forms.
+    let bit_tag =
+        "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
+        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+        "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
+        "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
+        "^attrs.base_type(u8) ^attrs.width(8) ^attrs.discrete_tag "
+        "enum ByteClass { zero = 0x00, high: 0b1 (bits: BitVec<7>), } "
+        "fn run(b: ?ByteClass) -> bool { "
+        "    let p = b matches .high(_)?; "
+        "    let q = b matches .high { bits: _ }?; "
+        "    p and q "
+        "}";
+    let _ = expr_tests.program(bit_tag, code.ref, .builtin_protocols = true, .attrs_protocols = true)! {
+        err => std.panic.panic("bit_tag failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: matching a bit-packed discrete_tag payload through a pointer cannot
+    -- fabricate a byte-addressed pointer to a sub-byte BitVec payload.
+    let bad_ptr_bit_tag =
+        "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
+        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+        "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
+        "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
+        "^attrs.base_type(u8) ^attrs.width(8) ^attrs.discrete_tag "
+        "enum ByteClass { zero = 0x00, high: 0b1 (bits: BitVec<7>), } "
+        "fn run(b: *ByteClass) -> bool { b matches .high(_) }";
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_ptr_bit_tag, code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                matches error ElabErr.InvalidPattern,
+        );
 }
