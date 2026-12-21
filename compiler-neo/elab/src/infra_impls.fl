@@ -543,7 +543,7 @@ fn contains_rigid_type(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) 
 -- An associated lambda is a function value. Its binder binds the closure
 -- parameters, while outer implementation arguments remain separate captures.
 -- In particular the closure body is not a type expression to resolve here.
-fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermId {
+fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId, .publish: bool = false) -> !ElabErr TermId {
     let h = b.input.hir.*;
     let .expr(e) = h.element(body).unwrap() else { return error ElabErr.InvalidDeclaration; }
     let kind = h.expr_tag(e).unwrap();
@@ -587,10 +587,12 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermI
         return error ElabErr.TypeMismatch while fc.pool.extra_word(sig, 0usize) != result.raw_u32();
     }
 
-    -- Publish a symbolic type body on the associated declaration so downstream
-    -- resolution and mounted `.flimg` consumers can normalize `associated_type_call`
-    -- (e.g. `assoc Tmp: ... = |_s: Type| -> Type { void }`) without re-reading HIR.
-    if fc.pool.extra_word(sig, 0usize) == TermId.ty_type.raw_u32() {
+    -- Publish a symbolic type body on the associated declaration during initial
+    -- impl registration (`publish == true`, when no `BodyRead` guard is held) so
+    -- downstream resolution and mounted `.flimg` consumers can normalize
+    -- `associated_type_call` without re-reading HIR or mutating `DenseDeclTable`
+    -- on lazy read paths.
+    if publish and fc.pool.extra_word(sig, 0usize) == TermId.ty_type.raw_u32() {
         if h.child(body, count - 1usize) is body_node? do {
             var tail = body_node;
             var ok = true;
@@ -658,12 +660,12 @@ fn projection(b: *Binder, iface: DeclId, member: DeclId, subject: TermId, args: 
     b.fc.*.pool.intern(RawTermTag.associated_value, 0u32, words.as_slice())
 }
 
-fn implementation_value(b: *Binder, name: SymId) -> !ElabErr ?TermId {
+fn implementation_value(b: *Binder, name: SymId, .publish: bool = false) -> !ElabErr ?TermId {
     let member? = b.member(b.decl.*, name) else { return null; }
     let given = b.input.*.owner(member).unwrap();
     return null while not (given.item_tag matches .assoc_decl or .typealias_def);
     let body = given.body.ok_or(ElabErr.InvalidDeclaration)!;
-    associated_value(b, member, body)!
+    associated_value(b, member, body, .publish = publish)!
 }
 
 fn method_for_impl(b: *Binder, name: SymId) -> !ElabErr ?DeclId {
@@ -692,6 +694,7 @@ fn associated_slots(
     args: Slice<TermId>,
     out: *Vec<TermId>,
     pending: ?*Vec<infra_methods.SignatureObligation>,
+    .publish: bool = false,
 ) -> !ElabErr usize {
     let fc = b.fc.*;
     var filled = 0usize;
@@ -711,7 +714,7 @@ fn associated_slots(
                 _ => return error ElabErr.InvalidDeclaration,
             }
 
-            let value? = implementation_value(b, data.name)! else {
+            let value? = implementation_value(b, data.name, .publish = publish)! else {
                 skipped.push(member);
                 continue;
             }
@@ -777,7 +780,7 @@ fn associated_slots(
         }
 
         skipped.clear();
-        if implementation_value(b, declaration.name)! is value? do {
+        if implementation_value(b, declaration.name, .publish = publish)! is value? do {
             out.push(value);
             filled += 1usize;
         } else {
@@ -788,7 +791,7 @@ fn associated_slots(
 
                 return error ElabErr.InvalidDeclaration;
             }
-            out.push(associated_value(scope.ref, member, body)!);
+            out.push(associated_value(scope.ref, member, body, .publish = publish)!);
         }
     }
 
@@ -886,6 +889,7 @@ fn entry_for(
     builder: *ImplIndexBuilder,
     .pending: ?*Vec<infra_methods.SignatureObligation> = null,
     .args_out: ?*Vec<TermId> = null,
+    .publish: bool = false,
 ) -> !ElabErr ImplEntry {
     let row = b.owner.*;
     let hir = b.input.hir.*;
@@ -960,7 +964,7 @@ fn entry_for(
 
                 let body? = nested.body else { continue; }
                 let member = b.input.*.decl(item.index()).ok_or(ElabErr.InvalidDeclaration)!;
-                types.push(associated_value(b, member, body)!);
+                types.push(associated_value(b, member, body, .publish = publish)!);
             },
 
             _ => {},
@@ -968,7 +972,15 @@ fn entry_for(
     }
 
     if not inherent and not negative {
-        let consumed = associated_slots(b, trait_id, subject, arguments.as_slice(), types.ref, pending)! {
+        let consumed = associated_slots(
+            b,
+            trait_id,
+            subject,
+            arguments.as_slice(),
+            types.ref,
+            pending,
+            .publish = publish,
+        )! {
             err => {
                 if b.failure.* is failed? do {
                     if failed.*.is_none() and supplied != 0usize {
@@ -1315,6 +1327,7 @@ where
             builder,
             .pending = pending,
             .args_out = candidate_args.ref,
+            .publish = true,
         )! {
             err => {
                 if failure is at? do {
@@ -1605,4 +1618,72 @@ test associated_forall_lambda_normalizes_family_calls_and_publishes_body {
         "    fn init() -> Tmp<Ps> where Ps { true } "
         "}";
     std.panic.assert(expr_tests.program(bad, code.ref, .nested_owner = true).is_err());
+}
+
+test lazy_associated_lambda_lookup_never_deadlocks_under_live_body_read {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "trait ExtendedCollector { "
+                "    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void } "
+                "    fn init() -> Tmp<Ps> where Ps; "
+                "} "
+                "struct Props {} "
+                "impl ExtendedCollector for Props { "
+                "    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void } "
+                "    fn init() -> Tmp<Ps> where Ps { () } "
+                "}",
+                fc.ref.strings,
+            );
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+    }
+    var builder = ImplIndexBuilder.new();
+    let done = collect_impls(fc.ref, input, builder.ref)# {
+        luna_base.emit_diag(_) => std.panic.panic("unexpected collect_impls diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+
+    let row = fc.ref.impl_index.entry(0usize).unwrap();
+    let impl_decl = row.impl_decl;
+    let trait_decl = row.trait_decl;
+    let trait_assoc = fc.associated(trait_decl, 0usize).unwrap();
+    let impl_assoc = fc.associated(impl_decl, 0usize).unwrap();
+    let impl_method = fc.associated(impl_decl, 1usize).unwrap();
+
+    -- 1. Initial registration already published the symbolic body on `impl_assoc`.
+    let published = fc.const_value(impl_assoc).unwrap().unwrap();
+    let .type_value(published_ty) = published else {
+        std.panic.panic("expected published type constant on assoc lambda");
+    }
+    std.panic.assert_eq(published_ty.term(), TermId.ty_void);
+
+    -- 2. Install a body and hold a live `BodyRead` (holding `DenseDeclTable.storage.read()`)
+    --    while invoking lazy `implementation_value` and `family_result` lookups.
+    std.panic.assert(fc.ref.decls.set_body(impl_method, luna_body_ir.BodyIr.new(impl_method)));
+    let tmp_name = fc.ref.strings.lookup("Tmp").unwrap();
+    let call_words =
+        [
+            trait_decl.raw_u32(),
+            trait_assoc.raw_u32(),
+            row.subject.raw_u32(),
+            0u32,
+            1u32,
+            TermId.ty_u32.raw_u32(),
+        ];
+    let call_term = fc.ref.pool.intern(RawTermTag.associated_type_call, 0u32, call_words.as_slice());
+
+    let guard = fc.ref.decls.body(impl_method).unwrap();
+    var scope = Binder.open(fc.ref, input, impl_decl).unwrap();
+    let lazy_val = implementation_value(scope.ref, tmp_name).unwrap().unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(lazy_val), RawTermTag.val_fn_nullary);
+    let reduced = family_result(scope.ref, call_term).unwrap().unwrap();
+    std.panic.assert_eq(reduced, TermId.ty_void);
+
+    -- Confirm the read guard remained live across both lazy lookups.
+    std.panic.assert_eq(guard.view().owner.*, impl_method);
 }
