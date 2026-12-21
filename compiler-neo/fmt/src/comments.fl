@@ -17,7 +17,6 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         var at_line = self.last.*.is_none();
         for i in 0usize..pieces.len() {
             let p = pieces[i].*;
-            let text = self.slice(p.start.as(u64), p.end().as(u64));
 
             if p.kind == TriviaKind.newline {
                 breaks += 1usize;
@@ -26,8 +25,11 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
 
             if p.kind == TriviaKind.whitespace {
-                if p.start == 0u32 and text.starts_with("\x{FEFF}") {
-                    self.lines.raw("\x{FEFF}")!;
+                if p.start == 0u32 {
+                    let bom = self.slice(p.start.as(u64), p.end().as(u64));
+                    if bom.starts_with("\x{FEFF}") {
+                        self.lines.raw("\x{FEFF}")!;
+                    }
                 }
                 continue;
             }
@@ -37,6 +39,7 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
 
             breaks = 0usize;
+            let text = self.slice(p.start.as(u64), p.end().as(u64));
             when {
                 p.kind == TriviaKind.fmt_directive
                     and (at_line or self.after_opener()) => self.directive(p, text)!,

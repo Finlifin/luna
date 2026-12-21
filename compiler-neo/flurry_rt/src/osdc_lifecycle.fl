@@ -250,6 +250,7 @@ where
     c: Type.vars.Closure,
     r: Type.vars.Closure,
     requires repeatable(invoke_thunk),
+    requires nonescaping_args(invoke_thunk),
     requires repeatable(retire_fn),
 {
     -- Reverse the singly-linked `child` chain in-place so we unwind deepest child -> parent
@@ -298,6 +299,7 @@ where
     c: Type.vars.Closure,
     r: Type.vars.Closure,
     requires repeatable(invoke_thunk),
+    requires nonescaping_args(invoke_thunk),
     requires repeatable(retire_fn),
 {
     let prev_flags = ctx.state_flags.fetch_or(CANCEL_MASK, AtomicOrdering.acq_rel);

@@ -691,8 +691,7 @@ where
 {
     let vc = func.vreg_count();
     let bi = bid.index();
-    let insts = func.block_inst_slice(bid);
-    let n = insts.len();
+    let n = func.block_inst_slice(bid).len();
     out.clear();
     for vi in 0usize..vc {
         if live.is_live_out(bi, vi) {
@@ -701,17 +700,19 @@ where
             out.push(-1i32);
         }
     }
-    let succs = func.block_succ_slice(bid);
-    for si in 0usize..succs.len() {
-        let args = func.block_edge_args_for_succ(bid, si);
-        for ai in 0usize..args.len() {
-            out.set(args[ai].*.index(), n.as(i32));
+    let succ_count = func.block_succ_slice(bid).len();
+    for si in 0usize..succ_count {
+        let arg_count = func.block_edge_args_for_succ(bid, si).len();
+        for ai in 0usize..arg_count {
+            let vreg_idx = func.block_edge_args_for_succ(bid, si)[ai].*.index();
+            out.set(vreg_idx, n.as(i32));
         }
     }
     for ii in 0usize..n {
-        let ops = func.inst_operands(insts[ii].*);
-        for oi in 0usize..ops.len() {
-            let op = ops[oi].*;
+        let inst_id = func.block_inst_slice(bid)[ii].*;
+        let op_count = func.inst_operands(inst_id).len();
+        for oi in 0usize..op_count {
+            let op = func.inst_operands(inst_id)[oi].*;
             if op.is_use() {
                 if op.as_vreg() is uv? do {
                     if out.get(uv.index()).unwrap() < ii.as(i32) {

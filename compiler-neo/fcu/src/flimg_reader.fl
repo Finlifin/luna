@@ -139,7 +139,8 @@ fn verify_table(
     directory: Slice<FlimgSectionDesc>,
     vector_binding: u32,
 ) -> !FlimgErr usize {
-    let first = directory[2usize].offset.*.as(usize);
+    let first_desc = directory[2usize].*;
+    let first = first_desc.offset.as(usize);
     let count = align(data.len() - first, FLIMG_VERIFY_CHUNK_BYTES)! / FLIMG_VERIFY_CHUNK_BYTES;
     let desc = directory[1usize].*;
     return error FlimgErr.SectionOutOfBounds while desc.entry_count != count.as(u64)
@@ -183,8 +184,10 @@ impl MappedFlimg {
         let directory = parse_directory(data)!;
         let vector_binding = uint(data, DIR_START + DIR_COUNT * 24usize, 4usize).as(u32);
         let chunks = verify_table(data, header, directory.as_slice(), vector_binding)!;
-        let first = directory[2usize].offset.*.as(usize);
-        let table = directory[1usize].offset.*.as(usize);
+        let first_desc = directory[2usize].*;
+        let table_desc = directory[1usize].*;
+        let first = first_desc.offset.as(usize);
+        let table = table_desc.offset.as(usize);
         let bytes = MappedBytes.new(mapping, table, first, FLIMG_VERIFY_CHUNK_BYTES)! {
             _ => return error FlimgErr.InvalidRecord,
         }

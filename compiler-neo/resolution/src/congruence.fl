@@ -95,27 +95,47 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn expand(*self, context: ?*SemanticPool, start: usize) -> bool {
-        let pool? = context else { return self.terms.is_empty() or self.unsupported(); }
+        if context.is_none() {
+            return self.terms.is_empty() or self.unsupported();
+        }
         var i = start;
         while i < self.terms.len() {
             let id = self.terms.get(i).unwrap();
             i += 1usize;
-            return self.unsupported() while not pool.contains(id);
-            let tag = pool.tag_of(id);
-            let n = pool.extra_slice(id).len_usize();
-            return self
-                .unsupported() while id == TermId.ty_memory_view
-                or id == TermId.ty_memory_effect
-                or id == TermId.ty_reachability
-                or tag == RawTermTag.val_store_handle
-                or (tag == RawTermTag.refinement and n == 3usize);
-            if data_is_term(tag) {
-                return false while not self.add(TermId.from_raw(pool.data_of(id)).unwrap());
+            let (n, data_child) = do {
+                let pool = context.unwrap();
+                return self.unsupported() while not pool.contains(id);
+                let tag = pool.tag_of(id);
+                let n = pool.extra_slice(id).len_usize();
+                return self
+                    .unsupported() while id == TermId.ty_memory_view
+                    or id == TermId.ty_memory_effect
+                    or id == TermId.ty_reachability
+                    or tag == RawTermTag.val_store_handle
+                    or (tag == RawTermTag.refinement and n == 3usize);
+                let child: ?TermId = if data_is_term(tag) {
+                    TermId.from_raw(pool.data_of(id)).unwrap()
+                } else {
+                    null
+                };
+                (n, child)
+            }
+            if data_child is child? do {
+                return false while not self.add(child);
             }
             for j in 0usize..n {
                 return false while not self.tick();
-                continue while not pool.extra_is_term(id, j);
-                return false while not self.add(TermId.from_raw(pool.extra_word(id, j).unwrap()).unwrap());
+                let child: ?TermId = do {
+                    let pool = context.unwrap();
+                    if pool.extra_is_term(id, j) {
+                        TermId.from_raw(pool.extra_word(id, j).unwrap()).unwrap()
+                    } else {
+                        null
+                    }
+                }
+                if child is term? do {
+                    return false while not self.add(term);
+                }
             }
         }
         true

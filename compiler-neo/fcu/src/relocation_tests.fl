@@ -302,7 +302,15 @@ struct Publish {
 unsafe impl Send for Publish {}
 
 impl Task for Publish {
-    fn run(self, worker: usize) -> Control {
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes
+            modify(self.fc)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.fc.decls.storage, .heap, .external)
+                and system(),
+    {
         let table = self.fc.decls;
         let id = DeclId.new(self.i).unwrap();
         let item = DeclId.new(63u32 - self.i).unwrap();

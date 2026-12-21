@@ -328,21 +328,45 @@ struct Words {
 impl BodyWordSink for Words {
     assoc Err: Type = BodyErr;
 
-    fn put(*self, word: u32) -> !BodyErr void {
+    fn put(*self, word: u32) -> !BodyErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
         self.words.push(word);
     }
 
-    fn put_term(*self, term: TermId) -> !BodyErr void {
+    fn put_term(*self, term: TermId) -> !BodyErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
         self.put(10_000u32 + term.raw_u32())
     }
 
-    fn put_decl(*self, decl: DeclId) -> !BodyErr void {
+    fn put_decl(*self, decl: DeclId) -> !BodyErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
         self.put(20_000u32 + decl.raw_u32())
     }
 
-    fn put_symbol(*self, name: SymId) -> !BodyErr void = self.put(40_000u32 + name.raw_u32());
+    fn put_symbol(*self, name: SymId) -> !BodyErr void
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.words.buffer(), .heap)
+                and system() =
+        self.put(40_000u32 + name.raw_u32());
 
-    fn put_env(*self, env: RuntimeEnvId) -> !BodyErr void {
+    fn put_env(*self, env: RuntimeEnvId) -> !BodyErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
         self.put(30_000u32 + env.raw_u32())
     }
 }
@@ -675,15 +699,43 @@ struct ResidentWords {
 impl BodyWordSink for ResidentWords {
     assoc Err: Type = BodyErr;
 
-    fn put(*self, word: u32) -> !BodyErr void {
+    fn put(*self, word: u32) -> !BodyErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
         self.words.push(word);
     }
 
-    fn put_term(*self, term: TermId) -> !BodyErr void = self.put(term.raw_u32());
+    fn put_term(*self, term: TermId) -> !BodyErr void
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.words.buffer(), .heap)
+                and system() =
+        self.put(term.raw_u32());
 
-    fn put_decl(*self, decl: DeclId) -> !BodyErr void = self.put(decl.raw_u32());
+    fn put_decl(*self, decl: DeclId) -> !BodyErr void
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.words.buffer(), .heap)
+                and system() =
+        self.put(decl.raw_u32());
 
-    fn put_env(*self, env: RuntimeEnvId) -> !BodyErr void = self.put(env.raw_u32());
+    fn put_env(*self, env: RuntimeEnvId) -> !BodyErr void
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.words.buffer(), .heap)
+                and system() =
+        self.put(env.raw_u32());
 }
 
 test hot_and_frozen_views_decode_typed_packets {
