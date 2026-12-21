@@ -2041,10 +2041,9 @@ impl:intrinsics FlowLowerer {
         }
 
         -- 1. `X86` architectural intrinsics (`syscall0..6`, `pause`, `lfence`/`sfence`/`mfence`, `prefetch_t0`).
-        let target_decl_name = if self.fc.*.decls.metadata(call.target) is dmeta? do {
-            self.fc.*.strings.get(dmeta.name).unwrap_or("")
-        } else {
-            ""
+        let target_decl_name = self.fc.*.metadata(call.target) match {
+            dmeta! => self.fc.*.strings.get(dmeta.name).unwrap_or(""),
+            error _ => "",
         }
         if target_decl_name == "X86" and call.bindings.len >= 2u32 {
             let var_idx = extra[bstart + 1usize].*;

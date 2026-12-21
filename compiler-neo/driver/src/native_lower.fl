@@ -855,10 +855,13 @@ fn lookup_unit_symbol_in(fc: *Fcu, decl_syms: Slice<SymId>, decl: DeclId) -> Sym
         let sym = decl_syms[idx].*;
         return sym while sym != SymId.empty;
     }
-    if fc.decls.metadata(decl) is meta? do {
-        if meta.name != SymId.empty {
-            return meta.name;
-        }
+    fc.metadata(decl) match {
+        meta! => {
+            if meta.name != SymId.empty {
+                return meta.name;
+            }
+        },
+        error _ => {},
     }
     fc.strings.intern(std.fmt.format("fn_{}", decl.raw_u32()).as_str()).unwrap()
 }
@@ -870,10 +873,13 @@ fn lookup_unit_symbol(fc: *Fcu, units: Slice<IirUnit>, decl: DeclId) -> SymId {
             return u.symbol.*;
         }
     }
-    if fc.decls.metadata(decl) is meta? do {
-        if meta.name != SymId.empty {
-            return meta.name;
-        }
+    fc.metadata(decl) match {
+        meta! => {
+            if meta.name != SymId.empty {
+                return meta.name;
+            }
+        },
+        error _ => {},
     }
     fc.strings.intern(std.fmt.format("fn_{}", decl.raw_u32()).as_str()).unwrap()
 }
@@ -1897,4 +1903,23 @@ test wave26d_native_drop_flags_cleanup_order_and_match_e2e {
             std.panic.panic("wave26d runtime mismatch");
         }
     }
+}
+
+test mounted_upstream_decl_metadata_resolves_symbol_names {
+    let path = std.fmt.format("/tmp/luna-driver-mounted-meta-{}.flimg", std.process.id());
+    var upstream = Fcu.new(TargetSpec.host_x86_64_linux());
+    let x86_name = upstream.strings.intern("X86").unwrap();
+    let _ = upstream.decls.add(.name = x86_name, .exported = true);
+    let merkle = upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
+
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(path.as_str(), merkle).unwrap();
+    let mounted = DeclId.new(0u32).unwrap();
+    std.panic.assert(fc.decls.metadata(mounted).is_none());
+
+    let sym_in = lookup_unit_symbol_in(fc.ref, Slice<SymId>.empty(), mounted);
+    let sym_direct = lookup_unit_symbol(fc.ref, Slice<IirUnit>.empty(), mounted);
+    std.panic.assert_eq(fc.strings.get(sym_in).unwrap_or(""), "X86");
+    std.panic.assert_eq(fc.strings.get(sym_direct).unwrap_or(""), "X86");
+    std.fs.remove_file(path.as_str()).unwrap();
 }

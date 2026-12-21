@@ -417,7 +417,7 @@ pub fn lower_body(
 where
     outcomes
         modify(fc, edges, verification)
-            and kill(fc.pool.bindings_view(), .heap, .external)
+            and kill(fc.decls, fc.pool, fc.pool.bindings_view(), .heap, .external)
             and read(body, summary, words, type_args, carried, overlay, edges, .heap, .external)
             and write(.heap, .external)
             and system(),

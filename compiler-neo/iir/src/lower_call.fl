@@ -258,8 +258,11 @@ impl:calls Lower {
 
     -- Copy only static positions. Do not keep a declaration guard while
     -- visiting operands, which may contain a recursive call.
-    fn static_positions(*self, decl: DeclId, positions: *Vec<u32>) {
-        let guard? = self.fc.*.decls.body(decl) else { return; }
+    fn static_positions(*self, decl: DeclId, positions: *Vec<u32>) -> !IirVerifyErr void {
+        let loaded = self.fc.*.body_or_load(decl)! {
+            _ => return error IirVerifyErr.MalformedTypeRef,
+        }
+        let guard? = loaded else { return; }
         let locals = guard.view().locals_slice();
         var at = 0u32;
         for i in 0usize..locals.len() {
@@ -343,8 +346,8 @@ impl:calls Lower {
         }
 
         var omit = Vec<u32>.new();
-        if reference is .call(.function { decl, ... }) do {
-            self.static_positions(decl, omit.ref);
+        if reference is .constant(.function(decl)) or .call(.function { decl, ... }) do {
+            self.static_positions(decl, omit.ref)!;
         }
         return error IirVerifyErr.MalformedTypeRef while omit.len() > n.as(usize);
         p.word(n - omit.len().as(u32));
@@ -568,7 +571,7 @@ impl:calls Lower {
                     )!;
 
             var omit = Vec<u32>.new();
-            self.static_positions(target_decl, omit.ref);
+            self.static_positions(target_decl, omit.ref)!;
             return error IirVerifyErr.MalformedTypeRef while omit.len() > count.as(usize);
             p.word(target_decl.raw_u32());
             p.word(count - omit.len().as(u32));
@@ -642,7 +645,7 @@ impl:calls Lower {
             self.runtime_arguments(f, call.environments, call.runtime, carried.as_slice(), delivered.ref)!;
 
         var omit = Vec<u32>.new();
-        self.static_positions(member, omit.ref);
+        self.static_positions(member, omit.ref)!;
         return error IirVerifyErr.MalformedTypeRef while omit.len() > count.as(usize);
         p.word(member.raw_u32());
         p.word(count - omit.len().as(u32));

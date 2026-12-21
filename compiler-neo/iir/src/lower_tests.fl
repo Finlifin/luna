@@ -1910,3 +1910,108 @@ test x86_scalar_intrinsics_verify_arity_and_unsafe_boundary {
         tests.reject_code(ir.ref, pool.ref, luna_base.diag_codes.E8111, .located = true);
     }
 }
+
+test mounted_upstream_callee_strips_comptime_params_on_demand {
+    let path = std.fmt.format("/tmp/luna-iir-static-pos-{}.flimg", std.process.id());
+    var upstream = Fcu.new(TargetSpec.host_x86_64_linux());
+    let helper_name = upstream.strings.intern("slot_address").unwrap();
+    let helper = upstream.decls.add(.name = helper_name, .exported = true);
+    var hb = BodyIrBuilder.new(helper);
+    let _ =
+        hb
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: TypeRef.pure_core(TermId.ty_type),
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: true,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let addr_param =
+        hb
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: TypeRef.pure_core(TermId.ty_usize),
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let hroot = hb.local_read(addr_param).unwrap();
+    let hbody = hb.finish(hroot).unwrap();
+    std.panic.assert(upstream.decls.set_body(helper, hbody));
+    let merkle =
+        upstream
+            .export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str(), .include_all_bodies = true)
+            .unwrap();
+
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(path.as_str(), merkle).unwrap();
+    let mounted = DeclId.new(0u32).unwrap();
+    std.panic.assert(fc.decls.body(mounted).is_none());
+
+    let owner = fc.decls.add();
+    let usize_ty = TypeRef.pure_core(TermId.ty_usize);
+    let type_ty = TypeRef.pure_core(TermId.ty_type);
+    let u32_ty = TypeRef.pure_core(TermId.ty_u32);
+    var b = BodyIrBuilder.new(owner);
+    let base =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: usize_ty,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let read_base = b.local_read(base).unwrap();
+    let static_arg = b.push_expr(RawOp.type_value, TermId.ty_u32.raw_u32().as(u64), type_ty);
+    let inst_args = [BodyOperand.word(1u32), .env(RuntimeEnvId.empty), .ty(u32_ty)];
+    let inst_head =
+        b.packet_expr(RawOp.function_instance, .decl(mounted), inst_args.as_slice(), usize_ty).unwrap();
+    let call_args = [static_arg, read_base];
+    let call_a = b.call(inst_head, call_args.as_slice(), usize_ty, .span = origin()).unwrap();
+    let direct_head = b.push_expr(RawOp.function, mounted.raw_u32().as(u64), usize_ty, .span = origin());
+    let call_b = b.call(direct_head, call_args.as_slice(), usize_ty, .span = origin()).unwrap();
+    let root = b.binary(RawOp.int_add, call_a, call_b, usize_ty, .span = origin()).unwrap();
+    let body = b.finish(root).unwrap();
+    let summary = certificate();
+    let ir =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            logical(owner),
+            physical(owner),
+            Slice<TypeRef>.empty(),
+        )
+            .unwrap();
+    verify_iir.verify_iir_unit(ir.ref, fc.pool.ref).unwrap();
+
+    var direct_calls = 0usize;
+    for i in 0usize..ir.inst_count() {
+        let id = IirInstId.new(i.as(u32)).unwrap();
+        let view = IirInstView<.unit = ir.ref> { id: id }
+        if view is .call_direct(call) do {
+            direct_calls += 1usize;
+            std.panic.assert_eq(call.target, mounted);
+            let packet = ir.direct_call(call).unwrap();
+            std.panic.assert_eq(packet.arguments.len(), 1usize);
+            let arg0 = ir.input(packet.arguments, 0usize).unwrap();
+            std.panic.assert_eq(ir.op_of(arg0), RawIirOp.local);
+        }
+    }
+    std.panic.assert_eq(direct_calls, 2usize);
+    std.fs.remove_file(path.as_str()).unwrap();
+}
