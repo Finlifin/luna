@@ -4,9 +4,9 @@
     guards protect both column growth and publication of related ranges.
 -}
 use decl_table.{DeclMeta, DeclSource}
-use luna_base.{DeclId, ExtraSlice, SymId, Visibility}
+use luna_base.{DeclId, DiagSpan, ExtraSlice, SymId, Visibility}
 use luna_body_ir.BodyIr;
-use luna_hir.FileHir;
+use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, TermId, TypeLayout}
 use std.mem.Allocator;
 use std.prelude.*;
@@ -39,6 +39,17 @@ struct Contract {
 }
 
 derive Clone, Copy for Contract;
+
+struct RegisteredOwner {
+    owner: HirOwnerRecord,
+    byte_origin: u32,
+    declaration: ?DiagSpan,
+    inherent_member: bool = false,
+    public_member: bool = false,
+    trait_impl_offset: ?u32 = null,
+}
+
+derive Clone, Copy for RegisteredOwner;
 
 struct DeclColumns {
     base: u32,
@@ -160,10 +171,47 @@ impl DeclColumns {
     {
         let start = self.base.* + self.len().as(u32);
         let file = hir.file.*;
+        let pkg = hir.pkg.*;
         let owners = hir.owners_slice();
+        let count = owners.len();
 
-        for i in 0usize..owners.len() {
+        -- Snapshot all HIR metadata and impl-member links before growing `self`
+        -- so no borrow of `hir` remains live across column reallocations.
+        var entries = Vec<RegisteredOwner>.with_capacity(count);
+        for i in 0usize..count {
             let owner = owners[i].*;
+            let declaration = hir.diag_span(owner.node);
+            let span_start = declaration.unwrap().start;
+            let rel = hir.node(owner.node).unwrap().span;
+            let origin = if rel.is_expansion() { span_start } else { span_start - rel.rel_start }
+            entries.push(RegisteredOwner { owner: owner, byte_origin: origin, declaration: declaration });
+        }
+
+        -- HIR declaration identities are resolver keys, not row offsets.
+        -- Only direct members of an inherent impl have ordinary method
+        -- visibility. Trait implementations remain dispatch boundaries.
+        for i in 0usize..count {
+            let owner = owners[i].*;
+            continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
+            for j in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
+                let child = hir.child(owner.node, j).unwrap();
+                let .item(item) = hir.element(child).unwrap() else { continue; }
+                let idx = item.index();
+                continue while owners[idx].lexical_parent.* != owner.decl_id;
+                if owner.item_tag == .impl_def {
+                    entries[idx].inherent_member.* = true;
+                    if owners[idx].visibility.* == Visibility.public {
+                        entries[idx].public_member.* = true;
+                    }
+                } else {
+                    entries[idx].trait_impl_offset.* = i.as(u32);
+                }
+            }
+        }
+
+        for i in 0usize..count {
+            let entry = entries.get(i).unwrap();
+            let owner = entry.owner;
 
             -- A transparent source item may be a constant, alias, or
             -- constraint with no executable body. Only set_body can
@@ -176,8 +224,10 @@ impl DeclColumns {
                         .name = owner.name,
                         .module = owner.module.raw_u32(),
                         .exported = owner.visibility == Visibility.public and not member,
+                        .public_member = entry.public_member,
                     );
             let index = self.local_index(id).unwrap();
+            self.meta[index].inherent_member.* = entry.inherent_member;
             self.meta[index].is_module.* = owner.item_tag matches .mod_def or .mod_decl;
             self.meta[index].is_spec.* = owner.modifiers.is_spec;
             if owner.item_tag == .static_def {
@@ -185,48 +235,25 @@ impl DeclColumns {
                 self.meta[index].is_mutable_static.* = owner.modifiers.is_mutable;
                 self.meta[index].is_uninit_static.* = owner.body.is_none();
             }
-            let start = hir.diag_span(owner.node).unwrap().start;
-            let rel = hir.node(owner.node).unwrap().span;
-            let origin = if rel.is_expansion() { start } else { start - rel.rel_start }
+            let trait_impl: ?DeclId = entry.trait_impl_offset match {
+                offset? => DeclId.new(start + offset).unwrap(),
+                null => null,
+            }
             self
                 .sources
                 .set(
                     index,
                     DeclSource {
-                        pkg: hir.pkg.*,
-                        byte_origin: origin,
-                        declaration: hir.diag_span(owner.node),
+                        pkg: pkg,
+                        byte_origin: entry.byte_origin,
+                        declaration: entry.declaration,
                         file: file,
                         owner: owner,
+                        trait_impl: trait_impl,
                     },
                 );
         }
-
-        -- HIR declaration identities are resolver keys, not row offsets.
-        -- Only direct members of an inherent impl have ordinary method
-        -- visibility. Trait implementations remain dispatch boundaries.
-        let base = (start - self.base.*).as(usize);
-        for i in 0usize..owners.len() {
-            let owner = owners[i].*;
-            continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
-            for j in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
-                let child = hir.child(owner.node, j).unwrap();
-                let .item(item) = hir.element(child).unwrap() else { continue; }
-                continue while owners[item.index()].lexical_parent.* != owner.decl_id;
-                let index = base + item.index();
-                if owner.item_tag == .impl_def {
-                    self.meta[index].inherent_member.* = true;
-                    if owners[item.index()].visibility.* == Visibility.public {
-                        self.meta[index].public_member.* = true;
-                    }
-                } else {
-                    var source = self.sources.get(index).unwrap().unwrap();
-                    source.trait_impl = DeclId.new(start + i.as(u32)).unwrap();
-                    self.sources.set(index, source);
-                }
-            }
-        }
-        ExtraSlice.new(start, owners.len().as(u32)).unwrap()
+        ExtraSlice.new(start, count.as(u32)).unwrap()
     }
 
     fn metadata(*self, id: DeclId) -> ?DeclMeta {
