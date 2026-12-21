@@ -125,12 +125,21 @@ impl:control Lower {
                 return projection.field_type(fc, t, part.field).ok_or(invalid);
             },
             .variant_op => {
-                let payload = projection.field_type(fc, t, part.tag).ok_or(invalid)!;
-                if pool.tag_of(payload.core) == RawTermTag.record {
-                    return projection.field_type(fc, payload, part.field).ok_or(invalid);
+                let owner = self.pattern_subject(t)!;
+                let borrowed = owner != t.core;
+                let subject = if borrowed { TypeRef.with_env(owner, t.env) } else { t }
+                let payload = projection.field_type(fc, subject, part.tag).ok_or(invalid)!;
+                let member = if pool.tag_of(payload.core) == RawTermTag.record {
+                    projection.field_type(fc, payload, part.field).ok_or(invalid)!
+                } else {
+                    return error invalid while part.field != 0u32;
+                    payload
                 }
-                return error invalid while part.field != 0u32;
-                return payload;
+                return member while not borrowed;
+                let ptr = pool.alloc_term(RawTermTag.pointer, member.core.raw_u32());
+                return pool
+                    .try_instantiate(TypeRef.with_env(ptr, member.env), Slice<TypeRef>.empty())
+                    .unwrap();
             },
             .optional_present or .error_result => {},
             _ => return error invalid,
@@ -521,6 +530,97 @@ fn check_result_switch(nested: bool) {
     }
     let .switch_tag { domain, targets, fallback, ... } = node.action else {
         std.panic.panic("missing switch");
+    }
+    std.panic.assert_eq(domain, 2u32);
+    std.panic.assert(fallback.is_none());
+    std.panic.assert_eq(ir.tag_target(targets, 0usize).unwrap().tag, 1u32);
+    std.panic.assert_eq(ir.tag_target(targets, 1usize).unwrap().tag, 0u32);
+}
+
+test borrowed_enum_variant_switch_projects_pointer_payload_error_row {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    let enum_decl = fc.decls.add();
+    let labels = [TermId.ty_u32];
+    let row = fc.pool.error_result(TermId.ty_i32, labels.as_slice());
+    let enum_fields = [TermId.ty_unit, row];
+    std.panic.assert(fc.decls.set_fields(enum_decl, enum_fields.as_slice(), .kind = .enumeration));
+    let enum_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, enum_decl.raw_u32());
+    let input = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, enum_ty.raw_u32()));
+    let t = TypeRef.pure_core(TermId.ty_i32);
+
+    var b = luna_body_ir.BodyIrBuilder.new(owner);
+    let local =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: input,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let read = b.local_read(local).unwrap();
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let unit_pat = b.variant_pattern(enum_decl, 0u32, Slice<luna_body_ir.PatId>.empty()).unwrap();
+    let failed =
+        b
+            .push_pattern(
+                RawPatOp.error_result,
+                luna_body_ir.pack2(wild.raw_u32(), labels[0usize].*.raw_u32()),
+            );
+    let success = b.push_pattern(RawPatOp.error_result, luna_body_ir.pack2(wild.raw_u32(), u32.MAX));
+    let var_fail = b.variant_pattern(enum_decl, 1u32, [failed].as_slice()).unwrap();
+    let var_ok = b.variant_pattern(enum_decl, 1u32, [success].as_slice()).unwrap();
+    let z = b.push_expr(RawOp.lit_i64, 1u64, t);
+    let x = b.push_expr(RawOp.lit_i64, 3u64, t);
+    let y = b.push_expr(RawOp.lit_i64, 5u64, t);
+    let domains = [luna_body_ir.VariantDomain { decl: enum_decl, tag_count: 2u32 }];
+    let error_pats = [failed, success];
+    let error_counts = [2u32, 2u32];
+    let cases = luna_body_ir.ErrorPatternDomains {
+        patterns: error_pats.as_slice(),
+        tag_counts: error_counts.as_slice(),
+    }
+    let arms =
+        [
+            luna_body_ir.MatchArm { pattern: unit_pat, body: z },
+            luna_body_ir.MatchArm { pattern: var_fail, body: x },
+            luna_body_ir.MatchArm { pattern: var_ok, body: y },
+        ];
+    let plan =
+        b
+            .compile_match(input, arms.as_slice(), .domains = domains.as_slice(), .error_domains = cases)
+            .unwrap();
+    let value = b.match_expr(read, plan, t).unwrap();
+    let body = b.finish(value).unwrap();
+    let certificate = lower_tests.certificate();
+    let ir =
+        lower
+            .lower_body(
+                fc.ref,
+                body.ref,
+                certificate.ref,
+                Slice<u32>.empty(),
+                lower_tests.logical(owner),
+                lower_tests.physical(owner),
+                Slice<TypeRef>.empty(),
+            )
+            .unwrap();
+    let root = views.IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .match_op(dispatch) = root else { std.panic.panic("missing match"); }
+    let outer = ir.decision(dispatch, DecisionIdx.new(dispatch.root.as(usize)).unwrap()).unwrap();
+    let .switch_tag { domain: outer_domain, targets: outer_targets, ... } = outer.action else {
+        std.panic.panic("missing outer enum switch");
+    }
+    std.panic.assert_eq(outer_domain, 2u32);
+    let payload_branch = ir.tag_target(outer_targets, 1usize).unwrap();
+    let inner = ir.decision(dispatch, payload_branch.target).unwrap();
+    let .switch_tag { domain, targets, fallback, ... } = inner.action else {
+        std.panic.panic("missing inner error switch");
     }
     std.panic.assert_eq(domain, 2u32);
     std.panic.assert(fallback.is_none());

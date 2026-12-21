@@ -181,6 +181,11 @@ impl:tagged Writer {
             if m.pool.*.tag_of(opt) == RawTermTag.error_qualified {
                 return self.ir.load(.integer(self.frame.tag_width(opt)), addr_of(input));
             }
+            if m.nominal(opt) is decl? do {
+                if decl.kind == .enumeration {
+                    return self.variant_tag_at(input, opt);
+                }
+            }
             return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(opt)
                 != RawTermTag.optional;
             let child = TermId.from_raw(m.pool.*.data_of(opt)).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -280,6 +285,29 @@ impl:tagged Writer {
                     continue;
                 }
                 if op == RawPatOp.variant_op {
+                    if m.pool.*.tag_of(t) == RawTermTag.pointer {
+                        return error LlvmBackendErr.VerificationFailed while kind_of(v) != .pointer;
+                        let enum_ty =
+                            TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                        let decl = m.nominal(enum_ty).ok_or(LlvmBackendErr.VerificationFailed)!;
+                        return error LlvmBackendErr.VerificationFailed while decl.kind != .enumeration
+                            or decl.encoding.is_some();
+                        let member = self.frame.member(enum_ty, tag.as(usize))!;
+                        var offset = m.layout(enum_ty)!.align;
+                        if m.pool.*.tag_of(member) == RawTermTag.record {
+                            let child = self.frame.member(member, field)!;
+                            let bits = self.frame.field_offset(member, field)!;
+                            return error LlvmBackendErr.VerificationFailed while bits % 8u32 != 0u32;
+                            offset += bits / 8u32;
+                            v = emit_fn.pointer(self.ir.at_offset(addr_of(v), offset));
+                            t = m.pool.*.alloc_term(RawTermTag.pointer, child.raw_u32());
+                        } else {
+                            return error LlvmBackendErr.VerificationFailed while field != 0usize;
+                            v = emit_fn.pointer(self.ir.at_offset(addr_of(v), offset));
+                            t = m.pool.*.alloc_term(RawTermTag.pointer, member.raw_u32());
+                        }
+                        continue;
+                    }
                     let member = self.frame.member(t, tag.as(usize))!;
                     v = self.variant_payload(v, t, tag, member)!;
                     t = member;

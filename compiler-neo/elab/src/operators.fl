@@ -393,6 +393,14 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         e
     }
 
+    fn encoded_base(*self, term: TermId) -> ?TermId {
+        let d = self.nominal(term)?;
+        let metadata = fc.metadata(d)! {
+            _ => return null,
+        }
+        metadata.encoding?.base
+    }
+
     fn representation(*self, t: TypeRef) -> !ElabErr ?TypeRef {
         let d? = self.nominal(t.core) else { return null; }
         let info = fc.metadata(d)! {
@@ -528,6 +536,16 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                         "a pointer cast requires an `unsafe` context",
                         .hint = "check the target alignment and lifetime before casting",
                     ) while not self.unsafe_access();
+            }
+
+            if self.encoded_base(src) is base? do {
+                if t == base {
+                    return self.emit(n, RawOp.unary_conv, pack_sub(0u8, value.raw_u32()), ty(t));
+                }
+                if (self.allows_scalar_cast(base, true)!) and (self.allows_scalar_cast(t, false)!) {
+                    let raw = self.emit(n, RawOp.unary_conv, pack_sub(0u8, value.raw_u32()), ty(base));
+                    return self.emit(n, RawOp.unary_conv, pack_sub(6u8, raw.raw_u32()), ty(t));
+                }
             }
 
             if not self.allows_scalar_cast(src, true)! or not (self.allows_scalar_cast(t, false)!) {
@@ -1368,4 +1386,45 @@ test open_inline_comptime_field_type_deref_defers_copy_check_until_instantiation
     let bad_generic = "pub trait Copy {} fn read_gen(p: *T) where T { let _v = p.*; }";
     std.panic.assert(expr_tests.program(bad_generic, code.ref, .builtin_protocols = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
+}
+
+test discrete_tag_casts_to_base_and_scalars_while_gating_non_exhaustive_reverse {
+    var code = 0u16;
+    let header =
+        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+        "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
+        "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
+        "^attrs.base_type(u32) ^attrs.width(32) ^attrs.discrete_tag "
+        "enum AstId { at: (0..0xFFFF_FFFF) as index, } ";
+
+    -- Positive: casting a non-exhaustive discrete_tag to its repr.base and scalar integer targets succeeds.
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(id: AstId) -> usize {{ let r: u32 = id.as(u32); let u: usize = id.as(usize); r.as(usize) + u }}",
+                header,
+            );
+    let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true)! {
+        err => std.panic.panic("discrete_tag base cast failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.unary_conv));
+
+    -- Negative: reverse cast u32 -> non-exhaustive discrete_tag remains rejected.
+    let bad_rev = std.fmt.format("{}fn run(raw: u32) -> AstId {{ raw.as(AstId) }}", header);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_rev.as_str(), code.ref, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Negative: casting discrete_tag to bool remains rejected.
+    let bad_bool = std.fmt.format("{}fn run(id: AstId) -> bool {{ id.as(bool) }}", header);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_bool.as_str(), code.ref, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

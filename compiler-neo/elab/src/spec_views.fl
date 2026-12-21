@@ -66,21 +66,23 @@ fn on_receiver(
 -- A nominal value can denote one specific storage projection. Ask the
 -- same solver as target-guided AsCell conversion. Abstract declarations
 -- and opaque implementations provide no concrete path.
-fn cell_view(
+fn cell_view_roots(
     pt: *luna_fcu.PerThread<fc>,
     binder: *sigs.Binder,
     actual: TermId,
     ty: TermId,
     fuel: u32,
-) -> ?TermId where quote fc: *Fcu {
+    out: *Vec<TermId>,
+) -> bool where quote fc: *Fcu {
+    return false while fuel == 0u32;
     let input = binder.input.*;
-    let iface = ingest.builtin_trait(fc, input, "AsCell")?;
-    let name = fc.strings.lookup("as_cell")?;
+    let iface? = ingest.builtin_trait(fc, input, "AsCell") else { return false; }
+    let name? = fc.strings.lookup("as_cell") else { return false; }
     let decl = binder.decl.*;
     var unit = unit_elab.UnitElab.new(decl);
     ingest.register_protocols<fc>(input, unit.ref);
     infra_contracts.bind<fc>(unit.ref, input, decl)! {
-        _ => return null,
+        _ => return false,
     }
 
     let outcome =
@@ -95,33 +97,63 @@ fn cell_view(
                 unit.ref.inf,
                 unit.ref.ptc,
             );
-    let .selected(witness) = outcome else { return null; }
+    let .selected(witness) = outcome else { return false; }
     let selected = witness.kind match {
         .frozen_impl(d) or .mounted_named_impl(d) => d,
-        _ => return null,
+        _ => return false,
     }
-    let member = binder.member(selected, name)?;
-    let file = input.for_decl(member)?;
-    if transparent_path(pt, file, member, fuel) is path? do {
+    let member? = binder.member(selected, name) else { return false; }
+    let file? = input.for_decl(member) else { return false; }
+    let member_roots = transparent_view_roots_with_fuel(pt, file, member, fuel - 1u32);
+    if not member_roots.is_empty() {
         let nominal = fc.pool.tag_of(ty) matches .nominal or .nominal_nullary;
-        return on_receiver(fc, path, actual, 0u32, .value_receiver = nominal);
+        let mark = out.len();
+        for i in 0usize..member_roots.len() {
+            let mapped? = on_receiver(
+                fc,
+                member_roots.get(i).unwrap(),
+                actual,
+                0u32,
+                .value_receiver = nominal,
+            ) else {
+                out.truncate(mark);
+                return false;
+            }
+            out.push(mapped);
+        }
+        return true;
     }
 
     -- A selector denotes only a subset of a cell. Never erase it to a
     -- raw pointer or the entire receiver. Two invocations of the same
     -- selected spec on the same value do denote the same subset.
-    return null while not (fc.pool.tag_of(ty) matches .nominal or .nominal_nullary);
-    let definition = file.owner(member)?;
-    return null while not definition.modifiers.is_spec;
-    let root = single_expression(file, definition.body?)?;
-    let op = file.hir.node(root)?;
-    let .expr(e) = op.element else { return null; }
-    return null while file.hir.expr_tag(e) != .take_view
-        or op.view?.kind != .take_ref_cell
+    return false while not (fc.pool.tag_of(ty) matches .nominal or .nominal_nullary);
+    let definition? = file.owner(member) else { return false; }
+    return false while not definition.modifiers.is_spec;
+    let body? = definition.body else { return false; }
+    let root? = single_expression(file, body) else { return false; }
+    let op? = file.hir.node(root) else { return false; }
+    let .expr(e) = op.element else { return false; }
+    let view? = op.view else { return false; }
+    return false while file.hir.expr_tag(e) != .take_view
+        or view.kind != .take_ref_cell
         or op.children.len != 2u32;
     let call =
         [member.raw_u32(), TermId.ty_memory_view.raw_u32(), 1u32, 1u32, ty.raw_u32(), actual.raw_u32()];
-    fc.pool.intern(RawTermTag.comptime_call, 0u32, call.as_slice())
+    out.push(fc.pool.intern(RawTermTag.comptime_call, 0u32, call.as_slice()));
+    true
+}
+
+fn cell_view(
+    pt: *luna_fcu.PerThread<fc>,
+    binder: *sigs.Binder,
+    actual: TermId,
+    ty: TermId,
+    fuel: u32,
+) -> ?TermId where quote fc: *Fcu {
+    var roots = Vec<TermId>.new();
+    return null while not cell_view_roots(pt, binder, actual, ty, fuel, roots.ref) or roots.len() != 1usize;
+    roots.get(0usize)
 }
 
 -- Single direct return qualifiers use the same target-guided AsCell
@@ -559,10 +591,19 @@ pub fn view_decision(
     let .expr(e)? = input.hir.element(root) else { return null; }
     let kind = input.hir.expr_tag(e)?;
 
-    -- A direct call can resolve to a concrete implementation only when
-    -- checked. Run it through the same typed view analysis as a block
-    -- containing that call. Opaque calls still produce no certificate.
-    return null while not (kind matches .match_expr or .inline_control or .block_expr or .call);
+    -- A direct call or AsCell-adapted receiver can resolve to a concrete
+    -- implementation only when checked. Run it through the same typed view
+    -- analysis as a block containing that call. Opaque calls still produce
+    -- no certificate.
+    return null while not (kind
+        matches .match_expr
+        or .inline_control
+        or .block_expr
+        or .call
+        or .self_value
+        or .resolved_param
+        or .projection
+        or .deref);
     let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
     return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
 
@@ -594,7 +635,17 @@ pub fn transparent_view_roots(
     input: UnitInput,
     decl: DeclId,
 ) -> Vec<TermId> where quote fc: *Fcu {
+    transparent_view_roots_with_fuel(pt, input, decl, 16u32)
+}
+
+fn transparent_view_roots_with_fuel(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+    fuel: u32,
+) -> Vec<TermId> where quote fc: *Fcu {
     var roots = Vec<TermId>.new();
+    return roots while fuel == 0u32;
     let owner? = input.owner(decl) else { return roots; }
     let body? = owner.body else { return roots; }
     let root? = single_expression(input, body) else { return roots; }
@@ -612,13 +663,85 @@ pub fn transparent_view_roots(
         }
 
         -- A partial union cannot serve as the caller's full footprint.
-        let path? = transparent_path(pt, input, decl, 16u32, .operand = id) else {
-            return Vec<TermId>.new();
-        }
-
-        roots.push(path);
+        return Vec<TermId>.new() while not transparent_paths(pt, input, decl, fuel, id, roots.ref);
     }
     roots
+}
+
+fn transparent_paths(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+    fuel: u32,
+    operand: HirNodeId,
+    out: *Vec<TermId>,
+) -> bool where quote fc: *Fcu {
+    return false while fuel == 0u32;
+    let owner? = input.owner(decl) else { return false; }
+    return false while not owner.modifiers.is_spec;
+    let sig_saved? = fc.decls.signature(decl) else { return false; }
+    let sig? = sigs.function_core(fc, sig_saved.term()) else { return false; }
+    return false while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
+    var binder = sigs.Binder.open(fc, input, decl)! {
+        _ => return false,
+    }
+    let h = input.hir;
+    var id = operand;
+    var cell = false;
+    for _ in 0usize..128usize {
+        let row? = h.node(id) else { return false; }
+        let .expr(e) = row.element else { return false; }
+        let tag? = h.expr_tag(e) else { return false; }
+        tag match {
+            .block_expr or .return_expr => {},
+            .take_view => {
+                let view? = row.view else { return false; }
+                if not cell and view.kind == .take_reach {
+                    let reached = binder.ref.reach(id)! {
+                        _ => return false,
+                    }
+                    out.push(reached);
+                    return true;
+                }
+                return false while cell or view.kind != .take_ref_cell;
+                cell = true;
+            },
+            .match_expr if not cell => {
+                let opt? = optional_view(binder.ref, id) else { return false; }
+                out.push(opt);
+                return true;
+            },
+            .call => {
+                let fwd? = forwarded_view(pt, input, owner, binder.ref, id, cell, fuel - 1u32) else {
+                    return false;
+                }
+                out.push(fwd);
+                return true;
+            },
+            .self_value or .resolved_param or .projection or .deref => {
+                let (path, ty) = binder.reach_path(id, 0u32)! {
+                    _ => return false,
+                }
+                let pointer = fc.pool.tag_of(ty) == RawTermTag.pointer;
+                if pointer and (cell or input.builtin_root.is_none()) {
+                    out.push(path);
+                    return true;
+                }
+                return false while cell;
+                if ty == TermId.ty_memory_view {
+                    out.push(path);
+                    return true;
+                }
+                return cell_view_roots(pt, binder.ref, path, ty, fuel - 1u32, out);
+            },
+            _ => return false,
+        }
+
+        return false while row.children.len != 1u32;
+        let next? = h.child(id, 0usize) else { return false; }
+        id = next;
+    }
+    false
 }
 
 fn transparent_path(
@@ -628,55 +751,12 @@ fn transparent_path(
     fuel: u32,
     .operand: ?HirNodeId = null,
 ) -> ?TermId where quote fc: *Fcu {
-    return null while fuel == 0u32;
     let owner = input.owner(decl)?;
-    return null while not owner.modifiers.is_spec;
-    let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
-    return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
-    var binder = sigs.Binder.open(fc, input, decl)! {
-        _ => return null,
-    }
-    let h = input.hir;
-    var id = operand.unwrap_or(owner.body?);
-    var cell = false;
-    for _ in 0usize..128usize {
-        let row = h.node(id)?;
-        let .expr(e) = row.element else { return null; }
-        h.expr_tag(e)? match {
-            .block_expr or .return_expr => {},
-            .take_view => {
-                if not cell and row.view?.kind == .take_reach {
-                    -- Preserve field and dereference steps in the selected
-                    -- result bound, just as for carried_view(value).
-                    return binder.ref.reach(id)! {
-                        _ => return null,
-                    }
-                }
-                return null while cell or row.view?.kind != .take_ref_cell;
-                cell = true;
-            },
-            .match_expr if not cell => return optional_view(binder.ref, id),
-            .call => return forwarded_view(pt, input, owner, binder.ref, id, cell, fuel - 1u32),
-            .self_value or .resolved_param or .projection or .deref => {
-                let (path, ty) = binder.reach_path(id, 0u32)! {
-                    _ => return null,
-                }
-
-                -- Explicit refcell selects its target. An implicit
-                -- conversion, even on a pointer, can select a field.
-                let pointer = fc.pool.tag_of(ty) == RawTermTag.pointer;
-                return path while pointer and (cell or input.builtin_root.is_none());
-                return null while cell;
-                return path while ty == TermId.ty_memory_view;
-                return cell_view(pt, binder.ref, path, ty, fuel - 1u32);
-            },
-            _ => return null,
-        }
-
-        return null while row.children.len != 1u32;
-        id = h.child(id, 0usize)?;
-    }
-    null
+    let target = operand.unwrap_or(owner.body?);
+    var roots = Vec<TermId>.new();
+    return null while not transparent_paths(pt, input, decl, fuel, target, roots.ref)
+        or roots.len() != 1usize;
+    roots.get(0usize)
 }
 
 struct Invocation {
@@ -2450,4 +2530,53 @@ test nested_parameterized_impl_eq_effect_binds_witness_impl_subst {
     std.panic.assert_eq(checked_addr, 1usize);
     std.panic.assert_eq(checked_wrap, 1usize);
     std.panic.assert_eq(checked_fixed, 1usize);
+}
+
+test multi_root_as_cell_propagates_all_fields_and_rejects_partial_union {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "pub const text_view = .mem_str_view'builtin; "
+        "pub const join_views = .mem_union_view'builtin; "
+        "pub spec fn union_view(...views: MemoryView) -> MemoryView { join_views(views) } "
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for str { spec fn as_cell(self) -> MemoryView { text_view(self) } } "
+        "pub struct SchemaField { wire_name: str, required: bool, type_name: str, } "
+        "impl AsCell for SchemaField { "
+        "    spec fn as_cell(self) -> MemoryView { union_view(self.wire_name, self.type_name) } "
+        "} "
+        "spec fn wire_view(self: SchemaField) -> MemoryView { self } "
+        "spec fn opaque_view() -> MemoryView; "
+        "pub struct Partial { name: str, } "
+        "impl AsCell for Partial { "
+        "    spec fn as_cell(self) -> MemoryView { union_view(self.name, opaque_view()) } "
+        "} "
+        "spec fn partial_view(self: Partial) -> MemoryView { self }";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+
+    let wire = infra_tests.find(fc.ref, input, "wire_view");
+    let roots = transparent_view_roots(pt.ref, input, wire);
+    std.panic.assert_eq(roots.len(), 2usize);
+    let pool = fc.ref.pool;
+    std.panic.assert_eq(pool.tag_of(roots.get(0usize).unwrap()), RawTermTag.runtime_field);
+    std.panic.assert_eq(pool.extra_word(roots.get(0usize).unwrap(), 1usize), 0u32);
+    std.panic.assert_eq(pool.tag_of(roots.get(1usize).unwrap()), RawTermTag.runtime_field);
+    std.panic.assert_eq(pool.extra_word(roots.get(1usize).unwrap(), 1usize), 2u32);
+
+    -- Negative: a partial union mixing a valid field with an opaque view must fail closed.
+    let partial = infra_tests.find(fc.ref, input, "partial_view");
+    std.panic.assert(transparent_view_roots(pt.ref, input, partial).is_empty());
 }
