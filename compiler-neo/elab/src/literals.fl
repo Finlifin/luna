@@ -165,6 +165,67 @@ fn wide_integer(fc: *Fcu, magnitude: u128, negative: bool) -> TermId {
     fc.pool.intern(RawTermTag.val_int_big, 0u32, limbs.as_slice())
 }
 
+fn big_integer(fc: *Fcu, text: str, negative: bool) -> !ElabErr TermId {
+    var i = 0u64;
+    var radix = 10u64;
+    when {
+        text.starts_with("0x") or text.starts_with("0X") => {
+            radix = 16u64;
+            i = 2u64;
+        },
+
+        text.starts_with("0o") or text.starts_with("0O") => {
+            radix = 8u64;
+            i = 2u64;
+        },
+
+        text.starts_with("0b") or text.starts_with("0B") => {
+            radix = 2u64;
+            i = 2u64;
+        },
+        else => {},
+    }
+
+    var words = Vec<u32>.new();
+    var digits = 0usize;
+    while i < text.len().as(u64) {
+        let b = text.byte(i).unwrap();
+        i += 1u64;
+        continue while b == 95u8;
+
+        let digit = b match {
+            48u8..=57u8 => b - 48u8,
+            65u8..=70u8 => b - 55u8,
+            97u8..=102u8 => b - 87u8,
+            _ => return error ElabErr.InvalidExpression,
+        }
+
+        return error ElabErr.InvalidExpression while digit.as(u64) >= radix;
+        var carry = digit.as(u64);
+        for k in 0usize..words.len() {
+            let acc = words.get(k).unwrap().as(u64) * radix + carry;
+            words.set(k, acc'bitvec[0..32].as(u32));
+            carry = acc.wrapping_shr(32u32);
+        }
+        if carry > 0u64 {
+            words.push(carry.as(u32));
+        }
+        digits += 1usize;
+    }
+
+    return error ElabErr.InvalidExpression while digits == 0usize;
+    while not words.is_empty() and words.get(words.len() - 1usize).unwrap() == 0u32 {
+        let _ = words.pop();
+    }
+    if words.is_empty() {
+        return TermId.val_int_0;
+    }
+    var limbs = Vec<u32>.new();
+    limbs.push(words.len().as(u32) + negative.select(0x8000_0000u32, 0u32));
+    limbs.extend_from_slice(words.as_slice());
+    fc.pool.intern(RawTermTag.val_int_big, 0u32, limbs.as_slice())
+}
+
 fn literal_index(body: *BodyIr, id: ExprId) -> ?u64 {
     let view = BodyExprView<.body = body> { id: id }
     view match {
@@ -347,7 +408,16 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let words = [bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
             return fc.pool.intern(RawTermTag.val_f64, 0u32, words.as_slice());
         }
-        let magnitude = integer(raw)! {
+        if integer(raw) is magnitude! do {
+            if not negative and magnitude <= i32.MAX.as(u128) {
+                return fc.pool.alloc_term(RawTermTag.val_int, magnitude.as(u32));
+            }
+            if negative and magnitude <= 0x8000_0000u128 {
+                return fc.pool.alloc_term(RawTermTag.val_int, 0u32.wrapping_sub(magnitude.as(u32)));
+            }
+            return wide_integer(fc, magnitude, negative);
+        }
+        big_integer(fc, raw, negative)! {
             err =>
                 return error self
                     .reject(
@@ -357,13 +427,6 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         .hint = "reduce the literal magnitude",
                     ),
         }
-        if not negative and magnitude <= i32.MAX.as(u128) {
-            return fc.pool.alloc_term(RawTermTag.val_int, magnitude.as(u32));
-        }
-        if negative and magnitude <= 0x8000_0000u128 {
-            return fc.pool.alloc_term(RawTermTag.val_int, 0u32.wrapping_sub(magnitude.as(u32)));
-        }
-        wide_integer(fc, magnitude, negative)
     }
 
     fn custom_numeric_literal(
@@ -487,6 +550,31 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return self.emit(n, RawOp.float_neg, e.raw_u32().as(u64), ty(target)) while negative;
 
             return e;
+        }
+        if target == TermId.ty_integer {
+            if integer(raw) is magnitude! do {
+                if magnitude <= i64.MAX.as(u128) + negative.select(1u128, 0u128) {
+                    let bits = if negative {
+                        0u64.wrapping_sub(magnitude.as(u64))
+                    } else {
+                        magnitude.as(u64)
+                    }
+                    return self.emit(n, RawOp.lit_i64, bits, ty(TermId.ty_integer));
+                }
+                let term = wide_integer(fc, magnitude, negative);
+                return self.emit(n, RawOp.lit_term, term.raw_u32().as(u64), ty(TermId.ty_integer));
+            }
+            let term = big_integer(fc, raw, negative)! {
+                err =>
+                    return error self
+                        .reject(
+                            err,
+                            luna_base.diag_codes.E2238,
+                            "integer literal exceeds the representable range",
+                            .hint = "reduce the literal magnitude",
+                        ),
+            }
+            return self.emit(n, RawOp.lit_term, term.raw_u32().as(u64), ty(TermId.ty_integer));
         }
         let magnitude = integer(raw)! {
             err =>
@@ -782,4 +870,22 @@ test custom_numeric_literal_suffix_dispatches_through_literal_into {
                 .is_err(),
         );
     std.panic.assert_eq(code, luna_base.diag_codes.E2239.number);
+}
+
+test unbounded_comptime_integer_literals_exceeding_128_bits_encode_as_val_int_big {
+    var code = 0u16;
+    let ok =
+        "const POW2_127: Integer = 170141183460469231731687303715884105728; "
+        "const POW2_128: Integer = 340282366920938463463374607431768211456; "
+        "comptime fn neg_big() -> Integer { -340282366920938463463374607431768211456 }";
+    let body = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("unbounded Integer literal failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.lit_term));
+
+    -- Negative: fixed-width `u128` overflow still rejects with E2238.
+    code = 0u16;
+    let bad = "fn run() -> u128 { 340282366920938463463374607431768211456 }";
+    std.panic.assert(expr_tests.program(bad, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2238.number);
 }

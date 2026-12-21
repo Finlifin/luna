@@ -317,8 +317,15 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
     let fc = b.fc.*;
     let pool = fc.pool;
     let member = DeclId.new(pool.extra_word(call, 1usize).unwrap()).ok_or(ElabErr.InvalidType)!;
-    let file? = b.input.*.for_decl(member) else { return null; }
-    let name = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!.name;
+    let local_file = b.input.*.for_decl(member);
+    let name = if local_file is file? do {
+        file.owner(member).ok_or(ElabErr.InvalidDeclaration)!.name
+    } else {
+        let md = fc.metadata(member)! {
+            _ => return null,
+        }
+        md.name
+    }
     let source? = b.self_projection(name)! else { return null; }
     return null while pool.tag_of(source) != RawTermTag.associated_value;
 
@@ -329,11 +336,19 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
         return null while pool.extra_word(source, i) != pool.extra_word(call, j);
     }
 
-    var signature = b.nested(member)!;
-    let annotation = signature.expression(signature.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
-    let .expr(kind) = signature.input.hir.element(annotation).unwrap() else { return null; }
-    let kind_tag = signature.input.hir.expr_tag(kind).unwrap();
-    return null while not (kind_tag matches .ty_fn or .ty_for);
+    if local_file.is_some() {
+        var signature = b.nested(member)!;
+        let annotation = signature.expression(signature.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
+        let .expr(kind) = signature.input.hir.element(annotation).unwrap() else { return null; }
+        let kind_tag = signature.input.hir.expr_tag(kind).unwrap();
+        return null while not (kind_tag matches .ty_fn or .ty_for);
+    } else {
+        let sig_opt = fc.signature(member)! {
+            _ => return null,
+        }
+        let sig? = sig_opt else { return null; }
+        return null while sigs.function_core(fc, sig.term()).is_none();
+    }
 
     let value? = implementation_value(b, name)! else { return null; }
     let tag = pool.tag_of(value);
@@ -346,9 +361,6 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
     }
 
     let decl = DeclId.new(head).ok_or(ElabErr.InvalidDeclaration)!;
-    var callee = b.nested(decl)!;
-    return null while not (callee.owner.item_tag matches .fn_def or .assoc_decl);
-
     var args = Vec<TypeRef>.new();
     for i in 2usize..pool.extra_slice(value).len_usize() {
         let arg = TermId.from_raw(pool.extra_word(value, i).unwrap()).ok_or(ElabErr.InvalidType)!;
@@ -361,6 +373,24 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
         return null while pool.sort(arg) == .runtime_val or pool.tag_of(arg) == RawTermTag.comptime_call;
         args.push(TypeRef.pure_core(arg));
     }
+
+    if b.input.*.for_decl(decl).is_none() {
+        if sigs.is_pure_comptime_decl(fc, decl) {
+            var data = Vec<u32>.new();
+            data.push(decl.raw_u32());
+            data.push(TermId.ty_type.raw_u32());
+            data.push(n.as(u32));
+            data.push((args.len() - n).as(u32));
+            for k in 0usize..args.len() {
+                data.push(args.get(k).unwrap().core.raw_u32());
+            }
+            return pool.intern(RawTermTag.comptime_call, 0u32, data.as_slice());
+        }
+        return null;
+    }
+
+    var callee = b.nested(decl)!;
+    return null while not (callee.owner.item_tag matches .fn_def or .assoc_decl);
 
     if callee.owner.item_tag == .assoc_decl {
         let values = args.as_slice();

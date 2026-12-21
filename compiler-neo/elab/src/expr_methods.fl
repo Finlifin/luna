@@ -1113,7 +1113,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 return error ElabErr.InvalidCall while qualified.is_some();
                 return error self.missing_member(id, t, name, "method");
             }
-            t = self.pointee(t).unwrap();
+            let inner = self.pointee(t).unwrap();
+            t = self.value_operand(inner).unwrap_or(inner);
         }
         error ElabErr.BudgetExhausted
     }
@@ -1842,4 +1843,33 @@ test inline_type_equality_narrows_trait_methods_and_open_trait_test_defers {
         "    } else { false } "
         "}";
     std.panic.assert(expr_tests.program(missing_copy_guard, code.ref, .builtin_protocols = true).is_err());
+}
+
+test method_lookup_peels_reachability_under_pointer_receiver {
+    var code = 0u16;
+    let ok =
+        "struct Slice { len: usize } "
+        "impl Slice { fn touch(*self) -> usize { self.len.* } } "
+        "struct Buf { data: u32 } "
+        "fn view(b: *Buf) -> &b Slice { Slice { len: 1usize } } "
+        "fn run(b: *Buf) -> usize { let mut_s = view(b); mut_s.ref.touch() }";
+    let body = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("reachability pointer receiver failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.address_of));
+    std
+        .panic
+        .assert(
+            expr_tests.contains(body.ref, RawOp.call) or expr_tests.contains(body.ref, RawOp.call_simple),
+        );
+
+    code = 0u16;
+    let bad =
+        "struct Slice { len: usize } "
+        "struct Buf { data: u32 } "
+        "fn view(b: *Buf) -> &b Slice { Slice { len: 1usize } } "
+        "fn run(b: *Buf) -> usize { let mut_s = view(b); mut_s.ref.missing() }";
+    std.panic.assert(expr_tests.program(bad, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
 }

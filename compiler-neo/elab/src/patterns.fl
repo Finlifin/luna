@@ -2714,6 +2714,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         warn: bool,
         .contract_shape: ?TypeRef = null,
         .error_domains: ErrorPatternDomains = ErrorPatternDomains {},
+        .arm_sources: Slice<usize> = Slice<usize>.empty(),
     ) -> !ElabErr ExprId {
         let actual = self.value_type(value);
         let shape = contract_shape.unwrap_or(self.pointee(actual).unwrap_or(actual));
@@ -2746,11 +2747,27 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         return error self.incomplete(t, arms, errors.as_slice()) while not plan.is_exhaustive;
 
         if warn {
+            var warned_sources = Vec<usize>.new();
             for i in 0usize..plan.arms.len_usize() {
                 let arm = self.unit.*.body.body.arms_slice()[plan.arms.start_usize() + i].*;
 
                 if not arm.reachable {
-                    let source = self.child(n, i + 1usize)!;
+                    let src_idx = if i < arm_sources.len() { arm_sources[i].* } else { i + 1usize }
+                    if not arm_sources.is_empty() {
+                        continue while warned_sources.contains(src_idx);
+                        var any_reachable = false;
+                        for k in 0usize..plan.arms.len_usize() {
+                            let k_src = if k < arm_sources.len() { arm_sources[k].* } else { k + 1usize }
+                            continue while k_src != src_idx;
+                            if self.unit.*.body.body.arms_slice()[plan.arms.start_usize() + k].reachable.* {
+                                any_reachable = true;
+                                break;
+                            }
+                        }
+                        continue while any_reachable;
+                        warned_sources.push(src_idx);
+                    }
+                    let source = self.child(n, src_idx)!;
                     var warning =
                         luna_base
                             .CompilerDiag
@@ -2760,6 +2777,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                                 self.input.*.span(source),
                                 "unreachable match arm",
                             );
+                    var labeled_sources = Vec<usize>.new();
                     for j in 0usize..i {
                         let prior = self.unit.*.body.body.arms_slice()[plan.arms.start_usize() + j].*;
                         continue while not prior.reachable or prior.guard.is_some();
@@ -2767,10 +2785,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         let covered = self.pattern_key(arm.pattern);
                         let previous = self.pattern_key(prior.pattern);
                         continue while covered.is_some() and previous.is_some() and covered != previous;
+                        let prior_src = if j < arm_sources.len() { arm_sources[j].* } else { j + 1usize }
+                        continue while prior_src == src_idx or labeled_sources.contains(prior_src);
+                        labeled_sources.push(prior_src);
                         diagnostics
                             .label(
                                 warning.ref,
-                                self.input.*.span(self.child(n, j + 1usize)!),
+                                self.input.*.span(self.child(n, prior_src)!),
                                 "earlier matching arm covers this case",
                             );
                     }
@@ -2984,12 +3005,90 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var no = if exit is label? do {
             self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.ty_noreturn))
         } else if n.children.len == 4u32 {
-            var other = want;
+            let else_id = self.child(n, 3usize)!;
             let a = self.value_type(rep_yes);
-            if other.is_none() and a.core != TermId.ty_noreturn {
-                other = a;
+            let a_op = self.value_operand(a).unwrap_or(a);
+            if
+                want.is_none()
+                    and a_op.core != TermId.ty_noreturn
+                    and fc.pool.tag_of(a_op.core) != RawTermTag.optional
+            {
+                let u = self.unit.*;
+                let e_inf = u.inf.checkpoint();
+                let e_ptc = u.ptc.checkpoint();
+                let e_ov = u.overlay.checkpoint();
+                let e_body = u.body.checkpoint();
+                let e_staged = u.staged.checkpoint();
+                let e_sched = u.scheduler.checkpoint();
+                let e_slots = u.slots.len();
+                let e_uninit = u.uninitialized.len();
+                let e_issues = self.issues.len();
+                let e_unreachable = self.unreachable.len();
+                let attempt = self.check(else_id, a);
+                if attempt is checked! do {
+                    u.scheduler.commit(e_sched);
+                    checked
+                } else if attempt matches error ElabErr.TypeMismatch {
+                    u.scheduler.rollback(e_sched);
+                    u.staged.rollback(e_staged);
+                    u.slots.truncate(e_slots);
+                    u.uninitialized.truncate(e_uninit);
+                    u.inf.rollback(e_inf);
+                    u.ptc.rollback(e_ptc);
+                    u.overlay.rollback(e_ov);
+                    u.body.rollback(e_body);
+                    self.issues.truncate(e_issues);
+                    self.unreachable.truncate(e_unreachable);
+                    let r_sched = u.scheduler.checkpoint();
+                    let retry = self.check(else_id, null);
+                    if retry is widened! do {
+                        let b_op =
+                            self
+                                .value_operand(self.value_type(widened))
+                                .unwrap_or(self.value_type(widened));
+                        if
+                            fc.pool.tag_of(b_op.core) == RawTermTag.optional
+                                and self.operand_type(b_op) == a_op
+                        {
+                            u.scheduler.commit(r_sched);
+                            widened
+                        } else {
+                            u.scheduler.rollback(r_sched);
+                            u.staged.rollback(e_staged);
+                            u.slots.truncate(e_slots);
+                            u.uninitialized.truncate(e_uninit);
+                            u.inf.rollback(e_inf);
+                            u.ptc.rollback(e_ptc);
+                            u.overlay.rollback(e_ov);
+                            u.body.rollback(e_body);
+                            self.issues.truncate(e_issues);
+                            self.unreachable.truncate(e_unreachable);
+                            self.check(else_id, a)!
+                        }
+                    } else {
+                        u.scheduler.rollback(r_sched);
+                        u.staged.rollback(e_staged);
+                        u.slots.truncate(e_slots);
+                        u.uninitialized.truncate(e_uninit);
+                        u.inf.rollback(e_inf);
+                        u.ptc.rollback(e_ptc);
+                        u.overlay.rollback(e_ov);
+                        u.body.rollback(e_body);
+                        self.issues.truncate(e_issues);
+                        self.unreachable.truncate(e_unreachable);
+                        self.check(else_id, a)!
+                    }
+                } else {
+                    u.scheduler.rollback(e_sched);
+                    attempt!
+                }
+            } else {
+                var other = want;
+                if other.is_none() and a.core != TermId.ty_noreturn {
+                    other = a;
+                }
+                self.check(else_id, other)!
             }
-            self.check(self.child(n, 3usize)!, other)!
         } else {
             self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
         }
@@ -3111,23 +3210,167 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         let mark = self.unit.*.slots.len();
-        var domains = PatternDomains {}
-        let p = self.pattern(pat_id, self.value_type(value), domains.ref)!;
         let two = exit.is_some() or n.children.len == 4u32;
         let expected = if two { want } else { null }
-        var yes = self.check(yes_id, expected)!;
-        self.unit.*.slots.truncate(mark);
-        var no = if exit is label? do {
-            self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.ty_noreturn))
-        } else if n.children.len == 4u32 {
-            var other = want;
-            let a = self.value_type(yes);
-            if other.is_none() and a.core != TermId.ty_noreturn {
-                other = a;
+        if not has_else or want.is_some() {
+            var domains = PatternDomains {}
+            let p = self.pattern(pat_id, self.value_type(value), domains.ref)!;
+            let yes = self.check(yes_id, expected)!;
+            self.unit.*.slots.truncate(mark);
+            let no = if exit is label? do {
+                self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.ty_noreturn))
+            } else if n.children.len == 4u32 {
+                self.check(self.child(n, 3usize)!, want)!
+            } else {
+                self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
             }
-            self.check(self.child(n, 3usize)!, other)!
+            let out = self.joined(yes, no)!;
+            let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+            let arms = [MatchArm { pattern: p, body: yes }, MatchArm { pattern: wild, body: no }];
+            return self
+                .finish_match(
+                    n,
+                    value,
+                    arms.as_slice(),
+                    domains.variants.as_slice(),
+                    out,
+                    false,
+                    .error_domains = domains.errors.view(),
+                );
+        }
+
+        let else_id = self.child(n, 3usize)!;
+        let u = self.unit.*;
+        let before_yes_inf = u.inf.checkpoint();
+        let before_yes_ptc = u.ptc.checkpoint();
+        let before_yes_ov = u.overlay.checkpoint();
+        let before_yes_body = u.body.checkpoint();
+        let before_yes_staged = u.staged.checkpoint();
+        let before_yes_sched = u.scheduler.checkpoint();
+        let before_yes_uninit = u.uninitialized.len();
+        let before_yes_issues = self.issues.len();
+        let before_yes_unreachable = self.unreachable.len();
+
+        var domains = PatternDomains {}
+        var p = self.pattern(pat_id, self.value_type(value), domains.ref)! {
+            err => {
+                u.scheduler.rollback(before_yes_sched);
+                return error err;
+            },
+        }
+        var yes = self.check(yes_id, null)! {
+            err => {
+                u.scheduler.rollback(before_yes_sched);
+                return error err;
+            },
+        }
+        self.unit.*.slots.truncate(mark);
+        let a = self.value_type(yes);
+        let a_op = self.value_operand(a).unwrap_or(a);
+        var no = if a_op.core == TermId.ty_integer or a_op.core == TermId.ty_float {
+            let probe_no = self.check(else_id, null)! {
+                err => {
+                    u.scheduler.rollback(before_yes_sched);
+                    return error err;
+                },
+            }
+            let b = self.value_type(probe_no);
+            let b_op = self.value_operand(b).unwrap_or(b);
+            if b_op.core != TermId.ty_noreturn and b_op != a_op {
+                u.scheduler.rollback(before_yes_sched);
+                u.staged.rollback(before_yes_staged);
+                u.slots.truncate(mark);
+                u.uninitialized.truncate(before_yes_uninit);
+                u.inf.rollback(before_yes_inf);
+                u.ptc.rollback(before_yes_ptc);
+                u.overlay.rollback(before_yes_ov);
+                u.body.rollback(before_yes_body);
+                self.issues.truncate(before_yes_issues);
+                self.unreachable.truncate(before_yes_unreachable);
+                domains = PatternDomains {}
+                p = self.pattern(pat_id, self.value_type(value), domains.ref)!;
+                yes = self.check(yes_id, b)!;
+                self.unit.*.slots.truncate(mark);
+                self.check(else_id, b)!
+            } else {
+                u.scheduler.commit(before_yes_sched);
+                probe_no
+            }
         } else {
-            self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
+            u.scheduler.commit(before_yes_sched);
+            if a_op.core != TermId.ty_noreturn and fc.pool.tag_of(a_op.core) != RawTermTag.optional {
+                let e_inf = u.inf.checkpoint();
+                let e_ptc = u.ptc.checkpoint();
+                let e_ov = u.overlay.checkpoint();
+                let e_body = u.body.checkpoint();
+                let e_staged = u.staged.checkpoint();
+                let e_sched = u.scheduler.checkpoint();
+                let e_slots = u.slots.len();
+                let e_uninit = u.uninitialized.len();
+                let e_issues = self.issues.len();
+                let e_unreachable = self.unreachable.len();
+                let attempt = self.check(else_id, a);
+                if attempt is checked! do {
+                    u.scheduler.commit(e_sched);
+                    checked
+                } else if attempt matches error ElabErr.TypeMismatch {
+                    u.scheduler.rollback(e_sched);
+                    u.staged.rollback(e_staged);
+                    u.slots.truncate(e_slots);
+                    u.uninitialized.truncate(e_uninit);
+                    u.inf.rollback(e_inf);
+                    u.ptc.rollback(e_ptc);
+                    u.overlay.rollback(e_ov);
+                    u.body.rollback(e_body);
+                    self.issues.truncate(e_issues);
+                    self.unreachable.truncate(e_unreachable);
+                    let r_sched = u.scheduler.checkpoint();
+                    let retry = self.check(else_id, null);
+                    if retry is widened! do {
+                        let b_op =
+                            self
+                                .value_operand(self.value_type(widened))
+                                .unwrap_or(self.value_type(widened));
+                        if
+                            fc.pool.tag_of(b_op.core) == RawTermTag.optional
+                                and self.operand_type(b_op) == a_op
+                        {
+                            u.scheduler.commit(r_sched);
+                            widened
+                        } else {
+                            u.scheduler.rollback(r_sched);
+                            u.staged.rollback(e_staged);
+                            u.slots.truncate(e_slots);
+                            u.uninitialized.truncate(e_uninit);
+                            u.inf.rollback(e_inf);
+                            u.ptc.rollback(e_ptc);
+                            u.overlay.rollback(e_ov);
+                            u.body.rollback(e_body);
+                            self.issues.truncate(e_issues);
+                            self.unreachable.truncate(e_unreachable);
+                            self.check(else_id, a)!
+                        }
+                    } else {
+                        u.scheduler.rollback(r_sched);
+                        u.staged.rollback(e_staged);
+                        u.slots.truncate(e_slots);
+                        u.uninitialized.truncate(e_uninit);
+                        u.inf.rollback(e_inf);
+                        u.ptc.rollback(e_ptc);
+                        u.overlay.rollback(e_ov);
+                        u.body.rollback(e_body);
+                        self.issues.truncate(e_issues);
+                        self.unreachable.truncate(e_unreachable);
+                        self.check(else_id, a)!
+                    }
+                } else {
+                    u.scheduler.rollback(e_sched);
+                    attempt!
+                }
+            } else {
+                let other: ?TypeRef = if a.core != TermId.ty_noreturn { a } else { null }
+                self.check(else_id, other)!
+            }
         }
         if has_else {
             let x = self.value_operand(self.value_type(yes)).ok_or(ElabErr.InvalidType)!;
@@ -3335,6 +3578,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
         }
         var pending_nulls = Vec<Tuple<usize, HirNodeId>>.new();
+        var arm_sources = Vec<usize>.new();
         var result = want;
         for i in 1usize..n.children.len_usize() {
             let arm = self.node(self.child(n, i)!);
@@ -3355,6 +3599,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     if has_null_arm and result.is_none() and self.is_null_arm_expr(value_id) {
                         pending_nulls.push((arms.len(), value_id));
                         arms.push(MatchArm { pattern: p, body: value });
+                        arm_sources.push(i);
                         self.unit.*.slots.truncate(mark);
                         continue;
                     }
@@ -3382,6 +3627,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     }
 
                     arms.push(MatchArm { pattern: p, body: body });
+                    arm_sources.push(i);
                     self.unit.*.slots.truncate(mark);
                 }
                 continue;
@@ -3394,6 +3640,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             if has_null_arm and result.is_none() and self.is_null_arm_expr(value_id) {
                 pending_nulls.push((arms.len(), value_id));
                 arms.push(MatchArm { pattern: p, body: value });
+                arm_sources.push(i);
                 self.unit.*.slots.truncate(mark);
                 continue;
             }
@@ -3421,6 +3668,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
 
             arms.push(MatchArm { pattern: p, body: body });
+            arm_sources.push(i);
             self.unit.*.slots.truncate(mark);
         }
 
@@ -3442,6 +3690,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 true,
                 .contract_shape = contract_shape,
                 .error_domains = domains.errors.view(),
+                .arm_sources = arm_sources.as_slice(),
             )
     }
 }
@@ -4718,4 +4967,37 @@ test module_qualified_record_pattern_destructures_struct {
     let _ = expr_tests.program(ok, code.ref)! {
         err => std.panic.panic("module-qualified record pattern failed {} {}", code, err'tag_name),
     }
+}
+
+test pattern_if_joins_payload_and_optional_else {
+    var code = 0u16;
+    let ok =
+        "fn run(opt: ?u32, fallback: ?u32) -> ?u32 { "
+        "let picked = if opt is x? do { x } else { fallback }; picked }";
+    let body = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("pattern_if optional join failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+
+    let bad = "fn run(opt: ?u32) { let _picked = if opt is x? do { x } else { true }; }";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test multi_error_match_with_variant_arms_and_catch_all_maps_source_indices {
+    var code = 0u16;
+    let ok =
+        "enum ErrA { First, Second, } "
+        "enum ErrB { Third, } "
+        "fn work() -> ![ErrA, ErrB] u32; "
+        "fn run() -> u32 { "
+        "work() match { "
+        "v! => v, "
+        "error ErrA.First => 1u32, "
+        "error ErrA.Second => 2u32, "
+        "error _e => 3u32, "
+        "} }";
+    let body = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("multi-error variant+catch-all match failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
 }

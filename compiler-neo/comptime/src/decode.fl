@@ -229,7 +229,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         record.kind match {
             .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => {
                 let body = self.body.*;
-                let view = luna_body_ir.BodyExprView<.body = body> { id: child }
+                let view = luna_body_ir.BodyExprView<.A = A, .allocator = a, .body = body> { id: child }
                 var method_args = luna_base.ExtraSlice.EMPTY;
                 if view is .call(.method { method_arguments: ma?, ... }) do {
                     method_args = ma;
@@ -288,7 +288,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     or method.instruction.y != record.trait_decl.raw_u32()
                     or method.other != record.subject.core.raw_u32();
                 let body = self.body.*;
-                let view = luna_body_ir.BodyExprView<.body = body> { id: child }
+                let view = luna_body_ir.BodyExprView<.A = A, .allocator = a, .body = body> { id: child }
                 if view is .call(.method { method_arguments: ma?, ... }) do {
                     return error ComptimeErr.UnsupportedOp while not ma.is_empty();
                 }

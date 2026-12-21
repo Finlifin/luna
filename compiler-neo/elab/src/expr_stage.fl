@@ -287,6 +287,25 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             or (sel == expr_intrinsics.RECORD_NAMES and tag == .record)
     }
 
+    -- Layout queries (`Type.size_of`, `Type.align_of`, `Type.stride_of`,
+    -- `Type.bit_width_of`) depend only on the type's representation core,
+    -- never on phantom runtime `quote` identities in `TypeRef.env`. When
+    -- `PoolLayoutWorld` proves the layout completely, fold directly to the
+    -- frozen `usize` term instead of leaving a residual comptime call.
+    fn fixed_layout_value(*self, id: ExprId, mark: luna_body_ir.BodyMark) -> ?TermId {
+        let body = self.unit.*.body.body;
+        let view = BodyExprView<.body = body> { id: id }
+        let .reflection(.query { op: .type_layout, selector, operand }) = view else { return null; }
+        return null while operand.index() < mark.expr_len;
+        let arg = BodyExprView<.body = body> { id: operand }
+        let .constant(.type_value(t)) = arg else { return null; }
+        let measured = infra_reflect.layout(fc, t.core, selector.as(u32), u32.MAX, .input = self.input.*)?;
+        if measured <= i32.MAX.as(u64) {
+            return fc.pool.alloc_term(RawTermTag.val_int, measured.as(u32));
+        }
+        literals.wide_integer(fc, measured.as(u128), false)
+    }
+
     fn fold_call(
         *self,
         n: HirNode,
@@ -311,6 +330,12 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             )
                 and (open_receiver or not self.fixed_projection(root, mark).unwrap_or(false))
         {
+            if not open_receiver {
+                if self.fixed_layout_value(root, mark) is term? do {
+                    self.unit.*.body.rollback(mark);
+                    return self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), t);
+                }
+            }
             return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t);
         }
         let before = self.unit.*.body.checkpoint();
@@ -1989,4 +2014,16 @@ test local_code_fragment_feeds_pattern_generator_and_pattern_splice {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+}
+
+test type_layout_query_folds_phantom_quote_nominal_to_constant {
+    var code = 0u16;
+    let ok =
+        "struct GlobalSpan where quote owner: *u32 { start: u32, end: u32 } "
+        "fn run() -> usize { var x = 0u32; Type.size_of(GlobalSpan<x.ref>) }";
+    let body = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("phantom-quote Type.size_of failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.comptime_value));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.residual_comptime));
 }

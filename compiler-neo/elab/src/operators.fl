@@ -597,7 +597,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let site = self.site.*;
             let value = if tag == .refer {
                 self.check_place(a)!
-            } else if self.place_site.* != site and self.kind(a) == .projection {
+            } else if self.kind(a) == .projection {
                 self.site.* = a;
                 let deref_target = self.projection(self.node(a), null, .allow_packed = true);
                 self.site.* = site;
@@ -1524,4 +1524,45 @@ test base_type_unit_enum_casts_to_base_and_scalars {
             expr_tests.program(bad_plain, code.ref, .attrs_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test packed_field_deref_by_value_method_allows_copy_and_rejects_address {
+    var code = 0u16;
+    let defs =
+        "pub const byte = { __flurry_packed_mode: .byte } "
+        "pub trait Copy {} "
+        "struct Inner { raw: u32 } "
+        "impl Copy for Inner {} "
+        "impl Inner { fn get(self) -> u32 { self.raw } fn by_ptr(*self) -> u32 { self.raw.* } } "
+        "^attrs.packed.byte struct Packed { tag: u8, inner: Inner } ";
+    let ok = std.fmt.format("{}fn run(p: *Packed) -> u32 {{ p.inner.*.get() }}", defs);
+    let body = expr_tests
+        .program(ok.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)! {
+        err => std.panic.panic("packed deref by-value method failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.read_ptr));
+
+    -- Negative 1: taking `.ref` on dereferenced packed field still rejects with E2211.
+    code = 0u16;
+    let bad_ref = std.fmt.format("{}fn run(p: *Packed) -> *Inner {{ p.inner.*.ref }}", defs);
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_ref.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                .is_err(),
+        );
+    std.panic.assert_eq(code, luna_base.diag_codes.E2211.number);
+
+    -- Negative 2: auto-ref `*self` method on dereferenced packed field still rejects with E2211.
+    code = 0u16;
+    let bad_ptr = std.fmt.format("{}fn run(p: *Packed) -> u32 {{ p.inner.*.by_ptr() }}", defs);
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_ptr.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                .is_err(),
+        );
+    std.panic.assert_eq(code, luna_base.diag_codes.E2211.number);
 }

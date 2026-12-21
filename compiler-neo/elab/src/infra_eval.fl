@@ -130,12 +130,19 @@ fn publish_result(
         returned_idx = i;
     }
 
-    var published_any = false;
+    let staged_len = unit.staged.len();
+    var local_map = Vec<Tuple<u32, TermId>>.new();
     var materialized_generated = returned_idx.is_none();
-    for i in 0usize..unit.staged.len() {
-        let def = snapshot[first + i].*;
+    for i in 0usize..staged_len {
+        var def = snapshot[first + i].*;
         continue while def.key.kind != .structure;
         let is_target = returned_idx == i;
+        if not local_map.is_empty() {
+            if def.packet is packet? do {
+                def.packet = synth_methods.remap_staged(fc.pool, packet, local_map.as_slice(), 0u32)!;
+                snapshot.set(first + i, def);
+            }
+        }
         let descriptor? = def.structure(fc.pool) else {
             return error ElabErr.FreezeFailed while is_target;
             continue;
@@ -149,31 +156,40 @@ fn publish_result(
                 .ok_or(ElabErr.FreezeFailed)!
         }
 
+        let single = [def];
         let materialized =
             fc
                 .decls
                 .publish_structure(
                     fc.pool,
-                    snapshot.as_slice(),
-                    first + i,
+                    single.as_slice(),
+                    0usize,
                     .layout = layout,
                     .offsets = offsets.as_slice(),
                 )
                 .ok_or(ElabErr.FreezeFailed)!;
+        local_map.push((i.as(u32), materialized));
         if site_map is map? do {
             map.push((i.as(u32), materialized));
         }
-        published_any = true;
         if is_target {
             value = materialized;
             materialized_generated = true;
         }
     }
     return error ElabErr.FreezeFailed while not materialized_generated;
-    if not published_any {
-        return error ElabErr.FreezeFailed while not snapshot.is_empty()
-            and not fc.decls.publish_definitions(snapshot.as_slice());
+    if not local_map.is_empty() {
+        for i in 0usize..staged_len {
+            var def = snapshot[first + i].*;
+            continue while def.key.kind == .structure;
+            if def.packet is packet? do {
+                def.packet = synth_methods.remap_staged(fc.pool, packet, local_map.as_slice(), 0u32)!;
+                snapshot.set(first + i, def);
+            }
+        }
     }
+    return error ElabErr.FreezeFailed while not snapshot.is_empty()
+        and not fc.decls.publish_definitions(snapshot.as_slice());
 
     if next_site is counter? do {
         counter.* = site;

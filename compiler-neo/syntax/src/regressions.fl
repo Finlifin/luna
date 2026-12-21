@@ -665,3 +665,33 @@ test omitted_trailing_semicolon_before_rbrace_and_eof {
     std.panic.assert(not unspaced_op.is_empty());
     std.panic.assert_eq(unspaced_op[0usize].code.*, diag_codes.E2005);
 }
+
+test if_statement_followed_by_do_block_splits_statements {
+    let split = "fn run(c: bool) { if c { a(); }\n\ndo { b(); } }";
+    var map1 = SourceMap.new();
+    let file1 = map1.add("split.fl", split)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings1 = StringPool.new();
+    var tokens1 = scan<map1.ref, file1>(strings1.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var err1 = 0usize;
+    let tree1 = collect(tokens1.ref, strings1.ref, err1.ref, ParseConfig.default_config());
+    std.panic.assert_eq(err1, 0usize);
+    std.panic.assert_eq(count_tag(tree1.ref, AstTag.expr_post_lambda), 0usize);
+
+    let trailing = "fn run() { foo() do { b(); } }";
+    var map2 = SourceMap.new();
+    let file2 = map2.add("trailing.fl", trailing)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings2 = StringPool.new();
+    var tokens2 = scan<map2.ref, file2>(strings2.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var err2 = 0usize;
+    let tree2 = collect(tokens2.ref, strings2.ref, err2.ref, ParseConfig.default_config());
+    std.panic.assert_eq(err2, 0usize);
+    std.panic.assert_eq(count_tag(tree2.ref, AstTag.expr_post_lambda), 1usize);
+}
