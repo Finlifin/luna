@@ -729,12 +729,24 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         -- The interval checker admits only value comparisons over Integer.
         -- It proves this equation for one arm, never for its siblings.
+        -- Project the refined core through `expected`'s runtime environment
+        -- so a `quote`-carrying associated type family checks pure arms
+        -- without env mismatches while preserving exact runtime holes on
+        -- arms that reference `quote` parameters.
+        let expected = want.unwrap();
+        let arm_want = self.component(expected, inferred);
         let ptc = self.unit.*.ptc;
         let mark = ptc.checkpoint();
-        ptc.assume(.ty_eq(want.unwrap().core, inferred));
-        let result = self.check(item, want);
+        ptc.assume(.ty_eq(expected.core, inferred));
+        let checked = self.check(item, arm_want);
         ptc.rollback(mark);
-        result
+        let value = checked!;
+        return value while self.value_type(value) == expected;
+        let actual = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
+        return value while actual.core == TermId.ty_noreturn;
+        self.unit.*.body.block(Slice<ExprId>.empty(), value, expected, .span = self.node(item).span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
     }
 
     -- Propagation transfers absence at the function's optional result type.

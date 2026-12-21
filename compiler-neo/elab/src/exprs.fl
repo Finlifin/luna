@@ -571,11 +571,21 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             -- The receiver supplies an enclosing impl's quote identity.
             -- Its carrier becomes a runtime value only after specialization.
+            -- Keep dynamic `runtime_hole` substitutions as the formal bound
+            -- term so `freeze.validate` and IIR `lower_data.term_value` bind
+            -- the inherited carrier from `actuals` rather than seeing a bare
+            -- unattached hole in `RawOp.lit_term`.
             if fc.pool.sort(value) == .runtime_val {
-                let origin = if self.checking_contract.* {
-                    spec_views.contract_origin(binder.ref, value)!
+                let raw = if fc.pool.tag_of(value) == RawTermTag.hole {
+                    var formal = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+                    formal.ref.resolve(id)!
                 } else {
                     value
+                }
+                let origin = if self.checking_contract.* {
+                    spec_views.contract_origin(binder.ref, raw)!
+                } else {
+                    raw
                 }
                 return self.emit(n, RawOp.lit_term, origin.raw_u32().as(u64), ty(domain));
             }
@@ -956,7 +966,7 @@ fn check_in_phase(
     owner: HirOwnerRecord,
 ) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let id? = owner.body else { return error ElabErr.InvalidDeclaration; }
-    let result: ?TypeRef = unit.result.* match {
+    var result: ?TypeRef = unit.result.* match {
         t? => t,
         null =>
             unit.expected.* match {
@@ -974,6 +984,29 @@ fn check_in_phase(
         returns: result,
         site: id,
         frames: Vec<Frame>.new(),
+    }
+
+    -- Specialized instances receive concrete comptime arguments, so any
+    -- associated-type family or comptime type call in the return type
+    -- (such as `VariantPatternView.View(.lit)`) reduces to its concrete
+    -- result type before checking the selected inline branch.
+    if unit.normalized_instance.* {
+        if result is ret_ty? do {
+            let reduced = state.ref.reduce_type_call(ret_ty)! {
+                err => {
+                    if state.issues.is_empty() {
+                        state.failure(err);
+                    }
+                    drain(state.ref.issues)#;
+                    return error err;
+                },
+            }
+            if reduced != ret_ty {
+                result = reduced;
+                unit.result.* = reduced;
+                state.returns = reduced;
+            }
+        }
     }
 
     state.result_context = true;

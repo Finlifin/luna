@@ -496,7 +496,7 @@ fn parameter_storage(fc: *Fcu, unit: *UnitElab, original: TypeRef) -> TypeRef {
 fn contains_associated_type(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
     return false while depth >= 64u32;
     let tag = pool.tag_of(term);
-    return true while tag == RawTermTag.associated_type;
+    return true while tag == RawTermTag.associated_type or tag == RawTermTag.associated_type_call;
     if luna_pool.data_is_term(tag) {
         let inner? = TermId.from_raw(pool.data_of(term)) else { return false; }
         return contains_associated_type(pool, inner, depth + 1u32);
@@ -661,14 +661,21 @@ fn normalize_instance_type(
         }
     }
 
-    return current while tag != RawTermTag.associated_type;
+    return current while not (tag matches .associated_type or .associated_type_call);
 
     let target = owner.unwrap_or(unit.owner.*);
     let owner_input = input.for_decl(target).unwrap_or(input);
     var scope = Binder.open(fc, owner_input, target)!;
-    let resolved = infra_methods.resolve_projection_ref(scope.ref, unit, current)! {
-        .BudgetExhausted => return error ElabErr.BudgetExhausted,
-        _ => return current,
+    let resolved = if tag == RawTermTag.associated_type_call {
+        infra_methods.resolve_projection_call_ref(scope.ref, unit, current)! {
+            .BudgetExhausted => return error ElabErr.BudgetExhausted,
+            _ => return current,
+        }
+    } else {
+        infra_methods.resolve_projection_ref(scope.ref, unit, current)! {
+            .BudgetExhausted => return error ElabErr.BudgetExhausted,
+            _ => return current,
+        }
     }
     return current while resolved == current;
     normalize_instance_type<fc>(input, unit, resolved, depth + 1u32, .owner = owner)

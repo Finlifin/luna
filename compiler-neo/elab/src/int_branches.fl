@@ -524,10 +524,10 @@ fn symbol_equations(
     var subject: ?TermId = null;
     if pool.tag_of(expected) == RawTermTag.associated_type_call {
         var method = Binder.open(fc, state.input.*, state.source_owner())!;
+        method.evidence = state.unit.*;
         let parent? = method.ref.parent() else { return null; }
-        var scope = method.ref.nested(parent)!;
+        var scope = method.ref.enclosing(parent)!;
         return null while scope.owner.item_tag != .impl_trait_def;
-        scope.frames = method.ref.outer_frames();
         scope.evidence = state.unit.*;
         if infra_impls.family_callee(scope.ref, expected)! is (d, arg)? do {
             decl = d;
@@ -559,6 +559,7 @@ fn symbol_equations(
         if arm.children.len == 1u32 {
             return null while i + 1usize != control.children.len_usize();
             var else_ty: ?TermId = null;
+            var mixed = false;
             var saw_wildcard = false;
             for j in 0usize..callee_arms.len() {
                 let target = callee_arms.get_ref(j).unwrap();
@@ -575,10 +576,23 @@ fn symbol_equations(
                     continue while not any_remaining;
                 }
                 continue while target.ty.* == TermId.ty_noreturn;
-                return null while else_ty.is_some() and else_ty != target.ty.*;
+                if else_ty.is_some() and else_ty != target.ty.* {
+                    mixed = true;
+                }
                 else_ty = target.ty.*;
             }
             return null while not saw_wildcard;
+            if mixed {
+                let residual = if pool.tag_of(expected) == RawTermTag.associated_type_call {
+                    let words =
+                        [fn_decl.raw_u32(), TermId.ty_type.raw_u32(), 0u32, 1u32, param_term.raw_u32()];
+                    pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice())
+                } else {
+                    expected
+                }
+                result.push(residual);
+                continue;
+            }
             let actual? = else_ty else { return null; }
             result.push(actual);
             continue;
@@ -619,14 +633,15 @@ fn equations(
     let expected? = want else { return null; }
     let pool = fc.pool;
     var call = expected.core;
-    return null while not state.checking_inline.* or expected.has_runtime_env();
+    return null while not state.checking_inline.*
+        or (expected.has_runtime_env() and pool.tag_of(call) != RawTermTag.associated_type_call);
     let original = call;
     if pool.tag_of(call) == RawTermTag.associated_type_call {
         var method = Binder.open(fc, state.input.*, state.source_owner())!;
+        method.evidence = state.unit.*;
         let parent? = method.ref.parent() else { return symbol_equations(state, control, original); }
-        var scope = method.ref.nested(parent)!;
+        var scope = method.ref.enclosing(parent)!;
         return symbol_equations(state, control, original) while scope.owner.item_tag != .impl_trait_def;
-        scope.frames = method.ref.outer_frames();
         scope.evidence = state.unit.*;
         let recipe? = infra_impls.family_result(scope.ref, call)! else {
             return symbol_equations(state, control, original);
@@ -860,4 +875,323 @@ test ordered_integer_guards_exclude_only_statically_terminal_preconditions {
                 diag.ref,
             );
     std.panic.assert(wrong.is_err());
+}
+
+test quote_carrying_associated_type_family_refines_in_inline_when {
+    let common =
+        "struct NodeArena { val: i64, } "
+        "struct AddPayload { lhs: i64, rhs: i64, } "
+        "struct NodeView where quote arena: *NodeArena { idx: u32, } "
+        "pure comptime fn node_payload_ty(tag: Symbol) -> Type { "
+        "tag match { .lit => i64, .add => AddPayload, _ => void, } } "
+        "trait ViewTrait { "
+        "assoc View: pure comptime fn(Symbol) -> Type; "
+        "fn payload(*self, comptime tag: Symbol) -> View(tag); } ";
+
+    -- Positive 1: concrete `inline when` arms on a `quote`-carrying receiver.
+    let direct =
+        std
+            .fmt
+            .format(
+                "{}impl ViewTrait for NodeView<.arena = arena> where quote arena: *NodeArena {{ "
+                "assoc View: pure comptime fn(Symbol) -> Type = node_payload_ty; "
+                "fn payload(*self, comptime tag: Symbol) -> View(tag) {{ "
+                "inline when {{ "
+                "tag == .lit => arena.val.*, "
+                "tag == .add => AddPayload {{ lhs: arena.val.*, rhs: 1i64 }}, "
+                "else => (), }} }} }}",
+                common,
+            );
+    std.panic.assert(expr_tests.method_valid(direct.as_str()));
+
+    -- Positive 2: partial `inline when` delegating heterogeneous `else` arms
+    -- back to the underlying `pure comptime fn(Symbol) -> Type` helper.
+    let delegating =
+        std
+            .fmt
+            .format(
+                "{}fn helper(arena: *NodeArena, comptime tag: Symbol) -> node_payload_ty(tag) {{ "
+                "inline when {{ "
+                "tag == .lit => arena.val.*, "
+                "tag == .add => AddPayload {{ lhs: arena.val.*, rhs: 1i64 }}, "
+                "else => (), }} }} "
+                "impl ViewTrait for NodeView<.arena = arena> where quote arena: *NodeArena {{ "
+                "assoc View: pure comptime fn(Symbol) -> Type = node_payload_ty; "
+                "fn payload(*self, comptime tag: Symbol) -> View(tag) {{ "
+                "inline when {{ "
+                "tag == .lit => arena.val.*, "
+                "else => helper(arena, tag), }} }} }}",
+                common,
+            );
+    std.panic.assert(expr_tests.method_valid(delegating.as_str()));
+
+    -- Positive 3: early `return` into an optional `View(tag)` carrier exercises
+    -- `coercions` runtime-env compatibility and proven-constructor wrapping.
+    let optional_early_return =
+        "struct NodeArena { val: i64, } "
+        "struct NodeView where quote arena: *NodeArena { idx: u32, } "
+        "pure comptime fn opt_payload_ty(tag: Symbol) -> Type { "
+        "tag match { .lit => ?i64, _ => void, } } "
+        "trait ViewTrait { "
+        "assoc View: pure comptime fn(Symbol) -> Type; "
+        "fn payload(*self, comptime tag: Symbol) -> View(tag); } "
+        "impl ViewTrait for NodeView<.arena = arena> where quote arena: *NodeArena { "
+        "assoc View: pure comptime fn(Symbol) -> Type = opt_payload_ty; "
+        "fn payload(*self, comptime tag: Symbol) -> View(tag) { "
+        "inline when { "
+        "tag == .lit => { if self.idx.* == 0u32 { return arena.val.*; } null }, "
+        "else => (), } } }";
+    std.panic.assert(expr_tests.method_valid(optional_early_return));
+
+    -- Negative 1: wrong concrete arm type must still be rejected.
+    let wrong_arm =
+        std
+            .fmt
+            .format(
+                "{}impl ViewTrait for NodeView<.arena = arena> where quote arena: *NodeArena {{ "
+                "assoc View: pure comptime fn(Symbol) -> Type = node_payload_ty; "
+                "fn payload(*self, comptime tag: Symbol) -> View(tag) {{ "
+                "inline when {{ "
+                "tag == .lit => true, "
+                "tag == .add => AddPayload {{ lhs: arena.val.*, rhs: 1i64 }}, "
+                "else => (), }} }} }}",
+                common,
+            );
+    std.panic.assert(not expr_tests.method_valid(wrong_arm.as_str()));
+
+    -- Negative 2: concrete type in a heterogeneous `else` arm must be rejected.
+    let wrong_else =
+        std
+            .fmt
+            .format(
+                "{}impl ViewTrait for NodeView<.arena = arena> where quote arena: *NodeArena {{ "
+                "assoc View: pure comptime fn(Symbol) -> Type = node_payload_ty; "
+                "fn payload(*self, comptime tag: Symbol) -> View(tag) {{ "
+                "inline when {{ "
+                "tag == .lit => arena.val.*, "
+                "else => 42i64, }} }} }}",
+                common,
+            );
+    std.panic.assert(not expr_tests.method_valid(wrong_else.as_str()));
+
+    -- Positive + Negative 3: an associated type carrying `quote arena` accepts
+    -- the matching arena identity and rejects a distinct `quote other_arena`.
+    let env_header =
+        "struct NodeArena { val: i64, } "
+        "struct NodeView where quote arena: *NodeArena { idx: u32, } "
+        "trait SameArena { assoc Out: Type; "
+        "fn pick(*self, same: Self, other: NodeView<.arena = other_arena>) -> Out "
+        "where quote other_arena: *NodeArena; } ";
+    let same_arena =
+        std
+            .fmt
+            .format(
+                "{}impl SameArena for NodeView<.arena = arena> where quote arena: *NodeArena {{ "
+                "assoc Out: Type = NodeView<.arena = arena>; "
+                "fn pick(*self, same: Self, other: NodeView<.arena = other_arena>) -> Out "
+                "where quote other_arena: *NodeArena {{ same }} }}",
+                env_header,
+            );
+    std.panic.assert(expr_tests.method_valid(same_arena.as_str()));
+    let mismatched_arena =
+        std
+            .fmt
+            .format(
+                "{}impl SameArena for NodeView<.arena = arena> where quote arena: *NodeArena {{ "
+                "assoc Out: Type = NodeView<.arena = arena>; "
+                "fn pick(*self, same: Self, other: NodeView<.arena = other_arena>) -> Out "
+                "where quote other_arena: *NodeArena {{ other }} }}",
+                env_header,
+            );
+    std.panic.assert(not expr_tests.method_valid(mismatched_arena.as_str()));
+}
+
+test quote_carrying_associated_type_family_specializes_verified_instance {
+    let src =
+        "struct NodeArena { a: i64, b: i64, } "
+        "struct AddPayload { lhs: i64, rhs: i64, } "
+        "struct NodeView where quote arena: *NodeArena { idx: u32, } "
+        "struct SimpleView { raw: i64, } "
+        "pure comptime fn node_payload_ty(tag: Symbol) -> Type { "
+        "    tag match { .lit => i64, .add => AddPayload, _ => void, } "
+        "} "
+        "trait ViewTrait { "
+        "    assoc View: pure comptime fn(Symbol) -> Type; "
+        "    fn payload(*self, comptime tag: Symbol) -> View(tag); "
+        "} "
+        "impl ViewTrait for NodeView<.arena = arena> where quote arena: *NodeArena { "
+        "    assoc View: pure comptime fn(Symbol) -> Type = node_payload_ty; "
+        "    fn payload(*self, comptime tag: Symbol) -> View(tag) { "
+        "        inline when { "
+        "            tag == .lit => arena.a.*, "
+        "            tag == .add => AddPayload { lhs: arena.a.*, rhs: arena.b.* }, "
+        "            else => (), "
+        "        } "
+        "    } "
+        "} "
+        "impl ViewTrait for SimpleView { "
+        "    assoc View: pure comptime fn(Symbol) -> Type = node_payload_ty; "
+        "    fn payload(*self, comptime tag: Symbol) -> View(tag) { "
+        "        inline when { "
+        "            tag == .lit => self.raw.*, "
+        "            tag == .add => AddPayload { lhs: self.raw.*, rhs: 1i64 }, "
+        "            else => (), "
+        "        } "
+        "    } "
+        "} "
+        "fn call_lit(v: NodeView<.arena = arena>) -> i64 where quote arena: *NodeArena { "
+        "    v.payload(.lit) "
+        "} ";
+
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    let range = ingest.ingest_file(fc.ref, file.ref);
+    let context = input.UnitInput.new(file.ref, range).unwrap();
+    literals.prepare_literals(fc.ref, context);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(context, pt.ref);
+    }
+
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let collected = infra_impls.collect_impls(fc.ref, context, builder.ref)# {
+        luna_base.emit_diag(d) => std.panic.panic("vpv spec impl diag {}", d.code.number),
+    }
+    collected.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let payload_fn_id = infra_tests.find(fc.ref, context, "node_payload_ty");
+    let add_payload_id = infra_tests.find(fc.ref, context, "AddPayload");
+    let call_lit_id = infra_tests.find(fc.ref, context, "call_lit");
+
+    var impl_payloads = Vec<DeclId>.new();
+    for i in 0usize..context.range.len_usize() {
+        let owner = file.owners_slice()[i].*;
+        if owner.item_tag == .fn_def and owner.lexical_parent.is_some() {
+            if fc.ref.strings.get(owner.name) == "payload" {
+                let parent = context.relocate(owner.lexical_parent.unwrap()).unwrap();
+                if context.owner(parent).unwrap().item_tag == .impl_trait_def {
+                    impl_payloads.push(context.decl(i).unwrap());
+                }
+            }
+        }
+    }
+    std.panic.assert_eq(impl_payloads.len(), 2usize);
+    let node_payload_id = impl_payloads.get(0usize).unwrap();
+    let simple_payload_id = impl_payloads.get(1usize).unwrap();
+
+    let to_publish = [payload_fn_id, node_payload_id, simple_payload_id, call_lit_id];
+    for i in 0usize..to_publish.len() {
+        let id = to_publish[i].*;
+        let published = freeze.elaborate_and_publish_body(pt.ref, context, id)# {
+            luna_base.emit_diag(
+                d,
+            ) => std.panic.panic("vpv spec publish {} {} {}", i, d.code.number, d.message.as_str()),
+        }
+        published.unwrap();
+    }
+
+    let summary =
+        luna_fcu.FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
+    std.panic.assert(fc.ref.decls.set_summary(node_payload_id, sealed));
+    std.panic.assert(fc.ref.decls.set_summary(simple_payload_id, sealed));
+
+    let lit_sym = fc.ref.strings.intern("lit").unwrap();
+    let add_sym = fc.ref.strings.intern("add").unwrap();
+    let empty_sym = fc.ref.strings.intern("empty").unwrap();
+    let lit_term = fc.ref.pool.alloc_term(RawTermTag.val_symbol, lit_sym.raw_u32());
+    let add_term = fc.ref.pool.alloc_term(RawTermTag.val_symbol, add_sym.raw_u32());
+    let empty_term = fc.ref.pool.alloc_term(RawTermTag.val_symbol, empty_sym.raw_u32());
+    let add_payload_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, add_payload_id.raw_u32());
+
+    let arena_env =
+        fc
+            .ref
+            .pool
+            .intern_env(
+                [
+                    luna_pool.RuntimeAtom {
+                        kind: .rigid_param,
+                        payload_a: call_lit_id.raw_u32(),
+                        payload_b: 0u32,
+                    },
+                ]
+                    .as_slice(),
+            );
+    let arena_arg = TypeRef.with_env(fc.ref.pool.runtime_hole(0u16), arena_env);
+
+    -- Specialize `NodeView<.arena = arena>.payload` for `.lit`, `.add`, `.empty`.
+    let node_lit =
+        freeze
+            .elaborate_verified_instance(
+                pt.ref,
+                context,
+                node_payload_id,
+                [arena_arg, TypeRef.pure_core(lit_term)].as_slice(),
+            )# {
+            luna_base.emit_diag(
+                d,
+            ) => std.panic.panic("node .lit spec diag {} {}", d.code.number, d.message.as_str()),
+        }
+            .unwrap();
+    std.panic.assert(not node_lit.flags.has_inline_control);
+    std.panic.assert_eq(node_lit.ty_of(node_lit.root.unwrap()).unwrap(), TypeRef.pure_core(TermId.ty_i64));
+
+    let node_add =
+        freeze
+            .elaborate_verified_instance(
+                pt.ref,
+                context,
+                node_payload_id,
+                [arena_arg, TypeRef.pure_core(add_term)].as_slice(),
+            )# {
+            luna_base.emit_diag(
+                d,
+            ) => std.panic.panic("node .add spec diag {} {}", d.code.number, d.message.as_str()),
+        }
+            .unwrap();
+    std.panic.assert(not node_add.flags.has_inline_control);
+    std.panic.assert_eq(node_add.ty_of(node_add.root.unwrap()).unwrap(), TypeRef.pure_core(add_payload_ty));
+
+    let node_empty =
+        freeze
+            .elaborate_verified_instance(
+                pt.ref,
+                context,
+                node_payload_id,
+                [arena_arg, TypeRef.pure_core(empty_term)].as_slice(),
+            )# {
+            luna_base.emit_diag(
+                d,
+            ) => std.panic.panic("node .empty spec diag {} {}", d.code.number, d.message.as_str()),
+        }
+            .unwrap();
+    std.panic.assert(not node_empty.flags.has_inline_control);
+    std
+        .panic
+        .assert_eq(node_empty.ty_of(node_empty.root.unwrap()).unwrap(), TypeRef.pure_core(TermId.ty_void));
+
+    -- Specialize non-quote `SimpleView.payload` for `.empty` and `.lit`.
+    let simple_empty =
+        freeze
+            .elaborate_verified_instance(
+                pt.ref,
+                context,
+                simple_payload_id,
+                [TypeRef.pure_core(empty_term)].as_slice(),
+            )# {
+            luna_base.emit_diag(
+                d,
+            ) => std.panic.panic("simple .empty spec diag {} {}", d.code.number, d.message.as_str()),
+        }
+            .unwrap();
+    std.panic.assert(not simple_empty.flags.has_inline_control);
+    std
+        .panic
+        .assert_eq(
+            simple_empty.ty_of(simple_empty.root.unwrap()).unwrap(),
+            TypeRef.pure_core(TermId.ty_void),
+        );
 }

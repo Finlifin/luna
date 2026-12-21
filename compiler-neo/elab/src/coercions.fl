@@ -259,7 +259,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return true while actual == target or actual.core == TermId.ty_noreturn;
         return true while target.core == TermId.ty_any and not target.has_runtime_env();
         if
-            actual.env == target.env
+            self.proven_envs_compatible(actual, target)
                 and self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool)
                     matches .proved(_)
         {
@@ -329,11 +329,29 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         v
     }
 
+    -- A proven core equality may relate an `associated_type` or
+    -- `associated_type_call` whose receiver carries `quote` runtime atoms
+    -- to a refined type referencing only a subset (often none) of those
+    -- holes. Projecting the non-associated core through the associated
+    -- side's environment verifies every surviving runtime atom matches.
+    fn proven_envs_compatible(*self, actual: TypeRef, target: TypeRef) -> bool {
+        return true while actual.env == target.env;
+        let actual_assoc = fc.pool.tag_of(actual.core) matches .associated_type or .associated_type_call;
+        let target_assoc = fc.pool.tag_of(target.core) matches .associated_type or .associated_type_call;
+        if target_assoc and target.has_runtime_env() and not actual_assoc {
+            return self.component(target, actual.core) == actual;
+        }
+        if actual_assoc and actual.has_runtime_env() and not target_assoc {
+            return self.component(actual, target.core) == target;
+        }
+        false
+    }
+
     fn equal_operand(*self, n: HirNode, e: ExprId, actual: TypeRef, target: TypeRef) -> !ElabErr ?ExprId {
         -- Equality of the complete carriers takes precedence over
         -- wrapping a payload. The proof never erases a runtime origin.
         if
-            target.env == actual.env
+            self.proven_envs_compatible(actual, target)
                 and self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool)
                     matches .proved(_)
         {
@@ -440,16 +458,11 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         let carrier = if
-            not target.has_runtime_env()
-                and (head
-                    matches .rigid_type
-                    or .bound
-                    or .bound_large
-                    or .associated_type
-                    or .associated_type_call)
+            (head matches .associated_type or .associated_type_call)
+                or (not target.has_runtime_env() and (head matches .rigid_type or .bound or .bound_large))
         {
             if self.unit.*.ptc.proven_constructor(fc.pool, target.core) is concrete? do {
-                TypeRef.with_env(concrete, target.env)
+                self.component(target, concrete)
             } else {
                 target
             }
