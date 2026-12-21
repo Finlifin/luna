@@ -7137,3 +7137,189 @@ test wave25e_specialized_global_env_param_discharges_declared_separation_only {
     }
     std.panic.assert(wres matches error VerifyErr.ReadOnlyWrite(_));
 }
+
+test wave26i_impl_method_inherits_explicit_trait_outcomes_and_enforces_bounds {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+
+    let ptr_u32 = ptr_of(fc, TermId.ty_u32);
+    let sig_2 = make_fn_sig_exact(fc, [ptr_u32.core, ptr_u32.core].as_slice(), TermId.ty_void);
+    let view_name = fc.strings.intern("view").unwrap();
+    let act_name = fc.strings.intern("act").unwrap();
+
+    -- Helper callees: `kill_p0` kills `param(0)`, `kill_p1` kills `param(1)`.
+    let kill_p0 = fc.decls.add(.module = 0u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(kill_p0, TypeId.from_term(pool, sig_2).unwrap()));
+    var enc_k0 = Vec<u32>.new();
+    let k0 = Fact { action: .kill, place: Place { root: .param, ordinal: 0u32 } }
+    k0.encode(enc_k0.ref);
+    std.panic.assert(fc.decls.set_contract(kill_p0, enc_k0.as_slice()));
+
+    let kill_p1 = fc.decls.add(.module = 0u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(kill_p1, TypeId.from_term(pool, sig_2).unwrap()));
+    var enc_k1 = Vec<u32>.new();
+    let k1 = Fact { action: .kill, place: Place { root: .param, ordinal: 1u32 } }
+    k1.encode(enc_k1.ref);
+    std.panic.assert(fc.decls.set_contract(kill_p1, enc_k1.as_slice()));
+
+    -- Trait 1 (`Component.view` shape): explicit `outcomes read(p0) and write(p0) and kill(p0)`.
+    let trait_explicit = fc.decls.add(.exported = true);
+    let req_view = fc.decls.add(.name = view_name, .exported = true);
+    std.panic.assert(fc.decls.set_signature(req_view, TypeId.from_term(pool, sig_2).unwrap()));
+    std.panic.assert(fc.decls.set_associated(trait_explicit, [req_view].as_slice()));
+    var enc_req = Vec<u32>.new();
+    let r0 = Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } }
+    let w0 = Fact { action: .write, place: Place { root: .param, ordinal: 0u32 } }
+    r0.encode(enc_req.ref);
+    w0.encode(enc_req.ref);
+    k0.encode(enc_req.ref);
+    std.panic.assert(fc.decls.set_contract(req_view, enc_req.as_slice()));
+
+    -- Trait 2 (unannotated): NO `outcomes` on `act`.
+    let trait_open = fc.decls.add(.exported = true);
+    let req_act = fc.decls.add(.name = act_name, .exported = true);
+    std.panic.assert(fc.decls.set_signature(req_act, TypeId.from_term(pool, sig_2).unwrap()));
+    std.panic.assert(fc.decls.set_associated(trait_open, [req_act].as_slice()));
+
+    let s1 = fc.decls.add(.exported = true);
+    let s1_ty = pool.alloc_term(RawTermTag.nominal_nullary, s1.raw_u32());
+    let s2 = fc.decls.add(.exported = true);
+    let s2_ty = pool.alloc_term(RawTermTag.nominal_nullary, s2.raw_u32());
+    let s3 = fc.decls.add(.exported = true);
+    let s3_ty = pool.alloc_term(RawTermTag.nominal_nullary, s3.raw_u32());
+
+    let impl_good = fc.decls.add();
+    let method_good = fc.decls.add(.name = view_name, .exported = true);
+    std.panic.assert(fc.decls.set_signature(method_good, TypeId.from_term(pool, sig_2).unwrap()));
+    std.panic.assert(fc.decls.set_associated(impl_good, [method_good].as_slice()));
+
+    let impl_exceed = fc.decls.add();
+    let method_exceed = fc.decls.add(.name = view_name, .exported = true);
+    std.panic.assert(fc.decls.set_signature(method_exceed, TypeId.from_term(pool, sig_2).unwrap()));
+    std.panic.assert(fc.decls.set_associated(impl_exceed, [method_exceed].as_slice()));
+
+    let impl_open = fc.decls.add();
+    let method_open = fc.decls.add(.name = act_name, .exported = true);
+    std.panic.assert(fc.decls.set_signature(method_open, TypeId.from_term(pool, sig_2).unwrap()));
+    std.panic.assert(fc.decls.set_associated(impl_open, [method_open].as_slice()));
+
+    var idx = ImplIndexBuilder.new();
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: impl_good,
+                        trait_decl: trait_explicit,
+                        subject: s1_ty,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: impl_exceed,
+                        trait_decl: trait_explicit,
+                        subject: s2_ty,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: impl_open,
+                        trait_decl: trait_open,
+                        subject: s3_ty,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    fc.impl_index.* = idx.freeze();
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay.new();
+
+    -- Case 1 (Positive): `method_good` omits `outcomes`, kills `p0` -> inherits `req_view` outcomes -> PASS.
+    var b1 = BodyIrBuilder.new(method_good);
+    let b1_p0 = b1.push_local(param_meta(ptr_u32)).unwrap();
+    let b1_p1 = b1.push_local(param_meta(ptr_u32)).unwrap();
+    let b1_a0 = b1.local_read(b1_p0).unwrap();
+    let b1_a1 = b1.local_read(b1_p1).unwrap();
+    let b1_fn = b1.push_expr(RawOp.function, kill_p0.raw_u32().as(u64), ty(sig_2));
+    let b1_call = b1.call(b1_fn, [b1_a0, b1_a1].as_slice(), ty(TermId.ty_void)).unwrap();
+    let body1 = b1.finish(b1_call).unwrap();
+    let res1 = verify_fn_unit(pt.ref, method_good, body1.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res1.is_ok());
+
+    -- Case 2 (Negative): `method_exceed` omits `outcomes`, kills `p1` (outside `req_view`) -> `TraitContract`.
+    var b2 = BodyIrBuilder.new(method_exceed);
+    let b2_p0 = b2.push_local(param_meta(ptr_u32)).unwrap();
+    let b2_p1 = b2.push_local(param_meta(ptr_u32)).unwrap();
+    let b2_a0 = b2.local_read(b2_p0).unwrap();
+    let b2_a1 = b2.local_read(b2_p1).unwrap();
+    let b2_fn = b2.push_expr(RawOp.function, kill_p1.raw_u32().as(u64), ty(sig_2));
+    let b2_call = b2.call(b2_fn, [b2_a0, b2_a1].as_slice(), ty(TermId.ty_void)).unwrap();
+    let body2 = b2.finish(b2_call).unwrap();
+    let res2 = verify_fn_unit(pt.ref, method_exceed, body2.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res2 matches error VerifyErr.TraitContract(_));
+
+    -- Case 3 (Negative): `method_open` omits `outcomes` on unannotated trait -> still rejects `kill(p0)` (`FootprintExceeded`).
+    var b3 = BodyIrBuilder.new(method_open);
+    let b3_p0 = b3.push_local(param_meta(ptr_u32)).unwrap();
+    let b3_p1 = b3.push_local(param_meta(ptr_u32)).unwrap();
+    let b3_a0 = b3.local_read(b3_p0).unwrap();
+    let b3_a1 = b3.local_read(b3_p1).unwrap();
+    let b3_fn = b3.push_expr(RawOp.function, kill_p0.raw_u32().as(u64), ty(sig_2));
+    let b3_call = b3.call(b3_fn, [b3_a0, b3_a1].as_slice(), ty(TermId.ty_void)).unwrap();
+    let body3 = b3.finish(b3_call).unwrap();
+    let res3 = verify_fn_unit(pt.ref, method_open, body3.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res3 matches error VerifyErr.FootprintExceeded(_));
+
+    -- Case 4 (Negative): Concrete caller of `method_good` with `outcomes read(p0)` MUST see inherited `kill(p0)`.
+    let caller = fc.decls.add(.module = 0u32, .exported = true);
+    std.panic.assert(fc.decls.set_signature(caller, TypeId.from_term(pool, sig_2).unwrap()));
+    var b4 = BodyIrBuilder.new(caller);
+    let b4_p0 = b4.push_local(param_meta(ptr_u32)).unwrap();
+    let b4_p1 = b4.push_local(param_meta(ptr_u32)).unwrap();
+    let b4_rc = b4.local_read(b4_p0).unwrap();
+    let b4_rd =
+        b4
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(0u32),
+                [BodyOperand.expr(b4_rc), .word(u32.MAX)].as_slice(),
+                ty(TermId.ty_memory_effect),
+            )
+            .unwrap();
+    var c4 = BodyContracts.EMPTY;
+    c4.outcomes_exprs = b4.push_exprs([b4_rd].as_slice()).unwrap();
+    b4.set_contracts(c4).unwrap();
+    let b4_a0 = b4.local_read(b4_p0).unwrap();
+    let b4_a1 = b4.local_read(b4_p1).unwrap();
+    let b4_fn = b4.push_expr(RawOp.function, method_good.raw_u32().as(u64), ty(sig_2));
+    let b4_call = b4.call(b4_fn, [b4_a0, b4_a1].as_slice(), ty(TermId.ty_void)).unwrap();
+    let body4 = b4.finish(b4_call).unwrap();
+    let res4 = verify_fn_unit(pt.ref, caller, body4.ref, ov.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(res4 matches error VerifyErr.FootprintExceeded(_));
+}

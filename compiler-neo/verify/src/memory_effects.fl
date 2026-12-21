@@ -2023,6 +2023,42 @@ fn analyze(
     for i in 0usize..sig.returns.len() {
         resources.obligations.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
     }
+
+    -- When a trait implementation method omits its own `outcomes` clause while
+    -- its trait method declares explicit concrete outcomes (not an unexpanded
+    -- `trait_effect` or open `system()` fallback), inherit those outcomes as
+    -- the method's upper bound so declared kills/writes are checked against the
+    -- trait contract instead of failing the unannotated-interface kill ban.
+    if not resources.explicit {
+        if requirement is required? do {
+            let interface = Signature.read(fc, required, .implementation = id)!;
+            let contract = Draft.from_signature(fc, interface, required, .implementation = id)!;
+            if not contract.default_bound and contract.has_outcomes() {
+                var has_trait_effect = false;
+                var has_system = false;
+                for i in 0usize..contract.facts.len() {
+                    let act = contract.facts.get(i).unwrap().action;
+                    if act == .trait_effect {
+                        has_trait_effect = true;
+                        break;
+                    }
+                    if act == .system_event {
+                        has_system = true;
+                    }
+                }
+                let open_trait_effect =
+                    has_system and (conformance.has_trait_effect_contract(fc, required)!);
+                if not has_trait_effect and not open_trait_effect {
+                    for i in 0usize..contract.facts.len() {
+                        let f = contract.facts.get(i).unwrap();
+                        continue while f.action matches .separated or .sub_view or .capability or .returned;
+                        resources.obligations.push(f);
+                    }
+                    resources.explicit = true;
+                }
+            }
+        }
+    }
     append_specialized_obligations(fc.pool, body, runtime, resources.obligations.ref, cfg.entry.*)!;
 
     let count = body.expr_count();

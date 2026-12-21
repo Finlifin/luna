@@ -264,9 +264,11 @@ impl Draft {
         }
 
         -- A concrete member without its own outcomes is still bound
-        -- by the trait contract checked for this exact implementation.
-        -- Keep its own result and preconditions. An absent specialization
-        -- carries no such evidence and keeps the signature default.
+        -- by the trait contract checked for this exact implementation
+        -- (first checking any specialized `trait_bound`, then falling back
+        -- to the trait requirement's own concrete outcomes). Keep its own
+        -- result and preconditions. An absent or unexpanded `trait_effect`
+        -- contract keeps the signature default.
         if not method_bound and not sig.pure_call and not d.has_outcomes() {
             if fc.decls.contract_words(id, .trait_bound = true) is bound? do {
                 var applied = Self { behavior: d.behavior }
@@ -275,6 +277,32 @@ impl Draft {
                     let fact = applied.facts.get(i).unwrap();
                     continue while fact.action matches .separated or .sub_view or .capability;
                     d.facts.push(fact);
+                }
+            } else if (conformance.requirement(fc, id)!) is required? do {
+                let req_words = fc.contract_words(required)! {
+                    _ => return error VerifyErr.CfgMalformed,
+                }
+                if req_words is bound? do {
+                    var applied = Self { behavior: d.behavior }
+                    if fc.decls.effect_views(required) is list? do {
+                        applied.decode(bound.as_slice(), .spec_projection = true, .views = list.ref)!;
+                    } else {
+                        applied.decode(bound.as_slice(), .spec_projection = true)!;
+                    }
+                    var has_trait_effect = false;
+                    for i in 0usize..applied.facts.len() {
+                        if applied.facts.get(i).unwrap().action == .trait_effect {
+                            has_trait_effect = true;
+                            break;
+                        }
+                    }
+                    if not has_trait_effect {
+                        for i in 0usize..applied.facts.len() {
+                            let fact = applied.facts.get(i).unwrap();
+                            continue while fact.action matches .separated or .sub_view or .capability;
+                            d.facts.push(fact);
+                        }
+                    }
                 }
             }
         }
