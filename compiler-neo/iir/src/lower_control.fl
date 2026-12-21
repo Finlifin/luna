@@ -277,7 +277,13 @@ impl:control Lower {
                             .local_impl(local) => local,
                             .builtin_canonical(_) => evidence.trait_decl.raw_u32(),
                             .caller_assumption(_)
-                            or .dependent_member(_) => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+                            or .dependent_member(
+                                _,
+                            ) =>
+                                self
+                                    .select_witness_impl(evidence, Slice<TypeRef>.empty())!
+                                    .impl_decl
+                                    .raw_u32(),
                         }
                     }
 

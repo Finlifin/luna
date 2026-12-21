@@ -4,26 +4,196 @@
     and operation handlers use disjoint packet schemas.
 -}
 use lower.{Frame, Lower, Packet}
-use luna_base.{DeclId, ExtraSlice}
+use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId, SymId}
 use luna_body_ir.{
     BodyExprView,
+    BodyIrBuilder,
+    BodyWitnessRecord,
     CallExpr,
     ClosureExpr,
     EffectExpr,
     ErrorExpr,
     ExprId,
+    InstanceArgs,
+    LocalMeta,
     MatchPlanIdx,
     PatId,
+    RuntimeDelivery,
     WitnessCall,
 }
-use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeId, TypeRef}
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{InferenceArena, RawTermTag, RuntimeAtom, RuntimeEnvId, TermId, TypeId, TypeRef}
+use luna_resolution.{PtcSolver, select_trait_impl}
 use pipeline.IirVerifyErr;
 use std.prelude.*;
 use unit.{IirInstId, RawIirOp}
 
 fn pat_word(p: ?PatId) -> u32 = if p is i? do { i.raw_u32() } else { u32.MAX }
 
+struct SelectedWitness {
+    impl_decl: DeclId,
+    subject: TypeRef,
+    impl_subst: Vec<TypeRef>,
+    deliveries: ExtraSlice,
+}
+
+-- Resolve a trait method declaration against a concrete selected implementation.
+-- Returns `(target_decl, is_default_trait_body)`.
+fn resolve_impl_member(
+    fc: *Fcu,
+    impl_decl: DeclId,
+    iface: DeclId,
+    member: DeclId,
+) -> !IirVerifyErr Tuple<DeclId, bool> {
+    let required = fc.metadata(member)! {
+        _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+    }
+    if impl_decl != iface {
+        let meta = fc.metadata(impl_decl)! {
+            _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+        }
+        for i in 0usize..meta.associated.len_usize() {
+            let decl = fc.associated(impl_decl, i)! {
+                _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+            }
+            let item = fc.metadata(decl)! {
+                _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+            }
+            return (decl, false) while item.name == required.name;
+        }
+    }
+    let has_body =
+        fc.decls.body(member).is_some()
+            or (if fc.decls.source(member) is src? do { src.owner.body.is_some() } else { false });
+    return error IirVerifyErr.UnresolvedMetaOrEvidence while not has_body;
+    let inherited = discovery.default_body(fc, iface, member)! {
+        _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+    }
+    return error IirVerifyErr.UnresolvedMetaOrEvidence while not inherited;
+    (member, true)
+}
+
 impl:calls Lower {
+    -- Resolve an abstract caller-assumption or dependent-member witness once
+    -- the enclosing unit's `Self` and type arguments are concrete.
+    fn select_witness_impl(
+        *self,
+        w: BodyWitnessRecord,
+        trait_args: Slice<TypeRef>,
+    ) -> !IirVerifyErr SelectedWitness {
+        let fc = self.fc.*;
+        self.select_witness_impl_in<fc>(w, trait_args)
+    }
+
+    fn select_witness_impl_in(
+        *self,
+        w: BodyWitnessRecord,
+        trait_args: Slice<TypeRef>,
+    ) -> !IirVerifyErr SelectedWitness where quote fc: *Fcu {
+        let world = self.overlay.*.ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+        let actual = self.specialize(w.subject)!;
+        var witness = BodyIrBuilder.new(self.body.*.owner.*);
+        var delivery = Vec<RuntimeDelivery>.new();
+        let (_, canonical_env) =
+            fc
+                .pool
+                .canonicalize_open_key(
+                    w.trait_decl,
+                    trait_args,
+                    Slice<?TypeRef>.empty(),
+                    actual,
+                    Slice<TypeRef>.empty(),
+                );
+        let n = fc.pool.env_len(canonical_env);
+
+        if n != 0usize {
+            for i in 0usize..self.out.*.locals.len() {
+                var t = self.out.*.locals.get(i).unwrap();
+                for j in 0usize..self.out.*.env_params.len() {
+                    let param = self.out.*.env_params.get(j).unwrap();
+                    if param.local.index() == i {
+                        t = TypeRef.pure_core(param.ty);
+                        break;
+                    }
+                }
+                let local = LocalMeta {
+                    name: SymId.empty,
+                    ty: t,
+                    is_mutable: false,
+                    is_env_param: true,
+                    is_comptime: false,
+                    is_param: false,
+                }
+                let _ = witness.push_local(local)! {
+                    _ => return error IirVerifyErr.DanglingRuntimeEnv,
+                }
+            }
+            for i in 0usize..self.out.*.env_params.len() {
+                witness.push_env_param(self.out.*.env_params.get(i).unwrap())! {
+                    _ => return error IirVerifyErr.DanglingRuntimeEnv,
+                }
+            }
+            for i in 0usize..n {
+                let atom = fc.pool.env_atom(canonical_env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                let source: luna_pool.EnvDeliverySource = atom.kind match {
+                    .rigid_param => .from_env_param(atom.payload_b.as(u16)),
+                    .local_slot if atom.payload_b == 0u32 => .from_local_value(atom.payload_a),
+                    .local_slot if atom.payload_b == 1u32 => .from_local_addr(atom.payload_a),
+                    .field_proj => .from_local_value(atom.payload_a),
+                    .global_singleton =>
+                        .from_global_static(
+                            GlobalRuntimeId.new(atom.payload_a).ok_or(IirVerifyErr.DanglingRuntimeEnv)!,
+                        ),
+                    _ => return error IirVerifyErr.DanglingRuntimeEnv,
+                }
+                delivery.push(RuntimeDelivery { target_hole: i.as(u16), source: source });
+            }
+        }
+
+        var pt = PerThread<fc>.new(0u8);
+        var inf = InferenceArena.new();
+        var ptc = PtcSolver.new();
+        let answer =
+            select_trait_impl(
+                pt.ref,
+                actual,
+                w.trait_decl,
+                trait_args,
+                w.phase,
+                world,
+                inf.ref,
+                ptc.ref,
+                .builder = witness.ref,
+                .delivery = delivery.as_slice(),
+            );
+        let .selected(record) = answer else { return error IirVerifyErr.UnresolvedMetaOrEvidence; }
+        let impl_decl = record.kind match {
+            .frozen_impl(d) or .mounted_named_impl(d) => d,
+            .local_impl(i) => DeclId.new(i).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!,
+            .builtin_canonical(_) => w.trait_decl,
+            _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+        }
+
+        let subst_args = InstanceArgs { types: record.impl_subst, runtime: canonical_env }
+        var impl_subst = Vec<TypeRef>.new();
+        for i in 0usize..subst_args.len() {
+            impl_subst
+                .push(subst_args.get(witness.body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!);
+        }
+
+        let deliveries =
+            ExtraSlice
+                .new(self.out.*.deliveries.len().as(u32), delivery.len().as(u32))
+                .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+        self.out.*.deliveries.extend_from_slice(delivery.as_slice());
+        SelectedWitness {
+            impl_decl: impl_decl,
+            subject: actual,
+            impl_subst: impl_subst,
+            deliveries: deliveries,
+        }
+    }
+
     fn type_at(*self, pos: usize) -> !IirVerifyErr TypeRef {
         let core = TermId.from_raw(self.read(pos)!).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let env = RuntimeEnvId.new(self.read(pos + 1usize)!).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
@@ -259,21 +429,32 @@ impl:calls Lower {
                     or w.subject != subject
                     or w.impl_subst.len % 2u32 != 0u32
                     or w.phase != .runtime_phase;
-                let selected = w.kind match {
-                    .frozen_impl(d) or .mounted_named_impl(d) => d,
-                    .local_impl(i) => DeclId.new(i).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!,
-                    _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+                var selected_decl = DeclId.new(0u32).unwrap();
+                var dyn_subst = Vec<TypeRef>.new();
+                if w.kind matches .caller_assumption(_) or .dependent_member(_) {
+                    let resolved = self.select_witness_impl(w, Slice<TypeRef>.empty())!;
+                    selected_decl = resolved.impl_decl;
+                    dyn_subst = resolved.impl_subst;
+                } else {
+                    selected_decl = w.kind match {
+                        .frozen_impl(d) or .mounted_named_impl(d) => d,
+                        .local_impl(i) => DeclId.new(i).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!,
+                        _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+                    }
+                    for i in 0usize..w.impl_subst.len_usize() / 2usize {
+                        dyn_subst.push(self.type_at(w.impl_subst.start_usize() + i * 2usize)!);
+                    }
                 }
 
                 p.push(self.visit(value)!);
                 p.word(iface.raw_u32());
                 p.ty(self.specialize(subject)!);
                 p.word(by_pointer.select(1u32, 0u32));
-                p.word(selected.raw_u32());
-                p.word(w.impl_subst.len / 2u32);
+                p.word(selected_decl.raw_u32());
+                p.word(dyn_subst.len().as(u32));
 
-                for i in 0usize..w.impl_subst.len_usize() / 2usize {
-                    p.ty(self.type_at(w.impl_subst.start_usize() + i * 2usize)!);
+                for i in 0usize..dyn_subst.len() {
+                    p.ty(dyn_subst.get(i).unwrap());
                 }
 
                 self.inputs(p.ref, env_args)!;
@@ -312,8 +493,7 @@ impl:calls Lower {
     fn witness(*self, f: Frame, call: WitnessCall) -> !IirVerifyErr IirInstId {
         let body = self.body.*;
         let w = body.witness_of(call.witness).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
-        return error IirVerifyErr.UnresolvedMetaOrEvidence while call.arguments.is_empty()
-            or (w.kind matches .caller_assumption(_) or .dependent_member(_));
+        return error IirVerifyErr.UnresolvedMetaOrEvidence while call.arguments.is_empty();
         let begin = call.arguments.start_usize();
         let callee = BodyExprView<.body = body> { id: self.edge(begin)! }
         let .call(.method { member, iface, subject, interface_arguments, method_arguments }) = callee else {
@@ -326,6 +506,102 @@ impl:calls Lower {
         let args = call.actuals().ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
         let count = args.len / call.indexed.select(2u32, 1u32);
         var delivered = Vec<ExprId>.new();
+        let own = method_arguments.ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+
+        if w.kind matches .caller_assumption(_) or .dependent_member(_) {
+            var trait_args = Vec<TypeRef>.new();
+            for i in 0usize..interface_arguments.len_usize() / 2usize {
+                trait_args.push(self.type_at(interface_arguments.start_usize() + i * 2usize)!);
+            }
+            let selected = self.select_witness_impl(w, trait_args.as_slice())!;
+            let (target_decl, inherited) =
+                resolve_impl_member(self.fc.*, selected.impl_decl, iface, member)!;
+
+            var target_args = Vec<TypeRef>.new();
+            if inherited {
+                target_args.extend_from_slice(trait_args.as_slice());
+            } else {
+                target_args.extend_from_slice(selected.impl_subst.as_slice());
+            }
+            for i in 0usize..own.len_usize() / 2usize {
+                target_args.push(self.type_at(own.start_usize() + i * 2usize)!);
+            }
+
+            var carried = Vec<RuntimeAtom>.new();
+            let pool = self.fc.*.pool;
+            for i in 0usize..target_args.len() {
+                let t = target_args.get(i).unwrap();
+                for j in 0usize..pool.env_len(t.env) {
+                    let atom = pool.env_atom(t.env, j).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                    if atom.kind != .global_singleton and not carried.as_slice().contains(atom.ref) {
+                        carried.push(atom);
+                    }
+                }
+            }
+            if inherited {
+                for j in 0usize..pool.env_len(selected.subject.env) {
+                    let atom =
+                        pool.env_atom(selected.subject.env, j).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                    if atom.kind != .global_singleton and not carried.as_slice().contains(atom.ref) {
+                        carried.push(atom);
+                    }
+                }
+            }
+
+            let runtime =
+                self
+                    .runtime_arguments(
+                        f,
+                        call.environments,
+                        call.runtime,
+                        carried.as_slice(),
+                        delivered.ref,
+                    )!;
+
+            var omit = Vec<u32>.new();
+            self.static_positions(target_decl, omit.ref);
+            return error IirVerifyErr.MalformedTypeRef while omit.len() > count.as(usize);
+            p.word(target_decl.raw_u32());
+            p.word(count - omit.len().as(u32));
+            p.word((carried.len() + delivered.len()).as(u32));
+            p.word(0u32);
+            self.runtime_inputs(p.ref, args, call.indexed, omit.as_slice())!;
+
+            for i in 0usize..carried.len() {
+                p.push(self.carry(f, carried.get(i).unwrap())!);
+            }
+            for i in 0usize..delivered.len() {
+                p.push(self.visit(delivered.get(i).unwrap())!);
+            }
+
+            p.word(target_args.len().as(u32));
+            for i in 0usize..target_args.len() {
+                p.ty(target_args.get(i).unwrap());
+            }
+
+            p.word(runtime.raw_u32());
+            p.word(selected.deliveries.start);
+            p.word(selected.deliveries.len);
+            return error IirVerifyErr.DanglingRuntimeEnv while selected.deliveries.end_usize()
+                > self.out.*.deliveries.len();
+            let site = self.emit(f, RawIirOp.call_direct, p.ref);
+            if self.edges.* is table? do {
+                let target_receiver: ?keys.MethodReceiver = if inherited {
+                    keys.MethodReceiver { iface: iface, subject: selected.subject }
+                } else {
+                    null
+                }
+                table
+                    .record_resolved_call(
+                        site,
+                        target_decl,
+                        target_receiver,
+                        target_args.as_slice(),
+                        runtime,
+                    )!;
+            }
+            return site;
+        }
 
         -- Mirror discovery order. The default method receives the
         -- interface arguments followed by its open Self dependencies.
@@ -335,7 +611,6 @@ impl:calls Lower {
         let types = if inherited { interface_arguments } else { w.impl_subst }
         let instance = luna_body_ir.InstanceArgs { types: types, runtime: subject.env }
         var carried = self.carried_atoms(instance)!;
-        let own = method_arguments.ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
         let method = luna_body_ir.InstanceArgs { types: own, runtime: call.runtime }
         let origins = self.carried_atoms(method)!;
         for i in 0usize..origins.len() {
