@@ -71,7 +71,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.locals_view(), .heap)
+                and kill(self.local_runs.storage_view(), .heap)
                 and system(),
     {
         let id? = WasmLocalId.new(self.total_locals.*) else { return error WasmErr.ModuleTooLarge; }
@@ -94,7 +94,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.locals_view(), .heap)
+                and kill(self.local_runs.storage_view(), .heap)
                 and system(),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_alloc_local(ty))
