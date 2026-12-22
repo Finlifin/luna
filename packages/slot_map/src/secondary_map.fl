@@ -41,6 +41,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn entries_view(*self) -> MemoryView {
+        self.entries.sub_view(0usize, self.entries.length())
+    }
+
     pub spec fn buffer(*self) -> MemoryView {
         self.entries.buffer()
     }
@@ -108,7 +112,7 @@ where
                 and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
-                and kill(self.buffer())
+                and kill(self.entries.storage_view())
                 and kill(self.sparse.buffer())
                 and kill(.heap)
                 and system(),
@@ -143,7 +147,7 @@ where
                 and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
-                and kill(self.buffer())
+                and kill(self.entries.storage_view())
                 and kill(self.sparse.buffer())
                 and kill(.heap)
                 and system(),
@@ -170,7 +174,7 @@ where
                 and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
-                and kill(self.buffer())
+                and kill(self.entries_view())
                 and kill(.heap)
                 and system(),
     {
@@ -186,7 +190,7 @@ where
                 and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
-                and kill(self.buffer())
+                and kill(self.entries_view())
                 and kill(.heap)
                 and system(),
     {
@@ -200,7 +204,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.buffer())
+                and kill(self.entries_view())
                 and kill(self.sparse.buffer())
                 and kill(.heap)
                 and system(),
@@ -218,7 +222,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.buffer())
+                and kill(self.entries_view())
                 and kill(self.sparse.buffer())
                 and kill(.heap)
                 and system(),
@@ -242,7 +246,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(primary, .heap)
                 and write(.heap)
-                and kill(self.buffer())
+                and kill(self.entries_view())
                 and kill(self.sparse.buffer())
                 and kill(.heap)
                 and system(),
