@@ -244,6 +244,7 @@ fn view_step(
     scope: *Vec<Binding>,
     depth: u32,
     symbolic: ?*Vec<TermId>,
+    .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let node = BodyExprView<.body = body> { id: id }
@@ -251,13 +252,21 @@ fn view_step(
         .unit_val => {},
         .control_flow(
             .scope { op: .unsafe_scope, child },
-        ) => view_step(pool, body, child, scope, depth + 1u32, symbolic)!,
+        ) => view_step(pool, body, child, scope, depth + 1u32, symbolic, .fc = fc)!,
         .control_flow(.block { statements, result, ... }) => {
             for i in 0usize..statements.len_usize() {
-                view_step(pool, body, extra_expr(body, statements, i)!, scope, depth + 1u32, symbolic)!;
+                view_step(
+                    pool,
+                    body,
+                    extra_expr(body, statements, i)!,
+                    scope,
+                    depth + 1u32,
+                    symbolic,
+                    .fc = fc,
+                )!;
             }
             if result is last? do {
-                view_step(pool, body, last, scope, depth + 1u32, symbolic)!;
+                view_step(pool, body, last, scope, depth + 1u32, symbolic, .fc = fc)!;
             }
         },
         .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
@@ -284,6 +293,7 @@ fn view_step(
                 depth + 1u32,
                 .bindings = scope.as_slice(),
                 .symbolic = symbolic,
+                .fc = fc,
             )!;
             var i = scope.len();
             while i > 0usize {
@@ -321,6 +331,140 @@ fn is_pointer_carrier(store: *SemanticPool, ty: TermId) -> !VerifyErr bool {
     store.tag_of(current) == luna_pool.RawTermTag.pointer
 }
 
+fn body_is_alloc_only_cell(body: *BodyIr) -> bool {
+    let root? = body.root.* else { return false; }
+    var cur = root;
+    for _ in 0usize..16usize {
+        let v = BodyExprView<.body = body> { id: cur }
+        v match {
+            .spec_op(.cell { target: _, range }) => return range.is_none(),
+            .control_flow(.ret(next?)) => cur = next,
+            .control_flow(.scope { op: .unsafe_scope, child }) => cur = child,
+            .control_flow(.block { statements, result: next?, ... }) if statements.is_empty() => cur = next,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn spec_is_alloc_only_cell(fc: *Fcu, decl: DeclId) -> bool {
+    if fc.decls.body(decl) is guard? do {
+        return body_is_alloc_only_cell(guard.view());
+    }
+    let img? = fc.upstream(decl) else { return false; }
+    let mapped_opt = img.body(decl.raw_u32() - img.decl_base.*)! {
+        _ => return false,
+    }
+    let mapped? = mapped_opt else { return false; }
+    let root_raw = mapped.word(2usize)! {
+        _ => return false,
+    }
+    return false while root_raw == u32.MAX;
+    let n = mapped.expr_count()! {
+        _ => return false,
+    }
+    let envs = mapped.word(7usize)! {
+        _ => return false,
+    }
+    let extra_len = mapped.word(8usize)! {
+        _ => return false,
+    }
+    return false while envs.as(usize) != 0usize and envs.as(usize) != n;
+    let extra_start = 32usize + 6usize * n + envs.as(usize);
+    let cell_code = RawOp.mem_ref_cell_view.code().as(u32);
+    let ret_code = RawOp.return_op.code().as(u32);
+    let unsafe_code = RawOp.unsafe_scope.code().as(u32);
+    let block_code = RawOp.block.code().as(u32);
+    var cur = root_raw.as(usize);
+    for _ in 0usize..16usize {
+        return false while cur >= n;
+        let op_code = mapped.word(32usize + cur)! {
+            _ => return false,
+        }
+        let x = mapped.word(32usize + n + 2usize * cur)! {
+            _ => return false,
+        }
+        let y = mapped.word(32usize + n + 2usize * cur + 1usize)! {
+            _ => return false,
+        }
+        if op_code == cell_code {
+            return x != u32.MAX and y == u32.MAX;
+        }
+        if op_code == ret_code or op_code == unsafe_code {
+            return false while x == u32.MAX;
+            cur = x.as(usize);
+            continue;
+        }
+        if op_code == block_code {
+            return false while x == u32.MAX or y.as(usize) >= extra_len.as(usize);
+            let stmt_count = mapped.word(extra_start + y.as(usize))! {
+                _ => return false,
+            }
+            return false while stmt_count != 0u32;
+            cur = x.as(usize);
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn expand_spec_view_call(
+    fc: *Fcu,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
+    id: ExprId,
+    callee: DeclId,
+    arg: ExprId,
+    out: *Vec<Place>,
+    depth: u32,
+    bindings: Slice<Binding>,
+    kill_kinds: ?*Vec<u8>,
+) -> !VerifyErr bool {
+    return false while not oracle.is_spec_decl(fc, callee);
+    let contract = fc.contract_words(callee)! {
+        _ => return false,
+    }
+    let words? = contract else { return false; }
+    let width = Fact.WIDTH;
+    return false while words.len() % width != 0usize;
+    var roots = Vec<Place>.new();
+    for j in 0usize..words.len() / width {
+        let f? = Fact.decode(words.as_slice(), j * width) else { return false; }
+        continue while f.action != .returned;
+        return false while f.place.root != .param
+            or f.place.ordinal != 0u32
+            or f.place.carried
+            or f.place.projection.is_some();
+        roots.push(f.place);
+    }
+    return false while roots.is_empty();
+    var bases = Vec<Place>.new();
+    views(pool, body, arg, bases.ref, depth + 1u32, .bindings = bindings, .fc = fc)!;
+    let alloc_cell = spec_is_alloc_only_cell(fc, callee);
+    for bi in 0usize..bases.len() {
+        let base = bases.get(bi).unwrap();
+        for ri in 0usize..roots.len() {
+            return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
+            let rebased = roots.get(ri).unwrap().rebase(base, id)!;
+            out.push(rebased);
+            if kill_kinds is kinds? do {
+                while kinds.len() + 1usize < out.len() {
+                    kinds.push(0u8);
+                }
+                let kind: u8 = if alloc_cell and builtin.math.bit_and(rebased.indirect, 1u32) != 0u32 {
+                    1u8
+                } else {
+                    0u8
+                }
+                kinds.push(kind);
+            }
+        }
+    }
+    sync_kill_kinds(kill_kinds, out.len());
+    true
+}
+
 fn views(
     pool: ?*SemanticPool,
     body: *BodyIr,
@@ -333,6 +477,7 @@ fn views(
     .allow_steps: bool = false,
     .symbolic: ?*Vec<TermId> = null,
     .kill_kinds: ?*Vec<u8> = null,
+    .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32 or out.len() >= 65536usize;
     let start_len = out.len();
@@ -349,6 +494,28 @@ fn views(
                 and not out_is_pointer;
             let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while call.count() == 0usize;
+            if out_ty == TermId.ty_memory_view and call.count() == 1usize {
+                if fc is unit? do {
+                    if call.callee is callee? do {
+                        if
+                            (expand_spec_view_call(
+                                unit,
+                                pool,
+                                body,
+                                id,
+                                callee,
+                                call.argument(body, 0usize)!,
+                                out,
+                                depth,
+                                bindings,
+                                kill_kinds,
+                            )!)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
             var matched = false;
             for i in 0usize..call.count() {
                 let arg = call.argument(body, i)!;
@@ -370,6 +537,7 @@ fn views(
                         .bindings = bindings,
                         .symbolic = symbolic,
                         .kill_kinds = kill_kinds,
+                        .fc = fc,
                     )!;
                 }
             }
@@ -402,6 +570,7 @@ fn views(
                 .symbolic = symbolic,
                 .connecting = connecting,
                 .kill_kinds = kill_kinds,
+                .fc = fc,
             )!,
         .control_flow(.block { statements, result: operand?, ... }) => {
             -- Only a complete spec body can introduce an accumulator.
@@ -410,7 +579,15 @@ fn views(
             var scope = Vec<Binding>.new();
             scope.extend_from_slice(bindings);
             for i in 0usize..statements.len_usize() {
-                view_step(pool, body, extra_expr(body, statements, i)!, scope.ref, depth + 1u32, symbolic)!;
+                view_step(
+                    pool,
+                    body,
+                    extra_expr(body, statements, i)!,
+                    scope.ref,
+                    depth + 1u32,
+                    symbolic,
+                    .fc = fc,
+                )!;
             }
             views(
                 pool,
@@ -423,13 +600,14 @@ fn views(
                 .symbolic = symbolic,
                 .connecting = connecting,
                 .kill_kinds = kill_kinds,
+                .fc = fc,
             )!;
         },
         .control_flow(.select_arm { scrutinee, plan, ... }) => {
             let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while not p.is_exhaustive or not body.validate_plan(p);
             var base = Vec<Place>.new();
-            views(pool, body, scrutinee, base.ref, depth + 1u32, .bindings = bindings)!;
+            views(pool, body, scrutinee, base.ref, depth + 1u32, .bindings = bindings, .fc = fc)!;
             var scope = Vec<Binding>.new();
             scope.extend_from_slice(bindings);
             projected(
@@ -454,6 +632,7 @@ fn views(
                     .symbolic = symbolic,
                     .connecting = connecting,
                     .kill_kinds = kill_kinds,
+                    .fc = fc,
                 )!;
             }
         },
@@ -516,6 +695,7 @@ fn views(
                     .symbolic = symbolic,
                     .connecting = connecting,
                     .kill_kinds = kill_kinds,
+                    .fc = fc,
                 )!;
             }
         },
@@ -532,7 +712,7 @@ fn views(
                     return;
                 }
             }
-            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = true)!;
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = true, .fc = fc)!;
         },
         .memory(.unary { op: .read_ptr, value: x }) => {
             -- A receiver adjustment can introduce a temporary address.
@@ -551,12 +731,13 @@ fn views(
                     .symbolic = symbolic,
                     .connecting = connecting,
                     .kill_kinds = kill_kinds,
+                    .fc = fc,
                 )!;
                 sync_kill_kinds(kill_kinds, out.len());
                 return;
             }
             let first = out.len();
-            views(pool, body, x, out, depth + 1u32, .bindings = bindings)!;
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .fc = fc)!;
             for i in first..out.len() {
                 out.set(i, out.get(i).unwrap().pointee(id)!);
             }
@@ -565,7 +746,7 @@ fn views(
         -- formal's stack slot, including in a separation clause.
         .spec_op(.unary { kind: 3u8, operand: x }) => {
             let start = out.len();
-            views(pool, body, x, out, depth + 1u32, .bindings = bindings)!;
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .fc = fc)!;
             for i in start..out.len() {
                 var source = out.get(i).unwrap();
                 if source.root == .param {
@@ -590,10 +771,19 @@ fn views(
                     }
                 }
             }
-            views(pool, body, target, out, depth + 1u32, .bindings = bindings)!;
+            views(pool, body, target, out, depth + 1u32, .bindings = bindings, .fc = fc)!;
         },
         .spec_op(.cell { target: x, range }) => {
-            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .kill_kinds = kill_kinds)!;
+            views(
+                pool,
+                body,
+                x,
+                out,
+                depth + 1u32,
+                .bindings = bindings,
+                .kill_kinds = kill_kinds,
+                .fc = fc,
+            )!;
             if kill_kinds is kinds? do {
                 while kinds.len() < out.len() {
                     kinds.push(0u8);
@@ -612,20 +802,20 @@ fn views(
         .spec_op(.unary { kind: _, operand: x })
         or .memory(
             .unary { op: _, value: x },
-        ) => views(pool, body, x, out, depth + 1u32, .bindings = bindings)!,
+        ) => views(pool, body, x, out, depth + 1u32, .bindings = bindings, .fc = fc)!,
         .memory(.constant { decl: _, value: _ }) => out.push(Place { root: .constant, ordinal: 0u32 }),
         .memory(.address(d)) => out.push(Place { root: .global, ordinal: d.raw_u32() }),
         .reflection(.binary { op: .field_ptr, left, right }) => {
             let index = memory_effects.field_index(body, right).ok_or(VerifyErr.CfgMalformed)!;
             let first = out.len();
-            views(pool, body, left, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
+            views(pool, body, left, out, depth + 1u32, .bindings = bindings, .slot = slot, .fc = fc)!;
             for i in first..out.len() {
                 out.set(i, out.get(i).unwrap().project(index, id)!);
             }
         },
         .reflection(.projection { op: .enum_variant_field_ptr, subject, variant: _, field }) => {
             let first = out.len();
-            views(pool, body, subject, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
+            views(pool, body, subject, out, depth + 1u32, .bindings = bindings, .slot = slot, .fc = fc)!;
             if memory_effects.field_index(body, field) is index? do {
                 for i in first..out.len() {
                     out.set(i, out.get(i).unwrap().project(index, id)!);
@@ -633,11 +823,11 @@ fn views(
             }
         },
         .arithmetic(.convert { value: x, ... }) => {
-            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot, .fc = fc)!;
         },
         .aggregate(.field { op: _, value: x, index }) or .memory(.field { op: _, pointer: x, index }) => {
             let first = out.len();
-            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot, .fc = fc)!;
 
             for i in first..out.len() {
                 out.set(i, out.get(i).unwrap().project(index, id)!);
@@ -707,6 +897,7 @@ fn action(
     b: ?ExprId,
     out: *Vec<Fact>,
     .bindings: Slice<Binding> = Slice<Binding>.empty(),
+    .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     var sources = Vec<Place>.new();
     var kill_kinds = Vec<u8>.new();
@@ -721,6 +912,7 @@ fn action(
             .bindings = bindings,
             .connecting = kind == .connect,
             .kill_kinds = if kind == .kill and b.is_none() { kill_kinds.ref } else { null },
+            .fc = fc,
         )!;
     } else {
         return error VerifyErr.CfgMalformed while not (kind matches .system_event or .empty);
@@ -728,7 +920,7 @@ fn action(
     }
 
     if b is value? do {
-        views(pool, body, value, targets.ref, 0u32, .bindings = bindings)!;
+        views(pool, body, value, targets.ref, 0u32, .bindings = bindings, .fc = fc)!;
     } else {
         targets.push(Place.EXTERNAL);
     }
@@ -777,9 +969,10 @@ fn formal_path(
     body: *BodyIr,
     id: ExprId,
     bindings: Slice<Binding>,
+    .fc: ?*Fcu = null,
 ) -> !VerifyErr Place {
     var paths = Vec<Place>.new();
-    views(pool, body, id, paths.ref, 0u32, .bindings = bindings)!;
+    views(pool, body, id, paths.ref, 0u32, .bindings = bindings, .fc = fc)!;
     return error VerifyErr.CfgMalformed while paths.len() != 1usize;
     let path = paths.get(0usize).unwrap();
     return error VerifyErr.CfgMalformed while path.private_storage();
@@ -799,6 +992,7 @@ fn effect_step(
     depth: u32,
     bindings: *Vec<Binding>,
     choices: ?Slice<Place>,
+    .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let node = BodyExprView<.body = body> { id: id }
@@ -806,7 +1000,7 @@ fn effect_step(
         .unit_val => {},
         .control_flow(
             .scope { op: .unsafe_scope, child },
-        ) => effect_step(pool, body, child, scope, depth + 1u32, bindings, choices)!,
+        ) => effect_step(pool, body, child, scope, depth + 1u32, bindings, choices, .fc = fc)!,
         .control_flow(.block { statements, result, ... }) => {
             for i in 0usize..statements.len_usize() {
                 effect_step(
@@ -817,10 +1011,11 @@ fn effect_step(
                     depth + 1u32,
                     bindings,
                     choices,
+                    .fc = fc,
                 )!;
             }
             if result is last? do {
-                effect_step(pool, body, last, scope, depth + 1u32, bindings, choices)!;
+                effect_step(pool, body, last, scope, depth + 1u32, bindings, choices, .fc = fc)!;
             }
         },
         .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
@@ -832,7 +1027,15 @@ fn effect_step(
             if meta.ty.core != TermId.ty_memory_effect {
                 let synth_opt = is_synthetic_optional(body, value, bindings.as_slice());
                 var paths = Vec<Place>.new();
-                views(pool, body, value, paths.ref, depth + 1u32, .bindings = bindings.as_slice())!;
+                views(
+                    pool,
+                    body,
+                    value,
+                    paths.ref,
+                    depth + 1u32,
+                    .bindings = bindings.as_slice(),
+                    .fc = fc,
+                )!;
                 var i = bindings.len();
                 while i > 0usize {
                     i -= 1usize;
@@ -864,6 +1067,7 @@ fn effect_step(
                 .bindings = bindings.as_slice(),
                 .choices = choices,
                 .effect_bindings = scope.as_slice(),
+                .fc = fc,
             )!;
             for i in 0usize..scope.len() {
                 if scope.get_ref(i).unwrap().local.* == local {
@@ -887,6 +1091,7 @@ fn collect(
     .bindings: Slice<Binding> = Slice<Binding>.empty(),
     .choices: ?Slice<Place> = null,
     .effect_bindings: Slice<EffectBinding> = Slice<EffectBinding>.empty(),
+    .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let v = BodyExprView<.body = body> { id: id }
@@ -903,6 +1108,7 @@ fn collect(
                     .bindings = bindings,
                     .choices = choices,
                     .effect_bindings = effect_bindings,
+                    .fc = fc,
                 )!;
                 return;
             }
@@ -923,6 +1129,7 @@ fn collect(
                     depth + 1u32,
                     view_scope.ref,
                     choices,
+                    .fc = fc,
                 )!;
             }
             collect(
@@ -935,6 +1142,7 @@ fn collect(
                 .bindings = view_scope.as_slice(),
                 .choices = choices,
                 .effect_bindings = scope.as_slice(),
+                .fc = fc,
             )!;
         },
         .local_read(local) if not requirement => {
@@ -951,7 +1159,7 @@ fn collect(
             let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while not p.is_exhaustive or not body.validate_plan(p);
             var base = Vec<Place>.new();
-            views(pool, body, scrutinee, base.ref, depth + 1u32, .bindings = bindings)!;
+            views(pool, body, scrutinee, base.ref, depth + 1u32, .bindings = bindings, .fc = fc)!;
             var scope = Vec<Binding>.new();
             scope.extend_from_slice(bindings);
             projected(
@@ -984,18 +1192,19 @@ fn collect(
                         restrict,
                         .bindings = scope.as_slice(),
                         .choices = choices,
+                        .fc = fc,
                     )!;
                 restrict = choices.is_some();
             }
         },
         .spec_op(.capability { value, required }) if requirement => {
-            let path = formal_path(pool, body, value, bindings)!;
+            let path = formal_path(pool, body, value, bindings, .fc = fc)!;
             let tag = required.code().ok_or(VerifyErr.CfgMalformed)!;
             let payload = Place { root: .external, ordinal: tag }
             out.push(Fact { action: .capability, place: path, target: payload });
         },
         .spec_op(.unary { kind: 6u8, operand }) if not requirement => {
-            let path = formal_path(pool, body, operand, bindings)!;
+            let path = formal_path(pool, body, operand, bindings, .fc = fc)!;
             return error VerifyErr.CfgMalformed while path.root != .param
                 or path.indirect != 0u32
                 or path.carried;
@@ -1004,13 +1213,13 @@ fn collect(
         .spec_op(.unary { kind: 4u8, operand }) if not requirement => {
             let site = (calls.Call.read(body, operand)!).ok_or(VerifyErr.CfgMalformed)!;
             let callback = site.function.ok_or(VerifyErr.CfgMalformed)!;
-            let function = formal_path(pool, body, callback, bindings)!;
+            let function = formal_path(pool, body, callback, bindings, .fc = fc)!;
             return error VerifyErr.CfgMalformed while function.root != .param;
             return error VerifyErr.MemoryBudgetExceeded(id) while site.count() + out.len() >= 65536usize;
             let arity = Place { root: .external, ordinal: site.count().as(u32) }
             out.push(Fact { action: .call_outcomes, place: function, target: arity });
             for i in 0usize..site.count() {
-                let path = formal_path(pool, body, site.argument(body, i)!, bindings)!;
+                let path = formal_path(pool, body, site.argument(body, i)!, bindings, .fc = fc)!;
                 out.push(Fact { action: .call_argument, place: function, target: path });
             }
         },
@@ -1025,6 +1234,7 @@ fn collect(
                 .bindings = bindings,
                 .choices = choices,
                 .effect_bindings = effect_bindings,
+                .fc = fc,
             )!;
         },
         .call_witness(w) if not requirement => {
@@ -1036,7 +1246,7 @@ fn collect(
             var place = Place { root: .global, ordinal: record.trait_decl.raw_u32() }
             if site.count() > 0usize {
                 let first = site.argument(body, 0usize)!;
-                place = formal_path(pool, body, first, bindings)!;
+                place = formal_path(pool, body, first, bindings, .fc = fc)!;
             }
             out
                 .push(
@@ -1048,7 +1258,7 @@ fn collect(
                 );
         },
         .control_flow(.branch { ... })
-            if not requirement => outcome_cases.collect(pool, body, id, out, depth)!,
+            if not requirement => outcome_cases.collect(pool, body, id, out, depth, .fc = fc)!,
         .spec_op(.atomic_effect { kind, view, target }) if not requirement => {
             action(
                 pool,
@@ -1059,23 +1269,25 @@ fn collect(
                 target,
                 out,
                 .bindings = bindings,
+                .fc = fc,
             )!;
         },
 
         .arithmetic(.binary { op, left, right }) if op == RawOp.and_op and requirement => {
-            collect(pool, body, left, out, depth + 1u32, true)!;
-            collect(pool, body, right, out, depth + 1u32, true)!;
+            collect(pool, body, left, out, depth + 1u32, true, .fc = fc)!;
+            collect(pool, body, right, out, depth + 1u32, true, .fc = fc)!;
         },
 
         .spec_op(
             .condition_check { role: _, condition },
-        ) => collect(pool, body, condition, out, depth + 1u32, requirement, .bindings = bindings)!,
+        ) =>
+            collect(pool, body, condition, out, depth + 1u32, requirement, .bindings = bindings, .fc = fc)!,
         .spec_op(.binary { op, left, right })
             if op == RawOp.mem_sub_view
-                and requirement => action(pool, body, id, .sub_view, left, right, out)!,
+                and requirement => action(pool, body, id, .sub_view, left, right, out, .fc = fc)!,
         .spec_op(.binary { op, left, right })
             if op == RawOp.mem_separated
-                and requirement => action(pool, body, id, .separated, left, right, out)!,
+                and requirement => action(pool, body, id, .separated, left, right, out, .fc = fc)!,
         .spec_op(.binary { op, left, right }) if op == RawOp.mem_effect_join => {
             collect(
                 pool,
@@ -1087,6 +1299,7 @@ fn collect(
                 .bindings = bindings,
                 .choices = choices,
                 .effect_bindings = effect_bindings,
+                .fc = fc,
             )!;
             collect(
                 pool,
@@ -1098,6 +1311,7 @@ fn collect(
                 .bindings = bindings,
                 .choices = choices,
                 .effect_bindings = effect_bindings,
+                .fc = fc,
             )!;
         },
 
@@ -1106,16 +1320,16 @@ fn collect(
     }
 }
 
-fn declared(body: *BodyIr, .pool: ?*SemanticPool = null) -> !VerifyErr Vec<Fact> {
+fn declared(body: *BodyIr, .pool: ?*SemanticPool = null, .fc: ?*Fcu = null) -> !VerifyErr Vec<Fact> {
     var facts = Vec<Fact>.new();
     let requires_range = body.contracts.requires_exprs.*;
     for i in 0usize..requires_range.len_usize() {
-        collect(pool, body, extra_expr(body, requires_range, i)!, facts.ref, 0u32, true)!;
+        collect(pool, body, extra_expr(body, requires_range, i)!, facts.ref, 0u32, true, .fc = fc)!;
     }
     let bounds = body.contracts.outcomes_exprs.*;
     let start = facts.len();
     for i in 0usize..bounds.len_usize() {
-        collect(pool, body, extra_expr(body, bounds, i)!, facts.ref, 0u32, false)!;
+        collect(pool, body, extra_expr(body, bounds, i)!, facts.ref, 0u32, false, .fc = fc)!;
     }
     if not bounds.is_empty() and facts.len() == start {
         facts.push(Fact { action: .empty, place: Place.EXTERNAL });
@@ -1126,27 +1340,35 @@ fn declared(body: *BodyIr, .pool: ?*SemanticPool = null) -> !VerifyErr Vec<Fact>
 -- Report only at the declaration barrier. Speculative verifications
 -- use the fallible decoder directly and do not publish diagnostics.
 pub fn checked_public_contract(body: *BodyIr) -> #emit_diag !VerifyErr Vec<u32> where quote fc: *Fcu {
-    public_contract(body, .pool = fc.pool)! {
+    public_contract(body, .pool = fc.pool, .fc = fc)! {
         err => return error verify_diagnostics.diagnostic(fc, body, err, null)#,
     }
 }
 
-pub fn public_contract(body: *BodyIr, .pool: ?*SemanticPool = null) -> !VerifyErr Vec<u32> {
-    let (words, _) = contract_data(body, pool)!;
+pub fn public_contract(
+    body: *BodyIr,
+    .pool: ?*SemanticPool = null,
+    .fc: ?*Fcu = null,
+) -> !VerifyErr Vec<u32> {
+    let (words, _) = contract_data(body, pool, .fc = fc)!;
     words
 }
 
 pub fn checked_contract_data(
     body: *BodyIr,
 ) -> #emit_diag !VerifyErr Tuple<Vec<u32>, Vec<u32>> where quote fc: *Fcu {
-    contract_data(body, fc.pool)! {
+    contract_data(body, fc.pool, .fc = fc)! {
         err => return error verify_diagnostics.diagnostic(fc, body, err, null)#,
     }
 }
 
-fn contract_data(body: *BodyIr, pool: ?*SemanticPool) -> !VerifyErr Tuple<Vec<u32>, Vec<u32>> {
+fn contract_data(
+    body: *BodyIr,
+    pool: ?*SemanticPool,
+    .fc: ?*Fcu = null,
+) -> !VerifyErr Tuple<Vec<u32>, Vec<u32>> {
     var views = Vec<u32>.new();
-    var facts = declared(body, .pool = pool)!;
+    var facts = declared(body, .pool = pool, .fc = fc)!;
     let evidence = callbacks.declared(body)!;
     for i in 0usize..evidence.parameters.len() {
         let required = evidence.parameters.get(i).unwrap();

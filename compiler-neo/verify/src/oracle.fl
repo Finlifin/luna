@@ -444,6 +444,19 @@ impl Draft {
                         and fact.place.depth > path.depth
                 {
                     kill_target = true;
+                    if not write_owner {
+                        for j in 0usize..self.facts.len() {
+                            let w = self.facts.get(j).unwrap();
+                            continue while w.action != .write;
+                            if
+                                path.covers(w.place)
+                                    and (w.place.covers(fact.place) or fact.place.reached_through(w.place))
+                            {
+                                write_owner = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -600,6 +613,41 @@ impl Oracle {
                                     if not transported.is_empty() {
                                         d.transports_elements = true;
                                     }
+                                }
+                            }
+
+                            -- A verified private helper that mutates and replaces
+                            -- a formal's storage before returning a view into that
+                            -- formal renews the returned view against its own kill.
+                            var private_returns = Vec<Place>.new();
+                            for i in 0usize..d.facts.len() {
+                                let fact = d.facts.get(i).unwrap();
+                                continue while fact.action != .returned;
+                                private_returns.push(fact.place);
+                            }
+                            if not private_returns.is_empty() {
+                                let first = private_returns.get(0usize).unwrap();
+                                var all_replaced = true;
+                                for i in 0usize..private_returns.len() {
+                                    let ret = private_returns.get(i).unwrap();
+                                    if
+                                        ret.root != .param
+                                            or ret.ordinal != first.ordinal
+                                            or not d.replaces(ret)
+                                    {
+                                        all_replaced = false;
+                                        break;
+                                    }
+                                    for j in 0usize..i {
+                                        if ret.overlaps(private_returns.get(j).unwrap()) {
+                                            all_replaced = false;
+                                            break;
+                                        }
+                                    }
+                                    break while not all_replaced;
+                                }
+                                if all_replaced {
+                                    d.renewed_results.extend_from_slice(private_returns.as_slice());
                                 }
                             }
                         }

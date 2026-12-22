@@ -2121,7 +2121,7 @@ fn analyze(
     .copy_locals: Slice<bool> = Slice<bool>.empty(),
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
 ) -> !VerifyErr MemoryEffects {
-    let bounds = declared(body, .pool = fc.pool)!;
+    let bounds = declared(body, .pool = fc.pool, .fc = fc)!;
     let id = body.owner.*;
     let requirement = conformance.requirement(fc, id)!;
     sig.missing.clear();

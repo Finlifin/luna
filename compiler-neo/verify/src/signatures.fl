@@ -316,17 +316,29 @@ fn make_row(pool: *SemanticPool, tag: RawTermTag, items: *Vec<u32>) -> TermId {
     pool.intern(tag, 0u32, items.as_slice())
 }
 
--- A checked AsCell on a record value can project the first field
--- through the receiver's final load. Match only that one exchange:
--- p.*.field is p.field.*, never the address p.field or a sibling of p.
+-- A checked AsCell on a record value can project a field through
+-- the receiver's final load. Match that exact exchange in both
+-- directions: `p.*` covers `p.field.*`, and `p.field.*` covers
+-- `p.*.field`, never the bare address `p.field` or a sibling field.
 fn direct_projection(bound: Place, actual: Place) -> !VerifyErr bool {
     return true while bound.covers(actual);
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    if
+        bound.depth >= 2u32
+            and bound.indirect'bitvec[0..1].as(u32) == 1u32
+            and bound.indirect'bitvec[1..2].as(u32) == 0u32
+            and bound.field_from_end(0u32) == 0u32
+    {
+        let receiver = bound.prefix(bound.depth - 2u32, site)!;
+        let field = bound.field_from_end(1u32);
+        let swapped = receiver.pointee(site)!.project(field, site)!;
+        return true while swapped.covers(actual);
+    }
     return false while bound.depth == 0u32
         or actual.depth <= bound.depth
         or bound.indirect'bitvec[0..1].as(u32) == 0u32
         or bound.field_from_end(0u32) != 0u32;
 
-    let site = luna_body_ir.ExprId.new(0u32).unwrap();
     let receiver = bound.prefix(bound.depth - 1u32, site)!;
     let field = actual.field_from_end(actual.depth - bound.depth);
     let address = receiver.project(field, site)!;
