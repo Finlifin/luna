@@ -2271,6 +2271,43 @@ impl:intrinsics FlowLowerer {
         }
     }
 
+    -- Only positions inside the string require a load. End-of-string
+    -- is a boundary, and positions beyond it are invalid.
+    fn string_boundary(
+        *self,
+        rid: FlowRegionId,
+        data: FlowValId,
+        pos: FlowValId,
+        len: FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let word = self.ty_u64.*;
+        let flag = self.ty_bool.*;
+        let inside = self.emit_scalar_cmp(rid, .ult, flag, pos, len, span, inst);
+        let yes = self.alloc_child_region(rid, .gamma);
+        let no = self.alloc_child_region(rid, .gamma);
+        let ptr = self.emit_pure_packet(
+            yes,
+            .ptr_elem,
+            word,
+            [data, pos].as_slice(),
+            [1u32, 0u32].as_slice(),
+            span,
+            inst,
+        );
+        let byte = self.emit_mem_load(yes, ptr, 0i32, self.ty_u8.*, false, span, inst);
+        let mask = self.emit_const_int(yes, word, 192u64, span);
+        let prefix = self.emit_int_binop(yes, .bit_and, .wrapping, word, byte, mask, span, inst);
+        let continuation = self.emit_const_int(yes, word, 128u64, span);
+        let valid = self.emit_scalar_cmp(yes, .ne, flag, prefix, continuation, span, inst);
+        let at_end = self.emit_scalar_cmp(no, .eq, flag, pos, len, span, inst);
+        self.set_region_results(yes, [valid].as_slice())!;
+        self.set_region_results(no, [at_end].as_slice())!;
+        let branch = self.emit_gamma_branch(rid, inside, yes, no, false, span, inst, .result_ty = flag)!;
+        FlowValId.out_at(branch.raw_u32()).unwrap()
+    }
+
     fn try_lower_intrinsic_str_or_mem(
         *self,
         rid: FlowRegionId,
@@ -2289,65 +2326,51 @@ impl:intrinsics FlowLowerer {
             .str_byte_length
                 if args.len()
                     >= 1usize => self.emit_mem_load(rid, args[0usize].*, 8i32, ty, false, span, inst),
-            .str_byte if args.len() >= 2usize => {
-                -- The tag is not part of the byte buffer. Guard the load
-                -- itself so even an empty string never dereferences data.
+            .str_byte or .str_slice => {
+                return error DriverErr.CompilationFailed while args.len() < 2usize
+                    or (op == .str_slice and args.len() < 3usize);
                 let word = self.ty_u64.*;
+                let flag = self.ty_bool.*;
+                let data = self.emit_mem_load(rid, args[0usize].*, 0i32, word, false, span, inst);
                 let len = self.emit_mem_load(rid, args[0usize].*, 8i32, word, false, span, inst);
-                let index = args[1usize].*;
-                let ok = self.emit_scalar_cmp(rid, .ult, self.ty_bool.*, index, len, span, inst);
+                let start = args[1usize].*;
+                let ok = if op == .str_byte {
+                    self.emit_scalar_cmp(rid, .ult, flag, start, len, span, inst)
+                } else {
+                    let end = args[2usize].*;
+                    let ordered = self.emit_scalar_cmp(rid, .ule, flag, start, end, span, inst);
+                    let lo = self.string_boundary(rid, data, start, len, span, inst)!;
+                    let hi = self.string_boundary(rid, data, end, len, span, inst)!;
+                    let both = self.emit_int_binop(rid, .bit_and, .wrapping, flag, lo, hi, span, inst);
+                    self.emit_int_binop(rid, .bit_and, .wrapping, flag, ordered, both, span, inst)
+                }
                 let yes = self.alloc_child_region(rid, .gamma);
                 let no = self.alloc_child_region(rid, .gamma);
-                let data = self.emit_mem_load(yes, args[0usize].*, 0i32, word, false, span, inst);
                 let ptr = self.emit_pure_packet(
                     yes,
                     .ptr_elem,
                     word,
-                    [data, index].as_slice(),
+                    [data, start].as_slice(),
                     [1u32, 0u32].as_slice(),
                     span,
                     inst,
                 );
-                let byte = self.emit_mem_load(yes, ptr, 0i32, self.ty_u8.*, false, span, inst);
-                let present = self.lower_optional_present_val(yes, byte, ty, span, inst)!;
+                let payload = if op == .str_byte {
+                    self.emit_mem_load(yes, ptr, 0i32, self.ty_u8.*, false, span, inst)
+                } else {
+                    let end = args[2usize].*;
+                    let size = self.emit_int_binop(yes, .int_sub, .wrapping, word, end, start, span, inst);
+                    let slot = self.alloc_root_stack_slot(16u32, span);
+                    self.emit_mem_store(yes, slot, ptr, word, 0i32, false, span, inst);
+                    self.emit_mem_store(yes, slot, size, word, 8i32, false, span, inst);
+                    slot
+                }
+                let present = self.lower_optional_present_val(yes, payload, ty, span, inst)!;
                 let absent = self.lower_optional_absent(no, ty, span, inst)!;
                 self.set_region_results(yes, [present].as_slice())!;
                 self.set_region_results(no, [absent].as_slice())!;
                 let branch = self.emit_gamma_branch(rid, ok, yes, no, false, span, inst, .result_ty = ty)!;
                 FlowValId.out_at(branch.raw_u32()).unwrap()
-            },
-            .str_slice if args.len() >= 3usize => {
-                let data_ptr =
-                    self.emit_mem_load(rid, args[0usize].*, 0i32, self.ty_u64.*, false, span, inst);
-                let start_v = args[1usize].*;
-                let end_v = args[2usize].*;
-                let sliced_ptr =
-                    self
-                        .emit_pure_packet(
-                            rid,
-                            .ptr_elem,
-                            self.ty_u64.*,
-                            [data_ptr, start_v].as_slice(),
-                            [1u32, 0u32].as_slice(),
-                            span,
-                            inst,
-                        );
-                let sliced_len =
-                    self
-                        .emit_int_binop(
-                            rid,
-                            FlowIntBinOp.int_sub,
-                            .wrapping,
-                            self.ty_u64.*,
-                            end_v,
-                            start_v,
-                            span,
-                            inst,
-                        );
-                let slot = self.alloc_root_stack_slot(16u32, span);
-                self.emit_mem_store(rid, slot, sliced_ptr, self.ty_u64.*, 0i32, false, span, inst);
-                self.emit_mem_store(rid, slot, sliced_len, self.ty_u64.*, 8i32, false, span, inst);
-                slot
             },
             .mem_borrow_str if args.len() >= 3usize => {
                 let slot = self.alloc_root_stack_slot(16u32, span);

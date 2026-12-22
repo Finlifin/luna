@@ -999,6 +999,22 @@ test native_two_word_integer_arithmetic {
     assert_native_tpde_and_max_opt_exit("two-word", source, 42i32);
 }
 
+test native_string_slice_optional_bounds {
+    let source =
+        "fn check(text: str) -> i32 { "
+        "let part = builtin.compiler.str_slice(text, 1u64, 3u64).unwrap(); "
+        "return 1i32 while builtin.compiler.str_byte_length(part) != 2u64; "
+        "return 2i32 while builtin.compiler.str_byte(part, 0u64).unwrap() != 195u8; "
+        "return 3i32 while builtin.compiler.str_slice(text, 2u64, 3u64).is_some(); "
+        "return 4i32 while builtin.compiler.str_slice(text, 0u64, 2u64).is_some(); "
+        "return 5i32 while builtin.compiler.str_slice(text, 3u64, 1u64).is_some(); "
+        "return 6i32 while builtin.compiler.str_slice(text, 0u64, u64.MAX).is_some(); "
+        "let tail = builtin.compiler.str_slice(text, 3u64, 3u64).unwrap(); "
+        "return 7i32 while builtin.compiler.str_byte_length(tail) != 0u64; 42i32 } "
+        "pub fn main() -> i32 { check(\"aé\") }";
+    assert_native_tpde_and_max_opt_exit("string-slice", source, 42i32, .sysroot = "library");
+}
+
 test native_two_word_sysroot {
     let source =
         "fn check(n: u64, text: str) -> i32 { "
