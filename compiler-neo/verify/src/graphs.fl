@@ -48,14 +48,18 @@ fn immutable_scalar_or_array(fc: *luna_fcu.Fcu, raw_ty: luna_pool.TermId, depth:
 -- inherit constness, never storage behind a pointer read from them.
 fn immutable_storage(fc: ?*luna_fcu.Fcu, p: Place, .allow_array: bool = false) -> bool {
     return true while p.root == .constant;
-    return false while p.root != .global or p.indirect != 0u32;
+    return false while p.root != .global
+        or (p.indirect != 0u32 and not (allow_array and p.depth == 1u32 and p.indirect == 1u32));
     let unit? = fc else { return false; }
     let decl? = luna_base.DeclId.new(p.ordinal) else { return false; }
     if unit.decls.source(decl) is source? do {
-        return true while source.owner.item_tag == .const_def;
-        return false while source.owner.item_tag != .static_def
-            or source.owner.modifiers.is_mutable
-            or source.owner.body.is_none();
+        if source.owner.item_tag == .const_def {
+            return true while p.indirect == 0u32;
+        } else {
+            return false while source.owner.item_tag != .static_def
+                or source.owner.modifiers.is_mutable
+                or source.owner.body.is_none();
+        }
     } else {
         let meta = unit.metadata(decl)! {
             _ => return false,
@@ -64,7 +68,8 @@ fn immutable_storage(fc: ?*luna_fcu.Fcu, p: Place, .allow_array: bool = false) -
             let val = unit.const_value(decl)! {
                 _ => return false,
             }
-            return val.is_some();
+            return false while val.is_none();
+            return true while p.indirect == 0u32;
         }
         return false while meta.is_mutable_static or meta.is_uninit_static;
     }

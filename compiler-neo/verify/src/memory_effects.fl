@@ -1847,7 +1847,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
 
             let local = body.locals_slice()[slot.index()].*;
             if not local.is_comptime and carries_view(fc, local.ty, 0u32, .ptc = ctx.ptc.*) {
-                start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) });
+                start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) }, .structural = true);
             }
         }
 
@@ -1857,7 +1857,12 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
 
             let local = body.locals_slice()[slot.index()].*;
             if not local.is_comptime and carries_view(fc, local.ty, 0u32, .ptc = ctx.ptc.*) {
-                start.depend(.local(slot), Place { root: .env_param, ordinal: i.as(u32) });
+                start
+                    .depend(
+                        .local(slot),
+                        Place { root: .env_param, ordinal: i.as(u32) },
+                        .structural = true,
+                    );
             }
         }
 
