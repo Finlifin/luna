@@ -634,3 +634,51 @@ test structural_marker_derivation_expands_send_sync_and_rejects_spoofed_or_expli
     std.panic.assert_eq(ne_problems.len(), 1usize);
     std.panic.assert_eq(ne_problems[0usize].code.number.*, 2902u16);
 }
+
+test attributed_struct_fields_and_enum_variants_check_and_derive_cleanly {
+    let path = std.fmt.format("/tmp/luna-member-attrs-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    var drv = engine.DriverEngine.new(requests.SessionOptions.default_options());
+
+    let src =
+        "mod ser_attrs { "
+        "    pub pure comptime fn rename(wire: str) -> Object { { wire: wire } } "
+        "    pub const skip = { skip: true } "
+        "    pub const skip_if_null = { skip_if_null: true } "
+        "} "
+        "trait Codec where fmt: Symbol { fn tag(*self) -> usize; } "
+        "derive fn codec_cfg(.indent: usize = 2usize) for Codec<.yaml> { "
+        "    fn tag(*self) -> usize { indent } "
+        "} "
+        "struct ServiceConfig where T { "
+        "    ^ser_attrs.rename(\"service_name\") "
+        "    name: T, "
+        "    ^ser_attrs.skip "
+        "    secret: u32 = 9u32, "
+        "    ^ser_attrs.skip_if_null "
+        "    note: ?u64, "
+        "} "
+        "derive Codec<.yaml>.use(codec_cfg(.indent = 4usize)) for ServiceConfig<T> where T; "
+        "enum Command { "
+        "    ^ser_attrs.rename(\"ping_cmd\") "
+        "    ping, "
+        "    ^ser_attrs.rename(\"set_cmd\") "
+        "    set_id(u64), "
+        "    ^ser_attrs.rename(\"rename_cmd\") "
+        "    rename { ^ser_attrs.rename(\"target_key\") target: u32, force: bool }, "
+        "} "
+        "derive Codec<.yaml>.use(codec_cfg()) for Command; "
+        "union RawBits { ^ser_attrs.skip as_u64: u64, as_u32: u32 } "
+        "fn helper(^ser_attrs.skip .step: usize = 3usize) -> usize { step } "
+        "fn run(c: *ServiceConfig<u32>, cmd: *Command, cmd2: Command) -> usize { "
+        "    let def = ServiceConfig<u32> { name: 1u32, note: null }; "
+        "    let v: usize = cmd2 match { "
+        "        .ping => 1usize, "
+        "        .set_id(x) => x.as(usize), "
+        "        .rename { target, force } => if force { target.as(usize) } else { 0usize }, "
+        "    }; "
+        "    c.as(Codec<.yaml>).tag() + cmd.as(Codec<.yaml>).tag() + helper() + def.secret.as(usize) + v "
+        "}";
+    drv.set_overlay(req.path, src).unwrap();
+    std.panic.assert_eq(drv.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+}

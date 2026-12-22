@@ -375,6 +375,13 @@ where
     spellings: Vec<Tuple<ModuleId, SymId>, .A = A, .allocator = allocator>,
     unresolved: Vec<Tuple<HirNodeId, ModuleId>, .A = A, .allocator = allocator>,
 
+    -- Cold attribute lists attached to non-owner member clauses (`.field`,
+    -- `.union_variant`, `.enum_variant`, `.parameter`, `.clause_parameter`)
+    -- stored in strictly increasing `HirNodeId` order so `node.children` keeps
+    -- canonical positional slots while preserving member attributes for
+    -- reflection, hashing, cloning, and S-expression dumps.
+    member_attrs: Vec<Tuple<HirNodeId, ExtraSlice>, .A = A, .allocator = allocator>,
+
     -- Postorder nodes for one top-level item occupy a contiguous interval.
     origins: Vec<Tuple<usize, u32>, .A = A, .allocator = allocator>,
     nodes: SoaVec<Link, .A = A, .allocator = allocator>,
@@ -411,6 +418,7 @@ where
             line_starts: Vec<u32, .A = A, .allocator = alloc>.new(),
             spellings: Vec<Tuple<ModuleId, SymId>, .A = A, .allocator = alloc>.new(),
             unresolved: Vec<Tuple<HirNodeId, ModuleId>, .A = A, .allocator = alloc>.new(),
+            member_attrs: Vec<Tuple<HirNodeId, ExtraSlice>, .A = A, .allocator = alloc>.new(),
             origins: Vec<Tuple<usize, u32>, .A = A, .allocator = alloc>.new(),
             nodes: SoaVec<Link, .A = A, .allocator = alloc>.new(),
             views: Vec<HirTakeView, .A = A, .allocator = alloc>.new(),
@@ -484,6 +492,21 @@ where
         }
         let (start, length) = rel.to_file_range(origin)?;
         DiagSpan.new(self.file.*, start, length)
+    }
+
+    pub fn member_attrs_of(*self, id: HirNodeId) -> ExtraSlice {
+        var lo = 0usize;
+        var hi = self.member_attrs.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let (node, range) = self.member_attrs[mid].*;
+            when {
+                node == id => return range,
+                node.raw_u32() < id.raw_u32() => lo = mid + 1usize,
+                else => hi = mid,
+            }
+        }
+        ExtraSlice.EMPTY
     }
 
     pub fn allows_mount(*self, owner: HirOwnerRecord, defining: ModuleId) -> bool {

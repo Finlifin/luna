@@ -176,6 +176,14 @@ impl Expansion {
             return self.member(original, key, parent, body, children.as_slice());
         }
 
+        var cloned_attrs = Vec<HirNodeId>.new();
+        let src_attrs = src.member_attrs_of(id);
+        for i in 0usize..src_attrs.len_usize() {
+            let attr_child = src.edge(src_attrs, i).unwrap();
+            cloned_attrs
+                .push(self.copy_node(src, attr_child, key, depth + 1u32, .remap_params = remap_params)!);
+        }
+
         let range = self.edges(children.as_slice());
         node.children = range;
         node.span = self.span.*;
@@ -234,7 +242,12 @@ impl Expansion {
             .clause(_) => {},
             _ => return error DeriveErr.InvalidTemplate,
         }
-        self.add(node)
+        let new_id = self.add(node)!;
+        if not cloned_attrs.is_empty() {
+            let attr_range = self.edges(cloned_attrs.as_slice());
+            self.out.member_attrs.push((new_id, attr_range));
+        }
+        new_id
     }
 }
 

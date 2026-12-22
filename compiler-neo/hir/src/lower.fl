@@ -321,8 +321,15 @@ where
         if frame.tag == AstTag.expr_paren or frame.tag == AstTag.pat_paren {
             return while self.pending.len() == frame.start + 1usize;
         }
-        let children = self.edges(frame.start)!;
         let id? = HirNodeId.new(self.hir.*.nodes.len()) else { return error AllocErr.OutOfMemory; }
+        let children = if self.separates_member_attrs(frame.tag) and self.has_pending_attr(frame.start) {
+            let attr_edges = self.filtered_edges(frame.start, true)!;
+            let semantic = self.filtered_edges(frame.start, false)!;
+            self.hir.*.member_attrs.try_push((id, attr_edges))!;
+            semantic
+        } else {
+            self.edges(frame.start)!
+        }
         let node = self.materialize(frame, children, id)!;
         self.hir.*.push_link(node)!;
         self.pending.truncate(frame.start);
@@ -368,6 +375,37 @@ where
         if frame.tag matches .expr_let or .expr_var or .expr_const_stmt or .expr_attributed {
             self.bind_statement(id)!;
         }
+    }
+
+    fn separates_member_attrs(*self, tag: AstTag) -> bool {
+        tag
+            matches .aux_field_def
+            or .aux_union_variant
+            or .aux_enum_variant
+            or .param_node
+            or .clause_param
+    }
+
+    fn has_pending_attr(*self, start: usize) -> bool {
+        for i in start..self.pending.len() {
+            let child = self.pending.get(i).unwrap();
+            return true while self.hir.*.element(child) matches .clause(.attribute)?;
+        }
+        false
+    }
+
+    fn filtered_edges(*self, start: usize, keep_attrs: bool) -> !AllocErr ExtraSlice {
+        let offset = self.hir.*.extra.len();
+        var count = 0usize;
+        for i in start..self.pending.len() {
+            let child = self.pending.get(i).unwrap();
+            let is_attr = self.hir.*.element(child) matches .clause(.attribute)?;
+            continue while is_attr != keep_attrs;
+            return error AllocErr.OutOfMemory while count >= u32.MAX.as(usize) - offset;
+            self.hir.*.extra.try_push(child.raw_u32())!;
+            count += 1usize;
+        }
+        ExtraSlice.new(offset.as(u32), count.as(u32)).unwrap()
     }
 
     fn edges(*self, start: usize) -> !AllocErr ExtraSlice {
