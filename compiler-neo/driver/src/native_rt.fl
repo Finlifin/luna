@@ -1167,6 +1167,22 @@ where
     requires separated(products, rt_idx),
     requires separated(pulled, rt_idx),
 {
+    let int128_sym = intern_rt_sym(fc, "flurry_int128")!;
+    if rt_idx.needs(int128_sym) {
+        let bytes = flurry_rt.flurry_int128_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            int128_sym,
+            "flurry_int128",
+            0x7FFF_FFE0u32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_int128"),
+            bytes.as_slice(),
+        )!;
+    }
     let f32_sin_sym = intern_rt_sym(fc, "flurry_f32_sin")!;
     if rt_idx.needs(f32_sin_sym) {
         let bytes = flurry_f32_sin_x86_64_bytes();

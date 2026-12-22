@@ -47,6 +47,7 @@ use native_lower;
 use native_lower_aggregates;
 use native_lower_calls;
 use native_lower_exprs;
+use native_lower_wide;
 use native_lower_intrinsics;
 use native_lower_loops;
 use native_lower_state;

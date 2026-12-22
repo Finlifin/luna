@@ -970,6 +970,7 @@ struct FlowLowerer {
     impl use native_lower_calls.calls;
     impl use native_lower_aggregates.aggregates;
     impl use native_lower_exprs.exprs;
+    impl use native_lower_wide.wide;
 
     fc: *Fcu,
     unit: *IirUnit,

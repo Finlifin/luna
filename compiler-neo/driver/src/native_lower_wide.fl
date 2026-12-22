@@ -1,0 +1,116 @@
+{-
+    The native ABI passes multiword temporaries by address in FlowIR.
+    Use the same representation at literals, casts and arithmetic sites.
+    Calls return a pair of registers that the backend spills into a slot.
+-}
+use luna_base.ItemRelSpan;
+use luna_flow_ir.{FlowCmpKind, FlowIntBinOp, FlowRegionId, FlowValId}
+use luna_iir.IirInstId;
+use luna_pool.{TermId, TypeId}
+use native_lower.{FlowLowerer, intern_driver_sym}
+use requests.DriverErr;
+use std.prelude.*;
+
+fn wide_integer(t: TermId) -> bool = t == TermId.ty_u128 or t == TermId.ty_i128;
+
+impl:wide FlowLowerer {
+    fn wide_pair(
+        *self,
+        rid: FlowRegionId,
+        low: FlowValId,
+        high: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let slot = self.alloc_root_stack_slot(16u32, span);
+        self.emit_mem_store(rid, slot, low, self.ty_u64.*, 0i32, false, span, origin);
+        self.emit_mem_store(rid, slot, high, self.ty_u64.*, 8i32, false, span, origin);
+        slot
+    }
+
+    fn wide_literal(
+        *self,
+        rid: FlowRegionId,
+        low: u64,
+        high: u64,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let lo = self.emit_const_int(rid, self.ty_u64.*, low, span);
+        let hi = self.emit_const_int(rid, self.ty_u64.*, high, span);
+        self.wide_pair(rid, lo, hi, span, origin)
+    }
+
+    fn widen_word(
+        *self,
+        rid: FlowRegionId,
+        low: FlowValId,
+        signed: bool,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        let word = self.ty_u64.*;
+        let high = if signed {
+            let shift = self.emit_const_int(rid, word, 63u64, span);
+            self.emit_int_binop(rid, .bit_sar, .wrapping, word, low, shift, span, inst)
+        } else {
+            self.emit_const_int(rid, word, 0u64, span)
+        }
+        self.wide_pair(rid, low, high, span, inst)
+    }
+
+    fn wide_binary(
+        *self,
+        rid: FlowRegionId,
+        op: FlowIntBinOp,
+        ty: TypeId,
+        lhs: FlowValId,
+        rhs: FlowValId,
+        checked: bool,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let code = op match {
+            .int_add => 0u64,
+            .int_sub => 1u64,
+            .int_mul => 2u64,
+            .int_udiv or .int_sdiv => 3u64,
+            .int_urem or .int_srem => 4u64,
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let mode = code + (ty.term() == TermId.ty_i128).select(8u64, 0u64) + checked.select(16u64, 0u64);
+        let flags = self.emit_const_int(rid, self.ty_u64.*, mode, span);
+        let sym = intern_driver_sym(self.fc.*, "flurry_int128")!;
+        self.emit_apply_direct(rid, sym, ty, [lhs, rhs, flags].as_slice(), span, inst)
+    }
+
+    fn wide_compare(
+        *self,
+        rid: FlowRegionId,
+        cc: FlowCmpKind,
+        lhs: FlowValId,
+        rhs: FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let word = self.ty_u64.*;
+        let flag = self.ty_bool.*;
+        let ah = self.emit_mem_load(rid, lhs, 8i32, word, false, span, inst);
+        let bh = self.emit_mem_load(rid, rhs, 8i32, word, false, span, inst);
+        let al = self.emit_mem_load(rid, lhs, 0i32, word, false, span, inst);
+        let bl = self.emit_mem_load(rid, rhs, 0i32, word, false, span, inst);
+        -- Only the high word carries a sign. For equal high words the
+        -- low halves always determine order as unsigned magnitudes.
+        let low_cc = cc match {
+            .slt => FlowCmpKind.ult,
+            .sgt => FlowCmpKind.ugt,
+            .sle => FlowCmpKind.ule,
+            .sge => FlowCmpKind.uge,
+            _ => cc,
+        }
+        let equal = self.emit_scalar_cmp(rid, .eq, flag, ah, bh, span, inst);
+        let lo = self.emit_scalar_cmp(rid, low_cc, flag, al, bl, span, inst);
+        let hi = self.emit_scalar_cmp(rid, cc, flag, ah, bh, span, inst);
+        self.emit_scalar_select(rid, equal, lo, hi, flag, span, inst)
+    }
+}

@@ -983,6 +983,40 @@ test wave8_stage_b_midend_sccp_tre_pre_avx2_unroll_e2e {
     assert_native_tpde_and_max_opt_exit("stage-b-midend", source, 42i32);
 }
 
+test native_two_word_integer_arithmetic {
+    let source =
+        "fn arithmetic(x: u64, y: u64) -> i32 { "
+        "let a = x'bitvec.as(u128); let b = y'bitvec.as(u128); "
+        "let product = a * b; "
+        "return 1i32 while product <= 18446744073709551615u128; "
+        "return 2i32 while product'bitvec[64..128].as(u64) != 1u64; "
+        "return 3i32 while product / b != a or (product + 1u128) % b != 1u128; "
+        "let neg = -product'bitvec.as(i128); "
+        "return 4i32 while neg >= 0i128 or neg / 2i128 != -18446744073709551615i128; "
+        "let diff = product - 18446744073709551615u128; "
+        "return 5i32 while diff != a; 42i32 } "
+        "pub fn main() -> i32 { arithmetic(18446744073709551615u64, 2u64) }";
+    assert_native_tpde_and_max_opt_exit("two-word", source, 42i32);
+}
+
+test native_two_word_sysroot {
+    let source =
+        "fn check(n: u64, text: str) -> i32 { "
+        "let layout = builtin.mem.Layout.new(5u64, 4u64).unwrap(); "
+        "return 1i32 while layout.repeat(n).unwrap().byte_size() != 48u64; "
+        "return 2i32 while layout.repeat(u64.MAX).is_some(); "
+        "return 7i32 while builtin.compiler.str_byte(text, 19u64).unwrap() != 54u8; "
+        "return 8i32 while builtin.compiler.str_byte(text, 20u64).is_some(); "
+        "return 9i32 while builtin.compiler.str_byte(text, u64.MAX).is_some(); "
+        "let big = builtin.text.parse_u128_radix(text, 10u32)! { _ => return 3i32 }; "
+        "return 4i32 while big != 18446744073709551616u128; "
+        "return 5i32 while builtin.compiler.try_u128_to_usize(big).is_some(); "
+        "let small = builtin.compiler.try_u128_to_usize(big - 1u128).unwrap(); "
+        "return 6i32 while small != usize.MAX; 42i32 } "
+        "pub fn main() -> i32 { check(6u64, \"18446744073709551616\") }";
+    assert_native_tpde_and_max_opt_exit("two-word-sysroot", source, 42i32, .sysroot = "library");
+}
+
 test frozen_builtin_callable_preserves_pointer_width_bits {
     let source =
         "fn check(x: isize, y: usize) -> i32 { "

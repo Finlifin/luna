@@ -58,6 +58,7 @@ use native_lower.{
     unsigned_narrow_mask,
     width_hint_for_term,
 }
+use native_lower_wide.wide_integer;
 use requests.DriverErr;
 use std.prelude.*;
 
@@ -296,6 +297,10 @@ impl:exprs FlowLowerer {
             .val_bool or .val_char => self.emit_inline(rid, .const_int, ty, data.as(u64), span, origin),
             .val_int => {
                 let raw = data'bitvec.as(i32).as(i64)'bitvec.as(u64);
+                if wide_integer(ty.term()) {
+                    let high = (data >= 0x8000_0000u32).select(u64.MAX, 0u64);
+                    return self.wide_literal(rid, raw, high, span, origin);
+                }
                 self.emit_inline(rid, .const_int, ty, canonicalize_const_int(ty.term(), raw), span, origin)
             },
             .val_int_big or .val_bitvec => {
@@ -305,7 +310,18 @@ impl:exprs FlowLowerer {
                 let lo = if n >= 1usize { p.extra_word(term, 1usize).unwrap_or(0u32) } else { 0u32 }
                 let hi = if n >= 2usize { p.extra_word(term, 2usize).unwrap_or(0u32) } else { 0u32 }
                 var raw = (hi'bitvec ++ lo'bitvec).as(u64);
-                if tag == RawTermTag.val_int_big and head >= 0x8000_0000u32 {
+                let negative = tag == RawTermTag.val_int_big and head >= 0x8000_0000u32;
+                if wide_integer(ty.term()) or (tag == RawTermTag.val_bitvec and head > 64u32 and head <= 128u32) {
+                    let w2 = p.extra_word(term, 3usize).unwrap_or(0u32);
+                    let w3 = p.extra_word(term, 4usize).unwrap_or(0u32);
+                    var high = (w3'bitvec ++ w2'bitvec).as(u64);
+                    if negative {
+                        high = 0u64.wrapping_sub(high).wrapping_sub((raw != 0u64).select(1u64, 0u64));
+                        raw = 0u64.wrapping_sub(raw);
+                    }
+                    return self.wide_literal(rid, raw, high, span, origin);
+                }
+                if negative {
                     raw = 0u64.wrapping_sub(raw);
                 }
                 self.emit_inline(rid, .const_int, ty, canonicalize_const_int(ty.term(), raw), span, origin)
@@ -528,6 +544,9 @@ impl:exprs FlowLowerer {
         let sub_op? = map_int_binary_subop(b.code, is_unsigned_int_term(ty.term())) else {
             return error DriverErr.CompilationFailed;
         }
+        if wide_integer(ty.term()) {
+            return self.wide_binary(rid, sub_op, ty, lhs, rhs, not b.check_elided, span, inst);
+        }
         let ovf = if b.check_elided { OverflowMode.elided_proven } else { OverflowMode.checked_trap }
         let res = self.emit_int_binop(rid, sub_op, ovf, ty, lhs, rhs, span, inst);
         self.emit_canonicalize_int(rid, res, ty, span, inst)
@@ -565,6 +584,9 @@ impl:exprs FlowLowerer {
         }
         let cc? = map_scalar_cmp_cc(b.code, is_unsigned_int_term(lhs_term)) else {
             return error DriverErr.CompilationFailed;
+        }
+        if wide_integer(lhs_term) {
+            return self.wide_compare(rid, cc, lhs, rhs, span, inst);
         }
         self.emit_scalar_cmp(rid, cc, ty, lhs, rhs, span, inst)
     }
@@ -667,6 +689,19 @@ impl:exprs FlowLowerer {
         -- reinterpretations, never numeric float/int conversions.
         let src_is_bv = self.fc.*.pool.tag_of(src_term) == RawTermTag.primitive_bitvec;
         let dst_is_bv = self.fc.*.pool.tag_of(dst_term) == RawTermTag.primitive_bitvec;
+        let src_size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, src_term);
+        if wide_integer(dst_term) and src_size <= 8u32 and float_bit_width(src_term).is_none() {
+            let signed = is_signed_int_term(src_term);
+            if signed {
+                cur = self.emit_canonicalize_int(rid, cur, self.unit.*.ty_of(cv.source).unwrap(), span, inst);
+            }
+            return self.widen_word(rid, cur, signed, span, inst);
+        }
+        if wide_integer(src_term) and (is_signed_int_term(dst_term) or is_unsigned_int_term(dst_term)) {
+            return cur while wide_integer(dst_term);
+            let word = self.emit_mem_load(rid, cur, 0i32, self.ty_u64.*, false, span, inst);
+            return self.emit_canonicalize_int(rid, word, ty, span, inst);
+        }
         if not src_is_bv and not dst_is_bv {
             let src_fb = float_bit_width(src_term);
             let dst_fb = float_bit_width(dst_term);
@@ -804,6 +839,33 @@ impl:exprs FlowLowerer {
         let rhs = self.lower_inst(rid, b.right)!;
         let rhs_term = self.unit.*.ty_of(b.right).map(|t| t.term()).unwrap_or(TermId.ty_bv8);
         let lo_width = bitvec_width_of_term(self.fc.*.pool, rhs_term).unwrap_or(b.code);
+        let width = bitvec_width_of_term(self.fc.*.pool, ty.term()).unwrap_or(0u32);
+        if width > 64u32 {
+            return error DriverErr.CompilationFailed while width > 128u32 or lo_width > width;
+            let lhs_term = self.unit.*.ty_of(b.left).unwrap().term();
+            let word = self.ty_u64.*;
+            -- Split at the destination word boundary. Only one word can
+            -- straddle the join, even when one input already spans a pair.
+            if lo_width >= 64u32 {
+                let low = self.emit_extract_bits(rid, rhs, rhs_term, 0u32, 64u32, word, span, inst);
+                let head = self.emit_extract_bits(rid, lhs, lhs_term, 0u32, width - lo_width, word, span, inst);
+                return self.wide_pair(rid, low, head, span, inst) while lo_width == 64u32;
+                let n = lo_width - 64u32;
+                let tail = self.emit_extract_bits(rid, rhs, rhs_term, 64u32, n, word, span, inst);
+                let shift = self.emit_const_int(rid, word, n.as(u64), span);
+                let top = self.emit_int_binop(rid, .bit_shl, .wrapping, word, head, shift, span, inst);
+                let high = self.emit_int_binop(rid, .bit_or, .wrapping, word, top, tail, span, inst);
+                return self.wide_pair(rid, low, high, span, inst);
+            }
+            let split = 64u32 - lo_width;
+            let high = self.emit_extract_bits(rid, lhs, lhs_term, split, width - 64u32, word, span, inst);
+            let head = self.emit_extract_bits(rid, lhs, lhs_term, 0u32, split, word, span, inst);
+            let tail = self.emit_extract_bits(rid, rhs, rhs_term, 0u32, lo_width, word, span, inst);
+            let shift = self.emit_const_int(rid, word, lo_width.as(u64), span);
+            let top = self.emit_int_binop(rid, .bit_shl, .wrapping, word, head, shift, span, inst);
+            let low = self.emit_int_binop(rid, .bit_or, .wrapping, word, top, tail, span, inst);
+            return self.wide_pair(rid, low, high, span, inst);
+        }
         let vin = [lhs, rhs];
         let aux = [lo_width];
         self.emit_pure_packet(rid, .bit_concat, ty, vin.as_slice(), aux.as_slice(), span, inst)
@@ -968,21 +1030,21 @@ impl:exprs FlowLowerer {
             .unit_op => self.emit_inline(rid, .const_unit, ty, 0u64, span, inst),
             .lit_bool(b) => self.emit_inline(rid, .const_int, ty, b.select(1u64, 0u64), span, inst),
             .lit_char(c) => self.emit_inline(rid, .const_int, ty, c.as(u64), span, inst),
-            .lit_i64(
-                v,
-            ) =>
-                self
-                    .emit_inline(
-                        rid,
-                        .const_int,
-                        ty,
-                        canonicalize_const_int(ty.term(), v'bitvec.as(u64)),
-                        span,
-                        inst,
-                    ),
-            .lit_u64(
-                v,
-            ) => self.emit_inline(rid, .const_int, ty, canonicalize_const_int(ty.term(), v), span, inst),
+            .lit_i64(v) => {
+                let raw = v'bitvec.as(u64);
+                if wide_integer(ty.term()) {
+                    self.wide_literal(rid, raw, (v < 0i64).select(u64.MAX, 0u64), span, inst)
+                } else {
+                    self.emit_inline(rid, .const_int, ty, canonicalize_const_int(ty.term(), raw), span, inst)
+                }
+            },
+            .lit_u64(v) => {
+                if wide_integer(ty.term()) {
+                    self.wide_literal(rid, v, 0u64, span, inst)
+                } else {
+                    self.emit_inline(rid, .const_int, ty, canonicalize_const_int(ty.term(), v), span, inst)
+                }
+            },
             .lit_f16(b)
             or .lit_bf16(b)
             or .lit_f32(b)
@@ -1018,6 +1080,11 @@ impl:exprs FlowLowerer {
             .intrinsic(call) => self.lower_intrinsic(rid, inst, call, ty, span)!,
             .dyn_call(dc) => self.lower_dyn_call(rid, dc, ty, span, inst)!,
             .dyn_cast(dc) => self.lower_dyn_cast(rid, dc, ty, span, inst)!,
+            .int_neg(src) if wide_integer(ty.term()) => {
+                let operand = self.lower_inst(rid, src)!;
+                let zero = self.wide_literal(rid, 0u64, 0u64, span, inst);
+                self.wide_binary(rid, .int_sub, ty, zero, operand, true, span, inst)!
+            },
             .int_neg(src) => {
                 let vin = [self.lower_inst(rid, src)!];
                 let neg =
