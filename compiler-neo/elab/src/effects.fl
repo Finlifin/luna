@@ -26,10 +26,95 @@ struct Operation {
 
 derive Copy, Clone for Operation;
 
+fn is_effect_decl(fc: *Fcu, input: UnitInput, d: DeclId) -> bool {
+    if input.for_decl(d) is scope? do {
+        if scope.owner(d) is owner? do {
+            return owner.item_tag == .effect_def;
+        }
+        return false;
+    }
+    let meta = fc.metadata(d)! {
+        _ => return false,
+    }
+    meta.operation_abi.is_some()
+}
+
+fn lookup_effect_decl(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
+    return null while name == SymId.empty;
+    for i in 0usize..input.range.len_usize() {
+        let o = input.hir.owners_slice()[i].*;
+        return input
+            .decl(i) while o.item_tag == .effect_def and o.name == name and o.lexical_parent.is_none();
+    }
+
+    var found: ?DeclId = null;
+    if input.files is files? do {
+        if input.ranges is ranges? do {
+            if files.len() == ranges.len() {
+                for fi in 0usize..files.len() {
+                    let file = files[fi];
+                    let range = ranges[fi].*;
+                    let owners = file.owners_slice();
+                    for oi in 0usize..owners.len() {
+                        let o = owners[oi].*;
+                        continue while o.item_tag != .effect_def
+                            or o.name != name
+                            or o.lexical_parent.is_some();
+                        let d = DeclId.new(range.start + oi.as(u32))?;
+                        let same_pkg = file.pkg.* == input.hir.pkg.*;
+                        return d while same_pkg and o.module == input.hir.module.*;
+                        continue while not same_pkg and o.visibility != .public;
+                        continue while same_pkg and o.visibility == .private_vis;
+                        return null while found.is_some() and found != d;
+                        found = d;
+                    }
+                }
+            }
+        }
+    }
+
+    let boundary = fc.decls.first_local().as(usize);
+    let input_base: ?u32 = if input.range.start.as(usize) < boundary {
+        if DeclId.new(input.range.start) is first_id? do {
+            if fc.upstream(first_id) is img? do { img.decl_base.* } else { null }
+        } else {
+            null
+        }
+    } else {
+        null
+    }
+    for i in 0usize..boundary {
+        let id = DeclId.new(i.as(u32))?;
+        continue while input.for_decl(id).is_some();
+        let meta = fc.metadata(id)! {
+            _ => continue,
+        }
+        continue while meta.name != name or meta.operation_abi.is_none();
+        let same_img = if input_base is base? do {
+            if fc.upstream(id) is img? do { img.decl_base.* == base } else { false }
+        } else {
+            false
+        }
+        return id while same_img and meta.module == input.hir.module.*.raw_u32();
+        continue while not meta.exported;
+        return null while found.is_some() and found != id;
+        found = id;
+    }
+    found
+}
+
 -- An operation group is a namespace. Resolve its member against the
 -- declaring owner, including when the group was imported under an alias.
-fn operation_ref(fc: *Fcu, input: UnitInput, head: HirNodeId) -> ?DeclId {
+fn operation_ref(fc: *Fcu, input: UnitInput, raw_head: HirNodeId) -> ?DeclId {
     let h = input.hir;
+    var head = raw_head;
+    if h.node(head) is raw_node? do {
+        if raw_node.element is .pattern(p) do {
+            if h.pat_tag(p) == .nf_pat and not raw_node.children.is_empty() {
+                head = h.child(head, 0usize)?;
+            }
+        }
+    }
     let node = h.node(head)?;
     let name = node.name?;
     if not node.children.is_empty() {
@@ -42,7 +127,10 @@ fn operation_ref(fc: *Fcu, input: UnitInput, head: HirNodeId) -> ?DeclId {
             }
         }
     }
-    sigs.reference(fc, input, head, name)
+    if sigs.reference(fc, input, head, name) is direct? do {
+        return direct while is_effect_decl(fc, input, direct);
+    }
+    lookup_effect_decl(fc, input, name)
 }
 
 fn operation_shape(fc: *Fcu, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u32, usize, ?usize> {
@@ -417,6 +505,95 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let (p, _) = self.arm_pattern(arm)!;
         let head = self.child(p, 0usize)!;
         operation_ref(fc, self.input.*, head).ok_or(ElabErr.UnknownName)
+    }
+
+    fn arm_type_arg(*self, id: HirNodeId, depth: u32) -> !ElabErr ?TermId {
+        return error ElabErr.BudgetExhausted while depth >= 64u32;
+        let node = self.node(id);
+        if node.element is .pattern(p) do {
+            let tag = self.input.hir.*.pat_tag(p).unwrap();
+            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            binder.evidence = self.unit.*;
+            if self.input.default_owner.*.is_none() {
+                binder.alias_args = sigs.unit_alias_args(self.unit.*);
+            }
+            if tag == .nf_pat and not node.children.is_empty() {
+                let head = self.child(node, 0usize)!;
+                let head_node = self.node(head);
+                let head_name? = head_node.name else { return null; }
+                let head_decl? = sigs.reference(fc, self.input.*, head, head_name) else { return null; }
+                var arg_terms = Vec<TermId>.new();
+                for k in 1usize..node.children.len_usize() {
+                    let arg? = self.arm_type_arg(self.child(node, k)!, depth + 1u32)! else { return null; }
+                    arg_terms.push(arg);
+                }
+                return binder
+                    .ref
+                    .apply_terms(
+                        head_decl,
+                        arg_terms.as_slice(),
+                        Slice<SymId>.empty(),
+                        Slice<TermId>.empty(),
+                    )!;
+            }
+            if tag == .binding {
+                if node.name is name? do {
+                    if binder.ref.binding(name)! is bound? do {
+                        return bound;
+                    }
+                    if fc.strings.get(name) is text? do {
+                        if sigs.primitive(text) is prim? do {
+                            return prim;
+                        }
+                        if infra_scopes.integer_or_primitive(fc, text) is prim? do {
+                            return prim;
+                        }
+                    }
+                    if sigs.reference(fc, self.input.*, id, name) is decl? do {
+                        return binder.ref.named(decl)!;
+                    }
+                }
+            }
+            if self.resolve_pattern_type(id)! is resolved? do {
+                return null while resolved.has_runtime_env();
+                if self.nominal(resolved.core) is decl? do {
+                    if binder.ref.defaulted_head(decl) {
+                        return binder.ref.named(decl)!;
+                    }
+                }
+                return resolved.core;
+            }
+            return null;
+        }
+        self.type_at(id)!
+    }
+
+    fn arm_explicit_operation(*self, arm: HirNode, op_id: DeclId) -> !ElabErr ?Operation {
+        let (p, _) = self.arm_pattern(arm)!;
+        let head_id = self.child(p, 0usize)!;
+        let head_node = self.node(head_id);
+        if head_node.element is .pattern(pat_idx) do {
+            if self.input.hir.*.pat_tag(pat_idx) == .nf_pat and head_node.children.len_usize() > 1usize {
+                var args = Vec<TermId>.new();
+                for k in 1usize..head_node.children.len_usize() {
+                    let arg? = self.arm_type_arg(self.child(head_node, k)!, 0u32)! else {
+                        return error ElabErr.InvalidType;
+                    }
+                    args.push(arg);
+                }
+                return self.operation(op_id, args.as_slice())!;
+            }
+        }
+        null
+    }
+
+    fn arm_matches_operation(*self, arm: HirNode, op: Operation) -> !ElabErr bool {
+        let op_id = self.arm_operation(arm)!;
+        return false while op_id != op.id;
+        if self.arm_explicit_operation(arm, op_id)! is arm_op? do {
+            return self.same_operation(arm_op, op);
+        }
+        true
     }
 
     fn check_arm_phase(*self, arm: HirNode, op: Operation) -> !ElabErr void {
@@ -1249,7 +1426,11 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         for j in 1usize..n.children.len_usize() {
             let arm = self.node(self.child(n, j)!);
             let op_id = self.arm_operation(arm)!;
-            let op = self.operation(op_id, Slice<TermId>.empty())!;
+            let op = if self.arm_explicit_operation(arm, op_id)! is explicit_op? do {
+                explicit_op
+            } else {
+                self.operation(op_id, Slice<TermId>.empty())!
+            }
             var dup = false;
             for k in 0usize..ops.len() {
                 if self.same_operation(ops.get(k).unwrap(), op) {
@@ -1434,7 +1615,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             for j in 1usize..n.children.len_usize() {
                 let arm = self.child(n, j)!;
-                if self.arm_operation(self.node(arm))! == id {
+                if (self.arm_matches_operation(self.node(arm), op)!) {
                     arms.push(arm);
                 }
             }
@@ -2032,4 +2213,47 @@ test use_error_adapter_accepts_reachability_refined_error_result {
     let _ = expr_tests.program(ok, code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("reachability .use error adapter failed {} {}", code, err'tag_name),
     }
+}
+
+test effect_handler_arms_resolve_parameterized_ops_and_ignore_non_effect_collisions {
+    var code = 0u16;
+
+    -- Positive 1: parameterized effect handler arm with explicit type args (incl. multi-instantiation).
+    let param_ok =
+        "pub effect on_evict(k: K, v: V) -> void where K, V; "
+        "fn trigger() -> #[on_evict<u64, u32>, on_evict<u64, bool>] void { "
+        "    on_evict<u64, u32>(1u64, 2u32)#; "
+        "    on_evict<u64, bool>(3u64, true)#; "
+        "} "
+        "fn run() -> u32 { "
+        "    var acc = 0u32; "
+        "    trigger()# { "
+        "        on_evict<u64, u32>(_k, v) => { acc += v; }, "
+        "        on_evict<u64, bool>(_k, flag) => { if flag { acc += 1u32; } }, "
+        "    } "
+        "    acc "
+        "}";
+    let _ = expr_tests.program(param_ok, code.ref)! {
+        err => std.panic.panic("parameterized effect arm failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    -- Negative: wrong explicit type arg in parameterized handler arm rejects.
+    let param_bad =
+        "pub effect on_evict(k: K, v: V) -> void where K, V; "
+        "fn trigger() -> #on_evict<u64, u32> void { on_evict<u64, u32>(1u64, 2u32)#; } "
+        "fn run() { trigger()# { on_evict<u64, bool>(_k, _v) => {}, } }";
+    std.panic.assert(expr_tests.program(param_bad, code.ref).is_err());
+
+    -- Positive 2: effect operation resolves cleanly even when a non-effect `fn` shares its spelling.
+    code = 0u16;
+    let collision_ok =
+        "pub mod helper { pub comptime fn emit_diag(x: u32) -> void {} } "
+        "pub effect emit_diag(x: u32); "
+        "fn work() -> #emit_diag void { emit_diag(1u32)#; } "
+        "fn run() -> u32 { var n = 0u32; work()# { emit_diag(v) => { n += v; }, } n }";
+    let _ = expr_tests.program(collision_ok, code.ref)! {
+        err => std.panic.panic("effect name collision failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
 }

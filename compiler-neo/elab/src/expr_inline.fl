@@ -1136,4 +1136,30 @@ test inline_if_type_is_do_refines_arms_and_specializes_concrete_type {
         "    } "
         "}";
     std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
+
+    -- Positive or-pattern: `'u8 or 'u16` establishes unsigned integer scalar castability.
+    code = 0u16;
+    let open_or =
+        "fn widen(v: T) -> u32 where T: Type { "
+        "    inline if T is do { "
+        "        'u8 or 'u16 => v.as(u32), "
+        "        'u32 => v, "
+        "        _ => 0u32, "
+        "    } "
+        "}";
+    let open_or_body = expr_tests.program(open_or, code.ref)! {
+        err => std.panic.panic("open inline if T is do or-pat failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(open_or_body.ref, RawOp.inline_control));
+
+    -- Negative or-pattern: mixing non-scalar (`'str`) rejects scalar cast.
+    let bad_or =
+        "fn widen(v: T) -> u32 where T: Type { "
+        "    inline if T is do { "
+        "        'u8 or 'str => v.as(u32), "
+        "        _ => 0u32, "
+        "    } "
+        "}";
+    std.panic.assert(expr_tests.program(bad_or, code.ref) matches error ElabErr.TypeMismatch);
 }

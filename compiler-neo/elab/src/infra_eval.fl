@@ -328,6 +328,7 @@ pub fn elaborate_const_val(
     input: UnitInput,
     decl: DeclId,
     .fuel: u64 = 10000000u64,
+    .const_eval_depth: u32 = 0u32,
 ) -> #emit_diag !ElabErr TermId
 where
     quote fc: *Fcu,
@@ -353,7 +354,7 @@ where
         }
     }
 
-    let Frozen { body, keys } = freeze.elaborate(pt, input, decl)#!;
+    let Frozen { body, keys } = freeze.elaborate(pt, input, decl, .const_eval_depth = const_eval_depth)#!;
     let args = Vec<TermId>.new();
     var budget = VmBudget.default_budget();
     budget.max_steps = fuel;
@@ -909,4 +910,22 @@ test generic_comptime_map_and_dynamic_link_descriptor_pipeline {
         emit_diag(d) => std.panic.panic("use_fc diag {} {}", d.code.number, d.message.as_str()),
     }
     let _ = checked.unwrap();
+}
+
+test comptime_fn_evaluates_unevaluated_sibling_const_on_demand {
+    var code = 0u16;
+    let ok =
+        "const DAYS_PER_ERA: i64 = 146097i64; "
+        "pure comptime fn scale(era: i64) -> i64 { era * DAYS_PER_ERA }";
+    let body = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("on-demand sibling const failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.int_mul));
+
+    -- Negative: self-referential const rejects cleanly without mis-typing as `Type`.
+    let cycle =
+        "const LOOP_CONST: i64 = LOOP_CONST; "
+        "pure comptime fn bad() -> i64 { LOOP_CONST }";
+    std.panic.assert(expr_tests.program(cycle, code.ref) matches error ElabErr.BudgetExhausted);
 }

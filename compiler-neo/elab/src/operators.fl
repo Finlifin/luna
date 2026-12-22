@@ -585,7 +585,9 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return self.emit(n, RawOp.unary_conv, luna_body_ir.pack_sub(0u8, value.raw_u32()), ty(t));
             }
 
-            if fc.pool.tag_of(src) == RawTermTag.pointer or fc.pool.tag_of(t) == RawTermTag.pointer {
+            let src_ptr = fc.pool.tag_of(src) == RawTermTag.pointer;
+            let dst_ptr = fc.pool.tag_of(t) == RawTermTag.pointer;
+            if src_ptr or dst_ptr {
                 return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
                 return error self
                     .reject(
@@ -594,6 +596,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                         "a pointer cast requires an `unsafe` context",
                         .hint = "check the target alignment and lifetime before casting",
                     ) while not self.unsafe_access();
+                if
+                    (src_ptr and (dst_ptr or int_info(fc, t).is_some()))
+                        or (int_info(fc, src).is_some() and dst_ptr)
+                {
+                    return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), ty(t));
+                }
             }
 
             if self.encoded_base(src) is base? do {
@@ -1623,4 +1631,42 @@ test rvalue_call_ref_peels_callee_reachability_refinement_for_pointer_receiver {
         err => std.panic.panic("rvalue call .ref method dispatch failed {} {}", code, err'tag_name),
     }
     std.panic.assert_eq(code, 0u16);
+}
+
+test unsafe_pointer_casts_between_pointers_and_integers {
+    var code = 0u16;
+    let ptr_to_ptr = "unsafe fn f(p: *u64) -> *u8 { p.as(*u8) }";
+    let b1 = expr_tests.program(ptr_to_ptr, code.ref)! {
+        err => std.panic.panic("unsafe *u64.as(*u8) failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(b1.ref, RawOp.unary_conv));
+
+    let ptr_to_int = "unsafe fn f(p: *u64) -> usize { p.as(usize) }";
+    let b2 = expr_tests.program(ptr_to_int, code.ref)! {
+        err => std.panic.panic("unsafe *u64.as(usize) failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(b2.ref, RawOp.unary_conv));
+
+    let int_to_ptr = "unsafe fn f(a: usize) -> *u64 { a.as(*u64) }";
+    let b3 = expr_tests.program(int_to_ptr, code.ref)! {
+        err => std.panic.panic("unsafe usize.as(*u64) failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(b3.ref, RawOp.unary_conv));
+
+    -- Negative 1: safe pointer cast still rejects with E2263.
+    code = 0u16;
+    std.panic.assert(expr_tests.program("fn bad(p: *u64) -> *u8 { p.as(*u8) }", code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2263.number);
+
+    -- Negative 2: unsafe pointer-to-float cast still rejects with TypeMismatch.
+    code = 0u16;
+    std
+        .panic
+        .assert(
+            expr_tests.program("unsafe fn bad(p: *u64) -> f64 { p.as(f64) }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
 }

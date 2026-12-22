@@ -476,7 +476,24 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
         }
-        self.fold_call(self.node(id), value, mark)
+        let folded = self.fold_call(self.node(id), value, mark)!;
+        if
+            self.unit.*.body.body.op_of(folded) == RawOp.residual_comptime
+                and self.value_type(folded) == ty(TermId.ty_type)
+                and self.kind(id) == .call
+        {
+            if self.type_at(id).ok() is term? do {
+                if
+                    fc.pool.tag_of(term) == RawTermTag.comptime_call
+                        and fc.pool.extra_word(term, 1usize) == TermId.ty_type.raw_u32()
+                {
+                    self.unit.*.body.rollback(mark);
+                    return self
+                        .emit(self.node(id), RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type));
+                }
+            }
+        }
+        folded
     }
 
     fn bind(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {

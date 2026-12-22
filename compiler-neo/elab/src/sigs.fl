@@ -151,6 +151,15 @@ fn lookup(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
     var found: ?DeclId = null;
     let boundary = fc.decls.first_local().as(usize);
     let end = if input.source_names.is_some() { boundary } else { boundary + fc.decls.len() }
+    let input_base: ?u32 = if input.range.start.as(usize) < boundary {
+        if DeclId.new(input.range.start) is first_id? do {
+            if fc.upstream(first_id) is img? do { img.decl_base.* } else { null }
+        } else {
+            null
+        }
+    } else {
+        null
+    }
 
     for i in 0usize..end {
         let id = DeclId.new(i.as(u32))?;
@@ -165,6 +174,12 @@ fn lookup(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
             let source? = fc.decls.source(id) else { continue; }
             continue while source.owner.lexical_parent.is_some();
             return id while row.module == input.hir.module.*.raw_u32();
+        } else if input_base is base? do {
+            if not row.inherent_member {
+                if fc.upstream(id) is img? do {
+                    return id while img.decl_base.* == base and row.module == input.hir.module.*.raw_u32();
+                }
+            }
         }
 
         continue while not row.exported;

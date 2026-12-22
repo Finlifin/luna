@@ -221,6 +221,7 @@ fn elaborate(
     .actuals: ?Slice<TypeRef> = null,
     .normalized_instance: bool = false,
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
+    .const_eval_depth: u32 = 0u32,
 ) -> #emit_diag !ElabErr Frozen where quote fc: *Fcu {
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     var unit = UnitElab.new(decl);
@@ -231,7 +232,7 @@ fn elaborate(
     }
 
     sigs.bind_parameters<fc>(input, unit.ref)!;
-    let checked = exprs.elaborate_body(pt, input, unit.ref)#;
+    let checked = exprs.elaborate_body(pt, input, unit.ref, .const_eval_depth = const_eval_depth)#;
     infra_eval.flush_source_diags(unit.ref)#!;
 
     let root = checked!;

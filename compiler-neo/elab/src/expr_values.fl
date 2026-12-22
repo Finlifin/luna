@@ -173,6 +173,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let name = n.name.ok_or(ElabErr.UnknownName)!;
             let first = fc.decls.first_local().as(usize);
 
+            let caller = input.for_decl(self.source_owner()).unwrap_or(input);
             for i in first..first + fc.decls.len() {
                 let d = DeclId.new(i.as(u32)).unwrap();
                 let source? = fc.decls.source(d) else { continue; }
@@ -188,8 +189,8 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     continue while parent.item_tag != .mod_def;
                 }
 
-                continue while o.visibility != .public and source.pkg != input.hir.pkg.*;
-                continue while o.visibility == .private_vis and o.module != input.hir.module.*;
+                continue while o.visibility != .public and source.pkg != caller.hir.pkg.*;
+                continue while o.visibility == .private_vis and o.module != caller.hir.module.*;
                 return error ElabErr.Ambiguous while found.is_some();
                 found = d;
             }
@@ -215,9 +216,10 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                                                 .ok_or(ElabErr.UnknownName)!;
                                         continue while parent_owner.item_tag != .mod_def;
                                     }
-                                    continue while o.visibility != .public and hir.pkg.* != input.hir.pkg.*;
+                                    continue while o.visibility != .public
+                                        and hir.pkg.* != caller.hir.pkg.*;
                                     continue while o.visibility == .private_vis
-                                        and o.module != input.hir.module.*;
+                                        and o.module != caller.hir.module.*;
                                     return error ElabErr.Ambiguous while found.is_some();
                                     found = d;
                                 }

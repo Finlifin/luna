@@ -99,6 +99,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     checking_contract: bool = false,
     scalar_specs: ?*Vec<DeclId> = null,
     abstract_scalars: bool = false,
+    const_eval_depth: u32 = 0u32,
     observing_pattern: bool = false,
     observed_slots: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     spec_call: ?spec_views.Invocation = null,
@@ -447,7 +448,8 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if self.input.*.for_decl(d) is source? do {
             let item = source.owner(d).unwrap();
             if item.item_tag == .const_def {
-                if ingest.compiler_symbol(source, d) is sym? do {
+                let compiler_sym = ingest.compiler_symbol(source, d);
+                if compiler_sym is sym? do {
                     if fc.strings.get(sym) is key? do {
                         if key == "build_mode" or key == "build_target" {
                             if self.input.build_inputs.* is snapshot? do {
@@ -456,6 +458,27 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             }
                         }
                     }
+                }
+                if compiler_sym.is_none() and item.body.is_some() {
+                    return error ElabErr.BudgetExhausted while d == self.source_owner()
+                        or self.const_eval_depth.* >= 32u32;
+                    let evaluated = infra_eval
+                        .elaborate_const_val(
+                            self.pt.*,
+                            source,
+                            d,
+                            .const_eval_depth = self.const_eval_depth.* + 1u32,
+                        )# {
+                        emit_diag(_) => {},
+                    }
+                    let term = evaluated!;
+                    if luna_pool.FrozenConstant.from_term(fc.pool, term) is frozen? do {
+                        let _ = fc.decls.set_const_value(d, frozen);
+                    }
+                    if fc.pool.tag_of(term) == RawTermTag.runtime_global {
+                        return self.emit(n, RawOp.static_address, fc.pool.data_of(term).as(u64), ty(sig));
+                    }
+                    return self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), ty(sig));
                 }
             }
         }
@@ -888,12 +911,15 @@ fn elaborate_body(
     pt: *PerThread<fc>,
     input: UnitInput,
     unit: *UnitElab,
+    .const_eval_depth: u32 = 0u32,
 ) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu {
     let owner? = input.owner(unit.owner.*) else { return error ElabErr.InvalidDeclaration; }
     if owner.modifiers.is_comptime or owner.item_tag == .const_def {
-        return check_in_phase<fc, ComptimeOwner>(pt, input, unit, owner)#;
+        return check_in_phase<
+            fc,
+            ComptimeOwner>(pt, input, unit, owner, .const_eval_depth = const_eval_depth)#;
     }
-    check_in_phase<fc, RuntimeOwner>(pt, input, unit, owner)#
+    check_in_phase<fc, RuntimeOwner>(pt, input, unit, owner, .const_eval_depth = const_eval_depth)#
 }
 
 -- The driver schedules storage before entering the VM. A lexical lookup
@@ -979,6 +1005,7 @@ fn check_in_phase(
     input: UnitInput,
     unit: *UnitElab,
     owner: HirOwnerRecord,
+    .const_eval_depth: u32 = 0u32,
 ) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let id? = owner.body else { return error ElabErr.InvalidDeclaration; }
     var result: ?TypeRef = unit.result.* match {
@@ -990,15 +1017,14 @@ fn check_in_phase(
             },
     }
 
-    var state = Expressions<
-        fc,
-        OwnerPhase> {
+    var state = Expressions<fc, OwnerPhase> {
         pt: pt,
         input: input,
         unit: unit,
         returns: result,
         site: id,
         frames: Vec<Frame>.new(),
+        const_eval_depth: const_eval_depth,
     }
 
     -- Specialized instances receive concrete comptime arguments, so any

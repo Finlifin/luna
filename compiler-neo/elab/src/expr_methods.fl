@@ -307,6 +307,42 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         infra_methods.specialize_ref(fc, signature, iface, t, args, nested)
     }
 
+    fn caller_mounted_module(*self) -> u32 {
+        if self.input.*.for_decl(self.source_owner()) is caller_file? do {
+            if caller_file.owner(self.source_owner()) is caller_owner? do {
+                return caller_owner.module.raw_u32();
+            }
+            return caller_file.hir.module.*.raw_u32();
+        }
+        if fc.metadata(self.source_owner()) is caller_meta! do {
+            return caller_meta.module;
+        }
+        self.input.*.hir.module.*.raw_u32()
+    }
+
+    fn same_mounted_image(*self, id: DeclId) -> bool {
+        let caller_img? = fc.upstream(self.source_owner()) else { return false; }
+        let target_img? = fc.upstream(id) else { return false; }
+        caller_img.decl_base.* == target_img.decl_base.*
+    }
+
+    fn mounted_member_visible(*self, id: DeclId, row: luna_fcu.DeclMeta) -> bool {
+        return true while row.exported or row.public_member;
+        if self.input.*.for_decl(id) is target_file? do {
+            if self.input.*.for_decl(self.source_owner()) is caller_file? do {
+                if target_file.owner(id) is target_owner? do {
+                    if caller_file.owner(self.source_owner()) is caller_owner? do {
+                        return true while target_owner.visibility == .public;
+                        return false while target_file.hir.pkg.* != caller_file.hir.pkg.*;
+                        return target_owner.visibility != .private_vis
+                            or target_owner.module == caller_owner.module;
+                    }
+                }
+            }
+        }
+        self.same_mounted_image(id) and row.module == self.caller_mounted_module()
+    }
+
     fn visible_trait(*self, iface: DeclId) -> bool {
         if self.input.*.for_decl(iface) is scope? do {
             let row = scope.owner(iface).unwrap();
@@ -315,7 +351,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let row = fc.metadata(iface)! {
             _ => return false,
         }
-        return false while not row.exported or row.associated.is_empty();
+        let same_mod = self.same_mounted_image(iface) and row.module == self.caller_mounted_module();
+        return false while (not row.exported and not same_mod) or row.associated.is_empty();
         sigs.lookup(fc, self.input.*, row.name) == iface
     }
 
@@ -728,7 +765,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         _ => return error ElabErr.InvalidDeclaration,
                     }
 
-                    continue while not row.exported and not row.public_member;
+                    continue while not self.mounted_member_visible(id, row);
                 }
                 let result =
                     luna_resolution
@@ -804,7 +841,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             let row = fc.metadata(id)! {
                                 _ => return error ElabErr.InvalidDeclaration,
                             }
-                            continue while not row.exported and not row.public_member;
+                            continue while not self.mounted_member_visible(id, row);
                         }
 
                         let words = fc.pool.extra_slice(entry.subject);
@@ -1871,5 +1908,181 @@ test method_lookup_peels_reachability_under_pointer_receiver {
         "fn view(b: *Buf) -> &b Slice { Slice { len: 1usize } } "
         "fn run(b: *Buf) -> usize { let mut_s = view(b); mut_s.ref.missing() }";
     std.panic.assert(expr_tests.program(bad, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+}
+
+test mounted_inherent_member_visible_inside_same_mounted_image_only {
+    let path = std.fmt.format("/tmp/luna-mounted-vis-{}.flimg", std.process.id());
+    let up_src =
+        "pub struct Boxed { n: u32 } "
+        "impl Boxed { "
+        "    private fn secret(*self) -> u32 { self.n.* } "
+        "    fn helper(*self) -> u32 { self.secret() } "
+        "    pub fn run(*self) -> u32 { self.helper() } "
+        "} "
+        "pub mod inner { "
+        "    pub struct Hidden { n: u32 } "
+        "    impl Hidden { private fn only_inner(*self) -> u32 { self.n.* } } "
+        "} "
+        "pub fn peek(h: *inner.Hidden) -> u32 { h.only_inner() }";
+    var up_len = 0usize;
+    var run_decl = DeclId.new(0u32).unwrap();
+    var peek_decl = DeclId.new(0u32).unwrap();
+    let key = do {
+        var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let hir = expr_tests.frontend(up_src, fc.ref.strings);
+        let range = fc.ref.decls.register_hir(hir.ref);
+        up_len = range.len_usize();
+        let unit_in = input.UnitInput.new(hir.ref, range).unwrap();
+        literals.prepare_literals(fc.ref, unit_in);
+        do {
+            var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+            for i in 0usize..range.len_usize() {
+                let d = unit_in.decl(i).unwrap();
+                let owner = unit_in.owner(d).unwrap();
+                continue while owner.item_tag matches .mod_def or .use_stmt or .impl_use_stmt;
+                let sig = infra_headers.elaborate_decl_sig(pt.ref, unit_in, d)# {
+                    emit_diag(
+                        diag,
+                    ) => std.panic.panic("up sig {} {}", diag.code.number, diag.message.as_str()),
+                }
+                std
+                    .panic
+                    .assert(
+                        fc
+                            .ref
+                            .decls
+                            .set_signature(
+                                d,
+                                luna_pool.TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap(),
+                            ),
+                    );
+                if fc.ref.strings.get(owner.name) == "run" {
+                    run_decl = d;
+                } else if fc.ref.strings.get(owner.name) == "peek" {
+                    peek_decl = d;
+                }
+            }
+        }
+        var candidates = ImplIndexBuilder.new();
+        let built = infra_impls.collect_impls(fc.ref, unit_in, candidates.ref)# {
+            emit_diag(diag) => std.panic.panic("up impl {} {}", diag.code.number, diag.message.as_str()),
+        }
+        built.unwrap();
+        fc.ref.impl_index.* = candidates.freeze();
+        fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
+    }
+
+    var mounted = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    mounted.mount_upstream_flimg(path.as_str(), key).unwrap();
+
+    -- Positive: re-elaborating mounted `Boxed.run` sees same-module non-`pub` `Boxed.helper`.
+    let hydrated_hir = expr_tests.frontend(up_src, mounted.ref.strings);
+    let hydrated_range = luna_base.ExtraSlice.new(0u32, up_len.as(u32)).unwrap();
+    let hydrated_in = input.UnitInput.new(hydrated_hir.ref, hydrated_range).unwrap();
+    literals.prepare_literals(mounted.ref, hydrated_in);
+    do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        let body = freeze.elaborate_fn_body(pt.ref, hydrated_in, run_decl)# {
+            emit_diag(
+                diag,
+            ) =>
+                std
+                    .panic
+                    .panic("mounted same-image call failed {} {}", diag.code.number, diag.message.as_str()),
+        }
+        let _ = body.unwrap();
+    }
+
+    -- Negative 1: sibling module inside the SAME mounted image cannot call `private fn only_inner`.
+    var sib_code = 0u16;
+    do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        let res = freeze.elaborate_fn_body(pt.ref, hydrated_in, peek_decl)# {
+            emit_diag(diag) => {
+                sib_code = diag.code.number;
+            },
+        }
+        std.panic.assert(res matches error ElabErr.UnknownName);
+    }
+    std.panic.assert_eq(sib_code, luna_base.diag_codes.E2201.number);
+
+    -- Negative 2: downstream local crate calling mounted non-`pub` `Boxed.helper` still rejects with E2201.
+    let down_hir = expr_tests.frontend("fn outside(b: *Boxed) -> u32 { b.helper() }", mounted.ref.strings);
+    let down_range = mounted.ref.decls.register_hir(down_hir.ref);
+    let down_in = input.UnitInput.new(down_hir.ref, down_range).unwrap();
+    literals.prepare_literals(mounted.ref, down_in);
+    let outside_decl = down_in.decl(0usize).unwrap();
+    do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        let sig = infra_headers.elaborate_decl_sig(pt.ref, down_in, outside_decl)# {
+            emit_diag(diag) => std.panic.panic("down sig {} {}", diag.code.number, diag.message.as_str()),
+        }
+        std
+            .panic
+            .assert(
+                mounted
+                    .ref
+                    .decls
+                    .set_signature(
+                        outside_decl,
+                        luna_pool.TypeId.from_term(mounted.ref.pool, sig.unwrap()).unwrap(),
+                    ),
+            );
+    }
+    var err_code = 0u16;
+    do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        let res = freeze.elaborate_fn_body(pt.ref, down_in, outside_decl)# {
+            emit_diag(diag) => {
+                err_code = diag.code.number;
+            },
+        }
+        std.panic.assert(res matches error ElabErr.UnknownName);
+    }
+    std.panic.assert_eq(err_code, luna_base.diag_codes.E2201.number);
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test const_open_comptime_type_call_preserves_ensures_tuple_methods {
+    var code = 0u16;
+    let defs =
+        "pub struct List where T {} "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "impl Tuple<.Es = Es> where Es: List<Type> { "
+        "    pub pure comptime fn arity() -> usize { 1usize } "
+        "} "
+        "pub pure comptime fn Capture(pat: str) -> R: Type where ensures Type.predicates.is_tuple(R) { "
+        "    Tuple<str> "
+        "} "
+        "pub pure comptime fn Plain(pat: str) -> Type { str } ";
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime pat: str) -> usize {{ const OutT: Type = Capture(pat); "
+                "inline if OutT.arity() > 0usize {{ 1usize }} else {{ 0usize }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("const open Capture(pat).arity() failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    -- Negative: without `ensures Type.predicates.is_tuple(R)`, `OutT.arity()` still rejects with E2201.
+    code = 0u16;
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime pat: str) -> usize {{ const OutT: Type = Plain(pat); OutT.arity() }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                matches error ElabErr.UnknownName,
+        );
     std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
 }

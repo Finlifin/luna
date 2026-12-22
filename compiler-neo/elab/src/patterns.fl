@@ -3518,6 +3518,61 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         false
     }
 
+    fn collect_type_pattern_alts(*self, id: HirNodeId, out: *Vec<TermId>, depth: u32) -> !ElabErr bool {
+        return false while depth >= 64u32;
+        let node = self.node(id);
+        let .pattern(pat_idx) = node.element else { return false; }
+        let tag = self.input.hir.*.pat_tag(pat_idx).unwrap();
+        tag match {
+            .expr_as => {
+                let resolved? = self.resolve_pattern_type(id)! else { return false; }
+                return false while resolved.has_runtime_env();
+                out.push(resolved.core);
+                true
+            },
+            .or_pat => {
+                return false while node.children.is_empty();
+                for j in 0usize..node.children.len_usize() {
+                    let child = self.child(node, j)!;
+                    return false while not self.collect_type_pattern_alts(child, out, depth + 1u32)!;
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+
+    fn common_scalar_axis(*self, alts: Slice<TermId>) -> ?u32 {
+        return null while alts.is_empty();
+        var all_int = true;
+        var all_signed = true;
+        var all_unsigned = true;
+        var all_float = true;
+        for i in 0usize..alts.len() {
+            let t = alts[i].*;
+            if literals.int_info(fc, t) is info? do {
+                all_float = false;
+                let (_, signed) = info;
+                if signed {
+                    all_unsigned = false;
+                } else {
+                    all_signed = false;
+                }
+            } else if literals.is_float(t) {
+                all_int = false;
+                all_signed = false;
+                all_unsigned = false;
+            } else {
+                return null;
+            }
+        }
+        return 21u32 while all_unsigned;
+        return 20u32 while all_signed;
+        return 19u32 while all_int;
+        return 22u32 while all_float;
+        null
+    }
+
     fn match_arms(
         *self,
         n: HirNode,
@@ -3667,22 +3722,28 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     null
                 }
                 if scrut_opt is scrut_ty? do {
-                    let pat_node = self.node(pattern_id);
-                    if pat_node.element is .pattern(pat_idx) do {
-                        if self.input.hir.*.pat_tag(pat_idx) == .expr_as {
-                            if self.resolve_pattern_type(pattern_id)! is pat_ty? do {
-                                if not pat_ty.has_runtime_env() {
-                                    let both_closed =
-                                        luna_pool.closed_identity(fc.pool, scrut_ty)
-                                            and luna_pool.closed_identity(fc.pool, pat_ty.core);
-                                    if both_closed and scrut_ty != pat_ty.core {
-                                        dead_type_arm = self.observing_inline.*;
-                                    } else {
-                                        ptc_mark = self.unit.*.ptc.checkpoint();
-                                        self.unit.*.ptc.assume(.ty_eq(scrut_ty, pat_ty.core));
-                                    }
-                                }
+                    var alts = Vec<TermId>.new();
+                    if self.collect_type_pattern_alts(pattern_id, alts.ref, 0u32)! and not alts.is_empty() {
+                        let scrut_closed = luna_pool.closed_identity(fc.pool, scrut_ty);
+                        var all_closed = scrut_closed;
+                        var any_match = false;
+                        for a in 0usize..alts.len() {
+                            let alt = alts.get(a).unwrap();
+                            if not luna_pool.closed_identity(fc.pool, alt) {
+                                all_closed = false;
+                            } else if scrut_closed and scrut_ty == alt {
+                                any_match = true;
                             }
+                        }
+                        if all_closed and not any_match {
+                            dead_type_arm = self.observing_inline.*;
+                        } else if alts.len() == 1usize {
+                            ptc_mark = self.unit.*.ptc.checkpoint();
+                            self.unit.*.ptc.assume(.ty_eq(scrut_ty, alts.get(0usize).unwrap()));
+                        } else if self.common_scalar_axis(alts.as_slice()) is axis? do {
+                            ptc_mark = self.unit.*.ptc.checkpoint();
+                            let guard = [luna_fcu.ImplRequirement.test_type(scrut_ty, axis)];
+                            let _ = self.unit.*.ptc.assume_guard(fc.pool, guard.as_slice());
                         }
                     }
                 }
