@@ -708,11 +708,16 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- Bindings and handler arms deliver the value of a computation.
         -- Preserve a requested computation itself and leave handler inputs
         -- suspended until their operation slots have been installed.
-        let value = if
-            deliver_value and fc.pool.tag_of(self.value_type(value).core) == RawTermTag.effect_qualified
-        {
+        let value_effect_base = self.value_operand(self.value_type(value));
+        let is_effect_value = if value_effect_base is base? do {
+            fc.pool.tag_of(base.core) == RawTermTag.effect_qualified
+        } else {
+            false
+        }
+        let value = if deliver_value and is_effect_value {
             if want is t? do {
-                return value while t == self.value_type(value);
+                return value while t == self.value_type(value)
+                    or self.value_operand(t) == value_effect_base;
             }
             self.run_computation(self.node(id), value)!
         } else {

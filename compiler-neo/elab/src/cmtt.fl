@@ -1540,12 +1540,38 @@ test comptime_any_code_joins_value_as_and_inherited_quote_context {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.quote_expr));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.reflect_unary));
 
-    -- Negative: `Any` still never silently coerces to a non-code primitive type.
+    -- Generic comptime callee returning `Any` coerces via `VALUE_AS` to a contextual code return type.
+    diag = 0u16;
+    let generic_ok =
+        "pub typealias Any = .Any'builtin; "
+        "struct Frame where K: usize { state: u32, } "
+        "comptime fn fold_tree(x: Any) -> Any where K: usize { x } "
+        "comptime fn compile() -> <frame: *Frame<K> |- ?u32> where K: usize { "
+        "    let fallback: <frame: *Frame<K> |- ?u32> = '(null); "
+        "    fold_tree<K>(fallback) "
+        "}";
+    let generic_body = expr_tests.program(generic_ok, diag.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("generic comptime Any -> contextual_code failed {} {}", diag, err'tag_name),
+    }
+    std.panic.assert_eq(diag, 0u16);
+    std.panic.assert(expr_tests.contains(generic_body.ref, RawOp.reflect_unary));
+
+    -- Negative: `Any` still never silently coerces to a non-code primitive type (including generic callees).
     diag = 0u16;
     let bad = "pub typealias Any = .Any'builtin; comptime fn bad(x: Any) -> u32 { x }";
     std
         .panic
         .assert(
             expr_tests.program(bad, diag.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch,
+        );
+    let bad_generic =
+        "pub typealias Any = .Any'builtin; "
+        "comptime fn fold_tree(x: Any) -> Any where K: usize { x } "
+        "comptime fn bad(x: Any) -> u32 where K: usize { fold_tree<K>(x) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_generic, diag.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
         );
 }
