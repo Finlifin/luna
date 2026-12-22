@@ -36,19 +36,19 @@ impl:transaction BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote 
     pub spec fn state_view(*self) -> MemoryView {
         union_view(
             self.hot.buffer(),
-            self.envs.buffer(),
-            self.spans.buffer(),
-            self.extra.buffer(),
+            self.envs.storage_view(),
+            self.spans.storage_view(),
+            self.extra.storage_view(),
             self.patterns.hot.buffer(),
-            self.patterns.spans.buffer(),
-            self.locals.buffer(),
-            self.witnesses.buffer(),
-            self.patterns.extra.buffer(),
-            self.env_params.buffer(),
-            self.deliveries.buffer(),
-            self.match_plans.buffer(),
-            self.decisions.buffer(),
-            self.arms.buffer(),
+            self.patterns.spans.storage_view(),
+            self.locals.storage_view(),
+            self.witnesses.storage_view(),
+            self.patterns.extra.storage_view(),
+            self.env_params.storage_view(),
+            self.deliveries.storage_view(),
+            self.match_plans.storage_view(),
+            self.decisions.storage_view(),
+            self.arms.storage_view(),
         )
     }
 
