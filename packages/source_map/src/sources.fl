@@ -372,18 +372,14 @@ where
         let id = FileId { raw: index.as(u32) }
         let key = rapid_hash_str(name);
         var snapshot = Snapshot<A, alloc>.build(name, self.policy.*, global_start, text)!;
-        snapshot.previous = self.names.get(key);
-        self.files.try_push(snapshot)!;
-        self.next_global.* = global_start + units;
 
-        -- If the name table cannot grow, remove and drop the unpublished snapshot.
-        let previous = self.names.insert(key, id)! {
-            _ as err => {
-                self.next_global.* = global_start;
-                let abandoned = self.files.pop();
-                return error err;
-            },
-        }
+        -- Reserve before publishing the index. Insertion returns the old
+        -- head of the collision chain and is the last fallible allocation.
+        -- The reserved slot and the FileId limit guarantee the append.
+        self.files.try_reserve(1usize)!;
+        snapshot.previous = self.names.try_insert(key, id)!;
+        self.files.try_push(snapshot).unwrap();
+        self.next_global.* = global_start + units;
         id
     }
 
