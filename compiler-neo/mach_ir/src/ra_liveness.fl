@@ -248,6 +248,19 @@ where
         -- Record outgoing CFG edge-argument reads at the block boundary before advancing `global_pos`.
         let succs = func.block_succ_slice(bid);
         for si in 0usize..succs.len() {
+            -- Edge copies are scheduled before frame coloring. Their
+            -- destinations must interfere with all sources until the
+            -- parallel transfer is complete, even on a back edge.
+            let destinations = func.block_param_slice(succs[si].*);
+            for pi in 0usize..destinations.len() {
+                let vi = destinations[pi].*.index();
+                if global_pos < first_pos.get(vi).unwrap() {
+                    first_pos.set(vi, global_pos);
+                }
+                if global_pos + 1u32 > last_pos.get(vi).unwrap() {
+                    last_pos.set(vi, global_pos + 1u32);
+                }
+            }
             let args = func.block_edge_args_for_succ(bid, si);
             for ai in 0usize..args.len() {
                 let vi = args[ai].*.index();

@@ -4658,6 +4658,14 @@ test spill_slot_liveness_tied_extension_global_brackets_and_post_ra_edit_alias {
         .unwrap();
 
     let live3 = compute_liveness_and_next_use(f3.ref);
+    -- The entry edge reads v_loop while installing p_acc. Coloring
+    -- must not recycle a source slot for a different parallel move.
+    let entry_end = live3.block_end_pos.get(0usize).unwrap();
+    std.panic.assert(live3.first_pos_global.get(p_acc.index()).unwrap() < entry_end);
+    std.panic.assert(live3.last_pos_global.get(p_acc.index()).unwrap() >= entry_end);
+    std.panic.assert(
+        live3.last_pos_global.get(p_acc.index()).unwrap() >= live3.block_end_pos.get(1usize).unwrap(),
+    );
     std.panic.assert(live3.block_start_pos.get(1usize).unwrap() < live3.block_end_pos.get(1usize).unwrap());
     std
         .panic
