@@ -60,8 +60,14 @@ where
     cols.body_indices[i].* = null;
     if slot.as(usize) < cols.bodies.len() {
         let moved = cols.bodies[slot.as(usize)].owner.*;
-        let index = cols.local_index(moved).unwrap();
-        cols.body_indices[index].* = slot;
+        -- The dense arena is shared. Repair the moved owner's original
+        -- index even when the last row was demand-loaded from an image.
+        if moved.raw_u32() < cols.first_local() {
+            cols.upstream_body_indices[moved.index()].* = slot;
+        } else {
+            let index = cols.local_index(moved).unwrap();
+            cols.body_indices[index].* = slot;
+        }
     }
     true
 }

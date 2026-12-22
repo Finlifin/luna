@@ -415,12 +415,20 @@ test body_or_load_respects_include_all_bodies_and_verifies_chunks_lazily {
     }
     std.panic.assert_eq(fc_all.image(128u8).unwrap().verified_chunks(), after_first);
 
+    -- Insert a local body before the next upstream load. Discarding it
+    -- must move the upstream tail and repair its sparse slot.
+    let transient = fc_all.ref.decls.add();
+    std.panic.assert(fc_all.ref.decls.set_body(transient, luna_body_ir.BodyIr.new(transient)));
+
     -- Demand-loading the tail body verifies only the needed chunk(s) and decodes cleanly.
     let d3 = DeclId.new(3u32).unwrap();
     do {
         let r_tail = fc_all.body_or_load(d3).unwrap().unwrap();
         std.panic.assert_eq(r_tail.raw_data_of(r_tail.root().unwrap()).unwrap(), 99u64);
     }
+
+    std.panic.assert(fc_all.ref.decls.discard_body(transient));
+    std.panic.assert(fc_all.cached_body(transient).is_none());
 
     -- Local decls continue to use the direct local fast path and are never confused with upstream.
     let local_decl = fc_all.ref.decls.add();
@@ -432,6 +440,9 @@ test body_or_load_respects_include_all_bodies_and_verifies_chunks_lazily {
         std.panic.assert_eq(r_local.raw_data_of(r_local.root().unwrap()).unwrap(), 77u64);
     }
 
+    -- Reusing the old tail slot must not redirect the mounted lookup.
+    let cached = fc_all.cached_body(d3).unwrap();
+    std.panic.assert_eq(cached.raw_data_of(cached.root().unwrap()).unwrap(), 99u64);
     std.fs.remove_file(path_default.as_str()).unwrap();
     std.fs.remove_file(path_all.as_str()).unwrap();
 }
