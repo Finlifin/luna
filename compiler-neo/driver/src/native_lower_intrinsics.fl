@@ -744,7 +744,102 @@ impl:intrinsics FlowLowerer {
         if op == .try_integer_convert and not args.is_empty() {
             return self.try_lower_intrinsic_try_convert(rid, call, args[0usize].*, ty, span, inst)!;
         }
+        if self.try_lower_intrinsic_float_bits(rid, op, call, args, ty, span, inst) is fv? do {
+            return fv;
+        }
         null
+    }
+
+    fn try_lower_intrinsic_float_bits(
+        *self,
+        rid: FlowRegionId,
+        op: IntrinsicOperation,
+        call: Call,
+        args: Slice<FlowValId>,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> ?FlowValId {
+        let is_value_op = op == .float_abs or op == .float_copysign;
+        let is_pred_op =
+            op == .scalar_signbit
+                or op == .scalar_isnan
+                or op == .scalar_isinf
+                or op == .scalar_isfinite
+                or op == .scalar_isnormal
+                or op == .scalar_issubnormal;
+        return null while not is_value_op and not is_pred_op;
+        return null while args.is_empty();
+        return null while op == .float_copysign and args.len() < 2usize;
+
+        let float_term = if is_value_op { ty.term() } else { self.intrinsic_arg_term(call, 0usize) }
+        return null while float_term != TermId.ty_f32 and float_term != TermId.ty_f64;
+
+        let is_f32 = float_term == TermId.ty_f32;
+        let sign_bit = if is_f32 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
+        let abs_mask = if is_f32 { 0x7FFF_FFFFu64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
+        let exp_mask = if is_f32 { 0x7F80_0000u64 } else { 0x7FF0_0000_0000_0000u64 }
+        let min_normal = if is_f32 { 0x0080_0000u64 } else { 0x0010_0000_0000_0000u64 }
+
+        let x = args[0usize].*;
+        if op == .float_abs {
+            let am = self.emit_const_int(rid, self.ty_u64.*, abs_mask, span);
+            return self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, ty, x, am, span, inst);
+        }
+        if op == .float_copysign {
+            let am = self.emit_const_int(rid, self.ty_u64.*, abs_mask, span);
+            let sm = self.emit_const_int(rid, self.ty_u64.*, sign_bit, span);
+            let mag =
+                self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_u64.*, x, am, span, null);
+            let sgn =
+                self
+                    .emit_int_binop(
+                        rid,
+                        FlowIntBinOp.bit_and,
+                        .wrapping,
+                        self.ty_u64.*,
+                        args[1usize].*,
+                        sm,
+                        span,
+                        null,
+                    );
+            return self.emit_int_binop(rid, FlowIntBinOp.bit_or, .wrapping, ty, mag, sgn, span, inst);
+        }
+        if op == .scalar_signbit {
+            let sm = self.emit_const_int(rid, self.ty_u64.*, sign_bit, span);
+            let sgn =
+                self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_u64.*, x, sm, span, null);
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            return self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, sgn, zero, span, inst);
+        }
+        if op == .scalar_isnormal {
+            let em = self.emit_const_int(rid, self.ty_u64.*, exp_mask, span);
+            let exp =
+                self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_u64.*, x, em, span, null);
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            let nz = self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, exp, zero, span, null);
+            let ninf = self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, exp, em, span, null);
+            return self
+                .emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_bool.*, nz, ninf, span, inst);
+        }
+        let am = self.emit_const_int(rid, self.ty_u64.*, abs_mask, span);
+        let mag =
+            self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_u64.*, x, am, span, null);
+        if op == .scalar_issubnormal {
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            let mn = self.emit_const_int(rid, self.ty_u64.*, min_normal, span);
+            let nz = self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, mag, zero, span, null);
+            let lt = self.emit_scalar_cmp(rid, FlowCmpKind.ult, self.ty_bool.*, mag, mn, span, null);
+            return self
+                .emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_bool.*, nz, lt, span, inst);
+        }
+        let em = self.emit_const_int(rid, self.ty_u64.*, exp_mask, span);
+        let cc = when {
+            op == .scalar_isnan => FlowCmpKind.ugt,
+            op == .scalar_isinf => FlowCmpKind.eq,
+            else => FlowCmpKind.ult,
+        }
+        self.emit_scalar_cmp(rid, cc, self.ty_bool.*, mag, em, span, inst)
     }
 
     fn emit_scalar_select(

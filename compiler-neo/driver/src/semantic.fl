@@ -193,7 +193,9 @@ fn publish_upstream_cache(
     }
 
     var problems = Vec<CompilerDiag>.new();
-    var generated = derivations.expand(up_fc.ref, up_files.as_slice(), problems.ref)! {
+    let markers = collect_structural_markers(up_fc.ref, up_files.as_slice(), standard, paths.as_slice());
+    var generated = derivations
+        .expand(up_fc.ref, up_files.as_slice(), problems.ref, .structural_markers = markers.as_slice())! {
         _ => return false,
     }
     return false while not problems.is_empty();
@@ -602,7 +604,17 @@ where
 
     if has_user_derive {
         var problems = Vec<CompilerDiag>.new();
-        var generated = derivations.expand(fc, all_files.as_slice(), problems.ref)!;
+        let markers =
+            mounted_structural_markers(
+                fc,
+                project,
+                upstream_files.as_slice(),
+                item_records.as_slice(),
+                links.as_slice(),
+            );
+        var generated =
+            derivations
+                .expand(fc, all_files.as_slice(), problems.ref, .structural_markers = markers.as_slice())!;
         var user_problem = false;
         while problems.pop() is d? do {
             if scope.tree.module_for_file(d.primary.file) is mod_id? do {
@@ -840,6 +852,92 @@ pub fn effective_cache_dir(req: SemanticRequest, opts: SessionOptions) -> ?Strin
     default_flimg_cache_dir()
 }
 
+fn collect_structural_markers(
+    fc: *Fcu,
+    files: Slice<luna_hir.FileHir>,
+    standard: ?luna_base.PackageId,
+    paths: Slice<SymId>,
+) -> Vec<DeclId> {
+    var out = Vec<DeclId>.new();
+    let std_pkg? = standard else { return out; }
+    for i in 0usize..files.len() {
+        let file = files[i];
+        continue while file.pkg.* != std_pkg;
+        let mod_sym? = paths.get(file.module.*.index()) else { continue; }
+        continue while fc.strings.get(mod_sym).unwrap_or("") != "std.sync.marker";
+        let owners = file.owners_slice();
+        for j in 0usize..owners.len() {
+            let owner = owners[j].*;
+            continue while owner.item_tag != .trait_def or owner.lexical_parent.is_some();
+            let name = fc.strings.get(owner.name).unwrap_or("");
+            if name == "Send" or name == "Sync" {
+                out.push(owner.decl_id);
+            }
+        }
+    }
+    out
+}
+
+fn mounted_structural_markers(
+    fc: *Fcu,
+    project: *Project,
+    upstream_files: Slice<pipeline_session.UpstreamFileEntry>,
+    item_records: Slice<Tuple<u32, SymId, DeclId, u32>>,
+    links: Slice<?DeclId>,
+) -> Vec<DeclId> {
+    var out = Vec<DeclId>.new();
+    for i in 0usize..item_records.len() {
+        let (kind, _, fcu_decl, aux) = item_records[i].*;
+        continue while kind != 4u32 or (aux != 29u32 and aux != 30u32);
+        for idx in 0usize..links.len() {
+            if links[idx].* == fcu_decl {
+                if DeclId.new(idx.as(u32)) is res_decl? do {
+                    out.push(res_decl);
+                }
+                break;
+            }
+        }
+    }
+    return out while not out.is_empty();
+    let send_sym = fc.strings.lookup("Send");
+    let sync_sym = fc.strings.lookup("Sync");
+    return out while send_sym.is_none() and sync_sym.is_none();
+    for ui in 0usize..upstream_files.len() {
+        let pkg_idx = upstream_files[ui].pkg.*.index();
+        continue while pkg_idx >= project.packages.len();
+        continue while fc.strings.get(project.packages[pkg_idx].name.*).unwrap_or("") != "std";
+        let range = upstream_files[ui].range.*;
+        for off in 0u32..range.len {
+            let fcu_decl? = DeclId.new(range.start + off) else { continue; }
+            let meta = fc.metadata(fcu_decl)! {
+                _ => continue,
+            }
+            continue while not meta.exported;
+            var matched = false;
+            if send_sym is ss? do {
+                if meta.name == ss {
+                    matched = true;
+                }
+            }
+            if sync_sym is sy? do {
+                if meta.name == sy {
+                    matched = true;
+                }
+            }
+            continue while not matched;
+            for idx in 0usize..links.len() {
+                if links[idx].* == fcu_decl {
+                    if DeclId.new(idx.as(u32)) is res_decl? do {
+                        out.push(res_decl);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn module_paths(fc: *Fcu) -> !DriverErr Vec<SymId> where quote scope: *luna_resolve.ResolvedPackageSet {
     var paths = Vec<SymId>.new();
     for i in 0usize..scope.tree.modules.len() {
@@ -947,7 +1045,9 @@ fn compile_resolved(
 
     let paths = module_paths<scope>(fc)!;
     var problems = Vec<CompilerDiag>.new();
-    var generated = derivations.expand(fc, files.as_slice(), problems.ref)!;
+    let markers = collect_structural_markers(fc, files.as_slice(), standard, paths.as_slice());
+    var generated =
+        derivations.expand(fc, files.as_slice(), problems.ref, .structural_markers = markers.as_slice())!;
 
     if not problems.is_empty() {
         while problems.pop() is d? do {
@@ -2193,6 +2293,343 @@ test upstream_cache_mounted_specialization_of_private_methods_and_inline_if {
         _ => {},
     }
     std.fs.remove_file(std.fmt.format("{}/dep/src/extra.fl", root.as_str()).as_str())! {
+        _ => {},
+    }
+    cleanup_upstream_fixture(root.as_str());
+}
+
+test upstream_cache_mounted_stateless_allocator_with_capacity_reserve_slow_and_drop {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-up-alloc-{}-{}", std.process.id(), stamp);
+    let dep_dir = std.fmt.format("{}/dep/src", root.as_str());
+    let app_dir = std.fmt.format("{}/app/src", root.as_str());
+    let cache_dir = std.fmt.format("{}/cache", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    let sysroot_dir = std.fmt.format("{}/sysroot", root.as_str());
+    let sr_attrs = join_paths(sysroot_dir.as_str(), "attrs");
+    let sr_builtin = join_paths(sysroot_dir.as_str(), "builtin");
+    let sr_build = join_paths(sysroot_dir.as_str(), "build");
+    let sr_meta = join_paths(sysroot_dir.as_str(), "meta");
+    let sr_std = join_paths(sysroot_dir.as_str(), "std");
+    let sr_verif = join_paths(sysroot_dir.as_str(), "verification");
+    std.fs.create_dir_all(dep_dir.as_str()).unwrap();
+    std.fs.create_dir_all(app_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+    std.fs.create_dir_all(sr_attrs.as_str()).unwrap();
+    std.fs.create_dir_all(sr_builtin.as_str()).unwrap();
+    std.fs.create_dir_all(sr_build.as_str()).unwrap();
+    std.fs.create_dir_all(sr_meta.as_str()).unwrap();
+    std.fs.create_dir_all(sr_std.as_str()).unwrap();
+    std.fs.create_dir_all(sr_verif.as_str()).unwrap();
+
+    std.fs.write_str(join_paths(sr_attrs.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(sr_builtin.as_str(), "lib.fl").as_str(),
+            "pub mod prelude {}\n"
+            "pub trait Linear {}\n"
+            "pub trait Once :- Linear {}\n"
+            "impl Once for T where T {}\n"
+            "pub trait Drop {\n"
+            "    fn drop(*self);\n"
+            "}\n"
+            "pub trait Clone :- Once {\n"
+            "    spec fn clone_view(*self) -> MemoryView {\n"
+            "        empty_view()\n"
+            "    }\n"
+            "    fn clone(*self) -> &Self.as(Clone).clone_view(self) Self;\n"
+            "}\n"
+            "pub trait Copy :- Clone {}\n"
+            "impl Clone for bool { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for bool {}\n"
+            "impl Clone for void { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for void {}\n"
+            "impl Clone for u8 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for u8 {}\n"
+            "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for i32 {}\n"
+            "impl Clone for u64 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for u64 {}\n"
+            "impl Clone for usize { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for usize {}\n"
+            "impl Clone for *T where T {\n"
+            "    spec fn clone_view(*self) -> MemoryView {\n"
+            "        self.*'refcell\n"
+            "    }\n"
+            "    fn clone(*self) -> Self { self.* }\n"
+            "}\n"
+            "impl Copy for *T where T {}\n",
+        )
+        .unwrap();
+    std.fs.write_str(join_paths(sr_build.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(sr_meta.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(sr_std.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(sr_verif.as_str(), "lib.fl").as_str(),
+            "pub const mem_read = .mem_read'builtin;\n"
+            "pub const mem_write = .mem_write'builtin;\n"
+            "pub const mem_connect = .mem_connect'builtin;\n"
+            "pub const mem_system = .mem_system'builtin;\n"
+            "pub const mem_empty_view = .mem_empty_view'builtin;\n"
+            "pub const mem_empty_effect = .mem_empty_effect'builtin;\n"
+            "pub mod prelude {\n"
+            "    pub spec fn read(...views: MemoryView) -> MemoryEffect { mem_read(views) }\n"
+            "    pub spec fn write(...views: MemoryView) -> MemoryEffect { mem_write(views) }\n"
+            "    pub spec fn connect(holder: MemoryView, target: MemoryView) -> MemoryEffect { mem_connect(holder, target) }\n"
+            "    pub spec fn system() -> MemoryEffect { mem_system() }\n"
+            "    pub spec fn empty_view() -> MemoryView { mem_empty_view() }\n"
+            "    pub spec fn empty_effect() -> MemoryEffect { mem_empty_effect() }\n"
+            "}\n",
+        )
+        .unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/package.fl", root.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"allocdep\", version: \"1.0.0\", entry: \"src/lib.fl\" }",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/src/lib.fl", root.as_str()).as_str(),
+            "pub trait Allocator {\n"
+            "    spec fn alloc_state_view(*self) -> MemoryView {\n"
+            "        self'refcell\n"
+            "    }\n"
+            "    fn allocate(*self, n: usize) -> usize\n"
+            "    where\n"
+            "        outcomes write(Self.alloc_state_view(self)) and system();\n"
+            "    fn reallocate(*self, old_addr: usize, n: usize) -> usize\n"
+            "    where\n"
+            "        outcomes write(Self.alloc_state_view(self)) and system();\n"
+            "    fn deallocate(*self, addr: usize)\n"
+            "    where\n"
+            "        outcomes write(Self.alloc_state_view(self)) and system();\n"
+            "}\n"
+            "pub struct SystemAllocator {\n"
+            "    const GLOBAL: SystemAllocator = SystemAllocator {}\n"
+            "    pub const default: *SystemAllocator = GLOBAL.ref;\n"
+            "}\n"
+            "impl Allocator for SystemAllocator {\n"
+            "    spec fn alloc_state_view(*self) -> MemoryView {\n"
+            "        empty_view()\n"
+            "    }\n"
+            "    fn allocate(*self, n: usize) -> usize {\n"
+            "        inline if true { n * 10usize } else { 0usize }\n"
+            "    }\n"
+            "    fn reallocate(*self, old_addr: usize, n: usize) -> usize {\n"
+            "        inline if true { old_addr + n * 5usize } else { 0usize }\n"
+            "    }\n"
+            "    fn deallocate(*self, _addr: usize) {\n"
+            "        inline if true {} else {}\n"
+            "    }\n"
+            "}\n"
+            "pub struct MiniVec\n"
+            "where\n"
+            "    T,\n"
+            "    .A: Type = SystemAllocator,\n"
+            "    requires A :- Allocator,\n"
+            "    quote .allocator: lift *A = SystemAllocator.default,\n"
+            "{\n"
+            "    raw_addr: usize,\n"
+            "    raw_len: usize,\n"
+            "    raw_cap: usize,\n"
+            "    marker: ?T,\n"
+            "}\n"
+            "impl MiniVec<T, .A = A, .allocator = alloc>\n"
+            "where\n"
+            "    T,\n"
+            "    A: Type,\n"
+            "    requires A :- Allocator,\n"
+            "    quote alloc: lift *A,\n"
+            "{\n"
+            "    pub fn with_capacity_raw(capacity: usize) -> Self {\n"
+            "        let addr = alloc.allocate(capacity);\n"
+            "        MiniVec<T, .A = A, .allocator = alloc> {\n"
+            "            raw_addr: addr,\n"
+            "            raw_len: 0usize,\n"
+            "            raw_cap: capacity,\n"
+            "            marker: null,\n"
+            "        }\n"
+            "    }\n"
+            "    fn reserve_slow(*self, additional: usize) {\n"
+            "        let next_cap = self.raw_cap.* + additional;\n"
+            "        let addr = alloc.reallocate(self.raw_addr.*, next_cap);\n"
+            "        self.raw_addr.* = addr;\n"
+            "        self.raw_cap.* = next_cap;\n"
+            "    }\n"
+            "    pub fn push(*self, comptime EXTRA: usize, delta: usize) {\n"
+            "        inline if EXTRA > 0usize {\n"
+            "            self.reserve_slow(EXTRA);\n"
+            "        }\n"
+            "        self.raw_len.* = self.raw_len.* + delta;\n"
+            "    }\n"
+            "    pub fn score(*self) -> usize {\n"
+            "        self.raw_addr.* + self.raw_len.* + self.raw_cap.*\n"
+            "    }\n"
+            "}\n"
+            "impl builtin.Drop for MiniVec<T, .A = A, .allocator = alloc>\n"
+            "where\n"
+            "    T,\n"
+            "    A: Type,\n"
+            "    requires A :- Allocator,\n"
+            "    quote alloc: lift *A,\n"
+            "{\n"
+            "    fn drop(*self) {\n"
+            "        alloc.deallocate(self.raw_addr.*);\n"
+            "    }\n"
+            "}\n"
+            "pub struct MiniText {\n"
+            "    bytes: MiniVec<u8>,\n"
+            "}\n"
+            "impl MiniText {\n"
+            "    pub fn new(cap: usize) -> Self {\n"
+            "        Self { bytes: MiniVec<u8>.with_capacity_raw(cap) }\n"
+            "    }\n"
+            "    pub fn append_byte(*self, _b: u8) {\n"
+            "        self.bytes.push(1usize, 1usize);\n"
+            "    }\n"
+            "    pub fn score(*self) -> usize {\n"
+            "        self.bytes.score()\n"
+            "    }\n"
+            "}\n",
+        )
+        .unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/package.fl", root.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"app\", version: \"1.0.0\", entry: \"src/lib.fl\", "
+            "dependencies: { allocdep: { path: \"../dep\" } } }",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/src/lib.fl", root.as_str()).as_str(),
+            "use allocdep.{MiniText, MiniVec};\n"
+            "pub fn main() -> i32 {\n"
+            "    var v = MiniVec<u64>.with_capacity_raw(2usize);\n"
+            "    v.ref.push(1usize, 1usize);\n"
+            "    var s = MiniText.new(1usize);\n"
+            "    s.ref.append_byte(65u8);\n"
+            "    (v.ref.score() + s.ref.score()).as(i32)\n"
+            "}\n",
+        )
+        .unwrap();
+
+    let app = std.fmt.format("{}/app", root.as_str());
+    let out_bin = join_paths(out_dir.as_str(), "app_alloc_bin");
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = false;
+    opts.backend = requests.BackendKind.tpde;
+    opts.opt_level = 0u8;
+
+    -- 1. Cold native TPDE build publishes upstream `.up.flimg` + `.up.flres` and executes.
+    --    v: addr=20+15=35, len=1, cap=3 -> 39; s: addr=10+10=20, len=1, cap=2 -> 23; total=62.
+    let build_req = SemanticRequest {
+        path: app.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: cache_dir.as_str(),
+        output: out_bin.as_str(),
+    }
+    let cold_build = process(.build_cmd(.native_object), build_req, opts).unwrap();
+    assert_ok_response(cold_build.ref, "cold-alloc-build");
+    var cold_cmd = std.process.Command.new(out_bin.as_str());
+    std.panic.assert_eq(linker.exit_code(cold_cmd.status().unwrap()), 62i32);
+
+    -- 2. Edit downstream only so warm build mounts upstream `.up.flimg` and specializes
+    --    `with_capacity_raw`, `reserve_slow`, `push`, and `Drop` with immutable `GLOBAL`.
+    --    v: addr=30+20=50, len=1, cap=4 -> 55; s: addr=10+10=20, len=1, cap=2 -> 23; total=78.
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/src/lib.fl", root.as_str()).as_str(),
+            "use allocdep.{MiniText, MiniVec};\n"
+            "pub fn main() -> i32 {\n"
+            "    var v = MiniVec<u64>.with_capacity_raw(3usize);\n"
+            "    v.ref.push(1usize, 1usize);\n"
+            "    var s = MiniText.new(1usize);\n"
+            "    s.ref.append_byte(66u8);\n"
+            "    (v.ref.score() + s.ref.score()).as(i32)\n"
+            "}\n",
+        )
+        .unwrap();
+
+    var sources = SourceMap.new();
+    var diags = Vec<CompilerDiag>.new();
+    var fc = Fcu.new(opts.target);
+    let proj = read_project(build_req, opts, sources.ref, fc.ref.strings).unwrap();
+    let tier = select_upstream_tier(proj.ref).unwrap();
+    var bindings = codegen.Bindings {}
+    var exps = Vec<luna_resolve.ExpansionRecord>.new();
+    let attempt =
+        compile_mounted(
+            fc.ref,
+            proj.ref,
+            sources.ref,
+            diags.ref,
+            opts.jobs,
+            build_req.fuel,
+            "",
+            false,
+            bindings.ref,
+            exps.ref,
+            tier,
+            cache_dir.as_str(),
+            opts.target,
+        )
+            .unwrap();
+    std.panic.assert(attempt matches .compiled(_));
+    std.panic.assert_eq(fc.ref.mounted_image_count(), 1usize);
+    std.panic.assert(diags.is_empty());
+
+    let warm_build = process(.build_cmd(.native_object), build_req, opts).unwrap();
+    assert_ok_response(warm_build.ref, "warm-alloc-build");
+    var warm_cmd = std.process.Command.new(out_bin.as_str());
+    std.panic.assert_eq(linker.exit_code(warm_cmd.status().unwrap()), 78i32);
+
+    std.fs.read_dir(out_dir.as_str()) match {
+        entries! => {
+            for i in 0usize..entries.len() {
+                let p = join_paths(out_dir.as_str(), entries[i].file_name());
+                std.fs.remove_file(p.as_str())! {
+                    _ => {},
+                }
+            }
+        },
+        error _ => {},
+    }
+    std.fs.remove_dir(out_dir.as_str())! {
+        _ => {},
+    }
+    let sr_dirs =
+        [
+            sr_attrs.as_str(),
+            sr_builtin.as_str(),
+            sr_build.as_str(),
+            sr_meta.as_str(),
+            sr_std.as_str(),
+            sr_verif.as_str(),
+        ];
+    for i in 0usize..sr_dirs.len() {
+        let dir = sr_dirs[i].*;
+        let f = join_paths(dir, "lib.fl");
+        std.fs.remove_file(f.as_str())! {
+            _ => {},
+        }
+        std.fs.remove_dir(dir)! {
+            _ => {},
+        }
+    }
+    std.fs.remove_dir(sysroot_dir.as_str())! {
         _ => {},
     }
     cleanup_upstream_fixture(root.as_str());
