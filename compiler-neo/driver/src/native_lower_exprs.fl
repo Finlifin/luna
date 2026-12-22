@@ -402,6 +402,15 @@ impl:exprs FlowLowerer {
                 }
                 self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin)
             },
+            .runtime_global => {
+                if DeclId.new(data) is gdecl? do {
+                    let sym =
+                        self.rodata.*.lookup_static_sym(gdecl).unwrap_or(self.lookup_decl_symbol(gdecl));
+                    let imp_idx = self.intern_import(sym);
+                    return self.emit_inline(rid, .static_addr, ty, imp_idx.as(u64), span, origin);
+                }
+                self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin)
+            },
             _ => self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin),
         }
     }

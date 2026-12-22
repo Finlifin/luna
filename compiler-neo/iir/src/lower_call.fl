@@ -367,11 +367,13 @@ impl:calls Lower {
         }
 
         self.fields(p.ref, bindings)!;
-        if reference is .call(.function { decl: _, arguments }) do {
+        let post_body = self.body.*;
+        let post_ref = BodyExprView<.body = post_body> { id: callee }
+        if post_ref is .call(.function { decl: _, arguments }) do {
             p.word(arguments.len().as(u32));
 
             for i in 0usize..arguments.len() {
-                let arg = arguments.get(body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                let arg = arguments.get(self.body.*.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
                 p.ty(self.specialize(arg)!);
             }
         } else {

@@ -199,8 +199,15 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
             }
         }
         if forwarding.is_empty() {
+            let alloc_only = is_unranged_refcell(input, id);
             for i in 0usize..paths.len() {
-                luna_verify.append_view_root(fc.pool, paths.get(i).unwrap(), words.ref)! {
+                luna_verify
+                    .append_view_root(
+                        fc.pool,
+                        paths.get(i).unwrap(),
+                        words.ref,
+                        .alloc_only = alloc_only,
+                    )! {
                     _ => return error DriverErr.CompilationFailed,
                 }
             }
@@ -230,6 +237,28 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
                 .effect_views = views.as_slice(),
             );
     }
+}
+
+fn is_unranged_refcell(input: UnitInput, decl: DeclId) -> bool {
+    let owner? = input.owner(decl) else { return false; }
+    return false while not owner.modifiers.is_spec;
+    let body? = owner.body else { return false; }
+    let h = input.hir;
+    var id = body;
+    for _ in 0usize..128usize {
+        let row? = h.node(id) else { return false; }
+        let .expr(e) = row.element else { return false; }
+        let tag? = h.expr_tag(e) else { return false; }
+        if tag matches .block_expr or .return_expr {
+            return false while row.children.len != 1u32;
+            let next? = h.child(id, 0usize) else { return false; }
+            id = next;
+            continue;
+        }
+        let view? = row.view else { return false; }
+        return tag == .take_view and view.kind == .take_ref_cell and row.children.len == 1u32;
+    }
+    false
 }
 
 fn exit_candidate(input: UnitInput, decl: DeclId) -> bool {

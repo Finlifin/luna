@@ -1527,3 +1527,117 @@ test wave36_bitops_and_scalar_f32_math_tpde_and_max_opt_zero_dep_e2e {
         std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
     }
 }
+
+test wave37_global_static_drop_delivery_and_runtime_global_tpde_e2e {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let sysroot_dir = join_paths(scratch.path.as_str(), "sysroot");
+    let attrs_dir = join_paths(sysroot_dir.as_str(), "attrs");
+    let builtin_dir = join_paths(sysroot_dir.as_str(), "builtin");
+    let build_dir = join_paths(sysroot_dir.as_str(), "build");
+    let meta_dir = join_paths(sysroot_dir.as_str(), "meta");
+    let std_dir = join_paths(sysroot_dir.as_str(), "std");
+    let verif_dir = join_paths(sysroot_dir.as_str(), "verification");
+    std.fs.create_dir_all(attrs_dir.as_str()).unwrap();
+    std.fs.create_dir_all(builtin_dir.as_str()).unwrap();
+    std.fs.create_dir_all(build_dir.as_str()).unwrap();
+    std.fs.create_dir_all(meta_dir.as_str()).unwrap();
+    std.fs.create_dir_all(std_dir.as_str()).unwrap();
+    std.fs.create_dir_all(verif_dir.as_str()).unwrap();
+
+    std.fs.write_str(join_paths(attrs_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(builtin_dir.as_str(), "lib.fl").as_str(),
+            "pub mod prelude {}\n"
+            "pub trait Linear {}\n"
+            "pub trait Once :- Linear {}\n"
+            "impl Once for T where T {}\n"
+            "pub trait Drop {\n"
+            "    fn drop(*self);\n"
+            "}\n"
+            "pub trait Clone :- Once {\n"
+            "    fn clone(*self) -> Self;\n"
+            "}\n"
+            "pub trait Copy :- Clone {}\n"
+            "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for i32 {}\n"
+            "impl Clone for *T where T { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for *T where T {}\n",
+        )
+        .unwrap();
+    std.fs.write_str(join_paths(build_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(meta_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(std_dir.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();
+    std.fs.write_str(join_paths(verif_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+
+    let src_path = join_paths(scratch.path.as_str(), "global_drop_delivery_e2e.fl");
+    let source =
+        "struct GlobalBias {\n"
+        "    bias: i32,\n"
+        "}\n"
+        "const GLOBAL_BIAS: GlobalBias = GlobalBias { bias: 40i32 }\n"
+        "const DEFAULT_BIAS: *GlobalBias = GLOBAL_BIAS.ref;\n"
+        "struct Tracker\n"
+        "where\n"
+        "    quote .sink: lift *GlobalBias = DEFAULT_BIAS,\n"
+        "{\n"
+        "    out: *i32,\n"
+        "    extra: i32,\n"
+        "}\n"
+        "impl builtin.Drop for Tracker<.sink = sink>\n"
+        "where\n"
+        "    quote sink: lift *GlobalBias,\n"
+        "{\n"
+        "    fn drop(*self) {\n"
+        "        let p = self.out.*;\n"
+        "        p.* = sink.bias.* + self.extra.*;\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var total: i32 = 0i32;\n"
+        "    do {\n"
+        "        let _t = Tracker { out: total.ref, extra: 2i32 }\n"
+        "    }\n"
+        "    total\n"
+        "}\n";
+    std.fs.write_str(src_path.as_str(), source).unwrap();
+
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    let levels = [0u8, 3u8];
+    let cpus = [TargetCpuProfile.baseline, TargetCpuProfile.x86_64_v3];
+    for i in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[i].*;
+        opts.opt_level = levels[i].*;
+        opts.target_cpu = cpus[i].*;
+        let bin_path =
+            join_paths(scratch.path.as_str(), if i == 0usize { "gdrop_tpde" } else { "gdrop_maxopt" });
+        var engine = DriverEngine.new(opts);
+        let res =
+            engine
+                .execute_semantic(
+                    .build_cmd(.native_object),
+                    SemanticRequest {
+                        path: src_path.as_str(),
+                        sysroot: sysroot_dir.as_str(),
+                        output: bin_path.as_str(),
+                    },
+                )
+                .unwrap();
+        if not res.diagnostics.is_empty() or res.exit_code != 0i32 {
+            let msg = if res.diagnostics.is_empty() {
+                res.payload.as_str()
+            } else {
+                res.diagnostics[0usize].message.as_str()
+            }
+            std
+                .panic
+                .panic("wave37 global drop delivery e2e backend={} exit={} msg={}", i, res.exit_code, msg);
+        }
+        assert_zero_dep_static_elf64(bin_path.as_str());
+        std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
+    }
+}

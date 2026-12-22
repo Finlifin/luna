@@ -20,6 +20,8 @@ use luna_hydrate.{
     compute_global_link_plan,
     deserialize_hotpatch_state,
     encode_flprod,
+    find_unresolved_symbols_in_headers,
+    find_unresolved_symbols_in_products,
     link_path_parallel_products,
     link_path_streaming_to_file,
     patch_elf_file_in_place,
@@ -56,6 +58,25 @@ fn fail_hydrate(fc: *Fcu, stage: str, detail: str) -> DriverErr {
     let decl = luna_base.DeclId.new(0u32).unwrap();
     let _ = codegen.failure(fc, decl, stage, detail);
     DriverErr.LinkFailed
+}
+
+fn format_unresolved_hydrate_detail(fc: *Fcu, prefix: str, missing: Slice<SymId>) -> String {
+    var msg = std.fmt.format("{}: UnresolvedSymbol", prefix);
+    return msg while missing.is_empty();
+    msg.push_str(" (missing: ");
+    let cap = missing.len().min(8usize);
+    for i in 0usize..cap {
+        if i > 0usize {
+            msg.push_str(", ");
+        }
+        let s = fc.strings.get(missing[i].*).unwrap_or("<unknown>");
+        msg.push_str(s);
+    }
+    if missing.len() > cap {
+        std.fmt.format_into(msg.ref, ", +{} more", missing.len() - cap);
+    }
+    msg.push_str(")");
+    msg
 }
 
 fn build_hydration_graph(
@@ -145,6 +166,22 @@ where
         compute_global_link_plan(sorted_hdrs.as_slice(), fc.strings, link_cfg),
     )! {
         e => {
+            if e == HydrateErr.UnresolvedSymbol {
+                let missing = find_unresolved_symbols_in_headers(
+                    sorted_hdrs.as_slice(),
+                    fc.strings,
+                    link_cfg,
+                )! {
+                    _ => Vec<SymId>.new(),
+                }
+                let dmsg =
+                    format_unresolved_hydrate_detail(
+                        fc,
+                        "compute_global_link_plan failed",
+                        missing.as_slice(),
+                    );
+                return error fail_hydrate(fc, "hydrate hotpatch", dmsg.as_str());
+            }
             let dmsg = std.fmt.format("compute_global_link_plan failed: {}", e'tag_name);
             return error fail_hydrate(fc, "hydrate hotpatch", dmsg.as_str());
         },
@@ -343,6 +380,26 @@ where
         link_path_streaming_to_file(slices.as_slice(), fc.strings, output_path, scfg),
     )! {
         e => {
+            if e == HydrateErr.UnresolvedSymbol {
+                var prod_ptrs = Vec<*CguProduct>.with_capacity(products.len());
+                for i in 0usize..products.len() {
+                    prod_ptrs.push(products.get_ref(i).unwrap());
+                }
+                let missing = find_unresolved_symbols_in_products(
+                    prod_ptrs.as_slice(),
+                    fc.strings,
+                    link_cfg,
+                )! {
+                    _ => Vec<SymId>.new(),
+                }
+                let dmsg =
+                    format_unresolved_hydrate_detail(
+                        fc,
+                        "link_path_streaming_to_file failed",
+                        missing.as_slice(),
+                    );
+                return error fail_hydrate(fc, "hydrate streaming link", dmsg.as_str());
+            }
             let dmsg = std.fmt.format("link_path_streaming_to_file failed: {}", e'tag_name);
             return error fail_hydrate(fc, "hydrate streaming link", dmsg.as_str());
         },
@@ -400,6 +457,22 @@ where
         link_path_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg),
     )! {
         e => {
+            if e == HydrateErr.UnresolvedSymbol {
+                let missing = find_unresolved_symbols_in_products(
+                    prod_ptrs.as_slice(),
+                    fc.strings,
+                    link_cfg,
+                )! {
+                    _ => Vec<SymId>.new(),
+                }
+                let dmsg =
+                    format_unresolved_hydrate_detail(
+                        fc,
+                        "link_path_parallel_products failed",
+                        missing.as_slice(),
+                    );
+                return error fail_hydrate(fc, "hydrate link", dmsg.as_str());
+            }
             let dmsg = std.fmt.format("link_path_parallel_products failed: {}", e'tag_name);
             return error fail_hydrate(fc, "hydrate link", dmsg.as_str());
         },

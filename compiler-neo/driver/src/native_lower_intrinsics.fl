@@ -2956,6 +2956,59 @@ impl:intrinsics FlowLowerer {
         }
 
         -- 1. `X86` architectural intrinsics (`syscall0..6`, `pause`, `lfence`/`sfence`/`mfence`, `prefetch_t0`).
+        -- Match canonical `IntrinsicOperation` codes directly first so upstream/aliased decls never fall through.
+        if op_opt is xop? do {
+            let direct_sc: ?str = xop match {
+                .x86_syscall0 => "flurry_syscall0",
+                .x86_syscall1 => "flurry_syscall1",
+                .x86_syscall2 => "flurry_syscall2",
+                .x86_syscall3 => "flurry_syscall3",
+                .x86_syscall4 => "flurry_syscall4",
+                .x86_syscall5 => "flurry_syscall5",
+                .x86_syscall6 => "flurry_syscall6",
+                _ => null,
+            }
+            if direct_sc is stub_name? do {
+                let sym = intern_driver_sym(self.fc.*, stub_name)!;
+                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
+            }
+            if xop == .x86_pause {
+                return self.emit_cpu_hint_packet(rid, .pause, null, 0i32, span, inst);
+            }
+            if xop == .x86_lfence or xop == .x86_sfence {
+                return self
+                    .emit_atomic_packet(
+                        rid,
+                        .compiler_fence,
+                        0u32,
+                        FlowAtomicOrdering.acq_rel.code(),
+                        null,
+                        ty,
+                        Slice<FlowValId>.empty(),
+                        false,
+                        span,
+                        inst,
+                    );
+            }
+            if xop == .x86_mfence {
+                return self
+                    .emit_atomic_packet(
+                        rid,
+                        .fence,
+                        0u32,
+                        FlowAtomicOrdering.seq_cst.code(),
+                        null,
+                        ty,
+                        Slice<FlowValId>.empty(),
+                        false,
+                        span,
+                        inst,
+                    );
+            }
+            if xop == .x86_prefetch_t0 and args.len() >= 1usize {
+                return self.emit_cpu_hint_packet(rid, .prefetch_t0, args[0usize].*, 0i32, span, inst);
+            }
+        }
         let target_decl_name = self.fc.*.metadata(call.target) match {
             dmeta! => self.fc.*.strings.get(dmeta.name).unwrap_or(""),
             error _ => "",
