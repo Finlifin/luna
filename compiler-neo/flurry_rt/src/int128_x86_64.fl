@@ -2,7 +2,8 @@
     Linux x86-64 two-word arithmetic leaf. rdi and rsi point to little-endian
     operands. Return rdx:rax, using only caller-saved registers and no stack.
     edx selects add/sub/mul/div/rem (0..4), signed inputs (8) and checked
-    overflow (16). Internal mask 32 denotes a negative result.
+    overflow (16). With 16 set, bit 64 requests an overflow predicate
+    in eax for add/sub/mul instead of trapping. Internal mask 32 denotes a negative result.
 
     Addition and subtraction use the high word's carry or overflow flag.
     For product and division, normalize magnitudes first. Accumulate both
@@ -13,7 +14,7 @@
 -}
 use std.prelude.*;
 
-pub fn flurry_int128_x86_64_bytes() -> Array<u8, 320usize> {
+pub fn flurry_int128_x86_64_bytes() -> Array<u8, 348usize> {
     [
         -- flurry_int128
         0x89u8, 0xD1u8, -- mov ecx,edx
@@ -25,7 +26,7 @@ pub fn flurry_int128_x86_64_bytes() -> Array<u8, 320usize> {
         0x83u8, 0xE7u8, 0x07u8, -- and edi,0x7
         0x74u8, 0x0Du8, -- je 24 <plus>
         0x83u8, 0xFFu8, 0x01u8, -- cmp edi,0x1
-        0x75u8, 0x2Cu8, -- jne 48 <magnitude>
+        0x75u8, 0x35u8, -- jne 51 <magnitude>
         0x4Cu8, 0x29u8, 0xC0u8, -- sub rax,r8
         0x4Cu8, 0x19u8, 0xCAu8, -- sbb rdx,r9
         0xEBu8, 0x06u8, -- jmp 2a <check>
@@ -40,33 +41,35 @@ pub fn flurry_int128_x86_64_bytes() -> Array<u8, 320usize> {
         0xF6u8, 0xC1u8, 0x08u8, -- test cl,0x8
         0x45u8, 0x0Fu8, 0x45u8, 0xC1u8, -- cmovne r8d,r9d
         0x45u8, 0x84u8, 0xC0u8, -- test r8b,r8b
-        0x0Fu8, 0x85u8, 0xF7u8, 0x00u8, 0x00u8, 0x00u8, -- jne 13e <trap>
+        0x0Fu8, 0x85u8, 0x08u8, 0x01u8, 0x00u8, 0x00u8, -- jne 14f <trap>
         -- done
+        0xF6u8, 0xC1u8, 0x40u8, -- test cl,0x40
+        0x0Fu8, 0x85u8, 0xFCu8, 0x00u8, 0x00u8, 0x00u8, -- jne 14c <no_overflow>
         0xC3u8, -- ret
         -- magnitude
         0xF6u8, 0xC1u8, 0x08u8, -- test cl,0x8
-        0x74u8, 0x29u8, -- je 76 <unsigned>
+        0x74u8, 0x29u8, -- je 7f <unsigned>
         0x48u8, 0x85u8, 0xD2u8, -- test rdx,rdx
-        0x79u8, 0x0Du8, -- jns 5f <positive_a>
+        0x79u8, 0x0Du8, -- jns 68 <positive_a>
         0x48u8, 0xF7u8, 0xDAu8, -- neg rdx
         0x48u8, 0xF7u8, 0xD8u8, -- neg rax
         0x48u8, 0x83u8, 0xDAu8, 0x00u8, -- sbb rdx,0x0
         0x83u8, 0xC9u8, 0x20u8, -- or ecx,0x20
         -- positive_a
         0x4Du8, 0x85u8, 0xC9u8, -- test r9,r9
-        0x79u8, 0x12u8, -- jns 76 <unsigned>
+        0x79u8, 0x12u8, -- jns 7f <unsigned>
         0x49u8, 0xF7u8, 0xD9u8, -- neg r9
         0x49u8, 0xF7u8, 0xD8u8, -- neg r8
         0x49u8, 0x83u8, 0xD9u8, 0x00u8, -- sbb r9,0x0
         0x83u8, 0xFFu8, 0x04u8, -- cmp edi,0x4
-        0x74u8, 0x03u8, -- je 76 <unsigned>
+        0x74u8, 0x03u8, -- je 7f <unsigned>
         0x83u8, 0xF1u8, 0x20u8, -- xor ecx,0x20
         -- unsigned
         0x83u8, 0xFFu8, 0x02u8, -- cmp edi,0x2
-        0x74u8, 0x49u8, -- je c4 <product>
+        0x74u8, 0x49u8, -- je cd <product>
         0x4Du8, 0x89u8, 0xC2u8, -- mov r10,r8
         0x4Du8, 0x09u8, 0xCAu8, -- or r10,r9
-        0x0Fu8, 0x84u8, 0xB7u8, 0x00u8, 0x00u8, 0x00u8, -- je 13e <trap>
+        0x0Fu8, 0x84u8, 0xBFu8, 0x00u8, 0x00u8, 0x00u8, -- je 14f <trap>
         0x45u8, 0x31u8, 0xD2u8, -- xor r10d,r10d
         0x45u8, 0x31u8, 0xDBu8, -- xor r11d,r11d
         0xBEu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, -- mov esi,0x80
@@ -76,22 +79,22 @@ pub fn flurry_int128_x86_64_bytes() -> Array<u8, 320usize> {
         0x4Du8, 0x11u8, 0xD2u8, -- adc r10,r10
         0x4Du8, 0x11u8, 0xDBu8, -- adc r11,r11
         0x4Du8, 0x39u8, 0xCBu8, -- cmp r11,r9
-        0x72u8, 0x10u8, -- jb b3 <skip>
-        0x77u8, 0x05u8, -- ja aa <subtract>
+        0x72u8, 0x10u8, -- jb bc <skip>
+        0x77u8, 0x05u8, -- ja b3 <subtract>
         0x4Du8, 0x39u8, 0xC2u8, -- cmp r10,r8
-        0x72u8, 0x09u8, -- jb b3 <skip>
+        0x72u8, 0x09u8, -- jb bc <skip>
         -- subtract
         0x4Du8, 0x29u8, 0xC2u8, -- sub r10,r8
         0x4Du8, 0x19u8, 0xCBu8, -- sbb r11,r9
         0x48u8, 0xFFu8, 0xC0u8, -- inc rax
         -- skip
         0xFFu8, 0xCEu8, -- dec esi
-        0x75u8, 0xDBu8, -- jne 92 <divide_bit>
+        0x75u8, 0xDBu8, -- jne 9b <divide_bit>
         0x83u8, 0xFFu8, 0x04u8, -- cmp edi,0x4
-        0x75u8, 0x53u8, -- jne 10f <sign>
+        0x75u8, 0x53u8, -- jne 118 <sign>
         0x4Cu8, 0x89u8, 0xD0u8, -- mov rax,r10
         0x4Cu8, 0x89u8, 0xDAu8, -- mov rdx,r11
-        0xEBu8, 0x4Bu8, -- jmp 10f <sign>
+        0xEBu8, 0x4Bu8, -- jmp 118 <sign>
         -- product
         0x48u8, 0x89u8, 0xC7u8, -- mov rdi,rax
         0x48u8, 0x89u8, 0xD6u8, -- mov rsi,rdx
@@ -115,31 +118,41 @@ pub fn flurry_int128_x86_64_bytes() -> Array<u8, 320usize> {
         0x4Cu8, 0x89u8, 0xD0u8, -- mov rax,r10
         0x4Cu8, 0x89u8, 0xDAu8, -- mov rdx,r11
         0xF6u8, 0xC1u8, 0x10u8, -- test cl,0x10
-        0x74u8, 0x05u8, -- je 10f <sign>
+        0x74u8, 0x05u8, -- je 118 <sign>
         0x48u8, 0x85u8, 0xFFu8, -- test rdi,rdi
-        0x75u8, 0x2Fu8, -- jne 13e <trap>
+        0x75u8, 0x37u8, -- jne 14f <trap>
         -- sign
         0xF6u8, 0xC1u8, 0x08u8, -- test cl,0x8
-        0x74u8, 0x29u8, -- je 13d <done_signed>
+        0x74u8, 0x29u8, -- je 146 <done_signed>
         0xF6u8, 0xC1u8, 0x10u8, -- test cl,0x10
-        0x74u8, 0x15u8, -- je 12e <apply_sign>
+        0x74u8, 0x15u8, -- je 137 <apply_sign>
         0x48u8, 0x85u8, 0xD2u8, -- test rdx,rdx
-        0x79u8, 0x10u8, -- jns 12e <apply_sign>
+        0x79u8, 0x10u8, -- jns 137 <apply_sign>
         0xF6u8, 0xC1u8, 0x20u8, -- test cl,0x20
-        0x74u8, 0x1Bu8, -- je 13e <trap>
+        0x74u8, 0x23u8, -- je 14f <trap>
         0x49u8, 0x89u8, 0xD0u8, -- mov r8,rdx
         0x4Du8, 0x01u8, 0xC0u8, -- add r8,r8
         0x49u8, 0x09u8, 0xC0u8, -- or r8,rax
-        0x75u8, 0x10u8, -- jne 13e <trap>
+        0x75u8, 0x18u8, -- jne 14f <trap>
         -- apply_sign
         0xF6u8, 0xC1u8, 0x20u8, -- test cl,0x20
-        0x74u8, 0x0Au8, -- je 13d <done_signed>
+        0x74u8, 0x0Au8, -- je 146 <done_signed>
         0x48u8, 0xF7u8, 0xDAu8, -- neg rdx
         0x48u8, 0xF7u8, 0xD8u8, -- neg rax
         0x48u8, 0x83u8, 0xDAu8, 0x00u8, -- sbb rdx,0x0
         -- done_signed
+        0xF6u8, 0xC1u8, 0x40u8, -- test cl,0x40
+        0x75u8, 0x01u8, -- jne 14c <no_overflow>
+        0xC3u8, -- ret
+        -- no_overflow
+        0x31u8, 0xC0u8, -- xor eax,eax
         0xC3u8, -- ret
         -- trap
+        0xF6u8, 0xC1u8, 0x40u8, -- test cl,0x40
+        0x74u8, 0x06u8, -- je 15a <abort>
+        0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, -- mov eax,0x1
+        0xC3u8, -- ret
+        -- abort
         0x0Fu8, 0x0Bu8, -- ud2
     ]
 }

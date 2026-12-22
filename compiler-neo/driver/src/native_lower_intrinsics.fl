@@ -549,6 +549,9 @@ impl:intrinsics FlowLowerer {
     ) -> !DriverErr ?FlowValId {
         if intrinsic_wrapping_binop(op) is bop? do {
             return null while args.len() < 2usize;
+            if wide_integer(ty.term()) {
+                return self.wide_binary(rid, bop, ty, args[0usize].*, args[1usize].*, false, span, inst)!;
+            }
             let raw =
                 self.emit_int_binop(rid, bop, .wrapping, ty, args[0usize].*, args[1usize].*, span, inst);
             return self.emit_canonicalize_int(rid, raw, ty, span, inst);
@@ -729,6 +732,20 @@ impl:intrinsics FlowLowerer {
             (op == .scalar_add_overflow or op == .scalar_sub_overflow or op == .scalar_mul_overflow)
                 and args.len() >= 2usize
         {
+            let term = self.intrinsic_arg_term(call, 0usize);
+            if wide_integer(term) {
+                let code = op match {
+                    .scalar_add_overflow => 0u64,
+                    .scalar_sub_overflow => 1u64,
+                    _ => 2u64,
+                }
+                -- Request the checked leaf's predicate instead of trapping.
+                let mode = code + (term == TermId.ty_i128).select(8u64, 0u64) + 16u64 + 64u64;
+                let flags = self.emit_const_int(rid, self.ty_u64.*, mode, span);
+                let sym = intern_driver_sym(self.fc.*, "flurry_int128")!;
+                let inputs = [args[0usize].*, args[1usize].*, flags];
+                return self.emit_apply_direct(rid, sym, self.ty_bool.*, inputs.as_slice(), span, inst);
+            }
             return self
                 .lower_intrinsic_overflow_arith(rid, op, call, args[0usize].*, args[1usize].*, span, inst);
         }

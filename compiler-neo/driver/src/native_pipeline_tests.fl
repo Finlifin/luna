@@ -1065,6 +1065,21 @@ test native_string_slice_optional_bounds {
     assert_native_tpde_and_max_opt_exit("string-slice", source, 42i32, .sysroot = "library");
 }
 
+test native_two_word_overflow {
+    let source =
+        "fn check(a: i128, b: u128) -> i32 { "
+        "return 1i32 while a.checked_add(1i128).is_some(); "
+        "return 2i32 while a.wrapping_add(1i128) != i128.MIN; "
+        "return 3i32 while a.checked_add(-1i128).unwrap() != a - 1i128; "
+        "return 4i32 while b.checked_add(1u128).is_some(); "
+        "return 5i32 while b.wrapping_mul(2u128) != b - 1u128; "
+        "return 6i32 while b.checked_mul(2u128).is_some(); "
+        "return 7i32 while (b - b).checked_sub(1u128).is_some(); "
+        "return 8i32 while a.checked_mul(-1i128).unwrap() != -a; 42i32 } "
+        "pub fn main() -> i32 { check(i128.MAX, u128.MAX) }";
+    assert_native_tpde_and_max_opt_exit("two-word-overflow", source, 42i32, .sysroot = "library");
+}
+
 test native_two_word_sysroot {
     let source =
         "fn check(n: u64, text: str) -> i32 { "

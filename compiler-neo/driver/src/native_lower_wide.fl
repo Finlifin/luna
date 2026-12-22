@@ -70,6 +70,16 @@ impl:wide FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
+        if op == .bit_and or op == .bit_or or op == .bit_xor {
+            let word = self.ty_u64.*;
+            let al = self.emit_mem_load(rid, lhs, 0i32, word, false, span, inst);
+            let ah = self.emit_mem_load(rid, lhs, 8i32, word, false, span, inst);
+            let bl = self.emit_mem_load(rid, rhs, 0i32, word, false, span, inst);
+            let bh = self.emit_mem_load(rid, rhs, 8i32, word, false, span, inst);
+            let low = self.emit_int_binop(rid, op, .wrapping, word, al, bl, span, inst);
+            let high = self.emit_int_binop(rid, op, .wrapping, word, ah, bh, span, inst);
+            return self.wide_pair(rid, low, high, span, inst);
+        }
         let code = op match {
             .int_add => 0u64,
             .int_sub => 1u64,

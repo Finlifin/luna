@@ -32,7 +32,7 @@ fn snapshot(
     var fields = Vec<TermId>.new();
     var hash = Blake3Hasher.new();
     if compute_digest {
-        hash.write_str("luna.codegen.inputs.v8");
+        hash.write_str("luna.codegen.inputs.v9");
     }
 
     for i in 0usize..total_decls {
