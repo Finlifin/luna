@@ -15,6 +15,7 @@ use luna_base.StringPool;
 use luna_pipeline.{
     CguProductHeader,
     FLPROD_FLAG_HAS_TLS_CFFI,
+    IPRA_FLAG_EXTERN_C,
     IpraFnSummary,
     PatchPointEntry,
     SECTION_FLAG_WRITABLE,
@@ -34,6 +35,7 @@ pub struct LinkConfig {
     pub enable_ext_tsp: bool = true,
     pub emit_got_for_globals: bool = false,
     pub fast_debug_link: bool = false,
+    pub allow_dynamic_extern_c: bool = true,
 }
 
 derive Clone, Copy, Eq, Debug for LinkConfig;
@@ -50,6 +52,7 @@ impl LinkConfig {
             enable_ext_tsp: true,
             emit_got_for_globals: false,
             fast_debug_link: false,
+            allow_dynamic_extern_c: true,
         }
     }
 
@@ -64,6 +67,7 @@ impl LinkConfig {
             enable_ext_tsp: false,
             emit_got_for_globals: false,
             fast_debug_link: true,
+            allow_dynamic_extern_c: true,
         }
     }
 
@@ -155,6 +159,7 @@ fn register_global_symbols(
                             offset: ex.offset,
                             size: ex.size.as(u64),
                             is_flurry_cgu: is_flurry,
+                            is_extern_c_import: false,
                             interface_hash: wire.interface_hash,
                         },
                     )!;
@@ -178,6 +183,7 @@ fn register_global_symbols(
                             offset: 0u32,
                             size: 0u64,
                             is_flurry_cgu: is_flurry,
+                            is_extern_c_import: im.is_extern_c,
                             interface_hash: null,
                         },
                     )!;
@@ -308,19 +314,23 @@ fn run_ipra_stage(
     var patch_owners = Vec<u32>.new();
     for cgu_i in 0usize..cgu_count {
         let h = headers[cgu_i].*;
-        let summary = h.ipra.*;
+        var summary = h.ipra.*;
         if h.certified_max_frame() is bound? do {
             return error HydrateErr.CertifiedBoundExceeded while summary.actual_frame_bytes > bound;
         }
-        ipra_in.try_push(summary)!;
         let imp_ids = cgu_import_sym_ids.get_ref(cgu_i).unwrap();
         for im_i in 0usize..imp_ids.len() {
             let gid = imp_ids.get(im_i).unwrap();
             let slot = symtab.slot_ref(gid).unwrap();
-            if slot.winner_cgu() is wc? do {
-                call_pairs.try_push((cgu_i.as(u32), wc.raw_u32()))!;
+            if slot.winner_rank() >= RANK_WEAK {
+                if slot.winner_cgu() is wc? do {
+                    call_pairs.try_push((cgu_i.as(u32), wc.raw_u32()))!;
+                }
+            } else if slot.is_extern_c_import.* {
+                summary.abi_flags = builtin.math.bit_or(summary.abi_flags, IPRA_FLAG_EXTERN_C);
             }
         }
+        ipra_in.try_push(summary)!;
         for p in 0usize..h.patch_points.len() {
             all_patches.try_push(h.patch_points.get(p).unwrap())!;
             patch_owners.try_push(cgu_i.as(u32))!;
@@ -404,7 +414,9 @@ pub fn collect_link_graph(
             live_sym_flags.set(imp_ids.get(im_i).unwrap().index(), true);
         }
     }
-    reg.symtab.verify_resolved(live_sym_flags.as_slice())!;
+    reg
+        .symtab
+        .verify_resolved(live_sym_flags.as_slice(), .allow_extern_c_dyn = config.allow_dynamic_extern_c)!;
 
     var icf_leaders = Vec<GlobalSecId>.try_with_capacity(total_secs)!;
     var icf_folded_count: usize = 0usize;

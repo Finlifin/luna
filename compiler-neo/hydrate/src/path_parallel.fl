@@ -10,6 +10,7 @@ use elf64_emit.{
     alloc_zeroed_bytes,
     stamp_build_id,
     write_build_id_bytes,
+    write_elf64_dynamic_sections,
     write_elf64_skeleton,
 }
 use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
@@ -107,6 +108,7 @@ where
         enable_ext_tsp: config.enable_ext_tsp,
         emit_got_for_globals: config.emit_got_for_globals,
         fast_debug_link: config.fast_debug_link,
+        allow_dynamic_extern_c: config.allow_dynamic_extern_c,
     }
 
     let n = products.len();
@@ -135,6 +137,7 @@ where
         plan.shstrtab.as_slice(),
     )
         .use(elf_to_hydrate)!;
+    write_elf64_dynamic_sections(image.as_slice(), plan.elf_layout, plan.dyn_data.ref).use(elf_to_hydrate)!;
     write_got_entries(image.as_slice(), plan.ref)!;
 
     for sorted_i in 0usize..n {
@@ -205,6 +208,7 @@ where
     let enable_ext_tsp = config.enable_ext_tsp;
     let emit_got_for_globals = config.emit_got_for_globals;
     let fast_debug_link = config.fast_debug_link;
+    let allow_dynamic_extern_c = config.allow_dynamic_extern_c;
 
     let n = flprod_buffers.len();
     var products = Vec<CguProduct>.try_with_capacity(n)!;
@@ -227,6 +231,7 @@ where
         enable_ext_tsp: enable_ext_tsp,
         emit_got_for_globals: emit_got_for_globals,
         fast_debug_link: fast_debug_link,
+        allow_dynamic_extern_c: allow_dynamic_extern_c,
     }
     link_path_parallel_products(prod_ptrs.as_slice(), strings, owned_cfg)
 }

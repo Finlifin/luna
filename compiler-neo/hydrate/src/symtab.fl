@@ -38,6 +38,7 @@ pub struct LockFreeSymbolSlot {
     pub def_section_idx: u16,
     pub def_offset: u32,
     pub is_flurry_cgu: bool,
+    pub is_extern_c_import: bool,
     pub interface_hash: ?Digest128,
     pub got_slot_idx: ?u32,
     pub plt_slot_idx: ?u32,
@@ -59,6 +60,7 @@ impl LockFreeSymbolSlot {
             def_section_idx: 0u16,
             def_offset: 0u32,
             is_flurry_cgu: true,
+            is_extern_c_import: false,
             interface_hash: null,
             got_slot_idx: null,
             plt_slot_idx: null,
@@ -129,6 +131,7 @@ pub struct SymbolDefRecord {
     pub offset: u32,
     pub size: u64,
     pub is_flurry_cgu: bool,
+    pub is_extern_c_import: bool = false,
     pub interface_hash: ?Digest128,
 }
 
@@ -260,6 +263,9 @@ where
     {
         let id = self.try_intern_slot(rec.name, rec.name_text_hash)!;
         let slot = self.slots.get_ref(id.index()).unwrap();
+        if rec.is_extern_c_import {
+            slot.is_extern_c_import.* = true;
+        }
         let won = slot.try_claim(rec.rank, rec.cgu.raw_u32(), rec.local_idx);
         if won {
             slot.sym_size.* = rec.size;
@@ -274,16 +280,25 @@ where
     {-
         Enforce global symbol gates across all live symbols:
           1. Reject duplicate strong definitions (`DuplicateStrongSymbol`).
-          2. Reject unresolved non-weak symbols (`UnresolvedSymbol`).
+          2. Reject unresolved non-weak symbols (`UnresolvedSymbol`), unless
+             `allow_extern_c_dyn` is set and the symbol was imported as `is_extern_c`
+             (resolved dynamically via `PT_DYNAMIC` + `.rela.dyn` + `.plt`).
     -}
-    pub fn verify_resolved(*self, live_sym_flags: Slice<bool>) -> !HydrateErr void {
+    pub fn verify_resolved(
+        *self,
+        live_sym_flags: Slice<bool>,
+        .allow_extern_c_dyn: bool = false,
+    ) -> !HydrateErr void {
         for i in 0usize..self.slots.len() {
             let slot = self.slots.get_ref(i).unwrap();
             return error HydrateErr.DuplicateStrongSymbol while slot.has_duplicate_strong();
             let is_live = if i < live_sym_flags.len() { live_sym_flags[i].* } else { true }
             continue while not is_live;
             let rank = slot.winner_rank();
-            return error HydrateErr.UnresolvedSymbol while rank <= RANK_UNDEF;
+            if rank <= RANK_UNDEF {
+                continue while allow_extern_c_dyn and slot.is_extern_c_import.*;
+                return error HydrateErr.UnresolvedSymbol;
+            }
         }
     }
 }

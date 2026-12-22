@@ -314,12 +314,17 @@ where
         bound_val = limit;
         header.try_add_contract(HydrationContract.certified_max_frame { bound_bytes: limit })!;
     }
+    let clamped_callees = if prod_relocs.len() > u16.MAX.as(usize) {
+        u16.MAX
+    } else {
+        prod_relocs.len().as(u16)
+    }
     header.ipra = IpraFnSummary {
         gpr_clobber_mask: ctx.regs.used.*.as(u16),
         vec_clobber_mask: ctx.vec_used.*,
         kmask_clobber: 0u8,
         abi_flags: ipra_flags,
-        callee_count: prod_relocs.len().as(u16),
+        callee_count: clamped_callees,
         actual_frame_bytes: total_frame_bytes,
         certified_bound_bytes: bound_val,
     }
@@ -492,13 +497,37 @@ where
         }
     }
 
-    -- Patch `sub rsp, imm32` in-place + resolve all forward/backward branch fixups.
-    let raw_slice = ctx.code.as_bytes();
-    let f_bv = sub_imm'bitvec;
-    raw_slice[frame_imm_off].* = f_bv[0..8].as(u8);
-    raw_slice[frame_imm_off + 1usize].* = f_bv[8..16].as(u8);
-    raw_slice[frame_imm_off + 2usize].* = f_bv[16..24].as(u8);
-    raw_slice[frame_imm_off + 3usize].* = f_bv[24..32].as(u8);
+    -- Patch `sub rsp, imm32` in-place for frames `< 4 KiB`, or divert to an out-of-line
+    -- 4 KiB stack guard-page probe stub (using ONLY scratch `r11`) when `sub_imm >= 4096`.
+    if sub_imm < 4096u32 {
+        let raw_slice = ctx.code.as_bytes();
+        let f_bv = sub_imm'bitvec;
+        raw_slice[frame_imm_off].* = f_bv[0..8].as(u8);
+        raw_slice[frame_imm_off + 1usize].* = f_bv[8..16].as(u8);
+        raw_slice[frame_imm_off + 2usize].* = f_bv[16..24].as(u8);
+        raw_slice[frame_imm_off + 3usize].* = f_bv[24..32].as(u8);
+    } else {
+        let sub_start = frame_imm_off - 3usize;
+        let resume_off = frame_imm_off + 4usize;
+        let probe_stub_off = ctx.code.len();
+        map_tpde_enc(ctx.code.try_emit_inline_stack_probe_r11(sub_imm))!;
+        ctx.code.try_emit_u8(0xE9u8)!;
+        let back_next_ip = ctx.code.len() + 4usize;
+        let back_disp = (resume_off.as(i64) -% back_next_ip.as(i64)).as(i32);
+        ctx.code.try_emit_i32(back_disp)!;
+
+        let raw_slice = ctx.code.as_bytes();
+        let fwd_next_ip = sub_start + 5usize;
+        let fwd_disp = (probe_stub_off.as(i64) -% fwd_next_ip.as(i64)).as(i32)'bitvec;
+        raw_slice[sub_start].* = 0xE9u8;
+        raw_slice[sub_start + 1usize].* = fwd_disp[0..8].as(u8);
+        raw_slice[sub_start + 2usize].* = fwd_disp[8..16].as(u8);
+        raw_slice[sub_start + 3usize].* = fwd_disp[16..24].as(u8);
+        raw_slice[sub_start + 4usize].* = fwd_disp[24..32].as(u8);
+        raw_slice[sub_start + 5usize].* = 0x66u8;
+        raw_slice[sub_start + 6usize].* = 0x90u8;
+        ctx.regs.used = ctx.regs.used or Gpr64.r11.bit_mask();
+    }
     map_tpde_enc_err(ctx.code.resolve_fixups())!;
 
     try_package_tpde_product(graph, config, ctx.ref, total_frame_bytes)

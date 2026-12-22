@@ -663,9 +663,7 @@ where
 {
     let emitted = code.as_bytes();
     var sec_bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(emitted.len())!;
-    for i in 0usize..emitted.len() {
-        sec_bytes.try_push(emitted[i].*)!;
-    }
+    sec_bytes.try_extend_from_slice(emitted)!;
 
     let raw_relocs = code.relocs();
     var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
@@ -729,12 +727,17 @@ where
         bound_bytes = limit;
         header.try_add_contract(HydrationContract.certified_max_frame { bound_bytes: limit })!;
     }
+    let clamped_callees = if prod_relocs.len() > u16.MAX.as(usize) {
+        u16.MAX
+    } else {
+        prod_relocs.len().as(u16)
+    }
     header.ipra = IpraFnSummary {
         gpr_clobber_mask: ipra_mach.gpr_clobber_mask,
         vec_clobber_mask: ipra_mach.vec_clobber_mask'bitvec[0..16].as(u16),
         kmask_clobber: ipra_mach.kmask_clobber,
         abi_flags: ipra_flags,
-        callee_count: prod_relocs.len().as(u16),
+        callee_count: clamped_callees,
         actual_frame_bytes: ipra_mach.actual_frame_bytes,
         certified_bound_bytes: bound_bytes,
     }
@@ -814,7 +817,7 @@ where
         } => return error X86CodegenErr.FrameBoundExceeded { actual: actual, limit: limit },
         _ => return error X86CodegenErr.MachIrFailure,
     }
-    let ipra_mach = compute_ipra_summary(func, layout, .target = config.target);
+    var ipra_mach = compute_ipra_summary(func, layout, .target = config.target);
 
     var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(128usize)!;
     var patch_points = Vec<PatchPointEntry, .A = A, .allocator = alloc>.new();
@@ -856,7 +859,14 @@ where
         0u32
     }
     if aligned_below_rbp > saved_bytes {
-        code.try_sub_ri32(Gpr64.rsp, (aligned_below_rbp - saved_bytes).as(i32))!;
+        let sub_imm = aligned_below_rbp - saved_bytes;
+        if sub_imm >= 4096u32 {
+            map_enc(code.try_emit_inline_stack_probe_r11(sub_imm))!;
+            ipra_mach.gpr_clobber_mask =
+                (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r11.bit_mask()).as(u16);
+        } else {
+            code.try_sub_ri32(Gpr64.rsp, sub_imm.as(i32))!;
+        }
     }
 
     let n_blocks = func.block_count();

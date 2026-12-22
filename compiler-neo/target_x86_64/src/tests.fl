@@ -12049,3 +12049,293 @@ test emit_mov_ri32_zero_preserves_live_eflags_across_cmov {
     }
     std.panic.assert(checked);
 }
+
+test stack_probe_r11_small_and_large_encoding {
+    var code = CodeBuffer.new();
+    code.try_emit_inline_stack_probe_r11(128u32)! {
+        _ => std.panic.panic("small stack probe failed"),
+    }
+    code.resolve_fixups()! {
+        _ => std.panic.panic("small stack probe fixups failed"),
+    }
+
+    -- `< 4096` emits plain `sub rsp, 128` (`48 81 EC 80 00 00 00`) with zero probe overhead.
+    assert_bytes_eq(code.as_bytes(), [0x48u8, 0x81u8, 0xECu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8].as_slice());
+
+    code.clear();
+    code.try_emit_inline_stack_probe_r11(20480u32)! {
+        _ => std.panic.panic("large stack probe failed"),
+    }
+    code.resolve_fixups()! {
+        _ => std.panic.panic("large stack probe fixups failed"),
+    }
+    let bytes = code.as_bytes();
+    var found_mov_r11 = false;
+    var found_sub_rsp_r11 = false;
+    var probe_touch_count: usize = 0usize;
+    for i in 0usize..bytes.len() {
+        if i + 6usize <= bytes.len() {
+            -- `mov r11d, 20480` = `41 BB 00 50 00 00`
+            if
+                bytes[i].* == 0x41u8
+                    and bytes[i + 1usize].* == 0xBBu8
+                    and bytes[i + 2usize].* == 0x00u8
+                    and bytes[i + 3usize].* == 0x50u8
+                    and bytes[i + 4usize].* == 0x00u8
+                    and bytes[i + 5usize].* == 0x00u8
+            {
+                found_mov_r11 = true;
+            }
+        }
+        if i + 5usize <= bytes.len() {
+            -- `or qword ptr [rsp], 0` = `48 83 0C 24 00`
+            if
+                bytes[i].* == 0x48u8
+                    and bytes[i + 1usize].* == 0x83u8
+                    and bytes[i + 2usize].* == 0x0Cu8
+                    and bytes[i + 3usize].* == 0x24u8
+                    and bytes[i + 4usize].* == 0x00u8
+            {
+                probe_touch_count += 1usize;
+            }
+        }
+        if i + 3usize <= bytes.len() {
+            -- `sub rsp, r11` = `4C 29 DC`
+            if bytes[i].* == 0x4Cu8 and bytes[i + 1usize].* == 0x29u8 and bytes[i + 2usize].* == 0xDCu8 {
+                found_sub_rsp_r11 = true;
+            }
+        }
+    }
+    std.panic.assert(found_mov_r11);
+    std.panic.assert(found_sub_rsp_r11);
+    std.panic.assert_eq(probe_touch_count, 2usize);
+}
+
+test tpde_large_frame_20kib_emits_r11_probe_stub_preserving_flurry_fast_args {
+    var pool = SemanticPool.new();
+    let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let key = make_test_cgu_key();
+    let sym = SymId.new(951u32).unwrap();
+    var g = FlowGraph.new(key.physical, sym);
+
+    -- 8 incoming `flurry_fast` arguments: `[rdi, rsi, rdx, rcx, r8, r9, r10, rax]`
+    var arg_words = Vec<u32>.with_capacity(8usize);
+    var arg_vals = Vec<FlowValId>.with_capacity(8usize);
+    for _ in 0usize..8usize {
+        let av = g.alloc_region_arg_val().unwrap();
+        arg_vals.push(av);
+        arg_words.push(av.raw_u32());
+    }
+    let root_args = g.push_extra_words(arg_words.as_slice());
+    let root_rid =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p4,
+                    owner_node: null,
+                    parent: null,
+                    args: root_args,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root_rid;
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+
+    -- Allocate a 20 KiB stack slot so `sub_imm >= 20480` triggers the 4 KiB guard-page probe!
+    let n_slot =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: 20480u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+
+    -- Sum `arg6 (r10)` and `arg7 (rax)` to verify neither `r10` nor `rax` is clobbered by probe!
+    let add_vin = [arg_vals.get(6usize).unwrap(), arg_vals.get(7usize).unwrap()];
+    let add_aux = [0u32]; -- 0 = add
+    let n_add =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            add_vin.as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            add_aux.as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_add = FlowValId.out_at(n_add.raw_u32()).unwrap();
+    let ret_vin = [v_add];
+    let n_ret =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            ret_vin.as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let node_words = g.push_extra_words([n_slot.raw_u32(), n_add.raw_u32(), n_ret.raw_u32()].as_slice());
+    var r_row = g.region_row(root_rid).unwrap();
+    r_row.nodes = node_words;
+    g.try_update_region_row(root_rid, r_row)! {
+        _ => std.panic.panic("update root region failed"),
+    }
+
+    let out = compile_flow_tpde(
+        g.ref,
+        TpdeConfig { key: key, hydrate_group: HydrateGroupId.primary, call_conv: CallingConv.flurry_fast },
+    )! {
+        _ => std.panic.panic("tpde 20KiB stack probe compile failed"),
+    }
+    std.panic.assert(out.frame_bytes >= 20480u32);
+
+    -- IPRA summary MUST record `r11` clobber (`1 << 11 = 0x0800`)!
+    std.panic.assert(builtin.math.bit_and(out.product.header.ipra.gpr_clobber_mask, 0x0800u16) != 0u16);
+
+    var checked = false;
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        var probe_touch_count: usize = 0usize;
+        var found_jmp_nop2 = false;
+        var found_mov_r11 = false;
+        for i in 0usize..bytes.len() {
+            if i + 7usize <= bytes.len() {
+                if
+                    bytes[i].* == 0xE9u8 and bytes[i + 5usize].* == 0x66u8 and bytes[i + 6usize].* == 0x90u8
+                {
+                    found_jmp_nop2 = true;
+                }
+            }
+            if i + 2usize <= bytes.len() {
+                if bytes[i].* == 0x41u8 and bytes[i + 1usize].* == 0xBBu8 {
+                    found_mov_r11 = true;
+                }
+            }
+            if i + 5usize <= bytes.len() {
+                if
+                    bytes[i].* == 0x48u8
+                        and bytes[i + 1usize].* == 0x83u8
+                        and bytes[i + 2usize].* == 0x0Cu8
+                        and bytes[i + 3usize].* == 0x24u8
+                        and bytes[i + 4usize].* == 0x00u8
+                {
+                    probe_touch_count += 1usize;
+                }
+            }
+        }
+        std.panic.assert(found_jmp_nop2);
+        std.panic.assert(found_mov_r11);
+        std.panic.assert_eq(probe_touch_count, 2usize);
+        checked = true;
+    }
+    std.panic.assert(checked);
+}
+
+test emit_mach_large_frame_20kib_emits_inline_r11_probe_and_marks_r11_clobber {
+    let key = make_test_cgu_key();
+    let target = RegTargetConfig.x86_64_sysv();
+    var mfunc = MachFunc.new(SymId.new(952u32).unwrap());
+    mfunc.call_conv = .flurry_fast;
+    let b0 = mfunc.add_block(.exec_weight = 1u32, .loop_depth = 0u16, .is_loop_header = false)! {
+        _ => std.panic.panic("add_block b0 failed"),
+    }
+    let _ =
+        mfunc
+            .add_spill_slot(
+                SpillSlotDesc { size_bytes: 20480u32, align_bytes: 16u32, kind: SpillSlotKind.local_var },
+            )
+            .unwrap();
+    var rf = MachInstFlags.empty();
+    rf.is_terminator = true;
+    let i_ret = mfunc.try_push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = rf)! {
+        _ => std.panic.panic("push ret failed"),
+    }
+    let insts = [i_ret];
+    mfunc
+        .set_block_contents(
+            b0,
+            insts.as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )! {
+        _ => std.panic.panic("set_block_contents failed"),
+    }
+
+    let out = emit_mach_func_x86(
+        mfunc.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("emit_mach 20KiB probe failed"),
+    }
+    std.panic.assert(out.layout.total_frame_bytes >= 20480u32);
+    std.panic.assert(builtin.math.bit_and(out.product.header.ipra.gpr_clobber_mask, 0x0800u16) != 0u16);
+
+    var checked = false;
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        var probe_touch_count: usize = 0usize;
+        var found_sub_rsp_r11 = false;
+        for i in 0usize..bytes.len() {
+            if i + 5usize <= bytes.len() {
+                if
+                    bytes[i].* == 0x48u8
+                        and bytes[i + 1usize].* == 0x83u8
+                        and bytes[i + 2usize].* == 0x0Cu8
+                        and bytes[i + 3usize].* == 0x24u8
+                        and bytes[i + 4usize].* == 0x00u8
+                {
+                    probe_touch_count += 1usize;
+                }
+            }
+            if i + 3usize <= bytes.len() {
+                if
+                    bytes[i].* == 0x4Cu8 and bytes[i + 1usize].* == 0x29u8 and bytes[i + 2usize].* == 0xDCu8
+                {
+                    found_sub_rsp_r11 = true;
+                }
+            }
+        }
+        std.panic.assert_eq(probe_touch_count, 2usize);
+        std.panic.assert(found_sub_rsp_r11);
+        checked = true;
+    }
+    std.panic.assert(checked);
+}

@@ -731,6 +731,13 @@ where
     if r2_len > 0u64 {
         wire.flags = builtin.math.bit_or(wire.flags, FLPROD_FLAG_HAS_DEBUG);
     }
+    return error ProductErr.CountOverflow while r0_total > u32.MAX.as(usize)
+        or hdr.section_tocs.len() > u16.MAX.as(usize)
+        or hdr.exports.len() > u16.MAX.as(usize)
+        or hdr.imports.len() > u16.MAX.as(usize)
+        or hdr.contracts.len() > u16.MAX.as(usize)
+        or hdr.bb_layout.len() > u32.MAX.as(usize)
+        or hdr.bb_edges.len() > u32.MAX.as(usize);
     wire.region0_bytes = r0_total.as(u32);
     wire.region1_offset = r1_off;
     wire.region1_bytes = r1_len;

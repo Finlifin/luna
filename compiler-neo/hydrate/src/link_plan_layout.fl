@@ -3,7 +3,36 @@
     Ext-TSP hot/normal/cold clustering, `.rodata`/`.data`/`.bss` placement, GOT slot
     reservation, `.symtab`/`.strtab` freeze, and final ELF64 virtual address resolution.
 -}
-use elf64_emit.{Elf64ImageLayout, Elf64SymEntry, align_up, build_standard_shstrtab, compute_elf64_layout}
+use elf64_emit.{
+    DF_BIND_NOW,
+    DT_BIND_NOW,
+    DT_FLAGS,
+    DT_HASH,
+    DT_NEEDED,
+    DT_NULL,
+    DT_RELA,
+    DT_RELAENT,
+    DT_RELASZ,
+    DT_STRSZ,
+    DT_STRTAB,
+    DT_SYMENT,
+    DT_SYMTAB,
+    Elf64DynData,
+    Elf64DynSizes,
+    Elf64ImageLayout,
+    Elf64SymEntry,
+    LINUX_LIBC_SONAME,
+    LINUX_X86_64_DYNAMIC_INTERP,
+    R_X86_64_GLOB_DAT,
+    align_up,
+    build_dynamic_shstrtab,
+    build_plt_slot_bytes,
+    build_standard_shstrtab,
+    compute_elf64_layout,
+    push_u16_le,
+    push_u32_le,
+    push_u64_le,
+}
 use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
 use layout_ext_tsp.layout_from_flprod_bb_summaries;
@@ -12,7 +41,7 @@ use luna_base.{Blake3Hasher, Digest256, StringPool, str_as_bytes}
 use luna_pipeline.{CguProductHeader, SectionKind}
 use std.mem.AllocErr;
 use std.prelude.*;
-use symtab.{GlobalSymbolTable, RANK_WEAK}
+use symtab.{GlobalSymbolTable, RANK_UNDEF, RANK_WEAK}
 
 pub struct PlacedSection {
     pub global_sec_id: GlobalSecId,
@@ -40,8 +69,10 @@ pub struct GlobalLinkPlan {
     pub symtab: GlobalSymbolTable,
     pub sym_vaddrs: Vec<u64>,
     pub sym_got_vaddrs: Vec<u64>,
+    pub sym_plt_vaddrs: Vec<u64>,
     pub got_base_vaddr: u64,
     pub got_entries: Vec<Tuple<u64, u64>>,
+    pub dyn_data: Elf64DynData,
     pub cgu_import_sym_ids: Vec<Vec<GlobalSymId>>,
     pub elf_syms: Vec<Elf64SymEntry>,
     pub strtab: Vec<u8>,
@@ -50,6 +81,7 @@ pub struct GlobalLinkPlan {
     pub gc_dead_count: usize,
     pub ipra_saved_bytes: u64,
     pub applied_ipra_patches: Vec<AppliedIpraPatch>,
+    pub cgu_ipra_patch_ranges: Vec<Tuple<usize, usize>>,
     pub live_cgu_count: usize,
     pub fast_debug_build_id: ?Digest256,
 }
@@ -231,6 +263,64 @@ fn assign_relative_section_offsets(
     }
 }
 
+fn push_dyn_entry(out: *Vec<u8>, tag: u64, val: u64) -> !AllocErr void
+where
+    outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+{
+    push_u64_le(out, tag)!;
+    push_u64_le(out, val)!;
+}
+
+fn group_ipra_patches_by_cgu(
+    cgu_count: usize,
+    patches: Slice<AppliedIpraPatch>,
+) -> !AllocErr Tuple<Vec<AppliedIpraPatch>, Vec<Tuple<usize, usize>>> {
+    var ranges = Vec<Tuple<usize, usize>>.try_with_capacity(cgu_count)!;
+    if patches.is_empty() {
+        for _ in 0usize..cgu_count {
+            ranges.try_push((0usize, 0usize))!;
+        }
+        return (Vec<AppliedIpraPatch>.new(), ranges);
+    }
+
+    var counts = Vec<usize>.try_with_capacity(cgu_count)!;
+    for _ in 0usize..cgu_count {
+        counts.try_push(0usize)!;
+    }
+    var total_valid: usize = 0usize;
+    for i in 0usize..patches.len() {
+        let c = patches[i].*.cgu_idx;
+        if c < cgu_count {
+            counts.set(c, counts.get(c).unwrap() + 1usize);
+            total_valid += 1usize;
+        }
+    }
+
+    var cursors = Vec<usize>.try_with_capacity(cgu_count)!;
+    var sum: usize = 0usize;
+    for c in 0usize..cgu_count {
+        let cnt = counts.get(c).unwrap();
+        cursors.try_push(sum)!;
+        ranges.try_push((sum, sum + cnt))!;
+        sum += cnt;
+    }
+
+    let zero_patch = AppliedIpraPatch { cgu_idx: 0usize, section_idx: 0u16, offset: 0u32, byte_len: 0u16 }
+    var grouped = Vec<AppliedIpraPatch>.try_with_capacity(total_valid)!;
+    for _ in 0usize..total_valid {
+        grouped.try_push(zero_patch)!;
+    }
+    for i in 0usize..patches.len() {
+        let p = patches[i].*;
+        if p.cgu_idx < cgu_count {
+            let pos = cursors.get(p.cgu_idx).unwrap();
+            grouped.set(pos, p);
+            cursors.set(p.cgu_idx, pos + 1usize);
+        }
+    }
+    (grouped, ranges)
+}
+
 pub fn layout_collected_link_graph(
     headers: Slice<*CguProductHeader>,
     strings: *StringPool,
@@ -298,16 +388,33 @@ pub fn layout_collected_link_graph(
         )!;
     var data_cursor = rels.data_size;
 
-    -- Reserve deterministic 8B GOT slots in `.data` for globals when requested or weak/extern-C
+    -- Collect deterministic live unresolved `is_extern_c` dynamic imports (empty for pure-Flurry builds)
+    -- and reserve deterministic 8B GOT slots in `.data`.
+    var dyn_sym_indices = Vec<usize>.new();
+    var sym_dyn_slot = Vec<?usize>.try_with_capacity(symtab.len())!;
     var sym_got_rel_off = Vec<?u64>.try_with_capacity(symtab.len())!;
     var got_count: u32 = 0u32;
     for i in 0usize..symtab.len() {
         let gid = GlobalSymId.from_index(i).unwrap();
         let slot = symtab.slot_ref(gid).unwrap();
         let is_live = live_sym_flags.get(i).unwrap();
+        let is_dyn_import =
+            is_live
+                and config.allow_dynamic_extern_c
+                and slot.winner_rank() <= RANK_UNDEF
+                and slot.is_extern_c_import.*;
+        if is_dyn_import {
+            let d_idx = dyn_sym_indices.len();
+            dyn_sym_indices.try_push(i)!;
+            sym_dyn_slot.try_push(d_idx)!;
+            slot.plt_slot_idx.* = d_idx.as(u32);
+        } else {
+            sym_dyn_slot.try_push(null)!;
+        }
         let needs_got =
             is_live
                 and (config.emit_got_for_globals
+                    or is_dyn_import
                     or slot.winner_rank() == RANK_WEAK
                     or not slot.is_flurry_cgu.*);
         if needs_got {
@@ -318,6 +425,37 @@ pub fn layout_collected_link_graph(
             data_cursor += 8u64;
         } else {
             sym_got_rel_off.try_push(null)!;
+        }
+    }
+
+    -- Build `.dynstr` and `Elf64DynSizes` ONLY when unresolved extern-C dynamic imports exist
+    let dyn_count = dyn_sym_indices.len();
+    var dynstr = Vec<u8>.new();
+    var dyn_str_offs = Vec<u32>.try_with_capacity(dyn_count)!;
+    var dyn_sizes = Elf64DynSizes.NONE;
+    if dyn_count > 0usize {
+        let raw_interp = str_as_bytes(LINUX_X86_64_DYNAMIC_INTERP);
+        let raw_libc = str_as_bytes(LINUX_LIBC_SONAME);
+        dynstr.try_reserve(1usize + raw_libc.len() + 1usize + dyn_count * 20usize)!;
+        dynstr.try_push(0u8)!;
+        dynstr.try_extend_from_slice(raw_libc)!;
+        dynstr.try_push(0u8)!;
+        for dj in 0usize..dyn_count {
+            let sym_i = dyn_sym_indices.get(dj).unwrap();
+            let slot = symtab.slot_ref(GlobalSymId.from_index(sym_i).unwrap()).unwrap();
+            let name = strings.get(slot.name.*).unwrap_or("");
+            dyn_str_offs.try_push(dynstr.len().as(u32))!;
+            dynstr.try_extend_from_slice(str_as_bytes(name))!;
+            dynstr.try_push(0u8)!;
+        }
+        dyn_sizes = Elf64DynSizes {
+            interp_size: raw_interp.len().as(u64),
+            hash_size: ((4usize + dyn_count) * 4usize).as(u64),
+            dynsym_size: ((1usize + dyn_count) * 24usize).as(u64),
+            dynstr_size: dynstr.len().as(u64),
+            rela_dyn_size: (dyn_count * 24usize).as(u64),
+            plt_size: (dyn_count * 16usize).as(u64),
+            dynamic_size: (12usize * 16usize).as(u64),
         }
     }
 
@@ -340,7 +478,7 @@ pub fn layout_collected_link_graph(
         strtab.try_push(0u8)!;
     }
 
-    let shstrtab = build_standard_shstrtab()!;
+    let shstrtab = if dyn_count > 0usize { build_dynamic_shstrtab()! } else { build_standard_shstrtab()! }
 
     var entry_offset_in_text: u64 = 0u64;
     if entry_gid is eg? do {
@@ -367,6 +505,7 @@ pub fn layout_collected_link_graph(
             shstrtab.len().as(u64),
             entry_offset_in_text,
             config.is_pie,
+            .dyn_sizes = dyn_sizes,
         );
 
     -- Assign final frozen (vaddr, file_off) to every section (folded sections point to Leader!)
@@ -390,9 +529,10 @@ pub fn layout_collected_link_graph(
         placed.set(gidx, p);
     }
 
-    -- Freeze symbol final virtual addresses, GOT entries & populate Elf64SymEntry[]
+    -- Freeze symbol final virtual addresses, GOT/PLT entries & populate Elf64SymEntry[]
     var sym_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
     var sym_got_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
+    var sym_plt_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
     var got_entries = Vec<Tuple<u64, u64>>.try_with_capacity(got_count.as(usize))!;
     var got_base_vaddr: u64 = 0u64;
     for i in 0usize..symtab.len() {
@@ -407,10 +547,10 @@ pub fn layout_collected_link_graph(
                     let p = placed.get(gidx).unwrap();
                     va = p.vaddr + slot.def_offset.*.as(u64);
                     shndx = p.kind match {
-                        .text_hot or .text_normal or .text_cold => 3u16,
-                        .rodata or .eh_frame or .flurry_meta or .custom_named => 2u16,
-                        .data_rw => 4u16,
-                        .bss_zero => 5u16,
+                        .text_hot or .text_normal or .text_cold => elf_layout.text_shndx,
+                        .rodata or .eh_frame or .flurry_meta or .custom_named => elf_layout.rodata_shndx,
+                        .data_rw => elf_layout.data_shndx,
+                        .bss_zero => elf_layout.bss_shndx,
                     }
                 }
             }
@@ -428,7 +568,16 @@ pub fn layout_collected_link_graph(
         } else {
             sym_got_vaddrs.try_push(0u64)!;
         }
-        let info = if shndx == 3u16 { 0x12u8 } else { 0x11u8 }
+        if sym_dyn_slot.get(i).unwrap() is d_idx? do {
+            sym_plt_vaddrs.try_push(elf_layout.plt_vaddr + (d_idx * 16usize).as(u64))!;
+        } else {
+            sym_plt_vaddrs.try_push(0u64)!;
+        }
+        let info = when {
+            shndx == elf_layout.text_shndx => 0x12u8,
+            shndx == 0u16 => 0x10u8,
+            else => 0x11u8,
+        }
         elf_syms
             .try_push(
                 Elf64SymEntry {
@@ -441,6 +590,84 @@ pub fn layout_collected_link_graph(
                 },
             )!;
     }
+
+    -- Build materialized dynamic section payloads ONLY when `dyn_count > 0`
+    var dyn_data = Elf64DynData.empty();
+    if dyn_count > 0usize {
+        let raw_interp = str_as_bytes(LINUX_X86_64_DYNAMIC_INTERP);
+        var interp = Vec<u8>.try_with_capacity(raw_interp.len())!;
+        interp.try_extend_from_slice(raw_interp)!;
+
+        -- SysV `.hash`: nbucket=1, nchain=1+K, buckets[1]=0, chains[1+K]=0 (all imports SHN_UNDEF)
+        var hash = Vec<u8>.try_with_capacity((4usize + dyn_count) * 4usize)!;
+        push_u32_le(hash.ref, 1u32)!;
+        push_u32_le(hash.ref, (1usize + dyn_count).as(u32))!;
+        for _ in 0usize..(2usize + dyn_count) {
+            push_u32_le(hash.ref, 0u32)!;
+        }
+
+        -- `.dynsym`: [STN_UNDEF, K * (STB_GLOBAL | STT_NOTYPE, SHN_UNDEF)]
+        var dynsym = Vec<u8>.try_with_capacity((1usize + dyn_count) * 24usize)!;
+        for _ in 0usize..24usize {
+            dynsym.try_push(0u8)!;
+        }
+        for dj in 0usize..dyn_count {
+            push_u32_le(dynsym.ref, dyn_str_offs.get(dj).unwrap())!;
+            dynsym.try_push(0x10u8)!; -- STB_GLOBAL | STT_NOTYPE
+            dynsym.try_push(0u8)!;    -- STV_DEFAULT
+            push_u16_le(dynsym.ref, 0u16)!; -- SHN_UNDEF
+            push_u64_le(dynsym.ref, 0u64)!; -- st_value
+            push_u64_le(dynsym.ref, 0u64)!; -- st_size
+        }
+
+        -- `.rela.dyn` (`R_X86_64_GLOB_DAT`) + `.plt` (16B Intel-CET stubs)
+        var rela_dyn = Vec<u8>.try_with_capacity(dyn_count * 24usize)!;
+        var plt = Vec<u8>.try_with_capacity(dyn_count * 16usize)!;
+        for dj in 0usize..dyn_count {
+            let sym_i = dyn_sym_indices.get(dj).unwrap();
+            let got_va = sym_got_vaddrs.get(sym_i).unwrap();
+            let plt_va = elf_layout.plt_vaddr + (dj * 16usize).as(u64);
+            let sym_idx_u64 = (dj + 1usize).as(u64);
+            let r_info =
+                builtin
+                    .math
+                    .bit_or(builtin.math.wrapping_shl(sym_idx_u64, 32u32), R_X86_64_GLOB_DAT.as(u64));
+            push_u64_le(rela_dyn.ref, got_va)!;
+            push_u64_le(rela_dyn.ref, r_info)!;
+            push_u64_le(rela_dyn.ref, 0u64)!;
+
+            let stub = build_plt_slot_bytes(plt_va, got_va);
+            plt.try_extend_from_slice(stub.as_slice())!;
+        }
+
+        -- `.dynamic`: eager BIND_NOW table pointing to libc.so.6 and all dynamic tables
+        var dynamic = Vec<u8>.try_with_capacity(12usize * 16usize)!;
+        push_dyn_entry(dynamic.ref, DT_NEEDED, 1u64)!;
+        push_dyn_entry(dynamic.ref, DT_HASH, elf_layout.hash_vaddr)!;
+        push_dyn_entry(dynamic.ref, DT_STRTAB, elf_layout.dynstr_vaddr)!;
+        push_dyn_entry(dynamic.ref, DT_SYMTAB, elf_layout.dynsym_vaddr)!;
+        push_dyn_entry(dynamic.ref, DT_RELA, elf_layout.rela_dyn_vaddr)!;
+        push_dyn_entry(dynamic.ref, DT_RELASZ, elf_layout.rela_dyn_size)!;
+        push_dyn_entry(dynamic.ref, DT_RELAENT, 24u64)!;
+        push_dyn_entry(dynamic.ref, DT_STRSZ, elf_layout.dynstr_size)!;
+        push_dyn_entry(dynamic.ref, DT_SYMENT, 24u64)!;
+        push_dyn_entry(dynamic.ref, DT_BIND_NOW, 0u64)!;
+        push_dyn_entry(dynamic.ref, DT_FLAGS, DF_BIND_NOW)!;
+        push_dyn_entry(dynamic.ref, DT_NULL, 0u64)!;
+
+        dyn_data = Elf64DynData {
+            interp: interp,
+            hash: hash,
+            dynsym: dynsym,
+            dynstr: dynstr,
+            rela_dyn: rela_dyn,
+            plt: plt,
+            dynamic: dynamic,
+        }
+    }
+
+    let (grouped_ipra_patches, cgu_ipra_patch_ranges) =
+        group_ipra_patches_by_cgu(cgu_count, collected.applied_ipra_patches.as_slice())!;
 
     var live_cgu_count: usize = 0usize;
     for cgu_i in 0usize..cgu_count {
@@ -482,8 +709,10 @@ pub fn layout_collected_link_graph(
         symtab: symtab,
         sym_vaddrs: sym_vaddrs,
         sym_got_vaddrs: sym_got_vaddrs,
+        sym_plt_vaddrs: sym_plt_vaddrs,
         got_base_vaddr: got_base_vaddr,
         got_entries: got_entries,
+        dyn_data: dyn_data,
         cgu_import_sym_ids: cgu_import_sym_ids,
         elf_syms: elf_syms,
         strtab: strtab,
@@ -491,7 +720,8 @@ pub fn layout_collected_link_graph(
         icf_folded_count: collected.icf_folded_count,
         gc_dead_count: gc_dead_count,
         ipra_saved_bytes: collected.ipra_saved_bytes,
-        applied_ipra_patches: collected.applied_ipra_patches,
+        applied_ipra_patches: grouped_ipra_patches,
+        cgu_ipra_patch_ranges: cgu_ipra_patch_ranges,
         live_cgu_count: live_cgu_count,
         fast_debug_build_id: fast_debug_build_id,
     }
