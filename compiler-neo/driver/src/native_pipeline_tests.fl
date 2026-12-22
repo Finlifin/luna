@@ -999,6 +999,25 @@ test native_two_word_integer_arithmetic {
     assert_native_tpde_and_max_opt_exit("two-word", source, 42i32);
 }
 
+test native_projected_places_and_values {
+    let source =
+        "use std.prelude.*; "
+        "struct Pair { first: usize, second: usize } "
+        "fn put(dst: *usize, n: usize) { dst.* = n; } "
+        "fn check(x: usize, y: usize) -> i32 { "
+        "var pair = Pair { first: x, second: 0usize } "
+        "put(pair.second.ref, y); "
+        "return 1i32 while pair.first != x or pair.second != y; "
+        "var report = String.from_str(\"head\"); "
+        "return 2i32 while report.len() != 4usize; "
+        "report.push_str(std.fmt.format(\"{},{}\", pair.first, pair.second).as_str()); "
+        "return 4i32 while report.len() != 11usize; "
+        "return 5i32 while report.as_str() == \"head123,457\"; "
+        "return 3i32 while report.as_str() != \"head123,456\"; 42i32 } "
+        "pub fn main() -> i32 { check(123usize, 456usize) }";
+    assert_native_tpde_and_max_opt_exit("projected-places", source, 42i32, .sysroot = "library");
+}
+
 test native_string_slice_optional_bounds {
     let source =
         "fn check(text: str) -> i32 { "

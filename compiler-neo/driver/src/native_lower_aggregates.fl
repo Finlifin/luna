@@ -1999,6 +1999,36 @@ impl:aggregates FlowLowerer {
             let tty = u.ty_of(target).unwrap_or(self.ty_u64.*);
             return self.ensure_local_slot(lidx.index(), tty, span);
         }
+        if tview is .read_ptr(pointer) do {
+            return self.lower_inst(rid, pointer);
+        }
+        if tview is .field(p) or .anon_field(p) do {
+            let term = u.ty_of(p.base).ok_or(DriverErr.CompilationFailed)!.term();
+            let base = self.lower_address_of(rid, p.base, span, inst)!;
+            let offset = layout_field_byte_offset(self.layouts.*, self.fc.*, term, p.index);
+            return self.emit_ptr_offset(rid, base, offset, self.ty_u64.*, span, inst);
+        }
+        if tview is .ptr_elem(b) do {
+            let term = u.ty_of(b.left).ok_or(DriverErr.CompilationFailed)!.term();
+            if nominal_decl_for_term(self.fc.*, self.info.*, term) is desc? do {
+                if desc.kind == .product {
+                    let idx = self.try_const_u32_of(b.right).ok_or(DriverErr.CompilationFailed)!;
+                    let base = self.lower_address_of(rid, b.left, span, inst)!;
+                    let off = layout_field_byte_offset(self.layouts.*, self.fc.*, term, idx);
+                    return self.emit_ptr_offset(rid, base, off, self.ty_u64.*, span, inst);
+                }
+                if desc.kind == .array {
+                    let base = self.lower_address_of(rid, b.left, span, inst)!;
+                    let index = self.lower_inst(rid, b.right)!;
+                    let stride = layout_elem_stride_bytes(self.layouts.*, self.fc.*, self.info.*, term);
+                    let inputs = [base, index];
+                    let aux = [stride, 0u32];
+                    return self.emit_pure_packet(
+                        rid, .ptr_elem, self.ty_u64.*, inputs.as_slice(), aux.as_slice(), span, inst,
+                    );
+                }
+            }
+        }
         let val = self.lower_inst(rid, target)!;
         let tty = u.ty_of(target).unwrap_or(self.ty_u64.*);
         let slot =
@@ -2035,9 +2065,22 @@ impl:aggregates FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
+        let base_term = self.unit.*.ty_of(b.left).ok_or(DriverErr.CompilationFailed)!.term();
+        -- BodyIR indexing denotes a value for physical aggregate shapes.
+        -- Product elements can have different widths and alignments.
+        if nominal_decl_for_term(self.fc.*, self.info.*, base_term) is desc? do {
+            if desc.kind == .product {
+                let index = self.try_const_u32_of(b.right).ok_or(DriverErr.CompilationFailed)!;
+                let proj = Project { base: b.left, index: index }
+                return self.lower_field_proj(rid, proj, ty, span, inst);
+            }
+            if desc.kind == .array {
+                let address = self.lower_address_of(rid, inst, span, inst)!;
+                return self.emit_mem_load(rid, address, 0i32, ty, false, span, inst);
+            }
+        }
         let base_v = self.lower_inst(rid, b.left)!;
         let idx_v = self.lower_inst(rid, b.right)!;
-        let base_term = self.unit.*.ty_of(b.left).map(|t| t.term()).unwrap_or(TermId.ty_ptr_u8);
         let stride = layout_elem_stride_bytes(self.layouts.*, self.fc.*, self.info.*, base_term);
         let vin = [base_v, idx_v];
         let aux = [stride, 0u32];

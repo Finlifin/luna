@@ -585,6 +585,12 @@ impl:exprs FlowLowerer {
         let cc? = map_scalar_cmp_cc(b.code, is_unsigned_int_term(lhs_term)) else {
             return error DriverErr.CompilationFailed;
         }
+        if lhs_term == TermId.ty_str {
+            let same = self.emit_str_eq(rid, lhs, rhs, span, inst)!;
+            return same while cc == .eq;
+            return self.emit_bool_not(rid, same, span, inst) while cc == .ne;
+            return error DriverErr.CompilationFailed;
+        }
         if wide_integer(lhs_term) {
             return self.wide_compare(rid, cc, lhs, rhs, span, inst);
         }

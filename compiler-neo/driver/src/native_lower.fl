@@ -1195,16 +1195,30 @@ fn mark_pattern_bound_locals(unit: *IirUnit, pat: PatId, needs: *Vec<bool>, dept
     }
 }
 
+-- Taking the address of an inline projection escapes the owning local.
+-- A dereference already identifies independent storage, so stop there.
+fn mark_address_root(unit: *IirUnit, target: IirInstId, needs: *Vec<bool>) {
+    var at = target;
+    for _ in 0usize..unit.inst_count() {
+        let view = IirInstView<.unit = unit> { id: at }
+        view match {
+            .local(idx) => {
+                ensure_bool_len(needs, idx.index());
+                needs.set(idx.index(), true);
+                return;
+            },
+            .field(p) or .anon_field(p) => at = p.base,
+            .ptr_elem(b) => at = b.left,
+            _ => return,
+        }
+    }
+}
+
 fn mark_invocation_ref_locals(unit: *IirUnit, inv: luna_iir.Invocation, needs: *Vec<bool>) {
     for k in 0usize..inv.arguments.len() {
         let arg? = unit.argument(inv, k) else { continue; }
         continue while arg.passing == .value;
-        let tview = IirInstView<.unit = unit> { id: arg.value }
-        if tview is .local(lidx) do {
-            let idx = lidx.index();
-            ensure_bool_len(needs, idx);
-            needs.set(idx, true);
-        }
+        mark_address_root(unit, arg.value, needs);
     }
 }
 
@@ -1244,14 +1258,7 @@ fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Vec<bool> {
                 ensure_bool_len(needs.ref, idx);
                 needs.set(idx, true);
             },
-            .address_of(target) => {
-                let tview = IirInstView<.unit = unit> { id: target }
-                if tview is .local(lidx) do {
-                    let idx = lidx.index();
-                    ensure_bool_len(needs.ref, idx);
-                    needs.set(idx, true);
-                }
-            },
+            .address_of(target) => mark_address_root(unit, target, needs.ref),
             .drop_call(ds) or .drop_trait_object(ds) => {
                 let idx = ds.local.index();
                 ensure_bool_len(needs.ref, idx);
