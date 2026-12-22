@@ -29,14 +29,22 @@ derive Copy, Clone for Operation;
 fn is_effect_decl(fc: *Fcu, input: UnitInput, d: DeclId) -> bool {
     if input.for_decl(d) is scope? do {
         if scope.owner(d) is owner? do {
-            return owner.item_tag == .effect_def;
+            return owner.item_tag matches .effect_def or .effect_group;
         }
         return false;
     }
     let meta = fc.metadata(d)! {
         _ => return false,
     }
-    meta.operation_abi.is_some()
+    return true while meta.operation_abi.is_some();
+    return false while meta.associated.is_empty();
+    let first = fc.associated(d, 0usize)! {
+        _ => return false,
+    }
+    let child_meta = fc.metadata(first)! {
+        _ => return false,
+    }
+    child_meta.operation_abi.is_some()
 }
 
 fn lookup_effect_decl(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
@@ -44,7 +52,11 @@ fn lookup_effect_decl(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
     for i in 0usize..input.range.len_usize() {
         let o = input.hir.owners_slice()[i].*;
         return input
-            .decl(i) while o.item_tag == .effect_def and o.name == name and o.lexical_parent.is_none();
+            .decl(
+                i,
+            ) while (o.item_tag matches .effect_def or .effect_group)
+            and o.name == name
+            and o.lexical_parent.is_none();
     }
 
     var found: ?DeclId = null;
@@ -57,7 +69,7 @@ fn lookup_effect_decl(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
                     let owners = file.owners_slice();
                     for oi in 0usize..owners.len() {
                         let o = owners[oi].*;
-                        continue while o.item_tag != .effect_def
+                        continue while not (o.item_tag matches .effect_def or .effect_group)
                             or o.name != name
                             or o.lexical_parent.is_some();
                         let d = DeclId.new(range.start + oi.as(u32))?;
@@ -89,7 +101,7 @@ fn lookup_effect_decl(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
         let meta = fc.metadata(id)! {
             _ => continue,
         }
-        continue while meta.name != name or meta.operation_abi.is_none();
+        continue while meta.name != name or not is_effect_decl(fc, input, id);
         let same_img = if input_base is base? do {
             if fc.upstream(id) is img? do { img.decl_base.* == base } else { false }
         } else {
@@ -2254,6 +2266,17 @@ test effect_handler_arms_resolve_parameterized_ops_and_ignore_non_effect_collisi
         "fn run() -> u32 { var n = 0u32; work()# { emit_diag(v) => { n += v; }, } n }";
     let _ = expr_tests.program(collision_ok, code.ref)! {
         err => std.panic.panic("effect name collision failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    -- Positive 3: `effect enum` groups remain accepted by `operation_ref` in `#Group` rows.
+    code = 0u16;
+    let group_ok =
+        "effect enum Report { count() -> u32, message(n: u32), } "
+        "fn report() -> #Report u32 { Report.message(2u32)#; Report.count()# } "
+        "fn run() -> u32 { report()# { Report.count() => 42u32, Report.message(_n) => (), } }";
+    let _ = expr_tests.program(group_ok, code.ref)! {
+        err => std.panic.panic("effect enum group failed {} {}", code, err'tag_name),
     }
     std.panic.assert_eq(code, 0u16);
 }

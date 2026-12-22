@@ -145,9 +145,9 @@ fn program(
         for i in 0usize..range.len_usize() {
             let decl = input.decl(i).unwrap();
 
-            -- Namespaces and imports have no declaration signature to elaborate.
+            -- Namespaces, effect groups, and imports have no declaration signature to elaborate.
             continue while input.owner(decl).unwrap().item_tag
-                matches .mod_def or .use_stmt or .impl_use_stmt;
+                matches .mod_def or .effect_group or .use_stmt or .impl_use_stmt;
             let sig = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
                 emit_diag(d) => {
                     code.* = d.code.number;
