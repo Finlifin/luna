@@ -317,6 +317,19 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(cur, doc, A.as(Allocator).alloc_state_view(alloc))
+            and verification.read(cur.input.*, .heap)
+            and verification.write(.heap)
+            and kill(doc.nodes.buffer())
+            and kill(doc.string_slab.buffer())
+            and kill(doc.raw_bytes.buffer())
+            and kill(doc.tables.buffer())
+            and kill(doc.table_entries.buffer())
+            and kill(doc.arrays.buffer())
+            and kill(doc.array_items.buffer())
+            and kill(.heap)
+            and system(),
 {
     cur.advance(1usize);
     let arr_id = doc.alloc_array(false)!;
@@ -347,6 +360,19 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(cur, doc, A.as(Allocator).alloc_state_view(alloc))
+            and verification.read(cur.input.*, .heap)
+            and verification.write(.heap)
+            and kill(doc.nodes.buffer())
+            and kill(doc.string_slab.buffer())
+            and kill(doc.raw_bytes.buffer())
+            and kill(doc.tables.buffer())
+            and kill(doc.table_entries.buffer())
+            and kill(doc.arrays.buffer())
+            and kill(doc.array_items.buffer())
+            and kill(.heap)
+            and system(),
 {
     cur.advance(1usize);
     let tbl_id = doc.alloc_table(true, true)!;
@@ -386,6 +412,19 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(cur, doc, A.as(Allocator).alloc_state_view(alloc))
+            and verification.read(cur.input.*, .heap)
+            and verification.write(.heap)
+            and kill(doc.nodes.buffer())
+            and kill(doc.string_slab.buffer())
+            and kill(doc.raw_bytes.buffer())
+            and kill(doc.tables.buffer())
+            and kill(doc.table_entries.buffer())
+            and kill(doc.arrays.buffer())
+            and kill(doc.array_items.buffer())
+            and kill(.heap)
+            and system(),
 {
     return error TomlErr.DepthLimitExceeded while depth > 64usize;
     cur.skip_hws();

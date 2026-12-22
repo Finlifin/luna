@@ -185,7 +185,7 @@ where
     A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn payload(*self, id: JobId) -> ?T
+    pub fn payload(*self, id: JobId) -> &self.buffer() ?T
     where
         outcomes read(self, self.buffer()) and system(),
     {

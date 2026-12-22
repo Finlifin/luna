@@ -94,7 +94,13 @@ impl Context {
             return error LlvmErr.ContextMismatch while fields[i].context.*.raw.* != self.raw.*;
             types.push(fields[i].raw.*);
         }
-        let raw = unsafe { self.api.*.LLVMStructTypeInContext.get()(self.raw.*, types.as_ptr(), fields.len().as(u32), packed.as(i32)) }
+        let raw = unsafe {
+            self
+                .api
+                .*
+                .LLVMStructTypeInContext
+                .get()(self.raw.*, c.ConstPtr<Handle>.from_raw_unchecked(types.as_ptr().addr()), fields.len().as(u32), packed.as(i32))
+        }
         LlvmType { context: self, raw: raw }
     }
 
@@ -105,8 +111,22 @@ impl Context {
 
         -- LLVMParseIRInContext consumes the copied buffer on either path.
         let status = unsafe {
-            let buffer = api.LLVMCreateMemoryBufferWithMemoryRangeCopy.get()(text.ptr(), text.len(), "flurry\0".ptr());
-            api.LLVMParseIRInContext.get()(self.raw.*, buffer, output.ref, diagnostic.ref)
+            let buffer =
+                api
+                    .LLVMCreateMemoryBufferWithMemoryRangeCopy
+                    .get()(
+                        c.ConstPtr<u8>.from_raw_unchecked(text.ptr().addr()),
+                        text.len(),
+                        c.ConstPtr<u8>.from_raw_unchecked("flurry\0".ptr().addr()),
+                    );
+            api
+                .LLVMParseIRInContext
+                .get()(
+                    self.raw.*,
+                    buffer,
+                    c.Ptr<?Handle>.from_raw_unchecked(output.ref.addr()),
+                    c.Ptr<?MessagePtr>.from_raw_unchecked(diagnostic.ref.addr()),
+                )
         }
         Message.dispose(api, diagnostic);
         return error LlvmErr.Malformed while status != 0i32;
@@ -173,7 +193,9 @@ impl Module {
         var message: ?MessagePtr = null;
 
         -- LLVMReturnStatusAction avoids process termination on malformed IR.
-        let status = unsafe { self.context.*.api.*.LLVMVerifyModule.get()(self.raw.*, 2i32, message.ref) }
+        let status = unsafe {
+            self.context.*.api.*.LLVMVerifyModule.get()(self.raw.*, 2i32, c.Ptr<?MessagePtr>.from_raw_unchecked(message.ref.addr()))
+        }
         Message.dispose(self.context.*.api.*, message);
         return error LlvmErr.Malformed while status != 0i32;
     }
@@ -240,18 +262,19 @@ impl Module {
                 -- The parameter array covers the checked arity. LLVM copies the list and name.
                 unsafe {
                     let api = self.context.*.api.*;
-                    let existing = api.LLVMGetNamedFunction.get()(self.raw.*, p);
+                    let name_ptr = c.ConstPtr<u8>.from_raw_unchecked(p.addr());
+                    let existing = api.LLVMGetNamedFunction.get()(self.raw.*, name_ptr);
                     if existing is f? do {
                         return existing while reuse
                             and api.LLVMGlobalGetValueType.get()(f) == sig
                             and api.LLVMGetFunctionCallConv.get()(f) == convention.code();
                     }
-                    if existing.is_some() or api.LLVMGetNamedGlobal.get()(self.raw.*, p).is_some() {
+                    if existing.is_some() or api.LLVMGetNamedGlobal.get()(self.raw.*, name_ptr).is_some() {
                         let duplicate: ?Handle = null;
                         return duplicate;
                     }
 
-                    let added: ?Handle = self.context.*.api.*.LLVMAddFunction.get()(self.raw.*, p, sig);
+                    let added: ?Handle = self.context.*.api.*.LLVMAddFunction.get()(self.raw.*, name_ptr, sig);
                     added
                 }
             },
@@ -307,11 +330,15 @@ impl Module {
                     name,
                     |p| {
                         unsafe {
-                            if api.LLVMGetNamedGlobal.get()(self.raw.*, p).is_some() or api.LLVMGetNamedFunction.get()(self.raw.*, p).is_some() {
+                            let name_ptr = c.ConstPtr<u8>.from_raw_unchecked(p.addr());
+                            if
+                                api.LLVMGetNamedGlobal.get()(self.raw.*, name_ptr).is_some()
+                                    or api.LLVMGetNamedFunction.get()(self.raw.*, name_ptr).is_some()
+                            {
                                 let duplicate: ?Handle = null;
                                 return duplicate;
                             }
-                            let result: ?Handle = api.LLVMAddGlobal.get()(self.raw.*, ty, c.ConstPtr<u8>.from_flurry_ptr(p));
+                            let result: ?Handle = api.LLVMAddGlobal.get()(self.raw.*, ty, name_ptr);
                             result
                         }
                     },

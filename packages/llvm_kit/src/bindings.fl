@@ -28,10 +28,10 @@ typealias LLVMFunctionTypeFn =
     unsafe fn(Handle, c.ConstPtr<Handle>, u32, i32) -> Handle;
 typealias LLVMGetNamedFunctionFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, *u8) -> ?Handle;
+    unsafe fn(Handle, c.ConstPtr<u8>) -> ?Handle;
 typealias LLVMAddFunctionFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, *u8, Handle) -> Handle;
+    unsafe fn(Handle, c.ConstPtr<u8>, Handle) -> Handle;
 typealias LLVMGetParamFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, u32) -> Handle;
@@ -115,7 +115,7 @@ typealias LLVMPointerTypeInContextFn =
     unsafe fn(Handle, u32) -> Handle;
 typealias LLVMStructTypeInContextFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, *Handle, u32, i32) -> Handle;
+    unsafe fn(Handle, c.ConstPtr<Handle>, u32, i32) -> Handle;
 typealias LLVMConstStringInContext2Fn =
     ^attrs.abi(.c)
     unsafe fn(Handle, c.ConstPtr<u8>, usize, i32) -> Handle;
@@ -181,7 +181,7 @@ typealias LLVMBuildIntCast2Fn =
     unsafe fn(Handle, Handle, Handle, i32, *u8) -> Handle;
 typealias LLVMGetNamedGlobalFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, *u8) -> ?Handle;
+    unsafe fn(Handle, c.ConstPtr<u8>) -> ?Handle;
 typealias LLVMVectorTypeFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, u32) -> Handle;
@@ -196,7 +196,7 @@ typealias LLVMBuildRetFn =
     unsafe fn(Handle, Handle) -> Handle;
 typealias LLVMVerifyModuleFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, i32, *?MessagePtr) -> i32;
+    unsafe fn(Handle, i32, c.Ptr<?MessagePtr>) -> i32;
 typealias LLVMPrintModuleToStringFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> MessagePtr;
@@ -220,10 +220,10 @@ typealias LLVMGetDefaultTargetTripleFn =
     unsafe fn() -> MessagePtr;
 typealias LLVMGetTargetFromTripleFn =
     ^attrs.abi(.c)
-    unsafe fn(c.ConstPtr<u8>, *?Handle, *?MessagePtr) -> i32;
+    unsafe fn(c.ConstPtr<u8>, c.Ptr<?Handle>, c.Ptr<?MessagePtr>) -> i32;
 typealias LLVMCreateTargetMachineFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, c.ConstPtr<u8>, *u8, *u8, i32, i32, i32) -> ?Handle;
+    unsafe fn(Handle, c.ConstPtr<u8>, c.ConstPtr<u8>, c.ConstPtr<u8>, i32, i32, i32) -> ?Handle;
 typealias LLVMDisposeTargetMachineFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> void;
@@ -241,7 +241,7 @@ typealias LLVMSetModuleDataLayoutFn =
     unsafe fn(Handle, Handle) -> void;
 typealias LLVMTargetMachineEmitToMemoryBufferFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, Handle, i32, *?MessagePtr, *?Handle) -> i32;
+    unsafe fn(Handle, Handle, i32, c.Ptr<?MessagePtr>, c.Ptr<?Handle>) -> i32;
 typealias LLVMGetBufferStartFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> *u8;
@@ -254,10 +254,10 @@ typealias LLVMDisposeMemoryBufferFn =
 
 typealias LLVMCreateMemoryBufferWithMemoryRangeCopyFn =
     ^attrs.abi(.c)
-    unsafe fn(*u8, usize, *u8) -> Handle;
+    unsafe fn(c.ConstPtr<u8>, usize, c.ConstPtr<u8>) -> Handle;
 typealias LLVMParseIRInContextFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, Handle, *?Handle, *?MessagePtr) -> i32;
+    unsafe fn(Handle, Handle, c.Ptr<?Handle>, c.Ptr<?MessagePtr>) -> i32;
 typealias LLVMGetTargetMachineTripleFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> MessagePtr;
@@ -300,7 +300,7 @@ typealias LLVMConstRealFn =
     unsafe fn(Handle, f64) -> Handle;
 typealias LLVMConstIntOfArbitraryPrecisionFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, u32, *u64) -> Handle;
+    unsafe fn(Handle, u32, c.ConstPtr<u64>) -> Handle;
 typealias LLVMGetVectorSizeFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> u32;
@@ -318,7 +318,7 @@ typealias LLVMBuildShuffleVectorFn =
     unsafe fn(Handle, Handle, Handle, Handle, *u8) -> Handle;
 typealias LLVMConstVectorFn =
     ^attrs.abi(.c)
-    unsafe fn(*Handle, u32) -> Handle;
+    unsafe fn(c.ConstPtr<Handle>, u32) -> Handle;
 typealias LLVMBuildSelectFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle, Handle, Handle, *u8) -> Handle;
@@ -430,7 +430,7 @@ typealias LLVMSetOrderingFn =
     unsafe fn(Handle, i32) -> void;
 typealias LLVMBuildGEP2Fn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, Handle, Handle, *Handle, u32, *u8) -> Handle;
+    unsafe fn(Handle, Handle, Handle, c.ConstPtr<Handle>, u32, c.ConstPtr<u8>) -> Handle;
 typealias LLVMBuildAtomicRMWFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, i32, Handle, Handle, i32, i32) -> Handle;
@@ -515,7 +515,7 @@ typealias LLVMDIBuilderCreateParameterVariableFn =
     unsafe fn(Handle, Handle, c.ConstPtr<u8>, usize, u32, Handle, u32, Handle, i32, i32) -> Handle;
 typealias LLVMDIBuilderCreateExpressionFn =
     ^attrs.abi(.c)
-    unsafe fn(Handle, ?*u64, usize) -> Handle;
+    unsafe fn(Handle, ?c.ConstPtr<u64>, usize) -> Handle;
 typealias LLVMIsNewDbgInfoFormatFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> i32;

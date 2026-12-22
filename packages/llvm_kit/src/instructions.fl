@@ -121,7 +121,7 @@ impl:instructions Builder {
             lanes.push(unsafe { api.LLVMConstInt.get()(word, at, 0i32) });
         }
         let raw = unsafe {
-            let mask = api.LLVMConstVector.get()(lanes.as_ptr(), lanes.len().as(u32));
+            let mask = api.LLVMConstVector.get()(c.ConstPtr<Handle>.from_raw_unchecked(lanes.as_ptr().addr()), lanes.len().as(u32));
             api.LLVMBuildShuffleVector.get()(self.raw.*, a.raw, b.raw, mask, "\0".ptr())
         }
         Value { module: a.module, function: a.function, raw: raw }

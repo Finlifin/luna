@@ -167,7 +167,7 @@ impl DebugInfo {
     pub fn annotate(*self, symbol: str, first_line: u32, .file: str = "", .directory: str = ".") -> !LlvmErr void {
         let module = self.module.*;
         let api = module.context.*.api.*;
-        let handle = with_cstr(symbol, |p| unsafe { api.LLVMGetNamedFunction.get()(module.raw.*, p) })! {
+        let handle = with_cstr(symbol, |p| unsafe { api.LLVMGetNamedFunction.get()(module.raw.*, c.ConstPtr<u8>.from_raw_unchecked(p.addr())) })! {
             _ => return error LlvmErr.InvalidName,
         }
         let fun? = handle else { return error LlvmErr.InvalidName; }

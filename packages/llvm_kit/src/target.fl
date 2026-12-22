@@ -139,7 +139,17 @@ impl TargetMachine {
         var output: ?Handle = null;
 
         self.configure(work.ref)!;
-        let status = unsafe { api.LLVMTargetMachineEmitToMemoryBuffer.get()(self.raw.*, work.raw, kind, diagnostic.ref, output.ref) }
+        let status = unsafe {
+            api
+                .LLVMTargetMachineEmitToMemoryBuffer
+                .get()(
+                    self.raw.*,
+                    work.raw,
+                    kind,
+                    c.Ptr<?MessagePtr>.from_raw_unchecked(diagnostic.ref.addr()),
+                    c.Ptr<?Handle>.from_raw_unchecked(output.ref.addr()),
+                )
+        }
         Message.dispose(api, diagnostic);
         let buffer? = output else { return error LlvmErr.Emit; }
         let object = ObjectEmitter { api: api, buffer: buffer }
