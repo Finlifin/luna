@@ -331,26 +331,30 @@ where
             var caller_flow = caller_val;
             let m = metas[i];
             let u = units[m.unit_idx.*];
-            let round_res =
-                run_cross_cgu_inlining_round(
-                    fc.pool,
-                    caller_flow.ref,
-                    m.import_syms.as_slice(),
-                    m.plan,
-                    flow_features,
-                    u.link_attrs.is_cold.*,
-                    m.frame_est_bytes.*,
-                    unit_syms,
-                    flows,
-                    summaries,
-                    m.dep_summary_hashes,
-                    round,
-                )!;
+            let round_res = run_cross_cgu_inlining_round(
+                fc.pool,
+                caller_flow.ref,
+                m.import_syms.as_slice(),
+                m.plan,
+                flow_features,
+                u.link_attrs.is_cold.*,
+                m.frame_est_bytes.*,
+                unit_syms,
+                flows,
+                summaries,
+                m.dep_summary_hashes,
+                round,
+            )! {
+                e => {
+                    let dmsg = std.fmt.format("cross-CGU inlining round {} failed: {}", round, e'tag_name);
+                    return error codegen.failure(fc, u.key.decl.*, "max-opt inline", dmsg.as_str());
+                },
+            }
             m.frame_est_bytes.* = round_res.frame_est;
             if round_res.inlined > 0u32 {
                 any_inlined = true;
                 let prof = m.plan.profile.*.unwrap_or(.debug);
-                pre_inline_clean_flow(caller_flow.ref, prof)!;
+                pre_inline_clean_flow(caller_flow.ref, prof, .fc = fc)!;
                 let refreshed =
                     build_unit_summary(
                         u,
@@ -514,23 +518,27 @@ where
             }
         }
 
-        var low =
-            lower_unit_structured(
-                fc,
-                u,
-                unit_syms_tbl.ref,
-                info.ref,
-                sym,
-                maybe_summary,
-                extra_words.as_slice(),
-                layout_world.ref,
-                rodata.ref,
-                is_entry_or_test,
-                .effect_synth = effect_synth.ref,
-            )!;
+        var low = lower_unit_structured(
+            fc,
+            u,
+            unit_syms_tbl.ref,
+            info.ref,
+            sym,
+            maybe_summary,
+            extra_words.as_slice(),
+            layout_world.ref,
+            rodata.ref,
+            is_entry_or_test,
+            .effect_synth = effect_synth.ref,
+        )! {
+            e => {
+                let dmsg = std.fmt.format("lower_unit_structured failed: {}", e'tag_name);
+                return error codegen.failure(fc, u.key.decl.*, "FlowIR lowering", dmsg.as_str());
+            },
+        }
 
         let profile = plan.profile.unwrap_or(.debug);
-        pre_inline_clean_flow(low.graph.ref, profile)!;
+        pre_inline_clean_flow(low.graph.ref, profile, .fc = fc)!;
 
         if run_inlining {
             let inline_sum =
@@ -568,7 +576,12 @@ where
 
     -- Phase 2A: Verify certified Tier-0 rule pool once, then run multi-round cross-CGU inlining.
     if run_inlining {
-        let _admitted_rules = prepare_phase1_rule_pool(req_features)!;
+        let rule_decl = if not units.is_empty() {
+            units[0usize].key.decl.*
+        } else {
+            DeclId.new(0u32).unwrap()
+        }
+        let _admitted_rules = prepare_phase1_rule_pool(req_features, .fc = fc, .decl = rule_decl)!;
         run_inlining_rounds(
             fc,
             units.as_slice(),
@@ -604,6 +617,7 @@ where
             req_features,
             .self_sym_raw = self_imp_idx,
             .frame_est_bytes = m.frame_est_bytes,
+            .fc = fc,
         )!;
         lowered
             .push(

@@ -86,16 +86,20 @@ fn admits(
     subject: TermId,
     axis: u32,
 ) -> bool where quote fc: *Fcu, Phase: Type {
-    return false while not state.observing_inline.*;
+    return false while not state.checking_inline.* and not state.observing_inline.*;
     let facts = state.shape_tests.as_slice();
     var has_subject = false;
     for i in 0usize..facts.len() {
         let fact = facts[i].*;
-        continue while fact.subject != subject;
+        let matches_subject =
+            fact.subject == subject
+                or state.unit.*.ptc.prove(.ty_eq(fact.subject, subject), .pool = fc.pool)
+                    matches .proved(_);
+        continue while not matches_subject;
         return true while fact.positive and fact.axis == axis;
         has_subject = true;
     }
-    return false while not has_subject;
+    return false while not has_subject or not state.observing_inline.*;
     let file = state.input.*;
     var method = Binder.open(fc, file, state.source_owner())! {
         _ => return false,

@@ -202,25 +202,26 @@ impl:arithmetic Builder {
         }
         return error LlvmErr.Width while not valid;
         let raw = unsafe {
+            let empty = c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr());
             op match {
-                .add => api.LLVMBuildAdd.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .sub => api.LLVMBuildSub.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .mul => api.LLVMBuildMul.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .udiv => api.LLVMBuildUDiv.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .sdiv => api.LLVMBuildSDiv.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .urem => api.LLVMBuildURem.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .srem => api.LLVMBuildSRem.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .bit_and => api.LLVMBuildAnd.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .bit_or => api.LLVMBuildOr.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .bit_xor => api.LLVMBuildXor.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .shl => api.LLVMBuildShl.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .lshr => api.LLVMBuildLShr.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .ashr => api.LLVMBuildAShr.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .fadd => api.LLVMBuildFAdd.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .fsub => api.LLVMBuildFSub.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .fmul => api.LLVMBuildFMul.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .fdiv => api.LLVMBuildFDiv.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .frem => api.LLVMBuildFRem.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .add => api.LLVMBuildAdd.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .sub => api.LLVMBuildSub.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .mul => api.LLVMBuildMul.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .udiv => api.LLVMBuildUDiv.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .sdiv => api.LLVMBuildSDiv.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .urem => api.LLVMBuildURem.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .srem => api.LLVMBuildSRem.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .bit_and => api.LLVMBuildAnd.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .bit_or => api.LLVMBuildOr.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .bit_xor => api.LLVMBuildXor.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .shl => api.LLVMBuildShl.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .lshr => api.LLVMBuildLShr.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .ashr => api.LLVMBuildAShr.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .fadd => api.LLVMBuildFAdd.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .fsub => api.LLVMBuildFSub.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .fmul => api.LLVMBuildFMul.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .fdiv => api.LLVMBuildFDiv.get()(self.raw.*, lhs.raw, rhs.raw, empty),
+                .frem => api.LLVMBuildFRem.get()(self.raw.*, lhs.raw, rhs.raw, empty),
             }
         }
         Value { module: lhs.module, function: lhs.function, raw: raw }
@@ -233,19 +234,20 @@ impl:arithmetic Builder {
         let from = Shape.read(api, unsafe { api.LLVMTypeOf.get()(value.raw) });
         return error LlvmErr.Width while not from.supports(op, Shape.read(api, target.raw));
         let raw = unsafe {
+            let empty = c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr());
             op match {
-                .zext => api.LLVMBuildZExt.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
-                .sext => api.LLVMBuildSExt.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
-                .trunc => api.LLVMBuildTrunc.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
-                .bitcast => api.LLVMBuildBitCast.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
-                .ptrtoint => api.LLVMBuildPtrToInt.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
-                .inttoptr => api.LLVMBuildIntToPtr.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
-                .sitofp => api.LLVMBuildSIToFP.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
-                .uitofp => api.LLVMBuildUIToFP.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
-                .fptosi => api.LLVMBuildFPToSI.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
-                .fptoui => api.LLVMBuildFPToUI.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
-                .fpext => api.LLVMBuildFPExt.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
-                .fptrunc => api.LLVMBuildFPTrunc.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .zext => api.LLVMBuildZExt.get()(self.raw.*, value.raw, target.raw, empty),
+                .sext => api.LLVMBuildSExt.get()(self.raw.*, value.raw, target.raw, empty),
+                .trunc => api.LLVMBuildTrunc.get()(self.raw.*, value.raw, target.raw, empty),
+                .bitcast => api.LLVMBuildBitCast.get()(self.raw.*, value.raw, target.raw, empty),
+                .ptrtoint => api.LLVMBuildPtrToInt.get()(self.raw.*, value.raw, target.raw, empty),
+                .inttoptr => api.LLVMBuildIntToPtr.get()(self.raw.*, value.raw, target.raw, empty),
+                .sitofp => api.LLVMBuildSIToFP.get()(self.raw.*, value.raw, target.raw, empty),
+                .uitofp => api.LLVMBuildUIToFP.get()(self.raw.*, value.raw, target.raw, empty),
+                .fptosi => api.LLVMBuildFPToSI.get()(self.raw.*, value.raw, target.raw, empty),
+                .fptoui => api.LLVMBuildFPToUI.get()(self.raw.*, value.raw, target.raw, empty),
+                .fpext => api.LLVMBuildFPExt.get()(self.raw.*, value.raw, target.raw, empty),
+                .fptrunc => api.LLVMBuildFPTrunc.get()(self.raw.*, value.raw, target.raw, empty),
             }
         }
         Value { module: value.module, function: value.function, raw: raw }
@@ -256,7 +258,7 @@ impl:arithmetic Builder {
         let api = lhs.module.context.*.api.*;
         let shape = Shape.read(api, unsafe { api.LLVMTypeOf.get()(lhs.raw) });
         return error LlvmErr.Width while not real(shape.kind);
-        let raw = unsafe { api.LLVMBuildFCmp.get()(self.raw.*, pred.code(), lhs.raw, rhs.raw, "\0".ptr()) }
+        let raw = unsafe { api.LLVMBuildFCmp.get()(self.raw.*, pred.code(), lhs.raw, rhs.raw, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr())) }
         Value { module: lhs.module, function: lhs.function, raw: raw }
     }
 }

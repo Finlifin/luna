@@ -569,6 +569,8 @@ where
                 .ptr_elem => self.try_emit_ptr_elem(graph, nid, out_slot)!,
                 .int_binary => self.try_emit_int_binary(graph, nid, out_slot)!,
                 .int_unary => self.try_emit_int_unary(graph, nid, out_slot)!,
+                .float_binary => self.try_emit_float_binary(graph, nid, hot, out_slot)!,
+                .float_unary => self.try_emit_float_unary(graph, nid, hot, out_slot)!,
                 .bool_logic => self.try_emit_bool_logic(graph, nid, out_slot)!,
                 .scalar_conv
                 or .opt_some

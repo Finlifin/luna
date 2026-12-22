@@ -280,7 +280,10 @@ fn compile_flow_to_allocated_mach(
         certified_max_frame: plan.max_frame_bytes.*,
     }
     var mfunc = lower_flow_to_mach_x86(flow, isel_cfg)! {
-        _ => return error fail_mach_stage(fc, decl, "max-opt isel", "lower_flow_to_mach_x86 failed"),
+        e => {
+            let dmsg = std.fmt.format("lower_flow_to_mach_x86 failed: {}", e'tag_name);
+            return error fail_mach_stage(fc, decl, "max-opt isel", dmsg.as_str());
+        },
     }
 
     let reg_target = if calling_conv_for(unit) == .sysv64 {
@@ -291,8 +294,10 @@ fn compile_flow_to_allocated_mach(
 
     -- Pre-RA SSA copy propagation + trivial block-param cleanup + DCE + CC '22 DDG scheduling.
     let _cprop = propagate_ssa_mach_copies(mfunc.ref)! {
-        _ =>
-            return error fail_mach_stage(fc, decl, "max-opt copy_prop", "propagate_ssa_mach_copies failed"),
+        e => {
+            let dmsg = std.fmt.format("propagate_ssa_mach_copies failed: {}", e'tag_name);
+            return error fail_mach_stage(fc, decl, "max-opt copy_prop", dmsg.as_str());
+        },
     }
     let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
     var scratch = BlockOrderScratch.new();
@@ -300,10 +305,16 @@ fn compile_flow_to_allocated_mach(
         let bid = MachBlockId.from_index(bi).unwrap();
         continue while mfunc.block_inst_slice(bid).len() <= 1usize;
         let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
-            _ => return error fail_mach_stage(fc, decl, "max-opt pre_ra_sched", "schedule_pre_ra failed"),
+            e => {
+                let dmsg = std.fmt.format("schedule_pre_ra failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "max-opt pre_ra_sched", dmsg.as_str());
+            },
         }
         apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
-            _ => return error fail_mach_stage(fc, decl, "max-opt apply_order", "apply_block_order failed"),
+            e => {
+                let dmsg = std.fmt.format("apply_block_order failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "max-opt apply_order", dmsg.as_str());
+            },
         }
     }
 
@@ -311,7 +322,10 @@ fn compile_flow_to_allocated_mach(
     let uarch = microarch_for(opts.target_cpu);
     if plan.joint_ra_sched.*.unwrap_or(.auto_select) == .ssa_chordal {
         let _ch = allocate_chordal(mfunc.ref, reg_target)! {
-            _ => return error fail_mach_stage(fc, decl, "max-opt chordal_ra", "allocate_chordal failed"),
+            e => {
+                let dmsg = std.fmt.format("allocate_chordal failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "max-opt chordal_ra", dmsg.as_str());
+            },
         }
     } else {
         let _hyb = allocate_hybrid_3tier(
@@ -330,22 +344,16 @@ fn compile_flow_to_allocated_mach(
 
     -- Materialize `.stack`/`.remat` operands into physical scratch registers and verify.
     let _mat = materialize_spills_and_remats(mfunc.ref, reg_target)! {
-        _ =>
-            return error fail_mach_stage(
-                fc,
-                decl,
-                "max-opt spill_mat",
-                "materialize_spills_and_remats failed",
-            ),
+        e => {
+            let dmsg = std.fmt.format("materialize_spills_and_remats failed: {}", e'tag_name);
+            return error fail_mach_stage(fc, decl, "max-opt spill_mat", dmsg.as_str());
+        },
     }
     verify_allocation(mfunc.ref, reg_target)! {
-        _ =>
-            return error fail_mach_stage(
-                fc,
-                decl,
-                "max-opt verify_ra_pre",
-                "verify_allocation pre-sched failed",
-            ),
+        e => {
+            let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", e'tag_name);
+            return error fail_mach_stage(fc, decl, "max-opt verify_ra_pre", dmsg.as_str());
+        },
     }
 
     -- Post-RA 64-cycle reservation-table scheduling + redundant move elision + re-verification.
@@ -353,19 +361,19 @@ fn compile_flow_to_allocated_mach(
         let bid = MachBlockId.from_index(bi).unwrap();
         continue while mfunc.block_inst_slice(bid).len() <= 1usize;
         let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, .target = reg_target)! {
-            _ => return error fail_mach_stage(fc, decl, "max-opt post_ra_sched", "schedule_post_ra failed"),
+            e => {
+                let dmsg = std.fmt.format("schedule_post_ra failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "max-opt post_ra_sched", dmsg.as_str());
+            },
         }
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
     let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
     verify_allocation(mfunc.ref, reg_target)! {
-        _ =>
-            return error fail_mach_stage(
-                fc,
-                decl,
-                "max-opt verify_ra_post",
-                "verify_allocation post-sched failed",
-            ),
+        e => {
+            let dmsg = std.fmt.format("verify_allocation post-sched failed: {}", e'tag_name);
+            return error fail_mach_stage(fc, decl, "max-opt verify_ra_post", dmsg.as_str());
+        },
     }
     mfunc
 }
@@ -414,9 +422,10 @@ fn compile_x86_user_unit(
             features: x86_feats,
         }
         let out = compile_flow_tpde(item.flow, tcfg)! {
-            _ =>
-                return error codegen
-                    .failure(fc, decl, "TPDE code generation", "x86-64 TPDE emission failed"),
+            e => {
+                let dmsg = std.fmt.format("x86-64 TPDE emission failed: {}", e'tag_name);
+                return error codegen.failure(fc, decl, "TPDE code generation", dmsg.as_str());
+            },
         }
         var prod = out.product;
         finalize_user_product_pre_seal(
@@ -454,9 +463,10 @@ fn compile_x86_user_unit(
         is_address_taken: false,
     }
     let out = emit_mach_func_x86(mfunc.ref, ecfg)! {
-        _ =>
-            return error codegen
-                .failure(fc, decl, "max-opt code generation", "x86-64 MachIR emission failed"),
+        e => {
+            let dmsg = std.fmt.format("x86-64 MachIR emission failed: {}", e'tag_name);
+            return error codegen.failure(fc, decl, "max-opt code generation", dmsg.as_str());
+        },
     }
     var prod = out.product;
     finalize_user_product_pre_seal(
@@ -496,6 +506,9 @@ fn compile_x86_synth_unit(
         physical: su.graph.physical_key.*,
     }
     let cc = if su.is_rt_helper.* { CallingConv.sysv64 } else { CallingConv.flurry_fast }
+    let raw_decl = su.graph.physical_key.*.decl;
+    let decl = if fc.decls.source(raw_decl).is_some() { raw_decl } else { diag_decl }
+    let sname = fc.strings.get(su.sym.*).unwrap_or("<synth>");
     if backend == .tpde {
         let tcfg = TpdeConfig {
             key: key,
@@ -507,7 +520,10 @@ fn compile_x86_synth_unit(
             features: x86_feats,
         }
         let out = compile_flow_tpde(su.graph, tcfg)! {
-            _ => return error DriverErr.CompilationFailed,
+            e => {
+                let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
+                return error codegen.failure(fc, decl, "synth TPDE", dmsg.as_str());
+            },
         }
         var prod = out.product;
         finalize_user_product_pre_seal(
@@ -521,10 +537,6 @@ fn compile_x86_synth_unit(
         )!;
         return (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.frame_bytes });
     }
-
-    let raw_decl = su.graph.physical_key.*.decl;
-    let decl = if fc.decls.source(raw_decl).is_some() { raw_decl } else { diag_decl }
-    let sname = fc.strings.get(su.sym.*).unwrap_or("<synth>");
     let isel_cfg = IselConfig { call_conv: cc, features: x86_feats, certified_max_frame: null }
     var mfunc = lower_flow_to_mach_x86(su.graph, isel_cfg)! {
         e => {

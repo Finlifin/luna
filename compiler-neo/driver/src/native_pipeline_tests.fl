@@ -1326,3 +1326,335 @@ test wave9_escaping_continuation_intrinsics_and_control_panic_e2e {
         std.panic.assert_eq(res.exit_code, 42i32);
     }
 }
+
+fn read_le_u16(bytes: Slice<u8>, off: usize) -> u16 {
+    let b0 = bytes[off].*.as(u16);
+    let b1 = bytes[off + 1usize].*.as(u16);
+    b0 + b1 * 256u16
+}
+
+fn read_le_u32(bytes: Slice<u8>, off: usize) -> u32 {
+    let b0 = bytes[off].*.as(u32);
+    let b1 = bytes[off + 1usize].*.as(u32);
+    let b2 = bytes[off + 2usize].*.as(u32);
+    let b3 = bytes[off + 3usize].*.as(u32);
+    b0 + b1 * 256u32 + b2 * 65536u32 + b3 * 16_777_216u32
+}
+
+fn read_le_u64(bytes: Slice<u8>, off: usize) -> u64 {
+    let lo = read_le_u32(bytes, off).as(u64);
+    let hi = read_le_u32(bytes, off + 4usize).as(u64);
+    lo + hi * 4_294_967_296u64
+}
+
+fn assert_zero_dep_static_elf64(path: str) {
+    let raw = std.fs.read_str(path).unwrap();
+    let bytes = raw.as_slice();
+    std.panic.assert(bytes.len() >= 64usize);
+    std.panic.assert_eq(bytes[0usize].*, 0x7Fu8);
+    std.panic.assert_eq(bytes[1usize].*, 0x45u8);
+    std.panic.assert_eq(bytes[2usize].*, 0x4Cu8);
+    std.panic.assert_eq(bytes[3usize].*, 0x46u8);
+    let phoff = read_le_u64(bytes, 32usize).as(usize);
+    let phentsize = read_le_u16(bytes, 54usize).as(usize);
+    let phnum = read_le_u16(bytes, 56usize).as(usize);
+    std.panic.assert(phnum > 0usize and phentsize >= 56usize);
+    for pi in 0usize..phnum {
+        let p_type = read_le_u32(bytes, phoff + pi * phentsize);
+
+        -- Forbid PT_DYNAMIC (2), PT_INTERP (3), and PT_TLS (7) -> 0 libLLVM/libc/libm/TLS.
+        std.panic.assert(p_type != 2u32);
+        std.panic.assert(p_type != 3u32);
+        std.panic.assert(p_type != 7u32);
+    }
+}
+
+test wave36_bitops_and_scalar_f32_math_tpde_and_max_opt_zero_dep_e2e {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let sysroot_dir = join_paths(scratch.path.as_str(), "sysroot");
+    let attrs_dir = join_paths(sysroot_dir.as_str(), "attrs");
+    let builtin_dir = join_paths(sysroot_dir.as_str(), "builtin");
+    let build_dir = join_paths(sysroot_dir.as_str(), "build");
+    let meta_dir = join_paths(sysroot_dir.as_str(), "meta");
+    let std_dir = join_paths(sysroot_dir.as_str(), "std");
+    let verif_dir = join_paths(sysroot_dir.as_str(), "verification");
+    std.fs.create_dir_all(attrs_dir.as_str()).unwrap();
+    std.fs.create_dir_all(builtin_dir.as_str()).unwrap();
+    std.fs.create_dir_all(build_dir.as_str()).unwrap();
+    std.fs.create_dir_all(meta_dir.as_str()).unwrap();
+    std.fs.create_dir_all(std_dir.as_str()).unwrap();
+    std.fs.create_dir_all(verif_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            join_paths(attrs_dir.as_str(), "lib.fl").as_str(),
+            "pub mod prelude {}\n"
+            "pub mod compilation {\n"
+            "    pub const intrinsic_enum = { __flurry_intrinsic_enum: true }\n"
+            "}\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(builtin_dir.as_str(), "lib.fl").as_str(),
+            "pub mod prelude {}\n"
+            "pub trait Linear {}\n"
+            "pub trait Once :- Linear {}\n"
+            "impl Once for T where T {}\n"
+            "pub trait Clone :- Once {\n"
+            "    fn clone(*self) -> Self;\n"
+            "}\n"
+            "pub trait Copy :- Clone {}\n"
+            "impl Clone for bool { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for bool {}\n"
+            "impl Clone for u32 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for u32 {}\n"
+            "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for i32 {}\n"
+            "impl Clone for usize { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for usize {}\n"
+            "impl Clone for f32 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for f32 {}\n"
+            "impl Clone for f64 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for f64 {}\n"
+            "pub mod target {\n"
+            "    ^attrs.compilation.intrinsic_enum\n"
+            "    pub enum Scalar {\n"
+            "        ctlz,\n"
+            "        cttz,\n"
+            "        fabs,\n"
+            "        sqrt,\n"
+            "        floor,\n"
+            "        ceil,\n"
+            "        sin,\n"
+            "        cos,\n"
+            "        minimumnum,\n"
+            "        maximumnum,\n"
+            "        powi,\n"
+            "    }\n"
+            "}\n"
+            "pub pure fn ctlz32(x: u32) -> u32 { unsafe { target.Scalar.ctlz'intrinsic(x).as(u32) } }\n"
+            "pub pure fn cttz32(x: u32) -> u32 { unsafe { target.Scalar.cttz'intrinsic(x).as(u32) } }\n"
+            "pub pure fn f32_abs(x: f32) -> f32 { unsafe { target.Scalar.fabs'intrinsic(x).as(f32) } }\n"
+            "pub pure fn f32_sqrt(x: f32) -> f32 { unsafe { target.Scalar.sqrt'intrinsic(x).as(f32) } }\n"
+            "pub pure fn f32_floor(x: f32) -> f32 { unsafe { target.Scalar.floor'intrinsic(x).as(f32) } }\n"
+            "pub pure fn f32_ceil(x: f32) -> f32 { unsafe { target.Scalar.ceil'intrinsic(x).as(f32) } }\n"
+            "pub pure fn f32_sin(x: f32) -> f32 { unsafe { target.Scalar.sin'intrinsic(x).as(f32) } }\n"
+            "pub pure fn f32_cos(x: f32) -> f32 { unsafe { target.Scalar.cos'intrinsic(x).as(f32) } }\n"
+            "pub pure fn f32_min(a: f32, b: f32) -> f32 { unsafe { target.Scalar.minimumnum'intrinsic(a, b).as(f32) } }\n"
+            "pub pure fn f32_max(a: f32, b: f32) -> f32 { unsafe { target.Scalar.maximumnum'intrinsic(a, b).as(f32) } }\n"
+            "pub pure fn f32_powi(x: f32, n: i32) -> f32 { unsafe { target.Scalar.powi'intrinsic(x, n).as(f32) } }\n",
+        )
+        .unwrap();
+    std.fs.write_str(join_paths(build_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(meta_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(std_dir.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();
+    std.fs.write_str(join_paths(verif_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+
+    let src_path = join_paths(scratch.path.as_str(), "float_bitops_e2e.fl");
+    let source =
+        "fn keep_u32(x: u32) -> u32 {\n"
+        "    if x == 123456789u32 { 0u32 } else { x }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let z = keep_u32(0u32);\n"
+        "    let one = keep_u32(1u32);\n"
+        "    let bit20 = keep_u32(0x0010_0000u32);\n"
+        "    let eight = keep_u32(8u32);\n"
+        "    let lz = (builtin.ctlz32(z) - builtin.ctlz32(one)) + builtin.ctlz32(bit20) - 8u32;\n"
+        "    let tz = (builtin.cttz32(z) - builtin.cttz32(bit20)) - builtin.cttz32(eight) - 5u32;\n"
+        "    let a: f32 = 3.0f32 + 1.0f32;\n"
+        "    let b: f32 = 10.0f32 - 2.5f32;\n"
+        "    let c: f32 = (a * 2.0f32) / 4.0f32;\n"
+        "    let d: f32 = builtin.f32_abs(-c);\n"
+        "    let raw_bits: u32 = a'bitvec.as(u32);\n"
+        "    let rt: f32 = raw_bits'bitvec.as(f32);\n"
+        "    let cmp_ok: i32 = if a < b and b > a and c == d and a >= 4.0f32 and b <= 7.5f32 and raw_bits == 0x4080_0000u32 and rt == 4.0f32 { 4i32 } else { 0i32 };\n"
+        "    let f_neg: f32 = (-5i32).as(f32);\n"
+        "    let f_pos: f32 = (9usize).as(f32);\n"
+        "    let wide: f64 = f_pos.as(f64) + f_neg.as(f64);\n"
+        "    let cast_i: i32 = wide.as(f32).as(i32);\n"
+        "    let s: i32 = builtin.f32_sqrt(9.0f32).as(i32);\n"
+        "    let fl: i32 = builtin.f32_floor(3.8f32).as(i32);\n"
+        "    let ce: i32 = builtin.f32_ceil(2.1f32).as(i32);\n"
+        "    let mm: i32 = (builtin.f32_min(5.0f32, 2.0f32) + builtin.f32_max(1.0f32, 3.0f32)).as(i32);\n"
+        "    let pw: i32 = builtin.f32_powi(2.0f32, 3i32).as(i32);\n"
+        "    let s0 = builtin.f32_sin(0.0f32);\n"
+        "    let c0 = builtin.f32_cos(0.0f32);\n"
+        "    let s1 = builtin.f32_sin(1.0f32);\n"
+        "    let c1 = builtin.f32_cos(1.0f32);\n"
+        "    let id = s1 * s1 + c1 * c1;\n"
+        "    let trig_ok: i32 = if s0 > -0.01f32 and s0 < 0.01f32 and c0 > 0.99f32 and c0 < 1.01f32 and id > 0.99f32 and id < 1.01f32 { 4i32 } else { 0i32 };\n"
+        "    lz.as(i32) + tz.as(i32) + cmp_ok + cast_i + s + fl + ce + mm + pw + trig_ok\n"
+        "}\n";
+    std.fs.write_str(src_path.as_str(), source).unwrap();
+
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    let levels = [0u8, 3u8];
+    let cpus = [TargetCpuProfile.baseline, TargetCpuProfile.x86_64_v3];
+    for i in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[i].*;
+        opts.opt_level = levels[i].*;
+        opts.target_cpu = cpus[i].*;
+        let bin_path =
+            join_paths(scratch.path.as_str(), if i == 0usize { "float_tpde" } else { "float_maxopt" });
+        var engine = DriverEngine.new(opts);
+        let res =
+            engine
+                .execute_semantic(
+                    .build_cmd(.native_object),
+                    SemanticRequest {
+                        path: src_path.as_str(),
+                        sysroot: sysroot_dir.as_str(),
+                        output: bin_path.as_str(),
+                    },
+                )
+                .unwrap();
+        if not res.diagnostics.is_empty() or res.exit_code != 0i32 {
+            let msg = if res.diagnostics.is_empty() {
+                res.payload.as_str()
+            } else {
+                res.diagnostics[0usize].message.as_str()
+            }
+            std.panic.panic("wave36 float/bitops e2e backend={} exit={} msg={}", i, res.exit_code, msg);
+        }
+        assert_zero_dep_static_elf64(bin_path.as_str());
+        std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
+    }
+}
+
+test wave37_global_static_drop_delivery_and_runtime_global_tpde_e2e {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let sysroot_dir = join_paths(scratch.path.as_str(), "sysroot");
+    let attrs_dir = join_paths(sysroot_dir.as_str(), "attrs");
+    let builtin_dir = join_paths(sysroot_dir.as_str(), "builtin");
+    let build_dir = join_paths(sysroot_dir.as_str(), "build");
+    let meta_dir = join_paths(sysroot_dir.as_str(), "meta");
+    let std_dir = join_paths(sysroot_dir.as_str(), "std");
+    let verif_dir = join_paths(sysroot_dir.as_str(), "verification");
+    std.fs.create_dir_all(attrs_dir.as_str()).unwrap();
+    std.fs.create_dir_all(builtin_dir.as_str()).unwrap();
+    std.fs.create_dir_all(build_dir.as_str()).unwrap();
+    std.fs.create_dir_all(meta_dir.as_str()).unwrap();
+    std.fs.create_dir_all(std_dir.as_str()).unwrap();
+    std.fs.create_dir_all(verif_dir.as_str()).unwrap();
+
+    std.fs.write_str(join_paths(attrs_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(builtin_dir.as_str(), "lib.fl").as_str(),
+            "pub mod prelude {}\n"
+            "pub trait Linear {}\n"
+            "pub trait Once :- Linear {}\n"
+            "impl Once for T where T {}\n"
+            "pub trait Drop {\n"
+            "    fn drop(*self);\n"
+            "}\n"
+            "pub trait Clone :- Once {\n"
+            "    spec fn clone_view(*self) -> MemoryView {\n"
+            "        empty_view()\n"
+            "    }\n"
+            "    fn clone(*self) -> &Self.as(Clone).clone_view(self) Self;\n"
+            "}\n"
+            "pub trait Copy :- Clone {}\n"
+            "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for i32 {}\n"
+            "impl Clone for *T where T {\n"
+            "    spec fn clone_view(*self) -> MemoryView {\n"
+            "        self.*'refcell\n"
+            "    }\n"
+            "    fn clone(*self) -> Self { self.* }\n"
+            "}\n"
+            "impl Copy for *T where T {}\n",
+        )
+        .unwrap();
+    std.fs.write_str(join_paths(build_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(meta_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(std_dir.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(verif_dir.as_str(), "lib.fl").as_str(),
+            "pub const mem_empty_view = .mem_empty_view'builtin;\n"
+            "pub mod prelude {\n"
+            "    pub spec fn empty_view() -> MemoryView { mem_empty_view() }\n"
+            "}\n",
+        )
+        .unwrap();
+
+    let src_path = join_paths(scratch.path.as_str(), "global_drop_delivery_e2e.fl");
+    let source =
+        "struct GlobalBias {\n"
+        "    bias: i32,\n"
+        "}\n"
+        "const GLOBAL_BIAS: GlobalBias = GlobalBias { bias: 40i32 }\n"
+        "const DEFAULT_BIAS: *GlobalBias = GLOBAL_BIAS.ref;\n"
+        "struct Tracker\n"
+        "where\n"
+        "    quote .sink: lift *GlobalBias = DEFAULT_BIAS,\n"
+        "{\n"
+        "    out: *i32,\n"
+        "    extra: i32,\n"
+        "}\n"
+        "impl builtin.Drop for Tracker<.sink = sink>\n"
+        "where\n"
+        "    quote sink: lift *GlobalBias,\n"
+        "{\n"
+        "    fn drop(*self) {\n"
+        "        let p = self.out.*;\n"
+        "        p.* = sink.bias.* + self.extra.*;\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var total: i32 = 0i32;\n"
+        "    do {\n"
+        "        let _t = Tracker { out: total.ref, extra: 2i32 }\n"
+        "    }\n"
+        "    total\n"
+        "}\n";
+    std.fs.write_str(src_path.as_str(), source).unwrap();
+
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    let levels = [0u8, 3u8];
+    let cpus = [TargetCpuProfile.baseline, TargetCpuProfile.x86_64_v3];
+    for i in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[i].*;
+        opts.opt_level = levels[i].*;
+        opts.target_cpu = cpus[i].*;
+        let bin_path =
+            join_paths(scratch.path.as_str(), if i == 0usize { "gdrop_tpde" } else { "gdrop_maxopt" });
+        var engine = DriverEngine.new(opts);
+        let res =
+            engine
+                .execute_semantic(
+                    .build_cmd(.native_object),
+                    SemanticRequest {
+                        path: src_path.as_str(),
+                        sysroot: sysroot_dir.as_str(),
+                        output: bin_path.as_str(),
+                    },
+                )
+                .unwrap();
+        if not res.diagnostics.is_empty() or res.exit_code != 0i32 {
+            let msg = if res.diagnostics.is_empty() {
+                res.payload.as_str()
+            } else {
+                res.diagnostics[0usize].message.as_str()
+            }
+            std
+                .panic
+                .panic("wave37 global drop delivery e2e backend={} exit={} msg={}", i, res.exit_code, msg);
+        }
+        assert_zero_dep_static_elf64(bin_path.as_str());
+        std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
+    }
+}

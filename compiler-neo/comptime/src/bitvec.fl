@@ -200,13 +200,16 @@ impl:updates Vm {
         return error ComptimeErr.RefPathDepthExceeded while depth
             > self.budget.max_ref_path_depth.*.as(usize);
         var cursor = 2usize + depth;
-        let fields? = tail.slice(2usize, cursor) else { return error ComptimeErr.InvalidBody; }
+        return error ComptimeErr.InvalidBody while cursor > tail.len();
+        let field_end = cursor;
+        var words = Vec<u32>.with_capacity(tail.len());
+        words.extend_from_slice(tail);
         let slot = f.base + i.y.as(usize);
         var at = self.slots.read(slot)!;
 
         for j in 0usize..depth {
             let obj = self.object(at)!;
-            at = self.arena.field(obj, fields[j].*.as(usize))!;
+            at = self.arena.field(obj, words.get(2usize + j).unwrap().as(usize))!;
         }
 
         let old = self.unpack(at, storage)!;
@@ -215,29 +218,30 @@ impl:updates Vm {
         var offset = 0usize;
         var count = n;
 
-        while cursor < tail.len() {
-            let kind = tail[cursor].*;
+        while cursor < words.len() {
+            let kind = words.get(cursor).unwrap();
             cursor += 1usize;
 
             var a = 0usize;
             var b = 0usize;
             kind match {
-                0u32 if cursor + 2usize <= tail.len() => {
-                    a = tail[cursor].*.as(usize);
-                    b = tail[cursor + 1usize].*.as(usize);
+                0u32 if cursor + 2usize <= words.len() => {
+                    a = words.get(cursor).unwrap().as(usize);
+                    b = words.get(cursor + 1usize).unwrap().as(usize);
                     cursor += 2usize;
                 },
 
-                1u32 if cursor < tail.len() => {
-                    a = self.bit_operand(f, tail[cursor].*)!;
+                1u32 if cursor < words.len() => {
+                    a = self.bit_operand(f, words.get(cursor).unwrap())!;
                     b = a + 1usize;
                     cursor += 1usize;
                 },
 
-                2u32 if cursor + 3usize <= tail.len() => {
-                    a = self.bit_operand(f, tail[cursor].*)!;
-                    b = self.bit_operand(f, tail[cursor + 1usize].*)!;
-                    return error ComptimeErr.IndexOutOfBounds while a + tail[cursor + 2usize].*.as(usize)
+                2u32 if cursor + 3usize <= words.len() => {
+                    a = self.bit_operand(f, words.get(cursor).unwrap())!;
+                    b = self.bit_operand(f, words.get(cursor + 1usize).unwrap())!;
+                    return error ComptimeErr.IndexOutOfBounds while a
+                        + words.get(cursor + 2usize).unwrap().as(usize)
                         != b;
                     cursor += 3usize;
                 },
@@ -293,6 +297,8 @@ impl:updates Vm {
             self.bits(updated.ref, storage, n)!
         }
 
+        let words_slice = words.as_slice();
+        let fields = words_slice.slice(2usize, field_end).unwrap();
         self.slots.write_path(self.arena, pool, slot, fields, saved, self.budget.max_ref_path_depth.*)!;
         ComptimeVal.UNIT
     }

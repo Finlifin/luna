@@ -1510,12 +1510,35 @@ fn select_empty_views(
         }
 
         if not handled_private {
+            var source_decl = callee;
             let views_opt = fc.effect_views(callee)! {
                 _ => return error VerifyErr.CfgMalformed,
             }
-            let views? = views_opt else { continue; }
+            let views = views_opt match {
+                list? => list,
+                null => {
+                    continue while fc.decls.contract_words(callee, .trait_bound = true).is_some();
+                    let own_words = fc.contract_words(callee)! {
+                        _ => return error VerifyErr.CfgMalformed,
+                    }
+                    var own_has_outcomes = false;
+                    if own_words is list? do {
+                        var tmp = oracle.Draft.seed();
+                        tmp.decode(list.as_slice(), .spec_projection = true)!;
+                        own_has_outcomes = tmp.has_outcomes();
+                    }
+                    continue while own_has_outcomes;
+                    let required? = conformance.requirement(fc, callee)! else { continue; }
+                    let req_views_opt = fc.effect_views(required)! {
+                        _ => return error VerifyErr.CfgMalformed,
+                    }
+                    let req_views? = req_views_opt else { continue; }
+                    source_decl = required;
+                    req_views
+                },
+            }
             return error VerifyErr.CfgMalformed while views.len() % 3usize != 0usize;
-            let words_opt = fc.contract_words(callee)! {
+            let words_opt = fc.contract_words(source_decl)! {
                 _ => return error VerifyErr.CfgMalformed,
             }
             let words = words_opt.ok_or(VerifyErr.CfgMalformed)!;

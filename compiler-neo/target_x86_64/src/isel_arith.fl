@@ -11,8 +11,17 @@
 -}
 use errors.X86CodegenErr;
 use isel.X86MachOp;
-use isel_state.{IselState, checked_add_disp, pow2_shift_i32, scalar_int_bit_width}
-use luna_flow_ir.{FlowCmpKind, FlowGraph, FlowIntBinOp, FlowNodeHotRow, FlowNodeId, FlowValId}
+use isel_state.{IselState, checked_add_disp, pow2_shift_i32, scalar_float_bit_width, scalar_int_bit_width}
+use luna_flow_ir.{
+    FlowCmpKind,
+    FlowFloatBinOp,
+    FlowFloatUnOp,
+    FlowGraph,
+    FlowIntBinOp,
+    FlowNodeHotRow,
+    FlowNodeId,
+    FlowValId,
+}
 use luna_mach_ir.{MachInstFlags, MachInstId, MachOperand, PReg, RegClass, VReg}
 use regs.CondCode;
 use std.mem.{AllocErr, Allocator}
@@ -187,7 +196,29 @@ where
                     _ => feats.lzcnt,
                 }
                 if not supported {
-                    return error X86CodegenErr.UnsupportedFlowOp;
+                    let fb_op = bin_op match {
+                        .bit_popcnt => X86MachOp.bit_popcnt_fallback,
+                        .bit_tzcnt => X86MachOp.bit_tzcnt_fallback,
+                        _ => X86MachOp.bit_lzcnt_fallback,
+                    }
+                    var flags = MachInstFlags.empty();
+                    flags.defs_flags = true;
+                    let id = self
+                        .func
+                        .try_push_inst(
+                            fb_op.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(l_r, RegClass.gpr64),
+                                MachOperand.imm_i32(width_bits.as(i32)),
+                            ]
+                                .as_slice(),
+                            .flags = flags,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                    return;
                 }
                 let is_narrow = width_bits == 32u32 or width_bits == 16u32 or width_bits == 8u32;
                 let op = if is_narrow {
@@ -1179,8 +1210,28 @@ where
                 }
             },
             .int_mulhi_u or .int_mulhi_s => self.try_lower_mulhi64(insts, bin_op, l_r, r_r, dst)!,
-            .bit_bextr or .bit_pext or .bit_pdep => {
-                if (bin_op == .bit_pext or bin_op == .bit_pdep) and feats.bmi2 {
+            .bit_bextr => {
+                let op = if feats.bmi1 { X86MachOp.bextr_rrr64 } else { X86MachOp.bit_bextr_fallback }
+                var bf = MachInstFlags.empty();
+                bf.defs_flags = true;
+                let id = self
+                    .func
+                    .try_push_inst(
+                        op.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(l_r, RegClass.gpr64),
+                            MachOperand.use_reg(r_r, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = bf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            },
+            .bit_pext or .bit_pdep => {
+                if feats.bmi2 {
                     let op = if bin_op == .bit_pext { X86MachOp.pext_rrr64 } else { X86MachOp.pdep_rrr64 }
                     let id = self
                         .func
@@ -1456,7 +1507,31 @@ where
                     _ => feats.bmi1,
                 }
                 if not supported {
-                    return error X86CodegenErr.UnsupportedFlowOp;
+                    let fb_op = sub_op match {
+                        2u32 => X86MachOp.bit_popcnt_fallback,
+                        3u32 => X86MachOp.bit_lzcnt_fallback,
+                        _ => X86MachOp.bit_tzcnt_fallback,
+                    }
+                    var flags = MachInstFlags.empty();
+                    flags.defs_flags = true;
+                    let id = self
+                        .func
+                        .try_push_inst(
+                            fb_op.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(s_r, RegClass.gpr64),
+                                MachOperand.imm_i32(64i32),
+                            ]
+                                .as_slice(),
+                            .flags = flags,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
+                    self.node_is_sext32.set(out_slot, true);
+                    self.node_is_zext32.set(out_slot, true);
+                    return;
                 }
                 let op = sub_op match {
                     2u32 => X86MachOp.popcnt_rr64,
@@ -1584,6 +1659,105 @@ where
         }
     }
 
+    fn try_lower_float_unary(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let un_op =
+            graph
+                .packet_aux(pkt, 0usize)
+                .and_then(|c| FlowFloatUnOp.from_code(c))
+                .unwrap_or(FlowFloatUnOp.neg);
+        let width_bits =
+            graph
+                .packet_aux(pkt, 1usize)
+                .unwrap_or_else(|| scalar_float_bit_width(hot.result_ty).unwrap_or(64u32));
+        let s_r = self.try_get_val_vreg(src_v, RegClass.gpr64)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        var flags = MachInstFlags.empty();
+        flags.defs_flags = true;
+        let id = self
+            .func
+            .try_push_inst(
+                X86MachOp.float_unary.code(),
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(s_r, RegClass.gpr64),
+                    MachOperand.imm_i32(un_op.code().as(i32)),
+                    MachOperand.imm_i32(width_bits.as(i32)),
+                ]
+                    .as_slice(),
+                .flags = flags,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_lower_float_binary(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let lhs_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let bin_op? = graph.packet_aux(pkt, 0usize).and_then(|c| FlowFloatBinOp.from_code(c)) else {
+            return error X86CodegenErr.UnsupportedFlowOp;
+        }
+        let width_bits =
+            graph
+                .packet_aux(pkt, 1usize)
+                .unwrap_or_else(|| scalar_float_bit_width(hot.result_ty).unwrap_or(64u32));
+        let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+        let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        var flags = MachInstFlags.empty();
+        flags.defs_flags = true;
+        let id = self
+            .func
+            .try_push_inst(
+                X86MachOp.float_binary.code(),
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(l_r, RegClass.gpr64),
+                    MachOperand.use_reg(r_r, RegClass.gpr64),
+                    MachOperand.imm_i32(bin_op.code().as(i32)),
+                    MachOperand.imm_i32(width_bits.as(i32)),
+                ]
+                    .as_slice(),
+                .flags = flags,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
     fn try_lower_scalar_conv(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -1604,6 +1778,26 @@ where
         let s_r = self.try_get_val_vreg(src_v, RegClass.gpr64)!;
         let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         let conv_kind = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        if hot.op == .scalar_conv and conv_kind >= 2u32 {
+            var flags = MachInstFlags.empty();
+            flags.defs_flags = true;
+            let id = self
+                .func
+                .try_push_inst(
+                    X86MachOp.float_conv.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(s_r, RegClass.gpr64),
+                        MachOperand.imm_i32(conv_kind.as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            return;
+        }
         if hot.op == .scalar_conv and conv_kind == 1u32 {
             var reused: ?VReg = null;
             if self.is_sext32_val(src_v) {
@@ -2538,6 +2732,32 @@ where
         }
         let cmp_kind =
             graph.packet_aux(pkt, 0usize).and_then(|c| FlowCmpKind.from_code(c)).unwrap_or(FlowCmpKind.eq);
+        let float_bits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        if float_bits == 32u32 or float_bits == 64u32 {
+            let l_r = self.try_get_val_vreg(raw_lhs_v, RegClass.gpr64)!;
+            let r_r = self.try_get_val_vreg(raw_rhs_v, RegClass.gpr64)!;
+            let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+            var flags = MachInstFlags.empty();
+            flags.defs_flags = true;
+            let id = self
+                .func
+                .try_push_inst(
+                    X86MachOp.float_cmp.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(l_r, RegClass.gpr64),
+                        MachOperand.use_reg(r_r, RegClass.gpr64),
+                        MachOperand.imm_i32(cmp_kind.code().as(i32)),
+                        MachOperand.imm_i32(float_bits.as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            return;
+        }
 
         -- Canonicalize `0 == x` / `0 != x` -> `x == 0` / `x != 0` so `test_rr{32,64} + jz/jnz` fuses!
         let swap_zero_lhs =

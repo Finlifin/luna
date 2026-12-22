@@ -247,6 +247,15 @@ pub enum X86MachOp {
     jmp_tbl = 217,
     lut_load64 = 218,
     phf_tag_load32 = 219,
+    bit_tzcnt_fallback = 220,
+    bit_lzcnt_fallback = 221,
+    bit_popcnt_fallback = 222,
+    float_binary = 223,
+    float_unary = 224,
+    float_cmp = 225,
+    float_conv = 226,
+    bextr_rrr64 = 227,
+    bit_bextr_fallback = 228,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -478,6 +487,15 @@ impl X86MachOp {
             .jmp_tbl => "x86.jmp_tbl",
             .lut_load64 => "x86.lut_load64",
             .phf_tag_load32 => "x86.phf_tag_load32",
+            .bit_tzcnt_fallback => "x86.bit_tzcnt_fallback",
+            .bit_lzcnt_fallback => "x86.bit_lzcnt_fallback",
+            .bit_popcnt_fallback => "x86.bit_popcnt_fallback",
+            .float_binary => "x86.float_binary",
+            .float_unary => "x86.float_unary",
+            .float_cmp => "x86.float_cmp",
+            .float_conv => "x86.float_conv",
+            .bextr_rrr64 => "x86.bextr_rrr64",
+            .bit_bextr_fallback => "x86.bit_bextr_fallback",
         }
     }
 }

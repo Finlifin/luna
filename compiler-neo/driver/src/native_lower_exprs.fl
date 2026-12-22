@@ -15,9 +15,11 @@ use luna_body_ir.LocalIdx;
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
     FlowCmpKind,
+    FlowFloatUnOp,
     FlowIntBinOp,
     FlowNodeFlags,
     FlowRegionId,
+    FlowScalarConvKind,
     FlowValId,
     OverflowMode,
     StateChainId,
@@ -42,11 +44,14 @@ use native_lower.{
     bitvec_width_of_term,
     discriminant_bytes,
     error_row_tag_for,
+    float_bit_width,
     flow_value_size_bytes,
+    is_signed_int_term,
     is_unsigned_int_term,
     layout_field_byte_offset,
     layout_member_term,
     layout_type_align_bytes,
+    map_float_binary_subop,
     map_int_binary_subop,
     map_scalar_cmp_cc,
     nominal_decl_for_term,
@@ -397,6 +402,15 @@ impl:exprs FlowLowerer {
                 }
                 self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin)
             },
+            .runtime_global => {
+                if DeclId.new(data) is gdecl? do {
+                    let sym =
+                        self.rodata.*.lookup_static_sym(gdecl).unwrap_or(self.lookup_decl_symbol(gdecl));
+                    let imp_idx = self.intern_import(sym);
+                    return self.emit_inline(rid, .static_addr, ty, imp_idx.as(u64), span, origin);
+                }
+                self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin)
+            },
             _ => self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin),
         }
     }
@@ -529,9 +543,9 @@ impl:exprs FlowLowerer {
     ) -> !DriverErr FlowValId {
         let lhs = self.lower_inst(rid, b.left)!;
         let rhs = self.lower_inst(rid, b.right)!;
-        let vin = [lhs, rhs];
-        let aux = [b.code];
-        self.emit_pure_packet(rid, .float_binary, ty, vin.as_slice(), aux.as_slice(), span, inst)
+        let fop? = map_float_binary_subop(b.code) else { return error DriverErr.CompilationFailed; }
+        let fb = float_bit_width(ty.term()).unwrap_or(64u32);
+        self.emit_float_binary(rid, fop, fb, ty, lhs, rhs, span, inst)
     }
 
     fn lower_scalar_cmp(
@@ -545,6 +559,10 @@ impl:exprs FlowLowerer {
         let lhs = self.lower_inst(rid, b.left)!;
         let rhs = self.lower_inst(rid, b.right)!;
         let lhs_term = self.unit.*.ty_of(b.left).map(|t| t.term()).unwrap_or(TermId.ty_i64);
+        if float_bit_width(lhs_term) is fb? do {
+            let cc? = map_scalar_cmp_cc(b.code, false) else { return error DriverErr.CompilationFailed; }
+            return self.emit_float_cmp(rid, cc, fb, ty, lhs, rhs, span, inst);
+        }
         let cc? = map_scalar_cmp_cc(b.code, is_unsigned_int_term(lhs_term)) else {
             return error DriverErr.CompilationFailed;
         }
@@ -644,6 +662,73 @@ impl:exprs FlowLowerer {
         var cur = self.lower_inst(rid, cv.source)!;
         let src_term = self.unit.*.ty_of(cv.source).map(|t| t.term()).unwrap_or(TermId.ty_u64);
         let dst_term = ty.term();
+
+        -- BitVec conversions (`f32'bitvec.as(u32)`, `bits'bitvec.as(f32)`) are raw bit
+        -- reinterpretations, never numeric float/int conversions.
+        let src_is_bv = self.fc.*.pool.tag_of(src_term) == RawTermTag.primitive_bitvec;
+        let dst_is_bv = self.fc.*.pool.tag_of(dst_term) == RawTermTag.primitive_bitvec;
+        if not src_is_bv and not dst_is_bv {
+            let src_fb = float_bit_width(src_term);
+            let dst_fb = float_bit_width(dst_term);
+            if src_fb is sfb? do {
+                if dst_fb is dfb? do {
+                    return cur while sfb == dfb;
+                    let kind = if sfb == 32u32 {
+                        FlowScalarConvKind.f32_to_f64
+                    } else {
+                        FlowScalarConvKind.f64_to_f32
+                    }
+                    return self.emit_scalar_conv(rid, kind, ty, cur, span, inst);
+                }
+                if is_signed_int_term(dst_term) or is_unsigned_int_term(dst_term) {
+                    let is_s = is_signed_int_term(dst_term);
+                    let kind = when {
+                        sfb == 32u32 and is_s => FlowScalarConvKind.f32_to_i64,
+                        sfb == 32u32 => FlowScalarConvKind.f32_to_u64,
+                        is_s => FlowScalarConvKind.f64_to_i64,
+                        else => FlowScalarConvKind.f64_to_u64,
+                    }
+                    let raw_i = self.emit_scalar_conv(rid, kind, ty, cur, span, inst);
+                    return self.emit_canonicalize_int(rid, raw_i, ty, span, inst);
+                }
+            } else if dst_fb is dfb? do {
+                if is_signed_int_term(src_term) or is_unsigned_int_term(src_term) {
+                    let is_s = is_signed_int_term(src_term);
+                    if src_term == TermId.ty_i8 {
+                        cur = self.emit_sign_extend_shift(rid, cur, 56u64, self.ty_u64.*, span, inst);
+                    } else if src_term == TermId.ty_i16 {
+                        cur = self.emit_sign_extend_shift(rid, cur, 48u64, self.ty_u64.*, span, inst);
+                    } else if src_term == TermId.ty_i32 {
+                        cur = self.emit_movsxd_conv(rid, cur, self.ty_u64.*, span, inst);
+                    } else if unsigned_narrow_mask(src_term) is mask? do {
+                        let m = self.emit_const_int(rid, self.ty_u64.*, mask, span);
+                        cur =
+                            self
+                                .emit_int_binop(
+                                    rid,
+                                    FlowIntBinOp.bit_and,
+                                    .wrapping,
+                                    self.ty_u64.*,
+                                    cur,
+                                    m,
+                                    span,
+                                    null,
+                                );
+                    }
+                    let kind = when {
+                        dfb == 32u32 and is_s => FlowScalarConvKind.i64_to_f32,
+                        dfb == 32u32 => FlowScalarConvKind.u64_to_f32,
+                        is_s => FlowScalarConvKind.i64_to_f64,
+                        else => FlowScalarConvKind.u64_to_f64,
+                    }
+                    return self.emit_scalar_conv(rid, kind, ty, cur, span, inst);
+                }
+            }
+        }
+        if src_is_bv and dst_term == TermId.ty_f32 {
+            let m = self.emit_const_int(rid, self.ty_u64.*, 0xFFFF_FFFFu64, span);
+            return self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, ty, cur, m, span, inst);
+        }
 
         -- Step 1: Sign-extend narrow signed source (`i8`/`i16`/`i32`) when widening.
         if src_term == TermId.ty_i8 and dst_term != TermId.ty_i8 and dst_term != TermId.ty_u8 {
@@ -942,8 +1027,9 @@ impl:exprs FlowLowerer {
             },
             .int_binary(b) => self.lower_int_binary(rid, b, ty, span, inst)!,
             .float_neg(src) => {
-                let vin = [self.lower_inst(rid, src)!];
-                self.emit_pure_packet(rid, .float_unary, ty, vin.as_slice(), Slice<u32>.empty(), span, inst)
+                let v = self.lower_inst(rid, src)!;
+                let fb = float_bit_width(ty.term()).unwrap_or(64u32);
+                self.emit_float_unary(rid, FlowFloatUnOp.neg, fb, ty, v, span, inst)
             },
             .float_binary(b) => self.lower_float_binary(rid, b, ty, span, inst)!,
             .scalar_cmp(b) => self.lower_scalar_cmp(rid, b, ty, span, inst)!,

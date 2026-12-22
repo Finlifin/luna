@@ -127,7 +127,12 @@ where
         self.raw_cap.*
     }
 
-    pub spec fn buffer(*self) -> MemoryView = self.as_ptr()'refcell;
+    pub spec fn buffer(*self) -> MemoryView {
+        self.heap.* match {
+            nn? => ptr_from_addr<T>(nn.addr())'refcell,
+            null => self.inline_buf,
+        }
+    }
 
     pub fn as_ptr(*self) -> &self *T {
         if builtin.mem.size_of(T) == 0usize {
@@ -489,6 +494,7 @@ where
     where
         R,
         c: Type.vars.Closure,
+        requires nonescaping_args(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         if index >= self.raw_len.* {
@@ -501,6 +507,7 @@ where
     where
         c: Type.vars.Closure,
         requires repeatable(f),
+        requires nonescaping_args(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let len = self.raw_len.*;
@@ -516,6 +523,7 @@ where
         E,
         c: Type.vars.Closure,
         requires repeatable(f),
+        requires nonescaping_args(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let len = self.raw_len.*;

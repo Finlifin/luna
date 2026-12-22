@@ -298,10 +298,12 @@ where
                         write_byte(out, 0x2Cu8)!;
                     }
                     let field? = self.entries.get_ref(start.wrapping_add(i)) else { break; }
-                    let k? = self.strings.get_ref(field.key_idx.*) else { break; }
+                    let key_idx = field.key_idx.*;
+                    let val_node = field.val_node.*;
+                    let k? = self.strings.get_ref(key_idx) else { break; }
                     write_json_str(out, k.as_str())!;
                     write_byte(out, 0x3Au8)!;
-                    self.encode_node_to(field.val_node.*, out)!;
+                    self.encode_node_to(val_node, out)!;
                     i = i.wrapping_add(1usize);
                 }
                 write_byte(out, 0x7Du8)

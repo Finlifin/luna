@@ -119,6 +119,15 @@ where
     representation: ?TypeRef = null,
 }
 
+fn opposite_split_gate(gate: ImplRequirement) -> ?ImplRequirement {
+    gate match {
+        .test_type(t, axis) => ImplRequirement.test_type(t, axis + 0x80000000u32),
+        .equal(a, b) => ImplRequirement.unequal(a, b),
+        .unequal(a, b) => ImplRequirement.equal(a, b),
+        _ => null,
+    }
+}
+
 impl Classifier<OA, oa, IA, ia, PA, pa>
 where
     OA :- Allocator,
@@ -131,6 +140,41 @@ where
     fn evidence(*self, subject: TypeRef, key: ResourceKind, .caller: ?*bool = null) -> !ResourceErr bool =
         self.evidence_at(subject, key, 0u32, .caller = caller);
 
+    fn assume_split_gate(*self, guard: ImplRequirement) -> bool {
+        let ptc = self.search.ptc.*;
+        let pool = self.search.unit.*.pool;
+        guard match {
+            .test_type(
+                _,
+                _,
+            ) =>
+                ptc.assume_guard(pool, [guard].as_slice())! {
+                    _ => false,
+                },
+            .equal(a, b) => {
+                return false while not pool.contains(a)
+                    or not pool.contains(b)
+                    or pool.sort(a) != .ty
+                    or pool.sort(b) != .ty;
+                ptc.assume(.ty_eq(a, b))! {
+                    _ => return false,
+                }
+                true
+            },
+            .unequal(a, b) => {
+                return false while not pool.contains(a)
+                    or not pool.contains(b)
+                    or pool.sort(a) != .ty
+                    or pool.sort(b) != .ty;
+                ptc.assume(.ty_neq(a, b))! {
+                    _ => return false,
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+
     fn evidence_under_guard(
         *self,
         subject: TypeRef,
@@ -141,13 +185,7 @@ where
     ) -> !ResourceErr bool {
         let ptc = self.search.ptc.*;
         let mark = ptc.checkpoint();
-        let accepted = ptc.assume_guard(self.search.unit.*.pool, [guard].as_slice())! {
-            _ => {
-                ptc.rollback(mark);
-                return error reason;
-            },
-        }
-        if not accepted {
+        if not self.assume_split_gate(guard) {
             ptc.rollback(mark);
             return error reason;
         }
@@ -216,16 +254,15 @@ where
                     and (key matches .clone)
                     and copyable_scalar(self.search.unit.*.pool, subject.core),
             .budget_exceeded => error ResourceErr.BudgetExceeded,
-            -- A capability guarded by an open unary type predicate holds
-            -- universally iff it holds under both polarities. Splitting per
-            -- capability query stays linear in the number of type parameters
-            -- and never weakens Drop/Linear soundness.
+            -- A capability guarded by an open unary type predicate or type
+            -- equality holds universally iff it holds under both polarities.
+            -- Splitting per capability query stays linear in the number of
+            -- open gates and never weakens Drop/Linear soundness.
             .unresolved_requirement(.unprovable) if key matches .copy or .clone or .send or .sync => {
                 let reason = ResourceErr.Unresolved(subject, key, result.outcome);
                 let gate? = self.search.open_qualifier.* else { return error reason; }
-                let .test_type(t, axis) = gate else { return error reason; }
+                let opposite? = opposite_split_gate(gate) else { return error reason; }
                 return error ResourceErr.BudgetExceeded while depth >= 32u32;
-                let opposite = ImplRequirement.test_type(t, axis + 0x80000000u32);
                 let yes = self.evidence_under_guard(subject, key, depth + 1u32, gate, reason)!;
                 let no = self.evidence_under_guard(subject, key, depth + 1u32, opposite, reason)!;
                 yes and no
@@ -338,13 +375,7 @@ where
     ) -> !ResourceErr ResourceTraits {
         let ptc = self.search.ptc.*;
         let mark = ptc.checkpoint();
-        let accepted = ptc.assume_guard(self.search.unit.*.pool, [guard].as_slice())! {
-            _ => {
-                ptc.rollback(mark);
-                return error reason;
-            },
-        }
-        if not accepted {
+        if not self.assume_split_gate(guard) {
             ptc.rollback(mark);
             return error reason;
         }
@@ -371,9 +402,8 @@ where
                 }
                 return error reason while not (key matches .copy or .clone or .send or .sync);
                 let gate? = self.search.open_qualifier.* else { return error reason; }
-                let .test_type(t, axis) = gate else { return error reason; }
+                let opposite? = opposite_split_gate(gate) else { return error reason; }
                 return error ResourceErr.BudgetExceeded while depth >= 32u32;
-                let opposite = ImplRequirement.test_type(t, axis + 0x80000000u32);
                 let yes = self.under_guard(ty, depth + 1u32, gate, reason)!;
                 let linear = self.declared_linear.*;
                 let representation = self.representation.*;
@@ -1774,4 +1804,220 @@ test associated_type_call_normalizes_published_constant_lambda_during_resource_w
     let report = resource_report(pt.ref, call_ty, world.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert_eq(report.representation, TypeRef.pure_core(TermId.ty_void));
     std.panic.assert(report.traits.is_copy and report.traits.is_clone and not report.traits.needs_drop);
+}
+
+test open_type_equality_guard_splits_clone_evidence_without_relaxing_drop {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let decls = unit.ref.decls;
+    let pool = unit.ref.pool;
+
+    let copy_trait = decls.add();
+    let clone_trait = decls.add();
+    let drop_trait = decls.add();
+    let small_vec_decl = decls.add();
+    let id_decl = decls.add();
+    let default_alloc_decl = decls.add();
+    let blanket_int_clone = decls.add();
+    let cond_clone_impl = decls.add();
+    let neg_clone_impl = decls.add();
+    let cond_drop_impl = decls.add();
+
+    let b0 = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let b1 = pool.try_bound(0u32, 1u32, 2u32).unwrap();
+    let default_global = pool.alloc_term(RawTermTag.runtime_global, default_alloc_decl.raw_u32());
+    let id_of_b1 = pool.application(RawTermTag.nominal, id_decl, [b1].as_slice());
+    let id_of_default = pool.application(RawTermTag.nominal, id_decl, [default_global].as_slice());
+    let small_vec_pat = pool.application(RawTermTag.nominal, small_vec_decl, [b0, b1].as_slice());
+
+    -- Open subject `SmallVec<T, alloc>` inside an unconstrained generic impl (`T: Type`, `alloc: *A`).
+    let open_t = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    let open_alloc = pool.try_bound(1u32, 1u32, 2u32).unwrap();
+    let id_of_open_alloc = pool.application(RawTermTag.nominal, id_decl, [open_alloc].as_slice());
+    let open_subject =
+        TypeRef
+            .pure_core(
+                pool.application(RawTermTag.nominal, small_vec_decl, [open_t, open_alloc].as_slice()),
+            );
+
+    var builder = luna_fcu.ImplIndexBuilder.new();
+
+    -- Blanket `impl Clone for T where requires is_integer(T)` (mirrors `builtin.protocols.resources`).
+    let int_reqs = builder.ref.requirements([ImplRequirement.test_type(b0, 19u32)].as_slice());
+    std
+        .panic
+        .assert(
+            builder
+                .ref
+                .add_for(
+                    pool,
+                    luna_fcu.ImplEntry {
+                        trait_decl: clone_trait,
+                        impl_decl: blanket_int_clone,
+                        subject: b0,
+                        phase: .runtime,
+                        params: 1u32,
+                        constraints: int_reqs,
+                    },
+                ),
+        );
+
+    -- Conditional `impl Clone for SmallVec<T, alloc> where T :- Clone, requires Id<alloc> == Id<Default>`.
+    let clone_reqs =
+        builder
+            .ref
+            .requirements(
+                [ImplRequirement.satisfies(b0, clone_trait), ImplRequirement.equal(id_of_b1, id_of_default)]
+                    .as_slice(),
+            );
+    std
+        .panic
+        .assert(
+            builder
+                .ref
+                .add_for(
+                    pool,
+                    luna_fcu.ImplEntry {
+                        trait_decl: clone_trait,
+                        impl_decl: cond_clone_impl,
+                        subject: small_vec_pat,
+                        phase: .runtime,
+                        params: 2u32,
+                        constraints: clone_reqs,
+                    },
+                ),
+        );
+    unit.ref.impl_index.* = builder.freeze();
+
+    var world = ImplOverlay.new();
+    world.ref.register(.resource(.copy), copy_trait);
+    world.ref.register(.resource(.clone), clone_trait);
+    world.ref.register(.resource(.drop), drop_trait);
+
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+
+    -- Case 1–3: conditional `Clone` on `Id<alloc> == Id<Default>` under builder 1.
+    let mark1 = ptc.ref.checkpoint();
+    do {
+        var pt = PerThread<unit.ref>.new(0u8);
+
+        -- Case 1: Unconstrained `T` + open `alloc` classifies cleanly as `is_clone = false` (no E6007).
+        let unconstrained =
+            classify_resource_traits(pt.ref, open_subject, world.ref, inf.ref, ptc.ref).unwrap();
+        std.panic.assert(not unconstrained.is_clone and not unconstrained.is_copy);
+
+        -- Case 2: `T :- Clone` + open `alloc` still classifies as `is_clone = false` (custom alloc not Clone).
+        ptc
+            .ref
+            .assume(
+                .trait_sat {
+                    subject: TypeRef.pure_core(open_t),
+                    trait_decl: clone_trait,
+                    args: luna_base.ExtraSlice.EMPTY,
+                    phase: .runtime_phase,
+                },
+            );
+        let open_alloc_res =
+            classify_resource_traits(pt.ref, open_subject, world.ref, inf.ref, ptc.ref).unwrap();
+        std.panic.assert(not open_alloc_res.is_clone);
+
+        -- Case 3: `T :- Clone` + `requires Id<alloc> == Id<Default>` establishes `is_clone = true`.
+        let mark2 = ptc.ref.checkpoint();
+        ptc.ref.assume(.ty_eq(id_of_open_alloc, id_of_default));
+        let proven_clone =
+            classify_resource_traits(pt.ref, open_subject, world.ref, inf.ref, ptc.ref).unwrap();
+        std.panic.assert(proven_clone.is_clone);
+        ptc.ref.rollback(mark2);
+    }
+
+    -- Case 4: Complementary `Id<alloc> != Id<Default>` Clone impl makes `SmallVec<T, alloc>` universally Clone
+    -- whenever `T :- Clone`, whereas a conditional `Drop` guarded by open `Id<alloc> == Id<Default>` MUST
+    -- still fail with `ResourceErr.Unresolved` (never weakens Drop soundness).
+    var builder2 = luna_fcu.ImplIndexBuilder.new();
+    let clone_reqs2 =
+        builder2
+            .ref
+            .requirements(
+                [ImplRequirement.satisfies(b0, clone_trait), ImplRequirement.equal(id_of_b1, id_of_default)]
+                    .as_slice(),
+            );
+    let neg_clone_reqs =
+        builder2
+            .ref
+            .requirements(
+                [
+                    ImplRequirement.satisfies(b0, clone_trait),
+                    ImplRequirement.unequal(id_of_b1, id_of_default),
+                ]
+                    .as_slice(),
+            );
+    std
+        .panic
+        .assert(
+            builder2
+                .ref
+                .add_for(
+                    unit.ref.pool,
+                    luna_fcu.ImplEntry {
+                        trait_decl: clone_trait,
+                        impl_decl: cond_clone_impl,
+                        subject: small_vec_pat,
+                        phase: .runtime,
+                        params: 2u32,
+                        constraints: clone_reqs2,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            builder2
+                .ref
+                .add_for(
+                    unit.ref.pool,
+                    luna_fcu.ImplEntry {
+                        trait_decl: clone_trait,
+                        impl_decl: neg_clone_impl,
+                        subject: small_vec_pat,
+                        phase: .runtime,
+                        params: 2u32,
+                        constraints: neg_clone_reqs,
+                    },
+                ),
+        );
+    unit.ref.impl_index.* = builder2.freeze();
+    do {
+        var pt = PerThread<unit.ref>.new(0u8);
+        let universal_clone =
+            classify_resource_traits(pt.ref, open_subject, world.ref, inf.ref, ptc.ref).unwrap();
+        std.panic.assert(universal_clone.is_clone);
+    }
+    ptc.ref.rollback(mark1);
+
+    -- Negative: conditional `Drop` on open `Id<alloc> == Id<Default>` must remain `ResourceErr.Unresolved`.
+    var builder3 = luna_fcu.ImplIndexBuilder.new();
+    let drop_reqs = builder3.ref.requirements([ImplRequirement.equal(id_of_b1, id_of_default)].as_slice());
+    std
+        .panic
+        .assert(
+            builder3
+                .ref
+                .add_for(
+                    unit.ref.pool,
+                    luna_fcu.ImplEntry {
+                        trait_decl: drop_trait,
+                        impl_decl: cond_drop_impl,
+                        subject: small_vec_pat,
+                        phase: .runtime,
+                        params: 2u32,
+                        constraints: drop_reqs,
+                    },
+                ),
+        );
+    unit.ref.impl_index.* = builder3.freeze();
+    do {
+        var pt = PerThread<unit.ref>.new(0u8);
+        let cond_drop = classify_resource_traits(pt.ref, open_subject, world.ref, inf.ref, ptc.ref);
+        std.panic.assert(cond_drop matches error ResourceErr.Unresolved(_, .drop, _));
+    }
 }

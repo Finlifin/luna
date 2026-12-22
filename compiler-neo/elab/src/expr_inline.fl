@@ -237,6 +237,17 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         domain: TypeRef,
         .failure: ?luna_base.DiagCode = null,
     ) -> !ElabErr ?TermId {
+        let folded? = self.fold_selector_typed(id, domain, .failure = failure)! else { return null; }
+        let (term, _) = folded;
+        term
+    }
+
+    fn fold_selector_typed(
+        *self,
+        id: HirNodeId,
+        domain: ?TypeRef,
+        .failure: ?luna_base.DiagCode = null,
+    ) -> !ElabErr ?Tuple<TermId, TypeRef> {
         let before = self.staging.*;
         let mark = self.unit.*.body.checkpoint();
         let outer = self.open_selector.*;
@@ -252,6 +263,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 return error err;
             },
         }
+        let expr_ty = self.value_type(expression);
 
         -- A shape proof selects a head but supplies no actuals for
         -- the method body. Do not run the VM with an empty frame.
@@ -266,7 +278,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         {
             let known = self.known_selector(expression);
             self.unit.*.body.rollback(mark);
-            return known;
+            let value? = known else { return null; }
+            return (value, expr_ty);
         }
 
         -- A selector runs in its own VM frame. Replay the same frozen
@@ -279,7 +292,85 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         let answer = self.fold_term(entry, .failure = failure);
         self.unit.*.body.rollback(mark);
-        answer!
+        let value = answer!;
+        (value, expr_ty)
+    }
+
+    fn inline_pattern_if(*self, n: HirNode, control: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let scrutinee = self.child(control, 0usize)!;
+        let pat_id = self.child(control, 1usize)!;
+        let yes_id = self.child(control, 2usize)!;
+        let no_id: ?HirNodeId = if control.children.len_usize() == 4usize {
+            self.child(control, 3usize)!
+        } else {
+            null
+        }
+        let folded? = self.fold_selector_typed(scrutinee, null)! else {
+            return self.defer_selector(n, self.child(n, 0usize)!, want);
+        }
+        let (val, val_ty) = folded;
+        let val_tag = fc.pool.tag_of(val);
+        let pat_node = self.node(pat_id);
+        let .pattern(p) = pat_node.element else { return error ElabErr.InvalidPattern; }
+        let ptag = self.input.hir.*.pat_tag(p).unwrap();
+
+        if ptag == .opt_some {
+            if val_tag == RawTermTag.val_opt_none {
+                if no_id is alt? do {
+                    return self.check(alt, want);
+                }
+                return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
+            }
+            if val_tag == RawTermTag.val_opt_some {
+                let inner_val =
+                    TermId
+                        .from_raw(fc.pool.extra_word(val, 1usize).ok_or(ElabErr.InvalidType)!)
+                        .ok_or(ElabErr.InvalidType)!;
+                let inner_ty = self.operand_type(val_ty).ok_or(ElabErr.InvalidType)!;
+                let sub_id = self.child(pat_node, 0usize)!;
+                let sub_node = self.node(sub_id);
+                let .pattern(sp) = sub_node.element else { return error ElabErr.InvalidPattern; }
+                let stag = self.input.hir.*.pat_tag(sp).unwrap();
+                if stag == .wild {
+                    return self.check(yes_id, want);
+                }
+                if stag == .binding {
+                    let name = sub_node.name.ok_or(ElabErr.InvalidPattern)!;
+                    let init =
+                        self.emit(pat_node, RawOp.comptime_value, inner_val.raw_u32().as(u64), inner_ty);
+                    let mark = self.unit.*.slots.len();
+                    let sf_mark = self.unit.*.static_formals.len();
+                    let slot = self.declare(name, inner_ty, false, true)!;
+                    self.unit.*.static_formals.push((slot, inner_val));
+                    let bind =
+                        self
+                            .emit(
+                                pat_node,
+                                RawOp.let_op,
+                                pack2(slot.raw_u32(), init.raw_u32()),
+                                ty(TermId.ty_void),
+                            );
+                    let checked = self.check(yes_id, want);
+                    self.unit.*.static_formals.truncate(sf_mark);
+                    self.unit.*.slots.truncate(mark);
+                    let branch = checked!;
+                    let steps = [bind];
+                    return self.finish_steps(n, steps.as_slice(), branch);
+                }
+            }
+        }
+        if ptag == .opt_null {
+            if val_tag == RawTermTag.val_opt_none {
+                return self.check(yes_id, want);
+            }
+            if val_tag == RawTermTag.val_opt_some {
+                if no_id is alt? do {
+                    return self.check(alt, want);
+                }
+                return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
+            }
+        }
+        self.pattern_if(control, want)
     }
 
     fn inline_selector(*self, id: HirNodeId) -> !ElabErr ?bool {
@@ -592,7 +683,11 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             }
 
             if self.checking_inline.* {
-                return self.checked_iteration(iteration);
+                let parent_loop = self.checking_inline_loop.*;
+                self.checking_inline_loop.* = true;
+                let checked = self.checked_iteration(iteration);
+                self.checking_inline_loop.* = parent_loop;
+                return checked;
             }
 
             if not self.unit.*.normalized_instance.* and self.indices.is_empty() {
@@ -615,7 +710,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.kind(id) match {
             .if_expr => {
                 let yes = self.child(control, 1usize)!;
-                return error ElabErr.InvalidPattern while self.node(yes).element matches .pattern(_);
+                if self.node(yes).element matches .pattern(_) {
+                    return self.inline_pattern_if(n, control, want);
+                }
                 if self.node(yes).element matches .clause(.match_arm) {
                     let concrete? = self
                         .fold_selector(self.child(control, 0usize)!, ty(TermId.ty_type))! else {
@@ -1162,4 +1259,81 @@ test inline_if_type_is_do_refines_arms_and_specializes_concrete_type {
         "    } "
         "}";
     std.panic.assert(expr_tests.program(bad_or, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test inline_is_optional_guard_admits_null_and_inline_pattern_if_selects_branch {
+    var code = 0u16;
+    let defs =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const field_names: pure comptime fn(Type) -> List<Symbol> = .struct_field_names'builtin; "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "struct Mixed { a: u32, b: ?u32, } ";
+
+    let opt_ok =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "const names = field_names(Mixed); "
+                "inline for i in 0..2 {{ "
+                "    const sym: Symbol = names[i]; "
+                "    const fty = FieldType(Mixed, sym); "
+                "    inline if Type.predicates.is_optional(fty) {{ "
+                "        let none_val: fty = null; "
+                "        let _ = none_val; "
+                "    }} "
+                "}} "
+                "1u32 }}",
+                defs,
+            );
+    let _ = expr_tests
+        .program(opt_ok.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("is_optional null failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    -- Negative: `null` at `FieldType` without `is_optional` guard still rejects.
+    let opt_bad =
+        std
+            .fmt
+            .format(
+                "{}fn bad() -> u32 {{ "
+                "const names = field_names(Mixed); "
+                "inline for i in 0..2 {{ "
+                "    const sym: Symbol = names[i]; "
+                "    const fty = FieldType(Mixed, sym); "
+                "    let none_val: fty = null; "
+                "    let _ = none_val; "
+                "}} "
+                "1u32 }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(opt_bad.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Positive: `inline if wrap_key is key? do { ... }` binds `key` (including nested `inline if`)
+    -- when present and prunes when `null`.
+    code = 0u16;
+    let pat_some =
+        "const WRAP: ?str = \"cfg\"; "
+        "fn run() -> str { inline if WRAP is key? do { inline if key == \"cfg\" { key } else { \"bad\" } } else { \"none\" } }";
+    let some_body = expr_tests.program(pat_some, code.ref, .load_bindings = true)! {
+        err => std.panic.panic("inline pattern if some failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(not expr_tests.contains(some_body.ref, RawOp.inline_control));
+
+    code = 0u16;
+    let pat_none =
+        "const WRAP: ?str = null; "
+        "fn run() -> u32 { inline if WRAP is _? do { 1u32 } else { 2u32 } }";
+    let none_body = expr_tests.program(pat_none, code.ref, .load_bindings = true)! {
+        err => std.panic.panic("inline pattern if none failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(not expr_tests.contains(none_body.ref, RawOp.inline_control));
 }

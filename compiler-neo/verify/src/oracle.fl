@@ -444,6 +444,19 @@ impl Draft {
                         and fact.place.depth > path.depth
                 {
                     kill_target = true;
+                    if not write_owner {
+                        for j in 0usize..self.facts.len() {
+                            let w = self.facts.get(j).unwrap();
+                            continue while w.action != .write;
+                            if
+                                path.covers(w.place)
+                                    and (w.place.covers(fact.place) or fact.place.reached_through(w.place))
+                            {
+                                write_owner = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -488,6 +501,28 @@ impl Draft {
             replaced.push(path);
         }
         self.renewed_results.extend_from_slice(replaced.as_slice());
+    }
+
+    -- A verified private helper that mutates and replaces a formal's
+    -- storage before returning a view into that formal renews the
+    -- returned view against its own kill.
+    fn collect_private_renewals(*self) {
+        var private_returns = Vec<Place>.new();
+        for i in 0usize..self.facts.len() {
+            let fact = self.facts.get(i).unwrap();
+            continue while fact.action != .returned;
+            private_returns.push(fact.place);
+        }
+        return while private_returns.is_empty();
+        let first = private_returns.get(0usize).unwrap();
+        for i in 0usize..private_returns.len() {
+            let ret = private_returns.get(i).unwrap();
+            return while ret.root != .param or ret.ordinal != first.ordinal or not self.replaces(ret);
+            for j in 0usize..i {
+                return while ret.overlaps(private_returns.get(j).unwrap());
+            }
+        }
+        self.renewed_results.extend_from_slice(private_returns.as_slice());
     }
 
     fn add_returns(*self, sig: *Signature) {
@@ -556,6 +591,7 @@ impl Oracle {
             let item = self.table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
             var d = Draft { behavior: item.behavior.*, effects: item.effects.* }
             d.facts.extend_from_slice(item.facts.as_slice());
+            d.collect_private_renewals();
             return d;
         }
         let local_private = not boundary(fc, id);
@@ -602,6 +638,8 @@ impl Oracle {
                                     }
                                 }
                             }
+
+                            d.collect_private_renewals();
                         }
                         return d;
                     }

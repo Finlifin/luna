@@ -51,6 +51,16 @@ use std.prelude.*;
 use std.process.Command;
 use std.time.Instant;
 
+fn lookup_lowered_entry_symbol(fc: *Fcu, session: *LoweredSession, ed: DeclId) -> SymId {
+    for i in 0usize..session.lowered.len() {
+        let item = session.lowered[i];
+        if session.units[item.unit_idx.*].key.decl.* == ed {
+            return item.sym.*;
+        }
+    }
+    lookup_unit_symbol(fc, session.units.as_slice(), ed)
+}
+
 fn active_backend(cmd: DriverCommand, opts: SessionOptions) -> BackendKind {
     cmd match {
         .dump_cmd(.wasm) or .build_cmd(.wasm_module) => .wasm,
@@ -220,7 +230,7 @@ where
             log.push_str("luna: executable requires a main function or --entry NAME\n");
             return error DriverErr.CompilationFailed;
         }
-        entry_sym = lookup_unit_symbol(fc, session.units.as_slice(), ed);
+        entry_sym = lookup_lowered_entry_symbol(fc, session.ref, ed);
     }
 
     var facts = CguFactsTable.new();
@@ -325,7 +335,7 @@ where
         let _dag = build_track_pass_dag(fc, backend)!;
         var atom_set = AtomicCguSet.new();
         var session = lower_all_units<fc>(pkg, id, id, backend, opts, bindings, atom_set.ref)!;
-        let entry_sym = lookup_unit_symbol(fc, session.units.as_slice(), id);
+        let entry_sym = lookup_lowered_entry_symbol(fc, session.ref, id);
         var facts = CguFactsTable.new();
         var products =
             compile_x86_products(fc, session.ref, atom_set.ref, facts.ref, backend, opts, entry_sym)!;

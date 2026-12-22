@@ -11,7 +11,7 @@
       validated by `verify_flow_graph` prior to `tx.commit` (rolling back cleanly on failure).
     - All `try_*` calls handle their error rows explicitly (zero discarded errors).
 -}
-use luna_base.{Digest128, ExtraSlice, ItemRelSpan, SymId}
+use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, SymId}
 use luna_egraph.{
     SaturationBudget,
     StatewalkExtractorConfig,
@@ -19,6 +19,7 @@ use luna_egraph.{
     apply_statewalk_extraction_to_flow,
     build_phase1_certified_rule_pool,
 }
+use luna_fcu.Fcu;
 use luna_flow_ir.{
     DEFAULT_INLINE_COST_BUDGET,
     DceConfig,
@@ -236,18 +237,35 @@ fn rewrite_val_uses(
     }
 }
 
+fn fail_midend(fc: ?*Fcu, decl: DeclId, stage: str, detail: str) -> DriverErr {
+    if fc is unit? do {
+        return codegen.failure(unit, decl, stage, detail);
+    }
+    DriverErr.CompilationFailed
+}
+
 -- Pre-inline FlowIR cleanup (`Mem2Reg` + branchless `Gamma -> cmov_select` + DCE) so callee
 -- `InlineSummary` costs reflect real post-SSA live sizes before cross-CGU inlining runs.
-fn pre_inline_clean_flow(graph: *FlowGraph, profile: OptProfile) -> !DriverErr void {
+fn pre_inline_clean_flow(graph: *FlowGraph, profile: OptProfile, .fc: ?*Fcu = null) -> !DriverErr void {
     return while profile == .debug;
+    let decl = graph.physical_key.*.decl;
     let _m2r = promote_stack_slots_to_ssa(graph)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let dmsg = std.fmt.format("pre-inline mem2reg failed: {}", e'tag_name);
+            return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str());
+        },
     }
     let _ifc = if_convert_pure_gammas(graph)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let dmsg = std.fmt.format("pre-inline if_convert failed: {}", e'tag_name);
+            return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str());
+        },
     }
     let _dce = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let dmsg = std.fmt.format("pre-inline dce failed: {}", e'tag_name);
+            return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str());
+        },
     }
 }
 
@@ -1434,9 +1452,17 @@ where
     Verify & admit the Tier-0 Phase-1 certified superoptimization rule pool once per
     session under DR-0017 (`rule.target_features <= active_features`).
 -}
-fn prepare_phase1_rule_pool(active_features: PipelineIsaMask) -> !DriverErr usize {
+fn prepare_phase1_rule_pool(
+    active_features: PipelineIsaMask,
+    .fc: ?*Fcu = null,
+    .decl: ?DeclId = null,
+) -> !DriverErr usize {
     let pool = build_phase1_certified_rule_pool(active_features)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let d = decl.unwrap_or(DeclId.new(0u32).unwrap());
+            let dmsg = std.fmt.format("build_phase1_certified_rule_pool failed: {}", e'tag_name);
+            return error fail_midend(fc, d, "max-opt rule_pool", dmsg.as_str());
+        },
     }
     pool.rule_count()
 }
@@ -1466,29 +1492,46 @@ fn optimize_flow_midend(
     active_features: PipelineIsaMask,
     .self_sym_raw: ?u32 = null,
     .frame_est_bytes: u32 = 0u32,
+    .fc: ?*Fcu = null,
 ) -> !DriverErr void {
     return while profile == .debug;
+    let decl = graph.physical_key.*.decl;
     let _nest = build_nesting_tree(graph);
 
     let _m2r = promote_stack_slots_to_ssa(graph)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let dmsg = std.fmt.format("promote_stack_slots_to_ssa failed: {}", e'tag_name);
+            return error fail_midend(fc, decl, "max-opt mem2reg", dmsg.as_str());
+        },
     }
 
     let _ifc = if_convert_pure_gammas(graph)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let dmsg = std.fmt.format("if_convert_pure_gammas failed: {}", e'tag_name);
+            return error fail_midend(fc, decl, "max-opt if_convert", dmsg.as_str());
+        },
     }
 
     let _sccp_pre = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let dmsg = std.fmt.format("run_flow_sccp_and_copy_prop pre failed: {}", e'tag_name);
+            return error fail_midend(fc, decl, "max-opt sccp_pre", dmsg.as_str());
+        },
     }
 
     let _dce_pre = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let dmsg = std.fmt.format("eliminate_dead_flow_nodes pre failed: {}", e'tag_name);
+            return error fail_midend(fc, decl, "max-opt dce_pre", dmsg.as_str());
+        },
     }
 
     if profile == .o1 {
         let _stats = apply_aegraph_to_flow(graph, .active_features = active_features)! {
-            _ => return error DriverErr.CompilationFailed,
+            e => {
+                let dmsg = std.fmt.format("apply_aegraph_to_flow failed: {}", e'tag_name);
+                return error fail_midend(fc, decl, "max-opt aegraph", dmsg.as_str());
+            },
         }
     } else {
         var ext_cfg = StatewalkExtractorConfig.DEFAULT;
@@ -1500,46 +1543,77 @@ fn optimize_flow_midend(
             .extract_cfg = ext_cfg,
             .active_features = active_features,
         )! {
-            _ => return error DriverErr.CompilationFailed,
+            e => {
+                let dmsg = std.fmt.format("apply_statewalk_extraction_to_flow failed: {}", e'tag_name);
+                return error fail_midend(fc, decl, "max-opt statewalk", dmsg.as_str());
+            },
         }
     }
 
     let _dce_post = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let dmsg = std.fmt.format("eliminate_dead_flow_nodes post failed: {}", e'tag_name);
+            return error fail_midend(fc, decl, "max-opt dce_post", dmsg.as_str());
+        },
     }
 
     var tco_cfg = TcoConfig.DEFAULT;
     tco_cfg.self_sym_raw = self_sym_raw;
     let _tco = optimize_tail_calls_and_tre(graph, tco_cfg)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let dmsg = std.fmt.format("optimize_tail_calls_and_tre failed: {}", e'tag_name);
+            return error fail_midend(fc, decl, "max-opt tco", dmsg.as_str());
+        },
     }
 
     if profile == .max_opt or profile == .release_safe {
         let _sccp_post = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
-            _ => return error DriverErr.CompilationFailed,
+            e => {
+                let dmsg = std.fmt.format("run_flow_sccp_and_copy_prop post failed: {}", e'tag_name);
+                return error fail_midend(fc, decl, "max-opt sccp_post", dmsg.as_str());
+            },
         }
         let post_live = analyze_flow_liveness(graph)! {
-            _ => return error DriverErr.CompilationFailed,
+            e => {
+                let dmsg = std.fmt.format("analyze_flow_liveness failed: {}", e'tag_name);
+                return error fail_midend(fc, decl, "max-opt liveness", dmsg.as_str());
+            },
         }
         let _hoist = hoist_loop_invariants_with_lospre(
             graph,
             LospreConfig.X86_64_DEFAULT,
             post_live.peak_gpr,
         )! {
-            _ => return error DriverErr.CompilationFailed,
+            e => {
+                let dmsg = std.fmt.format("hoist_loop_invariants_with_lospre failed: {}", e'tag_name);
+                return error fail_midend(fc, decl, "max-opt licm", dmsg.as_str());
+            },
         }
         let _pre = eliminate_partial_redundancies_with_lospre(graph, PreConfig.DEFAULT)! {
-            _ => return error DriverErr.CompilationFailed,
+            e => {
+                let dmsg =
+                    std.fmt.format("eliminate_partial_redundancies_with_lospre failed: {}", e'tag_name);
+                return error fail_midend(fc, decl, "max-opt pre", dmsg.as_str());
+            },
         }
         if active_features.avx2 {
             let _scan = auto_vectorize_scan_loops(graph)! {
-                _ => return error DriverErr.CompilationFailed,
+                e => {
+                    let dmsg = std.fmt.format("auto_vectorize_scan_loops failed: {}", e'tag_name);
+                    return error fail_midend(fc, decl, "max-opt scan_vec", dmsg.as_str());
+                },
             }
             let _vloop = auto_vectorize_loops(graph, .config = VectorizeConfig.DEFAULT)! {
-                _ => return error DriverErr.CompilationFailed,
+                e => {
+                    let dmsg = std.fmt.format("auto_vectorize_loops failed: {}", e'tag_name);
+                    return error fail_midend(fc, decl, "max-opt loop_vec", dmsg.as_str());
+                },
             }
             let _slp = slp_vectorize_graph(graph, .config = SlpConfig.DEFAULT)! {
-                _ => return error DriverErr.CompilationFailed,
+                e => {
+                    let dmsg = std.fmt.format("slp_vectorize_graph failed: {}", e'tag_name);
+                    return error fail_midend(fc, decl, "max-opt slp_vec", dmsg.as_str());
+                },
             }
         }
         var unroll_cfg = UnrollConfig.DEFAULT;
@@ -1548,14 +1622,23 @@ fn optimize_flow_midend(
             certified_max_bytes: plan.max_frame_bytes.*,
         }
         let _unroll = unroll_counted_loops(graph, .config = unroll_cfg)! {
-            _ => return error DriverErr.CompilationFailed,
+            e => {
+                let dmsg = std.fmt.format("unroll_counted_loops failed: {}", e'tag_name);
+                return error fail_midend(fc, decl, "max-opt unroll", dmsg.as_str());
+            },
         }
         let _dce_final = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
-            _ => return error DriverErr.CompilationFailed,
+            e => {
+                let dmsg = std.fmt.format("eliminate_dead_flow_nodes final failed: {}", e'tag_name);
+                return error fail_midend(fc, decl, "max-opt dce_final", dmsg.as_str());
+            },
         }
     }
 
     verify_flow_graph(graph)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let dmsg = std.fmt.format("verify_flow_graph failed: {}", e'tag_name);
+            return error fail_midend(fc, decl, "max-opt verify_flow", dmsg.as_str());
+        },
     }
 }

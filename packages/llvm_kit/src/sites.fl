@@ -66,7 +66,7 @@ impl:sites Builder {
         self.check(input)!;
         let api = input.module.context.*.api.*;
         return error LlvmErr.Width while not arithmetic.real(arithmetic.Shape.read(api, unsafe { api.LLVMTypeOf.get()(input.raw) }).kind);
-        let raw = unsafe { api.LLVMBuildFNeg.get()(self.raw.*, input.raw, "\0".ptr()) }
+        let raw = unsafe { api.LLVMBuildFNeg.get()(self.raw.*, input.raw, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr())) }
         Value { module: input.module, function: input.function, raw: raw }
     }
 
@@ -82,7 +82,11 @@ impl:sites Builder {
         return error LlvmErr.Width while unsafe { api.LLVMTypeOf.get()(value.raw) != api.LLVMTypeOf.get()(phi.raw) }
         var v = value.raw;
         var b = block.raw;
-        unsafe { api.LLVMAddIncoming.get()(phi.raw, c.ConstPtr<Handle>.from_flurry_ptr(v.ref), c.ConstPtr<Handle>.from_flurry_ptr(b.ref), 1u32) }
+        unsafe {
+            api
+                .LLVMAddIncoming
+                .get()(phi.raw, c.ConstPtr<Handle>.from_raw_unchecked(v.ref.addr()), c.ConstPtr<Handle>.from_raw_unchecked(b.ref.addr()), 1u32)
+        }
     }
 }
 

@@ -288,6 +288,15 @@ fn assume_requirement_tree(
             .equal(x, y) => {
                 if fc.pool.sort(x) == .ty and fc.pool.sort(y) == .ty {
                     unit.ptc.assume(.ty_eq(x, y));
+                    unit
+                        .type_tests
+                        .push(
+                            unit_elab.TypeTest {
+                                lhs: TypeRef.pure_core(x),
+                                rhs: TypeRef.pure_core(y),
+                                equal: true,
+                            },
+                        );
                 } else if fc.pool.sort(x) == .comptime_val and fc.pool.sort(y) == .comptime_val {
                     unit.ptc.assume(.val_eq(x, y));
                 }
@@ -296,6 +305,15 @@ fn assume_requirement_tree(
             .unequal(x, y) => {
                 if fc.pool.sort(x) == .ty and fc.pool.sort(y) == .ty {
                     unit.ptc.assume(.ty_neq(x, y));
+                    unit
+                        .type_tests
+                        .push(
+                            unit_elab.TypeTest {
+                                lhs: TypeRef.pure_core(x),
+                                rhs: TypeRef.pure_core(y),
+                                equal: false,
+                            },
+                        );
                 }
                 at += 1usize;
             },
@@ -378,8 +396,26 @@ fn bind_fact(
             if fc.pool.sort(lhs) == .ty and fc.pool.sort(rhs) == .ty {
                 if inner_op == "==" {
                     unit.ptc.assume(.ty_neq(lhs, rhs));
+                    unit
+                        .type_tests
+                        .push(
+                            unit_elab.TypeTest {
+                                lhs: TypeRef.pure_core(lhs),
+                                rhs: TypeRef.pure_core(rhs),
+                                equal: false,
+                            },
+                        );
                 } else {
                     unit.ptc.assume(.ty_eq(lhs, rhs));
+                    unit
+                        .type_tests
+                        .push(
+                            unit_elab.TypeTest {
+                                lhs: TypeRef.pure_core(lhs),
+                                rhs: TypeRef.pure_core(rhs),
+                                equal: true,
+                            },
+                        );
                 }
                 return;
             }
@@ -403,11 +439,34 @@ fn bind_fact(
             let y = b.resolve(target)!;
             if fc.pool.sort(x) == .ty {
                 unit.ptc.assume(.ty_eq(x, y));
+                unit
+                    .type_tests
+                    .push(
+                        unit_elab.TypeTest {
+                            lhs: TypeRef.pure_core(x),
+                            rhs: TypeRef.pure_core(y),
+                            equal: true,
+                        },
+                    );
             } else {
                 unit.ptc.assume(.val_eq(x, y));
             }
         },
-        "!=" => unit.ptc.assume(.ty_neq(x, b.resolve(target)!)),
+        "!=" => {
+            let y = b.resolve(target)!;
+            unit.ptc.assume(.ty_neq(x, y));
+            if fc.pool.sort(x) == .ty and fc.pool.sort(y) == .ty {
+                unit
+                    .type_tests
+                    .push(
+                        unit_elab.TypeTest {
+                            lhs: TypeRef.pure_core(x),
+                            rhs: TypeRef.pure_core(y),
+                            equal: false,
+                        },
+                    );
+            }
+        },
         _ => return error ElabErr.Unsupported,
     }
 }
@@ -1512,13 +1571,26 @@ fn branch_domains(
             }
         },
         .reflection(.query { op: .type_kind, selector, operand }) => {
-            let subject? = compared_type(state, operand) else { return; }
+            let subject? = condition_type(state, operand) else { return; }
+            return while subject.has_runtime_env();
             let axis = selector.as(u32) + 16u32;
             if truth and axis == type_members.PRODUCT {
-                state.tuple_domains.push(subject);
+                state.tuple_domains.push(subject.core);
             }
-            if state.observing_inline.* {
-                state.shape_tests.push(shape_guards.Test { subject: subject, axis: axis, positive: truth });
+            if state.checking_inline.* or state.observing_inline.* {
+                state
+                    .shape_tests
+                    .push(shape_guards.Test { subject: subject.core, axis: axis, positive: truth });
+            }
+        },
+        .reflection(.query { op: .type_qualified, selector, operand }) => {
+            let subject? = condition_type(state, operand) else { return; }
+            return while subject.has_runtime_env();
+            let axis = selector.as(u32);
+            if state.checking_inline.* or state.observing_inline.* {
+                state
+                    .shape_tests
+                    .push(shape_guards.Test { subject: subject.core, axis: axis, positive: truth });
             }
         },
         _ => {},
@@ -1634,7 +1706,8 @@ fn has_positive_refinement(
                 or has_positive_refinement(state, right, truth, depth + 1u32)
         },
         .type_op(.trait_test { ... }) => truth,
-        .reflection(.query { op: .type_kind, ... }) => truth,
+        .reflection(.query { op: .type_kind, ... })
+        or .reflection(.query { op: .type_qualified, ... }) => truth,
         .type_op(
             .binary { op: .type_equal, left, right },
         ) => { truth and condition_type(state, left).is_some() and condition_type(state, right).is_some() },

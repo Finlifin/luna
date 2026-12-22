@@ -656,6 +656,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var words = Vec<BodyOperand>.new();
         var target: ?TypeRef = null;
         var ports = Vec<SymId>.new();
+        var inherited_core: ?TermId = null;
 
         if want is expected? do {
             let core = expected.core;
@@ -677,7 +678,37 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         } else {
             return error ElabErr.InvalidType while n.children.len != 1u32 or pattern;
-            words.push(.word(0u32));
+            if self.returns.* is ret? do {
+                var cur = self.value_operand(ret).unwrap_or(ret);
+                for _ in 0usize..8usize {
+                    let cur_tag = fc.pool.tag_of(cur.core);
+                    if cur_tag matches .effect_qualified or .error_qualified or .deferred_error_result {
+                        if self.operand_type(cur) is next? do {
+                            cur = self.value_operand(next).unwrap_or(next);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if fc.pool.tag_of(cur.core) == RawTermTag.contextual_code {
+                    inherited_core = cur.core;
+                }
+            }
+            if inherited_core is ic? do {
+                ports = self.substitutions(n, ic)!;
+                words.push(.word(ports.len().as(u32)));
+                for i in 0usize..ports.len() {
+                    let name = ports.get(i).unwrap();
+                    return error ElabErr.InvalidExpression while self.local(name).is_some();
+
+                    let t = self.runtime_port(self.signature_term(ic, 3usize + i * 2usize)!)!;
+                    let local = self.declare(name, t, false, false)!;
+                    words.push(.symbol(self.port_name(ic, i)!));
+                    words.push(.local(local));
+                }
+            } else {
+                words.push(.word(0u32));
+            }
         }
 
         var context = want;
@@ -749,8 +780,21 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             } else {
                 let t = self.runtime_port(self.value_type(value).core)!;
-                let count_word = if frag_is_unsafe { luna_pool.CODE_EXPR_UNSAFE_BIT } else { 0u32 }
-                let data = [t.core.raw_u32(), count_word];
+                let base_count = ports.len().as(u32);
+                let count_word = if frag_is_unsafe {
+                    builtin.math.bit_or(base_count, luna_pool.CODE_EXPR_UNSAFE_BIT)
+                } else {
+                    base_count
+                }
+                var data = Vec<u32>.with_capacity(2usize + ports.len() * 2usize);
+                data.push(t.core.raw_u32());
+                data.push(count_word);
+                if inherited_core is ic? do {
+                    for i in 0usize..ports.len() {
+                        data.push(self.port_name(ic, i)!.raw_u32());
+                        data.push(self.signature_term(ic, 3usize + i * 2usize)!.raw_u32());
+                    }
+                }
                 context = ty(fc.pool.intern(tag, 0u32, data.as_slice()));
             }
 
@@ -1474,4 +1518,60 @@ test unsafe_code_quote_types_enforce_safety_and_widening {
         _ => std.panic.panic("unsafe_quote: inline_meta_unsafe failed"),
     }
     std.panic.assert(expr_tests.contains(inline_meta_unsafe.ref, RawOp.quote_expr));
+}
+
+test comptime_any_code_joins_value_as_and_inherited_quote_context {
+    var diag = 0u16;
+    let ok =
+        "pub typealias Any = .Any'builtin; "
+        "comptime fn id_any(x: Any) -> Any { x } "
+        "comptime fn build(flag: bool) -> <x: u32 |- u32> { "
+        "    let step: <x: u32 |- u32> = '(x + 1u32); "
+        "    var acc: Any = '(x); "
+        "    acc = if flag { step } else { id_any(acc) }; "
+        "    let cond = id_any('(x == 0u32)); "
+        "    let _ = cond; "
+        "    acc "
+        "}";
+    let body = expr_tests.program(ok, diag.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("comptime Any code join/inherit failed {} {}", diag, err'tag_name),
+    }
+    std.panic.assert_eq(diag, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.quote_expr));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.reflect_unary));
+
+    -- Generic comptime callee returning `Any` coerces via `VALUE_AS` to a contextual code return type.
+    diag = 0u16;
+    let generic_ok =
+        "pub typealias Any = .Any'builtin; "
+        "struct Frame where K: usize { state: u32, } "
+        "comptime fn fold_tree(x: Any) -> Any where K: usize { x } "
+        "comptime fn compile() -> <frame: *Frame<K> |- ?u32> where K: usize { "
+        "    let fallback: <frame: *Frame<K> |- ?u32> = '(null); "
+        "    fold_tree<K>(fallback) "
+        "}";
+    let generic_body = expr_tests.program(generic_ok, diag.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("generic comptime Any -> contextual_code failed {} {}", diag, err'tag_name),
+    }
+    std.panic.assert_eq(diag, 0u16);
+    std.panic.assert(expr_tests.contains(generic_body.ref, RawOp.reflect_unary));
+
+    -- Negative: `Any` still never silently coerces to a non-code primitive type (including generic callees).
+    diag = 0u16;
+    let bad = "pub typealias Any = .Any'builtin; comptime fn bad(x: Any) -> u32 { x }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad, diag.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch,
+        );
+    let bad_generic =
+        "pub typealias Any = .Any'builtin; "
+        "comptime fn fold_tree(x: Any) -> Any where K: usize { x } "
+        "comptime fn bad(x: Any) -> u32 where K: usize { fold_tree<K>(x) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_generic, diag.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

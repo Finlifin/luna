@@ -56,6 +56,15 @@ pub pure fn scalar_int_bit_width(ty: TypeId) -> ?u32 {
     }
 }
 
+pub pure fn scalar_float_bit_width(ty: TypeId) -> ?u32 {
+    let raw = ty.term().raw_u32();
+    when {
+        raw == TermId.ty_f32.raw_u32() => 32u32,
+        raw == TermId.ty_f64.raw_u32() => 64u32,
+        else => null,
+    }
+}
+
 pure fn pow2_shift_i32(imm: i32) -> ?u8 {
     return null while imm <= 1i32;
     let u = imm.as(u32);
@@ -1047,6 +1056,8 @@ where
                 .ptr_elem => self.try_lower_ptr_elem(graph, bb.insts.ref, nid, out_slot)!,
                 .int_binary => self.try_lower_int_binary(graph, bb.insts.ref, nid, hot, out_slot)!,
                 .int_unary => self.try_lower_int_unary(graph, bb.insts.ref, nid, out_slot)!,
+                .float_binary => self.try_lower_float_binary(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .float_unary => self.try_lower_float_unary(graph, bb.insts.ref, nid, hot, out_slot)!,
                 .bool_logic => self.try_lower_bool_logic(graph, bb.insts.ref, nid, out_slot)!,
                 .scalar_conv
                 or .opt_some

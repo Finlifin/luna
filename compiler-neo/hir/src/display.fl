@@ -81,6 +81,16 @@ where
             }
         }
 
+        let attrs = hir.member_attrs_of(id);
+        if not attrs.is_empty() {
+            out.write_str(" (attrs")!;
+            for j in 0usize..attrs.len_usize() {
+                out.write_str(" ")!;
+                hir.edge(attrs, j).unwrap().index().write_debug(out)!;
+            }
+            out.write_str(")")!;
+        }
+
         if not node.children.is_empty() {
             out.write_str(" (children")!;
             for j in 0usize..node.children.len_usize() {

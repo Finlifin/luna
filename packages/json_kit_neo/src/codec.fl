@@ -20,7 +20,14 @@ pub trait JsonEncode {
     where
         A: Type,
         requires A :- Allocator,
-        quote alloc: lift *A;
+        quote alloc: lift *A,
+        outcomes
+            modify(out, A.as(Allocator).alloc_state_view(alloc))
+                and verification.read(self, .external)
+                and verification.write(.external)
+                and kill(out.buffer())
+                and kill(.heap)
+                and system();
 }
 
 impl JsonDecode for bool {
@@ -354,6 +361,13 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and verification.read(value, .external)
+            and verification.write(.external)
+            and kill(out.buffer())
+            and kill(.heap)
+            and system(),
 {
     value.encode_json(out)
 }

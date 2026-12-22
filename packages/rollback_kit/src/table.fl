@@ -85,6 +85,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(key'cell, .heap)
                 and verification.write(.heap)
+                and connect(self.slots.buffer(), self.slots.buffer())
                 and kill(self.slots.buffer())
                 and kill(.heap)
                 and system(),
@@ -181,6 +182,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.external)
                 and verification.write(.external)
+                and connect(self.slots.buffer(), self.slots.buffer())
                 and kill(self.slots.buffer())
                 and kill(self.log.buffer())
                 and kill(.external)

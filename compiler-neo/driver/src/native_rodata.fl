@@ -456,6 +456,16 @@ impl FrozenCollector {
                     let _ = self.intern_string_literal(sym)!;
                 }
             },
+            .runtime_global => {
+                if DeclId.new(self.fc.*.pool.data_of(term)) is gdecl? do {
+                    let gty = if gdecl.index() < self.info.*.declarations.len() {
+                        self.info.*.declarations[gdecl.index()].*.signature.unwrap_or(TermId.ty_u64)
+                    } else {
+                        TermId.ty_u64
+                    }
+                    let _ = self.intern_static_decl(gdecl, gty, null, true, null)!;
+                }
+            },
             .val_opt_some or .val_err_success => {
                 if self.fc.*.pool.extra_word(term, 1usize).and_then(|r| TermId.from_raw(r)) is child? do {
                     self.intern_term_strings(child, depth + 1u32)!;
@@ -815,6 +825,19 @@ impl RodataTable {
                     TermId.ty_u64
                 }
                 let _ = col.ref.intern_static_decl(sdecl, sty, null, true, null)!;
+            }
+            for di in 0usize..u.deliveries.len() {
+                let item = u.deliveries.get(di).unwrap();
+                if item.source is .from_global_static(gref) do {
+                    if DeclId.new(gref.raw_u32()) is gdecl? do {
+                        let gty = if gdecl.index() < info.declarations.len() {
+                            info.declarations[gdecl.index()].*.signature.unwrap_or(TermId.ty_u64)
+                        } else {
+                            TermId.ty_u64
+                        }
+                        let _ = col.ref.intern_static_decl(gdecl, gty, null, true, null)!;
+                    }
+                }
             }
             for i in 0usize..u.inst_count() {
                 let iid = IirInstId.from_index(i).unwrap();

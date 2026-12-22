@@ -277,23 +277,24 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn operations(*self, row: TypeRef) -> !ElabErr Vec<Operation> {
-        return error ElabErr.InvalidType while fc.pool.tag_of(row.core) != RawTermTag.effect_qualified;
-        let count = fc.pool.extra_word(row.core, 1usize).unwrap().as(usize);
+        let base = self.value_operand(row).ok_or(ElabErr.InvalidType)!;
+        return error ElabErr.InvalidType while fc.pool.tag_of(base.core) != RawTermTag.effect_qualified;
+        let count = fc.pool.extra_word(base.core, 1usize).unwrap().as(usize);
         var entries = Vec<Operation>.new();
         var at = 2usize;
 
         for i in 0usize..count {
-            let op? = DeclId.new(fc.pool.extra_word(row.core, at).unwrap()) else {
+            let op? = DeclId.new(fc.pool.extra_word(base.core, at).unwrap()) else {
                 return error ElabErr.InvalidType;
             }
 
-            let size = fc.pool.extra_word(row.core, at + 1usize).unwrap().as(usize);
+            let size = fc.pool.extra_word(base.core, at + 1usize).unwrap().as(usize);
             var args = Vec<TermId>.new();
             for j in 0usize..size {
                 args
                     .push(
                         TermId
-                            .from_raw(fc.pool.extra_word(row.core, at + 2usize + j).unwrap())
+                            .from_raw(fc.pool.extra_word(base.core, at + 2usize + j).unwrap())
                             .ok_or(ElabErr.InvalidType)!,
                     );
             }
@@ -354,25 +355,27 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn body_result(*self, id: HirNodeId, required: ?TypeRef) -> !ElabErr ExprId {
         if required is result? do {
-            if fc.pool.tag_of(result.core) == RawTermTag.effect_qualified {
-                self.ambient.* = result;
-                self.returns.* = self.operand_type(result);
-                let value = self.check(id, self.returns.*)!;
-                let slots = self.operations(result)!;
-                var packet = Vec<BodyOperand>.new();
-                packet.push(.word(slots.len().as(u32)));
-                for i in 0usize..slots.len() {
-                    packet.push(.decl(slots.get(i).unwrap().id));
-                    packet.push(.word(slots.get(i).unwrap().key));
+            if self.value_operand(result) is base? do {
+                if fc.pool.tag_of(base.core) == RawTermTag.effect_qualified {
+                    self.ambient.* = base;
+                    self.returns.* = self.operand_type(base);
+                    let value = self.check(id, self.returns.*)!;
+                    let slots = self.operations(base)!;
+                    var packet = Vec<BodyOperand>.new();
+                    packet.push(.word(slots.len().as(u32)));
+                    for i in 0usize..slots.len() {
+                        packet.push(.decl(slots.get(i).unwrap().id));
+                        packet.push(.word(slots.get(i).unwrap().key));
+                    }
+                    return self
+                        .packet(
+                            self.node(id),
+                            RawOp.effect_computation,
+                            .expr(value),
+                            packet.as_slice(),
+                            result,
+                        );
                 }
-                return self
-                    .packet(
-                        self.node(id),
-                        RawOp.effect_computation,
-                        .expr(value),
-                        packet.as_slice(),
-                        result,
-                    );
             }
         }
         self.check(id, required)
@@ -487,7 +490,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let method = self.protocol_member(n, call, "await_value", null)!;
         let args = [value];
         let computation = self.protocol_apply(n, call, method, args.as_slice())!;
-        return error ElabErr.TypeMismatch while fc.pool.tag_of(self.value_type(computation).core)
+        let comp_base = self.value_operand(self.value_type(computation)).ok_or(ElabErr.TypeMismatch)!;
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(comp_base.core)
             != RawTermTag.effect_qualified;
         self.run_computation(n, computation)
     }
@@ -1204,7 +1208,12 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.loop_floor.* = self.loops.len();
 
         let inner_want: ?TypeRef = if want is w? do {
-            if fc.pool.tag_of(w.core) == RawTermTag.effect_qualified { self.operand_type(w) } else { w }
+            let base = self.value_operand(w).unwrap_or(w);
+            if fc.pool.tag_of(base.core) == RawTermTag.effect_qualified {
+                self.operand_type(base)
+            } else {
+                w
+            }
         } else {
             null
         }
@@ -1600,7 +1609,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             self.handled_computation(source, .handler_node = n)!
         }
         let row = self.value_type(value);
-        if fc.pool.tag_of(row.core) == RawTermTag.error_qualified {
+        let row_base = self.value_operand(row).unwrap_or(row);
+        if fc.pool.tag_of(row_base.core) == RawTermTag.error_qualified {
             return error self
                 .reject(
                     .InvalidType,
@@ -2279,4 +2289,73 @@ test effect_handler_arms_resolve_parameterized_ops_and_ignore_non_effect_collisi
         err => std.panic.panic("effect enum group failed {} {}", code, err'tag_name),
     }
     std.panic.assert_eq(code, 0u16);
+}
+
+test reachability_refined_effect_row_installs_ambient_ops_and_runs_at_callsite {
+    var code = 0u16;
+    let defs =
+        "effect enum AsyncOps { scope_enter() -> u32, suspend() -> void, } "
+        "effect other_op() -> void; "
+        "enum WebErr { Failed } "
+        "struct Stream { fd: u32, } "
+        "struct SseWriter { stream: *Stream, } "
+        "struct Writer { stream: *Stream, } "
+        "impl Stream { fn write_all(*self) -> #AsyncOps !WebErr void { AsyncOps.suspend()#; } } ";
+
+    -- Positive 1: `&self.stream #AsyncOps !WebErr SseWriter` installs `#AsyncOps` as ambient and checks
+    -- the return value against `!WebErr SseWriter`.
+    let method_ok =
+        std
+            .fmt
+            .format(
+                "{}impl Writer {{ "
+                "pub fn begin_sse(*self) -> &self.stream #AsyncOps !WebErr SseWriter {{ "
+                "    self.stream.*.write_all()# match {{ _! => {{}}, error e => return error e, }} "
+                "    SseWriter {{ stream: self.stream.* }} "
+                "}} }}",
+                defs,
+            );
+    let method_body = expr_tests.program(method_ok.as_str(), code.ref, .nested_owner = true)! {
+        err => std.panic.panic("reachability-refined effect method failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(method_body.ref, RawOp.effect_computation));
+    std.panic.assert(expr_tests.contains(method_body.ref, RawOp.effect_run));
+
+    -- Positive 2: caller runs `rw.begin_sse()# match { ... }` cleanly on `&self.stream #AsyncOps !WebErr SseWriter`.
+    code = 0u16;
+    let call_ok =
+        std
+            .fmt
+            .format(
+                "{}impl Writer {{ "
+                "pub fn begin_sse(*self) -> &self.stream #AsyncOps !WebErr SseWriter {{ "
+                "    SseWriter {{ stream: self.stream.* }} "
+                "}} }} "
+                "fn run(rw: *Writer) -> #AsyncOps u32 {{ "
+                "    rw.begin_sse()# match {{ w! => w.stream.fd.*, error _ => 0u32, }} "
+                "}}",
+                defs,
+            );
+    let call_body = expr_tests.program(call_ok.as_str(), code.ref)! {
+        err => std.panic.panic("reachability-refined effect callsite failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(call_body.ref, RawOp.effect_run));
+
+    -- Negative: calling an operation NOT in `#AsyncOps` inside `&self.stream #AsyncOps` still rejects with E2243.
+    code = 0u16;
+    let bad_op =
+        std
+            .fmt
+            .format(
+                "{}impl Writer {{ "
+                "pub fn begin_sse(*self) -> &self.stream #AsyncOps !WebErr SseWriter {{ "
+                "    other_op()#; "
+                "    SseWriter {{ stream: self.stream.* }} "
+                "}} }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad_op.as_str(), code.ref, .nested_owner = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
 }

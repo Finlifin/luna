@@ -760,3 +760,130 @@ test single_stream_hir_hash_distinguishes_tree_shape_and_token_boundaries {
     std.panic.assert_eq(call_a.header_hash, call_b.header_hash);
     std.panic.assert(call_a.body_hash != call_b.body_hash);
 }
+
+test member_attributes_separate_from_positional_children_and_affect_hashes {
+    var pool = StringPool.new();
+    let src =
+        "const flag = { skip: true } "
+        "pure comptime fn tag(name: str) -> Object { { wire: name } } "
+        "struct Rec { ^tag(\"x\") x: u32 = 7u32, ^tag(\"a\") ^flag y: ?str, plain: bool } "
+        "enum Cmd { ^tag(\"ping\") ping, ^tag(\"msg\") msg(u32, bool), ^tag(\"rec\") rec { ^tag(\"k\") k: u32 }, bare } "
+        "union Raw { ^tag(\"bits\") bits: u64, raw: u32 } "
+        "fn helper(^tag(\"p\") .n: u32 = 2u32, plain: u32) -> u32 { n + plain }";
+    let hir = build(src, pool.ref);
+
+    let sym_x = pool.lookup("x").unwrap();
+    let sym_y = pool.lookup("y").unwrap();
+    let sym_plain = pool.lookup("plain").unwrap();
+    let sym_ping = pool.lookup("ping").unwrap();
+    let sym_msg = pool.lookup("msg").unwrap();
+    let sym_rec = pool.lookup("rec").unwrap();
+    let sym_k = pool.lookup("k").unwrap();
+    let sym_bare = pool.lookup("bare").unwrap();
+    let sym_bits = pool.lookup("bits").unwrap();
+    let sym_raw = pool.lookup("raw").unwrap();
+    let sym_n = pool.lookup("n").unwrap();
+
+    var checked = 0usize;
+    for i in 0usize..hir.node_count() {
+        let id = HirNodeId.new(i).unwrap();
+        let node = hir.node(id).unwrap();
+        let attrs = hir.member_attrs_of(id);
+        node.element match {
+            .clause(.field) => {
+                if node.name == sym_x {
+                    std.panic.assert_eq(node.children.len_usize(), 2usize);
+                    std.panic.assert_eq(attrs.len_usize(), 1usize);
+                    std
+                        .panic
+                        .assert(hir.element(hir.edge(attrs, 0usize).unwrap()) matches .clause(.attribute)?);
+                    std.panic.assert(hir.element(hir.child(id, 0usize).unwrap()) matches .expr(_)?);
+                    std.panic.assert(hir.element(hir.child(id, 1usize).unwrap()) matches .expr(_)?);
+                    checked += 1usize;
+                } else if node.name == sym_y {
+                    std.panic.assert_eq(node.children.len_usize(), 1usize);
+                    std.panic.assert_eq(attrs.len_usize(), 2usize);
+                    std
+                        .panic
+                        .assert(hir.element(hir.edge(attrs, 0usize).unwrap()) matches .clause(.attribute)?);
+                    std
+                        .panic
+                        .assert(hir.element(hir.edge(attrs, 1usize).unwrap()) matches .clause(.attribute)?);
+                    std.panic.assert(hir.element(hir.child(id, 0usize).unwrap()) matches .expr(_)?);
+                    checked += 1usize;
+                } else if node.name == sym_k {
+                    std.panic.assert_eq(node.children.len_usize(), 1usize);
+                    std.panic.assert_eq(attrs.len_usize(), 1usize);
+                    checked += 1usize;
+                } else if node.name == sym_plain {
+                    std.panic.assert_eq(node.children.len_usize(), 1usize);
+                    std.panic.assert(attrs.is_empty());
+                    checked += 1usize;
+                }
+            },
+            .clause(.enum_variant) => {
+                if node.name == sym_ping {
+                    std.panic.assert(node.children.is_empty());
+                    std.panic.assert_eq(attrs.len_usize(), 1usize);
+                    checked += 1usize;
+                } else if node.name == sym_msg {
+                    std.panic.assert_eq(node.children.len_usize(), 2usize);
+                    std.panic.assert_eq(attrs.len_usize(), 1usize);
+                    checked += 1usize;
+                } else if node.name == sym_rec {
+                    std.panic.assert_eq(node.children.len_usize(), 1usize);
+                    std.panic.assert_eq(attrs.len_usize(), 1usize);
+                    checked += 1usize;
+                } else if node.name == sym_bare {
+                    std.panic.assert(node.children.is_empty());
+                    std.panic.assert(attrs.is_empty());
+                    checked += 1usize;
+                }
+            },
+            .clause(.union_variant) => {
+                if node.name == sym_bits {
+                    std.panic.assert_eq(node.children.len_usize(), 1usize);
+                    std.panic.assert_eq(attrs.len_usize(), 1usize);
+                    checked += 1usize;
+                } else if node.name == sym_raw {
+                    std.panic.assert_eq(node.children.len_usize(), 1usize);
+                    std.panic.assert(attrs.is_empty());
+                    checked += 1usize;
+                }
+            },
+            .clause(.parameter) => {
+                if node.name == sym_n {
+                    std.panic.assert_eq(node.children.len_usize(), 2usize);
+                    std.panic.assert_eq(attrs.len_usize(), 1usize);
+                    checked += 1usize;
+                }
+            },
+            _ => {},
+        }
+    }
+    std.panic.assert_eq(checked, 11usize);
+
+    let text = dump(hir.ref, pool.ref);
+    std.panic.assert(text.as_str().contains("(attrs "));
+
+    -- Editing a field or variant attribute must invalidate the container's header hash.
+    let s1 =
+        owner_for(
+            "pure comptime fn tag(s: str) -> Object { { k: s } } struct S { ^tag(\"a\") x: u32 }",
+            "S",
+        );
+    let s2 =
+        owner_for(
+            "pure comptime fn tag(s: str) -> Object { { k: s } } struct S { ^tag(\"b\") x: u32 }",
+            "S",
+        );
+    let s3 = owner_for("pure comptime fn tag(s: str) -> Object { { k: s } } struct S { x: u32 }", "S");
+    std.panic.assert(s1.header_hash != s2.header_hash);
+    std.panic.assert(s1.header_hash != s3.header_hash);
+
+    let e1 =
+        owner_for("pure comptime fn tag(s: str) -> Object { { k: s } } enum E { ^tag(\"a\") ping }", "E");
+    let e2 =
+        owner_for("pure comptime fn tag(s: str) -> Object { { k: s } } enum E { ^tag(\"b\") ping }", "E");
+    std.panic.assert(e1.header_hash != e2.header_hash);
+}

@@ -147,6 +147,7 @@ where
     where
         R,
         c: Type.vars.Closure,
+        requires nonescaping_args(f),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key, f'cell)
                 and verification.read(.external)
@@ -165,6 +166,7 @@ where
     where
         R,
         c: Type.vars.Closure,
+        requires nonescaping_args(f),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key, f'cell)
                 and verification.read(.external)

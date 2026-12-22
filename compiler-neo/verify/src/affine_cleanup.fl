@@ -917,7 +917,7 @@ fn check_locals(
 
     m.plan.callback_evidence = callbacks.declared(body)!;
     if not body.contracts.outcomes_exprs.*.is_empty() {
-        let bounds = contracts.declared(body, .pool = fc.pool)!;
+        let bounds = contracts.declared(body, .pool = fc.pool, .fc = fc)!;
         for i in 0usize..bounds.len() {
             if bounds.get(i).unwrap().action == .drop_outcomes {
                 m.plan.track_projections = true;

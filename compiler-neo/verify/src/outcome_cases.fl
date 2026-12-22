@@ -450,12 +450,13 @@ struct Entry {
     choices: Vec<Place> = Vec<Place>.new(),
     saved: Snapshots = Snapshots {},
     pool: ?*luna_pool.SemanticPool = null,
+    fc: ?*Fcu = null,
     facts: Vec<Predicate> = Vec<Predicate>.new(),
 }
 
 impl Entry {
-    fn new(body: *BodyIr, .pool: ?*luna_pool.SemanticPool = null) -> !VerifyErr Self {
-        var entry = Self { pool: pool }
+    fn new(body: *BodyIr, .pool: ?*luna_pool.SemanticPool = null, .fc: ?*Fcu = null) -> !VerifyErr Self {
+        var entry = Self { pool: pool, fc: fc }
         let pre = body.contracts.requires_exprs.*;
         for i in 0usize..pre.len_usize() {
             assume(body, contracts.extra_expr(body, pre, i)!, true, entry.ref.facts, 0u32, pool)!;
@@ -588,7 +589,17 @@ impl Entry {
             return error VerifyErr.MemoryBudgetExceeded(cursor) while level >= 128u32;
             let v = BodyExprView<.body = body> { id: cursor }
             let .control_flow(.branch { condition, yes, no }) = v else {
-                alternative(self.pool.*, body, cursor, out, level, start, restrict, .choices = choices)!;
+                alternative(
+                    self.pool.*,
+                    body,
+                    cursor,
+                    out,
+                    level,
+                    start,
+                    restrict,
+                    .choices = choices,
+                    .fc = self.fc.*,
+                )!;
                 break;
             }
 
@@ -599,7 +610,17 @@ impl Entry {
                 truth(body, condition, self.facts.as_slice(), 0u32, self.pool.*)
             }
             if selected != false {
-                alternative(self.pool.*, body, yes, out, level, start, restrict, .choices = choices)!;
+                alternative(
+                    self.pool.*,
+                    body,
+                    yes,
+                    out,
+                    level,
+                    start,
+                    restrict,
+                    .choices = choices,
+                    .fc = self.fc.*,
+                )!;
                 restrict = implementation;
             }
             break while selected == true;
@@ -619,8 +640,9 @@ fn collect(
     id: ExprId,
     out: *Vec<Fact>,
     depth: u32,
+    .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
-    var entry = Entry.new(body, .pool = pool)!;
+    var entry = Entry.new(body, .pool = pool, .fc = fc)!;
     entry.ref.append(body, id, out, depth)
 }
 
@@ -642,6 +664,7 @@ fn alternative(
     restrict: bool,
     .bindings: Slice<contracts.Binding> = Slice<contracts.Binding>.empty(),
     .choices: ?Slice<Place> = null,
+    .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     return contracts
         .collect(
@@ -653,9 +676,21 @@ fn alternative(
             false,
             .bindings = bindings,
             .choices = choices,
+            .fc = fc,
         ) while not restrict;
     var other = Vec<Fact>.new();
-    contracts.collect(pool, body, id, other.ref, depth, false, .bindings = bindings, .choices = choices)!;
+    contracts
+        .collect(
+            pool,
+            body,
+            id,
+            other.ref,
+            depth,
+            false,
+            .bindings = bindings,
+            .choices = choices,
+            .fc = fc,
+        )!;
     var common = Vec<Fact>.new();
     return error VerifyErr.MemoryBudgetExceeded(id) while (out.len() - start) * other.len() > 65536usize;
     for i in start..out.len() {
@@ -1297,8 +1332,8 @@ fn forwarding(
         return null while not same and not recipe.ref.implied(body, outer.condition, encoding.ref, 0u32);
     }
     var out = Forward { yes: Cases {}, no: Cases {} }
-    contracts.collect(fc.pool, body, outer.yes, out.ref.yes.allowed, 0u32, false)!;
-    contracts.collect(fc.pool, body, outer.no, out.ref.no.allowed, 0u32, false)!;
+    contracts.collect(fc.pool, body, outer.yes, out.ref.yes.allowed, 0u32, false, .fc = fc)!;
+    contracts.collect(fc.pool, body, outer.no, out.ref.no.allowed, 0u32, false, .fc = fc)!;
     var pos = start;
     while pos < data.len() {
         var f = Fact.decode(data, pos).ok_or(VerifyErr.CfgMalformed)!;
@@ -1344,7 +1379,7 @@ impl Bounds {
             let id = contracts.extra_expr(body, list, i)!;
             let op = body.op_of(id);
             continue while op != RawOp.if_op and op != RawOp.match_op;
-            self.entry.* = Entry.new(body, .pool = pool)!;
+            self.entry.* = Entry.new(body, .pool = pool, .fc = fc)!;
             self.entry.saved.* = snapshots(body, graph, fc);
             if fc is context? do {
                 self.entry.excluded_at.* = postconditions.rejected_guard(context, body, graph);

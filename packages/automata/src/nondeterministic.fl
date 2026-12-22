@@ -95,7 +95,8 @@ impl Nfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
         self.check(target)!;
         deliver_alloc<alloc>(self.edges.try_reserve(set.range_count()))!;
         for i in 0usize..set.range_count() {
-            let edge = Edge { source: source.index, target: target.index, range: set.ranges.get_ref(i).unwrap().* }
+            let range? = set.ranges.get_ref(i) else { continue; }
+            let edge = Edge { source: source.index, target: target.index, range: range.* }
             deliver_alloc<alloc>(self.edges.try_push(edge))!;
         }
     }

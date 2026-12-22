@@ -28,19 +28,38 @@ struct ResourceGraph {
     result_views: Vec<luna_pool.TermId> = Vec<luna_pool.TermId>.new(),
 }
 
+fn immutable_scalar_or_array(fc: *luna_fcu.Fcu, raw_ty: luna_pool.TermId, depth: u32) -> bool {
+    return false while depth >= 16u32;
+    let ty = alias_domain.peel_type(fc.pool, raw_ty);
+    return true while element_origins.scalar(fc.pool, ty);
+    return false while not (fc.pool.tag_of(ty) matches .nominal or .normal_form_type);
+    let decl? = luna_resolution.nominal_head(fc, ty) else { return false; }
+    let meta = fc.metadata(decl)! {
+        _ => return false,
+    }
+    return false while not (meta.kind matches .array or .vector);
+    let raw? = fc.pool.extra_word(ty, 2usize) else { return false; }
+    let elem? = luna_pool.TermId.from_raw(raw) else { return false; }
+    immutable_scalar_or_array(fc, elem, depth + 1u32)
+}
+
 -- The global root preserves the nominal address for call and quote
 -- substitution. Only the declaration's own bytes and inline fields
 -- inherit constness, never storage behind a pointer read from them.
-fn immutable_storage(fc: ?*luna_fcu.Fcu, p: Place) -> bool {
+fn immutable_storage(fc: ?*luna_fcu.Fcu, p: Place, .allow_array: bool = false) -> bool {
     return true while p.root == .constant;
-    return false while p.root != .global or p.indirect != 0u32;
+    return false while p.root != .global
+        or (p.indirect != 0u32 and not (allow_array and p.depth == 1u32 and p.indirect == 1u32));
     let unit? = fc else { return false; }
     let decl? = luna_base.DeclId.new(p.ordinal) else { return false; }
     if unit.decls.source(decl) is source? do {
-        return true while source.owner.item_tag == .const_def;
-        return false while source.owner.item_tag != .static_def
-            or source.owner.modifiers.is_mutable
-            or source.owner.body.is_none();
+        if source.owner.item_tag == .const_def {
+            return true while p.indirect == 0u32;
+        } else {
+            return false while source.owner.item_tag != .static_def
+                or source.owner.modifiers.is_mutable
+                or source.owner.body.is_none();
+        }
     } else {
         let meta = unit.metadata(decl)! {
             _ => return false,
@@ -49,7 +68,8 @@ fn immutable_storage(fc: ?*luna_fcu.Fcu, p: Place) -> bool {
             let val = unit.const_value(decl)! {
                 _ => return false,
             }
-            return val.is_some();
+            return false while val.is_none();
+            return true while p.indirect == 0u32;
         }
         return false while meta.is_mutable_static or meta.is_uninit_static;
     }
@@ -57,7 +77,11 @@ fn immutable_storage(fc: ?*luna_fcu.Fcu, p: Place) -> bool {
         _ => return false,
     }
     let ty? = saved else { return false; }
-    element_origins.scalar(unit.pool, ty.term())
+    if allow_array {
+        immutable_scalar_or_array(unit, ty.term(), 0u32)
+    } else {
+        element_origins.scalar(unit.pool, ty.term())
+    }
 }
 
 -- An immutable zero-sized nominal struct singleton (e.g. `DefaultAllocator.default`
@@ -141,6 +165,9 @@ impl ResourceGraph {
                     and builtin.math.bit_and(ob.place.indirect, 1u32) == 1u32
                     and ob.place.field_from_end(0u32) == 0u32
             {
+                if self.explicit_return.* and (signatures.direct_projection(ob.place, p)!) {
+                    return true;
+                }
                 let prefix = ob.place.prefix(ob.place.depth - 1u32, id)!;
                 continue while not p.reached_through(prefix) or p.reached_through(ob.place);
                 return true while self.explicit_return.*
@@ -235,7 +262,13 @@ impl ResourceGraph {
         -- only. Stack escape and immutable storage checks above still apply.
         return while projected;
         return while fact.action == .connect and fact.target.private_storage();
-        return while p.private_storage() or (immutable and fact.action == .read);
+        return while fact.action == .connect
+            and (p.root matches .param or .env_param or .impl_quote)
+            and p.root == fact.target.root
+            and p.ordinal == fact.target.ordinal
+            and fact.target.indirect == 0u32;
+        return while p.private_storage()
+            or (fact.action == .read and (immutable or immutable_storage(fc, p, .allow_array = true)));
 
         if fact.action == .read and (not receiver_read or p.root != .param or p.ordinal != 0u32) {
             self.indirect_read.* = true;
@@ -844,8 +877,14 @@ impl DependencyGraph {
                     and not link.transported_element
                     and indirect_view_covers_kill(link.place, p);
             continue while not indirect_dual and p.reached_through(link.place);
+            let ptr_slot =
+                not layout_only
+                    and not link.structural
+                    and link.place.covers(p)
+                    and link.place.depth < p.depth
+                    and alias_domain.slot_is_direct_pointer_to_place(fc, body, link.slot, link.place, p);
             continue while not layout_only
-                and link.structural
+                and (link.structural or ptr_slot)
                 and link.place.covers(p)
                 and link.place.depth < p.depth;
             if not p.overlaps(link.place) and not indirect_dual {
@@ -854,7 +893,17 @@ impl DependencyGraph {
                 -- sibling field, and killing a container's internal backing
                 -- buffer cannot invalidate an owned element moved out of it.
                 continue while alias_domain.sibling_indirect_kill(p, link.place);
-                continue while link.transported_element
+                let drop_tr = if resources is res? do { res.drop_trait.* } else { null }
+                continue while (link.transported_element
+                    or (alloc_only
+                        and alias_domain
+                            .transported_prefix_is_owning_container(
+                                fc,
+                                body,
+                                p,
+                                link.place,
+                                .drop_trait = drop_tr,
+                            )))
                     and alias_domain.transported_element_buffer_disjoint(p, link.place);
 
                 -- Distinct pointer parameters can refer to the same
@@ -923,7 +972,10 @@ impl DependencyGraph {
             .connect => {
                 self.clear_isolated_place(fact.place);
                 self.clear_unescaped_addr(fact.place);
-                if fact.target.root == .stack {
+                if
+                    fact.target.root == .stack
+                        and not (fact.place.root == .stack and fact.place.ordinal == fact.target.ordinal)
+                {
                     self.clear_isolated_place(fact.target);
                     let slot = LocalIdx.new(fact.target.ordinal).ok_or(VerifyErr.CfgMalformed)!;
                     self.depend(.local(slot), fact.place, .created = at);

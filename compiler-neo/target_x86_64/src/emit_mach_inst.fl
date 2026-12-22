@@ -10,6 +10,7 @@ use encode.CodeBuffer;
 use errors.{X86CodegenErr, X86EncodeErr}
 use fixup.LabelId;
 use isel.X86MachOp;
+use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowScalarConvKind}
 use luna_mach_ir.{MachFunc, MachInstId, MachOperand, PReg, PhysLoc, RegClass}
 use regs.{CondCode, Gpr64, MemAddr, Scale, XmmReg, YmmReg}
 use std.mem.{AllocErr, Allocator}
@@ -718,6 +719,53 @@ where
             }
             true
         },
+        .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let width_bits = if ops.len() > 2usize { ops[2usize].*.payload } else { 64u32 }
+            op match {
+                .bit_tzcnt_fallback => code.try_emit_baseline_tzcnt(dst, src, width_bits)!,
+                .bit_lzcnt_fallback => code.try_emit_baseline_lzcnt(dst, src, width_bits)!,
+                _ => map_enc(code.try_emit_baseline_popcnt(dst, src, width_bits))!,
+            }
+            true
+        },
+        .float_unary => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let un_op = FlowFloatUnOp.from_code(ops[2usize].*.payload).unwrap_or(FlowFloatUnOp.neg);
+            let width_bits = if ops.len() > 3usize { ops[3usize].*.payload } else { 64u32 }
+            map_enc(code.try_emit_float_unary_gp(dst, src, un_op, width_bits))!;
+            true
+        },
+        .float_binary => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
+            let bin_op? = FlowFloatBinOp.from_code(ops[3usize].*.payload) else {
+                return error X86CodegenErr.InvalidMachOperand;
+            }
+            let width_bits = if ops.len() > 4usize { ops[4usize].*.payload } else { 64u32 }
+            map_enc(code.try_emit_float_binary_gp(dst, lhs, rhs, bin_op, width_bits))!;
+            true
+        },
+        .float_cmp => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
+            let cc = FlowCmpKind.from_code(ops[3usize].*.payload).unwrap_or(FlowCmpKind.eq);
+            let width_bits = if ops.len() > 4usize { ops[4usize].*.payload } else { 64u32 }
+            code.try_emit_float_cmp_gp(dst, lhs, rhs, cc, width_bits)!;
+            true
+        },
+        .float_conv => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let kind =
+                FlowScalarConvKind.from_code(ops[2usize].*.payload).unwrap_or(FlowScalarConvKind.identity);
+            map_enc(code.try_emit_float_conv_gp(dst, src, kind))!;
+            true
+        },
         .pause_hint => {
             code.try_pause()!;
             true
@@ -806,14 +854,16 @@ where
             }
             true
         },
-        .andn_rrr64 or .pext_rrr64 or .pdep_rrr64 => {
+        .andn_rrr64 or .pext_rrr64 or .pdep_rrr64 or .bextr_rrr64 or .bit_bextr_fallback => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let s1 = resolve_operand_gpr(func, ops[1usize].*)!;
             let s2 = resolve_operand_gpr(func, ops[2usize].*)!;
             op match {
                 .andn_rrr64 => code.try_andn_rrr64(dst, s1, s2)!,
                 .pext_rrr64 => code.try_pext_rrr64(dst, s1, s2)!,
-                _ => code.try_pdep_rrr64(dst, s1, s2)!,
+                .pdep_rrr64 => code.try_pdep_rrr64(dst, s1, s2)!,
+                .bextr_rrr64 => code.try_bextr_rrr64(dst, s1, s2)!,
+                _ => map_enc(code.try_emit_baseline_bextr(dst, s1, s2))!,
             }
             true
         },

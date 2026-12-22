@@ -19,6 +19,8 @@ use luna_flow_ir.{
     FlowAtomicOrdering,
     FlowCmpKind,
     FlowCpuHint,
+    FlowFloatBinOp,
+    FlowFloatUnOp,
     FlowIntBinOp,
     FlowNodeFlags,
     FlowRegionId,
@@ -29,6 +31,7 @@ use luna_iir.{Call, IirInstId}
 use luna_pool.{RawTermTag, TermId, TypeId}
 use native_lower.{
     FlowLowerer,
+    float_bit_width,
     flow_value_size_bytes,
     int_bit_width,
     intern_driver_sym,
@@ -744,7 +747,328 @@ impl:intrinsics FlowLowerer {
         if op == .try_integer_convert and not args.is_empty() {
             return self.try_lower_intrinsic_try_convert(rid, call, args[0usize].*, ty, span, inst)!;
         }
+        if self.try_lower_intrinsic_float_bits(rid, op, call, args, ty, span, inst) is fv? do {
+            return fv;
+        }
+        let fm = self.try_lower_intrinsic_float_math(rid, op, args, ty, span, inst)!;
+        if fm is mv? do {
+            return mv;
+        }
         null
+    }
+
+    fn lower_intrinsic_powi(
+        *self,
+        rid: FlowRegionId,
+        base: FlowValId,
+        exp_i32: FlowValId,
+        fb: u32,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let one_bits = if fb == 32u32 { 0x3F80_0000u64 } else { 0x3FF0_0000_0000_0000u64 }
+        let one_f = self.emit_inline(rid, .const_float, ty, one_bits, span, null);
+        let zero_i = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+        let one_i = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
+
+        -- Sign-extend `exp_i32` to 64-bit so negative exponents (including `i32.MIN`)
+        -- convert cleanly to `u64` magnitude without signed overflow.
+        let exp64 =
+            self
+                .emit_pure_packet(
+                    rid,
+                    .scalar_conv,
+                    self.ty_u64.*,
+                    [exp_i32].as_slice(),
+                    [1u32].as_slice(),
+                    span,
+                    null,
+                );
+        let is_neg = self.emit_scalar_cmp(rid, FlowCmpKind.slt, self.ty_bool.*, exp64, zero_i, span, null);
+        let neg_exp =
+            self
+                .emit_int_binop(
+                    rid,
+                    FlowIntBinOp.int_sub,
+                    .wrapping,
+                    self.ty_u64.*,
+                    zero_i,
+                    exp64,
+                    span,
+                    null,
+                );
+        let mag_exp = self.emit_scalar_select(rid, is_neg, neg_exp, exp64, self.ty_u64.*, span, inst)!;
+        let inv_base = self.emit_float_binary(rid, FlowFloatBinOp.div, fb, ty, one_f, base, span, null);
+        let start_base = self.emit_scalar_select(rid, is_neg, inv_base, base, ty, span, inst)!;
+
+        let acc_slot = self.alloc_root_stack_slot(8u32, span);
+        let base_slot = self.alloc_root_stack_slot(8u32, span);
+        let exp_slot = self.alloc_root_stack_slot(8u32, span);
+        self.emit_mem_store(rid, acc_slot, one_f, ty, 0i32, false, span, null);
+        self.emit_mem_store(rid, base_slot, start_base, ty, 0i32, false, span, null);
+        self.emit_mem_store(rid, exp_slot, mag_exp, self.ty_u64.*, 0i32, false, span, null);
+
+        let nonzero =
+            self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, mag_exp, zero_i, span, null);
+        let run_rid = self.alloc_child_region(rid, .gamma);
+        let skip_rid = self.alloc_child_region(rid, .gamma);
+
+        let loop_rid = self.alloc_child_region(run_rid, .theta);
+        let cur_e = self.emit_mem_load(loop_rid, exp_slot, 0i32, self.ty_u64.*, false, span, null);
+        let cur_b = self.emit_mem_load(loop_rid, base_slot, 0i32, ty, false, span, null);
+        let cur_a = self.emit_mem_load(loop_rid, acc_slot, 0i32, ty, false, span, null);
+        let lsb =
+            self
+                .emit_int_binop(
+                    loop_rid,
+                    FlowIntBinOp.bit_and,
+                    .wrapping,
+                    self.ty_u64.*,
+                    cur_e,
+                    one_i,
+                    span,
+                    null,
+                );
+        let is_odd =
+            self.emit_scalar_cmp(loop_rid, FlowCmpKind.ne, self.ty_bool.*, lsb, zero_i, span, null);
+        let prod_a = self.emit_float_binary(loop_rid, FlowFloatBinOp.mul, fb, ty, cur_a, cur_b, span, null);
+        let next_a = self.emit_scalar_select(loop_rid, is_odd, prod_a, cur_a, ty, span, inst)!;
+        self.emit_mem_store(loop_rid, acc_slot, next_a, ty, 0i32, false, span, null);
+
+        let next_e =
+            self
+                .emit_int_binop(
+                    loop_rid,
+                    FlowIntBinOp.bit_shr,
+                    .wrapping,
+                    self.ty_u64.*,
+                    cur_e,
+                    one_i,
+                    span,
+                    null,
+                );
+        self.emit_mem_store(loop_rid, exp_slot, next_e, self.ty_u64.*, 0i32, false, span, null);
+        let more =
+            self.emit_scalar_cmp(loop_rid, FlowCmpKind.ne, self.ty_bool.*, next_e, zero_i, span, null);
+        let sq_rid = self.alloc_child_region(loop_rid, .gamma);
+        let sq_skip = self.alloc_child_region(loop_rid, .gamma);
+        let sq_b = self.emit_float_binary(sq_rid, FlowFloatBinOp.mul, fb, ty, cur_b, cur_b, span, null);
+        self.emit_mem_store(sq_rid, base_slot, sq_b, ty, 0i32, false, span, null);
+        let _ = self.emit_gamma_branch(loop_rid, more, sq_rid, sq_skip, true, span, null)!;
+        self.set_region_results(loop_rid, [more].as_slice())!;
+
+        var tflags = FlowNodeFlags.STATEFUL_PACKET;
+        tflags.terminates = false;
+        let _ =
+            self
+                .emit_structured_control(
+                    run_rid,
+                    .theta_loop,
+                    tflags,
+                    Slice<FlowValId>.empty(),
+                    [loop_rid].as_slice(),
+                    [loop_rid.raw_u32()].as_slice(),
+                    true,
+                    span,
+                    inst,
+                )!;
+        let _ = self.emit_gamma_branch(rid, nonzero, run_rid, skip_rid, true, span, inst)!;
+        self.emit_mem_load(rid, acc_slot, 0i32, ty, false, span, inst)
+    }
+
+    fn try_lower_intrinsic_float_math(
+        *self,
+        rid: FlowRegionId,
+        op: IntrinsicOperation,
+        args: Slice<FlowValId>,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr ?FlowValId {
+        let fb? = float_bit_width(ty.term()) else { return null; }
+        let uop: ?FlowFloatUnOp = op match {
+            .float_sqrt => FlowFloatUnOp.sqrt,
+            .float_floor => FlowFloatUnOp.floor,
+            .float_ceil => FlowFloatUnOp.ceil,
+            .float_trunc => FlowFloatUnOp.trunc,
+            .float_round => FlowFloatUnOp.round,
+            _ => null,
+        }
+        if uop is fu? do {
+            return null while args.is_empty();
+            return self.emit_float_unary(rid, fu, fb, ty, args[0usize].*, span, inst);
+        }
+        if op == .float_roundeven and not args.is_empty() {
+            -- Ties-to-even from baseline `trunc` + `abs` + `copysign` (exact on finite inputs).
+            let x = args[0usize].*;
+            let t = self.emit_float_unary(rid, FlowFloatUnOp.trunc, fb, ty, x, span, null);
+            let diff = self.emit_float_binary(rid, FlowFloatBinOp.sub, fb, ty, x, t, span, null);
+            let abs_mask = if fb == 32u32 { 0x7FFF_FFFFu64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
+            let sign_mask = if fb == 32u32 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
+            let am = self.emit_const_int(rid, self.ty_u64.*, abs_mask, span);
+            let sm = self.emit_const_int(rid, self.ty_u64.*, sign_mask, span);
+            let frac = self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, ty, diff, am, span, null);
+            let half_bits = if fb == 32u32 { 0x3F00_0000u64 } else { 0x3FE0_0000_0000_0000u64 }
+            let one_bits = if fb == 32u32 { 0x3F80_0000u64 } else { 0x3FF0_0000_0000_0000u64 }
+            let two_bits = if fb == 32u32 { 0x4000_0000u64 } else { 0x4000_0000_0000_0000u64 }
+            let half = self.emit_inline(rid, .const_float, ty, half_bits, span, null);
+            let one = self.emit_inline(rid, .const_float, ty, one_bits, span, null);
+            let two = self.emit_inline(rid, .const_float, ty, two_bits, span, null);
+            let sgn =
+                self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_u64.*, x, sm, span, null);
+            let signed_one =
+                self.emit_int_binop(rid, FlowIntBinOp.bit_or, .wrapping, ty, one, sgn, span, null);
+            let away = self.emit_float_binary(rid, FlowFloatBinOp.add, fb, ty, t, signed_one, span, null);
+            let gt_half =
+                self.emit_float_cmp(rid, FlowCmpKind.sgt, fb, self.ty_bool.*, frac, half, span, null);
+            let eq_half =
+                self.emit_float_cmp(rid, FlowCmpKind.eq, fb, self.ty_bool.*, frac, half, span, null);
+            let half_t = self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, t, half, span, null);
+            let trunc_ht = self.emit_float_unary(rid, FlowFloatUnOp.trunc, fb, ty, half_t, span, null);
+            let even_t = self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, trunc_ht, two, span, null);
+            let is_even =
+                self.emit_float_cmp(rid, FlowCmpKind.eq, fb, self.ty_bool.*, t, even_t, span, null);
+            let tie_res = self.emit_scalar_select(rid, is_even, t, away, ty, span, inst)!;
+            let non_gt = self.emit_scalar_select(rid, eq_half, tie_res, t, ty, span, inst)!;
+            return self.emit_scalar_select(rid, gt_half, away, non_gt, ty, span, inst)!;
+        }
+        if (op == .float_min or op == .float_max) and args.len() >= 2usize {
+            let bop = if op == .float_min { FlowFloatBinOp.min } else { FlowFloatBinOp.max }
+            return self.emit_float_binary(rid, bop, fb, ty, args[0usize].*, args[1usize].*, span, inst);
+        }
+        if (op == .scalar_minimum or op == .scalar_maximum) and args.len() >= 2usize {
+            let a = args[0usize].*;
+            let b = args[1usize].*;
+            let bop = if op == .scalar_minimum { FlowFloatBinOp.min } else { FlowFloatBinOp.max }
+            let mm = self.emit_float_binary(rid, bop, fb, ty, a, b, span, null);
+            let a_ord = self.emit_float_cmp(rid, FlowCmpKind.eq, fb, self.ty_bool.*, a, a, span, null);
+            let b_ord = self.emit_float_cmp(rid, FlowCmpKind.eq, fb, self.ty_bool.*, b, b, span, null);
+            let b_or_mm = self.emit_scalar_select(rid, b_ord, mm, b, ty, span, inst)!;
+            return self.emit_scalar_select(rid, a_ord, b_or_mm, a, ty, span, inst)!;
+        }
+        if op == .float_fma and args.len() >= 3usize {
+            let prod =
+                self
+                    .emit_float_binary(
+                        rid,
+                        FlowFloatBinOp.mul,
+                        fb,
+                        ty,
+                        args[0usize].*,
+                        args[1usize].*,
+                        span,
+                        null,
+                    );
+            return self
+                .emit_float_binary(rid, FlowFloatBinOp.add, fb, ty, prod, args[2usize].*, span, inst);
+        }
+        if (op == .float_sin or op == .float_cos) and not args.is_empty() {
+            let name = when {
+                op == .float_sin and fb == 32u32 => "flurry_f32_sin",
+                op == .float_sin => "flurry_f64_sin",
+                fb == 32u32 => "flurry_f32_cos",
+                else => "flurry_f64_cos",
+            }
+            let sym = intern_driver_sym(self.fc.*, name)!;
+            return self.emit_apply_direct(rid, sym, ty, [args[0usize].*].as_slice(), span, inst);
+        }
+        if op == .scalar_powi and args.len() >= 2usize {
+            return self.lower_intrinsic_powi(rid, args[0usize].*, args[1usize].*, fb, ty, span, inst)!;
+        }
+        null
+    }
+
+    fn try_lower_intrinsic_float_bits(
+        *self,
+        rid: FlowRegionId,
+        op: IntrinsicOperation,
+        call: Call,
+        args: Slice<FlowValId>,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> ?FlowValId {
+        let is_value_op = op == .float_abs or op == .float_copysign;
+        let is_pred_op =
+            op == .scalar_signbit
+                or op == .scalar_isnan
+                or op == .scalar_isinf
+                or op == .scalar_isfinite
+                or op == .scalar_isnormal
+                or op == .scalar_issubnormal;
+        return null while not is_value_op and not is_pred_op;
+        return null while args.is_empty();
+        return null while op == .float_copysign and args.len() < 2usize;
+
+        let float_term = if is_value_op { ty.term() } else { self.intrinsic_arg_term(call, 0usize) }
+        return null while float_term != TermId.ty_f32 and float_term != TermId.ty_f64;
+
+        let is_f32 = float_term == TermId.ty_f32;
+        let sign_bit = if is_f32 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
+        let abs_mask = if is_f32 { 0x7FFF_FFFFu64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
+        let exp_mask = if is_f32 { 0x7F80_0000u64 } else { 0x7FF0_0000_0000_0000u64 }
+        let min_normal = if is_f32 { 0x0080_0000u64 } else { 0x0010_0000_0000_0000u64 }
+
+        let x = args[0usize].*;
+        if op == .float_abs {
+            let am = self.emit_const_int(rid, self.ty_u64.*, abs_mask, span);
+            return self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, ty, x, am, span, inst);
+        }
+        if op == .float_copysign {
+            let am = self.emit_const_int(rid, self.ty_u64.*, abs_mask, span);
+            let sm = self.emit_const_int(rid, self.ty_u64.*, sign_bit, span);
+            let mag =
+                self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_u64.*, x, am, span, null);
+            let sgn =
+                self
+                    .emit_int_binop(
+                        rid,
+                        FlowIntBinOp.bit_and,
+                        .wrapping,
+                        self.ty_u64.*,
+                        args[1usize].*,
+                        sm,
+                        span,
+                        null,
+                    );
+            return self.emit_int_binop(rid, FlowIntBinOp.bit_or, .wrapping, ty, mag, sgn, span, inst);
+        }
+        if op == .scalar_signbit {
+            let sm = self.emit_const_int(rid, self.ty_u64.*, sign_bit, span);
+            let sgn =
+                self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_u64.*, x, sm, span, null);
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            return self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, sgn, zero, span, inst);
+        }
+        if op == .scalar_isnormal {
+            let em = self.emit_const_int(rid, self.ty_u64.*, exp_mask, span);
+            let exp =
+                self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_u64.*, x, em, span, null);
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            let nz = self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, exp, zero, span, null);
+            let ninf = self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, exp, em, span, null);
+            return self
+                .emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_bool.*, nz, ninf, span, inst);
+        }
+        let am = self.emit_const_int(rid, self.ty_u64.*, abs_mask, span);
+        let mag =
+            self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_u64.*, x, am, span, null);
+        if op == .scalar_issubnormal {
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            let mn = self.emit_const_int(rid, self.ty_u64.*, min_normal, span);
+            let nz = self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, mag, zero, span, null);
+            let lt = self.emit_scalar_cmp(rid, FlowCmpKind.ult, self.ty_bool.*, mag, mn, span, null);
+            return self
+                .emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_bool.*, nz, lt, span, inst);
+        }
+        let em = self.emit_const_int(rid, self.ty_u64.*, exp_mask, span);
+        let cc = when {
+            op == .scalar_isnan => FlowCmpKind.ugt,
+            op == .scalar_isinf => FlowCmpKind.eq,
+            else => FlowCmpKind.ult,
+        }
+        self.emit_scalar_cmp(rid, cc, self.ty_bool.*, mag, em, span, inst)
     }
 
     fn emit_scalar_select(
@@ -2632,6 +2956,59 @@ impl:intrinsics FlowLowerer {
         }
 
         -- 1. `X86` architectural intrinsics (`syscall0..6`, `pause`, `lfence`/`sfence`/`mfence`, `prefetch_t0`).
+        -- Match canonical `IntrinsicOperation` codes directly first so upstream/aliased decls never fall through.
+        if op_opt is xop? do {
+            let direct_sc: ?str = xop match {
+                .x86_syscall0 => "flurry_syscall0",
+                .x86_syscall1 => "flurry_syscall1",
+                .x86_syscall2 => "flurry_syscall2",
+                .x86_syscall3 => "flurry_syscall3",
+                .x86_syscall4 => "flurry_syscall4",
+                .x86_syscall5 => "flurry_syscall5",
+                .x86_syscall6 => "flurry_syscall6",
+                _ => null,
+            }
+            if direct_sc is stub_name? do {
+                let sym = intern_driver_sym(self.fc.*, stub_name)!;
+                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
+            }
+            if xop == .x86_pause {
+                return self.emit_cpu_hint_packet(rid, .pause, null, 0i32, span, inst);
+            }
+            if xop == .x86_lfence or xop == .x86_sfence {
+                return self
+                    .emit_atomic_packet(
+                        rid,
+                        .compiler_fence,
+                        0u32,
+                        FlowAtomicOrdering.acq_rel.code(),
+                        null,
+                        ty,
+                        Slice<FlowValId>.empty(),
+                        false,
+                        span,
+                        inst,
+                    );
+            }
+            if xop == .x86_mfence {
+                return self
+                    .emit_atomic_packet(
+                        rid,
+                        .fence,
+                        0u32,
+                        FlowAtomicOrdering.seq_cst.code(),
+                        null,
+                        ty,
+                        Slice<FlowValId>.empty(),
+                        false,
+                        span,
+                        inst,
+                    );
+            }
+            if xop == .x86_prefetch_t0 and args.len() >= 1usize {
+                return self.emit_cpu_hint_packet(rid, .prefetch_t0, args[0usize].*, 0i32, span, inst);
+            }
+        }
         let target_decl_name = self.fc.*.metadata(call.target) match {
             dmeta! => self.fc.*.strings.get(dmeta.name).unwrap_or(""),
             error _ => "",

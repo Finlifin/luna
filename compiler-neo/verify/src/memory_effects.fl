@@ -1588,7 +1588,12 @@ impl Analysis {
             -- excluding inputs the signature does not borrow from.
             -- A closed set of element source slots follows directly
             -- from the type. A closure may carry additional captures.
-            var infer_result = not d.empty_result;
+            let scalar_result = if body.ty_of(id) is call_ty? do {
+                element_origins.dependency_free(fc, call_ty)
+            } else {
+                false
+            }
+            var infer_result = not d.empty_result and not scalar_result;
             for i in 0usize..d.facts.len() {
                 if not d.parametric_returns and d.facts.get(i).unwrap().action == .returned {
                     infer_result = false;
@@ -1669,9 +1674,15 @@ impl Analysis {
             }
             results.push(result);
         }
+        let call_scalar_result = if body.ty_of(id) is call_ty? do {
+            element_origins.dependency_free(fc, call_ty)
+        } else {
+            false
+        }
         let empty_elements =
-            d.transports_elements
-                and element_origins.dependency_free(fc, body.ty_of(id).unwrap(), .transported = true);
+            (d.transports_elements
+                and element_origins.dependency_free(fc, body.ty_of(id).unwrap(), .transported = true))
+                or ((not d.declared_bound or d.parametric_returns) and call_scalar_result);
         for i in 0usize..d.facts.len() {
             let fact = d.facts.get(i).unwrap();
             if fact.action == .drop_outcomes {
@@ -1836,7 +1847,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
 
             let local = body.locals_slice()[slot.index()].*;
             if not local.is_comptime and carries_view(fc, local.ty, 0u32, .ptc = ctx.ptc.*) {
-                start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) });
+                start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) }, .structural = true);
             }
         }
 
@@ -1846,7 +1857,12 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
 
             let local = body.locals_slice()[slot.index()].*;
             if not local.is_comptime and carries_view(fc, local.ty, 0u32, .ptc = ctx.ptc.*) {
-                start.depend(.local(slot), Place { root: .env_param, ordinal: i.as(u32) });
+                start
+                    .depend(
+                        .local(slot),
+                        Place { root: .env_param, ordinal: i.as(u32) },
+                        .structural = true,
+                    );
             }
         }
 
@@ -2121,7 +2137,7 @@ fn analyze(
     .copy_locals: Slice<bool> = Slice<bool>.empty(),
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
 ) -> !VerifyErr MemoryEffects {
-    let bounds = declared(body, .pool = fc.pool)!;
+    let bounds = declared(body, .pool = fc.pool, .fc = fc)!;
     let id = body.owner.*;
     let requirement = conformance.requirement(fc, id)!;
     sig.missing.clear();

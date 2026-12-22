@@ -23,6 +23,8 @@ use elf64_emit.{
     verify_zero_flurry_tls,
     write_build_id_bytes,
     write_build_id_on_fd,
+    write_elf64_dynamic_sections,
+    write_elf64_dynamic_sections_to_fd,
     write_elf64_skeleton,
     write_elf64_skeleton_to_fd,
 }
@@ -251,6 +253,7 @@ where
     let link_enable_ext_tsp = cfg.link.enable_ext_tsp;
     let link_emit_got = cfg.link.emit_got_for_globals;
     let link_fast_debug = cfg.link.fast_debug_link;
+    let link_allow_dyn = cfg.link.allow_dynamic_extern_c;
     let mem_budget_bytes = cfg.mem_budget_bytes;
     let max_chunk_bytes = cfg.max_chunk_bytes;
     let separate_debug = cfg.separate_debug;
@@ -291,6 +294,7 @@ where
         enable_ext_tsp: link_enable_ext_tsp,
         emit_got_for_globals: link_emit_got,
         fast_debug_link: link_fast_debug,
+        allow_dynamic_extern_c: link_allow_dyn,
     }
     let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_link)!;
 
@@ -307,6 +311,7 @@ where
         plan.shstrtab.as_slice(),
     )
         .use(elf_to_hydrate)!;
+    write_elf64_dynamic_sections(image.as_slice(), plan.elf_layout, plan.dyn_data.ref).use(elf_to_hydrate)!;
     write_got_entries(image.as_slice(), plan.ref)!;
 
     let budget = StreamBudget.new(mem_budget_bytes);
@@ -503,6 +508,7 @@ where
     let link_enable_ext_tsp = cfg.link.enable_ext_tsp;
     let link_emit_got = cfg.link.emit_got_for_globals;
     let link_fast_debug = cfg.link.fast_debug_link;
+    let link_allow_dyn = cfg.link.allow_dynamic_extern_c;
     let mem_budget_bytes = cfg.mem_budget_bytes;
     let max_chunk_bytes = cfg.max_chunk_bytes;
     let separate_debug = cfg.separate_debug;
@@ -539,6 +545,7 @@ where
         enable_ext_tsp: link_enable_ext_tsp,
         emit_got_for_globals: link_emit_got,
         fast_debug_link: link_fast_debug,
+        allow_dynamic_extern_c: link_allow_dyn,
     }
     let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_link)!;
 
@@ -584,7 +591,12 @@ where
         },
     }
 
-    -- Write allocated 8B GOT slots directly to file
+    -- Write dynamic sections (if any) and allocated 8B GOT slots directly to file
+    if write_elf64_dynamic_sections_to_fd(fd, plan.elf_layout, plan.dyn_data.ref) is error _ do {
+        let _ = unsafe { linux.close(fd) }
+        let _ = linux.unlink_str(tmp_path.as_str());
+        return error HydrateErr.IoFailed;
+    }
     for gi in 0usize..plan.got_entries.len() {
         let (file_off, sym_va) = plan.got_entries.get(gi).unwrap();
         let va_bytes = sym_va.to_le_bytes();
@@ -926,6 +938,7 @@ where
     let link_enable_ext_tsp = cfg.link.enable_ext_tsp;
     let link_emit_got = cfg.link.emit_got_for_globals;
     let link_fast_debug = cfg.link.fast_debug_link;
+    let link_allow_dyn = cfg.link.allow_dynamic_extern_c;
     let mem_budget_bytes = cfg.mem_budget_bytes;
     let max_chunk_bytes = cfg.max_chunk_bytes;
     let separate_debug = cfg.separate_debug;
@@ -1014,6 +1027,7 @@ where
         enable_ext_tsp: link_enable_ext_tsp,
         emit_got_for_globals: link_emit_got,
         fast_debug_link: link_fast_debug,
+        allow_dynamic_extern_c: link_allow_dyn,
     }
     let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_link)!;
 
@@ -1054,6 +1068,12 @@ where
             let _ = linux.unlink_str(tmp_path.as_str());
             return error HydrateErr.IoFailed;
         },
+    }
+
+    if write_elf64_dynamic_sections_to_fd(out_fd, plan.elf_layout, plan.dyn_data.ref) is error _ do {
+        let _ = unsafe { linux.close(out_fd) }
+        let _ = linux.unlink_str(tmp_path.as_str());
+        return error HydrateErr.IoFailed;
     }
 
     for gi in 0usize..plan.got_entries.len() {

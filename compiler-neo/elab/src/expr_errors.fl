@@ -493,9 +493,42 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
+    fn canon_identity(*self, t: TypeRef) -> TypeRef {
+        return t while not t.has_runtime_env();
+        let pool = fc.pool;
+        let n = pool.env_len(t.env);
+        var has_global = false;
+        for i in 0usize..n {
+            if pool.env_atom(t.env, i) is atom? do {
+                if atom.kind == .global_singleton {
+                    has_global = true;
+                    break;
+                }
+            }
+        }
+        return t while not has_global;
+        var repls = Vec<TypeRef>.with_capacity(n);
+        for i in 0usize..n {
+            let atom? = pool.env_atom(t.env, i) else { return t; }
+            if atom.kind == .global_singleton {
+                repls.push(TypeRef.pure_core(pool.alloc_term(RawTermTag.runtime_global, atom.payload_a)));
+            } else {
+                let single = [atom];
+                let one_env = pool.intern_env(single.as_slice());
+                repls.push(TypeRef.with_env(pool.runtime_hole(0u16), one_env));
+            }
+        }
+        var cores = Vec<TermId>.new();
+        let merged_env = self.share_environment(repls.as_slice(), cores.ref);
+        let mapped_core = self.subst_holes(t.core, cores.as_slice(), 0u32)! {
+            _ => return t,
+        }
+        TypeRef.with_env(mapped_core, merged_env)
+    }
+
     fn decide_type_test(*self, comparison: unit_elab.TypeTest) -> ?bool {
-        let a = comparison.lhs;
-        let c = comparison.rhs;
+        let a = self.canon_identity(comparison.lhs);
+        let c = self.canon_identity(comparison.rhs);
 
         -- Decide a closed comparison after substituting the producer's
         -- arguments. Open identities still need a caller branch proof.
@@ -510,15 +543,19 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         for i in 0usize..self.unit.*.type_tests.len() {
             let fact = self.unit.*.type_tests.get(i).unwrap();
-            if (fact.lhs == a and fact.rhs == c) or (fact.rhs == a and fact.lhs == c) {
+            let fl = self.canon_identity(fact.lhs);
+            let fr = self.canon_identity(fact.rhs);
+            if (fl == a and fr == c) or (fr == a and fl == c) {
                 return fact.equal == comparison.equal;
             }
         }
-        if
-            a.env == c.env
-                and self.unit.*.ptc.prove(.ty_eq(a.core, c.core), .pool = fc.pool) matches .proved(_)
-        {
-            return comparison.equal;
+        if a.env == c.env {
+            if self.unit.*.ptc.prove(.ty_eq(a.core, c.core), .pool = fc.pool) matches .proved(_) {
+                return comparison.equal;
+            }
+            if self.unit.*.ptc.prove(.ty_neq(a.core, c.core), .pool = fc.pool) matches .proved(_) {
+                return not comparison.equal;
+            }
         }
         null
     }
@@ -922,7 +959,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn propagate(*self, n: HirNode) -> !ElabErr ExprId {
-        let value = self.check(self.child(n, 0usize)!, null)!;
+        let value = self.check(self.child(n, 0usize)!, null, .deliver_value = true)!;
         return value while self.propagates_remainder(value);
         let row = self.value_type(value);
 
@@ -2601,5 +2638,116 @@ test deferred_error_result_infers_payload_for_concrete_error_formal_and_rejects_
             expr_tests
                 .program(bad.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
                 .is_err(),
+        );
+}
+
+test effectful_error_and_optional_propagation_routes_through_ambient_slots {
+    var code = 0u16;
+    let err_ok =
+        "enum DateTimeErr { Overflow } "
+        "effect system_clock() -> u64; "
+        "fn now_nanos() -> #[system_clock] !DateTimeErr u64 { system_clock()# } "
+        "fn run() -> #[system_clock] !DateTimeErr u64 { let t = now_nanos()!; t }";
+    let err_body = expr_tests.program(err_ok, code.ref)! {
+        err => std.panic.panic("effectful ! propagation failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(err_body.ref, RawOp.effect_run));
+    std.panic.assert(expr_tests.contains(err_body.ref, RawOp.error_propagate));
+
+    -- Positive: `#ask ?u32` propagated with `?` inside `#ask ?bool`.
+    code = 0u16;
+    let opt_ok =
+        "effect ask() -> ?u32; "
+        "fn read() -> #ask ?u32 { ask()# } "
+        "fn run() -> #ask ?bool { let v = read()?; v == 4u32 }";
+    let opt_body = expr_tests.program(opt_ok, code.ref)! {
+        err => std.panic.panic("effectful ? propagation failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(opt_body.ref, RawOp.effect_run));
+    std.panic.assert(expr_tests.contains(opt_body.ref, RawOp.optional_absent));
+
+    -- Negative 1: missing ambient effect on enclosing fn rejects.
+    let missing_eff =
+        "enum DateTimeErr { Overflow } "
+        "effect system_clock() -> u64; "
+        "fn now_nanos() -> #[system_clock] !DateTimeErr u64 { system_clock()# } "
+        "fn run() -> !DateTimeErr u64 { let t = now_nanos()!; t }";
+    std.panic.assert(expr_tests.program(missing_eff, code.ref) matches error ElabErr.InvalidCall);
+
+    -- Negative 2: incompatible error row still rejects with E2241.
+    code = 0u16;
+    let bad_err =
+        "enum DateTimeErr { Overflow } "
+        "enum OtherErr { Fail } "
+        "effect system_clock() -> u64; "
+        "fn now_nanos() -> #[system_clock] !DateTimeErr u64 { system_clock()# } "
+        "fn run() -> #[system_clock] !OtherErr u64 { let t = now_nanos()!; t }";
+    std.panic.assert(expr_tests.program(bad_err, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2241.number);
+}
+
+test requires_type_equality_reduces_deferred_error_row_with_global_singleton {
+    var code = 0u16;
+    let defs =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "enum AllocErr { OutOfMemory } "
+        "struct SysAlloc {} "
+        "static GLOBAL: SysAlloc = SysAlloc {} "
+        "struct Id where quote x: lift Type.vars.Any {} "
+        "pure comptime fn DecideAllocErr(quote alloc: lift Type.vars.Any) -> List<Type> { "
+        "    if Id<alloc> == Id<GLOBAL.ref> { [] } else { [AllocErr] } "
+        "} "
+        "trait Clone { fn clone(*self) -> Self; } "
+        "struct Buf where quote .a: lift *SysAlloc = GLOBAL.ref { len: usize } "
+        "impl Buf<.a = a> where quote a: lift *SysAlloc { "
+        "    pub fn try_clone(*self) -> !DecideAllocErr(a) Self { "
+        "        inline if Id<a> == Id<GLOBAL.ref> { Buf<.a = a> { len: self.len.* } } "
+        "        else { Buf<.a = a> { len: self.len.* } } "
+        "    } "
+        "} ";
+
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}impl Clone for Buf<.a = a> where quote a: lift *SysAlloc, "
+                "requires Id<a> == Id<GLOBAL.ref> {{ fn clone(*self) -> Self {{ self.try_clone() }} }}",
+                defs,
+            );
+    let _ = expr_tests
+        .program(
+            ok.as_str(),
+            code.ref,
+            .builtin_protocols = true,
+            .load_bindings = true,
+            .nested_owner = true,
+        )! {
+        err => std.panic.panic("requires Id eq DecideAllocErr failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    -- Negative: without `requires Id<a> == Id<GLOBAL.ref>`, `try_clone()` stays `!DecideAllocErr(a) Self`.
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}impl Clone for Buf<.a = a> where quote a: lift *SysAlloc {{ "
+                "fn clone(*self) -> Self {{ self.try_clone() }} }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    bad.as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                    .load_bindings = true,
+                    .nested_owner = true,
+                )
+                matches error ElabErr.TypeMismatch,
         );
 }

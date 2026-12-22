@@ -1649,7 +1649,9 @@ where
     for i in 0usize..graph.node_count() {
         let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
         let hot? = graph.hot_row(nid) else { continue; }
-        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        continue while hot.flags.is_dead
+            or not hot.flags.is_packet
+            or hot.op.code() == FlowOpKind.region_out.code();
         let pkt? = graph.decode_packet(nid) else { continue; }
         continue while pkt.val_in.len_usize() == 0usize;
 
@@ -1765,7 +1767,9 @@ where
     for i in 0usize..graph.node_count() {
         let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
         let hot? = graph.hot_row(nid) else { continue; }
-        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        continue while hot.flags.is_dead
+            or not hot.flags.is_packet
+            or hot.op.code() == FlowOpKind.region_out.code();
         continue while hot.region.index() >= in_sub.len() or not in_sub[hot.region.index()].*;
         let pkt? = graph.decode_packet(nid) else { continue; }
         continue while pkt.val_in.len_usize() == 0usize;
@@ -2093,7 +2097,9 @@ where
     for i in 0usize..graph.node_count() {
         let nid? = FlowNodeId.from_index(i) else { continue; }
         let hot? = graph.hot_row(nid) else { continue; }
-        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        continue while hot.flags.is_dead
+            or not hot.flags.is_packet
+            or hot.op.code() == FlowOpKind.region_out.code();
         let pkt? = graph.decode_packet(nid) else { continue; }
         for k in 0usize..pkt.val_in.len_usize() {
             if graph.packet_val_in(pkt, k) is fv? do {

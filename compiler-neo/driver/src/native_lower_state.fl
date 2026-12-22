@@ -21,6 +21,8 @@ use luna_flow_ir.{
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
     FlowCmpKind,
+    FlowFloatBinOp,
+    FlowFloatUnOp,
     FlowIntBinOp,
     FlowNodeColdRow,
     FlowNodeFlags,
@@ -29,6 +31,7 @@ use luna_flow_ir.{
     FlowOpKind,
     FlowRegionId,
     FlowRegionRow,
+    FlowScalarConvKind,
     FlowValId,
     OverflowMode,
     RegionKind,
@@ -477,6 +480,67 @@ impl:state FlowLowerer {
         let vin = [lhs, rhs];
         let aux = [cc.code()];
         self.emit_pure_packet(rid, .scalar_cmp, ty, vin.as_slice(), aux.as_slice(), span, origin)
+    }
+
+    fn emit_float_cmp(
+        *self,
+        rid: FlowRegionId,
+        cc: FlowCmpKind,
+        float_bits: u32,
+        ty: TypeId,
+        lhs: FlowValId,
+        rhs: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let vin = [lhs, rhs];
+        let aux = [cc.code(), float_bits];
+        self.emit_pure_packet(rid, .scalar_cmp, ty, vin.as_slice(), aux.as_slice(), span, origin)
+    }
+
+    fn emit_float_unary(
+        *self,
+        rid: FlowRegionId,
+        op: FlowFloatUnOp,
+        float_bits: u32,
+        ty: TypeId,
+        src: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let vin = [src];
+        let aux = [op.code(), float_bits];
+        self.emit_pure_packet(rid, .float_unary, ty, vin.as_slice(), aux.as_slice(), span, origin)
+    }
+
+    fn emit_float_binary(
+        *self,
+        rid: FlowRegionId,
+        op: FlowFloatBinOp,
+        float_bits: u32,
+        ty: TypeId,
+        lhs: FlowValId,
+        rhs: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let vin = [lhs, rhs];
+        let aux = [op.code(), float_bits];
+        self.emit_pure_packet(rid, .float_binary, ty, vin.as_slice(), aux.as_slice(), span, origin)
+    }
+
+    fn emit_scalar_conv(
+        *self,
+        rid: FlowRegionId,
+        kind: FlowScalarConvKind,
+        ty: TypeId,
+        src: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let vin = [src];
+        let aux = [kind.code()];
+        self.emit_pure_packet(rid, .scalar_conv, ty, vin.as_slice(), aux.as_slice(), span, origin)
     }
 
     fn emit_simd_op(

@@ -579,4 +579,57 @@ where
     {
         deliver_alloc<alloc>(self.try_align_to(align))
     }
+
+    {-
+        Emit an inline 4 KiB stack guard-page probe decrementing `rsp` by `sub_imm` bytes.
+        Uses ONLY `Gpr64.r11` (scratch across `sysv64`, `flurry_fast`, and `cold_cc`, preserving
+        all incoming argument registers including `r10`/`rax`) and zero external helper symbols.
+        For `sub_imm < 4096`, emits a single `sub rsp, imm32` with zero probe overhead.
+    -}
+    pub fn try_emit_inline_stack_probe_r11(*self, sub_imm: u32) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        return while sub_imm == 0u32;
+        if sub_imm < 4096u32 {
+            self.try_sub_ri32(Gpr64.rsp, sub_imm.as(i32))!;
+            return;
+        }
+        let loop_lbl = self.try_alloc_label()!;
+        let done_lbl = self.try_alloc_label()!;
+
+        -- `mov r11d, sub_imm` zero-extends into 64-bit `r11`.
+        self.try_mov_ri32(Gpr64.r11, sub_imm)!;
+        self.bind_label(loop_lbl)!;
+        self.try_cmp_ri32(Gpr64.r11, 4096i32)!;
+        self.try_jcc_label(CondCode.be, done_lbl)!;
+        self.try_sub_ri32(Gpr64.rsp, 4096i32)!;
+
+        -- `or qword ptr [rsp], 0` (`48 83 0C 24 00`): write-probe guard page without clobbering regs.
+        self.try_emit_u8(0x48u8)!;
+        self.try_emit_u8(0x83u8)!;
+        self.try_emit_u8(0x0Cu8)!;
+        self.try_emit_u8(0x24u8)!;
+        self.try_emit_u8(0x00u8)!;
+        self.try_sub_ri32(Gpr64.r11, 4096i32)!;
+        self.try_jmp_label(loop_lbl)!;
+        self.bind_label(done_lbl)!;
+        self.try_sub_rr64(Gpr64.rsp, Gpr64.r11)!;
+        self.try_emit_u8(0x48u8)!;
+        self.try_emit_u8(0x83u8)!;
+        self.try_emit_u8(0x0Cu8)!;
+        self.try_emit_u8(0x24u8)!;
+        self.try_emit_u8(0x00u8)!;
+    }
 }

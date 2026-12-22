@@ -142,25 +142,29 @@ where
         continue while rel.section_idx != local_sec_idx;
         verify_zero_flurry_tls(is_flurry_cgu, "", rel.kind)!;
 
-        let (target_vaddr, got_vaddr) = rel.target match {
+        let (target_vaddr, got_vaddr, plt_vaddr, relax_got_local) = rel.target match {
             .local { index } => {
                 let tgt_gidx = sec_base + index.as(usize);
                 if tgt_gidx < plan.placed_sections.len() {
-                    (plan.placed_sections.get(tgt_gidx).unwrap().vaddr, 0u64)
+                    (plan.placed_sections.get(tgt_gidx).unwrap().vaddr, 0u64, 0u64, true)
                 } else {
-                    (0u64, 0u64)
+                    (0u64, 0u64, 0u64, true)
                 }
             },
             .imported { index } => {
                 let imp_idx = index.as(usize);
                 if imp_idx < imp_ids.len() {
                     let gid = imp_ids.get(imp_idx).unwrap();
-                    (
-                        plan.sym_vaddrs.get(gid.index()).unwrap(),
-                        plan.sym_got_vaddrs.get(gid.index()).unwrap(),
-                    )
+                    let sym_va = plan.sym_vaddrs.get(gid.index()).unwrap();
+                    let got_va = plan.sym_got_vaddrs.get(gid.index()).unwrap();
+                    let plt_va = plan.sym_plt_vaddrs.get(gid.index()).unwrap();
+                    if sym_va == 0u64 and plt_va != 0u64 {
+                        (plt_va, got_va, plt_va, false)
+                    } else {
+                        (sym_va, got_va, plt_va, true)
+                    }
                 } else {
-                    (0u64, 0u64)
+                    (0u64, 0u64, 0u64, true)
                 }
             },
         }
@@ -176,39 +180,42 @@ where
             place_vaddr,
             got_vaddr,
             plan.got_base_vaddr.*,
-            0u64,
-            true,
+            plt_vaddr,
+            relax_got_local,
         )
             .use(elf_to_hydrate)!;
     }
 
-    -- Apply approved bottom-up IPRA `PatchPointEntry` NOP shrinks on this section,
-    -- rejecting any patch range that overlaps an applied relocation byte span.
-    for pi in 0usize..plan.applied_ipra_patches.len() {
-        let ap = plan.applied_ipra_patches.get(pi).unwrap();
-        continue while ap.cgu_idx != cgu_idx or ap.section_idx != local_sec_idx;
-        let ap_start = ap.offset.as(usize);
-        let ap_len = ap.byte_len.as(usize);
-        let ap_end? = ap_start.checked_add(ap_len) else { return error HydrateErr.RelocationOverflow; }
-        for r_i in 0usize..relocs.len() {
-            let rel = relocs[r_i].*;
-            continue while rel.section_idx != local_sec_idx or rel.kind == R_X86_64_NONE;
-            let raw_start = rel.offset.as(usize);
-            let rel_start = if
-                (rel.kind == R_X86_64_GOTPCRELX or rel.kind == R_X86_64_REX_GOTPCRELX)
-                    and raw_start >= 2usize
-            {
-                raw_start - 2usize
-            } else {
-                raw_start
+    -- Apply approved bottom-up IPRA `PatchPointEntry` NOP shrinks on this section
+    -- via O(1) per-CGU indexed range lookup, rejecting any overlap with relocations.
+    if cgu_idx < plan.cgu_ipra_patch_ranges.len() {
+        let (p_start, p_end) = plan.cgu_ipra_patch_ranges.get(cgu_idx).unwrap();
+        for pi in p_start..p_end {
+            let ap = plan.applied_ipra_patches.get(pi).unwrap();
+            continue while ap.section_idx != local_sec_idx;
+            let ap_start = ap.offset.as(usize);
+            let ap_len = ap.byte_len.as(usize);
+            let ap_end? = ap_start.checked_add(ap_len) else { return error HydrateErr.RelocationOverflow; }
+            for r_i in 0usize..relocs.len() {
+                let rel = relocs[r_i].*;
+                continue while rel.section_idx != local_sec_idx or rel.kind == R_X86_64_NONE;
+                let raw_start = rel.offset.as(usize);
+                let rel_start = if
+                    (rel.kind == R_X86_64_GOTPCRELX or rel.kind == R_X86_64_REX_GOTPCRELX)
+                        and raw_start >= 2usize
+                {
+                    raw_start - 2usize
+                } else {
+                    raw_start
+                }
+                let rel_width = if rel.kind == R_X86_64_64 { 8usize } else { 4usize }
+                let rel_end? = raw_start.checked_add(rel_width) else {
+                    return error HydrateErr.RelocationOverflow;
+                }
+                return error HydrateErr.RelocationOverflow while ap_start < rel_end and rel_start < ap_end;
             }
-            let rel_width = if rel.kind == R_X86_64_64 { 8usize } else { 4usize }
-            let rel_end? = raw_start.checked_add(rel_width) else {
-                return error HydrateErr.RelocationOverflow;
-            }
-            return error HydrateErr.RelocationOverflow while ap_start < rel_end and rel_start < ap_end;
+            fill_x86_64_canonical_nops(sec_buf, ap_start, ap_len)!;
         }
-        fill_x86_64_canonical_nops(sec_buf, ap_start, ap_len)!;
     }
 }
 

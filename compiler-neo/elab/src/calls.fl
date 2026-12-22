@@ -1553,7 +1553,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 output = self.operand_type(output).ok_or(ElabErr.InvalidType)!;
             }
             let shape = fc.pool.tag_of(output.core);
-            if error_context and (shape matches .error_qualified or .deferred_error_result) {
+            if
+                self.phase() == .comptime_phase
+                    and (output.core == TermId.ty_any or expected.core == TermId.ty_any)
+            {
+                -- Gradual comptime `Any` converts after argument inference via
+                -- `coerce` (`ERASE_ANY` / `VALUE_AS`), never structural unification.
+            } else if error_context and (shape matches .error_qualified or .deferred_error_result) {
                 -- Exact rows can determine an error parameter. A wider
                 -- context only constrains the success payload. Discard
                 -- speculative bindings before trying the latter equation.

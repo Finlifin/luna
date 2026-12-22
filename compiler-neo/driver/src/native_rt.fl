@@ -20,6 +20,10 @@ use flurry_rt.{
     flurry_ctx_seed_x86_64_bytes,
     flurry_ctx_switch_x86_64_bytes,
     flurry_ctx_trampoline_x86_64_bytes,
+    flurry_f32_cos_x86_64_bytes,
+    flurry_f32_sin_x86_64_bytes,
+    flurry_f64_cos_x86_64_bytes,
+    flurry_f64_sin_x86_64_bytes,
     flurry_memcmp_avx2_x86_64_bytes,
     flurry_memcmp_baseline_x86_64_bytes,
     flurry_memcpy_avx2_x86_64_bytes,
@@ -129,6 +133,67 @@ pure fn align_bytes_to_log2(align_bytes: u32) -> u8 {
     - Attaches dense `import_syms` (`ImportedRef` + `wire.import_count`);
     - Verifies all `HydrationContract`s via `luna_pipeline.verify_product_contracts`.
 -}
+fn decl_is_bodyless_extern_c_fn(fc: *Fcu, d: DeclId, abi_c: SymId) -> bool {
+    if fc.decls.source(d) is src? do {
+        return false while src.owner.item_tag != .fn_decl or src.owner.body.is_some();
+    } else {
+        return false while fc.decls.body(d).is_some();
+        if fc.upstream(d) is img? do {
+            let has_body = img.body(d.raw_u32() - img.decl_base.*) match {
+                mapped! => mapped.is_some(),
+                error _ => false,
+            }
+            return false while has_body;
+        }
+    }
+    let meta = fc.metadata(d)! {
+        _ => return false,
+    }
+    return false while meta.abi != abi_c or meta.is_static or meta.is_module;
+    let sig = fc.signature(d)! {
+        _ => return false,
+    }
+    let ty? = sig else { return false; }
+    fc.pool.function_core(ty.term()).is_some()
+}
+
+fn collect_extern_c_import_flags(fc: *Fcu, import_syms: Slice<SymId>) -> Vec<bool> {
+    var flags = Vec<bool>.with_capacity(import_syms.len());
+    for _ in 0usize..import_syms.len() {
+        flags.push(false);
+    }
+    return flags while import_syms.is_empty();
+    let abi_c? = fc.strings.lookup("c") else { return flags; }
+
+    var any_candidate = false;
+    for i in 0usize..import_syms.len() {
+        let s = fc.strings.get(import_syms[i].*).unwrap_or("");
+        continue while s.is_empty()
+            or str_has_prefix(s, "flurry_")
+            or str_has_prefix(s, "__flurry_")
+            or s.contains("__fl");
+        any_candidate = true;
+        break;
+    }
+    return flags while not any_candidate;
+
+    let total = fc.decls.first_local().as(usize) + fc.decls.len();
+    for raw in 0usize..total {
+        let d? = DeclId.new(raw.as(u32)) else { continue; }
+        let meta = fc.metadata(d)! {
+            _ => continue,
+        }
+        continue while meta.abi != abi_c or meta.is_static or meta.is_module;
+        for i in 0usize..import_syms.len() {
+            continue while flags.get(i).unwrap() or import_syms[i].* != meta.name;
+            if decl_is_bodyless_extern_c_fn(fc, d, abi_c) {
+                flags.set(i, true);
+            }
+        }
+    }
+    flags
+}
+
 fn finalize_user_product_pre_seal(
     fc: *Fcu,
     product: *CguProduct,
@@ -149,7 +214,9 @@ where
     -- Enforce `^attrs.codegen.naked`: naked functions must not materialize local spill frames.
     let ipra = product.header.ipra.*;
     if plan_is_naked and ipra.actual_frame_bytes > 16u32 {
-        return error DriverErr.CompilationFailed;
+        let decl = product.header.key.*.physical.decl;
+        return error codegen
+            .failure(fc, decl, "naked function", "local spill frame exceeded 16-byte naked limit");
     }
 
     -- Apply explicit `^attrs.pipeline.align_section` to SectionToc + ExportedSymbol + Safe ICF hash.
@@ -188,6 +255,7 @@ where
         }
     }
 
+    let extern_flags = collect_extern_c_import_flags(fc, import_syms);
     for i in 0usize..import_syms.len() {
         product
             .header
@@ -196,7 +264,7 @@ where
                 ImportedRef {
                     symbol: import_syms[i].*,
                     expected_interface: null,
-                    is_extern_c: false,
+                    is_extern_c: extern_flags.get(i).unwrap(),
                     is_weak_extern: false,
                 },
             );
@@ -1085,11 +1153,92 @@ where
     }
 }
 
+fn pull_math_rt_cgus(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    pulled: *Vec<PulledRtSummary>,
+    rt_idx: *RtSymIndex,
+) -> !DriverErr void
+where
+    requires separated(fc, products),
+    requires separated(fc, pulled),
+    requires separated(fc, rt_idx),
+    requires separated(products, pulled),
+    requires separated(products, rt_idx),
+    requires separated(pulled, rt_idx),
+{
+    let f32_sin_sym = intern_rt_sym(fc, "flurry_f32_sin")!;
+    if rt_idx.needs(f32_sin_sym) {
+        let bytes = flurry_f32_sin_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            f32_sin_sym,
+            "flurry_f32_sin",
+            0x7FFF_FFE4u32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_f32_sin"),
+            bytes.as_slice(),
+        )!;
+    }
+    let f32_cos_sym = intern_rt_sym(fc, "flurry_f32_cos")!;
+    if rt_idx.needs(f32_cos_sym) {
+        let bytes = flurry_f32_cos_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            f32_cos_sym,
+            "flurry_f32_cos",
+            0x7FFF_FFE3u32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_f32_cos"),
+            bytes.as_slice(),
+        )!;
+    }
+    let f64_sin_sym = intern_rt_sym(fc, "flurry_f64_sin")!;
+    if rt_idx.needs(f64_sin_sym) {
+        let bytes = flurry_f64_sin_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            f64_sin_sym,
+            "flurry_f64_sin",
+            0x7FFF_FFE2u32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_f64_sin"),
+            bytes.as_slice(),
+        )!;
+    }
+    let f64_cos_sym = intern_rt_sym(fc, "flurry_f64_cos")!;
+    if rt_idx.needs(f64_cos_sym) {
+        let bytes = flurry_f64_cos_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            f64_cos_sym,
+            "flurry_f64_cos",
+            0x7FFF_FFE1u32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_f64_cos"),
+            bytes.as_slice(),
+        )!;
+    }
+}
+
 {-
     Demand-pull strictly the `flurry_rt` atomic CGUs required by the compiled user CGUs
     (plus `_start` when building an executable and OSDC switch primitives when capturing
     continuations are active). Uses canonical `flurry_rt` x86-64 stubs (`syscall0..6`,
-    `ctx_seed`, `osdc_drop_noop`, `runtime_abort`, and AVX2 vs baseline `mem_ops`).
+    `ctx_seed`, `osdc_drop_noop`, `runtime_abort`, AVX2 vs baseline `mem_ops`, and zero-libm
+    scalar trig helpers).
 -}
 fn pull_required_rt_cgus(
     fc: *Fcu,
@@ -1115,6 +1264,7 @@ where
     pull_osdc_and_core_rt_cgus(fc, products, pulled.ref, rt_idx.ref, uses_capturing_continuations)!;
     pull_syscall_rt_cgus(fc, products, pulled.ref, rt_idx.ref)!;
     pull_mem_ops_rt_cgus(fc, products, pulled.ref, rt_idx.ref, use_avx2)!;
+    pull_math_rt_cgus(fc, products, pulled.ref, rt_idx.ref)!;
     pulled
 }
 
@@ -1257,4 +1407,92 @@ fn certify_user_closure_bounds(
             e => return error codegen.failure(fc, m.decl.*, "CertifiedBound", e.description()),
         }
     }
+}
+
+test extern_c_import_flags_detect_local_and_mounted_bodyless_c_fns_only {
+    let path = std.fmt.format("/tmp/luna-driver-extern-c-{}.flimg", std.process.id());
+    var upstream = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let up_c = upstream.strings.intern("c").unwrap();
+    let up_isatty = upstream.strings.intern("isatty").unwrap();
+    let up_defined = upstream.strings.intern("mounted_defined_c").unwrap();
+    let up_fn = upstream.decls.add(.name = up_isatty, .exported = true);
+    let up_def_fn = upstream.decls.add(.name = up_defined, .exported = true);
+    let up_pool = upstream.ref.pool;
+    let up_sig_words = [luna_pool.TermId.ty_i32.raw_u32(), 0u32, up_c.raw_u32()];
+    let up_sig =
+        up_pool.intern_checked(luna_pool.RawTermTag.function, 0u32, up_sig_words.as_slice()).unwrap();
+    let up_sig_ty = luna_pool.TypeId.from_term(up_pool, up_sig).unwrap();
+    std.panic.assert(upstream.decls.set_signature(up_fn, up_sig_ty));
+    std.panic.assert(upstream.decls.set_call_attributes(up_fn, up_c, false));
+    std.panic.assert(upstream.decls.set_signature(up_def_fn, up_sig_ty));
+    std.panic.assert(upstream.decls.set_call_attributes(up_def_fn, up_c, false));
+    var up_body = luna_body_ir.BodyIrBuilder.new(up_def_fn);
+    let up_root =
+        up_body
+            .push_expr(
+                luna_body_ir.RawOp.unit,
+                0u64,
+                luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_void),
+            );
+    std.panic.assert(upstream.decls.set_body(up_def_fn, up_body.finish(up_root).unwrap()));
+    let merkle =
+        upstream
+            .export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str(), .include_all_bodies = true)
+            .unwrap();
+
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(path.as_str(), merkle).unwrap();
+
+    let pool = fc.ref.pool;
+    let abi_c = fc.strings.intern("c").unwrap();
+    let c_sig_words = [luna_pool.TermId.ty_i32.raw_u32(), 0u32, abi_c.raw_u32()];
+    let c_sig_term =
+        pool.intern_checked(luna_pool.RawTermTag.function, 0u32, c_sig_words.as_slice()).unwrap();
+    let fn_sig = luna_pool.TypeId.from_term(pool, c_sig_term).unwrap();
+    let plain_sig_words = [luna_pool.TermId.ty_i32.raw_u32(), 0u32];
+    let plain_sig_term =
+        pool.intern_checked(luna_pool.RawTermTag.function, 0u32, plain_sig_words.as_slice()).unwrap();
+    let plain_sig = luna_pool.TypeId.from_term(pool, plain_sig_term).unwrap();
+
+    -- 1. Local bodyless `^attrs.abi(.c) fn realpath` -> true.
+    let s_realpath = fc.strings.intern("realpath").unwrap();
+    let d_realpath = fc.decls.add(.name = s_realpath, .exported = true);
+    std.panic.assert(fc.decls.set_signature(d_realpath, fn_sig));
+    std.panic.assert(fc.decls.set_call_attributes(d_realpath, abi_c, false));
+
+    -- 2. Local defined `^attrs.abi(.c) fn defined_c` (has BodyIr) -> false.
+    let s_defined = fc.strings.intern("defined_c").unwrap();
+    let d_defined = fc.decls.add(.name = s_defined, .exported = true);
+    std.panic.assert(fc.decls.set_signature(d_defined, fn_sig));
+    std.panic.assert(fc.decls.set_call_attributes(d_defined, abi_c, false));
+    var b = luna_body_ir.BodyIrBuilder.new(d_defined);
+    let root =
+        b.push_expr(luna_body_ir.RawOp.unit, 0u64, luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_void));
+    std.panic.assert(fc.decls.set_body(d_defined, b.finish(root).unwrap()));
+
+    -- 3. Local `^attrs.abi(.c) struct CStruct` (non-function signature) -> false.
+    let s_cstruct = fc.strings.intern("CStruct").unwrap();
+    let d_cstruct = fc.decls.add(.name = s_cstruct, .exported = true);
+    let ty_type = luna_pool.TypeId.from_term(pool, luna_pool.TermId.ty_type).unwrap();
+    std.panic.assert(fc.decls.set_signature(d_cstruct, ty_type));
+    std.panic.assert(fc.decls.set_call_attributes(d_cstruct, abi_c, false));
+
+    -- 4. Ordinary Flurry fn (no abi(.c)) + runtime helper + mounted defined C fn -> false.
+    let s_helper = fc.strings.intern("plain_user_helper").unwrap();
+    let d_helper = fc.decls.add(.name = s_helper, .exported = true);
+    std.panic.assert(fc.decls.set_signature(d_helper, plain_sig));
+    let s_memcpy = fc.strings.intern("flurry_memcpy").unwrap();
+    let s_isatty = fc.strings.intern("isatty").unwrap();
+    let s_up_defined = fc.strings.intern("mounted_defined_c").unwrap();
+
+    let syms = [s_realpath, s_isatty, s_defined, s_up_defined, s_cstruct, s_helper, s_memcpy];
+    let flags = collect_extern_c_import_flags(fc.ref, syms.as_slice());
+    std.panic.assert_eq(flags.get(0usize).unwrap(), true);
+    std.panic.assert_eq(flags.get(1usize).unwrap(), true);
+    std.panic.assert_eq(flags.get(2usize).unwrap(), false);
+    std.panic.assert_eq(flags.get(3usize).unwrap(), false);
+    std.panic.assert_eq(flags.get(4usize).unwrap(), false);
+    std.panic.assert_eq(flags.get(5usize).unwrap(), false);
+    std.panic.assert_eq(flags.get(6usize).unwrap(), false);
+    std.fs.remove_file(path.as_str()).unwrap();
 }

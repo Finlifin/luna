@@ -258,11 +258,12 @@ impl:calls Lower {
 
     -- Copy only static positions. Do not keep a declaration guard while
     -- visiting operands, which may contain a recursive call.
-    fn static_positions(*self, decl: DeclId, positions: *Vec<u32>) -> !IirVerifyErr void {
+    fn static_positions(*self, decl: DeclId) -> !IirVerifyErr Vec<u32> {
         let loaded = self.fc.*.body_or_load(decl)! {
             _ => return error IirVerifyErr.MalformedTypeRef,
         }
-        let guard? = loaded else { return; }
+        let guard? = loaded else { return Vec<u32>.new(); }
+        var positions = Vec<u32>.new();
         let locals = guard.view().locals_slice();
         var at = 0u32;
         for i in 0usize..locals.len() {
@@ -273,6 +274,7 @@ impl:calls Lower {
             }
             at += 1u32;
         }
+        positions
     }
 
     fn runtime_inputs(
@@ -345,9 +347,10 @@ impl:calls Lower {
             }
         }
 
-        var omit = Vec<u32>.new();
-        if reference is .constant(.function(decl)) or .call(.function { decl, ... }) do {
-            self.static_positions(decl, omit.ref)!;
+        let omit = if reference is .constant(.function(decl)) or .call(.function { decl, ... }) do {
+            self.static_positions(decl)!
+        } else {
+            Vec<u32>.new()
         }
         return error IirVerifyErr.MalformedTypeRef while omit.len() > n.as(usize);
         p.word(n - omit.len().as(u32));
@@ -364,11 +367,13 @@ impl:calls Lower {
         }
 
         self.fields(p.ref, bindings)!;
-        if reference is .call(.function { decl: _, arguments }) do {
+        let post_body = self.body.*;
+        let post_ref = BodyExprView<.body = post_body> { id: callee }
+        if post_ref is .call(.function { decl: _, arguments }) do {
             p.word(arguments.len().as(u32));
 
             for i in 0usize..arguments.len() {
-                let arg = arguments.get(body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                let arg = arguments.get(self.body.*.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
                 p.ty(self.specialize(arg)!);
             }
         } else {
@@ -570,8 +575,7 @@ impl:calls Lower {
                         delivered.ref,
                     )!;
 
-            var omit = Vec<u32>.new();
-            self.static_positions(target_decl, omit.ref)!;
+            let omit = self.static_positions(target_decl)!;
             return error IirVerifyErr.MalformedTypeRef while omit.len() > count.as(usize);
             p.word(target_decl.raw_u32());
             p.word(count - omit.len().as(u32));
@@ -644,8 +648,7 @@ impl:calls Lower {
         let runtime =
             self.runtime_arguments(f, call.environments, call.runtime, carried.as_slice(), delivered.ref)!;
 
-        var omit = Vec<u32>.new();
-        self.static_positions(member, omit.ref)!;
+        let omit = self.static_positions(member)!;
         return error IirVerifyErr.MalformedTypeRef while omit.len() > count.as(usize);
         p.word(member.raw_u32());
         p.word(count - omit.len().as(u32));

@@ -52,9 +52,11 @@ impl Storage<Tag, T, A, alloc> where Tag, T, A :- Allocator, quote alloc: lift *
     {
         let capacity = self.slots.len();
         return null while capacity == 0usize;
-        while self.slots.get_ref(probe.slot.*).unwrap().* is id? do {
+        while self.slots.get_ref(probe.slot.*) is slot? do {
+            let id? = slot.* else { break; }
             probe.slot.* = advance(probe.slot.*, capacity);
-            return id while self.rows.get_ref(id).unwrap().hash.* == probe.hash.*;
+            let row? = self.rows.get_ref(id) else { return null; }
+            return id while row.hash.* == probe.hash.*;
         }
         null
     }

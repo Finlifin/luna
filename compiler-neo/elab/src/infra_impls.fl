@@ -932,6 +932,44 @@ fn valid_mount(b: *Binder, subject: TermId, trait_id: DeclId, args: Slice<TermId
     false
 }
 
+fn has_structural_marker_guard(hir: *luna_hir.FileHir, owner_node: HirNodeId) -> bool {
+    let root? = hir.node(owner_node) else { return false; }
+    for i in 0usize..root.children.len_usize() {
+        let child? = hir.child(owner_node, i) else { continue; }
+        let node? = hir.node(child) else { continue; }
+        if (node.element matches .clause(.derivation_guard)) and node.flags == 1u16 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_structural_marker_in_overlay(
+    overlay: *luna_resolution.ImplOverlay,
+    trait_id: DeclId,
+) -> bool where quote fc: *Fcu {
+    let send_id = overlay.lookup(.resource(.send));
+    let sync_id = overlay.lookup(.resource(.sync));
+    if send_id.is_some() or sync_id.is_some() {
+        return send_id == trait_id or sync_id == trait_id;
+    }
+    let src? = fc.decls.source(trait_id) else { return false; }
+    return false while src.owner.item_tag != .trait_def
+        or not src.owner.modifiers.is_unsafe
+        or src.owner.lexical_parent.is_some();
+    let name? = fc.strings.get(src.owner.name) else { return false; }
+    return false while name != "Send" and name != "Sync";
+    let meta = fc.metadata(trait_id)! {
+        _ => return false,
+    }
+    meta.associated.is_empty()
+}
+
+fn is_structural_marker_trait(input: UnitInput, trait_id: DeclId) -> bool where quote fc: *Fcu {
+    var overlay = ingest.protocol_overlay<fc>(input);
+    is_structural_marker_in_overlay<fc>(overlay.ref, trait_id)
+}
+
 fn entry_for(
     b: *Binder,
     builder: *ImplIndexBuilder,
@@ -964,8 +1002,14 @@ fn entry_for(
     }
 
     if not inherent and not negative and not row.modifiers.is_unsafe {
-        if b.fc.*.decls.source(trait_id) is iface? do {
-            return error ElabErr.InvalidDeclaration while iface.owner.modifiers.is_unsafe;
+        let fc = b.fc.*;
+        if fc.decls.source(trait_id) is iface? do {
+            if iface.owner.modifiers.is_unsafe {
+                let structural =
+                    has_structural_marker_guard(hir, row.node)
+                        and is_structural_marker_trait<fc>(b.input.*, trait_id);
+                return error ElabErr.InvalidDeclaration while not structural;
+            }
         }
     }
 

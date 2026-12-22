@@ -5,13 +5,14 @@
     `pwrite`) / Path 2 (zero-roundtrip parallel) / Path 3 (bounded streaming) ELF64
     hydration.
 -}
-use luna_base.{Digest256, SymId, str_as_bytes}
+use luna_base.{Digest256, SymId, deliver_domain_alloc, str_as_bytes}
 use luna_fcu.Fcu;
 use luna_hydrate.{
     DirtyCguPatch,
     HOTPATCH_MAX_DIRTY_PCT,
     HotpatchCguEntry,
     HotpatchState,
+    HydrateErr,
     LinkConfig,
     SlackBlock,
     StreamingLinkConfig,
@@ -19,6 +20,8 @@ use luna_hydrate.{
     compute_global_link_plan,
     deserialize_hotpatch_state,
     encode_flprod,
+    find_unresolved_symbols_in_headers,
+    find_unresolved_symbols_in_products,
     link_path_parallel_products,
     link_path_streaming_to_file,
     patch_elf_file_in_place,
@@ -44,11 +47,37 @@ use luna_pipeline.{
 }
 use native_attrs.intern_str;
 use requests.{BackendKind, DriverErr, HydrateMode, SessionOptions}
+use std.mem.DefaultAllocator;
 use std.path.Path;
 use std.prelude.*;
 
 pure fn is_text_section_kind(kind: SectionKind) -> bool =
     kind matches .text_hot or .text_normal or .text_cold;
+
+fn fail_hydrate(fc: *Fcu, stage: str, detail: str) -> DriverErr {
+    let decl = luna_base.DeclId.new(0u32).unwrap();
+    let _ = codegen.failure(fc, decl, stage, detail);
+    DriverErr.LinkFailed
+}
+
+fn format_unresolved_hydrate_detail(fc: *Fcu, prefix: str, missing: Slice<SymId>) -> String {
+    var msg = std.fmt.format("{}: UnresolvedSymbol", prefix);
+    return msg while missing.is_empty();
+    msg.push_str(" (missing: ");
+    let cap = missing.len().min(8usize);
+    for i in 0usize..cap {
+        if i > 0usize {
+            msg.push_str(", ");
+        }
+        let s = fc.strings.get(missing[i].*).unwrap_or("<unknown>");
+        msg.push_str(s);
+    }
+    if missing.len() > cap {
+        std.fmt.format_into(msg.ref, ", +{} more", missing.len() - cap);
+    }
+    msg.push_str(")");
+    msg
+}
 
 fn build_hydration_graph(
     fc: *Fcu,
@@ -70,13 +99,22 @@ fn build_hydration_graph(
             .separate_debug = opts.separate_debug,
             .streaming_budget_bytes = opts.hydrate_mem_budget,
         )! {
-        _ => return error DriverErr.LinkFailed,
+        e => {
+            let dmsg = std.fmt.format("add_node failed: {}", e'tag_name);
+            return error fail_hydrate(fc, "hydration graph", dmsg.as_str());
+        },
     }
     graph.add_emit(node, EmitSubOutput.primary, lbl)! {
-        _ => return error DriverErr.LinkFailed,
+        e => {
+            let dmsg = std.fmt.format("add_emit failed: {}", e'tag_name);
+            return error fail_hydrate(fc, "hydration graph", dmsg.as_str());
+        },
     }
     graph.verify_dag()! {
-        _ => return error DriverErr.LinkFailed,
+        e => {
+            let dmsg = std.fmt.format("verify_dag failed: {}", e'tag_name);
+            return error fail_hydrate(fc, "hydration graph", dmsg.as_str());
+        },
     }
     graph
 }
@@ -122,8 +160,31 @@ where
         sorted_hdrs.push(products.get_ref(orig_i).unwrap().header);
     }
 
-    let plan = compute_global_link_plan(sorted_hdrs.as_slice(), fc.strings, link_cfg)! {
-        _ => return error DriverErr.LinkFailed,
+    let plan = deliver_domain_alloc<
+        DefaultAllocator.default>(
+        HydrateErr,
+        compute_global_link_plan(sorted_hdrs.as_slice(), fc.strings, link_cfg),
+    )! {
+        e => {
+            if e == HydrateErr.UnresolvedSymbol {
+                let missing = find_unresolved_symbols_in_headers(
+                    sorted_hdrs.as_slice(),
+                    fc.strings,
+                    link_cfg,
+                )! {
+                    _ => Vec<SymId>.new(),
+                }
+                let dmsg =
+                    format_unresolved_hydrate_detail(
+                        fc,
+                        "compute_global_link_plan failed",
+                        missing.as_slice(),
+                    );
+                return error fail_hydrate(fc, "hydrate hotpatch", dmsg.as_str());
+            }
+            let dmsg = std.fmt.format("compute_global_link_plan failed: {}", e'tag_name);
+            return error fail_hydrate(fc, "hydrate hotpatch", dmsg.as_str());
+        },
     }
 
     var entries = Vec<HotpatchCguEntry>.with_capacity(n);
@@ -291,7 +352,10 @@ where
     var encoded = Vec<Vec<u8>>.with_capacity(products.len());
     for i in 0usize..products.len() {
         let raw = encode_flprod(products.get_ref(i).unwrap(), fc.strings)! {
-            _ => return error DriverErr.LinkFailed,
+            e => {
+                let dmsg = std.fmt.format("encode_flprod failed: {}", e'tag_name);
+                return error fail_hydrate(fc, "hydrate streaming", dmsg.as_str());
+            },
         }
         encoded.push(raw);
     }
@@ -310,8 +374,35 @@ where
         max_chunk_bytes: budget_bytes.min(16_777_216usize),
         separate_debug: opts.separate_debug,
     }
-    let _stream_out = link_path_streaming_to_file(slices.as_slice(), fc.strings, output_path, scfg)! {
-        _ => return error DriverErr.LinkFailed,
+    let _stream_out = deliver_domain_alloc<
+        DefaultAllocator.default>(
+        HydrateErr,
+        link_path_streaming_to_file(slices.as_slice(), fc.strings, output_path, scfg),
+    )! {
+        e => {
+            if e == HydrateErr.UnresolvedSymbol {
+                var prod_ptrs = Vec<*CguProduct>.with_capacity(products.len());
+                for i in 0usize..products.len() {
+                    prod_ptrs.push(products.get_ref(i).unwrap());
+                }
+                let missing = find_unresolved_symbols_in_products(
+                    prod_ptrs.as_slice(),
+                    fc.strings,
+                    link_cfg,
+                )! {
+                    _ => Vec<SymId>.new(),
+                }
+                let dmsg =
+                    format_unresolved_hydrate_detail(
+                        fc,
+                        "link_path_streaming_to_file failed",
+                        missing.as_slice(),
+                    );
+                return error fail_hydrate(fc, "hydrate streaming link", dmsg.as_str());
+            }
+            let dmsg = std.fmt.format("link_path_streaming_to_file failed: {}", e'tag_name);
+            return error fail_hydrate(fc, "hydrate streaming link", dmsg.as_str());
+        },
     }
 }
 
@@ -346,7 +437,10 @@ where
         keys.push(products.get_ref(i).unwrap().header.key.*);
     }
     let order = sort_indices_by_cgu_key(keys.as_slice())! {
-        _ => return error DriverErr.LinkFailed,
+        e => {
+            let dmsg = std.fmt.format("sort_indices_by_cgu_key failed: {}", e'tag_name);
+            return error fail_hydrate(fc, "hydrate sort", dmsg.as_str());
+        },
     }
     if eff_mode == .hotpatch {
         return while try_warm_hotpatch_elf(output_path, products, order.as_slice());
@@ -357,15 +451,42 @@ where
     for i in 0usize..products.len() {
         prod_ptrs.push(products.get_ref(i).unwrap());
     }
-    let out = link_path_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg)! {
-        _ => return error DriverErr.LinkFailed,
+    let out = deliver_domain_alloc<
+        DefaultAllocator.default>(
+        HydrateErr,
+        link_path_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg),
+    )! {
+        e => {
+            if e == HydrateErr.UnresolvedSymbol {
+                let missing = find_unresolved_symbols_in_products(
+                    prod_ptrs.as_slice(),
+                    fc.strings,
+                    link_cfg,
+                )! {
+                    _ => Vec<SymId>.new(),
+                }
+                let dmsg =
+                    format_unresolved_hydrate_detail(
+                        fc,
+                        "link_path_parallel_products failed",
+                        missing.as_slice(),
+                    );
+                return error fail_hydrate(fc, "hydrate link", dmsg.as_str());
+            }
+            let dmsg = std.fmt.format("link_path_parallel_products failed: {}", e'tag_name);
+            return error fail_hydrate(fc, "hydrate link", dmsg.as_str());
+        },
     }
     publish_file_atomic(output_path, out.bytes.as_slice(), true)!;
 
     if eff_mode == .hotpatch {
         let hp_state = build_rebased_hotpatch_state(fc, products, order.as_slice(), link_cfg)!;
-        let hp_blob = serialize_hotpatch_state(hp_state.ref)! {
-            _ => return error DriverErr.LinkFailed,
+        let hp_blob = deliver_domain_alloc<
+            DefaultAllocator.default>(HydrateErr, serialize_hotpatch_state(hp_state.ref))! {
+            e => {
+                let dmsg = std.fmt.format("serialize_hotpatch_state failed: {}", e'tag_name);
+                return error fail_hydrate(fc, "hydrate hotpatch", dmsg.as_str());
+            },
         }
         let hp_path = std.fmt.format("{}.flpatch", output_path);
         publish_file_atomic(hp_path.as_str(), hp_blob.as_slice(), false)!;
@@ -386,7 +507,10 @@ fn emit_all_flprod_artifacts(
     for i in 0usize..products.len() {
         let p = products[i];
         let encoded = encode_flprod(p, fc.strings)! {
-            _ => return error DriverErr.LinkFailed,
+            e => {
+                let dmsg = std.fmt.format("encode_flprod failed: {}", e'tag_name);
+                return error fail_hydrate(fc, "hydrate flprod", dmsg.as_str());
+            },
         }
         let target_path = if i == 0usize {
             String.from_str(primary_out_path)

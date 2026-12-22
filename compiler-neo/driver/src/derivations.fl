@@ -199,7 +199,61 @@ fn heads(file: *FileHir, owner: HirOwnerRecord) -> Vec<HirNodeId> {
     result
 }
 
-fn expand(fc: *Fcu, files: Slice<FileHir>, diags: *Vec<CompilerDiag>) -> !DriverErr Vec<FileHir> {
+fn is_structural_marker(
+    fc: *Fcu,
+    files: Slice<FileHir>,
+    structural_markers: Slice<DeclId>,
+    file: *FileHir,
+    head: HirNodeId,
+) -> bool {
+    -- Structural `Send`/`Sync` markers are non-generic marker traits; reject
+    -- trait applications (`.nf_call`) and unresolved heads.
+    return false while tag(file, head) != .resolved_def;
+    let key? = target(file, head) else { return false; }
+
+    -- When the driver supplies canonical `std.sync.marker.{Send, Sync}` IDs,
+    -- require an exact declaration match so user-defined `unsafe trait Send {}`
+    -- can never spoof the builtin structural marker protocol.
+    if not structural_markers.is_empty() {
+        for i in 0usize..structural_markers.len() {
+            return true while structural_markers[i].* == key;
+        }
+        return false;
+    }
+
+    -- Standalone single-file mode (no `std` loaded): recognize a top-level
+    -- empty `unsafe trait Send {}` or `unsafe trait Sync {}` (no items or
+    -- type parameters), matching `elab/src/ingest.fl`'s standalone protocol rule.
+    for i in 0usize..files.len() {
+        let source = files[i];
+        let owners = source.owners_slice();
+        for j in 0usize..owners.len() {
+            let owner = owners[j].*;
+            continue while owner.decl_id != key;
+            return false while owner.item_tag != .trait_def
+                or owner.lexical_parent.is_some()
+                or not owner.modifiers.is_unsafe;
+            let name = fc.strings.get(owner.name).unwrap_or("");
+            return false while name != "Send" and name != "Sync";
+            let node? = source.node(owner.node) else { return false; }
+            for c in 0usize..node.children.len_usize() {
+                let child = source.child(owner.node, c).unwrap();
+                if source.element(child) is el? do {
+                    return false while el matches .item(_) or .clause(.clause_parameter);
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn expand(
+    fc: *Fcu,
+    files: Slice<FileHir>,
+    diags: *Vec<CompilerDiag>,
+    .structural_markers: Slice<DeclId> = Slice<DeclId>.empty(),
+) -> !DriverErr Vec<FileHir> {
     var strategies = Vec<Strategy>.new();
     var next = 0u32;
     for i in 0usize..files.len() {
@@ -247,29 +301,54 @@ fn expand(fc: *Fcu, files: Slice<FileHir>, diags: *Vec<CompilerDiag>) -> !Driver
                 } else {
                     expr
                 }
+                let explicit = expr != head;
 
-                let selected? = select(files, strategies.as_slice(), file, expr, head) else {
-                    problem(diags, file, expr, "expected one visible derivation strategy for this trait");
+                if select(files, strategies.as_slice(), file, expr, head) is selected? do {
+                    var strategy_call: ?HirNodeId = null;
+                    if explicit {
+                        if file.child(expr, 1usize) is arg? do {
+                            if tag(file, arg) == .call {
+                                strategy_call = arg;
+                            }
+                        }
+                    }
+
+                    let request = Derivation {
+                        application: owner,
+                        trait_head: head,
+                        subject: subject,
+                        ordinal: k.as(u32),
+                        strategy: selected.owner,
+                        strategy_call: strategy_call,
+                    }
+
+                    let generated = request.instantiate(file, files[selected.file], next)! {
+                        _ => {
+                            problem(diags, file, expr, "invalid derivation strategy template");
+                            continue;
+                        },
+                    }
+
+                    next += generated.owner_count().as(u32);
+                    additions.push(generated);
                     continue;
                 }
 
-                let request = Derivation {
-                    application: owner,
-                    trait_head: head,
-                    subject: subject,
-                    ordinal: k.as(u32),
-                    strategy: selected.owner,
+                if not explicit and is_structural_marker(fc, files, structural_markers, file, head) {
+                    let generated = Derivation
+                        .instantiate_structural_marker(owner, head, subject, k.as(u32), file, next)! {
+                        _ => {
+                            problem(diags, file, expr, "invalid derivation strategy template");
+                            continue;
+                        },
+                    }
+
+                    next += generated.owner_count().as(u32);
+                    additions.push(generated);
+                    continue;
                 }
 
-                let generated = request.instantiate(file, files[selected.file], next)! {
-                    _ => {
-                        problem(diags, file, expr, "invalid derivation strategy template");
-                        continue;
-                    },
-                }
-
-                next += generated.owner_count().as(u32);
-                additions.push(generated);
+                problem(diags, file, expr, "expected one visible derivation strategy for this trait");
             }
         }
     }
@@ -336,4 +415,270 @@ test symbol_and_type_parameterized_trait_head_derivation_selection {
         std.panic.assert(not bad.diagnostics.is_empty());
         std.panic.assert_eq(bad.diagnostics[0usize].code.number.*, 2902u16);
     }
+}
+
+test parameterized_derive_strategies_bind_explicit_named_positional_and_default_args {
+    let path = std.fmt.format("/tmp/luna-derive-params-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    var drv = engine.DriverEngine.new(requests.SessionOptions.default_options());
+
+    let valid_explicit =
+        "trait Format where fmt: Symbol { fn score(*self) -> usize; } "
+        "derive fn cfg(base: usize = 10usize, .strict: bool = false, .step: usize = base + 2usize) for Format<.json> { "
+        "    fn score(*self) -> usize { "
+        "        inline if strict { step * 2usize } else { step } "
+        "    } "
+        "} "
+        "trait Tag { fn has_wrap(*self) -> u32; } "
+        "derive fn wrap_cfg(.wrap_key: ?str = null) for Tag { "
+        "    fn has_wrap(*self) -> u32 { if wrap_key is _? do { 1u32 } else { 0u32 } } "
+        "} "
+        "struct A {} struct B {} struct C {} struct D {} "
+        "derive Format<.json>.use(cfg(.strict = true)) for A; "
+        "derive Format<.json>.use(cfg()) for B; "
+        "derive Format<.json>.use(cfg(20usize)) for C; "
+        "derive Format<.json>.use(cfg) for D; "
+        "derive Tag.use(wrap_cfg(.wrap_key = \"config\")) for A; "
+        "derive Tag.use(wrap_cfg()) for B; "
+        "fn run(a: *A, b: *B, c: *C, d: *D) -> usize { "
+        "    a.as(Format<.json>).score() + b.as(Format<.json>).score() "
+        "    + c.as(Format<.json>).score() + d.as(Format<.json>).score() "
+        "    + a.as(Tag).has_wrap().as(usize) + b.as(Tag).has_wrap().as(usize) "
+        "}";
+    drv.set_overlay(req.path, valid_explicit).unwrap();
+    std.panic.assert_eq(drv.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    let valid_default_param =
+        "trait Metric { fn weight(*self) -> usize; } "
+        "const choose = { __flurry_derivation_default: true } "
+        "^choose derive fn def_metric(.step: usize = 3usize) for Metric { "
+        "    fn weight(*self) -> usize { step } "
+        "} "
+        "struct Sample {} "
+        "derive Metric for Sample; "
+        "fn run(s: *Sample) -> usize { s.as(Metric).weight() }";
+    drv.set_overlay(req.path, valid_default_param).unwrap();
+    std.panic.assert_eq(drv.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    let invalid_cases =
+        [
+            "trait Format { fn v(*self) -> usize; } "
+            "derive fn cfg(.step: usize = 2usize) for Format { fn v(*self) -> usize { step } } "
+            "struct S {} derive Format.use(cfg(.bogus = 1usize)) for S;",
+            "trait Format { fn v(*self) -> usize; } "
+            "derive fn cfg(.step: usize = 2usize) for Format { fn v(*self) -> usize { step } } "
+            "struct S {} derive Format.use(cfg(.step = 1usize, .step = 2usize)) for S;",
+            "trait Format { fn v(*self) -> usize; } "
+            "derive fn req(step: usize) for Format { fn v(*self) -> usize { step } } "
+            "struct S {} derive Format.use(req()) for S;",
+            "trait Format { fn v(*self) -> usize; } "
+            "derive fn req(step: usize) for Format { fn v(*self) -> usize { step } } "
+            "struct S {} derive Format.use(req) for S;",
+            "trait Format { fn v(*self) -> usize; } "
+            "derive fn cfg(base: usize = 1usize, .strict: bool = false) for Format { fn v(*self) -> usize { base } } "
+            "struct S {} derive Format.use(cfg(1usize, true)) for S;",
+            "trait Format { fn v(*self) -> usize; } "
+            "derive fn cfg(base: usize = 1usize, .strict: bool = false) for Format { fn v(*self) -> usize { base } } "
+            "struct S {} derive Format.use(cfg(.strict = true, 1usize)) for S;",
+        ];
+    for i in 0usize..invalid_cases.len() {
+        drv.set_overlay(req.path, invalid_cases[i].*).unwrap();
+        let bad = drv.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(bad.exit_code, 1i32);
+        std.panic.assert(not bad.diagnostics.is_empty());
+        std.panic.assert_eq(bad.diagnostics[0usize].code.number.*, 2902u16);
+    }
+}
+
+test structural_marker_derivation_expands_send_sync_and_rejects_spoofed_or_explicit {
+    var fs = vfs_kit.Vfs.new();
+    let path = "/tmp/luna-derive-markers.fl";
+    let src =
+        "unsafe trait Send {} "
+        "unsafe trait Sync {} "
+        "unsafe trait Fake {} "
+        "struct Header { len: usize } "
+        "derive Send, Sync for Header;";
+    fs.set_text(path, src).unwrap();
+
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    var sources = source_map.SourceMap.new();
+    var diags = Vec<CompilerDiag>.new();
+    let opts = requests.SessionOptions.default_options();
+    var proj =
+        project
+            .read_project(
+                requests.SemanticRequest { path: path },
+                opts,
+                sources.ref,
+                fc.ref.strings,
+                .vfs = fs.ref,
+            )
+            .unwrap();
+    var scope = project.resolve_inputs(proj.ref, sources.ref, fc.ref.strings, diags.ref).unwrap();
+    var files = project.lower_inputs(proj.ref, scope.ref, sources.ref, fc.ref.strings, diags.ref).unwrap();
+
+    var send_decl: ?DeclId = null;
+    var sync_decl: ?DeclId = null;
+    var fake_decl: ?DeclId = null;
+    let owners = files[0usize].owners_slice();
+    for i in 0usize..owners.len() {
+        let o = owners[i].*;
+        continue while o.item_tag != .trait_def;
+        let name = fc.ref.strings.get(o.name).unwrap_or("");
+        if name == "Send" {
+            send_decl = o.decl_id;
+        } else if name == "Sync" {
+            sync_decl = o.decl_id;
+        } else if name == "Fake" {
+            fake_decl = o.decl_id;
+        }
+    }
+
+    -- 1. Canonical marker list expands `Send` and `Sync` into safe `impl_trait_def`s with `flags == 1u16` guards.
+    let markers = [send_decl.unwrap(), sync_decl.unwrap()];
+    var problems = Vec<CompilerDiag>.new();
+    var generated =
+        expand(fc.ref, files.as_slice(), problems.ref, .structural_markers = markers.as_slice()).unwrap();
+    std.panic.assert(problems.is_empty());
+    std.panic.assert_eq(generated.len(), 2usize);
+    for i in 0usize..generated.len() {
+        let g = generated[i];
+        std.panic.assert_eq(g.owner_count(), 1usize);
+        let inst = g.owners_slice()[0usize].*;
+        std.panic.assert_eq(inst.item_tag, luna_hir.HirItemTag.impl_trait_def);
+        std.panic.assert(not inst.modifiers.is_unsafe);
+        let root_node = g.node(inst.node).unwrap();
+        var flagged = 0usize;
+        for c in 0usize..root_node.children.len_usize() {
+            let ch = g.child(inst.node, c).unwrap();
+            let cn = g.node(ch).unwrap();
+            if cn.element matches .clause(.derivation_guard) {
+                std.panic.assert_eq(cn.flags, 1u16);
+                std.panic.assert(cn.children.is_empty());
+                flagged += 1usize;
+            }
+        }
+        std.panic.assert_eq(flagged, 1usize);
+    }
+
+    -- 2. When canonical markers are supplied, non-listed `unsafe trait Send {}` is rejected (no spoofing).
+    let only_fake = [fake_decl.unwrap()];
+    var spoof_problems = Vec<CompilerDiag>.new();
+    let spoof_gen =
+        expand(fc.ref, files.as_slice(), spoof_problems.ref, .structural_markers = only_fake.as_slice())
+            .unwrap();
+    std.panic.assert(spoof_gen.is_empty());
+    std.panic.assert_eq(spoof_problems.len(), 2usize);
+    std.panic.assert_eq(spoof_problems[0usize].code.number.*, 2902u16);
+
+    -- 3. Standalone mode (empty canonical markers) expands empty `unsafe trait Send`/`Sync`.
+    var standalone_problems = Vec<CompilerDiag>.new();
+    let standalone_gen = expand(fc.ref, files.as_slice(), standalone_problems.ref).unwrap();
+    std.panic.assert(standalone_problems.is_empty());
+    std.panic.assert_eq(standalone_gen.len(), 2usize);
+
+    -- 4. Explicit `.use(...)` and non-Send/Sync unsafe traits never fall back to structural markers.
+    let explicit_src =
+        "unsafe trait Send {} unsafe trait Fake {} "
+        "derive fn bogus for Fake {} "
+        "struct Header {} "
+        "derive Send.use(bogus) for Header; "
+        "derive Fake for Header;";
+    fs.set_text(path, explicit_src).unwrap();
+    var fc2 = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    var sources2 = source_map.SourceMap.new();
+    var diags2 = Vec<CompilerDiag>.new();
+    var proj2 =
+        project
+            .read_project(
+                requests.SemanticRequest { path: path },
+                opts,
+                sources2.ref,
+                fc2.ref.strings,
+                .vfs = fs.ref,
+            )
+            .unwrap();
+    var scope2 = project.resolve_inputs(proj2.ref, sources2.ref, fc2.ref.strings, diags2.ref).unwrap();
+    var files2 =
+        project.lower_inputs(proj2.ref, scope2.ref, sources2.ref, fc2.ref.strings, diags2.ref).unwrap();
+    var bad_problems = Vec<CompilerDiag>.new();
+    let bad_gen = expand(fc2.ref, files2.as_slice(), bad_problems.ref).unwrap();
+    std.panic.assert(bad_gen.is_empty());
+    std.panic.assert_eq(bad_problems.len(), 2usize);
+    std.panic.assert_eq(bad_problems[0usize].code.number.*, 2902u16);
+    std.panic.assert_eq(bad_problems[1usize].code.number.*, 2902u16);
+
+    -- 5. Standalone mode rejects non-empty `unsafe trait Send { fn f(self); }`.
+    let non_empty_src = "unsafe trait Send { fn f(self); } struct Bad {} derive Send for Bad;";
+    fs.set_text(path, non_empty_src).unwrap();
+    var fc3 = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    var sources3 = source_map.SourceMap.new();
+    var diags3 = Vec<CompilerDiag>.new();
+    var proj3 =
+        project
+            .read_project(
+                requests.SemanticRequest { path: path },
+                opts,
+                sources3.ref,
+                fc3.ref.strings,
+                .vfs = fs.ref,
+            )
+            .unwrap();
+    var scope3 = project.resolve_inputs(proj3.ref, sources3.ref, fc3.ref.strings, diags3.ref).unwrap();
+    var files3 =
+        project.lower_inputs(proj3.ref, scope3.ref, sources3.ref, fc3.ref.strings, diags3.ref).unwrap();
+    var ne_problems = Vec<CompilerDiag>.new();
+    let ne_gen = expand(fc3.ref, files3.as_slice(), ne_problems.ref).unwrap();
+    std.panic.assert(ne_gen.is_empty());
+    std.panic.assert_eq(ne_problems.len(), 1usize);
+    std.panic.assert_eq(ne_problems[0usize].code.number.*, 2902u16);
+}
+
+test attributed_struct_fields_and_enum_variants_check_and_derive_cleanly {
+    let path = std.fmt.format("/tmp/luna-member-attrs-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    var drv = engine.DriverEngine.new(requests.SessionOptions.default_options());
+
+    let src =
+        "mod ser_attrs { "
+        "    pub pure comptime fn rename(wire: str) -> Object { { wire: wire } } "
+        "    pub const skip = { skip: true } "
+        "    pub const skip_if_null = { skip_if_null: true } "
+        "} "
+        "trait Codec where fmt: Symbol { fn tag(*self) -> usize; } "
+        "derive fn codec_cfg(.indent: usize = 2usize) for Codec<.yaml> { "
+        "    fn tag(*self) -> usize { indent } "
+        "} "
+        "struct ServiceConfig where T { "
+        "    ^ser_attrs.rename(\"service_name\") "
+        "    name: T, "
+        "    ^ser_attrs.skip "
+        "    secret: u32 = 9u32, "
+        "    ^ser_attrs.skip_if_null "
+        "    note: ?u64, "
+        "} "
+        "derive Codec<.yaml>.use(codec_cfg(.indent = 4usize)) for ServiceConfig<T> where T; "
+        "enum Command { "
+        "    ^ser_attrs.rename(\"ping_cmd\") "
+        "    ping, "
+        "    ^ser_attrs.rename(\"set_cmd\") "
+        "    set_id(u64), "
+        "    ^ser_attrs.rename(\"rename_cmd\") "
+        "    rename { ^ser_attrs.rename(\"target_key\") target: u32, force: bool }, "
+        "} "
+        "derive Codec<.yaml>.use(codec_cfg()) for Command; "
+        "union RawBits { ^ser_attrs.skip as_u64: u64, as_u32: u32 } "
+        "fn helper(^ser_attrs.skip .step: usize = 3usize) -> usize { step } "
+        "fn run(c: *ServiceConfig<u32>, cmd: *Command, cmd2: Command) -> usize { "
+        "    let def = ServiceConfig<u32> { name: 1u32, note: null }; "
+        "    let v: usize = cmd2 match { "
+        "        .ping => 1usize, "
+        "        .set_id(x) => x.as(usize), "
+        "        .rename { target, force } => if force { target.as(usize) } else { 0usize }, "
+        "    }; "
+        "    c.as(Codec<.yaml>).tag() + cmd.as(Codec<.yaml>).tag() + helper() + def.secret.as(usize) + v "
+        "}";
+    drv.set_overlay(req.path, src).unwrap();
+    std.panic.assert_eq(drv.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
 }

@@ -459,6 +459,72 @@ pub pure fn flurry_bf16_add(a: u16, b: u16) -> u16 =
 pub pure fn flurry_bf16_mul(a: u16, b: u16) -> u16 =
     flurry_f32_to_bf16(flurry_bf16_to_f32(a) * flurry_bf16_to_f32(b));
 
+-- ── Zero-libm Pure-Flurry Scalar Trigonometry (`sin`/`cos` for `f64` & `f32`) ─
+-- Cody-Waite range reduction modulo `pi/2` + odd/even minimax polynomials on `[-pi/4, pi/4]`.
+pure fn flurry_sin_cos_kernel_f64(x: f64, is_cos: bool) -> f64 {
+    let bits = x'bitvec.as(u64);
+    let abs_bits = builtin.math.bit_and(bits, 0x7FFF_FFFF_FFFF_FFFFu64);
+    if abs_bits >= 0x7FF0_0000_0000_0000u64 {
+        return 0x7FF8_0000_0000_0000u64'bitvec.as(f64); -- NaN for NaN or +/-Inf
+    }
+    if abs_bits == 0u64 {
+        return if is_cos { 1.0f64 } else { x }
+    }
+    let inv_pio2 = 0.63661977236758134308f64; -- 2 / pi
+    let pio2_hi = 1.57079632673412561417f64;  -- 33-bit exact high part of pi/2
+    let pio2_lo = 6.07710050650619224932e-11f64;
+    let scaled = x * inv_pio2;
+    let q_f = if scaled >= 0.0f64 { scaled + 0.5f64 } else { scaled - 0.5f64 }
+    let q_i = q_f.as(i64);
+    let q_d = q_i.as(f64);
+    let r = x - q_d * pio2_hi - q_d * pio2_lo;
+    let r2 = r * r;
+
+    -- Sin polynomial on [-pi/4, pi/4]: r * (1 - r^2/6 + r^4/120 - r^6/5040 + r^8/362880 - r^10/39916800)
+    let sin_r =
+        r
+            * (1.0f64
+                + r2
+                    * (-1.66666666666666324348e-1f64
+                        + r2
+                            * (8.33333333332248946124e-3f64
+                                + r2
+                                    * (-1.98412698298579493134e-4f64
+                                        + r2
+                                            * (2.75573137070700676789e-6f64
+                                                + r2 * -2.50507602534068634195e-8f64)))));
+
+    -- Cos polynomial on [-pi/4, pi/4]: 1 - r^2/2 + r^4/24 - r^6/720 + r^8/40320 - r^10/3628800
+    let cos_r =
+        1.0f64
+            + r2
+                * (-0.5f64
+                    + r2
+                        * (4.16666666666666019037e-2f64
+                            + r2
+                                * (-1.38888888888741095749e-3f64
+                                    + r2
+                                        * (2.48015872894767294178e-5f64
+                                            + r2 * -2.75573143513906633035e-7f64))));
+
+    let q_u = (q_i +% (if is_cos { 1i64 } else { 0i64 }))'bitvec.as(u64);
+    let quad = builtin.math.bit_and(q_u, 3u64);
+    when {
+        quad == 0u64 => sin_r,
+        quad == 1u64 => cos_r,
+        quad == 2u64 => -sin_r,
+        else => -cos_r,
+    }
+}
+
+pub pure fn flurry_f64_sin(x: f64) -> f64 = flurry_sin_cos_kernel_f64(x, false);
+
+pub pure fn flurry_f64_cos(x: f64) -> f64 = flurry_sin_cos_kernel_f64(x, true);
+
+pub pure fn flurry_f32_sin(x: f32) -> f32 = flurry_sin_cos_kernel_f64(x.as(f64), false).as(f32);
+
+pub pure fn flurry_f32_cos(x: f32) -> f32 = flurry_sin_cos_kernel_f64(x.as(f64), true).as(f32);
+
 -- ── Wide BitVec<N> (Multi-Word Little-Endian u64 Slice) Helpers ──────────────
 pub fn flurry_wide_popcnt(words: Slice<u64>) -> u64 {
     var total: u64 = 0u64;

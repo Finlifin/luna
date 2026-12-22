@@ -603,8 +603,11 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             -- Its ordinal is rigid. A concrete expansion must replace
             -- this region before either execution or code generation.
             let parent = self.checking_inline.*;
+            let parent_loop = self.checking_inline_loop.*;
             self.checking_inline.* = true;
+            self.checking_inline_loop.* = true;
             let abstract_step = self.tuple_step(n, parts, once.value, label, history, null, 0usize);
+            self.checking_inline_loop.* = parent_loop;
             self.checking_inline.* = parent;
             let (step, scope) = abstract_step!;
             history = scope.history;
@@ -758,8 +761,11 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn pending_range(*self, n: HirNode) -> !ElabErr ExprId {
         return error ElabErr.UnresolvedMandatoryObligation while self.unit.*.normalized_instance.*;
         let parent = self.checking_inline.*;
+        let parent_loop = self.checking_inline_loop.*;
         self.checking_inline.* = true;
+        self.checking_inline_loop.* = true;
         let checked = self.checked_iteration(n);
+        self.checking_inline_loop.* = parent_loop;
         self.checking_inline.* = parent;
         let deferred = checked!;
         self.emit(n, RawOp.inline_control, deferred.raw_u32().as(u64), self.value_type(deferred))

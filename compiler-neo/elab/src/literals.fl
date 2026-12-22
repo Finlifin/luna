@@ -617,7 +617,10 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let context = self.literal_context(want);
         if tag == .null_val {
             let t? = context else { return error ElabErr.TypeMismatch; }
-            return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.optional;
+            let is_opt =
+                fc.pool.tag_of(t.core) == RawTermTag.optional
+                    or (self.checking_inline.* and shape_guards.admits(self, t.core, 0u32));
+            return error ElabErr.TypeMismatch while not is_opt;
 
             return self.emit(n, RawOp.optional_absent, 0u64, t);
         }
