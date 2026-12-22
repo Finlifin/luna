@@ -43,6 +43,7 @@ fn evaluate(
     events: *Vec<host.Event>,
     input: UnitInput,
     site: ?Tuple<SymId, u32>,
+    sources: *Vec<BodyIr>,
 ) -> !ComptimeErr CodeWitness
 where
     quote fc: *Fcu,
@@ -53,7 +54,7 @@ where
     let limit = budget.max_synth_defs.*;
     eval_code(fc.pool, body, args, budget, .root = root, .implicit_site = site)# {
         comptime_host_observe(req, k) => {
-            let response = host.observe<fc, pt, unit, body>(req, input);
+            let response = host.observe<fc, pt, unit, body>(req, input, .sources = sources);
             resume response;
         },
         comptime_side_effect(op) => host.side_effect(unit, events, limit, op),
@@ -348,6 +349,16 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), t)
     }
 
+    fn private_source(*self, w: *CodeWitness) -> &self !ElabErr *BodyIr {
+        let index = w.source_slot.*.as(usize);
+        return error ElabErr.InvalidDeclaration while index == 0usize;
+        let src? = self.generator_sources.get_ref(index - 1usize) else {
+            return error ElabErr.InvalidDeclaration;
+        }
+        return error ElabErr.InvalidDeclaration while src.owner.* != w.owner.*;
+        src
+    }
+
     fn generator(
         *self,
         n: HirNode,
@@ -402,12 +413,16 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let unit = self.unit.*;
         let body = unit.body.body;
         var events = Vec<host.Event>.new();
-        let answer =
-            evaluate<
-                fc,
-                pt,
-                unit,
-                body>(entry, args.as_slice(), budget.ref, events.ref, self.input.*, implicit_site);
+        self.generator_sources.clear();
+        let answer = evaluate<fc, pt, unit, body>(
+            entry,
+            args.as_slice(),
+            budget.ref,
+            events.ref,
+            self.input.*,
+            implicit_site,
+            self.generator_sources,
+        );
         self.unit.*.budgets.steps.* = budget.max_steps;
         self.record_events(events.ref)!;
         answer! {
@@ -489,6 +504,10 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         self.unit.*.body.rollback(mark);
         let ports = self.declare_pattern_ports(n, t.core, site, origin)!;
+        if proof.source_slot != 0u32 {
+            let src = self.private_source(proof.ref)!;
+            return copy_pattern_into(self, self.unit.*.body, n.span, proof.ref, ports.as_slice(), src, null);
+        }
         if fc.mounted_image_count() > 0usize {
             let owned? = sigs.load_owned_body(fc, proof.owner) else {
                 return error ElabErr.InvalidDeclaration;
@@ -714,7 +733,10 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             ports.push(port);
         }
         if proof.is_pattern.* {
-            let copied_pat = if proof.owner.* == u.owner.* {
+            let copied_pat = if proof.source_slot.* != 0u32 {
+                let src = self.private_source(proof)!;
+                copy_pattern_into(self, buffer.ref, n.span, proof, ports.as_slice(), src, u.body.body)!
+            } else if proof.owner.* == u.owner.* {
                 copy_pattern_into(
                     self,
                     buffer.ref,
@@ -781,7 +803,7 @@ struct Materialized {
 }
 
 fn reads_owner(proof: *CodeWitness, owner: DeclId) -> bool {
-    return true while proof.owner.* == owner;
+    return true while proof.source_slot.* == 0u32 and proof.owner.* == owner;
     for i in 0usize..proof.nested.len() {
         return true while reads_owner(proof.nested.get_ref(i).unwrap(), owner);
     }
@@ -834,6 +856,10 @@ fn expand_fragment(
     return error ElabErr.InvalidType while w.is_pattern.*;
     if w.form.* != .fragment {
         return expand_composition(caller, dest, span, w, ports, active);
+    }
+    if w.source_slot.* != 0u32 {
+        let src = caller.private_source(w)!;
+        return copy_fragment(caller, dest, span, w, ports, src, .active = active);
     }
     if active is body? do {
         if w.owner.* == body.owner.* {
@@ -1996,6 +2022,15 @@ test spliced_match_retains_nested_error_switch_cardinality {
     std.panic.assert(plan.is_exhaustive and body.validate_plan(plan));
 }
 
+test local_code_fragment_uses_private_quoted_expression {
+    var code = 0u16;
+    let source = "comptime fn emit() -> <|-i32> { '(42i32) } fn run() -> i32 { ~<emit()> }";
+    let body = expr_tests.program(source, code.ref, .publish_comptime = false).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.lit_i64));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+}
+
 test local_code_fragment_feeds_pattern_generator_and_pattern_splice {
     var code = 0u16;
     let source =
@@ -2006,11 +2041,14 @@ test local_code_fragment_feeds_pattern_generator_and_pattern_splice {
         "const c: < flag: bool |- bool > = '(flag); "
         "const pattern = rejected_choice(c); "
         "v match { ~<pattern> => true, .some(true) => false, _ => false, } }";
-    let body = expr_tests.program(source, code.ref).unwrap();
-    std.panic.assert_eq(code, 0u16);
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
-    std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
-    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+    for i in 0usize..2usize {
+        let published = i == 0usize;
+        let body = expr_tests.program(source, code.ref, .publish_comptime = published).unwrap();
+        std.panic.assert_eq(code, 0u16);
+        std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+        std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
+        std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+    }
 }
 
 test type_layout_query_folds_phantom_quote_nominal_to_constant {

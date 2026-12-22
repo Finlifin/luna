@@ -43,6 +43,7 @@ struct Walk where A :- Allocator, quote a: lift *A {
     vm: ?*Vm,
     bc: *ComptimeBc,
     frame: Frame,
+    source_slot: u32 = 0u32,
     flow: u8 = 0u8,
     result_local: ?luna_body_ir.LocalIdx = null,
     result: ComptimeVal = ComptimeVal.UNINIT,
@@ -69,6 +70,7 @@ fn run(
     args: Slice<ComptimeVal>,
     .expression: ?ExprId = null,
     .instance: ?TermId = null,
+    .source_slot: u32 = 0u32,
 ) -> #[
     comptime_host_observe,
     comptime_side_effect,
@@ -129,6 +131,7 @@ fn run(
         vm: vm,
         bc: bc,
         frame: f,
+        source_slot: source_slot,
         loops: Vec<Loop>.new(),
         exits: Vec<Tuple<u32, u32>>.new(),
         returns: Vec<u32>.new(),

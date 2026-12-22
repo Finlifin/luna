@@ -117,6 +117,7 @@ fn program(
     .standard_runtime: bool = false,
     .load_bindings: bool = false,
     .eval_consts: bool = false,
+    .publish_comptime: bool = true,
     .resumed: ?*u64 = null,
     .nested_owner: bool = false,
 ) -> !ElabErr BodyIr {
@@ -192,7 +193,7 @@ fn program(
         let decl = input.decl(i).unwrap();
         let row = input.owner(decl).unwrap();
 
-        if row.modifiers.is_comptime and row.body.is_some() {
+        if publish_comptime and row.modifiers.is_comptime and row.body.is_some() {
             let published = freeze.elaborate_and_publish_body(pt.ref, input, decl)# {
                 emit_diag(d) => {
                     code.* = d.code.number;

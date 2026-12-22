@@ -40,7 +40,14 @@ pub enum CodeForm {
 
 derive Clone, Copy, Eq, Debug for CodeForm;
 
+-- Owner, local count, expression and pattern bounds, result type and
+-- invocation-local source slot. Each port or capture adds four words.
+const QUOTE_HEADER: usize = 6usize;
+
 pub struct CodeWitness {
+    -- Zero denotes the active body or a published declaration. Private
+    -- instances of one declaration may have distinct fragment roots.
+    pub source_slot: u32 = 0u32,
     pub form: CodeForm = .fragment,
     pub owner: DeclId,
     pub root: u32,
@@ -222,6 +229,7 @@ impl:quotes Walk<A, a> where A :- Allocator, quote a: lift *A {
         }
 
         tail.push(result);
+        tail.push(self.source_slot.*);
         for j in 0usize..count {
             let offset = at + j * 2usize;
             let name = self.extra(offset)!;
@@ -383,8 +391,8 @@ impl:code Vm {
         }
 
         let locals = self.arena.data.get(row.words + 1usize).unwrap().as(usize);
-        return error ComptimeErr.InvalidQuote while row.width < 5usize
-            or (row.width - 5usize) % 4usize != 0usize;
+        return error ComptimeErr.InvalidQuote while row.width < QUOTE_HEADER
+            or (row.width - QUOTE_HEADER) % 4usize != 0usize;
 
         -- The fourth payload index is the checked root's actual type.
         -- Retain it per value even when different fragments share Any.
@@ -396,14 +404,14 @@ impl:code Vm {
         let result = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidQuote)!;
         let _ = pool.extra_word(ty, 1usize).ok_or(ComptimeErr.InvalidQuote)!;
         let exposed = pool.code_port_count(ty);
-        return error ComptimeErr.InvalidQuote while exposed > (row.width - 5usize) / 4usize;
+        return error ComptimeErr.InvalidQuote while exposed > (row.width - QUOTE_HEADER) / 4usize;
 
         var ports = Vec<CodePort>.new();
         var snapshots = Vec<Snapshot>.new();
         var nested = Vec<CodeWitness>.new();
         var splice_slot: ?LocalIdx = null;
-        for j in 0usize..(row.width - 5usize) / 4usize {
-            let at = row.words + 5usize + j * 4usize;
+        for j in 0usize..(row.width - QUOTE_HEADER) / 4usize {
+            let at = row.words + QUOTE_HEADER + j * 4usize;
             let name? = SymId.new(self.arena.data.get(at).unwrap()) else {
                 return error ComptimeErr.InvalidQuote;
             }
@@ -440,6 +448,7 @@ impl:code Vm {
 
         CodeWitness {
             owner: owner,
+            source_slot: self.arena.data.get(row.words + 5usize).unwrap(),
             root: row.aux,
             is_pattern: row.kind == ArenaObjKind.PATTERN,
             ty: ty,
@@ -453,9 +462,9 @@ impl:code Vm {
     }
 
     fn syntax(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
-        return error ComptimeErr.InvalidQuote while tail.len() < 5usize
-            or (tail.len() - 5usize) % 4usize != 0usize;
-        let count = (tail.len() - 5usize) / 4usize;
+        return error ComptimeErr.InvalidQuote while tail.len() < QUOTE_HEADER
+            or (tail.len() - QUOTE_HEADER) % 4usize != 0usize;
+        let count = (tail.len() - QUOTE_HEADER) / 4usize;
         let pool = self.pool.*;
         let quoted = i.op == 153u8;
         var ty = i.ty;
@@ -470,7 +479,7 @@ impl:code Vm {
             owner = code.owner.raw_u32();
 
             for j in 0usize..count {
-                let at = 5usize + j * 4usize;
+                let at = QUOTE_HEADER + j * 4usize;
                 let sym? = SymId.new(tail[at].*) else { return error ComptimeErr.InvalidQuote; }
                 let expected? = code.find(sym) else { return error ComptimeErr.InvalidQuote; }
                 return error ComptimeErr.InvalidQuote while expected.ty.core.raw_u32()
@@ -498,7 +507,7 @@ impl:code Vm {
         }
 
         for j in 0usize..count {
-            let at = 5usize + j * 4usize;
+            let at = QUOTE_HEADER + j * 4usize;
             let name = tail[at].*;
             let slot = tail[at + 1usize].*;
             return error ComptimeErr.InvalidQuote while slot >= tail[1usize].*;
@@ -513,8 +522,8 @@ impl:code Vm {
 
             for k in 0usize..j {
                 return error ComptimeErr.InvalidQuote while j < exposed
-                    and name == tail[5usize + k * 4usize].*;
-                return error ComptimeErr.InvalidQuote while quoted and slot == tail[6usize + k * 4usize].*;
+                    and name == tail[QUOTE_HEADER + k * 4usize].*;
+                return error ComptimeErr.InvalidQuote while quoted and slot == tail[QUOTE_HEADER + 1usize + k * 4usize].*;
             }
         }
 
@@ -542,7 +551,7 @@ impl:code Vm {
         -- Capture rows keep the same fixed width as ports. Only the
         -- unnamed suffix stores a frozen value instead of a runtime env.
         for j in exposed..count {
-            let at = 5usize + j * 4usize;
+            let at = QUOTE_HEADER + j * 4usize;
             let slot = f.base + tail[at + 1usize].*.as(usize);
             let cell = self.slots.cells.get(slot).ok_or(ComptimeErr.InvalidQuote)!;
             let declared = TermId.from_raw(tail[at + 2usize].*).ok_or(ComptimeErr.InvalidQuote)!;

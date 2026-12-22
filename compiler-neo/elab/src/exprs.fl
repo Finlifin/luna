@@ -71,6 +71,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     quote_scope: ?cmtt.QuoteScope = null,
     quote_captures: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     quote_step: ?ExprId = null,
+    generator_sources: Vec<luna_body_ir.BodyIr> = Vec<luna_body_ir.BodyIr>.new(),
     fragments: Vec<expr_stage.LocalFragment> = Vec<expr_stage.LocalFragment>.new(),
     loops: Vec<control.LoopScope> = Vec<control.LoopScope>.new(),
     loop_floor: usize = 0usize,

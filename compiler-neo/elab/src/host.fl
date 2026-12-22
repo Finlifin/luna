@@ -62,6 +62,7 @@ fn load_body(
     input: ?UnitInput,
     unit: *UnitElab,
     .instance: ?TermId = null,
+    .sources: ?*Vec<BodyIr> = null,
 ) -> HostObserveReply where quote fc: *Fcu {
     if load_published_bc(fc, id, instance.is_some()) is reply? do {
         return reply;
@@ -104,8 +105,22 @@ fn load_body(
         _ => return HostObserveReply.failed(code),
     }
 
-    let bc = compile_body_to_bc(local.ref)! {
+    -- A quote names rows in this exact specialization, which may never
+    -- be published. Keep only quote-bearing bodies for this evaluation.
+    var slot = 0u32;
+    if sources is arena? do {
+        for i in 0usize..local.expr_count() {
+            continue while local.ops_slice()[i].* != luna_body_ir.RawOp.quote_expr;
+            return failed() while arena.len() >= u32.MAX.as(usize);
+            slot = arena.len().as(u32) + 1u32;
+            break;
+        }
+    }
+    let bc = compile_body_to_bc(local.ref, .source_slot = slot)! {
         _ => return failed(),
+    }
+    if slot != 0u32 {
+        sources.unwrap().push(local);
     }
     HostObserveReply.bytecode(bc)
 }
@@ -247,6 +262,7 @@ fn project_value(
 fn observe(
     req: HostObserveReq,
     input: ?UnitInput,
+    .sources: ?*Vec<BodyIr> = null,
 ) -> HostObserveReply
 where
     quote fc: *Fcu,
@@ -320,7 +336,7 @@ where
             } else {
                 return failed() while not sigs.is_comptime_decl(fc, declaration);
             }
-            load_body(pt, declaration, input, unit, .instance = instance)
+            load_body(pt, declaration, input, unit, .instance = instance, .sources = sources)
         },
 
         .ensure_body(id) => {
@@ -331,7 +347,7 @@ where
             } else {
                 return failed() while not sigs.is_comptime_decl(fc, id);
             }
-            load_body(pt, id, input, unit)
+            load_body(pt, id, input, unit, .sources = sources)
         },
 
         .decl_attributes(id) => infra_attrs.observe(pt, input, .declaration(id)),
