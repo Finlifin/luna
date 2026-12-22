@@ -430,7 +430,7 @@ impl SlidingMmapPool {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.windows.buffer(), .heap)
+                and kill(self.windows.sub_view(0usize, self.windows.length()), .heap)
                 and system(),
     {
         self.windows.clear();

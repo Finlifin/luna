@@ -183,7 +183,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buf_view(), .heap)
+                and kill(self.buf.sub_view(0usize, self.buf.length()), .heap)
                 and system(),
     {
         self.buf.clear();

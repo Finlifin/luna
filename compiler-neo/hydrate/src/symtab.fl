@@ -223,7 +223,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.slots_view(), self.buckets.buffer(), .heap)
+                and kill(self.slots_view(), self.buckets.storage_view(), .heap)
                 and system(),
     {
         if self.lookup(name, name_hash) is existing? do {
@@ -258,7 +258,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.slots_view(), self.buckets.buffer(), .heap)
+                and kill(self.slots_view(), self.buckets.storage_view(), .heap)
                 and system(),
     {
         let id = self.try_intern_slot(rec.name, rec.name_text_hash)!;
