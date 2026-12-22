@@ -1193,6 +1193,12 @@ impl:exprs FlowLowerer {
             .abort_oom => self.lower_abort_oom(rid, ty, span, inst)!,
             .invalid => return error DriverErr.CompilationFailed,
         }
+        if self.fc.*.pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
+            if view matches .call_direct or .call_indirect or .dyn_call {
+                let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+                self.check_direct_return(rid, ctx, span, inst)!;
+            }
+        }
         self.track_drop_lifecycle(rid, inst, res, ty, span);
         res
     }

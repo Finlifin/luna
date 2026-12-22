@@ -1006,6 +1006,8 @@ struct FlowLowerer {
     call_facts: LoweredCallFacts,
     active_ctx: ?FlowValId,
     active_cont_cell: ?FlowValId,
+    direct_return: ?FlowValId = null,
+    unwind_sites: Vec<luna_iir.InstList> = Vec<luna_iir.InstList>.new(),
     arm_out_ptr: ?FlowValId,
     arm_ret_ty: TypeId,
     arm_ret_bytes: u32,

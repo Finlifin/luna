@@ -11,6 +11,7 @@ pub use abi_types.{
     ContFrame,
     ContState,
     DEFAULT_STACK_BYTES,
+    DIRECT_RETURN_MASK,
     DropNode,
     EvidenceBinding,
     FRAME_RESERVE,

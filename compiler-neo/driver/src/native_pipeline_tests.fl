@@ -999,6 +999,28 @@ test native_two_word_integer_arithmetic {
     assert_native_tpde_and_max_opt_exit("two-word", source, 42i32);
 }
 
+test native_direct_lexical_return {
+    let source =
+        "use std.prelude.*; "
+        "struct Ticket { count: *usize } "
+        "impl Drop for Ticket { fn drop(*self) { self.count.*.* += 1usize; } } "
+        "fn nested(count: *usize) -> usize { "
+        "let ticket = Ticket { count: count } "
+        "for i in 0usize..3usize { for j in 0usize..3usize { "
+        "return i + j while i == 1usize and j == 2usize; } } 0usize } "
+        "fn find(n: usize, visits: *usize) -> ?usize { "
+        "for i in 0usize..5usize { visits.* += 1usize; return i while i == n; } null } "
+        "pub fn main() -> i32 { var visits = 0usize; "
+        "return 1i32 while find(1usize, visits.ref).unwrap() != 1usize; "
+        "return 2i32 while visits != 2usize; "
+        "return 3i32 while find(6usize, visits.ref).is_some(); "
+        "return 4i32 while visits != 7usize; "
+        "var count = 0usize; "
+        "return 5i32 while nested(count.ref) != 3usize; "
+        "return 6i32 while count != 1usize; 42i32 }";
+    assert_native_tpde_and_max_opt_exit("lexical-return", source, 42i32, .sysroot = "library");
+}
+
 test native_spill_loop_entry_preserves_arguments {
     let source =
         "fn parse(input: str) -> i32 { "

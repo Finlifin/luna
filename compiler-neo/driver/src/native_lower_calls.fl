@@ -59,6 +59,7 @@ use native_lower.{
     SyntheticFlowUnit,
     align_up_8_u32,
     closure_fn_offset,
+    effective_return_term,
     error_row_err_max_payload_bytes,
     error_row_tag_for,
     error_rows_same_tag_map,
@@ -1049,7 +1050,7 @@ impl:calls FlowLowerer {
     -- so synthetic `flurry_arm_N` and `flurry_body_N` thunks read and mutate parent locals directly.
     fn emit_capture_frame(*self, rid: FlowRegionId, span: ItemRelSpan, origin: ?IirInstId) -> FlowValId {
         let n_locals = self.local_slots.len();
-        let frame_bytes = (n_locals.max(1usize) * 8usize).as(u32);
+        let frame_bytes = ((n_locals + 1usize) * 8usize).as(u32);
         let frame_slot = self.alloc_root_stack_slot(frame_bytes, span);
         let pool = self.fc.*.pool;
         let u = self.unit.*;
@@ -1069,6 +1070,12 @@ impl:calls FlowLowerer {
                     origin,
                 );
         }
+        -- Keep the lexical return channel outside the operation result.
+        -- Nested direct arms inherit this pointer from their enclosing arm.
+        let dest = self.direct_return.*.unwrap();
+        self.emit_mem_store(
+            rid, frame_slot, dest, self.ty_u64.*, (n_locals * 8usize).as(i32), false, span, origin,
+        );
         frame_slot
     }
 
@@ -1218,6 +1225,10 @@ impl:calls FlowLowerer {
         child.arm_out_ptr = out_arg;
         if is_cap {
             child.active_cont_cell = cont_arg;
+        } else {
+            child.direct_return = child.ref.emit_mem_load(
+                crid, frame_arg, (parent_n_locals * 8usize).as(i32), child.ty_u64, false, span, null,
+            );
         }
 
         let n_arms = slot.arms.len_usize() / 3usize;
@@ -1740,6 +1751,14 @@ impl:calls FlowLowerer {
 
         let saved_ctx = self.active_ctx.*;
         let ctx = self.emit_cont_or_fallback_ctx(rid, span, inst)!;
+        let saved_return = self.direct_return.*;
+        if saved_return.is_none() {
+            let bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, self.fn_ret_term.*);
+            let dest = self.alloc_root_stack_slot(bytes + 8u32, span);
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            self.emit_mem_store(rid, dest, zero, self.ty_u64.*, 0i32, false, span, inst);
+            self.direct_return.* = dest;
+        }
         let frame = self.emit_capture_frame(rid, span, inst);
         let parent_n_locals = self.local_slots.len();
 
@@ -1915,6 +1934,7 @@ impl:calls FlowLowerer {
         }
         let _ = self.effect_scopes.pop();
         self.active_ctx.* = saved_ctx;
+        self.direct_return.* = saved_return;
         let value = val_res!;
 
         -- Restore outer evidence chain and cancellation flag bit on normal completion.
@@ -1922,6 +1942,86 @@ impl:calls FlowLowerer {
             self.emit_restore_effect_scope(rid, scope, span, inst);
         }
         value
+    }
+
+    -- One outstanding lexical transfer per synchronous call chain. Keep
+    -- the token in the task and the actual value in the installing frame.
+    -- The marker in the frame distinguishes recursive activations.
+    fn change_direct_return(
+        *self, rid: FlowRegionId, flags: FlowValId, publish: bool, span: ItemRelSpan, inst: IirInstId,
+    ) {
+        let mask = self.emit_const_int(rid, self.ty_u32.*, flurry_rt.DIRECT_RETURN_MASK.as(u64), span);
+        let op = if publish { FlowAtomicOp.fetch_add } else { FlowAtomicOp.fetch_sub }
+        let _ = self.emit_atomic_packet(
+            rid, op, 4u32, FlowAtomicOrdering.relaxed.code(), null, self.ty_u32.*,
+            [flags, mask].as_slice(), true, span, inst,
+        );
+    }
+
+    fn publish_direct_return(
+        *self, rid: FlowRegionId, dest: FlowValId, value: ?FlowValId, span: ItemRelSpan, inst: IirInstId,
+    ) -> !DriverErr void {
+        let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+        let word = self.ty_u64.*;
+        let term = effective_return_term(self.fc.*.pool, self.unit.*);
+        let ty = TypeId.from_term(self.fc.*.pool, term).ok_or(DriverErr.CompilationFailed)!;
+        if value is v? do {
+            self.emit_mem_store(rid, dest, v, ty, 8i32, false, span, inst);
+        } else if self.fc.*.pool.tag_of(term) == RawTermTag.error_qualified {
+            let ok = self.emit_err_wrap_node(rid, null, 0u32, 0u32, ty, span, inst);
+            self.emit_mem_store(rid, dest, ok, ty, 8i32, false, span, inst);
+        }
+        let marker = self.emit_const_int(rid, word, 1u64, span);
+        self.emit_mem_store(rid, dest, marker, word, 0i32, false, span, inst);
+        self.emit_restore_all_effect_scopes(rid, span, inst);
+        let flags = self.emit_ptr_offset(rid, ctx, OSDC_CTX_STATE_FLAGS_OFF, word, span, inst);
+        self.change_direct_return(rid, flags, true, span, inst);
+        self.emit_early_exit(rid, .ret_val, null, self.ty_unit.*, span, inst);
+    }
+
+    fn check_direct_return(
+        *self, rid: FlowRegionId, ctx: FlowValId, span: ItemRelSpan, inst: IirInstId,
+    ) -> !DriverErr void {
+        let word = self.ty_u64.*;
+        let flags = self.emit_ptr_offset(rid, ctx, OSDC_CTX_STATE_FLAGS_OFF, word, span, inst);
+        let state = self.emit_atomic_packet(
+            rid, .load, 4u32, FlowAtomicOrdering.relaxed.code(), null, self.ty_u32.*,
+            [flags].as_slice(), true, span, inst,
+        );
+        let mask = self.emit_const_int(rid, word, flurry_rt.DIRECT_RETURN_MASK.as(u64), span);
+        let bit = self.emit_int_binop(rid, .bit_and, .wrapping, word, state, mask, span, inst);
+        let zero = self.emit_const_int(rid, word, 0u64, span);
+        let pending = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, bit, zero, span, inst);
+        let leave = self.alloc_child_region(rid, .gamma);
+        let normal = self.alloc_child_region(rid, .gamma);
+        -- Clear while running cleanups so a nested effect does not inherit
+        -- the exit. Intermediate frames republish it before returning.
+        self.change_direct_return(leave, flags, false, span, inst);
+        var i = self.unwind_sites.len();
+        while i > 0usize {
+            i -= 1usize;
+            let drops = self.unwind_sites.get(i).unwrap();
+            self.emit_unwind_cleanup_drops(leave, drops)!;
+        }
+        self.emit_restore_all_effect_scopes(leave, span, inst);
+        if self.arm_out_ptr.is_none() {
+            if self.direct_return.* is dest? do {
+                let marker = self.emit_mem_load(leave, dest, 0i32, word, false, span, inst);
+                let mine = self.alloc_child_region(leave, .gamma);
+                let outer = self.alloc_child_region(leave, .gamma);
+                let ty = self.fn_ret_ty.*;
+                var result: ?FlowValId = null;
+                if not is_void_or_unit_term(ty.term()) {
+                    let addr = self.emit_ptr_offset(mine, dest, 8i32, word, span, inst);
+                    result = self.emit_load_from_out_ptr(mine, addr, ty, span, inst);
+                }
+                self.emit_early_exit(mine, .ret_val, result, ty, span, inst);
+                let _ = self.emit_gamma_branch(leave, marker, mine, outer, true, span, inst)!;
+            }
+        }
+        self.change_direct_return(leave, flags, true, span, inst);
+        self.emit_early_exit(leave, .ret_val, null, self.ty_unit.*, span, inst);
+        let _ = self.emit_gamma_branch(rid, pending, leave, normal, true, span, inst)!;
     }
 
     fn lower_effect_request(
@@ -1981,6 +2081,7 @@ impl:calls FlowLowerer {
                 span,
                 inst,
             );
+        self.check_direct_return(rid, ctx, span, inst)!;
         self.emit_load_from_out_ptr(rid, res_slot, val_ty, span, inst)
     }
 
@@ -2492,7 +2593,11 @@ impl:calls FlowLowerer {
             },
             _ => {},
         }
-        let val = self.lower_inst(rid, cl.value)!;
+        let guarded = self.cleanup_has_unwind_drops(cl.drops);
+        if guarded { self.unwind_sites.push(cl.drops); }
+        let pending = self.lower_inst(rid, cl.value);
+        if guarded { let _ = self.unwind_sites.pop(); }
+        let val = pending!;
         self.emit_cleanup_drops(rid, cl.drops)!;
         val
     }

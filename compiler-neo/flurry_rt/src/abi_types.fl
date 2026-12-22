@@ -21,6 +21,9 @@ pub const STATE_PREPARED: u32 = 4u32;
 pub const CANCEL_MASK: u32 = 2u32;
 pub const KEEP_NON_CANCEL: u32 = u32.MAX - CANCEL_MASK;
 pub const ABORT_MASK: u32 = 4u32;
+-- A direct arm has published a return value to its lexical owner.
+-- This is neither task cancellation nor a continuation abort.
+pub const DIRECT_RETURN_MASK: u32 = 65536u32;
 
 pub const FRAME_RESERVE: usize = 256usize;
 pub const STACK_MARGIN: usize = 512usize;
