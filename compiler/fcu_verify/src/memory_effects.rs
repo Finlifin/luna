@@ -16557,6 +16557,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         self.emit_error_with_notes(primary_expr, Some(primary_span), code, msg, notes);
     }
 
+    // DR-0016: reading initialized, immutable data has the same observable
+    // footprint as a constant. Preserve the original root in the graph for
+    // alias tracking and write checks, including through forwarded calls.
+    fn is_constant_read(&self, entry: &FootprintEntry) -> bool {
+        entry.kind == FootprintKind::Read
+            && match entry.root_kind {
+                FootprintRootKind::RootRegion => entry.slot == MemoryRootKind::Constant as u32,
+                FootprintRootKind::GlobalStatic => {
+                    self.classify_static_read(DeclId(entry.slot)) == StaticReadKind::Immutable
+                }
+                _ => false,
+            }
+    }
+
     fn classify_static_read(&self, decl: DeclId) -> StaticReadKind {
         if self.pt.fcu.decls.is_static_volatile(decl)
             || self
@@ -18887,10 +18901,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     .iter()
                     .all(|fp| fp.kind == FootprintKind::Read);
                 for actual in self.output.footprint.clone() {
-                    if actual.kind == FootprintKind::Read
-                        && actual.root_kind == FootprintRootKind::RootRegion
-                        && actual.slot == MemoryRootKind::Constant as u32
-                    {
+                    if self.is_constant_read(&actual) {
                         continue;
                     }
                     let covered = match actual.kind {
@@ -18951,10 +18962,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return;
         }
         for actual in self.output.footprint.clone() {
-            if actual.kind == FootprintKind::Read
-                && actual.root_kind == FootprintRootKind::RootRegion
-                && actual.slot == MemoryRootKind::Constant as u32
-            {
+            if self.is_constant_read(&actual) {
                 continue;
             }
             let covered = match actual.kind {
@@ -18991,16 +18999,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if self.is_receiver_read(e) {
                     return false;
                 }
-                if e.kind == FootprintKind::Read
-                    && e.root_kind == FootprintRootKind::RootRegion
-                    && e.slot == MemoryRootKind::Constant as u32
-                {
-                    return false;
-                }
-                if e.kind == FootprintKind::Read
-                    && e.root_kind == FootprintRootKind::GlobalStatic
-                    && self.classify_static_read(DeclId(e.slot)) == StaticReadKind::Immutable
-                {
+                if self.is_constant_read(e) {
                     return false;
                 }
                 matches!(
@@ -19178,10 +19177,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         let guarded = self.guarded_footprints.clone();
                         let mut reported: SmallVec<[FootprintEntry; 4]> = SmallVec::new();
                         for (actual, facts) in guarded {
-                            if actual.kind == FootprintKind::Read
-                                && actual.root_kind == FootprintRootKind::RootRegion
-                                && actual.slot == MemoryRootKind::Constant as u32
-                            {
+                            if self.is_constant_read(&actual) {
                                 continue;
                             }
                             let applicable: SmallVec<[&AllowedOutcomeBranch; 4]> = all_branches
@@ -19203,10 +19199,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         let actuals = self.output.footprint.clone();
                         for actual in actuals {
                             // `read(.constant)` is implicitly allowed without surface annotation (`memory-effects.md`).
-                            if actual.kind == FootprintKind::Read
-                                && actual.root_kind == FootprintRootKind::RootRegion
-                                && actual.slot == MemoryRootKind::Constant as u32
-                            {
+                            if self.is_constant_read(&actual) {
                                 continue;
                             }
                             if !footprint_subsumed(&actual, &export_allowed) {
@@ -19286,10 +19279,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         let guarded = self.guarded_footprints.clone();
                         let mut reported: SmallVec<[FootprintEntry; 4]> = SmallVec::new();
                         for (actual, facts) in guarded {
-                            if actual.kind == FootprintKind::Read
-                                && actual.root_kind == FootprintRootKind::RootRegion
-                                && actual.slot == MemoryRootKind::Constant as u32
-                            {
+                            if self.is_constant_read(&actual) {
                                 continue;
                             }
                             let mut applicable: SmallVec<
@@ -19340,10 +19330,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     } else {
                         let actuals = self.output.footprint.clone();
                         for actual in actuals {
-                            if actual.kind == FootprintKind::Read
-                                && actual.root_kind == FootprintRootKind::RootRegion
-                                && actual.slot == MemoryRootKind::Constant as u32
-                            {
+                            if self.is_constant_read(&actual) {
                                 continue;
                             }
                             if !footprint_subsumed(&actual, &export_allowed) {

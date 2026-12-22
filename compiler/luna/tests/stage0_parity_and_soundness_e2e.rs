@@ -384,6 +384,33 @@ pub fn bad(a: ?NoEq, b: NoEq) -> bool = a == b;
 }
 
 #[test]
+fn static_array_reads_respect_explicit_outcomes() {
+    let dir = fresh_temp_dir("s0-static-outcomes");
+    let src = r#"
+use std.prelude.*;
+
+static TABLE: Array<u32, 2> = [10u32, 20u32];
+
+unsafe fn lookup() -> u32 {
+    TABLE.as_ptr().*
+}
+
+pub unsafe fn read_table(p: *u32) -> u32
+where
+    outcomes read(p),
+{
+    lookup() + p.*
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "immutable_table", src);
+    assert_eq!(errors, 0, "{diagnostics}");
+
+    let mutable = src.replace("static TABLE", "static var TABLE");
+    let (errors, diagnostics) = check_case(&dir, "mutable_table", &mutable);
+    assert!(errors > 0 && diagnostics.contains("E7301"), "{diagnostics}");
+}
+
+#[test]
 fn bug4_static_array_as_slice_first_last_readonly_outcomes() {
     let dir = fresh_temp_dir("s0-bug4-array-as-slice");
 
