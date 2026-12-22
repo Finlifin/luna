@@ -10080,6 +10080,11 @@ test wave34a_alloc_only_kill_vs_element_kill_and_spec_view_kill {
     let f_full = Fact { action: .kill, place: outer_buf, target: Place.EXTERNAL }
     std.panic.assert(f_full.covers(f_alloc));
     std.panic.assert(not f_alloc.covers(f_full));
+    let nested = Fact { action: .kill, place: inner_str, target: Place.ALLOC_ONLY_KILL }
+    std.panic.assert(f_alloc.covers(f_alloc));
+    std.panic.assert(f_full.covers(nested));
+    std.panic.assert(not f_alloc.covers(nested));
+    std.panic.assert(not nested.permits([f_alloc].as_slice()));
 
     -- 3. Positive + Negative (`driver/project.fl:670` `kill(sources.buffer())`):
     --    `SPEC_VIEW_KILL` on `param(0)` preserves structural parameter `map`, still invalidates

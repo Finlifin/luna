@@ -470,6 +470,11 @@ impl Fact {
             return true;
         }
         if self.action == .kill {
+            -- Coverage must match invalidation. Releasing a directory
+            -- preserves allocations reached through its inline elements.
+            if self.target == Place.ALLOC_ONLY_KILL {
+                return other.target == self.target and not other.place.reached_through(self.place);
+            }
             return true while self.target == other.target or self.target == Place.EXTERNAL;
             return true while self.target == Place.SPEC_VIEW_KILL
                 and other.place.reached_through(self.place);
