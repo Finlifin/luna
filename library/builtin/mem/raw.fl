@@ -362,7 +362,11 @@ pub unsafe fn drop_in_place(ptr: *T) where T {
     let _dropped = read(ptr);
 }
 
-pub fn forget(value: T) where T {
+pub fn forget(value: T)
+where
+    T,
+    outcomes empty_effect(),
+{
     let _kept = wrap_manually_drop(value);
 }
 

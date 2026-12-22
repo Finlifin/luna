@@ -147,6 +147,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     var live_count: u32 = 0u32;
     var has_cap = false;
@@ -278,6 +284,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     deliver_alloc<alloc>(
         try_build_inline_summary(
@@ -300,6 +312,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(summary) and system(),
 {
     -- 门禁 1: DR-0017 ISA 特性超集门禁
     return error FlowErr.IsaFeatureMismatch while not summary
@@ -339,6 +352,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(summary) and system(),
 {
     var effective_cfg = cfg;
     if call_in_loop and not cfg.caller_is_cold and not summary.is_recursive.* {

@@ -190,7 +190,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         name: str,
         associated: str,
     ) -> !ElabErr Tuple<ExprId, TypeRef> {
-        let subject = self.value_type(value);
+        let subject = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
         let key = fc.strings.lookup(name).ok_or(ElabErr.InvalidCall)!;
         let call = self.commit_method(n, subject, key, value, iface, Slice<TypeRef>.empty())!;
         let slot = call.witness.ok_or(ElabErr.InvalidCall)!;
@@ -328,12 +328,15 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         var setup = Vec<ExprId>.new();
         var iterator = self.materialize(n, source)!.append(setup.ref);
 
-        if self.trial_method(self.value_type(iterator), iface, Slice<TypeRef>.empty(), false)!.is_none() {
+        let iter_ty = self.value_operand(self.value_type(iterator)).ok_or(ElabErr.InvalidType)!;
+        if self.trial_method(iter_ty, iface, Slice<TypeRef>.empty(), false)!.is_none() {
             let conversion =
                 ingest.builtin_trait(fc, self.input.*, "IntoIterator").ok_or(ElabErr.InvalidCall)!;
             let (converted, expected) =
                 self.iteration_member(n, iterator, conversion, "into_iter", "Iter")!;
-            return error ElabErr.TypeMismatch while self.value_type(converted) != expected;
+            let actual_iter = self.value_operand(self.value_type(converted)).ok_or(ElabErr.InvalidType)!;
+            let expected_iter = self.value_operand(expected).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while actual_iter != expected_iter;
             iterator = self.materialize(n, converted)!.append(setup.ref);
         }
 
@@ -646,16 +649,30 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         -- Freeze the sequence once. Its length and each element are
         -- read from that snapshot even if the source is rebound.
         let expr = self.check(source, null)!;
-        let domain = self.list_element(self.value_type(expr)).ok_or(ElabErr.InvalidType)!;
-        let seq = self.materialize(n, expr, .is_comptime = true)!.append(setup);
-        let integer = ty(TermId.ty_integer);
-        let zero = self.emit(n, RawOp.lit_i64, 0u64, integer);
-        let length = self.emit(n, RawOp.reflect_unary, pack2(0u32, seq.raw_u32()), integer);
+        let seq_ty = self.value_type(expr);
+        if self.list_element(seq_ty) is domain? do {
+            let seq = self.materialize(n, expr, .is_comptime = true)!.append(setup);
+            let integer = ty(TermId.ty_integer);
+            let zero = self.emit(n, RawOp.lit_i64, 0u64, integer);
+            let length = self.emit(n, RawOp.reflect_unary, pack2(0u32, seq.raw_u32()), integer);
+            return IterationBounds {
+                low: zero,
+                high: length,
+                closed: false,
+                item: .element { sequence: seq, domain: domain },
+            }
+        }
+        let shape = self.shape(seq_ty)!;
+        let elem_ty? = shape.element else { return error ElabErr.InvalidType; }
+        let seq = self.materialize(n, expr, .is_comptime = self.phase() == .comptime_phase)!.append(setup);
+        let index_ty = ty(TermId.ty_usize);
+        let zero = self.emit(n, RawOp.lit_u64, 0u64, index_ty);
+        let length = self.emit(n, RawOp.lit_u64, shape.len.as(u64), index_ty);
         IterationBounds {
             low: zero,
             high: length,
             closed: false,
-            item: .element { sequence: seq, domain: domain },
+            item: .element { sequence: seq, domain: elem_ty },
         }
     }
 
@@ -748,7 +765,46 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.emit(n, RawOp.inline_control, deferred.raw_u32().as(u64), self.value_type(deferred))
     }
 
+    fn expand_array_iteration(*self, n: HirNode) -> !ElabErr ExprId {
+        let source = self.child(n, 1usize)!;
+        let expr = self.check(source, null)!;
+        let shape = self.shape(self.value_type(expr))!;
+        let elem_ty? = shape.element else { return error ElabErr.InvalidType; }
+
+        let mark = self.unit.*.slots.len();
+        let label = self.declare(SymId.empty, ty(TermId.ty_void), false, false)!;
+        let once = self.materialize(n, expr, .is_comptime = self.phase() == .comptime_phase)!;
+        var steps = Vec<ExprId>.new();
+        steps.push(once.binding);
+
+        var exits = false;
+        var history: ?control.Metric = null;
+        self.unit.*.budgets.spend(shape.len.as(u64))!;
+        let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+        for i in 0usize..shape.len {
+            let iter_mark = self.unit.*.slots.len();
+            let advance = self.declare(SymId.empty, ty(TermId.ty_void), false, false)!;
+            let at = self.emit(n, RawOp.lit_u64, i.as(u64), ty(TermId.ty_usize));
+            let element = self.emit(n, RawOp.index, pack2(once.value.raw_u32(), at.raw_u32()), elem_ty);
+            let (step, scope) = self.iteration_decision(n, elem_ty, element, label, advance, wild)!;
+            self.unit.*.slots.truncate(iter_mark);
+            if scope.history.is_some() {
+                history = scope.history;
+            }
+            exits = exits or scope.has_exit;
+            steps.push(step);
+        }
+
+        self.unit.*.slots.truncate(mark);
+        let expanded = self.iteration_block(n, steps.as_slice())!;
+        let body = if exits { self.wrap_exits(n, label, expanded)! } else { expanded }
+        self.measured(n, history, body)
+    }
+
     fn expand_iteration(*self, n: HirNode) -> !ElabErr ExprId {
+        if self.kind(self.child(n, 1usize)!) != .range_expr {
+            return self.expand_array_iteration(n);
+        }
         let limits = self.index_range(n)!;
         let mark = self.unit.*.slots.len();
         let low = self.fold_selector(limits.low, limits.domain, .failure = luna_base.diag_codes.E2501)!;
@@ -1131,4 +1187,50 @@ test static_methods_with_an_open_receiver_are_checked_before_folding {
     std.panic.assert(loop_source(std.fmt.format("{}{}", api, bad).as_str()) matches error _);
     let unknown = "fn read()->usize where T:Type { T.width() }";
     std.panic.assert(loop_source(std.fmt.format("{}{}", api, unknown).as_str()) matches error _);
+}
+
+test for_loop_peels_reachability_refinement_on_iterable {
+    var code = 0u16;
+    let source =
+        "inline effect give(v: T) where T; "
+        "trait Iterator { assoc Item: Type; inline fn iterate(self) -> #give<Item> void; } "
+        "trait IntoIterator { assoc Iter: Type; fn into_iter(self) -> Iter; } "
+        "struct ViewIter { n: u32, } "
+        "impl Iterator for ViewIter { "
+        "    assoc Item: Type = u32; "
+        "    inline fn iterate(self) -> #give<u32> void { give(self.n)#; } "
+        "} "
+        "struct View { n: u32, } "
+        "impl IntoIterator for View { "
+        "    assoc Iter: Type = ViewIter; "
+        "    fn into_iter(self) -> ViewIter { ViewIter { n: self.n } } "
+        "} "
+        "struct Owner { v: u32, } "
+        "impl Owner { fn items(*self) -> &self View { View { n: self.v.* } } } "
+        "fn sum(o: *Owner) -> u32 { var total = 0u32; for x in o.items() { total += x; } total }";
+    let _ = expr_tests.program(source, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("reachability for-loop failed {} {}", code, err'tag_name),
+    }
+}
+
+test inline_for_unrolls_fixed_size_const_array {
+    var code = 0u16;
+    let source =
+        "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; "
+        "fn sum() -> u32 { "
+        "    const bytes = [1u8, 2u8, 3u8]; "
+        "    var total = 0u32; "
+        "    inline for b in bytes { total += b.as(u32); } "
+        "    total "
+        "}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("inline for const array failed {} {}", code, err'tag_name),
+    }
+    var indices = 0usize;
+    for i in 0usize..body.ref.expr_count() {
+        if body.ref.ops_slice()[i].* == RawOp.index {
+            indices += 1usize;
+        }
+    }
+    std.panic.assert_eq(indices, 3usize);
 }

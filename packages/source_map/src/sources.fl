@@ -46,22 +46,52 @@ unsafe impl OptionCase for FileId {
 
 -- Absolute byte offsets let one collection hold spans from several snapshots.
 ^attrs.packed.bit
-pub struct GlobalSpan where quote map: *SourceMap {
+pub struct GlobalSpan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote map: *SourceMap<.A = A, .allocator = allocator>,
+{
     start: u34,
     len: u30,
 }
 
-impl Clone for GlobalSpan<map> where quote map: *SourceMap {
+impl Clone for GlobalSpan<map, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap<.A = A, .allocator = alloc>,
+{
     fn clone(*self) -> Self = self.*;
 }
 
-impl Copy for GlobalSpan<map> where quote map: *SourceMap {}
+impl Copy for GlobalSpan<map, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap<.A = A, .allocator = alloc>,
+{}
 
-impl Eq for GlobalSpan<map> where quote map: *SourceMap {
+impl Eq for GlobalSpan<map, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap<.A = A, .allocator = alloc>,
+{
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u64) == other.*'bitvec.as(u64);
 }
 
-impl Debug for GlobalSpan<map> where quote map: *SourceMap {
+impl Debug for GlobalSpan<map, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap<.A = A, .allocator = alloc>,
+{
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("GlobalSpan(")!;
         self.*.global_start().write_debug(output)!;
@@ -71,11 +101,17 @@ impl Debug for GlobalSpan<map> where quote map: *SourceMap {
     }
 }
 
-impl GlobalSpan<map> where quote map: *SourceMap {
+impl GlobalSpan<map, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap<.A = A, .allocator = alloc>,
+{
     pub pure fn from_raw_parts(global_start: u64, byte_len: u64) -> ?Self {
         return null while global_start >= MAX_VIRTUAL_ADDR or byte_len > MAX_SPAN_LEN;
         return null while global_start + byte_len > MAX_VIRTUAL_ADDR;
-        GlobalSpan<map> { start: global_start.as(u34), len: byte_len.as(u30) }
+        GlobalSpan<map, .A = A, .allocator = alloc> { start: global_start.as(u34), len: byte_len.as(u30) }
     }
 
     pub pure fn from_range(range: Tuple<u64, u64>) -> ?Self {
@@ -85,27 +121,62 @@ impl GlobalSpan<map> where quote map: *SourceMap {
 
     pub pure fn global_start(self) -> u64 = self.start.as(u64);
     pub pure fn len_bytes(self) -> usize = self.len.as(usize);
-    pub pure fn global_end(self) -> u64 = self.global_start() + self.len_bytes().as(u64);
+    pub pure fn global_end(self) -> u64 = self.start.as(u64) + self.len.as(u64);
 }
 
 -- File-relative byte offsets. The map and file travel in the runtime environment.
 ^attrs.packed.bit
-pub struct SourceSpan where quote map: *SourceMap, quote file: FileId {
+pub struct SourceSpan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote map: *SourceMap<.A = A, .allocator = allocator>,
+    quote file: FileId,
+{
     start: u34,
     len: u30,
 }
 
-impl Clone for SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
+impl Clone for SourceSpan<map, file, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap<.A = A, .allocator = alloc>,
+    quote file: FileId,
+{
     fn clone(*self) -> Self = self.*;
 }
 
-impl Copy for SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {}
+impl Copy for SourceSpan<map, file, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap<.A = A, .allocator = alloc>,
+    quote file: FileId,
+{}
 
-impl Eq for SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
+impl Eq for SourceSpan<map, file, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap<.A = A, .allocator = alloc>,
+    quote file: FileId,
+{
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u64) == other.*'bitvec.as(u64);
 }
 
-impl Debug for SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
+impl Debug for SourceSpan<map, file, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap<.A = A, .allocator = alloc>,
+    quote file: FileId,
+{
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("SourceSpan(")!;
         self.*.start_offset().write_debug(output)!;
@@ -115,22 +186,31 @@ impl Debug for SourceSpan<map, file> where quote map: *SourceMap, quote file: Fi
     }
 }
 
-impl SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
+impl SourceSpan<map, file, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap<.A = A, .allocator = alloc>,
+    quote file: FileId,
+{
     pub pure fn from_raw(start: usize, len: usize) -> ?Self {
         let s = start.as(u64);
         let l = len.as(u64);
         return null while s >= MAX_VIRTUAL_ADDR or l > MAX_SPAN_LEN or len > usize.MAX - start;
-        SourceSpan<map, file> { start: s.as(u34), len: l.as(u30) }
+        SourceSpan<map, file, .A = A, .allocator = alloc> { start: s.as(u34), len: l.as(u30) }
     }
 
     pub pure fn start_offset(self) -> u64 = self.start.as(u64);
     pub pure fn len_bytes(self) -> usize = self.len.as(usize);
-    pub pure fn end_offset(self) -> u64 = self.start_offset() + self.len.as(u64);
+    pub pure fn end_offset(self) -> u64 = self.start.as(u64) + self.len.as(u64);
 
     -- A raw u34 offset may exceed usize on a 32-bit target.
     pure fn byte_range(self) -> ?Tuple<usize, usize> {
-        return null while self.end_offset() > MAX_SPAN_LEN;
-        (self.start_offset().as(usize), self.end_offset().as(usize))
+        let start = self.start.as(u64);
+        let end = start + self.len.as(u64);
+        return null while end > MAX_SPAN_LEN;
+        (start.as(usize), end.as(usize))
     }
 
     pub fn text(self) -> &map.buffer() ?str {
@@ -138,9 +218,9 @@ impl SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
         map.slice_bytes(file, start, end)
     }
 
-    pub fn global(self) -> ?GlobalSpan<map> {
+    pub fn global(self) -> ?GlobalSpan<map, .A = A, .allocator = alloc> {
         let (start, end) = self.byte_range()?;
-        GlobalSpan<map>.from_range(map.global_range_for(file, start, end)?)
+        GlobalSpan<map, .A = A, .allocator = alloc>.from_range(map.global_range_for(file, start, end)?)
     }
 }
 
@@ -354,13 +434,13 @@ where
     where
         c: Type.vars.Closure,
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, read'cell)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), read'reach)
+                and verification.read(name, .heap, .external)
+                and write(.heap, .external)
+                and connect(name, .external)
                 and kill(self.files.buffer())
                 and kill(self.names.buffer())
-                and verification.read(.heap)
-                and write(.heap)
-                and kill(.heap)
+                and kill(.heap, .external)
                 and system(),
     {
         if self.latest(name) is cached? do {
@@ -465,18 +545,18 @@ where
         self.slice_bytes(file, start, end)
     }
 
-    pub fn span(*self, id: FileId, start: usize, end: usize) -> ?GlobalSpan<span_map>
+    pub fn span(*self, id: FileId, start: usize, end: usize) -> ?GlobalSpan<span_map, .A = A, .allocator = alloc>
     where
-        quote span_map: *SourceMap,
+        quote span_map: *SourceMap<.A = A, .allocator = alloc>,
         requires Id<span_map> == Id<self>,
     {
         let (gstart, len) = self.global_range_for(id, start, end)?;
-        GlobalSpan<span_map>.from_raw_parts(gstart, len)
+        GlobalSpan<span_map, .A = A, .allocator = alloc>.from_raw_parts(gstart, len)
     }
 
-    pub fn get_file(*self, span: SourceSpan<span_map, file>) -> &self.buffer() ?str
+    pub fn get_file(*self, span: SourceSpan<span_map, file, .A = A, .allocator = alloc>) -> &self.buffer() ?str
     where
-        quote span_map: *SourceMap,
+        quote span_map: *SourceMap<.A = A, .allocator = alloc>,
         quote file: FileId,
         requires Id<span_map> == Id<self>,
     {
@@ -484,20 +564,20 @@ where
         self.slice_bytes(file, start, end)
     }
 
-    pub fn resolve_span(*self, span: GlobalSpan<span_map>) -> ?Tuple<FileId, usize, usize>
+    pub fn resolve_span(*self, span: GlobalSpan<span_map, .A = A, .allocator = alloc>) -> ?Tuple<FileId, usize, usize>
     where
-        quote span_map: *SourceMap,
+        quote span_map: *SourceMap<.A = A, .allocator = alloc>,
         requires Id<span_map> == Id<self>,
     {
-        self.resolve_coords(span.global_start(), span.len_bytes().as(u64))
+        self.resolve_coords(span.start.as(u64), span.len.as(u64))
     }
 
-    pub fn get(*self, span: GlobalSpan<span_map>) -> &self.buffer() ?str
+    pub fn get(*self, span: GlobalSpan<span_map, .A = A, .allocator = alloc>) -> &self.buffer() ?str
     where
-        quote span_map: *SourceMap,
+        quote span_map: *SourceMap<.A = A, .allocator = alloc>,
         requires Id<span_map> == Id<self>,
     {
-        self.resolve_str(span.global_start(), span.len_bytes().as(u64))
+        self.resolve_str(span.start.as(u64), span.len.as(u64))
     }
 
     pub fn display_offset(*self, id: FileId) -> ?usize {

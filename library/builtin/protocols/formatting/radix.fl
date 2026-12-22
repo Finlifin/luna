@@ -106,17 +106,19 @@ fn write_digits_in_radix(digits: u128, radix: u8, output: *W) -> !W.Err void whe
     }
 }
 
-pub fn write_unsigned_formatted(value: u128, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_unsigned_formatted(value: u128, opts: FormatOptions, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     write_signed_formatted(false, value, value, opts, output)
 }
 
-pub fn write_signed_formatted(
-    is_neg: bool,
-    abs_magnitude: u128,
-    twos_comp: u128,
-    opts: FormatOptions,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_signed_formatted(is_neg: bool, abs_magnitude: u128, twos_comp: u128, opts: FormatOptions, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     let digits = if opts.radix == 0 { abs_magnitude } else { twos_comp }
     let sign_char: u8 = if opts.radix == 0 {
         if is_neg {

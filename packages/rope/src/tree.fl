@@ -428,7 +428,10 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
         self.replace(start, end, text)
     }
 
-    fn write(*self, tree: Tree, lo: usize, hi: usize, out: *String<.A = A, .allocator = alloc>) -> !AllocErr void {
+    fn write(*self, tree: Tree, lo: usize, hi: usize, out: *String<.A = A, .allocator = alloc>) -> !AllocErr void
+    where
+        requires separated(self, out),
+    {
         return while lo == hi;
         self.nodes[tree.root.unwrap()].* match {
             .leaf { source, start } => {

@@ -20,9 +20,12 @@ pub pure fn loop_depth_weight(depth: u16) -> u64 {
 
 -- Compute loop-depth-weighted spill cost per VReg (higher = keep in register!).
 -- SIMD vectors receive a 2x spill penalty; rematerializable constants receive a 4x discount.
-pub fn compute_vreg_spill_weights(
-    func: *MachFunc<.A = A, .allocator = alloc>,
-) -> Vec<u64> where A :- Allocator, quote alloc: lift *A {
+pub fn compute_vreg_spill_weights(func: *MachFunc<.A = A, .allocator = alloc>) -> Vec<u64>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and kill(.heap) and system(),
+{
     let vc = func.vreg_count();
     let nb = func.block_count();
     var weights = Vec<u64>.new();
@@ -88,9 +91,12 @@ pub fn compute_vreg_spill_weights(
 -- Compute highest-weight bidirectional coalescing affinity partner per VReg:
 -- covers copy def<->use, directional tied def/use, AND hot loop back-edge/join arg<->param pairs
 -- so loop-carried accumulators and SIMD registers coalesce to zero-copy PRegs!
-pub fn compute_vreg_affinities(
-    func: *MachFunc<.A = A, .allocator = alloc>,
-) -> Vec<?VReg> where A :- Allocator, quote alloc: lift *A {
+pub fn compute_vreg_affinities(func: *MachFunc<.A = A, .allocator = alloc>) -> Vec<?VReg>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and kill(.heap) and system(),
+{
     let vc = func.vreg_count();
     let nb = func.block_count();
     var partner = Vec<?VReg>.new();
@@ -245,7 +251,12 @@ pub fn resolve_affinity_preg(
     affinity: *Vec<?VReg>,
     start_v: VReg,
     bank: usize,
-) -> ?PReg where A :- Allocator, quote alloc: lift *A {
+) -> ?PReg
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and read(affinity, affinity.buffer()) and system(),
+{
     var cur = start_v;
     for _ in 0usize..8usize {
         let ci = cur.index();
@@ -270,7 +281,12 @@ pub fn resolve_incoming_edge_arg_preg(
     bid: MachBlockId,
     pi: usize,
     bank: usize,
-) -> ?PReg where A :- Allocator, quote alloc: lift *A {
+) -> ?PReg
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and system(),
+{
     let preds = func.block_pred_slice(bid);
     for pri in 0usize..preds.len() {
         let pred_id = preds[pri].*;
@@ -302,9 +318,12 @@ pub struct EdgePeerAvoid {
 }
 
 impl EdgePeerAvoid {
-    pub fn build(
-        func: *MachFunc<.A = A, .allocator = alloc>,
-    ) -> Self where A :- Allocator, quote alloc: lift *A {
+    pub fn build(func: *MachFunc<.A = A, .allocator = alloc>) -> Self
+    where
+        A :- Allocator,
+        quote alloc: lift *A,
+        outcomes modify(func, .heap) and kill(.heap) and system(),
+    {
         let vc = func.vreg_count();
         let nb = func.block_count();
         var buckets = Vec<Vec<VReg>>.new();
@@ -364,7 +383,15 @@ impl EdgePeerAvoid {
         affinity: *Vec<?VReg>,
         v: VReg,
         bank: usize,
-    ) -> u32 where A :- Allocator, quote alloc: lift *A {
+    ) -> u32
+    where
+        A :- Allocator,
+        quote alloc: lift *A,
+        outcomes
+            modify(func, .heap)
+                and read(self, self.offsets.buffer(), self.peers.buffer(), affinity, affinity.buffer())
+                and system(),
+    {
         let vi = v.index();
         return 0u32 while vi + 1usize >= self.offsets.len();
         let s = self.offsets.get(vi).unwrap();

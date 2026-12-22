@@ -5,7 +5,7 @@
     remain authoritative for obligations already discharged.
 -}
 use lower.Lower;
-use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId, SymId}
 use luna_body_ir.{BodyIrBuilder, InstanceArgs, LocalMeta, RuntimeDelivery}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
@@ -169,7 +169,13 @@ impl:drops Lower {
                 let atom = fc.pool.env_atom(actual.env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
                 let source: luna_pool.EnvDeliverySource = atom.kind match {
                     .rigid_param => .from_env_param(atom.payload_b.as(u16)),
-                    .local_slot or .field_proj => .from_local_value(atom.payload_a),
+                    .local_slot if atom.payload_b == 0u32 => .from_local_value(atom.payload_a),
+                    .local_slot if atom.payload_b == 1u32 => .from_local_addr(atom.payload_a),
+                    .field_proj => .from_local_value(atom.payload_a),
+                    .global_singleton =>
+                        .from_global_static(
+                            GlobalRuntimeId.new(atom.payload_a).ok_or(IirVerifyErr.DanglingRuntimeEnv)!,
+                        ),
                     _ => return error IirVerifyErr.DanglingRuntimeEnv,
                 }
 

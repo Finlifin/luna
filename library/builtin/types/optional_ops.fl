@@ -12,8 +12,12 @@ use protocols.traits.Default;
 use types.tuple.Tuple;
 
 pub trait OptionalOps where T {
-    fn is_some(self) -> bool;
-    fn is_none(self) -> bool;
+    fn is_some(self) -> bool
+    where
+        outcomes self'drop_outcomes;
+    fn is_none(self) -> bool
+    where
+        outcomes self'drop_outcomes;
     fn is_some_and(self, pred: %c fn(T) -> bool) -> bool
     where
         c: Type.vars.Closure,
@@ -209,13 +213,17 @@ pub trait OptionalUnwrap :- OptionalOps<T> where T {
 }
 
 impl OptionalOps<T> for ?T where T {
-    fn is_some(self) -> bool =
+    fn is_some(self) -> bool
+    where
+        outcomes self'drop_outcomes =
         self match {
             _? => true,
             null => false,
         }
 
-    fn is_none(self) -> bool = not self.as(OptionalOps<T>).is_some();
+    fn is_none(self) -> bool
+    where
+        outcomes self'drop_outcomes = not self.as(OptionalOps<T>).is_some();
 
     fn is_some_and(self, pred: %c fn(T) -> bool) -> bool
     where

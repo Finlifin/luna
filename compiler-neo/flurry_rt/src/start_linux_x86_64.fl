@@ -260,7 +260,11 @@ pub fn flurry_rt_entry(
     argv_addr: usize,
     envp_addr: usize,
     main_fn: %c fn(*TaskContext) -> i32,
-) -> i32 where c: Type.vars.Closure {
+) -> i32
+where
+    c: Type.vars.Closure,
+    requires nonescaping_args(main_fn),
+{
     let _aux = unsafe { flurry_rt_init_from_env(argc, argv_addr, envp_addr) }
     var root_ctx = TaskContext.zeroed();
     let tid = linux.gettid();

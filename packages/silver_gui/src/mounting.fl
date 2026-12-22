@@ -95,6 +95,20 @@ where
     }
 }
 
+impl fixed.FixedSlot<fixed.Child<D, .Parts = T>> for Handle<K, .Parts = H>
+where
+    K: Symbol,
+    H,
+    requires Type.predicates.is_tuple(H),
+    D: Symbol,
+    T,
+    requires Type.predicates.is_tuple(T),
+{
+    fn accept_fixed(*self, declaration: *fixed.Child<D, .Parts = T>) {
+        self.accept(declaration);
+    }
+}
+
 impl Handle<.label> {
     pub fn set_text(*self, app: *SilverApp, text: String) -> !GuiErr void {
         let id? = self.current(app) else { return error GuiErr.NotMounted; }
@@ -422,9 +436,9 @@ where
                 and modify(slots)
                 and modify(app)
                 and kill(app)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
                 and system()
                 and modify(next_projection'cell),
     {
@@ -446,11 +460,12 @@ where
         requires Type.predicates.is_tuple(T),
     {
         inline for i in 0usize..T.arity() {
-            let declaration = nodes.elem_ptr(i);
-            let node = declaration.node;
-            self.resolve(model, node)#;
-            declaration.validate()!;
-            self.resolve_parts(model, declaration.parts)#!;
+            const E = T.ElementType(i);
+            inline if E :- fixed.FixedNode {
+                nodes.elem_ptr(i).as(fixed.FixedNode).resolve_fixed(self, model)#!;
+            } else {
+                meta.compilation.err("fixed children must be fixed.Child declarations")
+            }
         }
     }
 

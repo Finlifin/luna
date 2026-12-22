@@ -75,6 +75,10 @@ where
         self.entries.buffer()
     }
 
+    pub spec fn slots_buffer(*self) -> MemoryView {
+        self.slots.buffer()
+    }
+
     pub fn new() -> Self {
         SlotMap<V, .A = A, .allocator = alloc> {
             slots: Vec<SlotDir, .A = A, .allocator = alloc>.new(),
@@ -182,8 +186,8 @@ where
     pub fn try_insert(*self, value: V) -> !AllocErr SlotKey
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -217,8 +221,8 @@ where
     pub fn insert(*self, value: V) -> !DecideAllocErr(alloc) SlotKey
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -243,6 +247,7 @@ where
     where
         R,
         c: Type.vars.Closure,
+        requires nonescaping_args(f),
         outcomes
             modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
@@ -254,8 +259,8 @@ where
     pub fn replace(*self, key: SlotKey, value: V) -> ?V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -271,8 +276,8 @@ where
     pub fn replace_checked(*self, key: SlotKey, value: V) -> !SlotMapErr V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -286,8 +291,8 @@ where
     pub fn set(*self, key: SlotKey, value: V) -> bool
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -340,6 +345,7 @@ where
     where
         c: Type.vars.Closure,
         requires repeatable(f),
+        requires nonescaping_args(f),
         outcomes
             modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {

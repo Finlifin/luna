@@ -108,7 +108,12 @@ pub fn verify_allocation(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
     .check_callee_saved: bool = false,
-) -> !VerifyAllocErr void where A :- Allocator, quote alloc: lift *A {
+) -> !VerifyAllocErr void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and kill(.heap) and system(),
+{
     let n_blocks = func.block_count();
     return while n_blocks == 0usize;
 

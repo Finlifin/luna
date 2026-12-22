@@ -26,10 +26,107 @@ struct Operation {
 
 derive Copy, Clone for Operation;
 
+fn is_effect_decl(fc: *Fcu, input: UnitInput, d: DeclId) -> bool {
+    if input.for_decl(d) is scope? do {
+        if scope.owner(d) is owner? do {
+            return owner.item_tag matches .effect_def or .effect_group;
+        }
+        return false;
+    }
+    let meta = fc.metadata(d)! {
+        _ => return false,
+    }
+    return true while meta.operation_abi.is_some();
+    return false while meta.associated.is_empty();
+    let first = fc.associated(d, 0usize)! {
+        _ => return false,
+    }
+    let child_meta = fc.metadata(first)! {
+        _ => return false,
+    }
+    child_meta.operation_abi.is_some()
+}
+
+fn lookup_effect_decl(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
+    return null while name == SymId.empty;
+    for i in 0usize..input.range.len_usize() {
+        let o = input.hir.owners_slice()[i].*;
+        return input
+            .decl(
+                i,
+            ) while (o.item_tag matches .effect_def or .effect_group)
+            and o.name == name
+            and o.lexical_parent.is_none();
+    }
+
+    var found: ?DeclId = null;
+    if input.files is files? do {
+        if input.ranges is ranges? do {
+            if files.len() == ranges.len() {
+                for fi in 0usize..files.len() {
+                    let file = files[fi];
+                    let range = ranges[fi].*;
+                    let owners = file.owners_slice();
+                    for oi in 0usize..owners.len() {
+                        let o = owners[oi].*;
+                        continue while not (o.item_tag matches .effect_def or .effect_group)
+                            or o.name != name
+                            or o.lexical_parent.is_some();
+                        let d = DeclId.new(range.start + oi.as(u32))?;
+                        let same_pkg = file.pkg.* == input.hir.pkg.*;
+                        return d while same_pkg and o.module == input.hir.module.*;
+                        continue while not same_pkg and o.visibility != .public;
+                        continue while same_pkg and o.visibility == .private_vis;
+                        return null while found.is_some() and found != d;
+                        found = d;
+                    }
+                }
+            }
+        }
+    }
+
+    let boundary = fc.decls.first_local().as(usize);
+    let input_base: ?u32 = if input.range.start.as(usize) < boundary {
+        if DeclId.new(input.range.start) is first_id? do {
+            if fc.upstream(first_id) is img? do { img.decl_base.* } else { null }
+        } else {
+            null
+        }
+    } else {
+        null
+    }
+    for i in 0usize..boundary {
+        let id = DeclId.new(i.as(u32))?;
+        continue while input.for_decl(id).is_some();
+        let meta = fc.metadata(id)! {
+            _ => continue,
+        }
+        continue while meta.name != name or not is_effect_decl(fc, input, id);
+        let same_img = if input_base is base? do {
+            if fc.upstream(id) is img? do { img.decl_base.* == base } else { false }
+        } else {
+            false
+        }
+        return id while same_img and meta.module == input.hir.module.*.raw_u32();
+        continue while not meta.exported;
+        return null while found.is_some() and found != id;
+        found = id;
+    }
+    found
+}
+
 -- An operation group is a namespace. Resolve its member against the
 -- declaring owner, including when the group was imported under an alias.
-fn operation_ref(fc: *Fcu, input: UnitInput, head: HirNodeId) -> ?DeclId {
+fn operation_ref(fc: *Fcu, input: UnitInput, raw_head: HirNodeId) -> ?DeclId {
     let h = input.hir;
+    var head = raw_head;
+    if h.node(head) is raw_node? do {
+        if raw_node.element is .pattern(p) do {
+            if h.pat_tag(p) == .nf_pat and not raw_node.children.is_empty() {
+                head = h.child(head, 0usize)?;
+            }
+        }
+    }
     let node = h.node(head)?;
     let name = node.name?;
     if not node.children.is_empty() {
@@ -42,7 +139,10 @@ fn operation_ref(fc: *Fcu, input: UnitInput, head: HirNodeId) -> ?DeclId {
             }
         }
     }
-    sigs.reference(fc, input, head, name)
+    if sigs.reference(fc, input, head, name) is direct? do {
+        return direct while is_effect_decl(fc, input, direct);
+    }
+    lookup_effect_decl(fc, input, name)
 }
 
 fn operation_shape(fc: *Fcu, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u32, usize, ?usize> {
@@ -419,6 +519,95 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         operation_ref(fc, self.input.*, head).ok_or(ElabErr.UnknownName)
     }
 
+    fn arm_type_arg(*self, id: HirNodeId, depth: u32) -> !ElabErr ?TermId {
+        return error ElabErr.BudgetExhausted while depth >= 64u32;
+        let node = self.node(id);
+        if node.element is .pattern(p) do {
+            let tag = self.input.hir.*.pat_tag(p).unwrap();
+            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            binder.evidence = self.unit.*;
+            if self.input.default_owner.*.is_none() {
+                binder.alias_args = sigs.unit_alias_args(self.unit.*);
+            }
+            if tag == .nf_pat and not node.children.is_empty() {
+                let head = self.child(node, 0usize)!;
+                let head_node = self.node(head);
+                let head_name? = head_node.name else { return null; }
+                let head_decl? = sigs.reference(fc, self.input.*, head, head_name) else { return null; }
+                var arg_terms = Vec<TermId>.new();
+                for k in 1usize..node.children.len_usize() {
+                    let arg? = self.arm_type_arg(self.child(node, k)!, depth + 1u32)! else { return null; }
+                    arg_terms.push(arg);
+                }
+                return binder
+                    .ref
+                    .apply_terms(
+                        head_decl,
+                        arg_terms.as_slice(),
+                        Slice<SymId>.empty(),
+                        Slice<TermId>.empty(),
+                    )!;
+            }
+            if tag == .binding {
+                if node.name is name? do {
+                    if binder.ref.binding(name)! is bound? do {
+                        return bound;
+                    }
+                    if fc.strings.get(name) is text? do {
+                        if sigs.primitive(text) is prim? do {
+                            return prim;
+                        }
+                        if infra_scopes.integer_or_primitive(fc, text) is prim? do {
+                            return prim;
+                        }
+                    }
+                    if sigs.reference(fc, self.input.*, id, name) is decl? do {
+                        return binder.ref.named(decl)!;
+                    }
+                }
+            }
+            if self.resolve_pattern_type(id)! is resolved? do {
+                return null while resolved.has_runtime_env();
+                if self.nominal(resolved.core) is decl? do {
+                    if binder.ref.defaulted_head(decl) {
+                        return binder.ref.named(decl)!;
+                    }
+                }
+                return resolved.core;
+            }
+            return null;
+        }
+        self.type_at(id)!
+    }
+
+    fn arm_explicit_operation(*self, arm: HirNode, op_id: DeclId) -> !ElabErr ?Operation {
+        let (p, _) = self.arm_pattern(arm)!;
+        let head_id = self.child(p, 0usize)!;
+        let head_node = self.node(head_id);
+        if head_node.element is .pattern(pat_idx) do {
+            if self.input.hir.*.pat_tag(pat_idx) == .nf_pat and head_node.children.len_usize() > 1usize {
+                var args = Vec<TermId>.new();
+                for k in 1usize..head_node.children.len_usize() {
+                    let arg? = self.arm_type_arg(self.child(head_node, k)!, 0u32)! else {
+                        return error ElabErr.InvalidType;
+                    }
+                    args.push(arg);
+                }
+                return self.operation(op_id, args.as_slice())!;
+            }
+        }
+        null
+    }
+
+    fn arm_matches_operation(*self, arm: HirNode, op: Operation) -> !ElabErr bool {
+        let op_id = self.arm_operation(arm)!;
+        return false while op_id != op.id;
+        if self.arm_explicit_operation(arm, op_id)! is arm_op? do {
+            return self.same_operation(arm_op, op);
+        }
+        true
+    }
+
     fn check_arm_phase(*self, arm: HirNode, op: Operation) -> !ElabErr void {
         let (_, asynchronous) = self.arm_pattern(arm)!;
         let id = op.id;
@@ -473,14 +662,19 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             _ => return error ElabErr.InvalidPattern,
         }
 
-        let target = if op.abi < 2u32 { ty(self.signature_term(op.sig, 0usize)!) } else { result }
+        let target = if op.abi != 2u32 { ty(self.signature_term(op.sig, 0usize)!) } else { result }
         let outer = self.resume_type.*;
+        let outer_returns = self.returns.*;
         self.resume_type.* = ty(self.signature_term(op.sig, 0usize)!);
+        if op.abi == 3u32 {
+            self.returns.* = target;
+        }
 
         -- An arm runs outside its own boundary. Deliver Y by routing any
         -- computation through the ambient row before coercing its value.
         let checked = self.check(self.child(arm, 1usize)!, target, .deliver_value = true);
         self.resume_type.* = outer;
+        self.returns.* = outer_returns;
         let branch = checked!;
         words.push(.pat(pat));
         words.push(.absent);
@@ -566,7 +760,9 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let item = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!.owner(decl).unwrap();
         return error ElabErr.InvalidDeclaration while not item.modifiers.is_unsafe
             or item.modifiers.is_comptime;
-        let attrs = fc.decls.metadata(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let attrs = fc.metadata(decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
         let abi = attrs.abi.ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidDeclaration while fc.strings.get(abi) != "c";
 
@@ -921,7 +1117,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let plan = unit
             .body
             .compile_match(
-                row,
+                self.value_type(work),
                 arms.as_slice(),
                 .errors = row_errors.as_slice(),
                 .error_domains = domains.errors.view(),
@@ -1112,7 +1308,13 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.InvalidCall while fc.pool.extra_word(raw_sig, 1usize) != 2u32;
 
         let body_param = self.signature_term(raw_sig, 3usize)!;
-        let ret_term = self.signature_term(raw_sig, 0usize)!;
+        var ret_term = self.signature_term(raw_sig, 0usize)!;
+        for _ in 0usize..128usize {
+            break while fc.pool.tag_of(ret_term) != RawTermTag.refinement
+                or fc.pool.extra_slice(ret_term).len != 3u32
+                or fc.pool.extra_word(ret_term, 1usize) != TermId.ty_reachability.raw_u32();
+            ret_term = TermId.from_raw(fc.pool.extra_word(ret_term, 0usize).unwrap()).unwrap();
+        }
         return error ElabErr.InvalidType while not (fc.pool.tag_of(ret_term)
             matches .bound or .bound_large);
         let (r_depth, r_slot, _) = fc.pool.bound_parts(ret_term);
@@ -1236,7 +1438,11 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         for j in 1usize..n.children.len_usize() {
             let arm = self.node(self.child(n, j)!);
             let op_id = self.arm_operation(arm)!;
-            let op = self.operation(op_id, Slice<TermId>.empty())!;
+            let op = if self.arm_explicit_operation(arm, op_id)! is explicit_op? do {
+                explicit_op
+            } else {
+                self.operation(op_id, Slice<TermId>.empty())!
+            }
             var dup = false;
             for k in 0usize..ops.len() {
                 if self.same_operation(ops.get(k).unwrap(), op) {
@@ -1300,7 +1506,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let op = self.operation(op_id, Slice<TermId>.empty())! {
                 _ => continue,
             }
-            continue while op.abi < 2u32;
+            continue while op.abi != 2u32;
 
             let body_mark = self.unit.*.body.checkpoint();
             let slots_mark = self.unit.*.slots.len();
@@ -1421,7 +1627,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             for j in 1usize..n.children.len_usize() {
                 let arm = self.child(n, j)!;
-                if self.arm_operation(self.node(arm))! == id {
+                if (self.arm_matches_operation(self.node(arm), op)!) {
                     arms.push(arm);
                 }
             }
@@ -1847,4 +2053,230 @@ test async_runtime_use_installs_ops_row_and_dispatches_run_async {
         .panic
         .assert(expr_tests.program(bad_provider.as_str(), code.ref, .builtin_protocols = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2220.number);
+}
+
+test async_handler_arms_check_against_operation_output_not_handler_result {
+    var code = 0u16;
+    let defs =
+        "pub struct AsyncHandle where T { value: T, } "
+        "struct Pair { a: u32, b: u32, } "
+        "inline effect tick(); "
+        "pub trait Await { assoc Output: Type; fn await_value(self) -> #tick Self.Output; } "
+        "impl Await for AsyncHandle<T> where T { assoc Output: Type = T; "
+        "fn await_value(self) -> #tick T { self.value } } "
+        "async effect double(x: u32) -> u32; "
+        "async effect log_msg(x: u32); "
+        "enum DivErr { Zero } "
+        "async effect safe_div(a: u32, b: u32) -> !DivErr u32; "
+        "effect abort(code: u32, catch k: Continuation) -> NoReturn; ";
+
+    -- Async arms returning `u32`, `void`, and `!DivErr u32` inside blocks returning
+    -- unrelated types (`Tuple<u32, u32>`, `u64`, `u32`) must check against each
+    -- operation's declared output rather than the enclosing handler result.
+    let ok_tuple =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick Pair {{ "
+                "do {{ let a = double(3u32)#; let b = double(4u32)#; Pair {{ a: a.await, b: b.await }} }}# {{ "
+                "async double(x) => x * 2u32, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_tuple.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+
+    let ok_void =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick u64 {{ "
+                "do {{ let h = log_msg(1u32)#; h.await; 99u64 }}# {{ "
+                "async log_msg(_x) => {{}}, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_void.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+
+    let ok_err =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick u32 {{ "
+                "do {{ let h = safe_div(10u32, 0u32)#; "
+                "h.await! {{ .Zero => 0u32, }} }}# {{ "
+                "async safe_div(a, b) => if b == 0u32 {{ error DivErr.Zero }} else {{ a / b }}, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_err.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+
+    -- Early `return` inside an `async` handler arm returns the operation output, not the enclosing function result.
+    let ok_early_return =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick bool {{ "
+                "do {{ let h = double(4u32)#; h.await == 8u32 }}# {{ "
+                "async double(x) => {{ if x == 0u32 {{ return 0u32; }} x * 2u32 }}, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_early_return.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+
+    let bad_early_return =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick bool {{ "
+                "do {{ let h = double(4u32)#; h.await == 8u32 }}# {{ "
+                "async double(_x) => {{ return true; }}, }} }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_early_return.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Wrong async arm type (matching the handler block's `u64` instead of operation's `u32`) must reject.
+    let wrong_arm =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> #tick u64 {{ "
+                "do {{ let h = double(2u32)#; let _ = h.await; 7u64 }}# {{ "
+                "async double(_x) => 7u64, }} }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(wrong_arm.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Control: `catch k` continuation arms (`abi == 2`) still check against handler block result.
+    let ok_catch =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u64 {{ do {{ abort(1u32)#; 0u64 }}# {{ abort(c, _k) => c.as(u64), }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_catch.as_str(), code.ref, .builtin_protocols = true).unwrap();
+}
+
+test async_runtime_run_async_peels_return_reachability_refinement {
+    var code = 0u16;
+    let ok =
+        "effect yield_now(); "
+        "effect task_id() -> u64; "
+        "pub trait AsyncRuntime { "
+        "    fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> &self &body R "
+        "    where R, c: Type.vars.Closure; "
+        "} "
+        "struct LocalRt {} "
+        "impl AsyncRuntime for LocalRt { "
+        "    fn run_async(*self, body: %c fn() -> #[yield_now, task_id] R) -> &self &body R "
+        "    where R, c: Type.vars.Closure { "
+        "        body()# { yield_now() => (), task_id() => 1u64 } "
+        "    } "
+        "} "
+        "fn run(rt: *LocalRt) -> u32 { (do { yield_now()#; 7u32 }).use(rt) }";
+    let _ = expr_tests.program(ok, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("reachability run_async failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: non-type-parameter return type under reachability still rejects with InvalidType.
+    let bad =
+        "effect yield_now(); "
+        "pub trait AsyncRuntime { "
+        "    fn run_async(*self, body: %c fn() -> #[yield_now] u32) -> &self u32 "
+        "    where c: Type.vars.Closure; "
+        "} "
+        "struct LocalRt {} "
+        "impl AsyncRuntime for LocalRt { "
+        "    fn run_async(*self, body: %c fn() -> #[yield_now] u32) -> &self u32 "
+        "    where c: Type.vars.Closure { "
+        "        body()# { yield_now() => () } "
+        "    } "
+        "} "
+        "fn run(rt: *LocalRt) -> u32 { (do { yield_now()#; 7u32 }).use(rt) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.InvalidType,
+        );
+}
+
+test use_error_adapter_accepts_reachability_refined_error_result {
+    var code = 0u16;
+    let ok =
+        "pub trait HandleError where E, R { fn handle_error(*self, value: E) -> R; } "
+        "enum InnerErr { Bad } enum OuterErr { Wrapped } "
+        "struct Adapt {} "
+        "impl HandleError<InnerErr, !OuterErr T> for Adapt where T { "
+        "    fn handle_error(*self, err: InnerErr) -> !OuterErr T { error OuterErr.Wrapped } "
+        "} "
+        "struct Buf { v: u32, } "
+        "fn produce(b: *Buf) -> &b !InnerErr u32 { b.v.* } "
+        "fn run(b: *Buf) -> !OuterErr u32 { var a = Adapt {}; produce(b).use(a.ref) }";
+    let _ = expr_tests.program(ok, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("reachability .use error adapter failed {} {}", code, err'tag_name),
+    }
+}
+
+test effect_handler_arms_resolve_parameterized_ops_and_ignore_non_effect_collisions {
+    var code = 0u16;
+
+    -- Positive 1: parameterized effect handler arm with explicit type args (incl. multi-instantiation).
+    let param_ok =
+        "pub effect on_evict(k: K, v: V) -> void where K, V; "
+        "fn trigger() -> #[on_evict<u64, u32>, on_evict<u64, bool>] void { "
+        "    on_evict<u64, u32>(1u64, 2u32)#; "
+        "    on_evict<u64, bool>(3u64, true)#; "
+        "} "
+        "fn run() -> u32 { "
+        "    var acc = 0u32; "
+        "    trigger()# { "
+        "        on_evict<u64, u32>(_k, v) => { acc += v; }, "
+        "        on_evict<u64, bool>(_k, flag) => { if flag { acc += 1u32; } }, "
+        "    } "
+        "    acc "
+        "}";
+    let _ = expr_tests.program(param_ok, code.ref)! {
+        err => std.panic.panic("parameterized effect arm failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    -- Negative: wrong explicit type arg in parameterized handler arm rejects.
+    let param_bad =
+        "pub effect on_evict(k: K, v: V) -> void where K, V; "
+        "fn trigger() -> #on_evict<u64, u32> void { on_evict<u64, u32>(1u64, 2u32)#; } "
+        "fn run() { trigger()# { on_evict<u64, bool>(_k, _v) => {}, } }";
+    std.panic.assert(expr_tests.program(param_bad, code.ref).is_err());
+
+    -- Positive 2: effect operation resolves cleanly even when a non-effect `fn` shares its spelling.
+    code = 0u16;
+    let collision_ok =
+        "pub mod helper { pub comptime fn emit_diag(x: u32) -> void {} } "
+        "pub effect emit_diag(x: u32); "
+        "fn work() -> #emit_diag void { emit_diag(1u32)#; } "
+        "fn run() -> u32 { var n = 0u32; work()# { emit_diag(v) => { n += v; }, } n }";
+    let _ = expr_tests.program(collision_ok, code.ref)! {
+        err => std.panic.panic("effect name collision failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    -- Positive 3: `effect enum` groups remain accepted by `operation_ref` in `#Group` rows.
+    code = 0u16;
+    let group_ok =
+        "effect enum Report { count() -> u32, message(n: u32), } "
+        "fn report() -> #Report u32 { Report.message(2u32)#; Report.count()# } "
+        "fn run() -> u32 { report()# { Report.count() => 42u32, Report.message(_n) => (), } }";
+    let _ = expr_tests.program(group_ok, code.ref)! {
+        err => std.panic.panic("effect enum group failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
 }

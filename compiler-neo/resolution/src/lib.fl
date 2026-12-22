@@ -8,14 +8,17 @@ pub use solver.{
     CapabilityKind,
     InherentMatch,
     MemberInstances,
+    NoNormalizer,
     PatternProtoKind,
     PatternViewWitness,
     ResourceTraits,
     SelectOutcome,
+    TermNormalizer,
     match_inherent,
     member_instances,
     select_infer_impl,
     select_trait_impl,
+    select_trait_impl_with_normalizer,
 }
 
 pub use associated.{has_pending_specialization, normalize_assoc_type, signature_phase}

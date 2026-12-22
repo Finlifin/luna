@@ -23,8 +23,8 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
             let t? = self.term(id) else { return error FreezeErr.InvalidReference; }
             let .meta(m) = t else { return id; }
             let slot? = self.metas.get(m.index()) else { return error FreezeErr.InvalidReference; }
-            return id while not slot.solution.is_valid();
-            id = slot.solution;
+            let next? = slot.solution else { return id; }
+            id = next;
         }
         error FreezeErr.CycleDetected
     }
@@ -66,8 +66,8 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
                     return error FreezeErr.CycleDetected while exclude == m;
 
                     let slot? = self.metas.get(m.index()) else { return error FreezeErr.InvalidReference; }
-                    if slot.solution.is_valid() {
-                        stack.try_push(Visit { id: slot.solution })!;
+                    if slot.solution is next? do {
+                        stack.try_push(Visit { id: next })!;
                     } else {
                         return error FreezeErr.UnresolvedMeta(m) while required;
                     }

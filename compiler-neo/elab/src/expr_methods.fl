@@ -12,7 +12,7 @@ use luna_fcu.Fcu;
 use luna_fcu.ImplIndexBuilder;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{EnvDeliverySource, RawTermTag, RuntimeEnvId, TermId, TypeRef}
-use luna_resolution.{LocalImplEntry, SelectOutcome, select_trait_impl}
+use luna_resolution.{LocalImplEntry, SelectOutcome, select_trait_impl_with_normalizer}
 use sigs.Binder;
 use std.prelude.*;
 use unit_elab.ElabErr;
@@ -29,6 +29,7 @@ struct Invocation {
     -- A shape proof permits signature checking before the receiver's
     -- actual constructor arguments are available to the VM.
     open_receiver: bool = false,
+    narrowed_receiver: ?TypeRef = null,
 }
 
 derive Copy, Clone for Invocation;
@@ -52,6 +53,19 @@ struct Inherent {
     parent: DeclId,
     inputs: Vec<TypeRef>,
     open_receiver: bool = false,
+    receiver_type: ?TypeRef = null,
+}
+
+fn is_abstract_type_tag(tag: RawTermTag) -> bool {
+    tag
+        matches .bound
+        or .bound_large
+        or .rigid_type
+        or .comptime_call
+        or .field_type
+        or .variant_field_type
+        or .associated_type
+        or .associated_type_call
 }
 
 impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
@@ -172,8 +186,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let u = self.unit.*;
         let plans = self.delivery(t)!;
         let items = plans.as_slice();
+        var norm = requirements
+            .ElabNormalizer<
+                fc> {
+            pt: pt,
+            input: self.input.*,
+            steps: u.budgets.steps.*,
+            caller: self.source_owner(),
+            site: self.site.*,
+        }
         let trial = u.probe(commit) do || -> #[emit_diag, comptime_side_effect] ?SelectOutcome {
-            select_trait_impl(
+            select_trait_impl_with_normalizer(
                 pt,
                 t,
                 iface,
@@ -182,6 +205,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 u.overlay,
                 u.inf,
                 u.ptc,
+                norm.ref,
                 .builder = u.body,
                 .delivery = items,
             )
@@ -191,6 +215,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         result match {
             .selected(w) => w,
             .no_matching_impl => null,
+            .unresolved_requirement(
+                _,
+            ) => if commit { error ElabErr.UnresolvedMandatoryObligation } else { null },
             .budget_exceeded => error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count } => {
                 let msg =
@@ -280,6 +307,42 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         infra_methods.specialize_ref(fc, signature, iface, t, args, nested)
     }
 
+    fn caller_mounted_module(*self) -> u32 {
+        if self.input.*.for_decl(self.source_owner()) is caller_file? do {
+            if caller_file.owner(self.source_owner()) is caller_owner? do {
+                return caller_owner.module.raw_u32();
+            }
+            return caller_file.hir.module.*.raw_u32();
+        }
+        if fc.metadata(self.source_owner()) is caller_meta! do {
+            return caller_meta.module;
+        }
+        self.input.*.hir.module.*.raw_u32()
+    }
+
+    fn same_mounted_image(*self, id: DeclId) -> bool {
+        let caller_img? = fc.upstream(self.source_owner()) else { return false; }
+        let target_img? = fc.upstream(id) else { return false; }
+        caller_img.decl_base.* == target_img.decl_base.*
+    }
+
+    fn mounted_member_visible(*self, id: DeclId, row: luna_fcu.DeclMeta) -> bool {
+        return true while row.exported or row.public_member;
+        if self.input.*.for_decl(id) is target_file? do {
+            if self.input.*.for_decl(self.source_owner()) is caller_file? do {
+                if target_file.owner(id) is target_owner? do {
+                    if caller_file.owner(self.source_owner()) is caller_owner? do {
+                        return true while target_owner.visibility == .public;
+                        return false while target_file.hir.pkg.* != caller_file.hir.pkg.*;
+                        return target_owner.visibility != .private_vis
+                            or target_owner.module == caller_owner.module;
+                    }
+                }
+            }
+        }
+        self.same_mounted_image(id) and row.module == self.caller_mounted_module()
+    }
+
     fn visible_trait(*self, iface: DeclId) -> bool {
         if self.input.*.for_decl(iface) is scope? do {
             let row = scope.owner(iface).unwrap();
@@ -288,7 +351,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let row = fc.metadata(iface)! {
             _ => return false,
         }
-        return false while not row.exported or row.associated.is_empty();
+        let same_mod = self.same_mounted_image(iface) and row.module == self.caller_mounted_module();
+        return false while (not row.exported and not same_mod) or row.associated.is_empty();
         sigs.lookup(fc, self.input.*, row.name) == iface
     }
 
@@ -397,11 +461,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
             continue while self.method_id(iface, name).is_none() or not self.visible_trait(iface);
 
-            let comptime_source = if fc.decls.source(iface) is row? do {
-                row.owner.modifiers.is_comptime
-            } else {
-                false
-            }
+            let comptime_source = sigs.is_comptime_decl(fc, iface);
 
             continue while comptime_source != staged;
             let instances = self.method_instances(iface, t)!;
@@ -636,6 +696,45 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         false
     }
 
+    fn proven_concrete_type(*self, t: TypeRef) -> ?TypeRef {
+        return null while not is_abstract_type_tag(fc.pool.tag_of(t.core));
+        let tests = self.unit.*.type_tests.as_slice();
+        var i = tests.len();
+        while i > 0usize {
+            i -= 1usize;
+            let fact = tests[i].*;
+            continue while not fact.equal;
+            var candidate: ?TypeRef = null;
+            if fact.lhs == t and not is_abstract_type_tag(fc.pool.tag_of(fact.rhs.core)) {
+                candidate = fact.rhs;
+            } else if fact.rhs == t and not is_abstract_type_tag(fc.pool.tag_of(fact.lhs.core)) {
+                candidate = fact.lhs;
+            } else if
+                not t.has_runtime_env()
+                    and not fact.rhs.has_runtime_env()
+                    and not is_abstract_type_tag(fc.pool.tag_of(fact.rhs.core))
+                    and (self.unit.*.ptc.prove(.ty_eq(t.core, fact.rhs.core), .pool = fc.pool)
+                        matches .proved(_))
+            {
+                candidate = fact.rhs;
+            } else if
+                not t.has_runtime_env()
+                    and not fact.lhs.has_runtime_env()
+                    and not is_abstract_type_tag(fc.pool.tag_of(fact.lhs.core))
+                    and (self.unit.*.ptc.prove(.ty_eq(t.core, fact.lhs.core), .pool = fc.pool)
+                        matches .proved(_))
+            {
+                candidate = fact.lhs;
+            }
+            if candidate is concrete? do {
+                if concrete != t {
+                    return concrete;
+                }
+            }
+        }
+        null
+    }
+
     fn inherent_member(*self, t: TypeRef, name: SymId, constant: bool) -> !ElabErr ?Inherent {
         var picked: ?Inherent = null;
         var depth: ?u32 = null;
@@ -666,7 +765,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         _ => return error ElabErr.InvalidDeclaration,
                     }
 
-                    continue while not row.exported;
+                    continue while not self.mounted_member_visible(id, row);
                 }
                 let result =
                     luna_resolution
@@ -700,6 +799,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
 
+        if picked matches null {
+            if self.proven_concrete_type(t) is concrete? do {
+                if self.inherent_member(concrete, name, constant)! is found? do {
+                    var narrowed = found;
+                    if narrowed.receiver_type.is_none() {
+                        narrowed.receiver_type = concrete;
+                    }
+                    picked = narrowed;
+                }
+            }
+        }
+
         -- A type parameter proven to be a tuple via `Type.predicates.is_tuple(T)`
         -- may invoke unconstrained parametric inherent methods on `Tuple`
         -- (for example `src_ptr.elem_ptr(i)` inside `inline for`).
@@ -730,7 +841,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             let row = fc.metadata(id)! {
                                 _ => return error ElabErr.InvalidDeclaration,
                             }
-                            continue while not row.exported;
+                            continue while not self.mounted_member_visible(id, row);
                         }
 
                         let words = fc.pool.extra_slice(entry.subject);
@@ -859,7 +970,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             owner.evidence = self.unit.*;
             requirements.check(self.pt.*, self.unit.*, owner.ref, owner.owner.node, inputs)!;
         }
-        let specialized = self.instance_signature(sig, parent, t, inputs, member.id.*)!;
+        let subject = member.receiver_type.*.unwrap_or(t);
+        let specialized = self.instance_signature(sig, parent, subject, inputs, member.id.*)!;
         return specialized while not member.open_receiver.*;
 
         -- An inherent impl on `Tuple<.Es = Es>` spells `Self` as `Tuple<.Es = Es>`.
@@ -1038,7 +1150,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 return error ElabErr.InvalidCall while qualified.is_some();
                 return error self.missing_member(id, t, name, "method");
             }
-            t = self.pointee(t).unwrap();
+            let inner = self.pointee(t).unwrap();
+            t = self.value_operand(inner).unwrap_or(inner);
         }
         error ElabErr.BudgetExhausted
     }
@@ -1093,9 +1206,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     "method",
                     .iface = iface,
                 ) while self.method_id(iface, name).is_none();
-            return null while self.trial_method(t, iface, arguments, false)!.is_none();
-
-            return self.commit_method(n, t, name, receiver, iface, arguments)!;
+            if self.trial_method(t, iface, arguments, false)!.is_some() {
+                return self.commit_method(n, t, name, receiver, iface, arguments)!;
+            }
+            if self.proven_concrete_type(t) is concrete? do {
+                if self.trial_method(concrete, iface, arguments, false)!.is_some() {
+                    var inv = self.commit_method(n, concrete, name, receiver, iface, arguments)!;
+                    inv.narrowed_receiver = concrete;
+                    return inv;
+                }
+            }
+            return null;
         }
         let picked = self.inherent_member(t, name, false)!;
 
@@ -1116,6 +1237,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 by_ref: by_ref,
                 subject: t,
                 open_receiver: member.open_receiver,
+                narrowed_receiver: member.receiver_type,
             }
         }
         let static_member =
@@ -1169,8 +1291,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         var inferred = Vec<TypeRef>.new();
-        let iface? = self.trait_member(t, name, inferred.ref)! else { return null; }
-        self.commit_method(n, t, name, receiver, iface, inferred.as_slice())!
+        if self.trait_member(t, name, inferred.ref)! is iface? do {
+            return self.commit_method(n, t, name, receiver, iface, inferred.as_slice())!;
+        }
+        if self.proven_concrete_type(t) is concrete? do {
+            inferred.clear();
+            if self.trait_member(concrete, name, inferred.ref)! is iface? do {
+                var inv = self.commit_method(n, concrete, name, receiver, iface, inferred.as_slice())!;
+                inv.narrowed_receiver = concrete;
+                return inv;
+            }
+        }
+        null
     }
 
     -- Lookup has chosen an unambiguous subject. Never reload a pointee
@@ -1187,24 +1319,40 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- A generic method keeps its own frame until its arguments
         -- have been inferred. Compare Self in that frame, but take
         -- the address of the actual receiver in the caller's frame.
-        var expected = subject.core;
+        let resolved = invocation.narrowed_receiver.unwrap_or(subject);
+        let narrowed = invocation.narrowed_receiver.is_some() and resolved != subject;
+        var expected = resolved.core;
         if fc.pool.tag_of(first) == RawTermTag.pointer {
             let member =
                 calls
                     .static_target(self.unit.*.body.body, invocation.callee, invocation.witness.is_some())!;
             if member is decl? do {
                 if (self.member_binder(decl)!) {
-                    expected = fc.pool.try_lift_under_binders(subject.core, 1u32).unwrap();
+                    expected = fc.pool.try_lift_under_binders(resolved.core, 1u32).unwrap();
                 }
             }
         }
         if fc.pool.tag_of(first) == RawTermTag.pointer and fc.pool.data_of(first) == expected.raw_u32() {
             let target = self.pointer_to(subject);
-            call.receiver = if actual == subject {
+            let adapted = if actual == subject {
                 return error self.packed_address() while self.projects_packed_field(receiver);
                 self.emit(n, RawOp.address_of, receiver.raw_u32().as(u64), target)
             } else {
                 self.coerce(n, receiver, target)!
+            }
+            if narrowed {
+                return error ElabErr.TypeMismatch while subject.env != resolved.env
+                    or not (self.unit.*.ptc.prove(.ty_eq(subject.core, resolved.core), .pool = fc.pool)
+                        matches .proved(_));
+                call.receiver = self
+                    .unit
+                    .*
+                    .body
+                    .block(Slice<ExprId>.empty(), adapted, self.pointer_to(resolved), .span = n.span)! {
+                    _ => return error ElabErr.InvalidExpression,
+                }
+            } else {
+                call.receiver = adapted;
             }
         } else {
             if
@@ -1215,9 +1363,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             {
                 self.reject_static_move(actual)!;
             }
-            if actual != subject {
-                call.receiver = self.coerce(n, receiver, subject)!;
+            var adapted = if actual != subject { self.coerce(n, receiver, subject)! } else { receiver }
+            if narrowed {
+                adapted = self.coerce(n, adapted, resolved)!;
             }
+            call.receiver = adapted;
         }
         call
     }
@@ -1589,5 +1739,350 @@ test proven_tuple_receiver_resolves_parametric_tuple_inherent_methods {
     std
         .panic
         .assert(expr_tests.program(specialized.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+}
+
+test inline_type_equality_narrows_inherent_methods_fields_and_optional_patterns {
+    var code = 0u16;
+    let compound =
+        "pub trait Copy {} "
+        "struct Color { r: u32, } "
+        "impl Copy for Color {} "
+        "struct Linear { r: u32, } "
+        "impl Color { "
+        "    fn to_linear(self) -> Linear { Linear { r: self.r } } "
+        "    fn red_ref(*self) -> u32 { self.r.* } "
+        "} "
+        "struct Fill { c: Linear, } "
+        "fn assign(target: *D, value: *F) where F :- Copy, D { "
+        "    inline if D == ?Fill and F == Color { "
+        "        let _ = value.*.r; "
+        "        let _ = value.red_ref(); "
+        "        let _ = value.*.red_ref(); "
+        "        let out: ?Fill = Fill { c: value.*.to_linear() }; "
+        "        target.* = out; "
+        "    } "
+        "}";
+    let _ = expr_tests.program(compound, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("compound inline equality failed {} {}", code, err'tag_name),
+    }
+
+    let field_narrow =
+        "pub trait Copy {} "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "pure fn field_ptr(ptr: *S, comptime k: Symbol) -> &ptr *FieldType(S, k) where S; "
+        "struct Score { x: u32, } "
+        "impl Copy for Score {} "
+        "impl Score { fn eq_score(self, other: Score) -> bool { self.x == other.x } } "
+        "struct Pair { a: Score, b: ?Score, } "
+        "fn check_field(p: *Pair, q: *Pair, comptime flag: bool, comptime k: Symbol) -> bool { "
+        "    inline if flag { "
+        "        const F = FieldType(Pair, k); "
+        "        let a = field_ptr(p, k); "
+        "        let b = field_ptr(q, k); "
+        "        inline if F == Score { "
+        "            a.*.eq_score(b.*) "
+        "        } else { "
+        "            inline if F == ?Score { "
+        "                a.* match { "
+        "                    x? => b.* match { y? => x.eq_score(y), null => false }, "
+        "                    null => b.* match { _? => false, null => true }, "
+        "                } "
+        "            } else { false } "
+        "        } "
+        "    } else { false } "
+        "}";
+    let _ = expr_tests.program(field_narrow, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("field_narrow failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: calling inherent method without an active type equality stays rejected.
+    code = 0u16;
+    let unguarded =
+        "pub trait Copy {} "
+        "struct Color { r: u32, } "
+        "impl Color { fn to_linear(self) -> u32 { self.r } } "
+        "fn bad(value: *F) -> u32 where F :- Copy { value.*.to_linear() }";
+    std.panic.assert(expr_tests.program(unguarded, code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+}
+
+test inline_type_equality_narrows_trait_methods_and_open_trait_test_defers {
+    var code = 0u16;
+    let trait_narrow =
+        "pub trait OptOps { fn is_some(*self) -> bool; } "
+        "impl OptOps for ?T where T { fn is_some(*self) -> bool { self.* match { _? => true, null => false } } } "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "pure fn field_ptr(ptr: *S, comptime k: Symbol) -> &ptr *FieldType(S, k) where S; "
+        "struct Pair { a: u32, b: ?u32, } "
+        "fn check_opt(p: *Pair, comptime flag: bool, comptime k: Symbol) -> bool { "
+        "    inline if flag { "
+        "        const F = FieldType(Pair, k); "
+        "        let b = field_ptr(p, k); "
+        "        inline if F == ?u32 { "
+        "            b.*.is_some() and b.*.as(OptOps).is_some() "
+        "        } else { false } "
+        "    } else { false } "
+        "}";
+    let _ = expr_tests.program(trait_narrow, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("trait_narrow failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: calling a trait method on an unnarrowed FieldType stays rejected with E2201.
+    code = 0u16;
+    let unnarrowed_trait =
+        "pub trait OptOps { fn is_some(*self) -> bool; } "
+        "impl OptOps for ?T where T { fn is_some(*self) -> bool { self.* match { _? => true, null => false } } } "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "pure fn field_ptr(ptr: *S, comptime k: Symbol) -> &ptr *FieldType(S, k) where S; "
+        "struct Pair { a: u32, b: ?u32, } "
+        "fn bad(p: *Pair, comptime k: Symbol) -> bool { "
+        "    let b = field_ptr(p, k); "
+        "    b.*.is_some() "
+        "}";
+    std.panic.assert(expr_tests.program(unnarrowed_trait, code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+
+    -- Positive: `inline if F :- Copy` on open `FieldType(Ps, key)` with a conditional blanket `Copy`
+    -- impl defers cleanly instead of raising E2901 on `SelectOutcome.unresolved_requirement`.
+    code = 0u16;
+    let open_copy_test =
+        "pub trait Copy {} "
+        "impl Copy for u32 {} "
+        "impl Copy for ?T where T, requires T :- Copy {} "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "pure fn field_ptr(ptr: *S, comptime k: Symbol) -> &ptr *FieldType(S, k) where S; "
+        "fn need_copy(x: *T) -> bool where T, requires T :- Copy { true } "
+        "fn check_copy(p: *Ps, comptime flag: bool, comptime key: Symbol) -> bool where Ps { "
+        "    inline if flag { "
+        "        const F = FieldType(Ps, key); "
+        "        inline if F :- Copy { "
+        "            need_copy(field_ptr(p, key)) "
+        "        } else { false } "
+        "    } else { false } "
+        "}";
+    let _ = expr_tests.program(open_copy_test, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("open_copy_test failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: calling `need_copy` outside `inline if F :- Copy` still rejects.
+    code = 0u16;
+    let missing_copy_guard =
+        "pub trait Copy {} "
+        "impl Copy for u32 {} "
+        "impl Copy for ?T where T, requires T :- Copy {} "
+        "pure comptime fn FieldType(comptime S: Type, comptime k: Symbol) -> Type { .struct_field_type'builtin(S, k) } "
+        "pure fn field_ptr(ptr: *S, comptime k: Symbol) -> &ptr *FieldType(S, k) where S; "
+        "fn need_copy(x: *T) -> bool where T, requires T :- Copy { true } "
+        "fn bad_copy(p: *Ps, comptime flag: bool, comptime key: Symbol) -> bool where Ps { "
+        "    inline if flag { "
+        "        need_copy(field_ptr(p, key)) "
+        "    } else { false } "
+        "}";
+    std.panic.assert(expr_tests.program(missing_copy_guard, code.ref, .builtin_protocols = true).is_err());
+}
+
+test method_lookup_peels_reachability_under_pointer_receiver {
+    var code = 0u16;
+    let ok =
+        "struct Slice { len: usize } "
+        "impl Slice { fn touch(*self) -> usize { self.len.* } } "
+        "struct Buf { data: u32 } "
+        "fn view(b: *Buf) -> &b Slice { Slice { len: 1usize } } "
+        "fn run(b: *Buf) -> usize { let mut_s = view(b); mut_s.ref.touch() }";
+    let body = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("reachability pointer receiver failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.address_of));
+    std
+        .panic
+        .assert(
+            expr_tests.contains(body.ref, RawOp.call) or expr_tests.contains(body.ref, RawOp.call_simple),
+        );
+
+    code = 0u16;
+    let bad =
+        "struct Slice { len: usize } "
+        "struct Buf { data: u32 } "
+        "fn view(b: *Buf) -> &b Slice { Slice { len: 1usize } } "
+        "fn run(b: *Buf) -> usize { let mut_s = view(b); mut_s.ref.missing() }";
+    std.panic.assert(expr_tests.program(bad, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+}
+
+test mounted_inherent_member_visible_inside_same_mounted_image_only {
+    let path = std.fmt.format("/tmp/luna-mounted-vis-{}.flimg", std.process.id());
+    let up_src =
+        "pub struct Boxed { n: u32 } "
+        "impl Boxed { "
+        "    private fn secret(*self) -> u32 { self.n.* } "
+        "    fn helper(*self) -> u32 { self.secret() } "
+        "    pub fn run(*self) -> u32 { self.helper() } "
+        "} "
+        "pub mod inner { "
+        "    pub struct Hidden { n: u32 } "
+        "    impl Hidden { private fn only_inner(*self) -> u32 { self.n.* } } "
+        "} "
+        "pub fn peek(h: *inner.Hidden) -> u32 { h.only_inner() }";
+    var up_len = 0usize;
+    var run_decl = DeclId.new(0u32).unwrap();
+    var peek_decl = DeclId.new(0u32).unwrap();
+    let key = do {
+        var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let hir = expr_tests.frontend(up_src, fc.ref.strings);
+        let range = fc.ref.decls.register_hir(hir.ref);
+        up_len = range.len_usize();
+        let unit_in = input.UnitInput.new(hir.ref, range).unwrap();
+        literals.prepare_literals(fc.ref, unit_in);
+        do {
+            var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+            for i in 0usize..range.len_usize() {
+                let d = unit_in.decl(i).unwrap();
+                let owner = unit_in.owner(d).unwrap();
+                continue while owner.item_tag matches .mod_def or .use_stmt or .impl_use_stmt;
+                let sig = infra_headers.elaborate_decl_sig(pt.ref, unit_in, d)# {
+                    emit_diag(
+                        diag,
+                    ) => std.panic.panic("up sig {} {}", diag.code.number, diag.message.as_str()),
+                }
+                std
+                    .panic
+                    .assert(
+                        fc
+                            .ref
+                            .decls
+                            .set_signature(
+                                d,
+                                luna_pool.TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap(),
+                            ),
+                    );
+                if fc.ref.strings.get(owner.name) == "run" {
+                    run_decl = d;
+                } else if fc.ref.strings.get(owner.name) == "peek" {
+                    peek_decl = d;
+                }
+            }
+        }
+        var candidates = ImplIndexBuilder.new();
+        let built = infra_impls.collect_impls(fc.ref, unit_in, candidates.ref)# {
+            emit_diag(diag) => std.panic.panic("up impl {} {}", diag.code.number, diag.message.as_str()),
+        }
+        built.unwrap();
+        fc.ref.impl_index.* = candidates.freeze();
+        fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
+    }
+
+    var mounted = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    mounted.mount_upstream_flimg(path.as_str(), key).unwrap();
+
+    -- Positive: re-elaborating mounted `Boxed.run` sees same-module non-`pub` `Boxed.helper`.
+    let hydrated_hir = expr_tests.frontend(up_src, mounted.ref.strings);
+    let hydrated_range = luna_base.ExtraSlice.new(0u32, up_len.as(u32)).unwrap();
+    let hydrated_in = input.UnitInput.new(hydrated_hir.ref, hydrated_range).unwrap();
+    literals.prepare_literals(mounted.ref, hydrated_in);
+    do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        let body = freeze.elaborate_fn_body(pt.ref, hydrated_in, run_decl)# {
+            emit_diag(
+                diag,
+            ) =>
+                std
+                    .panic
+                    .panic("mounted same-image call failed {} {}", diag.code.number, diag.message.as_str()),
+        }
+        let _ = body.unwrap();
+    }
+
+    -- Negative 1: sibling module inside the SAME mounted image cannot call `private fn only_inner`.
+    var sib_code = 0u16;
+    do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        let res = freeze.elaborate_fn_body(pt.ref, hydrated_in, peek_decl)# {
+            emit_diag(diag) => {
+                sib_code = diag.code.number;
+            },
+        }
+        std.panic.assert(res matches error ElabErr.UnknownName);
+    }
+    std.panic.assert_eq(sib_code, luna_base.diag_codes.E2201.number);
+
+    -- Negative 2: downstream local crate calling mounted non-`pub` `Boxed.helper` still rejects with E2201.
+    let down_hir = expr_tests.frontend("fn outside(b: *Boxed) -> u32 { b.helper() }", mounted.ref.strings);
+    let down_range = mounted.ref.decls.register_hir(down_hir.ref);
+    let down_in = input.UnitInput.new(down_hir.ref, down_range).unwrap();
+    literals.prepare_literals(mounted.ref, down_in);
+    let outside_decl = down_in.decl(0usize).unwrap();
+    do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        let sig = infra_headers.elaborate_decl_sig(pt.ref, down_in, outside_decl)# {
+            emit_diag(diag) => std.panic.panic("down sig {} {}", diag.code.number, diag.message.as_str()),
+        }
+        std
+            .panic
+            .assert(
+                mounted
+                    .ref
+                    .decls
+                    .set_signature(
+                        outside_decl,
+                        luna_pool.TypeId.from_term(mounted.ref.pool, sig.unwrap()).unwrap(),
+                    ),
+            );
+    }
+    var err_code = 0u16;
+    do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        let res = freeze.elaborate_fn_body(pt.ref, down_in, outside_decl)# {
+            emit_diag(diag) => {
+                err_code = diag.code.number;
+            },
+        }
+        std.panic.assert(res matches error ElabErr.UnknownName);
+    }
+    std.panic.assert_eq(err_code, luna_base.diag_codes.E2201.number);
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test const_open_comptime_type_call_preserves_ensures_tuple_methods {
+    var code = 0u16;
+    let defs =
+        "pub struct List where T {} "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "impl Tuple<.Es = Es> where Es: List<Type> { "
+        "    pub pure comptime fn arity() -> usize { 1usize } "
+        "} "
+        "pub pure comptime fn Capture(pat: str) -> R: Type where ensures Type.predicates.is_tuple(R) { "
+        "    Tuple<str> "
+        "} "
+        "pub pure comptime fn Plain(pat: str) -> Type { str } ";
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime pat: str) -> usize {{ const OutT: Type = Capture(pat); "
+                "inline if OutT.arity() > 0usize {{ 1usize }} else {{ 0usize }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("const open Capture(pat).arity() failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    -- Negative: without `ensures Type.predicates.is_tuple(R)`, `OutT.arity()` still rejects with E2201.
+    code = 0u16;
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime pat: str) -> usize {{ const OutT: Type = Plain(pat); OutT.arity() }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                matches error ElabErr.UnknownName,
+        );
     std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
 }

@@ -62,7 +62,16 @@ impl:types Lower {
                             .ok_or(IirVerifyErr.DanglingRuntimeEnv)!,
                     );
             } else if a.kind == .rigid_param and a.payload_a == self.body.*.owner.*.raw_u32() {
-                atoms.push(self.remap.get(a.payload_b.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!);
+                if self.remap.get(a.payload_b.as(usize)) is mapped? do {
+                    atoms.push(mapped);
+                } else if
+                    self.body.*.env_params_slice().is_empty()
+                        and a.payload_b.as(usize) < self.out.*.env_params.len()
+                {
+                    atoms.push(a);
+                } else {
+                    return error IirVerifyErr.DanglingRuntimeEnv;
+                }
             } else {
                 atoms.push(a);
             }
@@ -81,6 +90,7 @@ impl:types Lower {
         let body = self.body.*;
         let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
         var ty = body.ty_of(root).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let root_ty = ty;
         let inputs = body.env_params_slice();
         let formal = if inputs.is_empty() {
             RuntimeEnvId.empty
@@ -133,10 +143,41 @@ impl:types Lower {
             ty = TypeRef.with_env(first(fc.pool, ty.core)!, ty.env);
         }
 
-        let selected = self.specialize(ty)!;
+        var selected = self.specialize(ty)!;
         var base = selected.core;
-        while fc.pool.tag_of(base) == RawTermTag.error_qualified {
+        for _ in 0usize..128usize {
+            let tag = fc.pool.tag_of(base);
+            break while tag != RawTermTag.error_qualified
+                and tag != RawTermTag.effect_qualified
+                and tag != RawTermTag.refinement;
             base = first(fc.pool, base)!;
+        }
+
+        if fc.pool.tag_of(base) matches .associated_type_call or .comptime_call {
+            var peeled_root = root_ty;
+            for _ in 0usize..128usize {
+                let tag = fc.pool.tag_of(peeled_root.core);
+                break while tag != RawTermTag.error_qualified
+                    and tag != RawTermTag.effect_qualified
+                    and tag != RawTermTag.refinement;
+                peeled_root = TypeRef.with_env(first(fc.pool, peeled_root.core)!, peeled_root.env);
+            }
+            let spec_root = self.specialize(peeled_root)!;
+            var root_base = spec_root.core;
+            for _ in 0usize..128usize {
+                let tag = fc.pool.tag_of(root_base);
+                break while tag != RawTermTag.error_qualified
+                    and tag != RawTermTag.effect_qualified
+                    and tag != RawTermTag.refinement;
+                root_base = first(fc.pool, root_base)!;
+            }
+            if
+                root_base != TermId.ty_noreturn
+                    and not (fc.pool.tag_of(root_base) matches .associated_type_call or .comptime_call)
+            {
+                selected = spec_root;
+                base = root_base;
+            }
         }
 
         let ret =

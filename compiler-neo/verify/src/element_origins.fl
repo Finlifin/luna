@@ -3,10 +3,9 @@
     argument can be phantom, and a pointer in the result is a fresh
     borrowing obligation rather than the element stored behind it.
 -}
-use luna_base.DeclId;
 use luna_body_ir.ExprId;
 use luna_fcu.Fcu;
-use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use luna_pool.{RawTermTag, RuntimeAtomKind, RuntimeEnvId, SemanticPool, TermId, TypeRef}
 use luna_resolution.PtcSolver;
 use passes.VerifyErr;
 use places.Place;
@@ -34,18 +33,50 @@ fn scalar(pool: *SemanticPool, result: TermId) -> bool {
     false
 }
 
+fn env_all_global_singletons(pool: *SemanticPool, env: RuntimeEnvId) -> bool {
+    return true while env.is_empty();
+    let n = pool.env_len(env);
+    for i in 0usize..n {
+        let atom? = pool.env_atom(env, i) else { return false; }
+        return false while atom.kind != RuntimeAtomKind.global_singleton;
+    }
+    true
+}
+
+fn quote_runtime_args_all_global(pool: *SemanticPool, core: TermId, env: RuntimeEnvId) -> bool {
+    return false while pool.tag_of(core) != RawTermTag.nominal;
+    let n = pool.extra_slice(core).len_usize();
+    for i in 2usize..n.max(2usize) {
+        let item = term(pool, core, i)! {
+            _ => return false,
+        }
+        continue while pool.sort(item) != .runtime_val;
+        let itag = pool.tag_of(item);
+        continue while itag == RawTermTag.runtime_global;
+        return false while itag != RawTermTag.hole or env.is_empty();
+        let data = pool.data_of(item);
+        return false while data / 65_536u32 != 2u32;
+        let atom? = pool.env_atom(env, (data % 65_536u32).as(usize)) else { return false; }
+        return false while atom.kind != RuntimeAtomKind.global_singleton;
+    }
+    true
+}
+
 -- Prove emptiness from the closed representation. Never infer it from
 -- missing graph edges or an unresolved normal form. Visit each kind of
 -- array element once and bound the work for recursive or shared layouts.
 fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
-    return false while not ty.env.is_empty();
+    return false while not ty.env.is_empty()
+        and not (transported and env_all_global_singletons(fc.pool, ty.env));
     return true while scalar(fc.pool, ty.core);
 
     var pending = Vec<TypeRef>.new();
     pending.push(ty);
     var remaining = 4096usize;
     while pending.pop() is member? do {
-        return false while not member.env.is_empty() or remaining == 0usize;
+        return false while remaining == 0usize;
+        return false while not member.env.is_empty()
+            and not (transported and env_all_global_singletons(fc.pool, member.env));
         remaining -= 1usize;
         let core = fc.pool.callback_base(member.core);
         continue while scalar(fc.pool, core);
@@ -59,7 +90,7 @@ fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
             }
             return false while children.len() > remaining - pending.len();
             for i in 0usize..children.len() {
-                pending.push(TypeRef.pure_core(children.get(i).unwrap()));
+                pending.push(TypeRef.with_env(children.get(i).unwrap(), member.env));
             }
             continue;
         }
@@ -82,12 +113,20 @@ fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
 
         -- A nominal carrying `quote` runtime parameters can bind a global
         -- singleton (empty local `env`) while still referencing storage.
+        -- For transported owned values (`transported == true`), global
+        -- singleton allocator handles (such as `DefaultAllocator.default`)
+        -- do not borrow caller/receiver storage, while local/param/field
+        -- quote handles remain strictly rejected.
         if tag matches .nominal or .nominal_nullary {
             let decl? = luna_resolution.nominal_head(fc, core) else { return false; }
             let meta = fc.metadata(decl)! {
                 _ => return false,
             }
-            return false while meta.has_quote_params;
+            if meta.has_quote_params {
+                return false while not transported
+                    or not env_all_global_singletons(fc.pool, member.env)
+                    or not quote_runtime_args_all_global(fc.pool, core, member.env);
+            }
         }
 
         -- A generic result can be an owning descriptor with no pointer
@@ -101,11 +140,16 @@ fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
                 }
                 continue while fc.pool.sort(item) != .ty;
                 return false while pending.len() >= remaining;
-                pending.push(TypeRef.pure_core(item));
+                pending.push(TypeRef.with_env(item, member.env));
             }
         }
         let all = luna_resolution
-            .resource_fields(fc, TypeRef.pure_core(core), .all_layouts = true, .require_resolved = true)! {
+            .resource_fields(
+                fc,
+                TypeRef.with_env(core, member.env),
+                .all_layouts = true,
+                .require_resolved = true,
+            )! {
             _ => return false,
         }
         return false while all.len() > remaining - pending.len();
@@ -137,30 +181,20 @@ fn fields(fc: *Fcu, t: TermId) -> !VerifyErr Vec<TermId> {
                 items.push(term(pool, t, 2usize + 2usize * i)!);
             }
         },
-        .nominal => {
-            let stored = luna_resolution.resource_fields(fc, TypeRef.pure_core(t), .all_layouts = true)! {
-                _ => return items,
-            }
-            for i in 0usize..stored.len() {
-                items.push(stored.get(i).unwrap().core);
+        .field_type or .variant_field_type => items.push(term(pool, t, 0usize)!),
+        .comptime_call => {
+            if pool.extra_word(t, 1usize) == TermId.ty_type.raw_u32() {
+                for i in 4usize..pool.extra_slice(t).len_usize() {
+                    let arg = term(pool, t, i)!;
+                    if pool.sort(arg) == .ty {
+                        items.push(arg);
+                    }
+                }
             }
         },
-        .normal_form_type => {
+        .nominal or .normal_form_type => {
             let stored = luna_resolution
                 .resource_fields(fc, TypeRef.pure_core(t), .all_layouts = true, .require_resolved = true)! {
-                .MissingLayout => {
-                    let raw? = pool.extra_word(t, 0usize) else { return items; }
-                    let decl? = DeclId.new(raw) else { return items; }
-                    let meta = fc.metadata(decl)! {
-                        _ => return items,
-                    }
-                    return items while meta.kind != .vector;
-                    let elem = term(pool, t, 2usize)!;
-                    if pool.sort(elem) == .ty {
-                        items.push(elem);
-                    }
-                    return items;
-                },
                 _ => return items,
             }
             for i in 0usize..stored.len() {
@@ -172,7 +206,12 @@ fn fields(fc: *Fcu, t: TermId) -> !VerifyErr Vec<TermId> {
     items
 }
 
-fn parameters(fc: *Fcu, result: TermId, .proof: ?*PtcSolver = null) -> !VerifyErr Vec<TermId> {
+fn parameters(
+    fc: *Fcu,
+    result: TermId,
+    .proof: ?*PtcSolver = null,
+    .include_rigid: bool = false,
+) -> !VerifyErr Vec<TermId> {
     var out = Vec<TermId>.new();
     var pending = Vec<TermId>.new();
     var seen = Vec<TermId>.new();
@@ -191,7 +230,10 @@ fn parameters(fc: *Fcu, result: TermId, .proof: ?*PtcSolver = null) -> !VerifyEr
                 continue;
             }
         }
-        if open_parameter(fc.pool, item) {
+        if
+            open_parameter(fc.pool, item)
+                or (include_rigid and fc.pool.tag_of(item) == RawTermTag.rigid_type)
+        {
             out.push(item);
             if proof is solver? do {
                 if solver.proven_constructor(fc.pool, item) is concrete? do {
@@ -226,7 +268,7 @@ fn carries_element(fc: *Fcu, input: TermId, keys: Slice<TermId>, proof: ?*PtcSol
         let arg = term(pool, input, i)!;
         return true while keys.contains(arg.ref);
         continue while pool.sort(arg) != .ty;
-        let nested = parameters(fc, arg, .proof = proof)!;
+        let nested = parameters(fc, arg, .proof = proof, .include_rigid = true)!;
         for j in 0usize..nested.len() {
             let key = nested.get(j).unwrap();
             return true while keys.contains(key.ref);
@@ -242,7 +284,7 @@ fn transport(
     .proof: ?*PtcSolver = null,
 ) -> !VerifyErr Vec<Place> {
     var roots = Vec<Place>.new();
-    let keys = parameters(fc, result, .proof = proof)!;
+    let keys = parameters(fc, result, .proof = proof, .include_rigid = true)!;
     return roots while keys.is_empty();
     let pool = fc.pool;
     let count = pool.extra_word(function, 1usize).ok_or(VerifyErr.CfgMalformed)!;
@@ -278,7 +320,7 @@ fn transport(
             -- parameter's spelling. Dereferencing a proven pointer
             -- transports the pointee's contents, never its address.
             if proof is solver? do {
-                if open_parameter(pool, t) {
+                if open_parameter(pool, t) or pool.tag_of(t) == RawTermTag.rigid_type {
                     if solver.proven_constructor(pool, t) is concrete? do {
                         if pool.tag_of(concrete) == RawTermTag.pointer {
                             let child =
@@ -291,7 +333,11 @@ fn transport(
                                         indirect: current.indirect,
                                     },
                                 );
-                        } else if concrete != t and not open_parameter(pool, concrete) {
+                        } else if
+                            concrete != t
+                                and not open_parameter(pool, concrete)
+                                and pool.tag_of(concrete) != RawTermTag.rigid_type
+                        {
                             paths
                                 .push(
                                     Input { ty: concrete, path: current.path, indirect: current.indirect },
@@ -322,7 +368,7 @@ fn transport(
                 -- Reject paths wider than Place only when the omitted
                 -- branch would contribute a real source to the result.
                 if field and (current.path.depth >= Place.MAX_DEPTH or j > 255usize) {
-                    let nested = parameters(fc, child, .proof = proof)!;
+                    let nested = parameters(fc, child, .proof = proof, .include_rigid = true)!;
                     for k in 0usize..nested.len() {
                         let key = nested.get(k).unwrap();
                         return error VerifyErr
@@ -356,7 +402,7 @@ fn abstract_inputs(fc: *Fcu, function: TermId) -> !VerifyErr Vec<Place> {
         continue while pool.tag_of(inner) != RawTermTag.rigid_type;
         if roots.is_empty() {
             let result = term(pool, function, 0usize)!;
-            let keys = parameters(fc, result)!;
+            let keys = parameters(fc, result, .include_rigid = true)!;
             return roots while keys.is_empty();
         }
         let path = Place { root: .param, ordinal: i.as(u32) }

@@ -403,7 +403,9 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
         var words = Vec<u32>.new();
         var members = Vec<u32>.new();
         let summary = if self.upstream(id) is image? do {
-            let s? = image.summary(self.pool, id.raw_u32() - image.decl_base.*)! else { return null; }
+            let local = id.raw_u32() - image.decl_base.*;
+            let s? = image.summary(self.pool, local)! else { return null; }
+            members = image.effect_members(self.pool, local)!;
             for j in 0usize..7usize {
                 let data = image.summary_extra(s.range(j).unwrap())!;
                 for k in 0usize..s.range(j).unwrap().len_usize() {

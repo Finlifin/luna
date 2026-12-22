@@ -29,6 +29,7 @@ struct DropCell {
     field: u32,
     path: ExtraSlice,
     temporary: bool,
+    is_pattern_scrutinee: bool = false,
     address: PtrRef,
     alive: PtrRef,
     ty: TermId,
@@ -131,6 +132,18 @@ impl:drops Writer {
         self.effect_slot(self.frame.module.*.kind(ty)!)
     }
 
+    fn inst_is_pattern_scrutinee(*self, subject: u32) -> bool {
+        let u = self.frame.unit.*;
+        for i in 0usize..u.inst_count() {
+            let id = IirInstId.new(i.as(u32)).unwrap();
+            let view = IirInstView<.unit = u> { id: id }
+            if view is .match_op(sw) do {
+                return true while sw.scrutinee.raw_u32() == subject;
+            }
+        }
+        false
+    }
+
     fn prepare_drops(*self) -> !LlvmBackendErr void {
         let u = self.frame.unit.*;
         for i in 0usize..u.inst_count() {
@@ -148,8 +161,10 @@ impl:drops Writer {
             continue while self.drops.find_cell(subject, field, temporary, path).is_some();
             var ty = TermId.ty_unit;
             var active = false;
+            var is_pattern_scrutinee = false;
             var address: ?PtrRef = null;
             if temporary {
+                is_pattern_scrutinee = self.inst_is_pattern_scrutinee(subject);
                 ty = self.frame.core(IirInstId.new(subject).unwrap())!;
                 address = self.temp_storage(subject, ty)!;
             } else {
@@ -173,6 +188,7 @@ impl:drops Writer {
                         field: field,
                         path: path,
                         temporary: temporary,
+                        is_pattern_scrutinee: is_pattern_scrutinee,
                         address: address.unwrap(),
                         alive: alive,
                         ty: ty,
@@ -184,9 +200,13 @@ impl:drops Writer {
     fn save_temp(*self, id: IirInstId, value: Operand) {
         return while self.ir.terminated.* or self.drops.cells.is_empty();
         var saved = false;
+        var suppress_source_clear = false;
         for i in 0usize..self.drops.cells.len() {
             let temp = self.drops.cells.get(i).unwrap();
             continue while not temp.temporary or temp.subject != id.raw_u32();
+            if temp.is_pattern_scrutinee {
+                suppress_source_clear = true;
+            }
             if not saved {
                 self.ir.store(temp.address, value);
                 saved = true;
@@ -194,7 +214,7 @@ impl:drops Writer {
             self.ir.store(temp.alive, self.ir.number(.integer(1u32), 1u64));
         }
 
-        if saved {
+        if saved and not suppress_source_clear {
             self.move_source(id);
         }
         let unit = self.frame.unit.*;
@@ -252,9 +272,18 @@ impl:drops Writer {
     -- A move transfers a subtree. Ancestor destructors and siblings
     -- retain their independent flags.
     fn move_source(*self, id: IirInstId) {
+        self.move_source_at(id, Slice<u32>.empty());
+    }
+
+    fn move_source_at(*self, id: IirInstId, extra_path: Slice<u32>) {
         return while self.drops.cells.is_empty();
         let unit = self.frame.unit.*;
-        var path = Vec<u32>.new();
+        var path = Vec<u32>.with_capacity(extra_path.len() + 2usize);
+        var ep = extra_path.len();
+        while ep > 0usize {
+            ep -= 1usize;
+            path.push(extra_path[ep].*);
+        }
         var current = id;
         for _ in 0usize..unit.inst_count() {
             let view = IirInstView<.unit = unit> { id: current }
@@ -282,6 +311,9 @@ impl:drops Writer {
                     current = p.base;
                 },
                 .cleanup_scope(c) => current = c.value,
+                .optional_present(x) => current = x,
+                .error_wrap(e) if e.kind != .error_check => current = e.source,
+                .unsafe_scope(inner) => current = inner,
                 _ => return,
             }
         }
@@ -825,4 +857,59 @@ test only_the_active_variant_drops_each_nested_array_element_once {
     let block = u.encode([x, y, scope, result].as_slice(), [1u32].as_slice());
     u.root = u.append(RawIirOp.block, block, u.return_ty, e, span);
     exercise_cleanup(pool.ref, u, method, .info = metadata.ref);
+}
+
+test wave26d_move_source_peels_optional_and_unsafe_wrappers {
+    var pool = SemanticPool.new();
+    var u = emit_data.test_unit(pool.ref);
+    let e = RuntimeEnvId.empty;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let v = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
+    let opt_core = pool.alloc_term(RawTermTag.optional, TermId.ty_u32.raw_u32());
+    let opt_ty = TypeId.from_term(pool.ref, opt_core).unwrap();
+    let decl = DeclId.new(9u32).unwrap();
+    let method = PhysicalCodegenKey {
+        decl: decl,
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .zero_default_alloc,
+        dispatch_hash: Digest128.ZERO,
+    }
+    u.locals.push(TypeRef.pure_core(TermId.ty_u32));
+    u.locals.push(TypeRef.pure_core(TermId.ty_u32));
+    u.locals.push(TypeRef.pure_core(opt_core));
+    u.deliveries.push(RuntimeDelivery { target_hole: 0u16, source: .from_local_addr(1u32) });
+
+    -- local 0 = 100u32 (drop adds 100 to local 1 if NOT suppressed); local 1 = 42u32.
+    let v0 = u.append(RawIirOp.lit_u64, 100u64, u.return_ty, e, s);
+    let v1 = u.append(RawIirOp.lit_u64, 42u64, u.return_ty, e, s);
+    let let0 = u.append(RawIirOp.let_local, u.encode([v0].as_slice(), [0u32].as_slice()), v, e, s);
+    let let1 = u.append(RawIirOp.let_local, u.encode([v1].as_slice(), [1u32].as_slice()), v, e, s);
+
+    -- Move local 0 through unsafe_scope -> optional_present -> let_local(2).
+    let read0 = u.append(RawIirOp.local, 0u64, u.return_ty, e, s);
+    let safe0 =
+        u
+            .append(
+                RawIirOp.unsafe_scope,
+                u.encode([read0].as_slice(), Slice<u32>.empty()),
+                u.return_ty,
+                e,
+                s,
+            );
+    let wrapped =
+        u.append(RawIirOp.optional_present, u.encode([safe0].as_slice(), Slice<u32>.empty()), opt_ty, e, s);
+    let let2 = u.append(RawIirOp.let_local, u.encode([wrapped].as_slice(), [2u32].as_slice()), v, e, s);
+
+    -- Cleanup scope attempts to drop local 0; peeled move must have zeroed its drop flag.
+    let drop_words = [0u32, u32.MAX, 0u32, decl.raw_u32(), 0u32, 0u32, 1u32];
+    let drop_pkt = u.encode(Slice<IirInstId>.empty(), drop_words.as_slice());
+    let drop0 = u.append(RawIirOp.drop_call, drop_pkt, v, e, s);
+    u.bind_callee(drop0, method);
+    let scope =
+        u.append(RawIirOp.cleanup_scope, u.encode([let2, drop0].as_slice(), Slice<u32>.empty()), v, e, s);
+
+    let out = u.append(RawIirOp.local, 1u64, u.return_ty, e, s);
+    let blk = u.encode([let0, let1, scope, out].as_slice(), [1u32].as_slice());
+    u.root = u.append(RawIirOp.block, blk, u.return_ty, e, s);
+    exercise_cleanup(pool.ref, u, method);
 }

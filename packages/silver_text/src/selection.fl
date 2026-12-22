@@ -193,6 +193,7 @@ impl TextPos {
     pub fn hit_test(source: *S, candidates: RunRange, point: Vec2, shaper: *TextShaper, atlas: *GlyphAtlas) -> ?Self
     where
         S :- SelectionSource,
+        requires separated(shaper, atlas),
         outcomes
             read(source)
                 and modify(shaper, atlas)
@@ -223,10 +224,12 @@ impl TextPos {
         let i? = best else { return null; }
         let run = source.run_at(i);
         let length = run.text.len();
+        let bx = run.bounds.x;
+        let by = run.bounds.y;
         let layout = shaper.layout_text(atlas, run.text, run.style, run.wrap_width)! {
             _ => return null,
         }
-        Self.new(i, layout.hit_test_caret(point.x - run.bounds.x, point.y - run.bounds.y).min(length))
+        Self.new(i, layout.hit_test_caret(point.x - bx, point.y - by).min(length))
     }
 
     pub fn word(self, text: str) -> TextSelection {
@@ -285,7 +288,11 @@ impl TextSelection {
 
     -- Count and copy use exactly the same separators. The status bar can
     -- observe the byte count without constructing a clipboard string.
-    fn visit(self, source: *S, output: ?*String) -> usize where S :- SelectionSource {
+    fn visit(self, source: *S, output: *String, write_output: bool) -> usize
+    where
+        S :- SelectionSource,
+        requires separated(source, output),
+    {
         let (start, end) = self.ordered();
         let n = source.run_count();
         return 0usize while self.is_empty() or start.run >= n;
@@ -309,11 +316,11 @@ impl TextSelection {
                 else => source.separator(previous, prev_y, run.bounds.y),
             }
             let part? = run.text.slice(lo, hi) else { continue; }
-            if output is out? do {
+            if write_output {
                 if not separator.is_empty() {
-                    out.push_str(separator);
+                    output.push_str(separator);
                 }
-                out.push_str(part);
+                output.push_str(part);
             }
             total += separator.len() + part.len();
             prev_group = group;
@@ -324,18 +331,21 @@ impl TextSelection {
     }
 
     pub fn byte_len(self, source: *S) -> usize where S :- SelectionSource {
-        self.visit(source, null)
+        var scratch = String.new();
+        self.visit(source, scratch.ref, false)
     }
 
     pub fn text(self, source: *S) -> String where S :- SelectionSource {
         var out = String.new();
-        let _ = self.visit(source, out.ref);
+        let _ = self.visit(source, out.ref, true);
         out
     }
 
     pub fn rects(self, source: *S, runs: RunRange, shaper: *TextShaper, atlas: *GlyphAtlas) -> Vec<Rect>
     where
         S :- SelectionSource,
+        requires separated(source, shaper),
+        requires separated(shaper, atlas),
         outcomes
             read(source)
                 and modify(shaper, atlas)
@@ -361,10 +371,11 @@ impl TextSelection {
             let lo = if i == start.run { run.text.floor_char_boundary(start.byte.as(u64)).as(usize) } else { 0usize }
             let hi = if i == end.run { run.text.floor_char_boundary(end.byte.as(u64)).as(usize) } else { run.text.len() }
             continue while lo >= hi;
+            let bounds = run.bounds;
             let layout = shaper.layout_text(atlas, run.text, run.style, run.wrap_width)! {
                 _ => continue,
             }
-            append_rects(layout.ref, lo, hi, run.bounds, result.ref);
+            append_rects(layout.ref, lo, hi, bounds, result.ref);
         }
         result
     }

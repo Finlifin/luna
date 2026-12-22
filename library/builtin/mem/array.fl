@@ -13,7 +13,7 @@ use protocols.patterns.{ListPatternView, StableListPatternView}
 use protocols.resources.{Clone, Copy, Drop}
 use protocols.traits.Default;
 use types.tuple.Tuple;
-use verification.{read, write}
+use verification.{MemoryView, read, write}
 
 pub use primitives.Array;
 
@@ -346,6 +346,7 @@ impl Array<T, N> where T, N: usize {
         U,
         c: Type.vars.Closure,
         requires repeatable(f),
+        requires nonescaping_args(f),
     {
         var src = ArrayIter<T, N> { index: 0, storage: MaybeUninit<Array<T, N>>.new(self) }
         var out = VariadicArrayBuffer<U, N>.uninit();
@@ -365,6 +366,7 @@ impl Array<T, N> where T, N: usize {
         E,
         c: Type.vars.Closure,
         requires repeatable(f),
+        requires nonescaping_args(f),
     {
         var src = ArrayIter<T, N> { index: 0, storage: MaybeUninit<Array<T, N>>.new(self) }
         var out = VariadicArrayBuffer<U, N>.uninit();
@@ -470,6 +472,10 @@ impl Index<usize> for Array<T, N> where T, N: usize {
 
 impl IntoIterator for Array<T, N> where T, N: usize {
     assoc Iter: Type = ArrayIter<T, N>;
+
+    spec fn iter_view(self) -> MemoryView {
+        self'reach
+    }
 
     fn into_iter(self) -> ArrayIter<T, N> {
         ArrayIter<T, N> { index: 0, storage: MaybeUninit<Array<T, N>>.new(self) }

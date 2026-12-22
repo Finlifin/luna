@@ -1,7 +1,7 @@
 {-
     `luna_hydrate.ids` — Compact `discrete_tag` 4-byte handles for hydration linker entities.
-    Dense IDs follow `{ invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF }` (4 bytes, full capacity,
-    typed `.invalid` sentinel variant); `BranchBbTarget` preserves its 2-bit hot/cold tag.
+    Dense IDs follow `{ at: 0..0xFFFF_FFFF }` (leaving `0xFFFF_FFFF` as the automatic 4B
+    `?Id` `null` niche); `BranchBbTarget` preserves its 2-bit hot/cold tag.
 -}
 use builtin.fmt.{ByteWriter, Debug}
 use std.hash.{Hash, Hasher}
@@ -12,7 +12,6 @@ use std.sync.{Send, Sync}
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum HydrationNodeId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -64,8 +63,6 @@ impl HydrationNodeId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -75,7 +72,6 @@ impl HydrationNodeId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum GlobalSymId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -127,8 +123,6 @@ impl GlobalSymId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -138,7 +132,6 @@ impl GlobalSymId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum InputCguId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -190,8 +183,6 @@ impl InputCguId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -201,7 +192,6 @@ impl InputCguId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum OutputSecId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -253,8 +243,6 @@ impl OutputSecId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -264,7 +252,6 @@ impl OutputSecId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum GlobalSecId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -316,8 +303,6 @@ impl GlobalSecId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -327,7 +312,6 @@ impl GlobalSecId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum LocalBbId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -359,8 +343,6 @@ impl LocalBbId {
         return null while i >= 0xFFFF_FFFFusize;
         Self.at(i.as(u32))
     }
-
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 

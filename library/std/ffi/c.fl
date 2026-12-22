@@ -1,4 +1,5 @@
 use attrs.compilation.inline_always;
+use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.{align_of, raw_ptr, raw_read, raw_write, size_of}
 use ffi.c_str.with_cstr;
 use mem.allocator.{Allocator, DefaultAllocator}
@@ -64,6 +65,14 @@ impl Copy for Ptr<T> where T: Type {}
 impl Eq for Ptr<T> where T: Type {
     fn eq(*self, other: *Self) -> bool {
         self.raw.* == other.raw.*
+    }
+}
+
+impl Debug for Ptr<T> where T: Type {
+    fn write_debug(*self, output: *W) -> !W.Err builtin.void where W :- ByteWriter {
+        output.write_str("Ptr(")!;
+        self.raw.as(Debug).write_debug(output)!;
+        output.write_str(")")
     }
 }
 
@@ -151,6 +160,14 @@ impl Copy for ConstPtr<T> where T: Type {}
 impl Eq for ConstPtr<T> where T: Type {
     fn eq(*self, other: *Self) -> bool {
         self.raw.* == other.raw.*
+    }
+}
+
+impl Debug for ConstPtr<T> where T: Type {
+    fn write_debug(*self, output: *W) -> !W.Err builtin.void where W :- ByteWriter {
+        output.write_str("ConstPtr(")!;
+        self.raw.as(Debug).write_debug(output)!;
+        output.write_str(")")
     }
 }
 
@@ -335,10 +352,13 @@ pub pure comptime fn EffectiveReturnType(raw_ret: Type, .non_null_return: bool =
 mod dl {
     ^attrs.abi(.system)
     pub unsafe fn LoadLibraryW(path: usize) -> usize;
+
     ^attrs.abi(.system)
     pub unsafe fn GetProcAddress(handle: usize, name: usize) -> usize;
+
     ^attrs.abi(.system)
     pub unsafe fn FreeLibrary(handle: usize) -> i32;
+
     ^attrs.abi(.system)
     pub unsafe fn MultiByteToWideChar(page: u32, flags: u32, src: usize, len: i32, dst: usize, cap: i32) -> i32;
 
@@ -393,7 +413,11 @@ impl DynamicLib {
         let handle = with_cstr(
             path,
             |cpath| {
-                inline if build.target.is_windows() { unsafe { dl.open_windows(cpath.addr()) } } else { unsafe { dl.dlopen(cpath.addr(), RTLD_NOW + RTLD_LOCAL) } }
+                inline if build.target.is_windows() {
+                    unsafe { dl.open_windows(cpath.addr()) }
+                } else {
+                    unsafe { dl.dlopen(cpath.addr(), RTLD_NOW + RTLD_LOCAL) }
+                }
             },
         ) match {
             h! => h,
@@ -410,7 +434,11 @@ impl DynamicLib {
         let addr = with_cstr(
             name,
             |cname| {
-                inline if build.target.is_windows() { unsafe { dl.GetProcAddress(h, cname.addr()) } } else { unsafe { dl.dlsym(h, cname.addr()) } }
+                inline if build.target.is_windows() {
+                    unsafe { dl.GetProcAddress(h, cname.addr()) }
+                } else {
+                    unsafe { dl.dlsym(h, cname.addr()) }
+                }
             },
         ) match {
             a! => a,

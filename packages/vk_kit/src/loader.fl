@@ -64,7 +64,9 @@ impl VkLoader {
         -- Vulkan 1.0 loaders predate vkEnumerateInstanceVersion.
         let f? = self.enumerate_instance_version.* else { return VkApiVersion.V1_0; }
         var raw_version = VkApiVersion.V1_0.raw_bits();
-        vk_check(f(raw_version.ref))!;
+
+        -- SAFETY: vkEnumerateInstanceVersion writes `raw_version` synchronously before returning.
+        vk_check(unsafe { f(raw_version.ref) })!;
         VkApiVersion.from_raw(raw_version)
     }
 
@@ -79,7 +81,9 @@ impl VkLoader {
         var create_info = VkInstanceCreateInfo.new(c.ConstPtr<VkApplicationInfo>.from_flurry_ptr(app_info.ref));
         var instance: ?VkInstance = null;
         let create_fn = self.create_instance_fn.*;
-        let res = create_fn(create_info.ref, null, instance.ref);
+
+        -- SAFETY: vkCreateInstance reads `create_info` and writes `instance` synchronously before returning.
+        let res = unsafe { create_fn(create_info.ref, null, instance.ref) }
         vk_check(res)!;
         let handle? = instance else { return error VkErr.InitializationFailed; }
         VkInstanceGuard { handle: handle, destroy_fn: self.destroy_instance_fn.* }

@@ -8,10 +8,30 @@ use luna_fcu.{Fcu, ImplRequirement}
 use luna_pool.{TermId, TypeRef}
 use ptc.{Evidence, PtcProp}
 use search.{Query, Search, TrialErr}
+use solver.TermNormalizer;
 use std.mem.Allocator;
 use std.prelude.*;
 
-impl:requirements Search<OA, oa, IA, ia, PA, pa>
+fn contains_rigid_type(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
+    return true while depth >= 64u32;
+    let tag = pool.tag_of(term);
+    return true while tag == luna_pool.RawTermTag.rigid_type;
+    if luna_pool.data_is_term(tag) {
+        if TermId.from_raw(pool.data_of(term)) is child? do {
+            return true while contains_rigid_type(pool, child, depth + 1u32);
+        }
+    }
+    let count = pool.extra_slice(term).len_usize();
+    for i in 0usize..count {
+        continue while not pool.extra_is_term(term, i);
+        if TermId.from_raw(pool.extra_word(term, i).unwrap()) is child? do {
+            return true while contains_rigid_type(pool, child, depth + 1u32);
+        }
+    }
+    false
+}
+
+impl:requirements Search<OA, oa, IA, ia, PA, pa, .N = N>
 where
     OA :- Allocator,
     quote oa: lift *OA,
@@ -19,6 +39,8 @@ where
     quote ia: lift *IA,
     PA :- Allocator,
     quote pa: lift *PA,
+    N: Type,
+    requires N :- TermNormalizer,
 {
     fn prove(*self, prop: PtcProp) -> Evidence {
         let result = self.ptc.*.prove_in(prop, self.unit.*.pool, self.fuel.*);
@@ -459,14 +481,292 @@ where
         solver.AssocOutcome.budget_exceeded
     }
 
+    fn structural_product_copy(*self, query: Query, depth: u32) -> search.Choice {
+        return search.Choice.failure(.budget_exceeded) while depth >= 64u32 or self.fuel.* == 0u32;
+        return search
+            .Choice
+            .failure(
+                .no_matching_impl,
+            ) while not (query.phase matches .runtime_phase)
+            or query.args.len() != 0usize
+            or self.world.*.standalone.*;
+        let copy_id? = self.world.*.lookup(.resource(.copy)) else {
+            return search.Choice.failure(.no_matching_impl);
+        }
+        let canonical_marker =
+            copy_id == query.trait_decl
+                or (self.bitwise_clone_ok.* and self.world.*.lookup(.resource(.clone)) == query.trait_decl);
+        return search.Choice.failure(.no_matching_impl) while not canonical_marker;
+
+        let unit = self.unit.*;
+        let tag = unit.pool.tag_of(query.subject.core);
+        return search
+            .Choice
+            .failure(
+                .no_matching_impl,
+            ) while not (tag matches .nominal or .nominal_nullary or .normal_form_type);
+        let repr = fields.representation(unit, query.subject)! {
+            .BudgetExceeded => return search.Choice.failure(.budget_exceeded),
+            _ => return search.Choice.failure(.no_matching_impl),
+        }
+        return search.Choice.failure(.no_matching_impl) while repr.kind != .product or repr.unresolved;
+
+        self.fuel.* -= 1u32;
+        for i in 0usize..repr.owned.len() {
+            let elem = repr.owned.get(i).unwrap();
+
+            -- Bitwise Clone on a product requires every owned element to be
+            -- strictly `Copy` (never `Drop`, `Linear`, or `Clone`-only),
+            -- matching `search.fl`'s canonical scalar marker rule.
+            let sub_query = Query {
+                subject: elem,
+                trait_decl: copy_id,
+                args: query.args,
+                phase: query.phase,
+            }
+            var sub = self.choose(sub_query, depth + 1u32);
+            if sub.outcome matches .no_matching_impl {
+                sub = self.structural_product_copy(sub_query, depth + 1u32);
+            }
+            sub.outcome match {
+                .selected(_) => {},
+                .blocked {
+                    wait_key,
+                    observed_gen,
+                    higher_precision_pending,
+                } =>
+                    return search
+                        .Choice
+                        .failure(
+                            .blocked {
+                                wait_key: wait_key,
+                                observed_gen: observed_gen,
+                                higher_precision_pending: higher_precision_pending,
+                            },
+                        ),
+                .budget_exceeded => return search.Choice.failure(.budget_exceeded),
+                .allocation_failed => return search.Choice.failure(.allocation_failed),
+                .invalid_image(err) => return search.Choice.failure(.invalid_image(err)),
+                _ => return search.Choice.failure(.no_matching_impl),
+            }
+        }
+
+        let record = luna_body_ir.BodyWitnessRecord {
+            kind: .builtin_canonical(search.REPRESENTATION_COPY),
+            trait_decl: query.trait_decl,
+            phase: query.phase,
+            subject: query.subject,
+            impl_subst: ExtraSlice.EMPTY,
+            env_deliveries: ExtraSlice.EMPTY,
+        }
+        search.Choice { outcome: .selected(record), inputs: Vec<TypeRef>.new() }
+    }
+
+    fn select_with_product(
+        *self,
+        query: Query,
+        body: ?*luna_body_ir.BodyIrBuilder,
+        sources: ?Slice<luna_body_ir.RuntimeDelivery>,
+    ) -> solver.SelectOutcome {
+        let outcome = self.select(query, body, sources);
+        return outcome while not (outcome matches .no_matching_impl);
+        var choice = self.structural_product_copy(query, 0u32);
+        return choice.outcome while not (choice.outcome matches .selected(_));
+        let sink? = body else { return choice.outcome; }
+        let pool = self.unit.*.pool;
+        let ordinary = Vec<?TypeRef>.new();
+        let domains = Vec<TypeRef>.new();
+        let (_, env) =
+            pool
+                .canonicalize_open_key(
+                    query.trait_decl,
+                    query.args,
+                    ordinary.as_slice(),
+                    query.subject,
+                    domains.as_slice(),
+                );
+        let n = pool.env_len(env);
+        choice.ref.install(sink, sources, n)
+    }
+
+    fn normalize_associated_call(*self, initial: TypeRef, depth: u32) -> solver.AssocOutcome {
+        let unit = self.unit.*;
+        let pool = unit.pool;
+        var current = initial;
+        var seen = Vec<TypeRef>.new();
+        for _ in 0usize..64usize {
+            let tag = pool.tag_of(current.core);
+            if tag == luna_pool.RawTermTag.associated_type {
+                return self.normalize_projection(current, depth);
+            }
+            return .normalized(current) while tag != luna_pool.RawTermTag.associated_type_call;
+            for i in 0usize..seen.len() {
+                return .cycle while seen.get(i) == current;
+            }
+            seen.push(current);
+
+            let id = current.core;
+            let total = pool.extra_slice(id).len_usize();
+            return .rigid_projection(current) while total < 5usize;
+            let iface? = DeclId.new(pool.extra_word(id, 0usize).unwrap()) else {
+                return .rigid_projection(current);
+            }
+            let member? = DeclId.new(pool.extra_word(id, 1usize).unwrap()) else {
+                return .rigid_projection(current);
+            }
+            let subject? = associated.project(pool, current, 2usize) else {
+                return .rigid_projection(current);
+            }
+            let iface_argc = pool.extra_word(id, 3usize).unwrap().as(usize);
+            let call_argc = pool.extra_word(id, 4usize).unwrap().as(usize);
+            return .rigid_projection(current) while total != 5usize + iface_argc + call_argc;
+
+            let meta = unit.metadata(iface)! {
+                err => return .selection_failed(.invalid_image(err)),
+            }
+            var slot_idx: ?usize = null;
+            for i in 0usize..meta.associated.len_usize() {
+                let item = unit.associated(iface, i)! {
+                    err => return .selection_failed(.invalid_image(err)),
+                }
+                if item == member {
+                    slot_idx = i;
+                    break;
+                }
+            }
+            let index? = slot_idx else { return .rigid_projection(current); }
+
+            var iface_args = Vec<TypeRef>.new();
+            for i in 0usize..iface_argc {
+                let arg? = associated.project(pool, current, 5usize + i) else {
+                    return .rigid_projection(current);
+                }
+                iface_args.push(arg);
+            }
+            var call_args = Vec<TypeRef>.new();
+            for i in 0usize..call_argc {
+                let arg? = associated.project(pool, current, 5usize + iface_argc + i) else {
+                    return .rigid_projection(current);
+                }
+                call_args.push(arg);
+            }
+
+            let required = associated.signature_phase(unit, iface, member)! {
+                err => return .selection_failed(.invalid_image(err)),
+            }
+            let query = Query {
+                subject: subject,
+                trait_decl: iface,
+                args: iface_args.as_slice(),
+                phase: required,
+            }
+            let pick = self.choose(query, depth);
+            let record = pick.outcome match {
+                .selected(rec) => rec,
+                .blocked {
+                    wait_key,
+                    observed_gen,
+                    ...,
+                } => return .blocked { wait_key: wait_key, observed_gen: observed_gen },
+                .no_matching_impl => return .rigid_projection(current),
+                .budget_exceeded => return .budget_exceeded,
+                _ => return .selection_failed(pick.outcome),
+            }
+            let e? = pick.entry else { return .rigid_projection(current); }
+            return .rigid_projection(current) while index >= e.assoc_types.len_usize();
+            if associated.witness_layer(record.kind) is winner_layer? do {
+                if self.has_specialization_override(query, e, winner_layer) {
+                    return .rigid_projection(current);
+                }
+            }
+            let slot = e.assoc_types.start_usize() + index;
+            let term = unit.impl_term(e.lane, slot)! {
+                err => return .selection_failed(.invalid_image(err)),
+            }
+            let vacant = associated.unassigned(unit, e, index, term)! {
+                err => return .selection_failed(.invalid_image(err)),
+            }
+            return .rigid_projection(current) while vacant;
+            let resolved_fn = pool.subst_term(term, pick.inputs.as_slice());
+            let fn_tag = pool.tag_of(resolved_fn.core);
+            return .rigid_projection(
+                current,
+            ) while fn_tag != luna_pool.RawTermTag.val_fn_nullary and fn_tag != luna_pool.RawTermTag.val_fn;
+
+            let fn_raw = if fn_tag == luna_pool.RawTermTag.val_fn {
+                pool.extra_word(resolved_fn.core, 0usize).unwrap()
+            } else {
+                pool.data_of(resolved_fn.core)
+            }
+            let fn_decl? = DeclId.new(fn_raw) else { return .rigid_projection(current); }
+            let fn_sig = unit.signature(fn_decl)! {
+                err => return .selection_failed(.invalid_image(err)),
+            }
+            let sig_ty? = fn_sig else { return .rigid_projection(current); }
+            let core? = pool.function_core(sig_ty.term()) else { return .rigid_projection(current); }
+            let expected_arity = pool.extra_word(core, 1usize).unwrap().as(usize);
+            return .rigid_projection(current) while call_args.len() != expected_arity;
+
+            let body_const = unit.const_value(fn_decl)! {
+                err => return .selection_failed(.invalid_image(err)),
+            }
+            let found_const? = body_const else { return .rigid_projection(current); }
+            let .type_value(body_ty) = found_const else { return .rigid_projection(current); }
+            let body = body_ty.term();
+            return .rigid_projection(current) while contains_rigid_type(pool, body, 0u32);
+
+            var captures = Vec<TypeRef>.new();
+            if fn_tag == luna_pool.RawTermTag.val_fn {
+                let cap_count = pool.extra_word(resolved_fn.core, 1usize).unwrap().as(usize);
+                for i in 0usize..cap_count {
+                    let cap? = associated.project(pool, resolved_fn, 2usize + i) else {
+                        return .rigid_projection(current);
+                    }
+                    captures.push(cap);
+                }
+            }
+
+            let closed = [body];
+            let next: TypeRef = if luna_pool.all_closed(pool, closed.as_slice()) {
+                TypeRef.pure_core(body)
+            } else if call_args.is_empty() {
+                if captures.is_empty() {
+                    TypeRef.pure_core(body)
+                } else {
+                    pool.subst_term(body, captures.as_slice())
+                }
+            } else if captures.is_empty() {
+                pool.subst_term(body, call_args.as_slice())
+            } else {
+                var lifted = Vec<TypeRef>.new();
+                for i in 0usize..call_args.len() {
+                    let arg = call_args.get(i).unwrap();
+                    return .rigid_projection(current) while arg.has_runtime_env();
+                    let t = pool.try_lift_under_binders(arg.core, 1u32)! {
+                        _ => return .selection_failed(.allocation_failed),
+                    }
+                    lifted.push(TypeRef.pure_core(t));
+                }
+                let body_type = pool.subst_term(body, lifted.as_slice());
+                pool.subst_term(body_type.core, captures.as_slice())
+            }
+            current = next;
+        }
+        solver.AssocOutcome.budget_exceeded
+    }
+
     -- Selection and structural resource classification must inspect the
     -- same representation, including the projection's declaration phase.
     fn normalize_projection(*self, value: TypeRef, depth: u32) -> solver.AssocOutcome {
         let unit = self.unit.*;
-        let projection? = associated.decode(unit, value) else {
-            return .selection_failed(.invalid_image(.InvalidRecord));
+        let resolved = if unit.pool.tag_of(value.core) == luna_pool.RawTermTag.associated_type_call {
+            self.normalize_associated_call(value, depth)
+        } else {
+            let projection? = associated.decode(unit, value) else {
+                return .selection_failed(.invalid_image(.InvalidRecord));
+            }
+            self.normalize_in<unit>(projection, null, depth)
         }
-        let resolved = self.normalize_in<unit>(projection, null, depth);
         let .rigid_projection(slot) = resolved else { return resolved; }
         return resolved while slot.has_runtime_env() or self.ptc.*.assumptions.is_empty();
 
@@ -491,13 +791,87 @@ where
         }
     }
 
-    -- A concrete substitution can make a rigid projection reducible.
-    -- Resolve its declared interface and member under the current trial
+    fn normalize_comptime_calls(*self, term: TermId, depth: u32) -> !TrialErr TermId {
+        let norm? = self.normalizer.* else { return term; }
+        return error TrialErr.Budget while depth >= 64u32;
+        let pool = self.unit.*.pool;
+        var current = term;
+        let tag = pool.tag_of(current);
+
+        if luna_pool.data_is_term(tag) {
+            let inner = TermId.from_raw(pool.data_of(current)).unwrap();
+            let next = self.normalize_comptime_calls(inner, depth + 1u32)!;
+            if next != inner {
+                current = pool.try_alloc_term(tag, next.raw_u32())! {
+                    _ => return error TrialErr.Allocation,
+                }
+            }
+        } else {
+            let count = pool.extra_slice(current).len_usize();
+            if count > 0usize {
+                var words = Vec<u32>.new();
+                var changed = false;
+                for i in 0usize..count {
+                    let raw = pool.extra_word(current, i).unwrap();
+                    var w = raw;
+                    if pool.extra_is_term(current, i) {
+                        let child = TermId.from_raw(raw).unwrap();
+                        let next = self.normalize_comptime_calls(child, depth + 1u32)!;
+                        if next != child {
+                            w = next.raw_u32();
+                            changed = true;
+                        }
+                    }
+                    words.push(w);
+                }
+                if changed {
+                    current = pool.try_intern(tag, 0u32, words.as_slice())! {
+                        _ => return error TrialErr.Allocation,
+                    }
+                }
+            }
+        }
+
+        if pool.tag_of(current) == luna_pool.RawTermTag.comptime_call {
+            let total = pool.extra_slice(current).len_usize();
+            if total >= 4usize {
+                var args = Vec<TermId>.new();
+                var closed = true;
+                for i in 4usize..total {
+                    if TermId.from_raw(pool.extra_word(current, i).unwrap()) is arg? do {
+                        args.push(arg);
+                    } else {
+                        closed = false;
+                        break;
+                    }
+                }
+                if closed and luna_pool.all_closed(pool, args.as_slice()) {
+                    self.spend()!;
+                    if norm.as(TermNormalizer).normalize_comptime_call(current) is reduced? do {
+                        if reduced != current {
+                            return self.normalize_comptime_calls(reduced, depth + 1u32);
+                        }
+                    }
+                }
+            }
+        }
+        current
+    }
+
+    -- A concrete substitution can make a rigid projection or closed
+    -- comptime call reducible. Resolve them under the current trial
     -- before testing the candidate's type, equality or trait predicate.
     fn requirement_term(*self, term: TermId, inputs: Slice<TypeRef>, depth: u32) -> !TrialErr TypeRef {
         let unit = self.unit.*;
-        let value = unit.pool.subst_term(term, inputs);
-        return value while unit.pool.tag_of(value.core) != luna_pool.RawTermTag.associated_type;
+        var value = unit.pool.subst_term(term, inputs);
+        if self.normalizer.*.is_some() {
+            let reduced = self.normalize_comptime_calls(value.core, 0u32)!;
+            if reduced != value.core {
+                value = TypeRef.with_env(reduced, value.env);
+            }
+        }
+        return value while not (unit.pool.tag_of(value.core)
+            matches .associated_type or .associated_type_call);
         self.spend()!;
         self.normalize_projection(value, depth + 1u32) match {
             .normalized(t) or .rigid_projection(t) => t,
@@ -535,7 +909,7 @@ where
                 let known_axis = if axis < 16u32 {
                     type_predicates.type_qualifier(tag, axis).is_some()
                 } else {
-                    axis < 32u32
+                    axis < 33u32
                 }
                 if open_term {
                     return while self.ptc.*.proven_type_pred(pool, raw, code);
@@ -659,6 +1033,12 @@ where
                 }
 
                 var result = self.choose(query, depth + 1u32);
+                if result.outcome matches .no_matching_impl {
+                    let product = self.structural_product_copy(query, depth + 1u32);
+                    if not (product.outcome matches .no_matching_impl) {
+                        result = product;
+                    }
+                }
                 if
                     (result.outcome matches .no_matching_impl)
                         and arguments.is_empty()

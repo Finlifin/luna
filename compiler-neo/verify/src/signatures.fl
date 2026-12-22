@@ -212,7 +212,10 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
             rel.projection = null;
             let base = rel.rebase(item.receiver, site)!;
             let concrete? = impl_spec_member(fc, impl_decl, member)! else { return null; }
-            if fc.decls.forwarded_views(concrete) is next? do {
+            let next_opt = fc.forwarded_views(concrete)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            if next_opt is next? do {
                 return error VerifyErr.MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
                 for j in 0usize..next.len() {
                     let sub = next.get(j).unwrap();
@@ -249,7 +252,10 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
         let base = path.rebase(item.receiver, site)!;
         let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
         let decl = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
-        if fc.decls.forwarded_views(decl) is next? do {
+        let next_opt = fc.forwarded_views(decl)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        if next_opt is next? do {
             return error VerifyErr.MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
             for j in 0usize..next.len() {
                 pending.push(ViewOperand { term_id: next.get(j).unwrap(), receiver: base });
@@ -402,9 +408,24 @@ impl Signature {
     -- receiver call resolved at the declaration barrier. Explicit impl
     -- qualifiers still constrain the implementation itself.
     fn inherited_roots(*self, fc: *Fcu, member: DeclId) -> !VerifyErr void {
-        let source? = fc.decls.source(member) else { return; }
-        return while source.owner.modifiers.is_spec;
-        if fc.decls.forwarded_views(member) is paths? do {
+        if fc.decls.source(member) is source? do {
+            return while source.owner.modifiers.is_spec;
+        } else if fc.upstream(member).is_some() {
+            if fc.metadata(member) is meta! do {
+                return while meta.is_spec;
+            }
+            if fc.summary(member) is found! do {
+                if found is summary? do {
+                    return while summary.flags.is_spec;
+                }
+            }
+        } else {
+            return;
+        }
+        let paths_opt = fc.forwarded_views(member)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        if paths_opt is paths? do {
             let roots? = selected_projections(fc, paths.as_slice())! else { return; }
             self.proved_empty.* = roots.is_empty();
             self.returns.extend_from_slice(roots.as_slice());
@@ -451,14 +472,19 @@ impl Signature {
             if types != 0usize {
                 let concrete? = conformance.view_member(fc, member, view_decl)! else { continue; }
                 selected = concrete;
+            } else if (conformance.view_member(fc, member, view_decl)!) is concrete? do {
+                selected = concrete;
             }
 
-            if fc.decls.forwarded_views(selected) is paths? do {
+            let paths_opt = fc.forwarded_views(selected)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            if paths_opt is paths? do {
                 let roots? = selected_projections(fc, paths.as_slice())! else { continue; }
                 if roots.is_empty() {
                     self.proved_empty.* = true;
                 } else {
-                    continue while count != 1usize;
+                    continue while count == 0usize;
                     let actual = term(pool, call, 4usize + types)!;
                     let base? = return_root(pool, actual)! else { continue; }
                     let site = luna_body_ir.ExprId.new(0u32).unwrap();
@@ -605,7 +631,10 @@ impl Signature {
         return info while not info.declares_reach
             or info.returns.len() != 1usize
             or not info.views.is_empty();
-        let cell? = fc.decls.direct_view(id) else { return info; }
+        let cell_opt = fc.direct_view(id)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let cell? = cell_opt else { return info; }
         let place = if fc.pool.tag_of(cell) == RawTermTag.comptime_call {
             projection(fc.pool, cell, .selected = true)!
         } else {

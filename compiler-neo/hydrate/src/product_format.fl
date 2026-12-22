@@ -360,11 +360,14 @@ where
     quote alloc: lift *A,
 {
     let off = strtab.len().as(u32);
-    let text_len = strings.get(sym).unwrap_or("").len().as(u32);
-    push_u32_le(strtab, text_len)!;
     let text = strings.get(sym).unwrap_or("");
     let raw = str_as_bytes(text);
-    push_slice(strtab, raw)!;
+    var copy = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(raw.len())!;
+    for i in 0usize..raw.len() {
+        copy.try_push(raw[i].*)!;
+    }
+    push_u32_le(strtab, copy.len().as(u32))!;
+    push_slice(strtab, copy.as_slice())!;
     off
 }
 

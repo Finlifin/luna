@@ -45,6 +45,35 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         repr.exhaustive and (source.is_none() or source == repr.base)
     }
 
+    -- A `^attrs.packed.bit` struct whose fields are all bit-total (fixed-width
+    -- integers, booleans, bit vectors, exhaustive bit-encoded enums, or nested
+    -- bit-total packed/transparent nominals) admits every bit pattern safely.
+    fn total_packed_bit(*self, target: TermId, depth: u32) -> bool {
+        return false while depth >= 32u32;
+        if depth > 0u32 {
+            return true while fc.pool.integer_shape(target).is_some()
+                or target == TermId.ty_bool
+                or fc.pool.tag_of(target) == RawTermTag.primitive_bitvec
+                or self.full_encoding(target, null);
+        }
+        let d? = self.nominal(target) else { return false; }
+        let metadata = fc.metadata(d)! {
+            _ => return false,
+        }
+        return false while metadata.kind != .packed_bit
+            and (depth == 0u32 or metadata.kind != .transparent);
+        let count = fc.field_count(d);
+        let args = self.nominal_arguments(ty(target))! {
+            _ => return false,
+        }
+        for i in 0usize..count {
+            let raw? = fc.field_type(d, i) else { return false; }
+            let field_ty = fc.pool.try_instantiate(ty(raw), args.as_slice()).unwrap().core;
+            return false while not self.total_packed_bit(field_ty, depth + 1u32);
+        }
+        true
+    }
+
     -- A disjoint set of masks defines the entire acceptance predicate.
     -- Balance the disjunction so large opcode tables do not produce
     -- expression chains as deep as the number of constructors.
@@ -153,7 +182,9 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- Equal storage width alone is insufficient to build them.
         if
             target == TermId.ty_char
-                or (self.nominal(target).is_some() and not self.full_encoding(target, null))
+                or (self.nominal(target).is_some()
+                    and not self.full_encoding(target, null)
+                    and not self.total_packed_bit(target, 0u32))
         {
             let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
             return error ElabErr.InvalidExpression while self.unsafe_scope.* != self.frames.len()
@@ -475,5 +506,29 @@ test bitvec_writes_preserve_snapshots_and_check_place_authority {
         .assert(
             expr_tests.program("fn bad(c:*char) { c.*'bitvec[0] = 1; }", code.ref)
                 matches error ElabErr.InvalidType,
+        );
+}
+
+test total_packed_bit_struct_allows_safe_bitvec_cast_and_rejects_partial {
+    var code = 0u16;
+    let ok =
+        "pub typealias u7 = .u7'builtin; "
+        "pub const bit = { __flurry_packed_mode: .bit } "
+        "^attrs.packed.bit struct Flags { a: bool, b: u7, } "
+        "fn run(raw: u8) -> Flags { raw'bitvec.as(Flags) }";
+    let _ = expr_tests.program(ok, code.ref, .builtin_protocols = true, .attrs_protocols = true)! {
+        err => std.panic.panic("total packed.bit cast failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: packed.bit struct containing `char` has invalid bit patterns and still requires `unsafe`.
+    let bad =
+        "pub const bit = { __flurry_packed_mode: .bit } "
+        "^attrs.packed.bit struct WithChar { c: char, } "
+        "fn run(raw: u32) -> WithChar { raw'bitvec.as(WithChar) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad, code.ref, .attrs_protocols = true)
+                matches error ElabErr.InvalidExpression,
         );
 }

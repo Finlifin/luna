@@ -71,7 +71,10 @@ impl RasterPort {
         self.taken.load(AtomicOrdering.acquire) == self.published.load(AtomicOrdering.relaxed)
     }
 
-    fn capture(*self, stream: *PrimitiveStream, atlas: *GlyphAtlas, scale: f32) {
+    fn capture(*self, stream: *PrimitiveStream, atlas: *GlyphAtlas, scale: f32)
+    where
+        requires separated(self, atlas),
+    {
         assert(self.spare_available());
         let seq = self.published.load(AtomicOrdering.relaxed) + 1u64;
         if seq % 2u64 == 0u64 {

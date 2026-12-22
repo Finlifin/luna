@@ -49,7 +49,7 @@ impl TomlCursor {
     }
 
     fn skip_hws(*self) {
-        let base = unsafe { self.input.*.ptr() };
+        let base = unsafe { self.input.*.ptr() }
         let len = self.len.*;
         var p = self.pos.*;
         while p < len and is_toml_ws(unsafe { base.read_padding(p, u8) }) {
@@ -123,7 +123,7 @@ where
     }
     let is_ml = allow_multiline and p1 and p2;
     let start = cur.pos.* +% (if is_ml { 3usize } else { 1usize });
-    let base = unsafe { cur.input.*.ptr() };
+    let base = unsafe { cur.input.*.ptr() }
     let len = cur.len.*;
 
     if not is_ml {
@@ -172,7 +172,7 @@ where
         return parse_string_to_span(cur, doc, b, false);
     }
     let start = cur.pos.*;
-    let base = unsafe { cur.input.*.ptr() };
+    let base = unsafe { cur.input.*.ptr() }
     let len = cur.len.*;
     var p = start;
     while p < len and is_bare_key_byte(unsafe { base.read_padding(p, u8) }) {
@@ -259,7 +259,7 @@ pure fn is_bare_value_delim(b: u8) -> bool {
 }
 
 fn has_float_marker(raw: str) -> bool {
-    let base = unsafe { raw.ptr() };
+    let base = unsafe { raw.ptr() }
     let len = raw.len();
     var i: usize = 0usize;
     while i < len {
@@ -277,7 +277,7 @@ where
     quote alloc: lift *A,
 {
     let start = cur.pos.*;
-    let base = unsafe { cur.input.*.ptr() };
+    let base = unsafe { cur.input.*.ptr() }
     let len = cur.len.*;
     var p = start;
     while p < len and not is_bare_value_delim(unsafe { base.read_padding(p, u8) }) {
@@ -317,6 +317,19 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(cur, doc, A.as(Allocator).alloc_state_view(alloc))
+            and verification.read(cur.input.*, .heap)
+            and verification.write(.heap)
+            and kill(doc.nodes.buffer())
+            and kill(doc.string_slab.buffer())
+            and kill(doc.raw_bytes.buffer())
+            and kill(doc.tables.buffer())
+            and kill(doc.table_entries.buffer())
+            and kill(doc.arrays.buffer())
+            and kill(doc.array_items.buffer())
+            and kill(.heap)
+            and system(),
 {
     cur.advance(1usize);
     let arr_id = doc.alloc_array(false)!;
@@ -347,6 +360,19 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(cur, doc, A.as(Allocator).alloc_state_view(alloc))
+            and verification.read(cur.input.*, .heap)
+            and verification.write(.heap)
+            and kill(doc.nodes.buffer())
+            and kill(doc.string_slab.buffer())
+            and kill(doc.raw_bytes.buffer())
+            and kill(doc.tables.buffer())
+            and kill(doc.table_entries.buffer())
+            and kill(doc.arrays.buffer())
+            and kill(doc.array_items.buffer())
+            and kill(.heap)
+            and system(),
 {
     cur.advance(1usize);
     let tbl_id = doc.alloc_table(true, true)!;
@@ -386,6 +412,19 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(cur, doc, A.as(Allocator).alloc_state_view(alloc))
+            and verification.read(cur.input.*, .heap)
+            and verification.write(.heap)
+            and kill(doc.nodes.buffer())
+            and kill(doc.string_slab.buffer())
+            and kill(doc.raw_bytes.buffer())
+            and kill(doc.tables.buffer())
+            and kill(doc.table_entries.buffer())
+            and kill(doc.arrays.buffer())
+            and kill(doc.array_items.buffer())
+            and kill(.heap)
+            and system(),
 {
     return error TomlErr.DepthLimitExceeded while depth > 64usize;
     cur.skip_hws();
@@ -476,6 +515,12 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
+    outcomes
+        modify(A.as(Allocator).alloc_state_view(allocator))
+            and verification.read(input, .heap)
+            and verification.write(.heap)
+            and kill(.heap)
+            and system(),
 {
     var out_doc = TomlDoc<.A = A, .allocator = allocator>.new_with_hint(input.len())!;
     var cur = TomlCursor.new(input);

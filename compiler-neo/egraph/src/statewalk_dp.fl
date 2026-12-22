@@ -253,6 +253,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(chosen, roots, .heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let n_cls = eg.class_count();
 
@@ -335,6 +341,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(chosen, .heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let single = [root];
     verify_effectful_extraction_multi(eg, chosen, single.as_slice())
@@ -533,6 +545,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let n = eg.class_count();
     var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
@@ -575,6 +593,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(roots, .heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let n = eg.class_count();
     return error EGraphErr.InvalidClassId while roots.is_empty();
@@ -895,6 +919,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let single = [root];
     try_extract_statewalk_dp_multi(eg, single.as_slice(), cfg)

@@ -6,10 +6,20 @@ use std.mem.Allocator;
 use std.prelude.*;
 use tier0.Walk;
 
+struct DeferredRef {
+    inst: Inst,
+    path: Vec<u32>,
+}
+
 impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
     -- Descend to the root without evaluating projections. Walk back
-    -- outwards to evaluate dynamic indices once, in source order.
-    fn reference(*self, reg: u32) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+    -- outwards to evaluate dynamic indices once, in source order,
+    -- returning the pending `REF_ARG` so ordinary call arguments finish
+    -- before the receiver's borrow lock is acquired.
+    fn prepare_reference(
+        *self,
+        reg: u32,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr DeferredRef {
         let id = ExprId.new(reg).ok_or(ComptimeErr.InvalidBody)!;
         let ty = self.body.*.ty_of(id).ok_or(ComptimeErr.InvalidBody)!;
         var current = id;
@@ -49,7 +59,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
             path.push(node.op.as(u32));
             path.push(node.y);
         }
-        self.issue(inst, path.as_slice())#
+        DeferredRef { inst: inst, path: path }
     }
 
     fn operands(
@@ -219,7 +229,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         record.kind match {
             .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => {
                 let body = self.body.*;
-                let view = luna_body_ir.BodyExprView<.body = body> { id: child }
+                let view = luna_body_ir.BodyExprView<.A = A, .allocator = a, .body = body> { id: child }
                 var method_args = luna_base.ExtraSlice.EMPTY;
                 if view is .call(.method { method_arguments: ma?, ... }) do {
                     method_args = ma;
@@ -278,7 +288,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     or method.instruction.y != record.trait_decl.raw_u32()
                     or method.other != record.subject.core.raw_u32();
                 let body = self.body.*;
-                let view = luna_body_ir.BodyExprView<.body = body> { id: child }
+                let view = luna_body_ir.BodyExprView<.A = A, .allocator = a, .body = body> { id: child }
                 if view is .call(.method { method_arguments: ma?, ... }) do {
                     return error ComptimeErr.UnsupportedOp while not ma.is_empty();
                 }
@@ -330,6 +340,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 tail.push(u32.MAX);
             }
 
+            var deferred_refs = Vec<DeferredRef>.new();
             for j in 0usize..n {
                 let flags = self.extra(start + 2usize * j)!;
                 let reg = self.extra(start + 1usize + 2usize * j)!;
@@ -337,12 +348,15 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 return error ComptimeErr.InvalidBody while index >= n
                     or tail.get(index).unwrap() != u32.MAX;
                 if flags % 4u32 == 1u32 {
-                    self.reference(reg)#!;
+                    deferred_refs.push(self.prepare_reference(reg)#!);
                 } else {
                     self.visit(reg)#!;
                 }
 
                 tail[index].* = reg;
+            }
+            for j in 0usize..deferred_refs.len() {
+                self.issue(deferred_refs[j].inst.*, deferred_refs[j].path.as_slice())#!;
             }
         } else {
             count = size;
@@ -626,4 +640,232 @@ test caller_assumption_witness_resolves_comptime_method_in_both_tiers {
         engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
     }
     std.panic.assert_eq(pool.data_of(bc_out.unwrap()), 42u32);
+}
+
+test by_ref_receiver_evaluates_ordinary_args_before_locking_slot {
+    -- Models `es.slice(1, es.len())`: `outer(x: by_ref, n: u32)` where `n` is
+    -- computed by `inner(x: by_ref)` on the same immutable local `x`, plus a
+    -- negative control where two simultaneous `by_ref` args alias `x`.
+    let t = execution_tests.ty(TermId.ty_u32);
+    let unit = execution_tests.ty(TermId.ty_unit);
+    let inner_id = luna_base.DeclId.new(91u32).unwrap();
+    let outer_id = luna_base.DeclId.new(92u32).unwrap();
+
+    var inner_b = luna_body_ir.BodyIrBuilder.new(inner_id);
+    let ip0 =
+        inner_b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let i_ret = inner_b.local_read(ip0).unwrap();
+    let inner_body = inner_b.finish(i_ret).unwrap();
+
+    var outer_b = luna_body_ir.BodyIrBuilder.new(outer_id);
+    let op0 =
+        outer_b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let op1 =
+        outer_b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let o_r0 = outer_b.local_read(op0).unwrap();
+    let o_r1 = outer_b.local_read(op1).unwrap();
+    let o_sum = outer_b.push_expr(RawOp.int_add, luna_body_ir.pack2(o_r0.raw_u32(), o_r1.raw_u32()), t);
+    let outer_body = outer_b.finish(o_sum).unwrap();
+
+    -- Positive: `outer(by_ref x, inner(by_ref x))` -> 40 + 40 = 80 in both tiers.
+    var pos_b = execution_tests.builder();
+    let px =
+        pos_b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let p40 = pos_b.push_expr(RawOp.lit_u64, 40u64, t);
+    let p_init = pos_b.push_expr(RawOp.let_op, luna_body_ir.pack2(px.raw_u32(), p40.raw_u32()), unit);
+    let p_rx0 = pos_b.local_read(px).unwrap();
+    let p_rx1 = pos_b.local_read(px).unwrap();
+    let p_inner_fn =
+        pos_b.push_expr(RawOp.function, inner_id.raw_u32().as(u64), execution_tests.ty(TermId.ty_any));
+    let p_inner_args =
+        [luna_body_ir.BodyOperand.word(1u32), .word(0u32), .word(0u32), .word(1u32), .expr(p_rx1)];
+    let p_inner_call =
+        pos_b.packet_expr(RawOp.call, .expr(p_inner_fn), p_inner_args.as_slice(), t).unwrap();
+    let p_outer_fn =
+        pos_b.push_expr(RawOp.function, outer_id.raw_u32().as(u64), execution_tests.ty(TermId.ty_any));
+    let p_outer_args =
+        [
+            luna_body_ir.BodyOperand.word(2u32),
+            .word(0u32),
+            .word(0u32),
+            .word(1u32),
+            .expr(p_rx0),
+            .word(256u32),
+            .expr(p_inner_call),
+        ];
+    let p_outer_call =
+        pos_b.packet_expr(RawOp.call, .expr(p_outer_fn), p_outer_args.as_slice(), t).unwrap();
+    let p_root = pos_b.block([p_init].as_slice(), p_outer_call, t).unwrap();
+    let pos_body = pos_b.finish(p_root).unwrap();
+
+    -- Negative control: `outer(by_ref x, by_ref x)` must still reject with BorrowConflict.
+    var neg_b = execution_tests.builder();
+    let nx =
+        neg_b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let n40 = neg_b.push_expr(RawOp.lit_u64, 40u64, t);
+    let n_init = neg_b.push_expr(RawOp.let_op, luna_body_ir.pack2(nx.raw_u32(), n40.raw_u32()), unit);
+    let n_rx0 = neg_b.local_read(nx).unwrap();
+    let n_rx1 = neg_b.local_read(nx).unwrap();
+    let n_outer_fn =
+        neg_b.push_expr(RawOp.function, outer_id.raw_u32().as(u64), execution_tests.ty(TermId.ty_any));
+    let n_outer_args =
+        [
+            luna_body_ir.BodyOperand.word(2u32),
+            .word(0u32),
+            .word(0u32),
+            .word(1u32),
+            .expr(n_rx0),
+            .word(257u32),
+            .expr(n_rx1),
+        ];
+    let n_outer_call =
+        neg_b.packet_expr(RawOp.call, .expr(n_outer_fn), n_outer_args.as_slice(), t).unwrap();
+    let n_root = neg_b.block([n_init].as_slice(), n_outer_call, t).unwrap();
+    let neg_body = neg_b.finish(n_root).unwrap();
+
+    var pool = luna_pool.SemanticPool.new();
+    let input = Slice<TermId>.empty();
+    let pos_bc = engine.compile_body_to_bc(pos_body.ref).unwrap();
+    let neg_bc = engine.compile_body_to_bc(neg_body.ref).unwrap();
+
+    for use_bc in [false, true] {
+        var b_pos = engine.VmBudget.default_budget();
+        let res_pos = if use_bc {
+            engine.eval_bytecode(pool.ref, pos_bc.ref, input, b_pos.ref)# {
+                engine.comptime_host_observe(req, k) => {
+                    let reply = req match {
+                        .ensure_body(id)
+                            if id
+                                == inner_id =>
+                            engine
+                                .HostObserveReply
+                                .bytecode(engine.compile_body_to_bc(inner_body.ref).unwrap()),
+                        .ensure_body(id)
+                            if id
+                                == outer_id =>
+                            engine
+                                .HostObserveReply
+                                .bytecode(engine.compile_body_to_bc(outer_body.ref).unwrap()),
+                        _ => std.panic.panic("unexpected host observe"),
+                    }
+                    resume reply;
+                },
+                engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+            }
+        } else {
+            engine.eval_tier0(pool.ref, pos_body.ref, input, b_pos.ref)# {
+                engine.comptime_host_observe(req, k) => {
+                    let reply = req match {
+                        .ensure_body(id)
+                            if id
+                                == inner_id =>
+                            engine
+                                .HostObserveReply
+                                .bytecode(engine.compile_body_to_bc(inner_body.ref).unwrap()),
+                        .ensure_body(id)
+                            if id
+                                == outer_id =>
+                            engine
+                                .HostObserveReply
+                                .bytecode(engine.compile_body_to_bc(outer_body.ref).unwrap()),
+                        _ => std.panic.panic("unexpected host observe"),
+                    }
+                    resume reply;
+                },
+                engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+            }
+        }
+        std.panic.assert_eq(pool.data_of(res_pos.unwrap()), 80u32);
+
+        var b_neg = engine.VmBudget.default_budget();
+        let res_neg = if use_bc {
+            engine.eval_bytecode(pool.ref, neg_bc.ref, input, b_neg.ref)# {
+                engine.comptime_host_observe(req, k) => {
+                    let reply = req match {
+                        .ensure_body(id)
+                            if id
+                                == outer_id =>
+                            engine
+                                .HostObserveReply
+                                .bytecode(engine.compile_body_to_bc(outer_body.ref).unwrap()),
+                        _ => std.panic.panic("unexpected host observe"),
+                    }
+                    resume reply;
+                },
+                engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+            }
+        } else {
+            engine.eval_tier0(pool.ref, neg_body.ref, input, b_neg.ref)# {
+                engine.comptime_host_observe(req, k) => {
+                    let reply = req match {
+                        .ensure_body(id)
+                            if id
+                                == outer_id =>
+                            engine
+                                .HostObserveReply
+                                .bytecode(engine.compile_body_to_bc(outer_body.ref).unwrap()),
+                        _ => std.panic.panic("unexpected host observe"),
+                    }
+                    resume reply;
+                },
+                engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+            }
+        }
+        std.panic.assert(res_neg matches error ComptimeErr.BorrowConflict);
+    }
 }

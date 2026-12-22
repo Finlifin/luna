@@ -20899,6 +20899,12 @@ fn collect_type_expr_runtime_args(
                     (idx.unwrap_or(usize::MAX), *value)
                 }
                 OwnedArg::Positional(value) | OwnedArg::Implicit(value) => {
+                    while positional < params.len()
+                        && (params[positional].default_val != TermId::ANY_TYPE
+                            || slots.iter().any(|&(s, _)| s == positional))
+                    {
+                        positional += 1;
+                    }
                     let idx = positional;
                     positional += 1;
                     (idx, *value)

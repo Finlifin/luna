@@ -383,7 +383,15 @@ impl SlidingMmapPool {
         file: *File,
         offset: u64,
         length: usize,
-    ) -> ![AllocErr, HydrateErr] usize {
+    ) -> ![AllocErr, HydrateErr] usize
+    where
+        outcomes
+            modify(self, file)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.windows.buffer(), .heap, .external)
+                and system(),
+    {
         if self.windows.len() >= self.max_windows.* {
             let _ = self.windows.remove(0usize);
             self.evictions.* += 1usize;

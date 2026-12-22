@@ -8,7 +8,7 @@
 use cfg.Cfg;
 use dataflow.Worklist;
 use drop_effects.drop_method;
-use flow_slots.{Event, Lifetime, Program, Transfer}
+use flow_slots.{EdgeConsume, Event, Lifetime, Program, SumKind, Transfer}
 use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, PatId, RawOp, RawPatOp, WitnessIdx}
 use luna_fcu.{Fcu, PerThread}
@@ -29,10 +29,12 @@ pub struct CleanupPlan {
     pub drop_glue_roots: Vec<TermId> = Vec<TermId>.new(),
     pub has_drop_across_unwind: bool = false,
     callback_evidence: callbacks.Evidence = callbacks.Evidence {},
+    copy_locals: Vec<bool> = Vec<bool>.new(),
 }
 
 enum State {
     unseen,
+    vacant,
     absent,
     live,
     conditional,
@@ -40,11 +42,20 @@ enum State {
 
 derive Clone, Copy, Eq for State;
 
+fn join_state(a: State, b: State) -> State {
+    return b while a == State.unseen;
+    return a while b == State.unseen or a == b;
+    return b while a == State.vacant;
+    return a while b == State.vacant;
+    State.conditional
+}
+
 struct Slot {
     local: LocalIdx,
     ty: TypeRef,
     life: Lifetime,
     field: ?u16 = null,
+    sum_kind: SumKind = SumKind.none,
     path: ExtraSlice = ExtraSlice.EMPTY,
     linear: bool,
     copy: bool,
@@ -89,6 +100,31 @@ impl Slot {
             .handler(offset) if self.life.handler == offset => .live,
             _ => if self.life.guard == id and edge != .yes { State.absent } else { outgoing },
         }
+    }
+
+    fn edge_incoming(
+        self,
+        graph: *Cfg,
+        program: *Program,
+        id: ExprId,
+        to_id: ExprId,
+        outgoing: State,
+        edge: cfg.EdgeKind,
+    ) -> Tuple<State, ?EdgeConsume> {
+        let base = self.incoming(id, outgoing, edge);
+        if base != State.absent {
+            if program.consumes_on_edge(graph, self.local, self.field, id, to_id, edge) is consumed? do {
+                return (State.absent, consumed);
+            }
+            if
+                (base == State.live or base == State.vacant)
+                    and program
+                        .vacates_on_edge(graph, self.local, self.field, self.sum_kind, id, to_id, edge)
+            {
+                return (State.vacant, null);
+            }
+        }
+        (base, null)
     }
 
     fn closes(self, id: ExprId, event: Event) -> bool {
@@ -207,7 +243,7 @@ impl CleanupPlan {
         self.save(site, slot.ty.core);
     }
 
-    fn check(*self, slot: Slot, id: ExprId, event: Event, before: State) -> !VerifyErr State {
+    fn check(*self, graph: *Cfg, slot: Slot, id: ExprId, event: Event, before: State) -> !VerifyErr State {
         var state = before;
         let action = slot.action(event);
         if action == Transfer.move or action == Transfer.borrow {
@@ -217,7 +253,7 @@ impl CleanupPlan {
         }
 
         if action == Transfer.install or slot.life.pattern_at == id {
-            if state != State.absent {
+            if state != State.absent and state != State.vacant {
                 return error VerifyErr
                     .UnconsumedLinear(OwnershipIssue { id: id, local: slot.local }) while slot.linear;
                 self.append(slot, id, state, false, .replacement = true);
@@ -225,13 +261,16 @@ impl CleanupPlan {
 
             state = State.live;
         }
-        return state while state == State.absent;
+        return state while state == State.absent or state == State.vacant;
 
-        if event.barrier or event.error_exit {
+        let barrier =
+            event.barrier
+                and not flow_slots.barrier_within_scope(graph, event.barrier_handle, slot.life.scope);
+        if barrier or event.error_exit {
             return error VerifyErr
                 .LinearAcrossEffect(
                     OwnershipIssue { id: id, local: slot.local },
-                ) while slot.linear and event.barrier;
+                ) while slot.linear and barrier;
             return error VerifyErr
                 .UnconsumedLinear(OwnershipIssue { id: id, local: slot.local }) while slot.linear;
             self.append(slot, id, state, true);
@@ -387,28 +426,39 @@ impl Machine {
             for j in 0usize..edges.len() {
                 let edge = edges[j].*;
                 let k = edge.to.index();
-                let incoming = slot.incoming(id, outgoing, edge.kind);
+                let (incoming, edge_consumed) =
+                    slot.edge_incoming(graph, program, id, edge.to, outgoing, edge.kind);
+                let edge_moving = edge_consumed.is_some();
+                let eff_moved: ?ExprId = if edge_consumed is ec? do { ec.at } else { moved }
+                let eff_missing: ?ExprId = if edge_consumed is ec? do {
+                    if ec.partial and slot.path.len == 1u32 { ec.at } else { null }
+                } else {
+                    missing
+                }
 
                 let previous = self.states[k].*;
                 let newly_missing =
-                    missing.is_some() and incoming == outgoing and self.detached[k].*.is_none();
+                    eff_missing.is_some()
+                        and (edge_moving or incoming == outgoing)
+                        and self.detached[k].*.is_none();
                 let newly_moved =
-                    moved.is_some() and incoming != State.live and self.moved_at[k].*.is_none();
+                    eff_moved.is_some()
+                        and incoming != State.live
+                        and incoming != State.vacant
+                        and self.moved_at[k].*.is_none();
                 if newly_missing {
-                    self.detached[k].* = missing;
+                    self.detached[k].* = eff_missing;
                 }
 
                 if newly_moved {
-                    self.moved_at[k].* = moved;
-                    self.backedge[k].* = edge.kind == .back or (not moving and self.backedge[i].*);
+                    self.moved_at[k].* = eff_moved;
+                    self.backedge[k].* =
+                        edge.kind == .back or (not moving and not edge_moving and self.backedge[i].*);
                 }
 
-                continue while not newly_missing
-                    and not newly_moved
-                    and (previous == State.conditional or previous == incoming);
-                if previous != incoming {
-                    self.states[k].* = if previous == State.unseen { incoming } else { State.conditional }
-                }
+                let merged = join_state(previous, incoming);
+                continue while not newly_missing and not newly_moved and merged == previous;
+                self.states[k].* = merged;
 
                 let _ = self.work.schedule(k).unwrap();
             }
@@ -426,7 +476,7 @@ impl Machine {
             let event = self.event(program, i, slot);
             let action = slot.action(event);
 
-            if before != State.live and (action == .move or action == .borrow) {
+            if before != State.live and before != State.vacant and (action == .move or action == .borrow) {
                 let moved = self.moved_at[i].*;
                 let kind = when {
                     moved.is_none() => MoveKind.uninitialized,
@@ -442,21 +492,22 @@ impl Machine {
                     );
             }
 
-            let left = self.plan.check(slot, id, event, before)!;
+            let left = self.plan.check(graph, slot, id, event, before)!;
 
             -- An error return or abandoned continuation can leave
             -- before a later reinitialization on the normal path.
-            if slot.life.capture and (slot.closes(id, event) or event.error_exit or event.barrier) {
-                if retained == State.unseen {
-                    retained = left;
-                }
-
-                if retained != left {
-                    retained = State.conditional;
-                }
+            let barrier =
+                event.barrier
+                    and not flow_slots.barrier_within_scope(graph, event.barrier_handle, slot.life.scope);
+            if slot.life.capture and (slot.closes(id, event) or event.error_exit or barrier) {
+                retained = join_state(retained, left);
             }
         }
-        if retained == State.unseen { State.absent } else { retained }
+        when {
+            retained == State.unseen => State.absent,
+            retained == State.vacant => State.live,
+            else => retained,
+        }
     }
 
     fn check_destructor(
@@ -750,6 +801,9 @@ impl Shape {
         }
         var node = pattern_tree.Node.read(body, pattern)!;
         while trail.pop() is i? do {
+            while node.op matches .guard or .remap {
+                node = pattern_tree.Node.read(body, node.child(body, 0usize)!)!;
+            }
             return true while node.op == RawPatOp.wild;
             return false while node.local.is_some();
             let item = self.nodes.get(i).unwrap();
@@ -766,6 +820,9 @@ impl Shape {
             }
             return false while item.field.as(usize) >= node.children;
             node = pattern_tree.Node.read(body, node.child(body, item.field.as(usize))!)!;
+        }
+        while node.op matches .guard or .remap {
+            node = pattern_tree.Node.read(body, node.child(body, 0usize)!)!;
         }
         return error VerifyErr.MissingWitness while self.nodes[index].deferred.*
             and node.local.is_none()
@@ -876,7 +933,18 @@ fn check_locals(
         m.backedge.push(false);
     }
 
-    let is_spec = if fc.decls.source(body.owner.*) is src? do { src.owner.modifiers.is_spec } else { false }
+    let is_spec = oracle.is_spec_decl(fc, body.owner.*);
+
+    var copy_locals = Vec<bool>.with_capacity(locals.len());
+    for i in 0usize..locals.len() {
+        let meta = locals[i].*;
+        if meta.is_comptime or meta.is_env_param {
+            copy_locals.push(false);
+        } else {
+            let info = evidence.get(pt, active, meta.ty)!;
+            copy_locals.push(info.traits.is_copy);
+        }
+    }
 
     -- Process children before their lexical parents. Captured storage
     -- outlives one call; its owner performs the final cleanup.
@@ -884,7 +952,7 @@ fn check_locals(
     let sequence = Captures.order(body, graph)!;
     for position in 0usize..sequence.len() {
         let region = graph.regions[sequence.get(position).unwrap()].*;
-        let program = Program.new(fc, body, graph, region)!;
+        let program = Program.new(fc, body, graph, region, copy_locals.as_slice())!;
 
         -- Spec bodies observe values without acquiring runtime ownership.
         -- Still check initialization on every path. Calls, memory effects
@@ -919,8 +987,13 @@ fn check_locals(
             let consumer? = graph.parent(id) else { continue; }
 
             -- A borrowed local read does not transfer ownership into a temporary;
-            -- the owning local retains its full linear and drop obligations.
-            continue while program.events[id.index()].action.* == .borrow;
+            -- the owning local retains its full linear and drop obligations,
+            -- except for whole-consuming match arms which drop ignored sibling fields.
+            let is_local_select_scrut =
+                program.events[id.index()].action.* == .borrow
+                    and body.op_of(id) == RawOp.local
+                    and body.op_of(consumer) == RawOp.match_op;
+            continue while program.events[id.index()].action.* == .borrow and not is_local_select_scrut;
             let unused = discarded(body, graph, id);
             continue while not unused and not holds_operands(body, consumer);
 
@@ -949,6 +1022,8 @@ fn check_locals(
                         for j in p.arms.start_usize()..p.arms.end_usize() {
                             let arm = body.arms_slice()[j].*;
                             continue while not arm.reachable;
+                            continue while is_local_select_scrut
+                                and not program.arm_consumes.get(j).map(|a| a.whole).unwrap_or(false);
                             m
                                 .plan
                                 .temporary(
@@ -1017,6 +1092,16 @@ fn check_locals(
                 }
             }
 
+            let root_core = fc.pool.callback_base(shape.nodes.get(0usize).unwrap().ty.core);
+            let root_tag = fc.pool.tag_of(root_core);
+            let root_sum = when {
+                root_tag == RawTermTag.optional => SumKind.optional,
+                root_tag == RawTermTag.error_qualified => SumKind.error_qualified,
+                shape.nodes.len() > 1usize
+                    and shape.nodes.get(1usize).unwrap().variant => SumKind.enumeration,
+                else => SumKind.none,
+            }
+
             var retained = State.unseen;
             for j in 0usize..shape.nodes.len() {
                 var part = shape.nodes.get(j).unwrap();
@@ -1035,6 +1120,7 @@ fn check_locals(
                     life: life,
                     path: part.path,
                     field: if root { null } else { outer.as(u16) },
+                    sum_kind: if root { SumKind.none } else { root_sum },
                     linear: part.info.declared_linear or (part.leaf and member.is_linear),
                     copy: member.is_copy,
                     param: life.param,
@@ -1136,8 +1222,8 @@ fn check_locals(
                     retained = left;
                 }
 
-                if life.capture and retained != left {
-                    retained = State.conditional;
+                if life.capture {
+                    retained = join_state(retained, left);
                 }
             }
 
@@ -1181,6 +1267,7 @@ fn check_locals(
     }
     projected_calls(pt, body, graph, active, evidence.ref, m.plan.drop_calls.ref)!;
     m.plan.compact_paths();
+    m.plan.copy_locals = copy_locals;
     m.plan
 }
 
@@ -1231,7 +1318,12 @@ impl Machine {
                         continue while scope.index() < exit.index();
                     }
 
-                    if slot.action(access) == .move {
+                    if
+                        slot.action(access) == .move
+                            or program
+                                .consumes_on_edge(graph, slot.local, slot.field, id, next, edges[j].kind.*)
+                                .is_some()
+                    {
                         let issue = OwnershipIssue {
                             id: next,
                             local: slot.local,
@@ -1319,7 +1411,16 @@ impl Machine {
                 let before = self.states.get(i).unwrap();
                 continue while before == .unseen;
                 let event = self.event(program, i, slot);
-                let incoming = slot.incoming(id, slot.apply(id, event, before), edge.kind);
+                let (incoming, _) =
+                    slot
+                        .edge_incoming(
+                            graph,
+                            program,
+                            id,
+                            target,
+                            slot.apply(id, event, before),
+                            edge.kind,
+                        );
                 if incoming == .conditional {
                     if self.predecessors.visit(id) {
                         anchors.push(id);
@@ -1404,4 +1505,671 @@ fn projected_calls(
             }
         }
     }
+}
+
+test wave26d_arm_scoped_match_emits_conditional_drop_and_allows_non_consuming_arm {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let token = TypeRef.pure_core(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32()));
+    let opt = TypeRef.pure_core(unit.ref.pool.alloc_term(RawTermTag.optional, token.core.raw_u32()));
+    let drop_iface = DeclId.new(4u32).unwrap();
+    var ov = ImplOverlay.new();
+    ov.register(.resource(.drop), drop_iface);
+    ov
+        .push_local_impl(
+            luna_resolution.LocalImplEntry {
+                local_id: drop_iface.raw_u32(),
+                trait_decl: drop_iface,
+                subject: token,
+                phase: .runtime_phase,
+            },
+        );
+    var pt = PerThread<unit.ref>.new(0u8);
+
+    -- Case A: consuming arm moves `x`, non-consuming arm returns `opt` (no false UseAfterMove).
+    var b1 = luna_body_ir.BodyIrBuilder.new(DeclId.new(10u32).unwrap());
+    let opt1 =
+        b1
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: opt,
+                    is_param: true,
+                    is_mutable: true,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let x1 =
+        b1
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: token,
+                    is_param: false,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let _ =
+        b1
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .local_impl(drop_iface.raw_u32()),
+                    trait_decl: drop_iface,
+                    phase: .runtime_phase,
+                    subject: token,
+                    impl_subst: ExtraSlice.EMPTY,
+                    env_deliveries: ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+    let scrut1 = b1.local_read(opt1).unwrap();
+    let wild1 = b1.push_pattern(RawPatOp.wild, 0u64);
+    let bind_x1 = b1.bind_pattern(x1, wild1).unwrap();
+    let some_x1 = b1.push_pattern(RawPatOp.optional_present, bind_x1.raw_u32().as(u64));
+    let arm0_body1 = b1.push_expr(RawOp.optional_absent, 0u64, opt);
+    let arm1_body1 = b1.local_read(opt1).unwrap();
+    let arms1 =
+        [
+            luna_body_ir.MatchArm { pattern: some_x1, body: arm0_body1 },
+            luna_body_ir.MatchArm { pattern: wild1, body: arm1_body1 },
+        ];
+    let pi1 = b1.compile_match(opt, arms1.as_slice()).unwrap();
+    let root1 = b1.match_expr(scrut1, pi1, opt).unwrap();
+    let body1 = b1.finish(root1).unwrap();
+    let graph1 = cfg.build_cfg(body1.ref).unwrap();
+    let plan1 = verify_affine_cleanup(pt.ref, body1.ref, graph1.ref, ov.ref).unwrap();
+    var saw_x_drop = false;
+    var saw_opt_drop = false;
+    for i in 0usize..plan1.sites.len() {
+        let s = plan1.sites.get(i).unwrap();
+        if s.kind == CleanupKind.drop_local(x1) {
+            saw_x_drop = true;
+        }
+        if s.kind == CleanupKind.drop_local(opt1) {
+            saw_opt_drop = true;
+        }
+    }
+    std.panic.assert(saw_x_drop);
+    std.panic.assert(not saw_opt_drop);
+
+    -- Case B: consuming arm moves `x`, non-consuming arm leaves `opt` live -> conditional drop of `opt`.
+    var b2 = luna_body_ir.BodyIrBuilder.new(DeclId.new(11u32).unwrap());
+    let opt2 =
+        b2
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: opt,
+                    is_param: true,
+                    is_mutable: true,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let x2 =
+        b2
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: token,
+                    is_param: false,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let _ =
+        b2
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .local_impl(drop_iface.raw_u32()),
+                    trait_decl: drop_iface,
+                    phase: .runtime_phase,
+                    subject: token,
+                    impl_subst: ExtraSlice.EMPTY,
+                    env_deliveries: ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+    let scrut2 = b2.local_read(opt2).unwrap();
+    let wild2 = b2.push_pattern(RawPatOp.wild, 0u64);
+    let bind_x2 = b2.bind_pattern(x2, wild2).unwrap();
+    let some_x2 = b2.push_pattern(RawPatOp.optional_present, bind_x2.raw_u32().as(u64));
+    let u0 = b2.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
+    let u1 = b2.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
+    let arms2 =
+        [
+            luna_body_ir.MatchArm { pattern: some_x2, body: u0 },
+            luna_body_ir.MatchArm { pattern: wild2, body: u1 },
+        ];
+    let pi2 = b2.compile_match(opt, arms2.as_slice()).unwrap();
+    let root2 = b2.match_expr(scrut2, pi2, TypeRef.pure_core(TermId.ty_unit)).unwrap();
+    let body2 = b2.finish(root2).unwrap();
+    let graph2 = cfg.build_cfg(body2.ref).unwrap();
+    let plan2 = verify_affine_cleanup(pt.ref, body2.ref, graph2.ref, ov.ref).unwrap();
+    var saw_opt_conditional_drop = false;
+    for i in 0usize..plan2.sites.len() {
+        let s = plan2.sites.get(i).unwrap();
+        if (s.kind == CleanupKind.drop_field { local: opt2, field_idx: 0u16 }) and s.conditional {
+            saw_opt_conditional_drop = true;
+        }
+    }
+    std.panic.assert(saw_opt_conditional_drop);
+}
+
+test wave26d_copy_only_struct_destructuring_keeps_parent_live {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let outer = unit.ref.decls.add();
+    let owner = TypeRef.pure_core(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32()));
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    let fields = [num.core, num.core];
+    std.panic.assert(unit.ref.decls.set_fields(outer, fields.as_slice()));
+    let drop_iface = DeclId.new(4u32).unwrap();
+    var ov = ImplOverlay.new();
+    ov.use_standalone_primitives();
+    ov.register(.resource(.drop), drop_iface);
+    ov
+        .push_local_impl(
+            luna_resolution.LocalImplEntry {
+                local_id: drop_iface.raw_u32(),
+                trait_decl: drop_iface,
+                subject: owner,
+                phase: .runtime_phase,
+            },
+        );
+    var pt = PerThread<unit.ref>.new(0u8);
+    var b = luna_body_ir.BodyIrBuilder.new(DeclId.new(12u32).unwrap());
+    let slot =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: owner,
+                    is_param: true,
+                    is_mutable: true,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let copy_local =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: num,
+                    is_param: false,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let _ =
+        b
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .local_impl(drop_iface.raw_u32()),
+                    trait_decl: drop_iface,
+                    phase: .runtime_phase,
+                    subject: owner,
+                    impl_subst: ExtraSlice.EMPTY,
+                    env_deliveries: ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+    let scrut = b.local_read(slot).unwrap();
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let bind_copy = b.bind_pattern(copy_local, wild).unwrap();
+    let rec_pat = b.record_pattern(outer, [bind_copy, wild].as_slice()).unwrap();
+    let body_read = b.local_read(copy_local).unwrap();
+    let arms = [luna_body_ir.MatchArm { pattern: rec_pat, body: body_read }];
+    let pi = b.compile_match(owner, arms.as_slice()).unwrap();
+    let root = b.match_expr(scrut, pi, num).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = cfg.build_cfg(body.ref).unwrap();
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    var saw_unconditional_drop = false;
+    for i in 0usize..plan.sites.len() {
+        let s = plan.sites.get(i).unwrap();
+        if s.kind == CleanupKind.drop_local(slot) and not s.conditional {
+            saw_unconditional_drop = true;
+        }
+    }
+    std.panic.assert(saw_unconditional_drop);
+}
+
+test wave26d_guarded_consuming_arm_preserves_scrutinee_on_guard_miss {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let token = TypeRef.pure_core(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32()));
+    let drop_iface = DeclId.new(4u32).unwrap();
+    var ov = ImplOverlay.new();
+    ov.register(.resource(.drop), drop_iface);
+    ov
+        .push_local_impl(
+            luna_resolution.LocalImplEntry {
+                local_id: drop_iface.raw_u32(),
+                trait_decl: drop_iface,
+                subject: token,
+                phase: .runtime_phase,
+            },
+        );
+    var pt = PerThread<unit.ref>.new(0u8);
+    var b = luna_body_ir.BodyIrBuilder.new(DeclId.new(13u32).unwrap());
+    let slot =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: token,
+                    is_param: true,
+                    is_mutable: true,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let arm_local =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: token,
+                    is_param: false,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let _ =
+        b
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .local_impl(drop_iface.raw_u32()),
+                    trait_decl: drop_iface,
+                    phase: .runtime_phase,
+                    subject: token,
+                    impl_subst: ExtraSlice.EMPTY,
+                    env_deliveries: ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+    let scrut = b.local_read(slot).unwrap();
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let bind_arm = b.bind_pattern(arm_local, wild).unwrap();
+    let guard = b.push_expr(RawOp.lit_bool, 0u64, TypeRef.pure_core(TermId.ty_bool));
+    let arm0_body = b.local_read(arm_local).unwrap();
+    let arm1_body = b.local_read(slot).unwrap();
+    let arms =
+        [
+            luna_body_ir.MatchArm { pattern: bind_arm, guard: guard, body: arm0_body },
+            luna_body_ir.MatchArm { pattern: wild, body: arm1_body },
+        ];
+    let pi = b.compile_match(token, arms.as_slice()).unwrap();
+    let root = b.match_expr(scrut, pi, token).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = cfg.build_cfg(body.ref).unwrap();
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    std.panic.assert(plan.sites.is_empty());
+}
+
+test wave26d_or_pattern_inline_guards_and_copy_struct_opt_match {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pt_decl = unit.ref.decls.add();
+    let probe_decl = unit.ref.decls.add();
+    let outer_decl = unit.ref.decls.add();
+    let pt_ty = TypeRef.pure_core(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, pt_decl.raw_u32()));
+    let probe_ty =
+        TypeRef.pure_core(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, probe_decl.raw_u32()));
+    let outer_ty =
+        TypeRef.pure_core(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, outer_decl.raw_u32()));
+    std.panic.assert(unit.ref.decls.set_fields(outer_decl, [pt_ty.core, probe_ty.core].as_slice()));
+    let opt_outer =
+        TypeRef.pure_core(unit.ref.pool.alloc_term(RawTermTag.optional, outer_ty.core.raw_u32()));
+    let drop_iface = DeclId.new(4u32).unwrap();
+    let copy_iface = DeclId.new(5u32).unwrap();
+    let clone_iface = DeclId.new(6u32).unwrap();
+    var ov = ImplOverlay.new();
+    ov.use_standalone_primitives();
+    ov.register(.resource(.drop), drop_iface);
+    ov.register(.resource(.copy), copy_iface);
+    ov.register(.resource(.clone), clone_iface);
+    ov
+        .push_local_impl(
+            luna_resolution.LocalImplEntry {
+                local_id: drop_iface.raw_u32(),
+                trait_decl: drop_iface,
+                subject: probe_ty,
+                phase: .runtime_phase,
+            },
+        );
+    ov
+        .push_local_impl(
+            luna_resolution.LocalImplEntry {
+                local_id: copy_iface.raw_u32(),
+                trait_decl: copy_iface,
+                subject: pt_ty,
+                phase: .runtime_phase,
+            },
+        );
+    ov
+        .push_local_impl(
+            luna_resolution.LocalImplEntry {
+                local_id: clone_iface.raw_u32(),
+                trait_decl: clone_iface,
+                subject: pt_ty,
+                phase: .runtime_phase,
+            },
+        );
+    var pt = PerThread<unit.ref>.new(0u8);
+
+    -- Case 1: `?Outer` matching `Outer { p: pt, owned: _ }?` where `pt: Point` (`Copy`) keeps `opt` live!
+    var b1 = luna_body_ir.BodyIrBuilder.new(DeclId.new(14u32).unwrap());
+    let opt_slot =
+        b1
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: opt_outer,
+                    is_param: true,
+                    is_mutable: true,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let pt_local =
+        b1
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: pt_ty,
+                    is_param: false,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let _ =
+        b1
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .local_impl(drop_iface.raw_u32()),
+                    trait_decl: drop_iface,
+                    phase: .runtime_phase,
+                    subject: probe_ty,
+                    impl_subst: ExtraSlice.EMPTY,
+                    env_deliveries: ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+    let scrut1 = b1.local_read(opt_slot).unwrap();
+    let wild1 = b1.push_pattern(RawPatOp.wild, 0u64);
+    let bind_pt = b1.bind_pattern(pt_local, wild1).unwrap();
+    let rec_pat = b1.record_pattern(outer_decl, [bind_pt, wild1].as_slice()).unwrap();
+    let some_rec = b1.push_pattern(RawPatOp.optional_present, rec_pat.raw_u32().as(u64));
+    let u0 = b1.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
+    let u1 = b1.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
+    let arms1 =
+        [
+            luna_body_ir.MatchArm { pattern: some_rec, body: u0 },
+            luna_body_ir.MatchArm { pattern: wild1, body: u1 },
+        ];
+    let pi1 = b1.compile_match(opt_outer, arms1.as_slice()).unwrap();
+    let root1 = b1.match_expr(scrut1, pi1, TypeRef.pure_core(TermId.ty_unit)).unwrap();
+    let body1 = b1.finish(root1).unwrap();
+    let graph1 = cfg.build_cfg(body1.ref).unwrap();
+    let plan1 = verify_affine_cleanup(pt.ref, body1.ref, graph1.ref, ov.ref).unwrap();
+    var saw_opt_live_drop = false;
+    for i in 0usize..plan1.sites.len() {
+        let s = plan1.sites.get(i).unwrap();
+        if (s.kind == CleanupKind.drop_field { local: opt_slot, field_idx: 0u16 }) and not s.conditional {
+            saw_opt_live_drop = true;
+        }
+    }
+    std.panic.assert(saw_opt_live_drop);
+
+    -- Case 2: `or`-pattern with two inline `RawPatOp.guard`s consumes scrutinee on BOTH `.yes` edges.
+    var b2 = luna_body_ir.BodyIrBuilder.new(DeclId.new(15u32).unwrap());
+    let slot2 =
+        b2
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: probe_ty,
+                    is_param: true,
+                    is_mutable: true,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let x2 =
+        b2
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: probe_ty,
+                    is_param: false,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let _ =
+        b2
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .local_impl(drop_iface.raw_u32()),
+                    trait_decl: drop_iface,
+                    phase: .runtime_phase,
+                    subject: probe_ty,
+                    impl_subst: ExtraSlice.EMPTY,
+                    env_deliveries: ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+    let scrut2 = b2.local_read(slot2).unwrap();
+    let wild2 = b2.push_pattern(RawPatOp.wild, 0u64);
+    let bind2 = b2.bind_pattern(x2, wild2).unwrap();
+    let g1 = b2.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.ty_bool));
+    let g2 = b2.push_expr(RawOp.lit_bool, 0u64, TypeRef.pure_core(TermId.ty_bool));
+    let gp1 = b2.push_pattern(RawPatOp.guard, luna_body_ir.pack2(bind2.raw_u32(), g1.raw_u32()));
+    let gp2 = b2.push_pattern(RawPatOp.guard, luna_body_ir.pack2(bind2.raw_u32(), g2.raw_u32()));
+    let or_pat = b2.or_pattern([gp1, gp2].as_slice()).unwrap();
+    let arm0 = b2.local_read(x2).unwrap();
+    let arm1 = b2.local_read(slot2).unwrap();
+    let arms2 =
+        [
+            luna_body_ir.MatchArm { pattern: or_pat, body: arm0 },
+            luna_body_ir.MatchArm { pattern: wild2, body: arm1 },
+        ];
+    let pi2 = b2.compile_match(probe_ty, arms2.as_slice()).unwrap();
+    let root2 = b2.match_expr(scrut2, pi2, probe_ty).unwrap();
+    let body2 = b2.finish(root2).unwrap();
+    let graph2 = cfg.build_cfg(body2.ref).unwrap();
+    let plan2 = verify_affine_cleanup(pt.ref, body2.ref, graph2.ref, ov.ref).unwrap();
+    std.panic.assert(plan2.sites.is_empty());
+}
+
+test wave26d_null_arm_vacates_optional_payload_without_spurious_drop {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let token = TypeRef.pure_core(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32()));
+    let opt = TypeRef.pure_core(unit.ref.pool.alloc_term(RawTermTag.optional, token.core.raw_u32()));
+    let drop_iface = DeclId.new(4u32).unwrap();
+    var ov = ImplOverlay.new();
+    ov.use_standalone_primitives();
+    ov.register(.resource(.drop), drop_iface);
+    ov
+        .push_local_impl(
+            luna_resolution.LocalImplEntry {
+                local_id: drop_iface.raw_u32(),
+                trait_decl: drop_iface,
+                subject: token,
+                phase: .runtime_phase,
+            },
+        );
+    var pt = PerThread<unit.ref>.new(0u8);
+
+    -- Case 1: `p match { v? => v, null => q }` emits NO drop for `p` (vacant on `null`, absent on `v?`),
+    -- and a conditional drop for `q` (live only on `v?`).
+    var b1 = luna_body_ir.BodyIrBuilder.new(DeclId.new(16u32).unwrap());
+    let p1 =
+        b1
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: opt,
+                    is_param: true,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let q1 =
+        b1
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: token,
+                    is_param: true,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let v1 =
+        b1
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: token,
+                    is_param: false,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let _ =
+        b1
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .local_impl(drop_iface.raw_u32()),
+                    trait_decl: drop_iface,
+                    phase: .runtime_phase,
+                    subject: token,
+                    impl_subst: ExtraSlice.EMPTY,
+                    env_deliveries: ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+    let scrut1 = b1.local_read(p1).unwrap();
+    let wild1 = b1.push_pattern(RawPatOp.wild, 0u64);
+    let bind_v1 = b1.bind_pattern(v1, wild1).unwrap();
+    let some_v1 = b1.push_pattern(RawPatOp.optional_present, bind_v1.raw_u32().as(u64));
+    let none1 = b1.push_pattern(RawPatOp.optional_absent, 0u64);
+    let arm0_1 = b1.local_read(v1).unwrap();
+    let arm1_1 = b1.local_read(q1).unwrap();
+    let arms1 =
+        [
+            luna_body_ir.MatchArm { pattern: some_v1, body: arm0_1 },
+            luna_body_ir.MatchArm { pattern: none1, body: arm1_1 },
+        ];
+    let pi1 = b1.compile_match(opt, arms1.as_slice()).unwrap();
+    let root1 = b1.match_expr(scrut1, pi1, token).unwrap();
+    let body1 = b1.finish(root1).unwrap();
+    let graph1 = cfg.build_cfg(body1.ref).unwrap();
+    let plan1 = verify_affine_cleanup(pt.ref, body1.ref, graph1.ref, ov.ref).unwrap();
+    var saw_p_drop = false;
+    var saw_q_cond = false;
+    for i in 0usize..plan1.sites.len() {
+        let s = plan1.sites.get(i).unwrap();
+        if
+            (s.kind == CleanupKind.drop_field { local: p1, field_idx: 0u16 })
+                or s.kind == CleanupKind.drop_local(p1)
+        {
+            saw_p_drop = true;
+        }
+        if s.kind == CleanupKind.drop_local(q1) and s.conditional {
+            saw_q_cond = true;
+        }
+    }
+    std.panic.assert(not saw_p_drop);
+    std.panic.assert(saw_q_cond);
+
+    -- Case 2: moving `p` whole inside `null => p` remains legal (no false UseAfterMove).
+    var b2 = luna_body_ir.BodyIrBuilder.new(DeclId.new(17u32).unwrap());
+    let p2 =
+        b2
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: opt,
+                    is_param: true,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let v2 =
+        b2
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: token,
+                    is_param: false,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let _ =
+        b2
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .local_impl(drop_iface.raw_u32()),
+                    trait_decl: drop_iface,
+                    phase: .runtime_phase,
+                    subject: token,
+                    impl_subst: ExtraSlice.EMPTY,
+                    env_deliveries: ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+    let scrut2 = b2.local_read(p2).unwrap();
+    let wild2 = b2.push_pattern(RawPatOp.wild, 0u64);
+    let bind_v2 = b2.bind_pattern(v2, wild2).unwrap();
+    let some_v2 = b2.push_pattern(RawPatOp.optional_present, bind_v2.raw_u32().as(u64));
+    let none2 = b2.push_pattern(RawPatOp.optional_absent, 0u64);
+    let v2_read = b2.local_read(v2).unwrap();
+    let arm0_2 = b2.push_expr(RawOp.optional_present, v2_read.raw_u32().as(u64), opt);
+    let arm1_2 = b2.local_read(p2).unwrap();
+    let arms2 =
+        [
+            luna_body_ir.MatchArm { pattern: some_v2, body: arm0_2 },
+            luna_body_ir.MatchArm { pattern: none2, body: arm1_2 },
+        ];
+    let pi2 = b2.compile_match(opt, arms2.as_slice()).unwrap();
+    let root2 = b2.match_expr(scrut2, pi2, opt).unwrap();
+    let body2 = b2.finish(root2).unwrap();
+    let graph2 = cfg.build_cfg(body2.ref).unwrap();
+    let plan2 = verify_affine_cleanup(pt.ref, body2.ref, graph2.ref, ov.ref).unwrap();
+    std.panic.assert(plan2.sites.is_empty());
 }

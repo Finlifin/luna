@@ -223,7 +223,7 @@ where
     pub fn try_reserve(*self, additional: usize) -> !AllocErr void
     where
         outcomes
-            case:within_cap self.length() <= self.cap() and additional <= self.cap() - self.length() => read(self),
+            case:within_cap Type.size_of(T) == 0usize or (self.length() <= self.cap() and additional <= self.cap() - self.length()) => read(self),
             case:need_realloc else =>
                 modify(self, A.as(Allocator).alloc_state_view(alloc))
                     and read(.heap)
@@ -234,7 +234,10 @@ where
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
-        if len > cap {
+        if Type.size_of(T) == 0usize {
+            let _? = builtin.mem.checked_add_usize(len, additional) else { return error AllocErr.InvalidLayout; }
+            let _? = Layout.of(T) else { return error AllocErr.InvalidLayout; }
+        } else if len > cap {
             return self.reserve_slow(len, cap, additional);
         } else if additional > cap - len {
             return self.reserve_slow(len, cap, additional);
@@ -244,7 +247,7 @@ where
     pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void
     where
         outcomes
-            case:within_cap self.length() <= self.cap() and additional <= self.cap() - self.length() => read(self),
+            case:within_cap Type.size_of(T) == 0usize or (self.length() <= self.cap() and additional <= self.cap() - self.length()) => read(self),
             case:need_realloc else =>
                 modify(self, A.as(Allocator).alloc_state_view(alloc))
                     and read(.heap)
@@ -255,7 +258,10 @@ where
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
-        if len > cap {
+        if Type.size_of(T) == 0usize {
+            let _? = builtin.mem.checked_add_usize(len, additional) else { return deliver_alloc<alloc>(error AllocErr.InvalidLayout); }
+            let _? = Layout.of(T) else { return deliver_alloc<alloc>(error AllocErr.InvalidLayout); }
+        } else if len > cap {
             return deliver_alloc<alloc>(self.reserve_slow(len, cap, additional));
         } else if additional > cap - len {
             return deliver_alloc<alloc>(self.reserve_slow(len, cap, additional));
@@ -338,7 +344,8 @@ where
     pub fn push_raw(*self, value: T) -> !AllocErr void
     where
         outcomes
-            case:within_cap self.length() < self.cap() => modify(self) and write(self.at_view(self.length())),
+            case:within_cap (Type.size_of(T) == 0usize and self.length() < usize.MAX) or self.length() < self.cap() =>
+                modify(self) and write(self.at_view(self.length())),
             case:need_realloc else =>
                 modify(self, A.as(Allocator).alloc_state_view(alloc))
                     and read(.heap)
@@ -349,10 +356,16 @@ where
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
+
         -- ZST vectors never allocate. Their raw capacity is zero,
-        -- so the slow path checks both length overflow and layout.
+        -- so check length overflow inline and keep slow-path reallocation
+        -- strictly under the `need_realloc` case.
         if len >= cap {
-            self.reserve_slow(len, cap, 1usize)!;
+            if Type.size_of(T) != 0usize {
+                self.reserve_slow(len, cap, 1usize)!;
+            } else if len >= usize.MAX {
+                self.reserve_slow(len, cap, 1usize)!;
+            }
         }
         self.push_reserved(len, value);
     }
@@ -371,22 +384,8 @@ where
     pub fn try_push(*self, value: T) -> !AllocErr void
     where
         outcomes
-            case:within_cap self.length() < self.cap() => modify(self) and write(self.at_view(self.length())),
-            case:need_realloc else =>
-                modify(self, A.as(Allocator).alloc_state_view(alloc))
-                    and read(.heap)
-                    and write(.heap)
-                    and kill(self.buffer())
-                    and kill(.heap)
-                    and system(),
-    {
-        self.push_raw(value)
-    }
-
-    pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void
-    where
-        outcomes
-            case:within_cap self.length() < self.cap() => modify(self) and write(self.at_view(self.length())),
+            case:within_cap (Type.size_of(T) == 0usize and self.length() < usize.MAX) or self.length() < self.cap() =>
+                modify(self) and write(self.at_view(self.length())),
             case:need_realloc else =>
                 modify(self, A.as(Allocator).alloc_state_view(alloc))
                     and read(.heap)
@@ -398,14 +397,44 @@ where
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
         if len >= cap {
-            return deliver_alloc<alloc>(self.push_raw(value));
+            if Type.size_of(T) != 0usize {
+                self.reserve_slow(len, cap, 1usize)!;
+            } else if len >= usize.MAX {
+                self.reserve_slow(len, cap, 1usize)!;
+            }
+        }
+        self.push_reserved(len, value);
+    }
+
+    pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            case:within_cap (Type.size_of(T) == 0usize and self.length() < usize.MAX) or self.length() < self.cap() =>
+                modify(self) and write(self.at_view(self.length())),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap)
+                    and system(),
+    {
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len >= cap {
+            if Type.size_of(T) != 0usize {
+                return deliver_alloc<alloc>(self.push_raw(value));
+            } else if len >= usize.MAX {
+                return deliver_alloc<alloc>(self.push_raw(value));
+            }
         }
         self.push_reserved(len, value);
     }
 
     pub fn pop(*self) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sub_view(self.length() - 1usize, self.length())) and kill(.heap) and system(),
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.sub_view(self.length() - 1usize, self.length())) and kill(.heap) and system(),
     {
         let len = self.raw_len.*;
         return null while len == 0usize;
@@ -1060,24 +1089,14 @@ where
 
     fn write_byte(*self, byte: u8) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer(), .heap) and system(),
     {
         self.push_raw(byte)
     }
 
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer(), .heap) and system(),
     {
         self.extend_from_raw(src, len)
     }
@@ -1098,12 +1117,7 @@ where
     ^attrs.experimental
     unsafe fn reserve_spare(*self, min_bytes: usize) -> !AllocErr bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer(), .heap) and system(),
     {
         self.try_reserve(min_bytes)!;
         true

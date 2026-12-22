@@ -277,7 +277,7 @@ pub enum AccessRequirement {
     alignment(u32),
 }
 
-derive Clone, Copy, Eq for AccessRequirement;
+derive Clone, Copy, Eq, Debug for AccessRequirement;
 
 impl AccessRequirement {
     pub fn decode(code: u32) -> ?Self {

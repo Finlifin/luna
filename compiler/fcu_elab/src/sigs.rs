@@ -5029,7 +5029,9 @@ fn bind_type_inputs(
                 (idx, value, span)
             }
             RawTypeArg::Positional(value, span) | RawTypeArg::Expand(value, span) => {
-                while cursor < slots.len() && slots[cursor].is_some() {
+                while cursor < slots.len()
+                    && (slots[cursor].is_some() || tparams[cursor].default_val != TermId::ANY_TYPE)
+                {
                     cursor += 1;
                 }
                 if cursor == slots.len() {

@@ -2260,3 +2260,335 @@ pub fn main() -> i32 {
         0
     );
 }
+
+#[test]
+fn stage0_match_arm_entry_and_early_return_drop_codegen_soundness() {
+    let dir = fresh_temp_dir("s0-match-early-return-drops");
+    let src = r#"
+use std.prelude.*;
+
+static var DROP_COUNT: u32 = 0u32;
+static var DROP_SUM: u64 = 0u64;
+
+enum TestErr {
+    Boom,
+}
+
+-- > 32 bytes so x86_64 SysV ABI uses sret for both `Payload` and `?Payload`.
+struct Payload {
+    tag: u64,
+    extra_a: u64,
+    extra_b: u64,
+    items: Vec<u64>,
+}
+
+impl Drop for Payload {
+    fn drop(*self) {
+        unsafe {
+            DROP_COUNT += 1u32;
+            DROP_SUM += self.tag.*;
+        }
+    }
+}
+
+enum Holder {
+    empty,
+    owned(Payload),
+    pair(Payload, Payload),
+}
+
+fn make_payload(tag: u64, v0: u64, v1: u64) -> Payload {
+    var items = Vec<u64>.new();
+    items.push(v0);
+    items.push(v1);
+    Payload {
+        tag,
+        extra_a: tag + 10u64,
+        extra_b: tag + 20u64,
+        items,
+    }
+}
+
+fn may_fail(should_fail: bool) -> !TestErr u64 {
+    if should_fail {
+        return error TestErr.Boom;
+    }
+    7u64
+}
+
+fn touch_call(x: u64) -> u64 {
+    x + 1u64
+}
+
+-- Case 1 (exact #1318 shape): `if shape is fields? do { may_fail()!; ... }` after a prior
+-- call that marks `shape` as `live_across_unwind`. Must drop `fields` ONCE and NEVER double-free
+-- `shape` on `!` error exit or normal exit.
+fn case1_if_is_opt_error_prop(present: bool, fail_inside: bool) -> !TestErr u64 {
+    let shape: ?Payload = if present {
+        make_payload(11u64, 100u64, 200u64)
+    } else {
+        null
+    };
+    let _ = touch_call(1u64);
+    if shape is fields? do {
+        let a = may_fail(false)!;
+        let _ = a;
+        let b = may_fail(fail_inside)!;
+        return fields.tag + fields.items.len().as(u64) + b;
+    }
+    0u64
+}
+
+-- Case 2a: by-value enum `match` on a local with `Drop` payload + early `return`, `!`, `break`,
+-- and non-consuming `_ => ...` arm.
+fn case2_enum_match_early_exits(mode: u32) -> !TestErr u64 {
+    var h = Holder.owned(make_payload(23u64, 1u64, 2u64));
+    let _ = touch_call(2u64);
+    if mode == 0u32 {
+        -- Early `!` inside consuming arm.
+        h match {
+            .owned(p) => {
+                let v = may_fail(true)!;
+                return p.tag + v;
+            },
+            _ => return 0u64,
+        }
+    }
+    if mode == 1u32 {
+        -- Direct `arm.body == return ...` (same expr_id ordering!).
+        h match {
+            .owned(p) => return p.tag + p.items.len().as(u64),
+            _ => return 0u64,
+        }
+    }
+    if mode == 2u32 {
+        -- `break` out of loop from inside consuming arm.
+        var acc = 0u64;
+        for _ in 0u32..1u32 {
+            let h2 = Holder.owned(make_payload(29u64, 3u64, 4u64));
+            let _ = touch_call(3u64);
+            h2 match {
+                .owned(p) => {
+                    acc = p.tag + p.items.len().as(u64);
+                    break;
+                },
+                _ => {},
+            }
+        }
+        return acc;
+    }
+    -- mode == 3: non-consuming `_ => ...` arm keeps `h` live and drops it ONCE at scope exit.
+    h match {
+        .empty => return 999u64,
+        _ => return 42u64,
+    }
+}
+
+-- Case 2b: function parameter scrutinee (tests param `init_expr = None`) AND pattern-bound
+-- `Drop` local conditionally moved inside match arm (tests arm-entry `SetDropFlag`).
+fn consume_payload(p: Payload) -> u64 {
+    p.tag + p.items.len().as(u64)
+}
+
+fn case2b_param_and_arm_bound_cond_move(h: Holder, take_payload: bool) -> u64 {
+    let _ = touch_call(4u64);
+    h match {
+        .owned(p) => {
+            var out = 0u64;
+            if take_payload {
+                out = consume_payload(p);
+            } else {
+                out = p.tag;
+            }
+            out
+        },
+        _ => 0u64,
+    }
+}
+
+-- Case 3: early `return local_drop_struct;` implicitly wrapped into `?Payload` and `!TestErr ?Payload`
+-- (sret-sized Drop struct with prior unwinding call). Must NOT drop `local_drop_struct` before
+-- returning it!
+fn case3a_early_return_opt(early: bool) -> ?Payload {
+    var local_drop = make_payload(37u64, 55u64, 66u64);
+    let _ = touch_call(5u64);
+    if early {
+        return local_drop;
+    }
+    null
+}
+
+fn case3b_early_return_err_opt(early: bool, fail_first: bool) -> !TestErr ?Payload {
+    var local_drop = make_payload(41u64, 77u64, 88u64);
+    let _ = may_fail(fail_first)!;
+    if early {
+        return local_drop;
+    }
+    null
+}
+
+-- Case 4: moving a `Drop` payload OUT of a `match` and returning it (so `Payload` is not dropped
+-- locally in the callee, PLUS sibling `_` wildcard `Payload` that MUST be dropped once!).
+fn case4_move_out_and_drop_sibling(h: Holder) -> ?Payload {
+    let _ = touch_call(6u64);
+    h match {
+        .pair(keep, _) => return keep,
+        _ => return null,
+    }
+}
+
+fn reset_counters() {
+    unsafe {
+        DROP_COUNT = 0u32;
+        DROP_SUM = 0u64;
+    }
+}
+
+pub fn main() -> i32 {
+    -- 1a: `if shape is fields? do { may_fail(true)! }` -> 1 drop (11), error Boom.
+    reset_counters();
+    let r1a = case1_if_is_opt_error_prop(true, true) match {
+        v! => v,
+        error .Boom => 900u64,
+    };
+    if r1a != 900u64 { return 1; }
+    if unsafe { DROP_COUNT } != 1u32 or unsafe { DROP_SUM } != 11u64 { return 2; }
+
+    -- 1b: `if shape is fields? do` normal return -> 1 drop (11).
+    reset_counters();
+    let r1b = case1_if_is_opt_error_prop(true, false) match {
+        v! => v,
+        error .Boom => 0u64,
+    };
+    if r1b != 20u64 { return 3; }
+    if unsafe { DROP_COUNT } != 1u32 or unsafe { DROP_SUM } != 11u64 { return 4; }
+
+    -- 1c: `shape == null` -> 0 drops.
+    reset_counters();
+    let r1c = case1_if_is_opt_error_prop(false, true) match {
+        v! => v,
+        error .Boom => 99u64,
+    };
+    if r1c != 0u64 { return 5; }
+    if unsafe { DROP_COUNT } != 0u32 { return 6; }
+
+    -- 2a mode 0: enum match consuming arm + `!` -> 1 drop (23).
+    reset_counters();
+    let r20 = case2_enum_match_early_exits(0u32) match {
+        v! => v,
+        error .Boom => 800u64,
+    };
+    if r20 != 800u64 { return 7; }
+    if unsafe { DROP_COUNT } != 1u32 or unsafe { DROP_SUM } != 23u64 { return 8; }
+
+    -- 2a mode 1: enum match direct `arm.body == return ...` -> 1 drop (23).
+    reset_counters();
+    let r21 = case2_enum_match_early_exits(1u32) match {
+        v! => v,
+        error .Boom => 0u64,
+    };
+    if r21 != 25u64 { return 9; }
+    if unsafe { DROP_COUNT } != 1u32 or unsafe { DROP_SUM } != 23u64 { return 10; }
+
+    -- 2a mode 2: enum match consuming arm + `break` -> 2 drops (outer 23 + inner 29).
+    reset_counters();
+    let r22 = case2_enum_match_early_exits(2u32) match {
+        v! => v,
+        error .Boom => 0u64,
+    };
+    if r22 != 31u64 { return 11; }
+    if unsafe { DROP_COUNT } != 2u32 or unsafe { DROP_SUM } != 52u64 { return 12; }
+
+    -- 2a mode 3: non-consuming `_ => return 42` -> 1 drop (23).
+    reset_counters();
+    let r23 = case2_enum_match_early_exits(3u32) match {
+        v! => v,
+        error .Boom => 0u64,
+    };
+    if r23 != 42u64 { return 13; }
+    if unsafe { DROP_COUNT } != 1u32 or unsafe { DROP_SUM } != 23u64 { return 14; }
+
+    -- 2b: param scrutinee + arm-bound conditional move (both true and false branches -> 1 drop).
+    reset_counters();
+    let r2b_t = case2b_param_and_arm_bound_cond_move(Holder.owned(make_payload(31u64, 5u64, 6u64)), true);
+    if r2b_t != 33u64 { return 15; }
+    if unsafe { DROP_COUNT } != 1u32 or unsafe { DROP_SUM } != 31u64 { return 16; }
+
+    reset_counters();
+    let r2b_f = case2b_param_and_arm_bound_cond_move(Holder.owned(make_payload(32u64, 5u64, 6u64)), false);
+    if r2b_f != 32u64 { return 17; }
+    if unsafe { DROP_COUNT } != 1u32 or unsafe { DROP_SUM } != 32u64 { return 18; }
+
+    -- 3a: early `return local_drop;` -> `?Payload` (0 drops before caller drops; payload intact!).
+    reset_counters();
+    do {
+        let got = case3a_early_return_opt(true);
+        if unsafe { DROP_COUNT } != 0u32 { return 19; }
+        let p? = got else { return 20; }
+        if p.tag != 37u64 or p.items.len() != 2usize or p.items.get(0usize).unwrap() != 55u64 or p.items.get(1usize).unwrap() != 66u64 {
+            return 21;
+        }
+    };
+    if unsafe { DROP_COUNT } != 1u32 or unsafe { DROP_SUM } != 37u64 { return 22; }
+
+    -- 3b: early `return local_drop;` -> `!TestErr ?Payload`.
+    reset_counters();
+    do {
+        let got = case3b_early_return_err_opt(true, false) match {
+            v! => v,
+            error .Boom => return 23,
+        };
+        if unsafe { DROP_COUNT } != 0u32 { return 24; }
+        let p? = got else { return 25; }
+        if p.tag != 41u64 or p.items.len() != 2usize or p.items.get(0usize).unwrap() != 77u64 or p.items.get(1usize).unwrap() != 88u64 {
+            return 26;
+        }
+    };
+    if unsafe { DROP_COUNT } != 1u32 or unsafe { DROP_SUM } != 41u64 { return 27; }
+
+    -- 3b error path: `may_fail(true)!` drops `local_drop` ONCE.
+    reset_counters();
+    let r3b_err = case3b_early_return_err_opt(true, true) match {
+        _! => 0u64,
+        error .Boom => 1u64,
+    };
+    if r3b_err != 1u64 { return 28; }
+    if unsafe { DROP_COUNT } != 1u32 or unsafe { DROP_SUM } != 41u64 { return 29; }
+
+    -- 4: move `keep` out of `.pair(keep, _)` and return it; sibling `_` (52) dropped inside callee,
+    --    `keep` (51) stays live until caller drops it!
+    reset_counters();
+    do {
+        let got = case4_move_out_and_drop_sibling(
+            Holder.pair(make_payload(51u64, 9u64, 10u64), make_payload(52u64, 11u64, 12u64)),
+        );
+        if unsafe { DROP_COUNT } != 1u32 or unsafe { DROP_SUM } != 52u64 { return 30; }
+        let p? = got else { return 31; }
+        if p.tag != 51u64 or p.items.len() != 2usize or p.items.get(0usize).unwrap() != 9u64 or p.items.get(1usize).unwrap() != 10u64 {
+            return 32;
+        }
+    };
+    if unsafe { DROP_COUNT } != 2u32 or unsafe { DROP_SUM } != 103u64 { return 33; }
+
+    0
+}
+"#;
+    assert_eq!(
+        build_and_run_case(
+            &dir,
+            "match_early_return_drops_ok",
+            src,
+            OptimizationLevel::O0
+        ),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(
+            &dir,
+            "match_early_return_drops_ok",
+            src,
+            OptimizationLevel::O2
+        ),
+        0
+    );
+}

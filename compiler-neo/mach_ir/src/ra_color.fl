@@ -358,23 +358,25 @@ where
             var chosen_reg: ?PReg = null;
             if fixed is fr? do {
                 let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
-                if builtin.math.bit_and(bank_used[bk].*, fbit) == 0u32 {
-                    chosen_reg = fr;
-                } else {
-                    let evicted =
-                        evict_fixed_active_conflict(
-                            func,
-                            live.ref,
-                            active_vregs.ref,
-                            bank_used.ref,
-                            spilled.ref,
-                            vreg_spill_protected.ref,
-                            fr,
-                            bk,
-                        )!;
-                    if evicted {
-                        spilled_count += 1u32;
+                if builtin.math.bit_and(vreg_forbidden.get(pv.index()).unwrap()[bk].*, fbit) == 0u32 {
+                    if builtin.math.bit_and(bank_used[bk].*, fbit) == 0u32 {
                         chosen_reg = fr;
+                    } else {
+                        let evicted =
+                            evict_fixed_active_conflict(
+                                func,
+                                live.ref,
+                                active_vregs.ref,
+                                bank_used.ref,
+                                spilled.ref,
+                                vreg_spill_protected.ref,
+                                fr,
+                                bk,
+                            )!;
+                        if evicted {
+                            spilled_count += 1u32;
+                            chosen_reg = fr;
+                        }
                     }
                 }
             } else {
@@ -482,8 +484,45 @@ where
                                             continue while pv == uv;
                                             if func.assigned_loc(pv) is ploc? do {
                                                 if ploc.as_reg() is pp? do {
-                                                    return error RegAllocErr.NoAllocatableRegister while pp
-                                                        == fp;
+                                                    if pp == fp {
+                                                        if
+                                                            not vreg_spill_protected
+                                                                .get(pv.index())
+                                                                .unwrap()
+                                                        {
+                                                            let pcls =
+                                                                func.vreg_class(pv).unwrap_or(.gpr64);
+                                                            let _ =
+                                                                spill_vreg_to_new_slot(
+                                                                    func,
+                                                                    live.ref,
+                                                                    pv,
+                                                                    pcls,
+                                                                )!;
+                                                            spilled.set(pv.index(), true);
+                                                            spilled_count += 1u32;
+                                                            let pbk = pp.bank_bits().as(usize);
+                                                            let pbit =
+                                                                1u32.wrapping_shl(pp.hw_index().as(u32));
+                                                            bank_used[pbk].* =
+                                                                builtin
+                                                                    .math
+                                                                    .bit_and(
+                                                                        bank_used[pbk].*,
+                                                                        builtin.math.bit_xor(pbit, u32.MAX),
+                                                                    );
+                                                            var pai = active_vregs.len();
+                                                            while pai > 0usize {
+                                                                pai -= 1usize;
+                                                                if active_vregs.get(pai).unwrap() == pv {
+                                                                    let _ = active_vregs.swap_remove(pai);
+                                                                    break;
+                                                                }
+                                                            }
+                                                        } else {
+                                                            return error RegAllocErr.NoAllocatableRegister;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -644,25 +683,31 @@ where
                 var chosen: ?PReg = null;
                 if fixed is fr? do {
                     let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
-                    if builtin.math.bit_and(live_forbid, fbit) == 0u32 {
-                        chosen = fr;
-                    } else {
-                        let evicted =
-                            evict_fixed_active_conflict(
-                                func,
-                                live.ref,
-                                active_vregs.ref,
-                                bank_used.ref,
-                                spilled.ref,
-                                vreg_spill_protected.ref,
-                                fr,
-                                bk,
-                            )!;
-                        if evicted {
-                            spilled_count += 1u32;
+                    let tied_ok = if tied_loc is tl? do { tl == PhysLoc.from_reg(fr) } else { true }
+                    let can_use_fixed =
+                        op.role == .fixed_def
+                            or (builtin.math.bit_and(dv_clobber_forbid, fbit) == 0u32 and tied_ok);
+                    if can_use_fixed {
+                        if builtin.math.bit_and(live_forbid, fbit) == 0u32 {
                             chosen = fr;
-                        } else if op.role == .fixed_def {
-                            return error RegAllocErr.NoAllocatableRegister;
+                        } else {
+                            let evicted =
+                                evict_fixed_active_conflict(
+                                    func,
+                                    live.ref,
+                                    active_vregs.ref,
+                                    bank_used.ref,
+                                    spilled.ref,
+                                    vreg_spill_protected.ref,
+                                    fr,
+                                    bk,
+                                )!;
+                            if evicted {
+                                spilled_count += 1u32;
+                                chosen = fr;
+                            } else if op.role == .fixed_def {
+                                return error RegAllocErr.NoAllocatableRegister;
+                            }
                         }
                     }
                 } else if tied_loc is tl? do {

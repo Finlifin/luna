@@ -1163,7 +1163,11 @@ pub pure comptime fn parse_debug_options(format: str) -> FormatOptions {
 }
 
 {- ── Runtime UTF-8 and padding helpers ───────────────────────────────────── -}
-pub fn write_char_utf8(ch: char, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_char_utf8(ch: char, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     let code = ch'bitvec.as(u32);
     if code <= 127 {
         output.write_byte(code'bitvec[0..8].as(u8))
@@ -1191,7 +1195,11 @@ pub fn write_char_utf8(ch: char, output: *W) -> !W.Err void where W :- ByteWrite
     }
 }
 
-pub fn write_char_repeat(ch: char, count: u32, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_char_repeat(ch: char, count: u32, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     var rem = count;
     if ch == ' ' {
         while rem >= 8 {
@@ -1219,7 +1227,7 @@ pub fn write_char_repeat(ch: char, count: u32, output: *W) -> !W.Err void where 
     }
 }
 
-pub fn count_str_chars(text: str) -> u32 {
+pub pure fn count_str_chars(text: str) -> u32 {
     let length = str_byte_length(text);
     var index: u64 = 0;
     var chars: u32 = 0;
@@ -1238,7 +1246,11 @@ pub fn count_str_chars(text: str) -> u32 {
     chars
 }
 
-pub fn write_padded_str(text: str, opts: FormatOptions, is_numeric: bool, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_padded_str(text: str, opts: FormatOptions, is_numeric: bool, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(text, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     if not opts.has_len {
         return output.write_str(text);
     }
@@ -1253,7 +1265,11 @@ pub fn write_padded_str(text: str, opts: FormatOptions, is_numeric: bool, output
     }
 }
 
-pub fn write_padded_str_truncated(text: str, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_padded_str_truncated(text: str, opts: FormatOptions, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(text, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     if not opts.has_len and not opts.has_precision {
         return output.write_str(text);
     }

@@ -7,7 +7,7 @@
       6..18   E, V, X, P, Q, L, R, D, W, M, N, A
       18..25  requires, ensures, outcomes (start,len), decreases or MAX
       25..28  result local plus one (zero when absent), entry snapshots (start,len)
-      28..32  reserved zero
+      28..32  impl_frame: tag (0 absent, 1 flat, 3 nested), ordinary, quotes, reserved zero
       32..    op[E], data[2E], core[E], env[V], span[2E], extra[X]
               pat_op[P], pat_data[2P], pat_span[2P], pat_extra[Q]
               locals[4L], env_params[4R], deliveries[3D], witnesses[10W]
@@ -16,13 +16,25 @@
     Pairs and u64 use low word first. Optional IDs use MAX. Sink callbacks
     distinguish raw words from relocatable disk handles without pointer casts.
 -}
-use body.{BodyIr, RuntimeDelivery, WitnessKind}
-use body_ids.{ExprId, RawOp, RawPatOp}
-use builder.BodyErr;
-use luna_base.{DeclId, ExtraSlice, StagePhase, SymId, deliver_domain_alloc}
-use luna_pool.{RuntimeEnvId, TermId}
-use match_plan.{DecisionIdx, DecisionKind}
-use std.mem.{Allocator, DecideAllocErr}
+use body.{
+    BodyContracts,
+    BodyHotRow,
+    BodyIr,
+    BodyWitnessRecord,
+    CompactMatchPlan,
+    ImplFrame,
+    LocalMeta,
+    PatHotRow,
+    RuntimeDelivery,
+    RuntimeEnvParam,
+    WitnessKind,
+}
+use body_ids.{BodyFlags, ExprId, LocalIdx, PatId, RawOp, RawPatOp, WitnessIdx}
+use builder.{BodyErr, pack2}
+use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId, ItemRelSpan, StagePhase, SymId, deliver_domain_alloc}
+use luna_pool.{EnvDeliverySource, RuntimeEnvId, TermId, TypeRef}
+use match_plan.{DecisionIdx, DecisionKind, DecisionNode, MatchArm}
+use std.mem.{Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use wire_tags.Word;
 
@@ -40,6 +52,20 @@ pub trait BodyWordSink {
     -- By default the image stores the producing StringPool in order.
     -- Consumers resolve this index through the mounted symbol table.
     fn put_symbol(*self, symbol: SymId) -> !Err void = self.put(symbol.raw_u32());
+}
+
+pub trait BodyWordSource {
+    assoc Err: Type;
+
+    fn get(*self) -> !Err u32;
+
+    fn resolve_term(*self, raw: u32) -> !Err TermId;
+
+    fn resolve_env(*self, raw: u32) -> !Err RuntimeEnvId;
+
+    fn resolve_decl(*self, raw: u32) -> !Err DeclId;
+
+    fn resolve_symbol(*self, raw: u32) -> !Err SymId;
 }
 
 fn expr_id(id: ?ExprId) -> u32 =
@@ -151,7 +177,11 @@ fn emit_delivery(
         },
         .from_global_static(id) => {
             out.put(4u32)!;
-            out.put(id.raw_u32())!;
+            if DeclId.new(id.raw_u32()) is decl? do {
+                out.put_decl(decl)!;
+            } else {
+                out.put(id.raw_u32())!;
+            }
         },
     }
 }
@@ -187,6 +217,128 @@ fn emit_kind(out: *W, kind: WitnessKind) -> !W.as(BodyWordSink).Err void where W
             out.put(4u32)!;
             out.put(i.as(u32))!;
         },
+    }
+}
+
+fn read_slice(
+    src: *S,
+    limit: usize,
+) -> !S.as(BodyWordSource).Err !BodyErr ExtraSlice where S :- BodyWordSource {
+    let start = src.get()!;
+    let len = src.get()!;
+    let range? = ExtraSlice.new(start, len) else { return error BodyErr.InvalidWireData; }
+    return error BodyErr.InvalidWireData while range.end_usize() > limit;
+    range
+}
+
+fn read_expr_opt(
+    src: *S,
+    expr_count: usize,
+) -> !S.as(BodyWordSource).Err !BodyErr ?ExprId where S :- BodyWordSource {
+    let raw = src.get()!;
+    return null while raw == u32.MAX;
+    return error BodyErr.InvalidWireData while raw.as(usize) >= expr_count;
+    ExprId.new(raw).ok_or(BodyErr.InvalidWireData)!
+}
+
+fn read_pat_opt(
+    src: *S,
+    pat_count: usize,
+) -> !S.as(BodyWordSource).Err !BodyErr ?PatId where S :- BodyWordSource {
+    let raw = src.get()!;
+    return null while raw == u32.MAX;
+    return error BodyErr.InvalidWireData while raw.as(usize) >= pat_count;
+    PatId.new(raw).ok_or(BodyErr.InvalidWireData)!
+}
+
+fn read_decision_opt(
+    src: *S,
+    decision_count: usize,
+) -> !S.as(BodyWordSource).Err !BodyErr ?DecisionIdx where S :- BodyWordSource {
+    let raw = src.get()!;
+    return null while raw == u32.MAX;
+    return error BodyErr.InvalidWireData while raw.as(usize) >= decision_count;
+    DecisionIdx.new(raw.as(usize)).ok_or(BodyErr.InvalidWireData)!
+}
+
+fn read_witness_opt(
+    src: *S,
+    witness_count: usize,
+) -> !S.as(BodyWordSource).Err !BodyErr ?WitnessIdx where S :- BodyWordSource {
+    let raw = src.get()!;
+    return null while raw == u32.MAX;
+    return error BodyErr.InvalidWireData while raw.as(usize) >= witness_count;
+    WitnessIdx.new(raw).ok_or(BodyErr.InvalidWireData)!
+}
+
+fn decode_word(
+    src: *S,
+    value: u32,
+    kind: Word,
+) -> !S.as(BodyWordSource).Err !BodyErr u32 where S :- BodyWordSource {
+    kind match {
+        .raw => value,
+        .symbol => src.resolve_symbol(value)!.raw_u32(),
+        .env => src.resolve_env(value)!.raw_u32(),
+        .term or .ty => src.resolve_term(value)!.raw_u32(),
+        .decl => src.resolve_decl(value)!.raw_u32(),
+    }
+}
+
+fn decode_flags(raw: u32) -> !BodyErr BodyFlags {
+    return error BodyErr.InvalidWireData while raw > 255u32;
+    BodyFlags {
+        has_runtime_envs: builtin.math.bit_and(raw, 1u32) != 0u32,
+        has_loops: builtin.math.bit_and(raw, 2u32) != 0u32,
+        mentions_str: builtin.math.bit_and(raw, 4u32) != 0u32,
+        has_capturing_effect: builtin.math.bit_and(raw, 8u32) != 0u32,
+        has_async_effect: builtin.math.bit_and(raw, 16u32) != 0u32,
+        has_unsafe: builtin.math.bit_and(raw, 32u32) != 0u32,
+        has_inline_control: builtin.math.bit_and(raw, 64u32) != 0u32,
+        has_residual_comptime: builtin.math.bit_and(raw, 128u32) != 0u32,
+    }
+}
+
+fn read_delivery(src: *S) -> !S.as(BodyWordSource).Err !BodyErr RuntimeDelivery where S :- BodyWordSource {
+    let hole = src.get()!;
+    return error BodyErr.InvalidWireData while hole > u16.MAX.as(u32);
+    let tag = src.get()!;
+    let payload = src.get()!;
+    let source: EnvDeliverySource = tag match {
+        0u32 => {
+            return error BodyErr.InvalidWireData while payload != 0u32;
+            .omitted_default_global
+        },
+        1u32 => {
+            return error BodyErr.InvalidWireData while payload > u16.MAX.as(u32);
+            .from_env_param(payload.as(u16))
+        },
+        2u32 => .from_local_addr(payload),
+        3u32 => .from_local_value(payload),
+        4u32 => {
+            let decl = src.resolve_decl(payload)!;
+            let gid? = GlobalRuntimeId.new(decl.raw_u32()) else { return error BodyErr.InvalidWireData; }
+            .from_global_static(gid)
+        },
+        _ => return error BodyErr.InvalidWireData,
+    }
+    RuntimeDelivery { target_hole: hole.as(u16), source: source }
+}
+
+fn read_kind(src: *S) -> !S.as(BodyWordSource).Err !BodyErr WitnessKind where S :- BodyWordSource {
+    let tag = src.get()!;
+    let payload = src.get()!;
+    tag match {
+        0u32 => .frozen_impl(src.resolve_decl(payload)!),
+        1u32 => .local_impl(payload),
+        2u32 => .mounted_named_impl(src.resolve_decl(payload)!),
+        3u32 => .caller_assumption(payload),
+        4u32 => {
+            return error BodyErr.InvalidWireData while payload > u16.MAX.as(u32);
+            .builtin_canonical(payload.as(u16))
+        },
+        5u32 => .dependent_member(src.resolve_decl(payload)!),
+        _ => return error BodyErr.InvalidWireData,
     }
 }
 
@@ -238,8 +390,18 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         out.put(result)!;
         put_pair(out, self.contracts.entry_snapshots.*)!;
 
-        for i in 28usize..32usize {
-            out.put(0u32)!;
+        self.impl_frame.* match {
+            frame? => {
+                out.put(frame.nested.select(3u32, 1u32))!;
+                out.put(frame.ordinary)!;
+                out.put(frame.quotes)!;
+                out.put(0u32)!;
+            },
+            null => {
+                for _ in 28usize..32usize {
+                    out.put(0u32)!;
+                }
+            },
         }
     }
 
@@ -426,4 +588,589 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         self.write_metadata(out)!;
         self.write_decisions(out)!
     }
+
+    pub fn read_words(
+        src: *S,
+    ) -> !DecideAllocErr(alloc) !S.as(BodyWordSource).Err !BodyErr Self where S :- BodyWordSource {
+        let magic = src.get()!;
+        return error BodyErr.InvalidWireData while magic != 0x42495234u32;
+        let owner = src.resolve_decl(src.get()!)!;
+        let root_raw = src.get()!;
+        let flags = decode_flags(src.get()!)!;
+        let param_count_raw = src.get()!;
+        let env_param_count_raw = src.get()!;
+        return error BodyErr.InvalidWireData while param_count_raw > u16.MAX.as(u32)
+            or env_param_count_raw > u16.MAX.as(u32);
+
+        let e_cnt = src.get()!.as(usize);
+        let v_cnt = src.get()!.as(usize);
+        let x_cnt = src.get()!.as(usize);
+        let p_cnt = src.get()!.as(usize);
+        let q_cnt = src.get()!.as(usize);
+        let l_cnt = src.get()!.as(usize);
+        let r_cnt = src.get()!.as(usize);
+        let d_cnt = src.get()!.as(usize);
+        let w_cnt = src.get()!.as(usize);
+        let m_cnt = src.get()!.as(usize);
+        let n_cnt = src.get()!.as(usize);
+        let a_cnt = src.get()!.as(usize);
+        return error BodyErr.InvalidWireData while v_cnt != 0usize and v_cnt != e_cnt;
+
+        let root: ?ExprId = if root_raw == u32.MAX {
+            null
+        } else {
+            return error BodyErr.InvalidWireData while root_raw.as(usize) >= e_cnt;
+            ExprId.new(root_raw).ok_or(BodyErr.InvalidWireData)!
+        }
+
+        let requires_exprs = read_slice(src, x_cnt)!;
+        let ensures_exprs = read_slice(src, x_cnt)!;
+        let outcomes_exprs = read_slice(src, x_cnt)!;
+        let decreases_expr = read_expr_opt(src, e_cnt)!;
+        let result_raw = src.get()!;
+        let result_local: ?LocalIdx = if result_raw == 0u32 {
+            null
+        } else {
+            let idx = result_raw - 1u32;
+            return error BodyErr.InvalidWireData while idx.as(usize) >= l_cnt;
+            LocalIdx.new(idx).ok_or(BodyErr.InvalidWireData)!
+        }
+        let entry_snapshots = read_slice(src, x_cnt)!;
+
+        let frame_tag = src.get()!;
+        let frame_ordinary = src.get()!;
+        let frame_quotes = src.get()!;
+        let frame_reserved = src.get()!;
+        return error BodyErr.InvalidWireData while frame_reserved != 0u32;
+        let impl_frame: ?ImplFrame = frame_tag match {
+            0u32 => {
+                return error BodyErr.InvalidWireData while frame_ordinary != 0u32 or frame_quotes != 0u32;
+                null
+            },
+            1u32 => ImplFrame { ordinary: frame_ordinary, quotes: frame_quotes, nested: false },
+            3u32 => ImplFrame { ordinary: frame_ordinary, quotes: frame_quotes, nested: true },
+            _ => return error BodyErr.InvalidWireData,
+        }
+
+        var body = Self.new(owner);
+        body.impl_frame = impl_frame;
+        body.flags = flags;
+        body.root = root;
+        body.param_count = param_count_raw.as(u16);
+        body.env_param_count = env_param_count_raw.as(u16);
+        body.contracts = BodyContracts {
+            result_local: result_local,
+            entry_snapshots: entry_snapshots,
+            requires_exprs: requires_exprs,
+            ensures_exprs: ensures_exprs,
+            decreases_expr: decreases_expr,
+            outcomes_exprs: outcomes_exprs,
+        }
+
+        var ops = Vec<RawOp, .A = A, .allocator = alloc>.new();
+        deliver_alloc<alloc>(ops.try_reserve(e_cnt))!;
+        for _ in 0usize..e_cnt {
+            let code = src.get()!;
+            return error BodyErr.InvalidWireData while code > u8.MAX.as(u32);
+            let op? = RawOp.try_from(code.as(u8)) else { return error BodyErr.InvalidWireData; }
+            deliver_alloc<alloc>(ops.try_push(op))!;
+        }
+
+        var datas = Vec<u64, .A = A, .allocator = alloc>.new();
+        deliver_alloc<alloc>(datas.try_reserve(e_cnt))!;
+        for i in 0usize..e_cnt {
+            let op = ops.get(i).unwrap();
+            let low = decode_word(src, src.get()!, direct(op))!;
+            let high = decode_word(src, src.get()!, upper(op, low))!;
+            deliver_alloc<alloc>(datas.try_push(pack2(low, high)))!;
+        }
+
+        deliver_alloc<alloc>(body.ref.hot.try_reserve(e_cnt))!;
+        for i in 0usize..e_cnt {
+            let core_ty = src.resolve_term(src.get()!)!;
+            let row = BodyHotRow { op: ops.get(i).unwrap(), data: datas.get(i).unwrap(), core_ty: core_ty }
+            deliver_alloc<alloc>(body.ref.hot.try_push(row))!;
+        }
+
+        if v_cnt != 0usize {
+            deliver_alloc<alloc>(body.ref.envs.try_reserve(v_cnt))!;
+            for _ in 0usize..v_cnt {
+                let env = src.resolve_env(src.get()!)!;
+                deliver_alloc<alloc>(body.ref.envs.try_push(env))!;
+            }
+        }
+
+        deliver_alloc<alloc>(body.ref.spans.try_reserve(e_cnt))!;
+        for _ in 0usize..e_cnt {
+            let rel_start = src.get()!;
+            let rel_len = src.get()!;
+            deliver_alloc<
+                alloc>(body.ref.spans.try_push(ItemRelSpan { rel_start: rel_start, rel_len: rel_len }))!;
+        }
+
+        deliver_alloc<alloc>(body.ref.extra.try_reserve(x_cnt))!;
+        for _ in 0usize..x_cnt {
+            deliver_alloc<alloc>(body.ref.extra.try_push(src.get()!))!;
+        }
+
+        var pat_ops = Vec<RawPatOp, .A = A, .allocator = alloc>.new();
+        deliver_alloc<alloc>(pat_ops.try_reserve(p_cnt))!;
+        for _ in 0usize..p_cnt {
+            let code = src.get()!;
+            return error BodyErr.InvalidWireData while code > u8.MAX.as(u32);
+            let op? = RawPatOp.try_from(code.as(u8)) else { return error BodyErr.InvalidWireData; }
+            deliver_alloc<alloc>(pat_ops.try_push(op))!;
+        }
+
+        deliver_alloc<alloc>(body.ref.patterns.hot.try_reserve(p_cnt))!;
+        for i in 0usize..p_cnt {
+            let op = pat_ops.get(i).unwrap();
+            let low = decode_word(src, src.get()!, pat_direct(op))!;
+            let high_raw = src.get()!;
+            let high = when {
+                op == RawPatOp.error_result
+                    and high_raw != u32.MAX => src.resolve_term(high_raw)!.raw_u32(),
+                op == RawPatOp.lit_pending => src.resolve_symbol(high_raw)!.raw_u32(),
+                else => high_raw,
+            }
+            deliver_alloc<
+                alloc>(body.ref.patterns.hot.try_push(PatHotRow { op: op, data: pack2(low, high) }))!;
+        }
+
+        deliver_alloc<alloc>(body.ref.patterns.spans.try_reserve(p_cnt))!;
+        for _ in 0usize..p_cnt {
+            let rel_start = src.get()!;
+            let rel_len = src.get()!;
+            deliver_alloc<
+                alloc>(
+                body.ref.patterns.spans.try_push(ItemRelSpan { rel_start: rel_start, rel_len: rel_len }),
+            )!;
+        }
+
+        deliver_alloc<alloc>(body.ref.patterns.extra.try_reserve(q_cnt))!;
+        for _ in 0usize..q_cnt {
+            deliver_alloc<alloc>(body.ref.patterns.extra.try_push(src.get()!))!;
+        }
+
+        deliver_alloc<alloc>(body.ref.locals.try_reserve(l_cnt))!;
+        for _ in 0usize..l_cnt {
+            let name = src.resolve_symbol(src.get()!)!;
+            let core = src.resolve_term(src.get()!)!;
+            let env = src.resolve_env(src.get()!)!;
+            let bits = src.get()!;
+            return error BodyErr.InvalidWireData while bits > 15u32;
+            let meta = LocalMeta {
+                name: name,
+                ty: TypeRef.with_env(core, env),
+                is_mutable: builtin.math.bit_and(bits, 1u32) != 0u32,
+                is_comptime: builtin.math.bit_and(bits, 2u32) != 0u32,
+                is_param: builtin.math.bit_and(bits, 4u32) != 0u32,
+                is_env_param: builtin.math.bit_and(bits, 8u32) != 0u32,
+            }
+            deliver_alloc<alloc>(body.ref.locals.try_push(meta))!;
+        }
+
+        deliver_alloc<alloc>(body.ref.env_params.try_reserve(r_cnt))!;
+        for _ in 0usize..r_cnt {
+            let local_raw = src.get()!;
+            return error BodyErr.InvalidWireData while local_raw.as(usize) >= l_cnt;
+            let local = LocalIdx.new(local_raw).ok_or(BodyErr.InvalidWireData)!;
+            let hole = src.get()!;
+            return error BodyErr.InvalidWireData while hole > u16.MAX.as(u32);
+            let by_ptr = src.get()!;
+            return error BodyErr.InvalidWireData while by_ptr > 1u32;
+            let ty = src.resolve_term(src.get()!)!;
+            let param = RuntimeEnvParam {
+                local: local,
+                hole_index: hole.as(u16),
+                by_pointer: by_ptr != 0u32,
+                ty: ty,
+            }
+            deliver_alloc<alloc>(body.ref.env_params.try_push(param))!;
+        }
+
+        deliver_alloc<alloc>(body.ref.deliveries.try_reserve(d_cnt))!;
+        for _ in 0usize..d_cnt {
+            let delivery = read_delivery(src)!;
+            deliver_alloc<alloc>(body.ref.deliveries.try_push(delivery))!;
+        }
+
+        deliver_alloc<alloc>(body.ref.witnesses.try_reserve(w_cnt))!;
+        for _ in 0usize..w_cnt {
+            let kind = read_kind(src)!;
+            let trait_decl = src.resolve_decl(src.get()!)!;
+            let phase_raw = src.get()!;
+            let phase: StagePhase = phase_raw match {
+                0u32 => .runtime_phase,
+                1u32 => .comptime_phase,
+                _ => return error BodyErr.InvalidWireData,
+            }
+            let subj_core = src.resolve_term(src.get()!)!;
+            let subj_env = src.resolve_env(src.get()!)!;
+            let impl_subst = read_slice(src, x_cnt)!;
+            return error BodyErr.InvalidWireData while impl_subst.len % 2u32 != 0u32;
+            let env_deliveries = read_slice(src, d_cnt)!;
+            let record = BodyWitnessRecord {
+                kind: kind,
+                trait_decl: trait_decl,
+                phase: phase,
+                subject: TypeRef.with_env(subj_core, subj_env),
+                impl_subst: impl_subst,
+                env_deliveries: env_deliveries,
+            }
+            deliver_alloc<alloc>(body.ref.witnesses.try_push(record))!;
+        }
+
+        deliver_alloc<alloc>(body.ref.match_plans.try_reserve(m_cnt))!;
+        for _ in 0usize..m_cnt {
+            let scrut_core = src.resolve_term(src.get()!)!;
+            let scrut_env = src.resolve_env(src.get()!)!;
+            let root_decision = src.get()!;
+            let nodes = read_slice(src, n_cnt)!;
+            let arms = read_slice(src, a_cnt)!;
+            let exh_raw = src.get()!;
+            return error BodyErr.InvalidWireData while exh_raw > 1u32;
+            let plan = CompactMatchPlan {
+                scrutinee_ty: TypeRef.with_env(scrut_core, scrut_env),
+                root_decision: root_decision,
+                nodes: nodes,
+                arms: arms,
+                is_exhaustive: exh_raw != 0u32,
+            }
+            deliver_alloc<alloc>(body.ref.match_plans.try_push(plan))!;
+        }
+
+        deliver_alloc<alloc>(body.ref.decisions.try_reserve(n_cnt))!;
+        for _ in 0usize..n_cnt {
+            let kind: DecisionKind = src.get()! match {
+                0u32 => .switch_tag,
+                1u32 => .test_literal,
+                2u32 => .guard,
+                3u32 => .bind_and_jump,
+                4u32 => .leaf_arm,
+                5u32 => .fail,
+                _ => return error BodyErr.InvalidWireData,
+            }
+            let pattern = read_pat_opt(src, p_cnt)!;
+            let path = read_slice(src, x_cnt)!;
+            var val_kind = Word.raw;
+            if kind == DecisionKind.test_literal and pattern.is_some() {
+                val_kind = pat_direct(body.ref.pat_op(pattern.unwrap()).unwrap());
+            }
+            let low = decode_word(src, src.get()!, val_kind)!;
+            let high_raw = src.get()!;
+            let high = if
+                kind == DecisionKind.test_literal
+                    and pattern.is_some()
+                    and body.ref.pat_op(pattern.unwrap()) == RawPatOp.lit_pending
+            {
+                decode_word(src, high_raw, .symbol)!
+            } else {
+                high_raw
+            }
+            let yes = read_decision_opt(src, n_cnt)!;
+            let no = read_decision_opt(src, n_cnt)!;
+            let witness = read_witness_opt(src, w_cnt)!;
+            let node = DecisionNode {
+                kind: kind,
+                pattern: pattern,
+                path: path,
+                value: pack2(low, high),
+                yes: yes,
+                no: no,
+                witness: witness,
+            }
+            deliver_alloc<alloc>(body.ref.decisions.try_push(node))!;
+        }
+
+        deliver_alloc<alloc>(body.ref.arms.try_reserve(a_cnt))!;
+        for _ in 0usize..a_cnt {
+            let pat_raw = src.get()!;
+            return error BodyErr.InvalidWireData while pat_raw.as(usize) >= p_cnt;
+            let pattern = PatId.new(pat_raw).ok_or(BodyErr.InvalidWireData)!;
+            let body_raw = src.get()!;
+            return error BodyErr.InvalidWireData while body_raw.as(usize) >= e_cnt;
+            let arm_body = ExprId.new(body_raw).ok_or(BodyErr.InvalidWireData)!;
+            let guard = read_expr_opt(src, e_cnt)!;
+            let reach_raw = src.get()!;
+            return error BodyErr.InvalidWireData while reach_raw > 1u32;
+            let arm = MatchArm {
+                pattern: pattern,
+                body: arm_body,
+                guard: guard,
+                reachable: reach_raw != 0u32,
+            }
+            deliver_alloc<alloc>(body.ref.arms.try_push(arm))!;
+        }
+
+        -- Reuse extra_tags() as the single source of truth for relocating
+        -- variable-length extra handles after all headers and ops are loaded.
+        let tags = deliver_domain_alloc<alloc>(BodyErr, body.ref.extra_tags())!;
+        let extra_slice = body.ref.extra.as_slice();
+        for i in 0usize..x_cnt {
+            let raw = extra_slice[i].*;
+            let kind = tags.get(i).unwrap();
+            if raw != u32.MAX and kind != Word.raw {
+                extra_slice[i].* = decode_word(src, raw, kind)!;
+            }
+        }
+        let pat_extra_slice = body.ref.patterns.extra.as_slice();
+        for i in 0usize..q_cnt {
+            let raw = pat_extra_slice[i].*;
+            let kind = tags.get(x_cnt + i).unwrap();
+            if kind != Word.raw {
+                pat_extra_slice[i].* = decode_word(src, raw, kind)!;
+            }
+        }
+
+        body
+    }
+}
+
+enum WireTestErr {
+    Truncated,
+    BadHandle,
+}
+
+derive Clone, Copy, Eq, Debug for WireTestErr;
+
+struct TestWordBuffer {
+    words: Vec<u32>,
+    pos: usize = 0usize,
+    decl_delta: u32 = 0u32,
+    sym_delta: u32 = 0u32,
+    env_delta: u32 = 0u32,
+}
+
+impl BodyWordSink for TestWordBuffer {
+    assoc Err: Type = WireTestErr;
+
+    fn put(*self, word: u32) -> !WireTestErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
+        self.words.push(word);
+    }
+
+    fn put_term(*self, term: TermId) -> !WireTestErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
+        self.words.push(term.raw_u32());
+    }
+
+    fn put_env(*self, env: RuntimeEnvId) -> !WireTestErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
+        self.words.push(env.raw_u32());
+    }
+
+    fn put_decl(*self, decl: DeclId) -> !WireTestErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
+        self.words.push(decl.raw_u32());
+    }
+
+    fn put_symbol(*self, symbol: SymId) -> !WireTestErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.words.buffer(), .heap) and system(),
+    {
+        self.words.push(symbol.raw_u32());
+    }
+}
+
+impl BodyWordSource for TestWordBuffer {
+    assoc Err: Type = WireTestErr;
+
+    fn get(*self) -> !WireTestErr u32 {
+        let i = self.pos.*;
+        let w? = self.words.get(i) else { return error WireTestErr.Truncated; }
+        self.pos.* = i + 1usize;
+        w
+    }
+
+    fn resolve_term(*self, raw: u32) -> !WireTestErr TermId {
+        TermId.from_raw(raw).ok_or(WireTestErr.BadHandle)
+    }
+
+    fn resolve_env(*self, raw: u32) -> !WireTestErr RuntimeEnvId {
+        let shifted = if raw == 0u32 { 0u32 } else { raw + self.env_delta.* }
+        RuntimeEnvId.new(shifted).ok_or(WireTestErr.BadHandle)
+    }
+
+    fn resolve_decl(*self, raw: u32) -> !WireTestErr DeclId {
+        DeclId.new(raw + self.decl_delta.*).ok_or(WireTestErr.BadHandle)
+    }
+
+    fn resolve_symbol(*self, raw: u32) -> !WireTestErr SymId {
+        let shifted = if raw == 0u32 { 0u32 } else { raw + self.sym_delta.* }
+        SymId.new(shifted).ok_or(WireTestErr.BadHandle)
+    }
+}
+
+test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
+    let owner = DeclId.new(7u32).unwrap();
+    let callee = DeclId.new(11u32).unwrap();
+    let global_decl = DeclId.new(19u32).unwrap();
+    let trait_decl = DeclId.new(23u32).unwrap();
+    let impl_decl = DeclId.new(29u32).unwrap();
+    let local_sym = SymId.new(5u32).unwrap();
+    let res_sym = SymId.new(6u32).unwrap();
+    let str_sym = SymId.new(9u32).unwrap();
+    let env_id = RuntimeEnvId.new(3u32).unwrap();
+    let open_ty = TypeRef.with_env(TermId.ty_u8, env_id);
+
+    var b = builder.BodyIrBuilder.new(owner);
+    b.ref.body.impl_frame.* = ImplFrame { ordinary: 2u32, quotes: 1u32, nested: true }
+    let local =
+        b
+            .push_local(
+                LocalMeta {
+                    name: local_sym,
+                    ty: open_ty,
+                    is_mutable: true,
+                    is_comptime: false,
+                    is_param: true,
+                    is_env_param: true,
+                },
+            )
+            .unwrap();
+    let res_local =
+        b
+            .push_local(
+                LocalMeta {
+                    name: res_sym,
+                    ty: TypeRef.pure_core(TermId.ty_i32),
+                    is_mutable: false,
+                    is_comptime: false,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    b
+        .push_env_param(
+            RuntimeEnvParam { local: local, hole_index: 0u16, by_pointer: true, ty: TermId.ty_u8 },
+        )
+        .unwrap();
+    let global_id = GlobalRuntimeId.new(global_decl.raw_u32()).unwrap();
+    let _ =
+        b
+            .push_delivery(RuntimeDelivery { target_hole: 0u16, source: .from_global_static(global_id) })
+            .unwrap();
+    let _ = b.push_delivery(RuntimeDelivery { target_hole: 1u16, source: .from_env_param(0u16) }).unwrap();
+    let subst = [open_ty];
+    let deliveries = [RuntimeDelivery { target_hole: 0u16, source: .from_global_static(global_id) }];
+    let _ =
+        b
+            .install_witness(
+                BodyWitnessRecord {
+                    kind: .frozen_impl(impl_decl),
+                    trait_decl: trait_decl,
+                    phase: .runtime_phase,
+                    subject: open_ty,
+                    impl_subst: ExtraSlice.EMPTY,
+                    env_deliveries: ExtraSlice.EMPTY,
+                },
+                subst.as_slice(),
+                deliveries.as_slice(),
+            )
+            .unwrap();
+    let e_str = b.push_expr(RawOp.lit_str, str_sym.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_str));
+    let e_fn = b.push_expr(RawOp.function, callee.raw_u32().as(u64), open_ty);
+    let pat = b.push_pattern(RawPatOp.wild, 0u64);
+    let arms = [MatchArm { pattern: pat, body: e_fn, guard: null, reachable: true }];
+    let _ = b.compile_match(TypeRef.pure_core(TermId.ty_i32), arms.as_slice()).unwrap();
+    let req_ids = [e_str];
+    let req_slice = b.push_exprs(req_ids.as_slice()).unwrap();
+    b
+        .set_contracts(
+            BodyContracts {
+                result_local: res_local,
+                entry_snapshots: ExtraSlice.EMPTY,
+                requires_exprs: req_slice,
+                ensures_exprs: ExtraSlice.EMPTY,
+                decreases_expr: e_fn,
+                outcomes_exprs: ExtraSlice.EMPTY,
+            },
+        )
+        .unwrap();
+    let original = b.finish(e_fn).unwrap();
+
+    var wire = TestWordBuffer { words: Vec<u32>.new() }
+    original.ref.write_words(wire.ref)! {
+        _ => std.panic.panic("write_words failed"),
+    }
+    std.panic.assert_eq(wire.words.len(), original.ref.word_count());
+
+    -- Identity round-trip must produce an identical word stream.
+    let decoded = BodyIr.read_words(wire.ref)! {
+        _ => std.panic.panic("read_words failed"),
+    }
+    std.panic.assert_eq(wire.pos, wire.words.len());
+    var reencoded = TestWordBuffer { words: Vec<u32>.new() }
+    decoded.ref.write_words(reencoded.ref)! {
+        _ => std.panic.panic("reencode write_words failed"),
+    }
+    std.panic.assert_eq(reencoded.words.len(), wire.words.len());
+    for i in 0usize..wire.words.len() {
+        std.panic.assert_eq(reencoded.words.get(i).unwrap(), wire.words.get(i).unwrap());
+    }
+    let frame = decoded.impl_frame.unwrap();
+    std.panic.assert_eq(frame.ordinary, 2u32);
+    std.panic.assert_eq(frame.quotes, 1u32);
+    std.panic.assert(frame.nested);
+    std.panic.assert_eq(decoded.contracts.result_local.unwrap(), res_local);
+    std.panic.assert_eq(decoded.contracts.decreases_expr.unwrap(), e_fn);
+
+    -- Non-identity relocation shifts decls, symbols, envs, and global_static deliveries.
+    var relocated_buf = TestWordBuffer {
+        words: wire.words,
+        pos: 0usize,
+        decl_delta: 100u32,
+        sym_delta: 200u32,
+        env_delta: 10u32,
+    }
+    let shifted = BodyIr.read_words(relocated_buf.ref)! {
+        _ => std.panic.panic("relocated read_words failed"),
+    }
+    std.panic.assert_eq(shifted.owner, DeclId.new(107u32).unwrap());
+    std.panic.assert_eq(shifted.ref.locals_slice()[0usize].name.*, SymId.new(205u32).unwrap());
+    std.panic.assert_eq(shifted.ref.locals_slice()[0usize].ty.env.*, RuntimeEnvId.new(13u32).unwrap());
+    std
+        .panic
+        .assert_eq(
+            shifted.ref.deliveries_slice()[0usize].source.*,
+            EnvDeliverySource.from_global_static(GlobalRuntimeId.new(119u32).unwrap()),
+        );
+    std
+        .panic
+        .assert_eq(
+            shifted.ref.witnesses_slice()[0usize].kind.*,
+            WitnessKind.frozen_impl(DeclId.new(129u32).unwrap()),
+        );
+    std.panic.assert_eq(shifted.ref.witnesses_slice()[0usize].trait_decl.*, DeclId.new(123u32).unwrap());
+    std.panic.assert_eq(shifted.ref.raw_data_of(e_str).unwrap(), 209u64);
+    std.panic.assert_eq(shifted.ref.raw_data_of(e_fn).unwrap(), 111u64);
+    std.panic.assert_eq(shifted.ref.ty_of(e_fn).unwrap().env, RuntimeEnvId.new(13u32).unwrap());
+
+    -- Corruption rejection: bad magic, truncated stream, bad impl_frame tag.
+    var bad_magic = TestWordBuffer { words: reencoded.words }
+    bad_magic.ref.words.as_slice()[0usize].* = 0xDEAD_BEEFu32;
+    std.panic.assert(BodyIr.read_words(bad_magic.ref) matches error BodyErr.InvalidWireData);
+    bad_magic.ref.words.as_slice()[0usize].* = 0x42495234u32;
+    bad_magic.pos = 0usize;
+    bad_magic.ref.words.as_slice()[28usize].* = 2u32;
+    std.panic.assert(BodyIr.read_words(bad_magic.ref) matches error BodyErr.InvalidWireData);
+    bad_magic.ref.words.as_slice()[28usize].* = 3u32;
+    bad_magic.pos = 0usize;
+    bad_magic.ref.words.truncate(10usize);
+    std.panic.assert(BodyIr.read_words(bad_magic.ref) matches error WireTestErr.Truncated);
 }

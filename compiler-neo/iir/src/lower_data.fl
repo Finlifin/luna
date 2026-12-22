@@ -13,7 +13,10 @@ use luna_body_ir.{
     LocalIdx,
     LocalWriteExpr,
     MemoryExpr,
+    PatId,
     RawOp,
+    RawPatOp,
+    pack2,
 }
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use pipeline.IirVerifyErr;
@@ -78,7 +81,10 @@ impl:values Lower {
         if a.kind == .global_singleton {
             let storage = luna_base.DeclId.new(a.payload_a).ok_or(IirVerifyErr.MalformedTypeRef)!;
 
-            if self.fc.*.decls.signature(storage) == f.ty {
+            let saved: ?luna_pool.TypeId = self.fc.*.signature(storage)! {
+                _ => null,
+            }
+            if saved == f.ty {
                 let ptr = self.fc.*.pool.alloc_term(RawTermTag.pointer, f.ty.term().raw_u32());
                 var address = f;
                 address.ty =
@@ -205,9 +211,12 @@ impl:values Lower {
                 value,
             } => self.emit_1_1(f, RawIirOp.assign_local, self.visit(value)!, local.raw_u32()),
             .pattern { pattern, value, guard, otherwise } => {
+                let val_inst = self.visit(value)!;
+                var seen = Vec<u32>.new();
+                self.lower_pattern_exprs(pattern, seen.ref, 0u32)!;
                 var p = Packet.new();
                 p.word(pattern.raw_u32());
-                p.push(self.visit(value)!);
+                p.push(val_inst);
                 p.word(guard.is_some().select(1u32, 0u32));
 
                 if guard is g? do {
@@ -228,6 +237,109 @@ impl:values Lower {
                 p.push(self.visit(value)!);
                 self.emit(f, RawIirOp.assign_place, p.ref)
             },
+        }
+    }
+
+    fn lower_pattern_exprs(*self, pat: PatId, seen: *Vec<u32>, depth: u32) -> !IirVerifyErr void {
+        return error IirVerifyErr.InvalidControlTarget while depth >= 256u32;
+        for k in 0usize..seen.len() {
+            return while seen.get(k) == pat.raw_u32();
+        }
+        seen.push(pat.raw_u32());
+        let body = self.body.*;
+        let op? = body.pat_op(pat) else { return; }
+        let data = body.pat_data(pat).unwrap_or(0u64);
+        let lo = data'bitvec[0..32].as(u32);
+        let hi = data'bitvec[32..64].as(u32);
+        op match {
+            .then_op => {
+                if PatId.new(lo) is first? do {
+                    if first.index() < pat.index() {
+                        self.lower_pattern_exprs(first, seen, depth + 1u32)!;
+                    }
+                }
+                let expr_raw =
+                    body.pat_extra_slice().get(hi.as(usize)).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                let expr_id = ExprId.new(expr_raw).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                let inst = self.visit(expr_id)!;
+                self.out.*.set_pattern_word(hi.as(usize), inst.raw_u32());
+                if body.pat_extra_slice().get(hi.as(usize) + 1usize) is second_raw? do {
+                    if PatId.new(second_raw) is second? do {
+                        if second.index() < pat.index() {
+                            self.lower_pattern_exprs(second, seen, depth + 1u32)!;
+                        }
+                    }
+                }
+            },
+            .guard => {
+                if PatId.new(lo) is inner? do {
+                    if inner.index() < pat.index() {
+                        self.lower_pattern_exprs(inner, seen, depth + 1u32)!;
+                    }
+                }
+                let cond_id = ExprId.new(hi).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                let inst = self.visit(cond_id)!;
+                self.out.*.set_pattern_data(pat, pack2(lo, inst.raw_u32()));
+            },
+            .binding or .observe => {
+                if PatId.new(hi) is child? do {
+                    if child.index() < pat.index() {
+                        self.lower_pattern_exprs(child, seen, depth + 1u32)!;
+                    }
+                }
+            },
+            .optional_present or .error_result or .remap => {
+                if PatId.new(lo) is child? do {
+                    if child.index() < pat.index() {
+                        self.lower_pattern_exprs(child, seen, depth + 1u32)!;
+                    }
+                }
+            },
+            .or_op or .tuple or .type_tuple => {
+                for i in 0usize..lo.as(usize) {
+                    let raw? = body.pat_extra_slice().get(hi.as(usize) + i) else { break; }
+                    if PatId.new(raw) is child? do {
+                        if child.index() < pat.index() {
+                            self.lower_pattern_exprs(child, seen, depth + 1u32)!;
+                        }
+                    }
+                }
+            },
+            .variant_op => {
+                let count = body.pat_extra_slice().get(hi.as(usize) + 1usize).unwrap_or(0u32).as(usize);
+                for i in 0usize..count {
+                    let raw? = body.pat_extra_slice().get(hi.as(usize) + 2usize + i) else { break; }
+                    if PatId.new(raw) is child? do {
+                        if child.index() < pat.index() {
+                            self.lower_pattern_exprs(child, seen, depth + 1u32)!;
+                        }
+                    }
+                }
+            },
+            .record or .nominal_type or .normal_form => {
+                let count = body.pat_extra_slice().get(hi.as(usize)).unwrap_or(0u32).as(usize);
+                for i in 0usize..count {
+                    let raw? = body.pat_extra_slice().get(hi.as(usize) + 1usize + i) else { break; }
+                    if PatId.new(raw) is child? do {
+                        if child.index() < pat.index() {
+                            self.lower_pattern_exprs(child, seen, depth + 1u32)!;
+                        }
+                    }
+                }
+            },
+            .anon_record => {
+                for i in 0usize..lo.as(usize) {
+                    let raw? = body.pat_extra_slice().get(hi.as(usize) + i * 2usize + 1usize) else {
+                        break;
+                    }
+                    if PatId.new(raw) is child? do {
+                        if child.index() < pat.index() {
+                            self.lower_pattern_exprs(child, seen, depth + 1u32)!;
+                        }
+                    }
+                }
+            },
+            _ => {},
         }
     }
 

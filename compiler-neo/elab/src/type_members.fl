@@ -57,6 +57,7 @@ fn predicate_axis(s: str) -> ?u32 {
         "is_tuple" => PRODUCT,
         "is_pointer" => 30u32,
         "is_function" => 31u32,
+        "is_bitvec" => 32u32,
         _ => null,
     }
 }
@@ -114,6 +115,10 @@ test module_predicate_checks_the_canonical_receiver_and_operand {
             expr_tests.program(std.fmt.format("{}{}", decl, bad).as_str(), code.ref)
                 matches error ElabErr.TypeMismatch,
         );
+    let bitvec_ok =
+        "pure comptime fn check_bv(subject: Type) -> bool { Type.predicates.is_bitvec(subject) }";
+    let bv_body = expr_tests.program(bitvec_ok, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(bv_body.ref, luna_body_ir.RawOp.type_kind));
 }
 
 test module_predicate_uses_owner_identity_before_and_after_mount {

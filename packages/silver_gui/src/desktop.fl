@@ -48,8 +48,17 @@ pub trait DesktopController {
     fn inputs_ready(*self) -> bool = false;
     fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool;
     fn tick(*self, dt: f32) -> bool;
-    fn advance(*self, dt: f32, app: *SilverApp) -> !GuiErr bool = self.tick(dt);
-    fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void;
+
+    fn advance(*self, dt: f32, app: *SilverApp) -> !GuiErr bool
+    where
+        outcomes modify(self, app) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    {
+        self.tick(dt)
+    }
+
+    fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void
+    where
+        outcomes modify(self, app) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system();
 }
 
 struct DriverState {
@@ -252,14 +261,28 @@ where
 
     pub fn run(*self) -> i32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.app) and kill(self.view) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.app)
+                and kill(self.view)
+                and kill(.heap, .external)
+                and system(),
     {
         self.run_with(null)
     }
 
     pub fn run_with(*self, control: ?(fn(*SilverLoopDriver) -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] void)) -> i32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.app) and kill(self.view) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.app)
+                and kill(self.view)
+                and kill(.heap, .external)
+                and system(),
     {
         let choice = self.renderer.* match {
             .vulkan_native? => QueueChoice.vulkan,

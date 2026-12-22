@@ -124,14 +124,19 @@ pub fn relocate_section_slice_in_place(
     local_sec_idx: u16,
     is_flurry_cgu: bool,
     relocs: Slice<CompactReloc>,
-) -> !HydrateErr void {
+) -> !HydrateErr void
+where
+    outcomes modify(sec_buf) and read(plan, plan'reach, relocs, .heap) and write(.heap) and system(),
+{
     let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
     let gidx = sec_base + local_sec_idx.as(usize);
     return while gidx >= plan.placed_sections.len();
     let p = plan.placed_sections.get(gidx).unwrap();
     return while not p.alive or p.leader_sec.index() != gidx;
 
-    let imp_ids = plan.cgu_import_sym_ids.get_ref(cgu_idx).unwrap();
+    let imp_ids? = plan.cgu_import_sym_ids.get_ref(cgu_idx) else {
+        return error HydrateErr.CorruptProductFormat;
+    }
     for r_i in 0usize..relocs.len() {
         let rel = relocs[r_i].*;
         continue while rel.section_idx != local_sec_idx;
@@ -218,7 +223,14 @@ pub fn emit_cgu_sections_and_relocs(
     is_flurry_cgu: bool,
     sections: Slice<*Vec<u8>>,
     relocs: Slice<CompactReloc>,
-) -> !HydrateErr void {
+) -> !HydrateErr void
+where
+    outcomes
+        modify(out_image)
+            and read(plan, plan'reach, sections, sections'reach, relocs, .heap)
+            and write(.heap)
+            and system(),
+{
     let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
     let img_base = unsafe { out_image.ptr().addr() }
     let img_len = out_image.len();

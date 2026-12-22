@@ -123,15 +123,19 @@ where
         start: usize,
         count: usize,
     ) -> !W.Err void where W :- ByteWriter {
-        let slab = self.text_slab.as_str();
         for i in 0usize..count {
+            let slab = self.text_slab.as_str();
             let text = spans[start + i].*.slice_from(slab).unwrap();
             writer.write_field(text, out)!;
         }
         writer.end_record(out)
     }
 
-    pub fn write_csv_into(*self, out: *W, .delimiter: u8 = 44u8, .quote_char: u8 = 34u8, .crlf: bool = false) -> !W.Err void where W :- ByteWriter {
+    pub fn write_csv_into(*self, out: *W, .delimiter: u8 = 44u8, .quote_char: u8 = 34u8, .crlf: bool = false) -> !W.Err void
+    where
+        W :- ByteWriter,
+        outcomes modify(out) and read(self, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    {
         var writer = CsvWriter.new(.delimiter = delimiter, .quote_char = quote_char, .crlf = crlf);
 
         if self.has_header.* and self.headers.len() > 0usize {
@@ -231,7 +235,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes modify(writer) and read(self, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    {
         self.write_csv_into(writer, .delimiter = 44u8, .quote_char = 34u8, .crlf = false)
     }
 }

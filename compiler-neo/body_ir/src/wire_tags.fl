@@ -107,14 +107,14 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 },
                 .effect_computation => self.operation_keys(tags, at + 1usize, self.number(at)!)!,
                 .effect_request or .dyn_cast or .associated_value => {
-                    if (op matches .effect_request) {
+                    if op matches .effect_request {
                         self.operation_keys(tags, at, 1usize)!;
                     } else {
                         mark(tags, at, .decl)!;
                     }
 
                     mark(tags, at + 2usize, .ty)!;
-                    if (op matches .dyn_cast) {
+                    if op matches .dyn_cast {
                         let env = self.number(at + 5usize)!;
                         series(tags, at + 6usize + env, env, 1usize, .term)!;
                     }

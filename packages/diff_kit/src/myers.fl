@@ -41,7 +41,11 @@ where
         self.ends[prev + r - 1].* >= self.ends[prev + r].*
     }
 
-    fn forward(*self, n: usize, m: usize, prefix: usize, eq_at: %c fn(usize, usize) -> bool) -> !AllocErr usize where c: Type.vars.Closure {
+    fn forward(*self, n: usize, m: usize, prefix: usize, eq_at: %c fn(usize, usize) -> bool) -> !AllocErr usize
+    where
+        c: Type.vars.Closure,
+        requires separated(eq_at'reach, self),
+    {
         -- The caller has checked the sum for the output allocation.
         for d in 0usize..=(n + m) {
             let start = self.ends.len();

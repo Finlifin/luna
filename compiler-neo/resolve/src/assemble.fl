@@ -42,14 +42,9 @@ use std.mem.DefaultAllocator;
 use std.mem.deliver_alloc;
 use std.prelude.*;
 
-struct AstInput where quote map: *SourceMap, quote file: FileId {
-    tree: *AstTree<map, file>,
-}
-
 struct Context {
     macro_limits: MacroBudget,
     strings: *StringPool,
-    sources: *SourceMap,
 }
 
 struct Builder {
@@ -279,17 +274,29 @@ impl Builder {
         tree: *AstTree<map, file>,
         module: ModuleId,
         .standalone: bool = false,
-    ) -> #emit_diag !ResolveErr void where quote map: *SourceMap, quote file: FileId {
-        self.register_ast(AstInput<map, file> { tree: tree }, module, .standalone = standalone)
+    ) -> #emit_diag !ResolveErr void
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+        requires separated(self, map),
+        requires separated(self, tree),
+    {
+        self.register_ast(tree, module, .standalone = standalone)#
     }
 
     fn register_ast(
         *self,
-        input: AstInput<map, file>,
+        tree: *AstTree<map, file>,
         module: ModuleId,
         .standalone: bool = false,
-    ) -> #emit_diag !ResolveErr void where quote map: *SourceMap, quote file: FileId {
-        var remaining = self.index_items(input.tree)! {
+    ) -> #emit_diag !ResolveErr void
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+        requires separated(self, map),
+        requires separated(self, tree),
+    {
+        var remaining = self.index_items(tree)! {
             .ParseFailed => {
                 self
                     .report_error(
@@ -305,8 +312,8 @@ impl Builder {
         }
 
         var queue = Vec<Tuple<ModuleId, AstId, u32>>.new();
-        for i in 0usize..input.tree.top_levels().len() {
-            let entry = input.tree.top_levels()[i].*;
+        for i in 0usize..tree.top_levels().len() {
+            let entry = tree.top_levels()[i].*;
             queue.push((module, entry.node, entry.byte_start));
         }
 
@@ -315,34 +322,34 @@ impl Builder {
             let (scope, node, origin) = queue[next].*;
             next += 1usize;
 
-            let rel? = input.tree.rel_span(node) else { return error ResolveErr.ParseFailed; }
+            let rel? = tree.rel_span(node) else { return error ResolveErr.ParseFailed; }
             let (start, length) = rel.to_file_range(origin).unwrap_or((origin, 0u32));
             let span = DiagSpan.new(file, start, length, .expansion = rel.expansion_id());
             var name_site = span;
 
-            if input.tree.focus_token(node) is focus? do {
-                name_site = input.tree.token_span(focus).unwrap_or(span);
+            if tree.focus_token(node) is focus? do {
+                name_site = tree.token_span(focus).unwrap_or(span);
             }
 
             -- Only module items enter the queue. Inspect direct children of
             -- nominal declarations here without adding their members to it.
-            let tag = input.tree.tag(node);
+            let tag = tree.tag(node);
             if remaining != 0usize and (tag matches .item_impl_use? or .item_struct? or .item_enum?) {
                 let direct = tag == AstTag.item_impl_use;
                 let parent = if direct {
                     null
                 } else {
-                    self.tree.decl_for_item(file, input.tree.first_token(node).unwrap())
+                    self.tree.decl_for_item(file, tree.first_token(node).unwrap())
                 }
-                let count = if direct { 1usize } else { input.tree.child_count(node) }
+                let count = if direct { 1usize } else { tree.child_count(node) }
                 for j in 0usize..count {
-                    let child = if direct { node } else { input.tree.child(node, j).unwrap() }
-                    continue while input.tree.tag(child) != AstTag.item_impl_use;
+                    let child = if direct { node } else { tree.child(node, j).unwrap() }
+                    continue while tree.tag(child) != AstTag.item_impl_use;
                     remaining -= 1usize;
-                    let local = input.tree.rel_span(child).unwrap();
+                    let local = tree.rel_span(child).unwrap();
                     let (at, len) = local.to_file_range(origin).unwrap();
                     let site = DiagSpan.new(file, at, len, .expansion = local.expansion_id());
-                    collect_import(self.imports, input.tree, scope, child, site, .container = parent)! {
+                    collect_import(self.imports, tree, scope, child, site, .container = parent)! {
                         .InvalidPath => {
                             self
                                 .report_error(
@@ -360,8 +367,8 @@ impl Builder {
                 continue while direct;
             }
 
-            let key = ExportSlotKey { module: scope, name: input.tree.symbol(node).unwrap_or(SymId.empty) }
-            let result = self.item(input.tree, scope, node, span)! {
+            let key = ExportSlotKey { module: scope, name: tree.symbol(node).unwrap_or(SymId.empty) }
+            let result = self.item(tree, scope, node, span)! {
                 .DuplicateName => {
                     self.report_error(duplicate(name_site, self.tree.slots.get(key)))#;
                     continue while self.recover.*;
@@ -398,7 +405,7 @@ impl Builder {
                 },
             }
 
-            if input.tree.symbol(node).is_some() {
+            if tree.symbol(node).is_some() {
                 if self.tree.slots.get_ref(key) is binding? do {
                     if binding.declaration.*.is_none() {
                         binding.declaration.* = name_site;
@@ -407,8 +414,8 @@ impl Builder {
             }
 
             let inner? = result else { continue; }
-            for j in 0usize..input.tree.child_count(node) {
-                queue.push((inner, input.tree.child(node, j).unwrap(), origin));
+            for j in 0usize..tree.child_count(node) {
+                queue.push((inner, tree.child(node, j).unwrap(), origin));
             }
         }
 
@@ -433,7 +440,12 @@ impl Builder {
         depth: usize,
         budget: *MacroBudget,
         source: *PackageSources,
-    ) -> #emit_diag !ResolveErr ?Changes where quote map: *SourceMap, quote file: FileId {
+    ) -> #emit_diag !ResolveErr ?Changes
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+        requires separated(self, map),
+    {
         var failed = false;
         let result = tokenize_file<map, file>(strings)# {
             emit_diag(d) => {
@@ -518,7 +530,15 @@ impl Builder {
         null
     }
 
-    fn add_packages(*self, packages: Slice<PackageSources>, ctx: Context) -> #emit_diag !ResolveErr void {
+    fn add_packages(
+        *self,
+        packages: Slice<PackageSources>,
+        sources: *SourceMap,
+        ctx: Context,
+    ) -> #emit_diag !ResolveErr void
+    where
+        requires separated(self, sources),
+    {
         -- Complete one package's identity range before reserving the next
         -- root. Inline modules and file modules then use the same order in
         -- a cold build and in any extension of its frozen prefix.
@@ -550,7 +570,7 @@ impl Builder {
                 var budget = ctx.macro_limits;
 
                 while true {
-                    let map = ctx.sources;
+                    let map = sources;
                     let file = current;
                     let changes? = self
                         .process<
@@ -559,7 +579,7 @@ impl Builder {
                         break;
                     }
 
-                    current = changes.publish(ctx.sources, ctx.strings, self.tree)!;
+                    current = changes.publish(sources, ctx.strings, self.tree)!;
                     depth += 1usize;
                 }
             }
@@ -648,7 +668,7 @@ fn build_package_set_internal(
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
-    b.add_packages(packages, Context { strings: strings, sources: sources, macro_limits: macro_limits })#!;
+    b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits })#!;
     let next_scope = b.ref.tree.module_count().as(u32);
     let next_decl = b.ref.tree.items.len().as(u32);
     var tree = b.tree;
@@ -709,7 +729,7 @@ where
             and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
             and system(),
 {
-    build_package_set_internal(packages, sources, strings, recover, macro_limits, macro_registry, true)
+    build_package_set_internal(packages, sources, strings, recover, macro_limits, macro_registry, true)#
 }
 
 pub fn extend_package_set(
@@ -733,7 +753,7 @@ where
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
-    b.add_packages(packages, Context { strings: strings, sources: sources, macro_limits: macro_limits })#!;
+    b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits })#!;
     var tree = b.tree;
     link_imports(tree.ref, strings, b.imports)#!;
     ResolvedPackageSet { tree: tree, upstream_decl_end: base.next_decl_raw.* }

@@ -379,23 +379,6 @@ pub fn with_timeout(timeout_ns: u64, handle: AsyncHandle<T>) -> #AsyncRuntimeOps
 
 async effect run_index(idx: usize);
 
-fn parallel_for(n: usize, work: %c fn(usize) -> #AsyncRuntimeOps void) -> #AsyncRuntimeOps void
-where
-    c: Type.vars.Closure,
-    requires (%c fn(usize) -> #AsyncRuntimeOps void) :- Copy,
-{
-    let callback = work.ref;
-    do {
-        var pending = Vec<AsyncHandle<void>>.with_capacity(n);
-        for i in 0usize..n {
-            pending.push(run_index(i)#);
-        }
-        let _ = await_all<void>(pending)#;
-    }# {
-        async run_index(idx) => callback.*(idx)#,
-    }
-}
-
 {-
     Structured parallel map: spawns one cooperative child task per input element
     in `items`, runs `f` concurrently across all items, and collects results in
@@ -417,18 +400,26 @@ where
         inputs.push(AsyncMutex<?T>.new(item));
         outputs.push(AsyncMutex<?U>.new(null));
     }
-    let src_ptr = inputs.ref;
-    let dst_ptr = outputs.ref;
+    let src_addr = unsafe { builtin.mem.ptr_addr(inputs.ref) }
+    let dst_addr = unsafe { builtin.mem.ptr_addr(outputs.ref) }
     let callback = f.ref;
-    parallel_for(
-        n,
-        |idx: usize| -> #AsyncRuntimeOps void {
+    do {
+        var pending = Vec<AsyncHandle<void>>.with_capacity(n);
+        for i in 0usize..n {
+            pending.push(run_index(i)#);
+        }
+        let _ = await_all<void>(pending)#;
+    }# {
+        async run_index(idx) => {
+            -- SAFETY: `inputs` and `outputs` stay pinned until `await_all`
+            -- drains every child task; each task accesses a disjoint mutex slot.
+            let src_ptr = unsafe { builtin.mem.raw_ptr(Vec<AsyncMutex<?T>>, src_addr) }
+            let dst_ptr = unsafe { builtin.mem.raw_ptr(Vec<AsyncMutex<?U>>, dst_addr) }
             let item = take_item<T>(src_ptr[n - 1usize - idx])#;
             let value = callback.*(item)#;
-            let guard = dst_ptr[idx].lock()#;
-            let _ = unsafe { builtin.mem.replace(guard.get(), value) }
+            put_item<U>(dst_ptr[idx], value)#;
         },
-    )#;
+    }
     var result = Vec<U>.with_capacity(n);
     while true {
         let slot? = outputs.pop() else { break; }
@@ -437,6 +428,12 @@ where
     }
     result.reverse();
     result
+}
+
+fn put_item(slot: *AsyncMutex<?U>, value: U) -> #AsyncRuntimeOps void where U {
+    let guard = slot.lock()#;
+    let old = unsafe { builtin.mem.replace(guard.get(), value) }
+    builtin.mem.drop(old);
 }
 
 fn take_item(slot: *AsyncMutex<?T>) -> #AsyncRuntimeOps T where T {

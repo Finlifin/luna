@@ -68,7 +68,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             return error ElabErr.UnknownName;
         }
-        let decl? = self.nominal(t.core) else { return error ElabErr.InvalidType; }
+        let decl? = self.nominal(t.core) else {
+            if self.proven_concrete_type(t) is concrete? do {
+                return self
+                    .field(concrete, name, .constructing = constructing, .scope = scope, .access = access);
+            }
+            return error ElabErr.InvalidType;
+        }
         let input? = self.input.*.for_decl(decl) else {
             let names? = fc.decls.generated_names(decl) else { return error ElabErr.InvalidDeclaration; }
             let count = fc.field_count(decl);
@@ -167,6 +173,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let name = n.name.ok_or(ElabErr.UnknownName)!;
             let first = fc.decls.first_local().as(usize);
 
+            let caller = input.for_decl(self.source_owner()).unwrap_or(input);
             for i in first..first + fc.decls.len() {
                 let d = DeclId.new(i.as(u32)).unwrap();
                 let source? = fc.decls.source(d) else { continue; }
@@ -182,10 +189,44 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     continue while parent.item_tag != .mod_def;
                 }
 
-                continue while o.visibility != .public and source.pkg != input.hir.pkg.*;
-                continue while o.visibility == .private_vis and o.module != input.hir.module.*;
+                continue while o.visibility != .public and source.pkg != caller.hir.pkg.*;
+                continue while o.visibility == .private_vis and o.module != caller.hir.module.*;
                 return error ElabErr.Ambiguous while found.is_some();
                 found = d;
+            }
+            if found.is_none() and first > 0usize {
+                if input.files is files? do {
+                    if input.ranges is ranges? do {
+                        if files.len() == ranges.len() {
+                            for fi in 0usize..files.len() {
+                                let range = ranges[fi].*;
+                                continue while range.start.as(usize) >= first;
+                                let hir = files[fi];
+                                let owners = hir.owners_slice();
+                                for oi in 0usize..owners.len() {
+                                    let o = owners[oi].*;
+                                    continue while o.module.raw_u32() != key or o.name != name;
+                                    let d =
+                                        DeclId.new(range.start + oi.as(u32)).ok_or(ElabErr.UnknownName)!;
+                                    if o.lexical_parent is local? do {
+                                        let origin = input.for_decl(d).ok_or(ElabErr.UnknownName)!;
+                                        let parent_owner =
+                                            origin
+                                                .owner(origin.relocate(local).ok_or(ElabErr.UnknownName)!)
+                                                .ok_or(ElabErr.UnknownName)!;
+                                        continue while parent_owner.item_tag != .mod_def;
+                                    }
+                                    continue while o.visibility != .public
+                                        and hir.pkg.* != caller.hir.pkg.*;
+                                    continue while o.visibility == .private_vis
+                                        and o.module != caller.hir.module.*;
+                                    return error ElabErr.Ambiguous while found.is_some();
+                                    found = d;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         found.ok_or(ElabErr.UnknownName)
@@ -222,6 +263,9 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return value;
         }
         if fc.pool.sort(sig) == .ty {
+            if input.for_decl(d) is file? do {
+                return error ElabErr.InvalidDeclaration while file.owner(d).unwrap().item_tag == .const_def;
+            }
             var binder = Binder.open(fc, input, self.source_owner())!;
             binder.evidence = self.unit.*;
             let term = binder.ref.named(d)! {
@@ -278,8 +322,14 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     self.direct_target(base)
                 }
                 let d? = candidate else { return null; }
-                let row? = fc.decls.source(d) else { return null; }
-                return null while not (row.owner.item_tag matches .enum_def or .typealias_def);
+                if fc.decls.source(d) is row? do {
+                    return null while not (row.owner.item_tag matches .enum_def or .typealias_def);
+                } else {
+                    let meta = fc.metadata(d)! {
+                        _ => return null,
+                    }
+                    return null while meta.kind != .enumeration;
+                }
             }
             target_ty = self.local_type(cur)!;
         }
@@ -511,6 +561,11 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn call_expression(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let head = self.child(n, 0usize)!;
+        if self.kind(head) == .symbol {
+            let target = self.operand_type(self.literal_context(want)).ok_or(ElabErr.InvalidType)!;
+            return self.constructor(n, target, self.node(head).name.ok_or(ElabErr.InvalidCall)!, n);
+        }
         if self.explicit_variant(n, want)! is result? do {
             return result;
         }
@@ -582,12 +637,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return Vec<TypeRef>.new() while self.field_defaults.is_empty();
         let (instance, _) = self.field_defaults.get(self.field_defaults.len() - 1usize).unwrap();
         return Vec<TypeRef>.new() while self.nominal(instance.core) != decl;
-        let args = self.nominal_arguments(instance)!;
         var values = Vec<TypeRef>.new();
-        for i in 0usize..args.len() {
-            let t = args.get(i).unwrap();
-            if fc.pool.sort(t.core) != .runtime_val {
-                values.push(t);
+        let core = instance.core;
+        if fc.pool.tag_of(core) == RawTermTag.nominal {
+            let count = fc.pool.extra_word(core, 1usize).unwrap().as(usize);
+            for i in 0usize..count {
+                let child = self.signature_term(core, i + 2usize)!;
+                values.push(TypeRef.with_env(child, instance.env));
             }
         }
         values
@@ -666,9 +722,9 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in start..n.children.len_usize() {
             let at = self.child(n, i)!;
             let entry = self.node(at);
-            let source = self.child(entry, 0usize)!;
 
             if entry.element matches .clause(.expand_argument) {
+                let source = self.child(entry, 0usize)!;
                 let value = self.check(source, null)!;
                 let origin = self.value_type(value);
                 let fields = self.field_names(origin)!;
@@ -689,9 +745,23 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         self.emit(entry, op, pack2(temp.value.raw_u32(), from.index.as(u32)), from.t);
                     self.route_field(slots.ref, at, t, key, .projected(projected, group))!;
                 }
-            } else {
+            } else if entry.element matches .clause(.property) {
+                let source = self.child(entry, 0usize)!;
                 let key = entry.name.ok_or(ElabErr.InvalidExpression)!;
                 self.route_field(slots.ref, at, t, key, .explicit(source))!;
+            } else if
+                entry.children.is_empty()
+                    and (self.kind(at)
+                        matches .resolved_local
+                        or .resolved_param
+                        or .resolved_def
+                        or .resolved_clause_param
+                        or .path)
+            {
+                let key = entry.name.ok_or(ElabErr.InvalidExpression)!;
+                self.route_field(slots.ref, at, t, key, .explicit(at))!;
+            } else {
+                return error ElabErr.InvalidExpression;
             }
         }
 
@@ -792,40 +862,59 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let site = self.site.*;
         if target is t? do {
             if self.nominal(t.core) is decl? do {
-                if fc.decls.source(decl) is source? do {
-                    if source.owner.item_tag == .union_def {
-                        if n.children.len_usize() != start + 1usize {
-                            return error self
-                                .reject(
-                                    .InvalidExpression,
-                                    luna_base.diag_codes.E2270,
-                                    "a union literal requires exactly one field initializer",
-                                );
-                        }
-
-                        let id = self.child(n, start)!;
-                        let entry = self.node(id);
-                        let name? = entry.name else {
-                            return error self
-                                .reject(
-                                    .InvalidExpression,
-                                    luna_base.diag_codes.E2270,
-                                    "a union literal requires a named field",
-                                );
-                        }
-
-                        self.site.* = id;
-                        let field = self.field(t, name, .constructing = true)! {
-                            .UnknownName =>
-                                return error self
-                                    .missing_member(id, t, name, "field", .construction = true),
-                            err => return error err,
-                        }
-
-                        let value = self.check(self.child(entry, 0usize)!, field.t)!;
-                        let operands = [BodyOperand.word(1u32), BodyOperand.expr(value)];
-                        return self.packet(n, RawOp.record, .decl(decl), operands.as_slice(), t);
+                let is_union = if fc.decls.source(decl) is source? do {
+                    source.owner.item_tag == .union_def
+                } else if fc.metadata(decl) is meta! do {
+                    meta.kind == .shared_storage
+                } else {
+                    false
+                }
+                if is_union {
+                    if n.children.len_usize() != start + 1usize {
+                        return error self
+                            .reject(
+                                .InvalidExpression,
+                                luna_base.diag_codes.E2270,
+                                "a union literal requires exactly one field initializer",
+                            );
                     }
+
+                    let id = self.child(n, start)!;
+                    let entry = self.node(id);
+                    let name? = entry.name else {
+                        return error self
+                            .reject(
+                                .InvalidExpression,
+                                luna_base.diag_codes.E2270,
+                                "a union literal requires a named field",
+                            );
+                    }
+
+                    self.site.* = id;
+                    let field = self.field(t, name, .constructing = true)! {
+                        .UnknownName =>
+                            return error self.missing_member(id, t, name, "field", .construction = true),
+                        err => return error err,
+                    }
+
+                    let expr_id = if entry.element matches .clause(.property) {
+                        self.child(entry, 0usize)!
+                    } else if
+                        entry.children.is_empty()
+                            and (self.kind(id)
+                                matches .resolved_local
+                                or .resolved_param
+                                or .resolved_def
+                                or .resolved_clause_param
+                                or .path)
+                    {
+                        id
+                    } else {
+                        return error ElabErr.InvalidExpression;
+                    }
+                    let value = self.check(expr_id, field.t)!;
+                    let operands = [BodyOperand.word(1u32), BodyOperand.expr(value)];
+                    return self.packet(n, RawOp.record, .decl(decl), operands.as_slice(), t);
                 }
             }
 
@@ -887,8 +976,23 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             let named = child.element matches .clause(.property);
-            return error ElabErr.InvalidExpression while not named and not dynamic_object;
-            let key: ?SymId = if named { child.name.ok_or(ElabErr.InvalidExpression)! } else { null }
+            let shorthand =
+                not named
+                    and not dynamic_object
+                    and child.children.is_empty()
+                    and child.name.is_some()
+                    and (self.kind(item)
+                        matches .resolved_local
+                        or .resolved_param
+                        or .resolved_def
+                        or .resolved_clause_param
+                        or .path);
+            return error ElabErr.InvalidExpression while not named and not shorthand and not dynamic_object;
+            let key: ?SymId = if named or shorthand {
+                child.name.ok_or(ElabErr.InvalidExpression)!
+            } else {
+                null
+            }
             let expression = if named { self.child(child, 0usize)! } else { item }
             var value = self.check(expression, null)!;
 
@@ -1184,4 +1288,76 @@ test comptime_object_entries_keep_their_order_names_and_types {
     std.panic.assert_eq(pool.extra_word(value, 9usize), TermId.ty_object.raw_u32());
     let nested = TermId.from_raw(pool.extra_word(value, 6usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.extra_word(nested, 3usize), TermId.ty_symbol.raw_u32());
+}
+
+test leading_dot_tuple_variant_constructor_unwraps_optional_expected_type {
+    var code = 0u16;
+    let ok =
+        "enum Code { number(usize), text(str), } "
+        "struct Report { code: ?Code, } "
+        "fn make() -> Report { Report { code: .number(3usize) } }";
+    let _ = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("optional leading-dot constructor failed {} {}", code, err'tag_name),
+    }
+
+    let direct =
+        "enum Code { number(usize), text(str), } "
+        "fn make() -> ?Code { .number(7usize) }";
+    let _ = expr_tests.program(direct, code.ref)! {
+        err => std.panic.panic("direct optional leading-dot constructor failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: unknown leading-dot variant against `?Code` must still fail cleanly.
+    code = 0u16;
+    let bad =
+        "enum Code { number(usize), text(str), } "
+        "struct Report { code: ?Code, } "
+        "fn make() -> Report { Report { code: .missing(3usize) } }";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.InvalidPattern);
+}
+
+test struct_and_record_field_shorthand_binds_matching_names {
+    var code = 0u16;
+    let ok =
+        "struct Rgb8 { r: u8, g: u8, b: u8, } "
+        "fn make(r: u8, g: u8, b: u8) -> Rgb8 { Rgb8 { r, g, b } }";
+    let _ = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("struct shorthand failed {} {}", code, err'tag_name),
+    }
+
+    let mixed =
+        "struct Rgb8 { r: u8, g: u8, b: u8, } "
+        "fn make(r: u8, b: u8) -> Rgb8 { Rgb8 { r, g: 1u8, b } }";
+    let _ = expr_tests.program(mixed, code.ref)! {
+        err => std.panic.panic("mixed shorthand failed {} {}", code, err'tag_name),
+    }
+
+    let dup =
+        "struct Rgb8 { r: u8, g: u8, b: u8, } "
+        "fn make(r: u8, g: u8, b: u8) -> Rgb8 { Rgb8 { r, r: 0u8, g, b } }";
+    std.panic.assert(expr_tests.program(dup, code.ref).is_err());
+}
+
+test generic_field_default_with_quote_param_preserves_runtime_arg {
+    var code = 0u16;
+    let ok =
+        "struct Alloc {} "
+        "static GLOBAL: Alloc = Alloc {} "
+        "struct Bag where T: Type, .A: Type = Alloc, quote .alloc: lift *A = GLOBAL.ref { n: u32, } "
+        "impl Bag<T, .A = A, .alloc = alloc> where T: Type, A: Type, quote alloc: lift *A { "
+        "    fn empty() -> Self { Self { n: 0u32 } } "
+        "} "
+        "struct Response where .A: Type = Alloc, quote .alloc: lift *A = GLOBAL.ref { "
+        "    code: i32, "
+        "    bag: Bag<u32, .A = A, .alloc = alloc> = Bag<u32, .A = A, .alloc = alloc>.empty(), "
+        "} "
+        "fn make() -> u32 { "
+        "    let r0 = Response { code: 0i32 }; "
+        "    let a = Alloc {}; "
+        "    let r1 = Response<.A = Alloc, .alloc = a.ref> { code: 1i32 }; "
+        "    r0.bag.n + r1.bag.n "
+        "}";
+    let _ = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("quote-param struct field default failed {} {}", code, err'tag_name),
+    }
 }

@@ -25,8 +25,8 @@ pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
     var h = Blake3Hasher.new();
     h
         .write_str(
-            "luna.flimg.v4/8-24/1-31/term72-int2/decl80-const1-attrs4-contract6-owner1-vector2/"
-            "summary96-verified2-paths3/bir9/impl20/dual-csr1/synth1",
+            "luna.flimg.v4/8-24/1-31/term72-int2/decl80-const1-attrs5-contract9-owner1-vector2/"
+            "summary96-verified2-paths3/bir10/impl20/dual-csr1/synth1",
         );
     h
         .write_u32(
@@ -145,22 +145,42 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         (plan, out)
     }
 
-    fn bodies(*self, table: *DeclColumns, plan: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
+    fn bodies(
+        *self,
+        table: *DeclColumns,
+        plan: TermPlan,
+        .include_all_bodies: bool = false,
+    ) -> !FlimgErr Tuple<TermPlan, Section> {
         var out = BodySection.new(plan, table.len());
         for i in 0usize..table.len() {
             let row = table.meta.get(i).unwrap();
-            if not row.transparent {
-                out.absent();
-                continue;
-            }
             let id = DeclId.new(table.first_local() + i.as(u32)).unwrap();
-            let body? = table.body(id) else { return error FlimgErr.InvalidRecord; }
-            out.append(body, self.pool)!;
+            if include_all_bodies {
+                if table.body(id) is body? do {
+                    out.append(body, self.pool)!;
+                } else if row.transparent {
+                    return error FlimgErr.InvalidRecord;
+                } else {
+                    out.absent();
+                }
+            } else {
+                if not row.transparent {
+                    out.absent();
+                    continue;
+                }
+                let body? = table.body(id) else { return error FlimgErr.InvalidRecord; }
+                out.append(body, self.pool)!;
+            }
         }
         out.finish()
     }
 
-    pub fn export_flimg(*self, pkg: PackageId, out_path: str) -> !FlimgErr Digest256 {
+    pub fn export_flimg(
+        *self,
+        pkg: PackageId,
+        out_path: str,
+        .include_all_bodies: bool = false,
+    ) -> !FlimgErr Digest256 {
         let snapshot = self.decls.storage.read();
         let table = unsafe { snapshot.as_ptr() }
         let start = TermPlan.make(self.pool, table.first_local())!;
@@ -168,7 +188,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         let (p2, decls) = declarations(table, p1, pkg)!;
         let (p3, impls) = encode_impls(self.impl_index, p2)!;
         let (p4, summaries) = self.summaries(table, p3)!;
-        let (p5, bodies) = self.bodies(table, p4)!;
+        let (p5, bodies) = self.bodies(table, p4, .include_all_bodies = include_all_bodies)!;
         let (plan, cold) = cold_meta(table, pkg.raw_u16().as(u32), p5)!;
         let imports = plan.imports(self.mounted_images.as_slice())!;
         let deps = self.deps.freeze();

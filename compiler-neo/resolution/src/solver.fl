@@ -105,6 +105,16 @@ pub struct PatternViewWitness {
 
 derive Clone, Copy, Eq, Debug for PatternViewWitness;
 
+pub trait TermNormalizer {
+    fn normalize_comptime_call(*self, call: TermId) -> ?TermId;
+}
+
+pub struct NoNormalizer {}
+
+impl TermNormalizer for NoNormalizer {
+    fn normalize_comptime_call(*self, _call: TermId) -> ?TermId = null;
+}
+
 -- Passing a builder commits one witness. Omitting it is an observation
 -- only and does not allocate offsets in a second witness table.
 pub fn select_trait_impl(
@@ -138,7 +148,45 @@ where
         pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
 
     let query = Query { subject: subject, trait_decl: trait_decl, args: trait_args, phase: phase }
-    search.select(query, builder, delivery)
+    search.select_with_product(query, builder, delivery)
+}
+
+pub fn select_trait_impl_with_normalizer(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    trait_args: Slice<TypeRef>,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    normalizer: *N,
+    .builder: ?*BodyIrBuilder = null,
+    .delivery: ?Slice<RuntimeDelivery> = null,
+    .fuel: u32 = 65536u32,
+) -> SelectOutcome
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+    N: Type,
+    requires N :- TermNormalizer,
+{
+    var search = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa,
+        .N = N> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, normalizer: normalizer }
+
+    let query = Query { subject: subject, trait_decl: trait_decl, args: trait_args, phase: phase }
+    search.select_with_product(query, builder, delivery)
 }
 
 pub fn select_infer_impl(
@@ -178,7 +226,7 @@ where
         _ => return .no_matching_impl,
     }
     let query = Query { subject: ty, trait_decl: trait_decl, args: trait_args, phase: phase }
-    search.select(query, builder, delivery)
+    search.select_with_product(query, builder, delivery)
 }
 
 -- The member name and its visibility belong to the caller. Match a

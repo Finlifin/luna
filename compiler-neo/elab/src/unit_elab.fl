@@ -3,7 +3,7 @@ use luna_base.{DeclId, TargetSpec, emit_diag}
 use luna_body_ir.{BodyIr, BodyIrBuilder, LocalIdx}
 use luna_comptime.StagedSynthDefs;
 use luna_fcu.{Fcu, PerThread}
-use luna_pool.{InferenceArena, TermId, TypeRef}
+use luna_pool.{InferenceArena, RuntimeEnvId, TermId, TypeRef}
 use luna_resolution.{ImplOverlay, PtcSolver}
 use scheduler.LocalScheduler;
 use std.mem.{Allocator, DefaultAllocator}
@@ -100,6 +100,7 @@ where
     pub spec_instance: ?Tuple<DeclId, DeclId> = null,
     pub used_spec_override: bool = false,
     pub normalized_instance: bool = false,
+    pub instance_runtime: RuntimeEnvId = RuntimeEnvId.empty,
     static_formals: Vec<Tuple<LocalIdx, TermId>> = Vec<Tuple<LocalIdx, TermId>>.new(),
     pub subst: Vec<TypeRef, .A = A, .allocator = allocator>,
     pub expected: ?TermId,

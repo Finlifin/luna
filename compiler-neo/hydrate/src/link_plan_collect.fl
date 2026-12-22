@@ -262,10 +262,10 @@ fn build_gc_graph(
                 }
             }
             let is_eh = toc.kind matches .eh_frame;
-            let owner = if is_eh and h.section_tocs.len() > 0usize {
+            let owner: ?GlobalSecId = if is_eh and h.section_tocs.len() > 0usize {
                 GlobalSecId.from_index(sec_base).unwrap()
             } else {
-                GlobalSecId.invalid
+                null
             }
             gc_nodes
                 .try_push(

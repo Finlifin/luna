@@ -4,11 +4,11 @@
     Callee guarantees meet separately, without consulting code generation.
 -}
 use cfg.Cfg;
-use flow_slots.nonreturning;
+use flow_slots.{non_direct_row, nonreturning}
 use luna_base.{DeclId, PurityTier}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
 use luna_fcu.{Fcu, VerifyFlags}
-use luna_pool.{PoolLayoutWorld, RawTermTag, TermId, TypeLayout}
+use luna_pool.{EffectRowId, PoolLayoutWorld, RawTermTag, TermId, TypeLayout}
 use memory_effects.MemoryEffects;
 use oracle.Behavior;
 use passes.VerifyErr;
@@ -180,7 +180,7 @@ fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior
         let op = ops[i].*;
         if
             (op.code() >= RawOp.int_neg.code() and op.code() <= RawOp.int_rem_trunc.code())
-                or (op matches .bit_index or .bit_window or .index)
+                or (op matches .bit_index or .bit_window or .index or .predicate_op)
         {
             if not scalar.proven(id) {
                 flags.no_trap_or_unwind = false;
@@ -224,9 +224,11 @@ fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior
                     .effect_op(.request { abi, ... }) => {
                         behavior.purity.* = 0u8;
                         if abi != 1u8 {
-                            flags.has_non_direct_effect = true;
                             flags.terminates = false;
                             flags.no_trap_or_unwind = false;
+                            if abi >= 2u8 {
+                                flags.has_non_direct_effect = true;
+                            }
                         }
                     },
 
@@ -372,15 +374,31 @@ fn certify(
 
     if fc.decls.source(body.owner.*) is src? do {
         flags.is_spec = src.owner.modifiers.is_spec;
+    } else {
+        if fc.metadata(body.owner.*) is meta! do {
+            flags.is_spec = meta.is_spec;
+        }
+        if not flags.is_spec {
+            if fc.summary(body.owner.*) is found! do {
+                if found is s? do {
+                    flags.is_spec = s.flags.is_spec;
+                }
+            }
+        }
     }
 
-    if nonreturning(fc, sig.effects.*) {
-        flags.has_non_direct_effect = true;
-        flags.no_free = false;
-        flags.no_sync = false;
-        flags.terminates = false;
-        flags.no_trap_or_unwind = false;
+    if sig.effects.* != EffectRowId.EMPTY {
         behavior.purity = 0u8;
+        if nonreturning(fc, sig.effects.*) {
+            flags.terminates = false;
+            flags.no_trap_or_unwind = false;
+        }
+        if non_direct_row(fc, sig.effects.*) {
+            flags.has_non_direct_effect = true;
+            flags.no_free = false;
+            flags.no_sync = false;
+            behavior.stack = null;
+        }
     }
 
     if not flags.terminates or not flags.no_trap_or_unwind {

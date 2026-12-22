@@ -315,7 +315,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, labels'cell, .heap)
+                and verification.read(name, labels, labels'cell, labels'reach, .heap)
                 and verification.write(.heap)
                 and kill(self.counters.buffer())
                 and kill(.heap)
@@ -329,7 +329,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, labels'cell, .heap)
+                and verification.read(name, labels, labels'cell, labels'reach, .heap)
                 and verification.write(.heap)
                 and kill(self.gauges.buffer())
                 and kill(.heap)
@@ -343,7 +343,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, labels'cell, .heap)
+                and verification.read(name, labels, labels'cell, labels'reach, .heap)
                 and verification.write(.heap)
                 and kill(self.histograms.buffer())
                 and kill(.heap)

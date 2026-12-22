@@ -33,6 +33,29 @@ fn capture(diagnostics: *Vec<luna_base.CompilerDiag>, d: luna_base.CompilerDiag)
     diagnostics.push(d);
 }
 
+fn load_published_bc(fc: *Fcu, id: DeclId, has_instance: bool) -> ?HostObserveReply {
+    let source_meta = fc.decls.source(id);
+    let loaded = fc.body_or_load(id)! {
+        _ => return null,
+    }
+    let read = loaded?;
+    if not read.view().flags.*.has_inline_control {
+        let bc = compile_body_to_bc(read.view())! {
+            _ => return failed(),
+        }
+
+        if source_meta is src? do {
+            if src.owner.modifiers.is_pure {
+                return .observed_body { code: bc, header: src.owner.header_hash, body: src.owner.body_hash }
+            }
+        }
+
+        return HostObserveReply.bytecode(bc);
+    }
+    return failed() while not has_instance;
+    null
+}
+
 fn load_body(
     pt: *PerThread<fc>,
     id: DeclId,
@@ -40,26 +63,8 @@ fn load_body(
     unit: *UnitElab,
     .instance: ?TermId = null,
 ) -> HostObserveReply where quote fc: *Fcu {
-    let source_meta = fc.decls.source(id);
-    if fc.decls.body(id) is read? do {
-        if not read.view().flags.*.has_inline_control {
-            let bc = compile_body_to_bc(read.view())! {
-                _ => return failed(),
-            }
-
-            if source_meta is src? do {
-                if src.owner.modifiers.is_pure {
-                    return .observed_body {
-                        code: bc,
-                        header: src.owner.header_hash,
-                        body: src.owner.body_hash,
-                    }
-                }
-            }
-
-            return HostObserveReply.bytecode(bc);
-        }
-        return failed() while instance.is_none();
+    if load_published_bc(fc, id, instance.is_some()) is reply? do {
+        return reply;
     }
 
     -- An enclosing signature can need an implementation before the
@@ -165,7 +170,7 @@ fn project_method(
 
     for i in 0usize..inputs.len() {
         return failed() while inputs[i].*.has_runtime_env();
-        words.push(inputs[i].core.*.raw_u32());
+        words.push(inputs[i].*.core.raw_u32());
     }
     .ready(ComptimeVal.from_term_id(pool.intern(luna_pool.RawTermTag.val_fn, 0u32, words.as_slice())))
 }
@@ -301,21 +306,31 @@ where
             HostObserveReply.ready(ComptimeVal.from_bool(edge.digest == current))
         },
         .ensure_instance { declaration, instance } => {
-            let src? = fc.decls.source(declaration) else { return failed(); }
-            return failed() while not src.owner.modifiers.is_comptime;
-            pt
-                .observe(
-                    Observation.new(.src_header_hash, declaration.raw_u32().as(u64), src.owner.header_hash),
-                );
-            pt.observe(Observation.new(.src_body_hash, declaration.raw_u32().as(u64), src.owner.body_hash));
+            if fc.decls.source(declaration) is src? do {
+                return failed() while not src.owner.modifiers.is_comptime;
+                pt
+                    .observe(
+                        Observation
+                            .new(.src_header_hash, declaration.raw_u32().as(u64), src.owner.header_hash),
+                    );
+                pt
+                    .observe(
+                        Observation.new(.src_body_hash, declaration.raw_u32().as(u64), src.owner.body_hash),
+                    );
+            } else {
+                return failed() while not sigs.is_comptime_decl(fc, declaration);
+            }
             load_body(pt, declaration, input, unit, .instance = instance)
         },
 
         .ensure_body(id) => {
-            let src? = fc.decls.source(id) else { return failed(); }
-            return failed() while not src.owner.modifiers.is_comptime;
-            pt.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash));
-            pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash));
+            if fc.decls.source(id) is src? do {
+                return failed() while not src.owner.modifiers.is_comptime;
+                pt.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash));
+                pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash));
+            } else {
+                return failed() while not sigs.is_comptime_decl(fc, id);
+            }
             load_body(pt, id, input, unit)
         },
 

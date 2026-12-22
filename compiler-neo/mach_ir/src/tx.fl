@@ -40,9 +40,12 @@ pub struct MachTx {
 impl Linear for MachTx {}
 
 impl MachTx {
-    pub fn begin(
-        func: *MachFunc<.A = A, .allocator = alloc>,
-    ) -> Self where A :- Allocator, quote alloc: lift *A {
+    pub fn begin(func: *MachFunc<.A = A, .allocator = alloc>) -> Self
+    where
+        A :- Allocator,
+        quote alloc: lift *A,
+        outcomes modify(func, .heap) and system(),
+    {
         Self {
             mark: MachMark {
                 inst_len: func.hot.len(),
@@ -68,10 +71,12 @@ impl MachTx {
         }
     }
 
-    pub fn commit(
-        self,
-        func: *MachFunc<.A = A, .allocator = alloc>,
-    ) where A :- Allocator, quote alloc: lift *A {
+    pub fn commit(self, func: *MachFunc<.A = A, .allocator = alloc>)
+    where
+        A :- Allocator,
+        quote alloc: lift *A,
+        outcomes modify(func),
+    {
         let MachTx { mark: _ } = self;
         func.epoch.* += 1u64;
     }

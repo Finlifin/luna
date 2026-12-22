@@ -74,6 +74,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(skel, A.as(Allocator).alloc_state_view(alloc))
+            and read(gen_def, var_classes, .heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let n = skel.node_count();
     let vcount = skel.vertex_count.*.as(usize);
@@ -377,6 +383,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(skel, A.as(Allocator).alloc_state_view(alloc))
+            and read(gen_def, var_classes, .heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     deliver_domain_alloc<alloc>(SplErr, try_run_spl_liveness(skel, gen_def, var_classes))
 }
@@ -389,6 +401,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let proj = try_project_flow_to_spl_with_defs(graph)!;
     try_run_spl_liveness(proj.skel.ref, proj.gen_def.as_slice(), proj.var_classes.as_slice())
@@ -401,6 +419,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     deliver_domain_alloc<alloc>(SplErr, try_analyze_flow_liveness(graph))
 }

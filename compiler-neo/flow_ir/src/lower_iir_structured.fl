@@ -297,6 +297,26 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(cur_nodes, graph.hot_view()),
+    requires separated(cur_nodes, graph.cold_view()),
+    requires separated(cur_nodes, graph.region_view()),
+    requires separated(cur_nodes, graph.extra_view()),
+    requires separated(cur_nodes, graph.env_view()),
+    requires separated(region_memo, graph.hot_view()),
+    requires separated(region_memo, graph.cold_view()),
+    requires separated(region_memo, graph.region_view()),
+    requires separated(region_memo, graph.extra_view()),
+    requires separated(region_memo, graph.env_view()),
+    requires separated(local_env, graph.hot_view()),
+    requires separated(local_env, graph.cold_view()),
+    requires separated(local_env, graph.region_view()),
+    requires separated(local_env, graph.extra_view()),
+    requires separated(local_env, graph.env_view()),
+    requires separated(local_tys, graph.hot_view()),
+    requires separated(local_tys, graph.cold_view()),
+    requires separated(local_tys, graph.region_view()),
+    requires separated(local_tys, graph.extra_view()),
+    requires separated(local_tys, graph.env_view()),
 {
     let raw_op? = unit.op_of(inst_id) else { return error FlowErr.UnsupportedIirInst; }
     let ty? = unit.ty_of(inst_id) else { return error FlowErr.UnsupportedIirInst; }
@@ -661,7 +681,8 @@ where
                 fix_e.owner_node = gamma_nid;
                 graph.try_update_region_row(else_rid, fix_e)!;
 
-                cur_nodes.try_push(gamma_nid.raw_u32())!;
+                var pending_gamma_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+                pending_gamma_nodes.try_push(gamma_nid.raw_u32())!;
                 let gamma_val = FlowValId.out_at(gamma_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
 
                 -- 为每个被分支修改的局部变量发射单输出投影节点，保持全图 100% 均匀 SSA (out_at(nid))！
@@ -696,9 +717,12 @@ where
                                 },
                                 env,
                             )!;
-                    cur_nodes.try_push(proj_nid.raw_u32())!;
+                    pending_gamma_nodes.try_push(proj_nid.raw_u32())!;
                     let merged_v = FlowValId.out_at(proj_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
                     local_env.set(li, merged_v);
+                }
+                for pi in 0usize..pending_gamma_nodes.len() {
+                    cur_nodes.try_push(pending_gamma_nodes[pi].*)!;
                 }
                 return (gamma_val, null, count + 1u32);
             }
@@ -832,7 +856,8 @@ where
                 fix_b.owner_node = theta_nid;
                 graph.try_update_region_row(body_rid, fix_b)!;
 
-                cur_nodes.try_push(theta_nid.raw_u32())!;
+                var pending_theta_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+                pending_theta_nodes.try_push(theta_nid.raw_u32())!;
                 let theta_val = FlowValId.out_at(theta_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
 
                 for mi in 0usize..carried.len() {
@@ -866,9 +891,12 @@ where
                                 },
                                 env,
                             )!;
-                    cur_nodes.try_push(proj_nid.raw_u32())!;
+                    pending_theta_nodes.try_push(proj_nid.raw_u32())!;
                     let post_v = FlowValId.out_at(proj_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
                     local_env.set(li, post_v);
+                }
+                for pi in 0usize..pending_theta_nodes.len() {
+                    cur_nodes.try_push(pending_theta_nodes[pi].*)!;
                 }
                 return (theta_val, null, count + 1u32);
             }
@@ -970,12 +998,49 @@ where
                 FlowNodeColdRow { span: span, origin_inst: inst_id, dialect_op: null, proof_tag: 0u32 },
                 env,
             )!;
-    cur_nodes.try_push(nid.raw_u32())!;
     let out_val = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
     if not is_control_or_env {
         region_memo.try_push((inst_id.raw_u32(), out_val, ptr_param_hint))!;
     }
+    cur_nodes.try_push(nid.raw_u32())!;
     (out_val, ptr_param_hint, count + 1u32)
+}
+
+fn try_lower_root_in_graph(
+    unit: *IirUnit,
+    root_inst: IirInstId,
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    plan: *StatePartitionPlan<.A = A, .allocator = alloc>,
+    root_rid: FlowRegionId,
+    escaped: Slice<bool>,
+    param_local_to_idx: Slice<Tuple<u32, u32>>,
+    init_env: Slice<?FlowValId>,
+    init_tys: Slice<?TypeId>,
+) -> ![AllocErr, FlowErr] Tuple<FlowValId, u32, Vec<u32, .A = A, .allocator = alloc>>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var root_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+    var root_memo = Vec<Tuple<u32, FlowValId, ?u32>, .A = A, .allocator = alloc>.new();
+    var local_env = clone_val_env<.A = A, .alloc = alloc>(init_env)!;
+    var local_tys = clone_ty_env<.A = A, .alloc = alloc>(init_tys)!;
+    let (rv, _, rc) =
+        lower_inst_in_region(
+            unit,
+            root_inst,
+            graph,
+            plan,
+            root_rid,
+            root_nodes.ref,
+            root_memo.ref,
+            local_env.ref,
+            local_tys.ref,
+            escaped,
+            param_local_to_idx,
+        )!;
+    (rv, rc, root_nodes)
 }
 
 -- 完整结构化 RVSDG 降级入口：原生支持嵌套 Gamma/Theta 与跨区域可变 var SSA 穿透！
@@ -1040,26 +1105,24 @@ where
     graph.root_region = root_rid;
 
     var root_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
-    var root_memo = Vec<Tuple<u32, FlowValId, ?u32>, .A = A, .allocator = alloc>.new();
     var res_words = Vec<u32, .A = A, .allocator = alloc>.new();
     var lowered: u32 = 0u32;
 
     if unit.root.* is root_inst? do {
-        let (rv, _, rc) =
-            lower_inst_in_region(
+        let (rv, rc, lowered_nodes) =
+            try_lower_root_in_graph(
                 unit,
                 root_inst,
                 graph.ref,
                 plan.ref,
                 root_rid,
-                root_nodes.ref,
-                root_memo.ref,
-                local_env.ref,
-                local_tys.ref,
                 escaped.as_slice(),
                 param_local_to_idx.as_slice(),
+                local_env.as_slice(),
+                local_tys.as_slice(),
             )!;
         lowered = rc;
+        root_nodes = lowered_nodes;
         res_words.try_push(rv.raw_u32())!;
     }
 

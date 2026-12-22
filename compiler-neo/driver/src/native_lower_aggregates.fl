@@ -17,9 +17,10 @@
       address-backed storage (`size > 8B`), and sign-extend narrow signed integers.
 -}
 use luna_base.{ItemRelSpan, str_as_bytes}
-use luna_body_ir.{PatId, RawPatOp}
+use luna_body_ir.{LocalIdx, PatId, RawPatOp}
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
+    FLOW_RET_ABI_SRET,
     FlowCmpKind,
     FlowIntBinOp,
     FlowNodeFlags,
@@ -29,6 +30,7 @@ use luna_flow_ir.{
     OverflowMode,
     StateChainId,
     pack_agg_field_desc,
+    verify_flow_graph,
 }
 use luna_iir.{
     Binary,
@@ -46,18 +48,26 @@ use luna_iir.{
 use luna_pool.{BitEncoding, CaptureFields, EnumRepr, NicheKind, RawTermTag, TermId, TypeId}
 use native_lower.{
     FlowLowerer,
+    SyntheticFlowUnit,
     bitvec_width_of_term,
+    closure_capture_offset,
+    closure_fn_offset,
     discriminant_bytes,
     error_row_tag_for,
     flow_value_size_bytes,
     int_bit_width,
     intern_driver_sym,
     is_signed_narrow_int,
+    is_void_or_unit_term,
     layout_elem_stride_bytes,
     layout_field_byte_offset,
     layout_member_term,
     layout_type_align_bytes,
     nominal_decl_for_term,
+    region_ends_with_exit,
+    ret_abi_for_term,
+    unwrap_callable_term,
+    unwrap_effect_term,
     width_hint_for_term,
 }
 use requests.DriverErr;
@@ -129,6 +139,22 @@ fn pattern_is_refutable(unit: *IirUnit, pat: PatId, depth: u32) -> bool {
             }
             false
         },
+        op == RawPatOp.then_op => {
+            if PatId.new(lo) is first? do {
+                if first.index() < pat.index() {
+                    return true while pattern_is_refutable(unit, first, depth + 1u32);
+                }
+            }
+            if unit.pattern_word(hi.as(usize) + 1usize) is second_raw? do {
+                if PatId.new(second_raw) is second? do {
+                    if second.index() < pat.index() {
+                        return pattern_is_refutable(unit, second, depth + 1u32);
+                    }
+                }
+            }
+            false
+        },
+        op == RawPatOp.guard => true,
         else => true,
     }
 }
@@ -411,16 +437,15 @@ impl:aggregates FlowLowerer {
         self.emit_const_int(rid, ty, sentinel, span)
     }
 
-    fn lower_optional_present(
+    fn lower_optional_present_val(
         *self,
         rid: FlowRegionId,
-        inner_inst: IirInstId,
+        v: FlowValId,
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
         let pool = self.fc.*.pool;
-        let v = self.lower_inst(rid, inner_inst)!;
         let opt_core = ty.term();
         if pool.tag_of(opt_core) != RawTermTag.optional {
             let vin = [v];
@@ -456,6 +481,18 @@ impl:aggregates FlowLowerer {
             pack_agg_field_desc((pay_off * 8u32).min(63u32).as(u8), (child_sz * 8u32).min(64u32).as(u8));
         let pack_aux = [FLOW_AGG_PACK_MAGIC, 2u32, d0, d1];
         self.emit_pure_packet(rid, .record_make, ty, pack_in.as_slice(), pack_aux.as_slice(), span, inst)
+    }
+
+    fn lower_optional_present(
+        *self,
+        rid: FlowRegionId,
+        inner_inst: IirInstId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let v = self.lower_inst(rid, inner_inst)!;
+        self.lower_optional_present_val(rid, v, ty, span, inst)
     }
 
     fn emit_leaf_matches_cond(
@@ -1531,7 +1568,288 @@ impl:aggregates FlowLowerer {
                         depth,
                     )!;
             },
+            op == RawPatOp.then_op => {
+                let first_pat = self.child_pattern_id(lo, id)!;
+                let expr_raw = u.pattern_word(hi.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+                let second_raw = u.pattern_word(hi.as(usize) + 1usize).ok_or(DriverErr.CompilationFailed)!;
+                let second_pat = self.child_pattern_id(second_raw, id)!;
+                let expr_inst = IirInstId.new(expr_raw).ok_or(DriverErr.CompilationFailed)!;
+                self.match_pattern_rec(rid, first_pat, v, t, matched_slot, span, origin, depth + 1u32)!;
+                if matched_slot is ms? do {
+                    let ok_v = self.emit_mem_load(rid, ms, 0i32, self.ty_u64.*, false, span, origin);
+                    let yes_rid = self.alloc_child_region(rid, .gamma);
+                    let no_rid = self.alloc_child_region(rid, .gamma);
+                    let next_v = self.lower_inst(yes_rid, expr_inst)!;
+                    let next_term = u.ty_of(expr_inst).map(|ty| ty.term()).unwrap_or(TermId.ty_u64);
+                    self
+                        .match_pattern_rec(
+                            yes_rid,
+                            second_pat,
+                            next_v,
+                            next_term,
+                            matched_slot,
+                            span,
+                            origin,
+                            depth + 1u32,
+                        )!;
+                    let _ = self.emit_gamma_branch(rid, ok_v, yes_rid, no_rid, true, span, origin)!;
+                } else {
+                    let next_v = self.lower_inst(rid, expr_inst)!;
+                    let next_term = u.ty_of(expr_inst).map(|ty| ty.term()).unwrap_or(TermId.ty_u64);
+                    self
+                        .match_pattern_rec(
+                            rid,
+                            second_pat,
+                            next_v,
+                            next_term,
+                            null,
+                            span,
+                            origin,
+                            depth + 1u32,
+                        )!;
+                }
+            },
+            op == RawPatOp.guard => {
+                let inner_pat = self.child_pattern_id(lo, id)!;
+                let cond_inst = IirInstId.new(hi).ok_or(DriverErr.CompilationFailed)!;
+                self.match_pattern_rec(rid, inner_pat, v, t, matched_slot, span, origin, depth + 1u32)!;
+                if matched_slot is ms? do {
+                    let ok_v = self.emit_mem_load(rid, ms, 0i32, self.ty_u64.*, false, span, origin);
+                    let yes_rid = self.alloc_child_region(rid, .gamma);
+                    let no_rid = self.alloc_child_region(rid, .gamma);
+                    let cond_v = self.lower_inst(yes_rid, cond_inst)!;
+                    self.emit_mem_store(yes_rid, ms, cond_v, self.ty_u64.*, 0i32, false, span, cond_inst);
+                    let _ = self.emit_gamma_branch(rid, ok_v, yes_rid, no_rid, true, span, origin)!;
+                } else {
+                    let cond_v = self.lower_inst(rid, cond_inst)!;
+                    let yes_rid = self.alloc_child_region(rid, .gamma);
+                    let no_rid = self.alloc_child_region(rid, .gamma);
+                    self.emit_pattern_fail_store(no_rid, null, span, origin);
+                    let _ = self.emit_gamma_branch(rid, cond_v, yes_rid, no_rid, true, span, origin)!;
+                }
+            },
             else => return error DriverErr.CompilationFailed,
+        }
+    }
+
+    fn clear_let_pattern_moves_rec(
+        *self,
+        rid: FlowRegionId,
+        pat: PatId,
+        source: IirInstId,
+        field_path: *Vec<u32>,
+        in_sum: bool,
+        span: ItemRelSpan,
+        origin: IirInstId,
+        depth: u32,
+    ) {
+        return while depth > 64u32 or self.drop_cells.is_empty();
+        let u = self.unit.*;
+        let op? = u.pattern_op(pat) else { return; }
+        let data = u.pattern_data(pat).unwrap_or(0u64);
+        let lo = data'bitvec[0..32].as(u32);
+        let hi = data'bitvec[32..64].as(u32);
+        when {
+            op == RawPatOp.binding => {
+                let is_copy = u.is_local_copy(lo.as(usize));
+                let is_whole = not in_sum and field_path.is_empty();
+                if is_whole or not is_copy {
+                    if is_whole or in_sum {
+                        self.clear_move_source_flag(rid, source, span, origin);
+                    } else {
+                        self.clear_move_source_flag_at(rid, source, field_path.as_slice(), span, origin);
+                    }
+                }
+                if not is_copy {
+                    self.set_local_drop_flags(rid, lo.as(usize), 1u64, span, origin);
+                }
+                if PatId.new(hi) is child? do {
+                    if child.index() < pat.index() {
+                        self
+                            .clear_let_pattern_moves_rec(
+                                rid,
+                                child,
+                                source,
+                                field_path,
+                                in_sum,
+                                span,
+                                origin,
+                                depth + 1u32,
+                            );
+                    }
+                }
+            },
+            op == RawPatOp.observe => {
+                if PatId.new(hi) is child? do {
+                    if child.index() < pat.index() {
+                        self
+                            .clear_let_pattern_moves_rec(
+                                rid,
+                                child,
+                                source,
+                                field_path,
+                                in_sum,
+                                span,
+                                origin,
+                                depth + 1u32,
+                            );
+                    }
+                }
+            },
+            op == RawPatOp.guard => {
+                if PatId.new(lo) is child? do {
+                    if child.index() < pat.index() {
+                        self
+                            .clear_let_pattern_moves_rec(
+                                rid,
+                                child,
+                                source,
+                                field_path,
+                                in_sum,
+                                span,
+                                origin,
+                                depth + 1u32,
+                            );
+                    }
+                }
+            },
+            op == RawPatOp.then_op => {
+                if PatId.new(lo) is first? do {
+                    if first.index() < pat.index() {
+                        self
+                            .clear_let_pattern_moves_rec(
+                                rid,
+                                first,
+                                source,
+                                field_path,
+                                in_sum,
+                                span,
+                                origin,
+                                depth + 1u32,
+                            );
+                    }
+                }
+                if u.pattern_word(hi.as(usize)) is expr_raw? do {
+                    if u.pattern_word(hi.as(usize) + 1usize) is second_raw? do {
+                        if IirInstId.new(expr_raw) is next_src? do {
+                            if PatId.new(second_raw) is second? do {
+                                if second.index() < pat.index() {
+                                    var next_path = Vec<u32>.new();
+                                    self
+                                        .clear_let_pattern_moves_rec(
+                                            rid,
+                                            second,
+                                            next_src,
+                                            next_path.ref,
+                                            false,
+                                            span,
+                                            origin,
+                                            depth + 1u32,
+                                        );
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            op == RawPatOp.optional_present or op == RawPatOp.error_result => {
+                if PatId.new(lo) is child? do {
+                    if child.index() < pat.index() {
+                        self
+                            .clear_let_pattern_moves_rec(
+                                rid,
+                                child,
+                                source,
+                                field_path,
+                                true,
+                                span,
+                                origin,
+                                depth + 1u32,
+                            );
+                    }
+                }
+            },
+            op == RawPatOp.variant_op => {
+                let count = u.pattern_word(hi.as(usize) + 1usize).unwrap_or(0u32).as(usize);
+                var cursor = hi.as(usize) + 2usize;
+                for _ in 0usize..count {
+                    let raw? = u.pattern_word(cursor) else { break; }
+                    cursor += 1usize;
+                    if PatId.new(raw) is child? do {
+                        if child.index() < pat.index() {
+                            self
+                                .clear_let_pattern_moves_rec(
+                                    rid,
+                                    child,
+                                    source,
+                                    field_path,
+                                    true,
+                                    span,
+                                    origin,
+                                    depth + 1u32,
+                                );
+                        }
+                    }
+                }
+            },
+            op == RawPatOp.or_op => {
+                for k in 0usize..lo.as(usize) {
+                    let raw? = u.pattern_word(hi.as(usize) + k) else { break; }
+                    if PatId.new(raw) is child? do {
+                        if child.index() < pat.index() {
+                            self
+                                .clear_let_pattern_moves_rec(
+                                    rid,
+                                    child,
+                                    source,
+                                    field_path,
+                                    in_sum,
+                                    span,
+                                    origin,
+                                    depth + 1u32,
+                                );
+                        }
+                    }
+                }
+            },
+            op == RawPatOp.tuple or op == RawPatOp.record or op == RawPatOp.anon_record => {
+                var count = lo.as(usize);
+                var cursor = hi.as(usize);
+                if op == RawPatOp.record {
+                    count = u.pattern_word(cursor).unwrap_or(0u32).as(usize);
+                    cursor += 1usize;
+                }
+                for fi in 0usize..count {
+                    var fidx = fi.as(u32);
+                    if op == RawPatOp.anon_record {
+                        fidx = u.pattern_word(cursor).unwrap_or(fidx);
+                        cursor += 1usize;
+                    }
+                    let raw? = u.pattern_word(cursor) else { break; }
+                    cursor += 1usize;
+                    if PatId.new(raw) is child? do {
+                        if child.index() < pat.index() {
+                            let saved = field_path.len();
+                            if not in_sum {
+                                field_path.push(fidx);
+                            }
+                            self
+                                .clear_let_pattern_moves_rec(
+                                    rid,
+                                    child,
+                                    source,
+                                    field_path,
+                                    in_sum,
+                                    span,
+                                    origin,
+                                    depth + 1u32,
+                                );
+                            field_path.truncate(saved);
+                        }
+                    }
+                }
+            },
+            else => {},
         }
     }
 
@@ -1539,6 +1857,17 @@ impl:aggregates FlowLowerer {
         *self,
         rid: FlowRegionId,
         st: Store,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        self.lower_assign_place_with_drops(rid, st, null, span, inst)
+    }
+
+    fn lower_assign_place_with_drops(
+        *self,
+        rid: FlowRegionId,
+        st: Store,
+        drops_opt: ?InstList,
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
@@ -1557,6 +1886,10 @@ impl:aggregates FlowLowerer {
             let idx_inst = u.input(parts.inputs, 0usize).ok_or(DriverErr.CompilationFailed)!;
             let idx_v = self.lower_inst(rid, idx_inst)!;
             let rhs = self.lower_inst(rid, st.value)!;
+            self.clear_move_flag(rid, st.value, span, inst);
+            if drops_opt is drops? do {
+                self.emit_cleanup_drops(rid, drops)!;
+            }
             let stride = layout_elem_stride_bytes(self.layouts.*, self.fc.*, self.info.*, local_core);
             let vin = [slot, idx_v];
             let aux = [stride, 0u32];
@@ -1576,6 +1909,10 @@ impl:aggregates FlowLowerer {
         }
 
         let rhs = self.lower_inst(rid, st.value)!;
+        self.clear_move_flag(rid, st.value, span, inst);
+        if drops_opt is drops? do {
+            self.emit_cleanup_drops(rid, drops)!;
+        }
         var byte_off = 0i32;
         if st.path.len_usize() >= 2usize {
             let mode = self.unit.*.extra_slice().get(pos + 1usize).unwrap_or(0u32);
@@ -1593,6 +1930,7 @@ impl:aggregates FlowLowerer {
             }
         }
         self.emit_mem_store(rid, slot, rhs, vty, byte_off, false, span, inst);
+        self.set_place_drop_flags(rid, st.target.raw_u32(), st.path, span, inst);
         self.emit_const_unit(rid, span)
     }
 
@@ -1614,6 +1952,8 @@ impl:aggregates FlowLowerer {
 
         if not guarded and else_opt.is_none() and not pattern_is_refutable(u, pb.pat, 0u32) {
             self.match_pattern_rec(rid, pb.pat, src_val, src_term, null, span, inst, 0u32)!;
+            var fpath = Vec<u32>.new();
+            self.clear_let_pattern_moves_rec(rid, pb.pat, source, fpath.ref, false, span, inst, 0u32);
             return self.emit_const_unit(rid, span);
         }
 
@@ -1635,6 +1975,8 @@ impl:aggregates FlowLowerer {
         let final_ok = self.emit_mem_load(rid, matched_slot, 0i32, self.ty_u64.*, false, span, inst);
         let ok_rid = self.alloc_child_region(rid, .gamma);
         let fail_rid = self.alloc_child_region(rid, .gamma);
+        var fpath = Vec<u32>.new();
+        self.clear_let_pattern_moves_rec(ok_rid, pb.pat, source, fpath.ref, false, span, inst, 0u32);
         if else_opt is alt_inst? do {
             let _ = self.lower_inst(fail_rid, alt_inst)!;
         } else {
@@ -1933,33 +2275,187 @@ impl:aggregates FlowLowerer {
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
         let u = self.unit.*;
-        var vin = Vec<FlowValId>.with_capacity(cl.captures.len());
-        for k in 0usize..cl.captures.len() {
-            let cap = u.input(cl.captures, k).ok_or(DriverErr.CompilationFailed)!;
-            vin.push(self.lower_inst(rid, cap)!);
+        let pool = self.fc.*.pool;
+        let words = cl.parameters;
+        return error DriverErr.CompilationFailed while words.end_usize() > u.extra_slice().len()
+            or words.len < 2u32;
+        let base = words.start_usize();
+        let n_params = u.extra_slice()[base].*.as(usize);
+        let cap_count_pos = base + 1usize + n_params;
+        return error DriverErr.CompilationFailed while cap_count_pos >= words.end_usize();
+        let n_captures = u.extra_slice()[cap_count_pos].*.as(usize);
+
+        let core = unwrap_callable_term(pool, ty.term());
+        let core_tag = pool.tag_of(core);
+        let is_closure_struct =
+            core_tag == RawTermTag.closure_qualified or core_tag == RawTermTag.contextual_closure;
+        return error DriverErr.CompilationFailed while n_captures > 0usize and not is_closure_struct;
+
+        let serial = do {
+            let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+            synth.next_serial()
         }
-        let body_rid = self.alloc_child_region(rid, .fn_region);
-        let res = self.lower_inst(body_rid, cl.body)!;
-        let res_arr = [res];
-        self.set_region_results(body_rid, res_arr.as_slice())!;
-        let vout = [ty];
-        let aux = [body_rid.raw_u32()];
-        let (lnid, fv) =
-            self
-                .emit_packet(
-                    rid,
-                    .lambda_fn,
-                    FlowNodeFlags.PURE_PACKET,
-                    ty,
-                    vin.as_slice(),
-                    Slice<StateChainId>.empty(),
-                    vout.as_slice(),
-                    Slice<StateChainId>.empty(),
-                    aux.as_slice(),
-                    span,
-                    inst,
-                );
-        self.set_region_owner(body_rid, lnid)!;
-        fv
+        let name_str = std.fmt.format("flurry_lambda_{}", serial);
+        let thunk_sym = intern_driver_sym(self.fc.*, name_str.as_str())!;
+
+        let body_term = u.ty_of(cl.body).map(|t| t.term()).unwrap_or(TermId.ty_unit);
+        let needs_ctx = pool.tag_of(body_term) == RawTermTag.effect_qualified;
+        let ret_term = unwrap_effect_term(pool, body_term);
+        let ret_ty = TypeId.from_term(pool, ret_term).unwrap_or(self.ty_unit.*);
+        let (ret_abi, ret_bytes) = ret_abi_for_term(pool, self.layouts.*, ret_term);
+        let has_sret = ret_abi == FLOW_RET_ABI_SRET;
+
+        var child = self.new_child_thunk(name_str.as_str(), thunk_sym, u.locals.len(), ret_ty, ret_bytes)!;
+        child.fn_ret_term = ret_term;
+        child.fn_ret_ty = ret_ty;
+        child.fn_ret_abi = ret_abi;
+        child.fn_ret_bytes = ret_bytes;
+        let crid = child.root_rid;
+
+        -- Allocate lifted closure ABI args: `[sret_ptr?, env_ptr?, params..., ctx_ptr?]`.
+        let total_args =
+            (if has_sret { 1usize } else { 0usize })
+                + (if is_closure_struct { 1usize } else { 0usize })
+                + n_params
+                + (if needs_ctx { 1usize } else { 0usize });
+        var child_args = Vec<FlowValId>.with_capacity(total_args);
+        if has_sret {
+            let sv = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            child.sret_arg = sv;
+            child_args.push(sv);
+        }
+        var env_arg_opt: ?FlowValId = null;
+        if is_closure_struct {
+            let ev = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            env_arg_opt = ev;
+            child_args.push(ev);
+        }
+        let param_base = child_args.len();
+        for _ in 0usize..n_params {
+            let av = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            child_args.push(av);
+        }
+        if needs_ctx {
+            let cv = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            child.active_ctx = cv;
+            child_args.push(cv);
+        }
+        child.ref.set_region_args(crid, child_args.as_slice())!;
+        let _ = child.ref.emit_const_unit(crid, span);
+
+        -- Bind lifted parameter locals.
+        for i in 0usize..n_params {
+            let lraw = u.extra_slice()[base + 1usize + i].*;
+            let lidx = LocalIdx.new(lraw).ok_or(DriverErr.CompilationFailed)!;
+            let li = lidx.index();
+            let pterm = u.locals.get(li).ok_or(DriverErr.CompilationFailed)!.core;
+            let pty = TypeId.from_term(pool, pterm).unwrap_or(self.ty_u64.*);
+            while child.local_slots.len() <= li {
+                child.needs_slot.push(true);
+                child.local_ssa.push(null);
+                child.local_slots.push(null);
+            }
+            var arg_fv = child_args.get(param_base + i).unwrap();
+            if is_signed_narrow_int(pterm) {
+                arg_fv = child.ref.emit_canonicalize_int(crid, arg_fv, pty, span, null);
+            }
+            child.ref.bind_local_val(crid, li, arg_fv, pty, span, null);
+        }
+
+        -- Materialize closure image in parent and bind capture pointers in child.
+        let imp_idx = self.intern_import(thunk_sym);
+        let code_ptr = self.emit_inline(rid, .fn_addr, self.ty_u64.*, imp_idx.as(u64), span, inst);
+        let closure_sz = flow_value_size_bytes(pool, self.layouts.*, core);
+        let result_val = if is_closure_struct and closure_sz > 8u32 {
+            let slot = self.alloc_root_stack_slot(closure_sz, span);
+            let fn_off = closure_fn_offset(self.layouts.*, self.fc.*, core);
+            self.emit_mem_store(rid, slot, code_ptr, self.ty_u64.*, fn_off, false, span, inst);
+            for j in 0usize..n_captures {
+                let capture = u.capture_slot(cl, j).ok_or(DriverErr.CompilationFailed)!;
+                let cap_ty = TypeId.from_term(pool, capture.ty.core).unwrap_or(self.ty_u64.*);
+                let cap_val = if capture.initial is init? do {
+                    self.lower_inst(rid, init)!
+                } else {
+                    self.lower_local_read(rid, capture.local, cap_ty, span, inst)
+                }
+                let cap_off = closure_capture_offset(self.layouts.*, self.fc.*, core, j);
+                self.emit_mem_store(rid, slot, cap_val, cap_ty, cap_off, false, span, inst);
+
+                let env_arg = env_arg_opt.ok_or(DriverErr.CompilationFailed)!;
+                let cap_ptr = if cap_off == 0i32 {
+                    env_arg
+                } else {
+                    let vin = [env_arg];
+                    let aux = [cap_off'bitvec.as(u32)];
+                    child
+                        .ref
+                        .emit_pure_packet(
+                            crid,
+                            .ptr_field,
+                            child.ty_u64,
+                            vin.as_slice(),
+                            aux.as_slice(),
+                            span,
+                            null,
+                        )
+                }
+                let li = capture.local.index();
+                while child.local_slots.len() <= li {
+                    child.needs_slot.push(true);
+                    child.local_ssa.push(null);
+                    child.local_slots.push(null);
+                }
+                child.needs_slot.set(li, true);
+                child.local_slots.set(li, cap_ptr);
+            }
+            slot
+        } else {
+            -- Bare function pointer or 0-non-ZST-capture closure struct (`<= 8B`).
+            for j in 0usize..n_captures {
+                let capture = u.capture_slot(cl, j).ok_or(DriverErr.CompilationFailed)!;
+                if capture.initial is init? do {
+                    let _ = self.lower_inst(rid, init)!;
+                }
+                if env_arg_opt is env_arg? do {
+                    let li = capture.local.index();
+                    while child.local_slots.len() <= li {
+                        child.needs_slot.push(true);
+                        child.local_ssa.push(null);
+                        child.local_slots.push(null);
+                    }
+                    child.needs_slot.set(li, true);
+                    child.local_slots.set(li, env_arg);
+                }
+            }
+            code_ptr
+        }
+
+        let body_val = child.ref.lower_inst(crid, cl.body)!;
+        if not region_ends_with_exit(child.ref, crid) {
+            var tail_val: ?FlowValId = null;
+            if not is_void_or_unit_term(ret_term) {
+                tail_val = body_val;
+                let rv_arr = [body_val];
+                child.ref.set_region_results(crid, rv_arr.as_slice())!;
+            }
+            child.ref.emit_early_exit(crid, .ret_val, tail_val, ret_ty, span, cl.body);
+        }
+        child.ref.flush_all_regions()!;
+        verify_flow_graph(child.graph.ref)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let synth_out? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+        synth_out
+            .synth_units
+            .push(
+                SyntheticFlowUnit {
+                    sym: thunk_sym,
+                    graph: child.graph,
+                    import_syms: child.import_syms,
+                    call_facts: child.call_facts,
+                    is_rt_helper: false,
+                },
+            );
+        result_val
     }
 }

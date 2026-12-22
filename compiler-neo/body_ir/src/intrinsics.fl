@@ -325,6 +325,30 @@ pub enum IntrinsicOperation {
     cont_ev_capture_slice,
     cont_ev_swap_ancestor,
     control_panic,
+    x86_syscall0,
+    x86_syscall1,
+    x86_syscall2,
+    x86_syscall3,
+    x86_syscall4,
+    x86_syscall5,
+    x86_syscall6,
+    x86_pause,
+    x86_rdtsc,
+    x86_lfence,
+    x86_sfence,
+    x86_mfence,
+    x86_prefetch_t0,
+    sys_write,
+    sys_write_byte,
+    sys_read_byte,
+    sys_open,
+    sys_close,
+    sys_unlink,
+    sys_getpid,
+    sys_alloc,
+    sys_dealloc,
+    sys_write_raw,
+    sys_read_raw,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -341,7 +365,7 @@ unsafe impl Send for Binding {}
 
 unsafe impl Sync for Binding {}
 
-static BINDINGS: Array<Binding, 317usize> =
+static BINDINGS: Array<Binding, 341usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -660,6 +684,30 @@ static BINDINGS: Array<Binding, 317usize> =
         Binding { family: "Continuation", member: "ev_capture_slice", op: .cont_ev_capture_slice },
         Binding { family: "Continuation", member: "ev_swap_ancestor", op: .cont_ev_swap_ancestor },
         Binding { family: "Control", member: "panic", op: .control_panic },
+        Binding { family: "X86", member: "syscall0", op: .x86_syscall0 },
+        Binding { family: "X86", member: "syscall1", op: .x86_syscall1 },
+        Binding { family: "X86", member: "syscall2", op: .x86_syscall2 },
+        Binding { family: "X86", member: "syscall3", op: .x86_syscall3 },
+        Binding { family: "X86", member: "syscall4", op: .x86_syscall4 },
+        Binding { family: "X86", member: "syscall5", op: .x86_syscall5 },
+        Binding { family: "X86", member: "syscall6", op: .x86_syscall6 },
+        Binding { family: "X86", member: "pause", op: .x86_pause },
+        Binding { family: "X86", member: "rdtsc", op: .x86_rdtsc },
+        Binding { family: "X86", member: "lfence", op: .x86_lfence },
+        Binding { family: "X86", member: "sfence", op: .x86_sfence },
+        Binding { family: "X86", member: "mfence", op: .x86_mfence },
+        Binding { family: "X86", member: "prefetch_t0", op: .x86_prefetch_t0 },
+        Binding { family: "System", member: "write", op: .sys_write },
+        Binding { family: "System", member: "write_byte", op: .sys_write_byte },
+        Binding { family: "System", member: "read_byte", op: .sys_read_byte },
+        Binding { family: "System", member: "open", op: .sys_open },
+        Binding { family: "System", member: "close", op: .sys_close },
+        Binding { family: "System", member: "unlink", op: .sys_unlink },
+        Binding { family: "System", member: "getpid", op: .sys_getpid },
+        Binding { family: "System", member: "alloc", op: .sys_alloc },
+        Binding { family: "System", member: "dealloc", op: .sys_dealloc },
+        Binding { family: "System", member: "write_raw", op: .sys_write_raw },
+        Binding { family: "System", member: "read_raw", op: .sys_read_raw },
     ];
 
 impl IntrinsicOperation {
@@ -857,11 +905,11 @@ impl IntrinsicOperation {
             .object_append or .object_replace => 4usize,
             .object_value or .object_get or .object_slice => 3usize,
             .object_key or .object_entry_type or .object_concat or .object_remove => 2usize,
-            .invoke_pipeline_tool => 7usize,
-            .invoke_command => 6usize,
-            .invoke_fn or .code_bind_port => 5usize,
-            .invoke_pipeline => 3usize,
-            .iir_emit_artifact => 4usize,
+            .invoke_pipeline_tool or .x86_syscall6 => 7usize,
+            .invoke_command or .x86_syscall5 => 6usize,
+            .invoke_fn or .code_bind_port or .x86_syscall4 => 5usize,
+            .invoke_pipeline or .x86_syscall2 => 3usize,
+            .iir_emit_artifact or .x86_syscall3 => 4usize,
             .code_binding_tuple_elem or .pattern_input_constant_as => 3usize,
             .flat_decode
             or .flat_cache_key
@@ -871,13 +919,30 @@ impl IntrinsicOperation {
             or .tuple_pat_prep_bind
             or .tuple_pat_prep_try_bind
             or .tuple_pat_prep_test => 2usize,
-            .mem_zeroed or .mem_uninit or .abort => 0usize,
-            .mem_compare_bytes or .mem_borrow_str => 3usize,
+            .mem_zeroed
+            or .mem_uninit
+            or .abort
+            or .x86_pause
+            or .x86_rdtsc
+            or .x86_lfence
+            or .x86_sfence
+            or .x86_mfence
+            or .sys_getpid => 0usize,
+            .mem_compare_bytes
+            or .mem_borrow_str
+            or .sys_write
+            or .sys_open
+            or .sys_dealloc
+            or .sys_write_raw
+            or .sys_read_raw => 3usize,
             .mem_raw_write
             or .mem_ptr_write
             or .mem_volatile_write
             or .mem_write_unaligned
-            or .mem_representation_byte => 2usize,
+            or .mem_representation_byte
+            or .x86_syscall1
+            or .sys_write_byte
+            or .sys_alloc => 2usize,
             .atomic_cmpxchg or .atomic_cmpxchg_weak => 5usize,
             .atomic_store
             or .atomic_swap
@@ -1032,6 +1097,74 @@ test continuation_and_control_panic_intrinsics_preserve_wire_ids_and_arities {
         std.panic.assert_eq(op.arity(), arities[i].*);
         std.panic.assert_eq(op.is_continuation(), i < 6usize);
         std.panic.assert(not op.invokes_host());
+        std.panic.assert(not op.register_operation());
+        std.panic.assert(op.simd_signature().is_none());
+        std.panic.assert(not op.permits_meta_call(arities[i].*, false));
+    }
+}
+
+test x86_scalar_and_system_intrinsics_preserve_wire_ids_and_arities {
+    let ops =
+        [
+            IntrinsicOperation.x86_syscall0,
+            .x86_syscall1,
+            .x86_syscall2,
+            .x86_syscall3,
+            .x86_syscall4,
+            .x86_syscall5,
+            .x86_syscall6,
+            .x86_pause,
+            .x86_rdtsc,
+            .x86_lfence,
+            .x86_sfence,
+            .x86_mfence,
+            .x86_prefetch_t0,
+            .sys_write,
+            .sys_write_byte,
+            .sys_read_byte,
+            .sys_open,
+            .sys_close,
+            .sys_unlink,
+            .sys_getpid,
+            .sys_alloc,
+            .sys_dealloc,
+            .sys_write_raw,
+            .sys_read_raw,
+        ];
+    let arities =
+        [
+            1usize,
+            2usize,
+            3usize,
+            4usize,
+            5usize,
+            6usize,
+            7usize,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+            1usize,
+            3usize,
+            2usize,
+            1usize,
+            3usize,
+            1usize,
+            1usize,
+            0usize,
+            2usize,
+            3usize,
+            3usize,
+            3usize,
+        ];
+    for i in 0usize..ops.len() {
+        let op = ops[i].*;
+        let code = 317u32 + i.as(u32);
+        std.panic.assert_eq(op.code(), code);
+        std.panic.assert_eq(IntrinsicOperation.from_code(code).unwrap(), op);
+        std.panic.assert_eq(IntrinsicOperation.from_names(op.family(), op.member()).unwrap(), op);
+        std.panic.assert_eq(op.arity(), arities[i].*);
         std.panic.assert(not op.register_operation());
         std.panic.assert(op.simd_signature().is_none());
         std.panic.assert(not op.permits_meta_call(arities[i].*, false));

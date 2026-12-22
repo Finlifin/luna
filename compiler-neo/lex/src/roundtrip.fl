@@ -118,7 +118,12 @@ fn collect(
     strings: *StringPool,
     diags: *Vec<Observed>,
     .limit: usize = 32usize,
-) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+) -> !LexErr TokenStream<map, file>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    requires separated(diags, strings),
+{
     tokenize_file<map, file>(strings, .max_interp_depth = limit)# {
         emit_diag(d) => diags.push(Observed { code: d.code, primary: d.primary }),
     }

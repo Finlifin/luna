@@ -12694,10 +12694,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
         match unit.patterns.view(pat) {
             PatView::Binding { local, inner } => {
-                let binds_drop = unit
-                    .locals
-                    .get(local.0 as usize)
-                    .is_some_and(|meta| unit.drop_glues.iter().any(|g| g.ty == meta.ty.core));
+                let binds_drop = unit.locals.get(local.0 as usize).is_some_and(|meta| {
+                    crate::lower::term_needs_drop_iir(self.fcu, meta.ty.core, 0)
+                });
                 binds_drop || self.pat_moves_non_copy_emit(unit, inner)
             }
             PatView::Observe { inner, .. }

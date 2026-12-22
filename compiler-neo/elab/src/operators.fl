@@ -304,9 +304,25 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
     }
 
-    fn apply_binary(*self, n: HirNode, a: ExprId, right: ExprId) -> !ElabErr ExprId {
-        let t = self.value_type(a);
-        let rhs = self.value_type(right);
+    fn apply_binary(*self, n: HirNode, raw_a: ExprId, raw_right: ExprId) -> !ElabErr ExprId {
+        let raw_t = self.value_type(raw_a);
+        let raw_rhs = self.value_type(raw_right);
+        let t = self.value_operand(raw_t).ok_or(ElabErr.InvalidType)!;
+        let rhs = self.value_operand(raw_rhs).ok_or(ElabErr.InvalidType)!;
+        let a = if raw_t == t {
+            raw_a
+        } else {
+            self.unit.*.body.block(Slice<ExprId>.empty(), raw_a, t, .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+        }
+        let right = if raw_rhs == rhs {
+            raw_right
+        } else {
+            self.unit.*.body.block(Slice<ExprId>.empty(), raw_right, rhs, .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+        }
 
         -- Only identity evidence can make the operands homogeneous.
         -- Arbitrary conversions would preempt heterogeneous overloads.
@@ -398,7 +414,24 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let metadata = fc.metadata(d)! {
             _ => return null,
         }
-        metadata.encoding?.base
+        if metadata.encoding is repr? do {
+            return repr.base;
+        }
+        return null while metadata.kind != .enumeration or metadata.fields.is_empty();
+        for j in 0usize..metadata.fields.len_usize() {
+            let payload = fc.field_type(d, j)?;
+            return null while payload != TermId.ty_unit;
+        }
+        let scope = self.input.*.for_decl(d)?;
+        var binder = sigs.Binder.open(fc, scope, d)! {
+            _ => return null,
+        }
+        let attrs = infra_attrs.read(binder.ref)! {
+            _ => return null,
+        }
+        let base = attrs.enum_base?;
+        return null while base == TermId.ty_symbol or int_info(fc, base).is_none();
+        base
     }
 
     fn representation(*self, t: TypeRef) -> !ElabErr ?TypeRef {
@@ -412,17 +445,42 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         fc.pool.try_instantiate(TypeRef.with_env(repr, t.env), args.as_slice()).unwrap()
     }
 
-    -- Negation belongs to the literal's range check. Both operand orders
-    -- can supply its type, including the minimum signed value.
-    fn contextual_literal(*self, id: HirNodeId) -> bool {
-        return true while self.kind(id) == .lit;
-        return false while self.kind(id) != .unary;
+    -- Negation and conditional branches whose leaves are untyped literals
+    -- participate in bidirectional numeric inference for binary operators.
+    fn contextual_literal_depth(*self, id: HirNodeId, depth: u32) -> bool {
+        return false while depth >= 16u32;
+        let k = self.kind(id);
+        return true while k == .lit;
         let n = self.node(id);
-        return false while fc.strings.get(n.token.unwrap_or(SymId.empty)) != "-";
-        let child = self.child(n, 0usize)! {
-            _ => return false,
+        if k == .unary {
+            return false while fc.strings.get(n.token.unwrap_or(SymId.empty)) != "-";
+            let child = self.child(n, 0usize)! {
+                _ => return false,
+            }
+            return self.kind(child) == .lit;
         }
-        self.kind(child) == .lit
+        if k == .block_expr and n.flags == 0u16 and n.children.len == 1u32 {
+            let child = self.child(n, 0usize)! {
+                _ => return false,
+            }
+            return self.contextual_literal_depth(child, depth + 1u32);
+        }
+        if k == .if_expr and n.children.len == 3u32 {
+            let yes = self.child(n, 1usize)! {
+                _ => return false,
+            }
+            let no = self.child(n, 2usize)! {
+                _ => return false,
+            }
+            return false while self.node(yes).element matches .pattern(_) or .clause(_);
+            return self.contextual_literal_depth(yes, depth + 1u32)
+                and self.contextual_literal_depth(no, depth + 1u32);
+        }
+        false
+    }
+
+    fn contextual_literal(*self, id: HirNodeId) -> bool {
+        self.contextual_literal_depth(id, 0u32)
     }
 
     fn is_symbol_chain(*self, id: HirNodeId) -> bool {
@@ -475,14 +533,14 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let infer_right = self.contextual_literal(b) or shorthand_right;
             if infer_left and not infer_right {
                 let right = self.check(b, null)!;
-                let t = self.value_type(right);
+                let t = self.value_operand(self.value_type(right)).ok_or(ElabErr.InvalidType)!;
                 let numeric = int_info(fc, t.core).is_some() or is_float(t.core) or self.bit_vector(t);
                 let left = self.check(a, if shorthand_left or numeric { t } else { null })!;
 
                 return self.apply_binary(n, left, right);
             }
             let left = self.check(a, if infer_left { context } else { null })!;
-            let t = self.value_type(left);
+            let t = self.value_operand(self.value_type(left)).ok_or(ElabErr.InvalidType)!;
             let hint: ?TypeRef = when {
                 shorthand_right or (self.kind(b) matches .null_val or .symbol) => t,
                 infer_right
@@ -503,7 +561,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if tag == .cast_expr {
             let value = self.check_place(a)!;
             let t = self.type_at(self.child(n, 1usize)!)!;
-            let src = self.value_type(value).core;
+            let src = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!.core;
 
             if self.kind(a) == .deref and self.needs_move(self.value_type(value)) {
                 let representation = self.representation(self.value_type(value))!;
@@ -527,7 +585,9 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return self.emit(n, RawOp.unary_conv, luna_body_ir.pack_sub(0u8, value.raw_u32()), ty(t));
             }
 
-            if fc.pool.tag_of(src) == RawTermTag.pointer or fc.pool.tag_of(t) == RawTermTag.pointer {
+            let src_ptr = fc.pool.tag_of(src) == RawTermTag.pointer;
+            let dst_ptr = fc.pool.tag_of(t) == RawTermTag.pointer;
+            if src_ptr or dst_ptr {
                 return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
                 return error self
                     .reject(
@@ -536,6 +596,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                         "a pointer cast requires an `unsafe` context",
                         .hint = "check the target alignment and lifetime before casting",
                     ) while not self.unsafe_access();
+                if
+                    (src_ptr and (dst_ptr or int_info(fc, t).is_some()))
+                        or (int_info(fc, src).is_some() and dst_ptr)
+                {
+                    return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), ty(t));
+                }
             }
 
             if self.encoded_base(src) is base? do {
@@ -564,7 +630,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let site = self.site.*;
             let value = if tag == .refer {
                 self.check_place(a)!
-            } else if self.place_site.* != site and self.kind(a) == .projection {
+            } else if self.kind(a) == .projection {
                 self.site.* = a;
                 let deref_target = self.projection(self.node(a), null, .allow_packed = true);
                 self.site.* = site;
@@ -577,8 +643,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let source = self.value_type(value);
             if tag == .refer {
                 return error self.packed_address() while self.projects_packed_field(value);
-
-                return self.emit(n, RawOp.address_of, value.raw_u32().as(u64), self.pointer_to(source));
+                let pointee_ty = if self.kind(a) matches .resolved_local or .resolved_param or .path {
+                    source
+                } else {
+                    self.value_operand(source).ok_or(ElabErr.InvalidType)!
+                }
+                return self.emit(n, RawOp.address_of, value.raw_u32().as(u64), self.pointer_to(pointee_ty));
             }
             let child = self.pointee(source).ok_or(ElabErr.TypeMismatch)!;
             let observe = want == ty(TermId.ty_memory_view) and self.in_spec_context();
@@ -1425,6 +1495,178 @@ test discrete_tag_casts_to_base_and_scalars_while_gating_non_exhaustive_reverse 
         .panic
         .assert(
             expr_tests.program(bad_bool.as_str(), code.ref, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test reachability_qualified_optional_compares_with_payload {
+    var code = 0u16;
+    let src =
+        "trait Eq where .Rhs: Type = Self { fn eq(*self, other: *Rhs) -> bool; } "
+        "impl Eq for str { fn eq(*self, other: *str) -> bool { true } } "
+        "impl Eq for ?T where T :- Eq { fn eq(*self, other: *?T) -> bool { true } } "
+        "struct Buf { s: ?str } "
+        "impl Buf { fn text(*self) -> &self ?str { self.s.* } } "
+        "fn run(b: *Buf) -> bool { b.text() == \"open\" }";
+    let _ = expr_tests.program(src, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("reachability optional == payload failed {} {}", code, err'tag_name),
+    }
+}
+
+test base_type_unit_enum_casts_to_base_and_scalars {
+    var code = 0u16;
+    let header =
+        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+        "^attrs.base_type(u32) enum VkFormat { undef = 0, r8 = 9, srgb = 43 } ";
+
+    -- Positive: base_type unit enum casts to its declared base and other scalar integers.
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(f: VkFormat) -> usize {{ let r: u32 = f.as(u32); let u: usize = f.as(usize); r.as(usize) + u }}",
+                header,
+            );
+    let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true)! {
+        err => std.panic.panic("base_type unit enum cast failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.unary_conv));
+
+    -- Negative 1: reverse integer -> sparse unit enum cast must still reject.
+    let bad_rev = std.fmt.format("{}fn run(raw: u32) -> VkFormat {{ raw.as(VkFormat) }}", header);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_rev.as_str(), code.ref, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Negative 2: payload enum with base_type must NOT allow raw scalar bitcast.
+    let bad_payload =
+        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+        "^attrs.base_type(u32) enum Tagged { a, b(u32) } "
+        "fn run(t: Tagged) -> u32 { t.as(u32) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_payload, code.ref, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- Negative 3: unit enum without base_type attribute remains rejected.
+    let bad_plain = "enum Plain { a, b } fn run(p: Plain) -> u32 { p.as(u32) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_plain, code.ref, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test packed_field_deref_by_value_method_allows_copy_and_rejects_address {
+    var code = 0u16;
+    let defs =
+        "pub const byte = { __flurry_packed_mode: .byte } "
+        "pub trait Copy {} "
+        "struct Inner { raw: u32 } "
+        "impl Copy for Inner {} "
+        "impl Inner { fn get(self) -> u32 { self.raw } fn by_ptr(*self) -> u32 { self.raw.* } } "
+        "^attrs.packed.byte struct Packed { tag: u8, inner: Inner } ";
+    let ok = std.fmt.format("{}fn run(p: *Packed) -> u32 {{ p.inner.*.get() }}", defs);
+    let body = expr_tests
+        .program(ok.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)! {
+        err => std.panic.panic("packed deref by-value method failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.read_ptr));
+
+    -- Negative 1: taking `.ref` on dereferenced packed field still rejects with E2211.
+    code = 0u16;
+    let bad_ref = std.fmt.format("{}fn run(p: *Packed) -> *Inner {{ p.inner.*.ref }}", defs);
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_ref.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                .is_err(),
+        );
+    std.panic.assert_eq(code, luna_base.diag_codes.E2211.number);
+
+    -- Negative 2: auto-ref `*self` method on dereferenced packed field still rejects with E2211.
+    code = 0u16;
+    let bad_ptr = std.fmt.format("{}fn run(p: *Packed) -> u32 {{ p.inner.*.by_ptr() }}", defs);
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_ptr.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                .is_err(),
+        );
+    std.panic.assert_eq(code, luna_base.diag_codes.E2211.number);
+}
+
+test binary_operator_propagates_scalar_type_into_conditional_literal_branches {
+    var code = 0u16;
+    let src =
+        "pure comptime fn adjust(mp: i64) -> i64 { "
+        "    let a: i64 = mp + (if mp < 10 { 3 } else { -9 }); "
+        "    let b: i64 = (if mp < 10 { 1 } else { 0 }) + a; "
+        "    b "
+        "} "
+        "fn run() -> i64 { comptime { adjust(5i64) } }";
+    let _ = expr_tests.program(src, code.ref)! {
+        err => std.panic.panic("conditional literal binary inference failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+}
+
+test rvalue_call_ref_peels_callee_reachability_refinement_for_pointer_receiver {
+    var code = 0u16;
+    let src =
+        "struct View { n: u32 } "
+        "impl View { fn touch(*self) -> u32 { self.n.* } } "
+        "struct Buf { n: u32 } "
+        "impl Buf { fn as_view(*self) -> &self View { View { n: self.n.* } } } "
+        "fn run(b: *Buf) -> u32 { b.as_view().ref.touch() }";
+    let _ = expr_tests.program(src, code.ref)! {
+        err => std.panic.panic("rvalue call .ref method dispatch failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+}
+
+test unsafe_pointer_casts_between_pointers_and_integers {
+    var code = 0u16;
+    let ptr_to_ptr = "unsafe fn f(p: *u64) -> *u8 { p.as(*u8) }";
+    let b1 = expr_tests.program(ptr_to_ptr, code.ref)! {
+        err => std.panic.panic("unsafe *u64.as(*u8) failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(b1.ref, RawOp.unary_conv));
+
+    let ptr_to_int = "unsafe fn f(p: *u64) -> usize { p.as(usize) }";
+    let b2 = expr_tests.program(ptr_to_int, code.ref)! {
+        err => std.panic.panic("unsafe *u64.as(usize) failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(b2.ref, RawOp.unary_conv));
+
+    let int_to_ptr = "unsafe fn f(a: usize) -> *u64 { a.as(*u64) }";
+    let b3 = expr_tests.program(int_to_ptr, code.ref)! {
+        err => std.panic.panic("unsafe usize.as(*u64) failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(b3.ref, RawOp.unary_conv));
+
+    -- Negative 1: safe pointer cast still rejects with E2263.
+    code = 0u16;
+    std.panic.assert(expr_tests.program("fn bad(p: *u64) -> *u8 { p.as(*u8) }", code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2263.number);
+
+    -- Negative 2: unsafe pointer-to-float cast still rejects with TypeMismatch.
+    code = 0u16;
+    std
+        .panic
+        .assert(
+            expr_tests.program("unsafe fn bad(p: *u64) -> f64 { p.as(f64) }", code.ref)
                 matches error ElabErr.TypeMismatch,
         );
 }

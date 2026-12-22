@@ -21,6 +21,23 @@ struct Pair {
 
 derive Clone, Copy for Pair;
 
+struct PendingSide {
+    direct: ?InferTermId = null,
+    child: TypeRef = TypeRef.pure_core(TermId.ty_void),
+    args: ExtraSlice = ExtraSlice.EMPTY,
+    slots_start: usize = 0usize,
+    slots_len: usize = 0usize,
+}
+
+derive Clone, Copy for PendingSide;
+
+struct PendingEquation {
+    left: PendingSide,
+    right: PendingSide,
+}
+
+derive Clone, Copy for PendingEquation;
+
 -- Lower a projected value out of enclosing binders. A bound index
 -- referring to one of those binders would escape in a meta solution.
 fn project(
@@ -160,31 +177,22 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
 
     -- A nested solution depends on exactly the arguments it mentions.
     -- Retaining all arguments of the parent would invent occurs cycles.
-    fn capture(
+    fn commit_capture(
         *self,
-        pool: *SemanticPool<.A = P, .allocator = pa>,
-        ty: TypeRef,
-        args: ExtraSlice,
-        depth: u32,
-    ) -> ![AllocErr, FreezeErr] ?InferTermId where P :- Allocator, quote pa: lift *P {
-        var slots = Vec<u32, .A = P, .allocator = pa>.new();
-        let open = not args.is_empty();
-        let lower? = project(pool, ty.core, depth, 0u32, open, slots.ref)! else { return null; }
-        var core = lower;
-        if open and slots.is_empty() {
-            core = project(pool, lower, 1u32, 0u32, false, slots.ref)!.unwrap();
+        side: PendingSide,
+        slots_pool: Slice<u32>,
+    ) -> ![AllocErr, FreezeErr] InferTermId {
+        if side.direct is known? do {
+            return known;
         }
-        let raw = TypeRef.with_env(core, ty.env);
-        let empty = Vec<TypeRef, .A = A, .allocator = alloc>.new();
-        let child = if raw.has_runtime_env() { pool.try_instantiate(raw, empty.as_slice())! } else { raw }
-        return self.try_intern_term(.frozen(child))! while slots.is_empty();
-        var used = Vec<InferTermId, .A = A, .allocator = alloc>.try_with_capacity(slots.len())!;
-        for i in 0usize..slots.len() {
-            let j = slots.get(i).unwrap();
-            let id? = self.arg(args, j.as(usize)) else { return error FreezeErr.InvalidReference; }
+        return self.try_intern_term(.frozen(side.child))! while side.slots_len == 0usize;
+        var used = Vec<InferTermId, .A = A, .allocator = alloc>.try_with_capacity(side.slots_len)!;
+        for i in 0usize..side.slots_len {
+            let j = slots_pool[side.slots_start + i].*;
+            let id? = self.arg(side.args, j.as(usize)) else { return error FreezeErr.InvalidReference; }
             used.try_push(id)!;
         }
-        self.try_instantiate(child.core, child.env, used.as_slice())!
+        self.try_instantiate(side.child.core, side.child.env, used.as_slice())!
     }
 
     fn decompose(
@@ -201,6 +209,8 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
         return error FreezeErr.InvalidReference while not pool.has_env(pattern.env)
             or not pool.has_env(actual.env);
         var stack = Vec<Pair, .A = A, .allocator = alloc>.new();
+        var pending_eqs = Vec<PendingEquation, .A = A, .allocator = alloc>.new();
+        var slots_pool = Vec<u32, .A = A, .allocator = alloc>.new();
         stack.try_push(Pair { pattern: pattern.core, value: actual.core })!;
 
         let empty = Vec<TypeRef, .A = A, .allocator = alloc>.new();
@@ -223,23 +233,53 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
 
             if left_arg.is_some() or right_arg.is_some() {
                 return false while pool.sort(a) != pool.sort(b);
-                let x? = if left_arg.is_some() {
-                    left_arg
+                let left_side = if left_arg is known? do {
+                    PendingSide { direct: known }
                 } else {
-                    self.capture(pool, TypeRef.with_env(a, pattern.env), args, pair.depth)!
-                } else {
-                    return false;
+                    var slots = Vec<u32, .A = P, .allocator = pa>.new();
+                    let open = not args.is_empty();
+                    let lower? = project(pool, a, pair.depth, 0u32, open, slots.ref)! else { return false; }
+                    var core = lower;
+                    if open and slots.is_empty() {
+                        core = project(pool, lower, 1u32, 0u32, false, slots.ref)!.unwrap();
+                    }
+                    let raw = TypeRef.with_env(core, pattern.env);
+                    let child = if raw.has_runtime_env() {
+                        pool.try_instantiate(raw, empty.as_slice())!
+                    } else {
+                        raw
+                    }
+                    let start = slots_pool.len();
+                    for si in 0usize..slots.len() {
+                        slots_pool.try_push(slots.get(si).unwrap())!;
+                    }
+                    PendingSide { child: child, args: args, slots_start: start, slots_len: slots.len() }
                 }
 
-                let y? = if right_arg.is_some() {
-                    right_arg
+                let right_side = if right_arg is known? do {
+                    PendingSide { direct: known }
                 } else {
-                    self.capture(pool, TypeRef.with_env(b, actual.env), other, pair.depth)!
-                } else {
-                    return false;
+                    var slots = Vec<u32, .A = P, .allocator = pa>.new();
+                    let open = not other.is_empty();
+                    let lower? = project(pool, b, pair.depth, 0u32, open, slots.ref)! else { return false; }
+                    var core = lower;
+                    if open and slots.is_empty() {
+                        core = project(pool, lower, 1u32, 0u32, false, slots.ref)!.unwrap();
+                    }
+                    let raw = TypeRef.with_env(core, actual.env);
+                    let child = if raw.has_runtime_env() {
+                        pool.try_instantiate(raw, empty.as_slice())!
+                    } else {
+                        raw
+                    }
+                    let start = slots_pool.len();
+                    for si in 0usize..slots.len() {
+                        slots_pool.try_push(slots.get(si).unwrap())!;
+                    }
+                    PendingSide { child: child, args: other, slots_start: start, slots_len: slots.len() }
                 }
 
-                equations.try_push((x, y))!;
+                pending_eqs.try_push(PendingEquation { left: left_side, right: right_side })!;
                 continue;
             }
 
@@ -324,6 +364,12 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                     return false while x != y or pool.extra_is_term(b, i);
                 }
             }
+        }
+        for k in 0usize..pending_eqs.len() {
+            let eq = pending_eqs.get(k).unwrap();
+            let x = self.commit_capture(eq.left, slots_pool.as_slice())!;
+            let y = self.commit_capture(eq.right, slots_pool.as_slice())!;
+            equations.try_push((x, y))!;
         }
         true
     }

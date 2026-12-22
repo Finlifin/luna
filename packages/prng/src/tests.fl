@@ -238,14 +238,14 @@ test fisher_yates_shuffle_and_weighted_sampling {
 fn simulate_dice_and_gaussian() -> #Random Tuple<u64, f64> {
     var dice_sum: u64 = 0u64;
     for i in 0usize..100usize {
-        let roll = random_bounded_u64(6)! {
+        let roll = random_bounded_u64(6)#! {
             _ => std.process.abort(),
         }
         dice_sum = dice_sum + roll + 1u64;
     }
     var g_sum: f64 = 0.0;
     for j in 0usize..500usize {
-        let x = random_normal(.mean = 5.0, .std_dev = 1.0)! {
+        let x = random_normal(.mean = 5.0, .std_dev = 1.0)#! {
             _ => std.process.abort(),
         }
         g_sum = g_sum + x;

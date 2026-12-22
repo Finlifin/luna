@@ -463,6 +463,31 @@ impl:exprs FlowLowerer {
         self.emit_mem_load(rid, slot, 0i32, ty, false, span, inst)
     }
 
+    fn finish_local_write(
+        *self,
+        rid: FlowRegionId,
+        st: Store,
+        rhs: FlowValId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        let i = st.target.index();
+        if i < self.needs_slot.len() and self.needs_slot.get(i).unwrap() {
+            let vty = self.unit.*.ty_of(st.value).unwrap_or(ty);
+            let slot = self.ensure_local_slot(i, vty, span);
+            self.emit_mem_store(rid, slot, rhs, vty, 0i32, false, span, inst);
+            self.set_local_drop_flags(rid, i, 1u64, span, inst);
+            return self.emit_const_unit(rid, span);
+        }
+        while self.local_ssa.len() <= i {
+            self.local_ssa.push(null);
+        }
+        self.local_ssa.set(i, rhs);
+        self.set_local_drop_flags(rid, i, 1u64, span, inst);
+        rhs
+    }
+
     fn lower_local_write(
         *self,
         rid: FlowRegionId,
@@ -472,18 +497,8 @@ impl:exprs FlowLowerer {
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
         let rhs = self.lower_inst(rid, st.value)!;
-        let i = st.target.index();
-        if i < self.needs_slot.len() and self.needs_slot.get(i).unwrap() {
-            let vty = self.unit.*.ty_of(st.value).unwrap_or(ty);
-            let slot = self.ensure_local_slot(i, vty, span);
-            self.emit_mem_store(rid, slot, rhs, vty, 0i32, false, span, inst);
-            return self.emit_const_unit(rid, span);
-        }
-        while self.local_ssa.len() <= i {
-            self.local_ssa.push(null);
-        }
-        self.local_ssa.set(i, rhs);
-        rhs
+        self.clear_move_flag(rid, st.value, span, inst);
+        self.finish_local_write(rid, st, rhs, ty, span, inst)
     }
 
     fn lower_int_binary(
@@ -560,6 +575,29 @@ impl:exprs FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
+        if ty.term() == TermId.ty_bool {
+            let lhs = self.lower_inst(rid, b.left)!;
+            let then_rid = self.alloc_child_region(rid, .gamma);
+            let else_rid = self.alloc_child_region(rid, .gamma);
+            if op_code == 1u32 {
+                let yes_v = self.lower_inst(then_rid, b.right)!;
+                let res_yes = [yes_v];
+                self.set_region_results(then_rid, res_yes.as_slice())!;
+                let no_v = self.emit_const_int(else_rid, ty, 0u64, span);
+                let res_no = [no_v];
+                self.set_region_results(else_rid, res_no.as_slice())!;
+            } else {
+                let yes_v = self.emit_const_int(then_rid, ty, 1u64, span);
+                let res_yes = [yes_v];
+                self.set_region_results(then_rid, res_yes.as_slice())!;
+                let no_v = self.lower_inst(else_rid, b.right)!;
+                let res_no = [no_v];
+                self.set_region_results(else_rid, res_no.as_slice())!;
+            }
+            let gamma_nid =
+                self.emit_gamma_branch(rid, lhs, then_rid, else_rid, false, span, inst, .result_ty = ty)!;
+            return FlowValId.out_at(gamma_nid.raw_u32()).unwrap();
+        }
         let lhs = self.lower_inst(rid, b.left)!;
         let rhs = self.lower_inst(rid, b.right)!;
         let vin = [lhs, rhs];
@@ -833,7 +871,7 @@ impl:exprs FlowLowerer {
         let span = u.span_of(inst).unwrap_or(ItemRelSpan.SYNTHETIC);
         let view = IirInstView<.unit = u> { id: inst }
 
-        view match {
+        let res = view match {
             .unit_op => self.emit_inline(rid, .const_unit, ty, 0u64, span, inst),
             .lit_bool(b) => self.emit_inline(rid, .const_int, ty, b.select(1u64, 0u64), span, inst),
             .lit_char(c) => self.emit_inline(rid, .const_int, ty, c.as(u64), span, inst),
@@ -932,6 +970,7 @@ impl:exprs FlowLowerer {
             .write_ptr(b) => {
                 let ptr_v = self.lower_inst(rid, b.left)!;
                 let val = self.lower_inst(rid, b.right)!;
+                self.clear_move_flag(rid, b.right, span, inst);
                 let vty = u.ty_of(b.right).unwrap_or(self.ty_u64.*);
                 self.emit_mem_store(rid, ptr_v, val, vty, 0i32, false, span, inst);
                 self.emit_const_unit(rid, span)
@@ -987,5 +1026,7 @@ impl:exprs FlowLowerer {
             .abort_oom => self.lower_abort_oom(rid, ty, span, inst)!,
             .invalid => return error DriverErr.CompilationFailed,
         }
+        self.track_drop_lifecycle(rid, inst, res, ty, span);
+        res
     }
 }

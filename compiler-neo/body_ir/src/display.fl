@@ -106,20 +106,25 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn header(*self) -> !DecideAllocErr(alloc) void {
         let body = self.body.*;
+        let owner_raw = body.owner.*.raw_u32();
+        let root_id = body.root.*;
+        let flags_u8 = body.flags.*'bitvec.as(u8);
+        let param_count = body.param_count.*;
+        let env_param_count = body.env_param_count.*;
+        let c = body.contracts.*;
         self.sections.push(self.docs.text("body-ir")!)!;
         self.begin("header")!;
-        format_into(self.line, "(owner {}", body.owner.*.raw_u32())!;
+        format_into(self.line, "(owner {}", owner_raw)!;
         self.flush()!;
-        format_into(self.line, "(root {}", expr_id(body.root.*))!;
+        format_into(self.line, "(root {}", expr_id(root_id))!;
         self.flush()!;
-        format_into(self.line, "(flags {}", body.flags.*'bitvec.as(u8))!;
+        format_into(self.line, "(flags {}", flags_u8)!;
         self.flush()!;
-        format_into(self.line, "(params {} {}", body.param_count.*, body.env_param_count.*)!;
+        format_into(self.line, "(params {} {}", param_count, env_param_count)!;
         self.flush()!;
         self.finish()!;
         self.begin("contracts")!;
         self.line.push_str("(extra")!;
-        let c = body.contracts.*;
         self.interval("entry", c.entry_snapshots)!;
         self.interval("requires", c.requires_exprs)!;
         self.interval("ensures", c.ensures_exprs)!;
@@ -148,10 +153,10 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn locals_and_witnesses(*self) -> !DecideAllocErr(alloc) void {
-        let body = self.body.*;
         self.begin("locals")!;
-        for i in 0usize..body.locals.len() {
-            let l = body.locals.get(i).unwrap();
+        let n_locals = self.body.*.locals.len();
+        for i in 0usize..n_locals {
+            let l = self.body.*.locals.get(i).unwrap();
             let core = self.number(l.ty.core.raw_u32(), .term)!;
             let env = self.number(l.ty.env.raw_u32(), .env)!;
             format_into(self.line, "(local {} (name {}) (type {} {})", i, l.name.raw_u32(), core, env)!;
@@ -177,8 +182,9 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.finish()!;
         self.begin("env-params")!;
 
-        for i in 0usize..body.env_params.len() {
-            let p = body.env_params.get(i).unwrap();
+        let n_env_params = self.body.*.env_params.len();
+        for i in 0usize..n_env_params {
+            let p = self.body.*.env_params.get(i).unwrap();
             let core = self.number(p.ty.raw_u32(), .term)!;
             format_into(
                 self.line,
@@ -198,8 +204,9 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.finish()!;
         self.begin("deliveries")!;
 
-        for i in 0usize..body.deliveries.len() {
-            let d = body.deliveries.get(i).unwrap();
+        let n_deliveries = self.body.*.deliveries.len();
+        for i in 0usize..n_deliveries {
+            let d = self.body.*.deliveries.get(i).unwrap();
             format_into(self.line, "(delivery {} (hole {})", i, d.target_hole)!;
             self.source(d)!;
             self.flush()!;
@@ -207,8 +214,9 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
         self.finish()!;
         self.begin("witnesses")!;
-        for i in 0usize..body.witnesses.len() {
-            let w = body.witnesses.get(i).unwrap();
+        let n_witnesses = self.body.*.witnesses.len();
+        for i in 0usize..n_witnesses {
+            let w = self.body.*.witnesses.get(i).unwrap();
             format_into(
                 self.line,
                 "(witness {} (trait {}) {}",
@@ -235,45 +243,42 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn edges(*self, op: RawOp, lo: u32, hi: u32) -> !DecideAllocErr(alloc) void {
-        let words = self.body.*.extra;
         let start = hi.as(usize);
         if op == RawOp.reflect_unary and lo == RawOp.DECL_ATTRIBUTES {
             return format_into(self.line, " (declaration {})", hi);
         }
 
         op match {
-            .code_branch =>
-                format_into(
-                    self.line,
-                    " (condition {}) (then {}) (else {})",
-                    lo,
-                    words.get(start).unwrap_or(u32.MAX),
-                    words.get(start + 1usize).unwrap_or(u32.MAX),
-                )!,
+            .code_branch => {
+                let then_w = self.body.*.extra.get(start).unwrap_or(u32.MAX);
+                let else_w = self.body.*.extra.get(start + 1usize).unwrap_or(u32.MAX);
+                format_into(self.line, " (condition {}) (then {}) (else {})", lo, then_w, else_w)!;
+            },
             .trait_test => {
-                format_into(
-                    self.line,
-                    " (trait {}) (subject {} {}) (arguments",
-                    lo,
-                    words.get(start).unwrap(),
-                    words.get(start + 1usize).unwrap(),
-                )!;
-                let count = words.get(start + 2usize).unwrap().as(usize);
+                let subj_core = self.body.*.extra.get(start).unwrap();
+                let subj_env = self.body.*.extra.get(start + 1usize).unwrap();
+                let count = self.body.*.extra.get(start + 2usize).unwrap().as(usize);
+                format_into(self.line, " (trait {}) (subject {} {}) (arguments", lo, subj_core, subj_env)!;
                 for j in 0usize..count {
-                    format_into(self.line, " {}", words.get(start + 3usize + j).unwrap())!;
+                    let arg = self.body.*.extra.get(start + 3usize + j).unwrap();
+                    format_into(self.line, " {}", arg)!;
                 }
                 format_into(self.line, ")")!;
             },
             .local => format_into(self.line, " (local {})", lo)!,
-            .effect_using =>
+            .effect_using => {
+                let pool_w = self.body.*.extra.get(start).unwrap_or(u32.MAX);
+                let acq_w = self.body.*.extra.get(start + 1usize).unwrap_or(u32.MAX);
+                let rel_w = self.body.*.extra.get(start + 2usize).unwrap_or(u32.MAX);
                 format_into(
                     self.line,
                     " (pool {}) (acquire {}) (release {}) (computation {})",
-                    words.get(start).unwrap_or(u32.MAX),
-                    words.get(start + 1usize).unwrap_or(u32.MAX),
-                    words.get(start + 2usize).unwrap_or(u32.MAX),
+                    pool_w,
+                    acq_w,
+                    rel_w,
                     lo,
-                )!,
+                )!;
+            },
             .optional_present
             or .effect_resume
             or .effect_computation
@@ -310,18 +315,15 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or .assign_local
             or .loop_op => format_into(self.line, " (local {}) (child {})", lo, hi)!,
             .if_op => {
-                let yes = words.get(start).unwrap_or(u32.MAX);
-                let no = words.get(start + 1usize).unwrap_or(u32.MAX);
+                let yes = self.body.*.extra.get(start).unwrap_or(u32.MAX);
+                let no = self.body.*.extra.get(start + 1usize).unwrap_or(u32.MAX);
                 format_into(self.line, " (condition {}) (then {}) (else {})", lo, yes, no)!;
             },
 
-            .match_op =>
-                format_into(
-                    self.line,
-                    " (scrutinee {}) (plan {})",
-                    lo,
-                    words.get(start).unwrap_or(u32.MAX),
-                )!,
+            .match_op => {
+                let plan_w = self.body.*.extra.get(start).unwrap_or(u32.MAX);
+                format_into(self.line, " (scrutinee {}) (plan {})", lo, plan_w)!;
+            },
             .block or .call_prep or .call or .call_simple or .call_trait_witness => {
                 when {
                     op == RawOp.call_trait_witness => format_into(self.line, " (witness {})", lo)!,
@@ -330,7 +332,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     else => {},
                 }
 
-                let count = words.get(start).unwrap_or(0u32).as(usize);
+                let count = self.body.*.extra.get(start).unwrap_or(0u32).as(usize);
                 self.line.push_str(" (children")!;
                 for j in 0usize..count {
                     let pos = if op == RawOp.call {
@@ -339,7 +341,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
                         start + 1usize + j
                     }
 
-                    let child? = words.get(pos) else { break; }
+                    let child? = self.body.*.extra.get(pos) else { break; }
                     format_into(self.line, " {}", child)!;
                 }
 
@@ -399,22 +401,29 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         *self,
         pool: *SemanticPool<.A = P, .allocator = pa>,
     ) -> !DecideAllocErr(alloc) void where P :- Allocator, quote pa: lift *P {
-        let body = self.body.*;
-        self.begin("exprs")!;
-        for i in 0usize..body.expr_count() {
+        let n_exprs = self.body.*.expr_count();
+        var expr_tags = Vec<?u8, .A = A, .allocator = alloc>.new();
+        for i in 0usize..n_exprs {
             let id = ExprId.new(i.as(u32)).unwrap();
-            let ty = body.ty_of(id).unwrap();
-            let op = body.op_of(id).unwrap();
-            let data = body.raw_data_of(id).unwrap();
+            let ty = self.body.*.ty_of(id).unwrap();
+            let tag_code: ?u8 = if pool.contains(ty.core) { pool.tag_of(ty.core).code() } else { null }
+            expr_tags.push(tag_code)!;
+        }
+        self.begin("exprs")!;
+        for i in 0usize..n_exprs {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            let ty = self.body.*.ty_of(id).unwrap();
+            let op = self.body.*.op_of(id).unwrap();
+            let data = self.body.*.raw_data_of(id).unwrap();
+            let span = self.body.*.spans.get(i).unwrap();
             let lo = self.number(data'bitvec[0..32].as(u32), wire.direct(op))!;
             let upper = wire.upper(op, lo);
             let hi = self.number(data'bitvec[32..64].as(u32), upper)!;
-            let span = body.spans.get(i).unwrap();
             let core = self.number(ty.core.raw_u32(), .term)!;
             let env = self.number(ty.env.raw_u32(), .env)!;
             format_into(self.line, "({} {} (type {} {}", op.name(), i, core, env)!;
-            if pool.contains(ty.core) {
-                format_into(self.line, " (tag {})", pool.tag_of(ty.core).code())!;
+            if expr_tags.get(i).unwrap() is tag_code? do {
+                format_into(self.line, " (tag {})", tag_code)!;
             }
             format_into(self.line, ") (span {} {}) (data {} {})", span.rel_start, span.rel_len, lo, hi)!;
             self.edges(op, lo, hi)!;
@@ -424,12 +433,12 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn patterns(*self) -> !DecideAllocErr(alloc) void {
-        let body = self.body.*;
         self.begin("patterns")!;
-        for i in 0usize..body.pat_count() {
-            let op = body.patterns.hot.col_get(.op, i).unwrap();
-            let data = body.patterns.hot.col_get(.data, i).unwrap();
-            let span = body.patterns.spans.get(i).unwrap();
+        let n_pats = self.body.*.pat_count();
+        for i in 0usize..n_pats {
+            let op = self.body.*.patterns.hot.col_get(.op, i).unwrap();
+            let data = self.body.*.patterns.hot.col_get(.data, i).unwrap();
+            let span = self.body.*.patterns.spans.get(i).unwrap();
             format_into(self.line, "({} {} (span {} {})", op.name(), i, span.rel_start, span.rel_len)!;
 
             let lo = self.number(data'bitvec[0..32].as(u32), wire.pat_direct(op))!;
@@ -441,8 +450,9 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
         self.finish()!;
         self.begin("match-plans")!;
-        for i in 0usize..body.match_plans.len() {
-            let p = body.match_plans.get(i).unwrap();
+        let n_plans = self.body.*.match_plans.len();
+        for i in 0usize..n_plans {
+            let p = self.body.*.match_plans.get(i).unwrap();
             let core = self.number(p.scrutinee_ty.core.raw_u32(), .term)!;
             let env = self.number(p.scrutinee_ty.env.raw_u32(), .env)!;
             format_into(self.line, "(plan {} (type {} {})", i, core, env)!;
@@ -454,8 +464,9 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
         self.finish()!;
         self.begin("arms")!;
-        for i in 0usize..body.arms.len() {
-            let arm = body.arms.get(i).unwrap();
+        let n_arms = self.body.*.arms.len();
+        for i in 0usize..n_arms {
+            let arm = self.body.*.arms.get(i).unwrap();
             format_into(
                 self.line,
                 "(arm {} (pattern {}) (body {})",
@@ -477,12 +488,13 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.finish()!;
         self.begin("decisions")!;
 
-        for i in 0usize..body.decisions.len() {
-            let node = body.decisions.get(i).unwrap();
+        let n_decs = self.body.*.decisions.len();
+        for i in 0usize..n_decs {
+            let node = self.body.*.decisions.get(i).unwrap();
             var value = node.value;
 
             if node.kind == DecisionKind.test_literal and node.pattern.is_some() {
-                let kind = wire.pat_direct(body.pat_op(node.pattern.unwrap()).unwrap());
+                let kind = wire.pat_direct(self.body.*.pat_op(node.pattern.unwrap()).unwrap());
                 let lo = self.number(value'bitvec[0..32].as(u32), kind)!;
                 value = builder.pack2(lo, value'bitvec[32..64].as(u32));
             }
@@ -508,16 +520,14 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             if node.kind == DecisionKind.switch_tag {
                 let offset = node.value'bitvec[0..32].as(usize);
                 let count = node.value'bitvec[32..64].as(usize) / 2usize;
-                format_into(self.line, " (tag-count {})", body.extra.get(offset - 1usize).unwrap())!;
+                let tag_count = self.body.*.extra.get(offset - 1usize).unwrap();
+                format_into(self.line, " (tag-count {})", tag_count)!;
 
                 for j in 0usize..count {
                     let pos = offset + j * 2usize;
-                    format_into(
-                        self.line,
-                        " (case {} {})",
-                        body.extra.get(pos).unwrap(),
-                        body.extra.get(pos + 1usize).unwrap(),
-                    )!;
+                    let case_tag = self.body.*.extra.get(pos).unwrap();
+                    let case_target = self.body.*.extra.get(pos + 1usize).unwrap();
+                    format_into(self.line, " (case {} {})", case_tag, case_target)!;
                 }
             }
 

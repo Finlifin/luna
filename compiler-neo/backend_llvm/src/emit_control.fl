@@ -105,6 +105,31 @@ impl:control Writer {
                         self.trap();
                     },
                 .leaf(target) => {
+                    if not self.drops.cells.is_empty() {
+                        if unit.find_match_leaf_drop(target) is leaf_drop? do {
+                            if leaf_drop.consumes_whole {
+                                self.move_source(leaf_drop.scrutinee);
+                            } else {
+                                for
+                                    fi in leaf_drop
+                                        .consumed_fields
+                                        .start_usize()..leaf_drop.consumed_fields.end_usize()
+                                {
+                                    let fidx = unit.match_leaf_words.get(fi).unwrap();
+                                    let fpath = [fidx];
+                                    self.move_source_at(leaf_drop.scrutinee, fpath.as_slice());
+                                }
+                            }
+                            for
+                                bi in leaf_drop
+                                    .bound_locals
+                                    .start_usize()..leaf_drop.bound_locals.end_usize()
+                            {
+                                let lraw = unit.match_leaf_words.get(bi).unwrap();
+                                self.set_live(lraw.as(usize), true);
+                            }
+                        }
+                    }
                     let v = self.visit(target)!;
                     if slot.ty != .unit_type {
                         self.ir.store_slot(slot, v);
@@ -132,7 +157,6 @@ impl:control Writer {
                     let data = unit.pattern_data(local_pattern).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let local = data'bitvec[0..32].as(u32).as(usize);
                     self.ir.store_slot(self.frame.slot(local)!, input);
-                    self.set_live(local, true);
                     self.jump(base.offset(next.index()));
                 },
                 .switch_tag { implementation, domain, targets, fallback } => {

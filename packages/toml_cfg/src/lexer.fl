@@ -216,7 +216,7 @@ where
     }
 
     while p < len {
-        let base = unsafe { input.ptr() };
+        let base = unsafe { input.ptr() }
         let hit = unsafe { find_basic_str_stop(base, p, len) }
         if hit > p {
             unsafe {
@@ -227,7 +227,7 @@ where
             return error TomlErr.UnexpectedEof;
         }
         p = hit;
-        let base2 = unsafe { input.ptr() };
+        let base2 = unsafe { input.ptr() }
         let b = unsafe { base2.read_padding(p, u8) }
 
         if b == 34u8 {
@@ -291,7 +291,7 @@ where
     var p = unsafe { trim_leading_newline(input.ptr(), start_pos, len) }
 
     while p < len {
-        let base = unsafe { input.ptr() };
+        let base = unsafe { input.ptr() }
         let hit = unsafe { find_byte_from(base, p, len, 39u8) }
         if hit > p {
             unsafe {
@@ -332,7 +332,7 @@ pub fn parse_toml_prefixed_int(raw: str, radix: u64) -> !TomlErr i64 {
     if len <= 2usize {
         return error TomlErr.InvalidNumber;
     }
-    let base = unsafe { raw.ptr() };
+    let base = unsafe { raw.ptr() }
     var acc: u64 = 0u64;
     var i: usize = 2usize;
     var prev_us = true;
@@ -375,7 +375,7 @@ pub fn parse_toml_decimal_int(raw: str) -> !TomlErr i64 {
     if len == 0usize {
         return error TomlErr.InvalidNumber;
     }
-    let base = unsafe { raw.ptr() };
+    let base = unsafe { raw.ptr() }
     var i: usize = 0usize;
     var negative = false;
     let first = unsafe { base.read_ptr() }
@@ -444,6 +444,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(A.as(Allocator).alloc_state_view(alloc)) and verification.read(raw, .heap) and verification.write(.heap) and kill(.heap) and system(),
 {
     if raw == "inf" or raw == "+inf" {
         return 1.0 / 0.0;
@@ -456,7 +458,7 @@ where
     }
 
     let len = raw.len();
-    let base = unsafe { raw.ptr() };
+    let base = unsafe { raw.ptr() }
 
     -- Zero-allocation fast path when float has no `_` separators
     if unsafe { find_byte_from(base, 0usize, len, 95u8) } >= len {

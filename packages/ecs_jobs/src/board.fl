@@ -53,11 +53,12 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
         quote d: lift *D,
         outcomes
             read(targets)
-                and modify(self, A.as(Allocator).alloc_state_view(alloc), payload'cell)
-                and verification.read(.heap)
+                and modify(self, A.as(Allocator).alloc_state_view(alloc), payload'cell, payload'reach)
+                and verification.read(payload'reach, .heap)
                 and verification.write(.heap)
                 and connect(payload'cell, self)
                 and kill(self.buffer())
+                and kill(self.jobs.slots_buffer())
                 and kill(.heap)
                 and system(),
     {
@@ -107,14 +108,16 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
 
     pub fn target(*self, id: JobId) -> ?Entity
     where
-        outcomes modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        outcomes
+            modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         self.jobs.with_ref(id.key, |job| job.target.*)
     }
 
     pub fn release(*self, id: JobId, worker: Entity) -> bool
     where
-        outcomes modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        outcomes
+            modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         self
             .jobs
@@ -136,6 +139,7 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
                 and verification.read(.heap)
                 and verification.write(.heap)
                 and kill(self.buffer())
+                and kill(self.jobs.slots_buffer())
                 and kill(.heap)
                 and system(),
     {
@@ -164,6 +168,7 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
                 and verification.read(.external)
                 and verification.write(.external)
                 and kill(self.buffer())
+                and kill(self.jobs.slots_buffer())
                 and kill(.external)
                 and system(),
     {
@@ -180,10 +185,11 @@ where
     A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn payload(*self, id: JobId) -> ?T
+    pub fn payload(*self, id: JobId) -> &self.buffer() ?T
     where
-        outcomes modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        outcomes read(self, self.buffer()) and system(),
     {
-        self.jobs.with_ref(id.key, |job| job.payload.*)
+        let job? = self.jobs.get_ref(id.key) else { return null; }
+        job.payload.*
     }
 }

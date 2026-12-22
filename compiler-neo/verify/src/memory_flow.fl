@@ -9,7 +9,7 @@ use graphs.{DependencyGraph, Link, Slot}
 use luna_base.ExtraSlice;
 use luna_body_ir.{BodyExprView, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp}
 use luna_pool.{RawTermTag, TermId, TypeRef}
-use memory_effects.{Analysis, carries_view, field_index}
+use memory_effects.{Analysis, carries_view, field_index, proven_scalar}
 use passes.VerifyErr;
 use places.{Fact, Place}
 use std.prelude.*;
@@ -89,6 +89,12 @@ fn read_only_view_type(fc: *luna_fcu.Fcu, core: TermId, .depth: u32 = 0u32) -> b
         return true;
     }
     false
+}
+
+fn origin_is_read_only_param(fc: *luna_fcu.Fcu, body: *luna_body_ir.BodyIr, p: Place) -> bool {
+    return false while p.root != .param or p.depth != 0u32 or p.indirect != 0u32;
+    let tref? = alias_domain.param_type_ref(body, p.ordinal) else { return false; }
+    read_only_view_type(fc, tref.core)
 }
 
 -- Relative paths from a pointer to the active storage and to the value
@@ -199,6 +205,7 @@ impl:origins Analysis {
         .component: ?Place = null,
         .carrier: ?TermId = null,
         .borrowed: ?BorrowedSum = null,
+        .unwrapped_sum: bool = false,
     ) -> !VerifyErr void {
         return error VerifyErr.MemoryBudgetExceeded(source) while depth >= 256usize;
         let body = self.body.*;
@@ -251,7 +258,14 @@ impl:origins Analysis {
                 graph.payload_view(storage, field, source)!;
             }
             let t = body.locals_slice()[local.index()].ty.*;
-            if carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*) {
+            let preserves_sum_view =
+                unwrapped_sum
+                    and address.is_none()
+                    and not element_origins.scalar(self.fc.*.pool, t.core)
+                    and not proven_scalar(self.fc.*.pool, t.core, self.ptc.*)
+                    and graph.has_origin(.register(source))
+                    and not graph.intact(.register(source));
+            if carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*) or preserves_sum_view {
                 graph.reset(.local(local));
                 if address is path? do {
                     self.payload_origin(graph, source, path, Slot.local(local))!;
@@ -275,9 +289,11 @@ impl:origins Analysis {
         }
         for i in 0usize..node.children {
             var path = component;
+            var next_unwrapped_sum = unwrapped_sum;
             if node.op == luna_body_ir.RawPatOp.tuple {
                 let base = path.unwrap_or(Place { root: .param, ordinal: 0u32 });
                 path = base.project(i.as(u32), source)!;
+                next_unwrapped_sum = false;
             }
 
             -- Keep the same arm and field ordinals as the frozen contract.
@@ -287,10 +303,18 @@ impl:origins Analysis {
                 let arm =
                     (node.op == .optional_present or node.first.as(u32) != u32.MAX).select(1u32, 0u32);
                 path = base.payload(arm, i.as(u32), source)!;
+                next_unwrapped_sum = true;
             }
             if node.variant is tag? do {
                 let base = path.unwrap_or(Place { root: .param, ordinal: 0u32 });
                 path = base.payload(tag, i.as(u32), source)!;
+                next_unwrapped_sum = false;
+            }
+            if
+                not (node.op
+                    matches .observe or .binding or .guard or .or_op or .optional_present or .error_result)
+            {
+                next_unwrapped_sum = false;
             }
             var field = payload;
             if node.op == luna_body_ir.RawPatOp.variant_op and payload.is_none() {
@@ -306,6 +330,7 @@ impl:origins Analysis {
                     .component = path,
                     .carrier = subject,
                     .borrowed = address,
+                    .unwrapped_sum = next_unwrapped_sum,
                 )!;
         }
     }
@@ -445,6 +470,7 @@ impl:origins Analysis {
             if
                 not observe
                     and not read_only_view_type(self.fc.*, carrier)
+                    and (not origin_is_read_only_param(self.fc.*, body, p) or pointer)
                     and (p.root != .constant or pointer)
             {
                 self
@@ -459,7 +485,12 @@ impl:origins Analysis {
                 graph.invalidate(p, id, .layout_only = true);
             }
 
+            if not observe {
+                graph.clear_unescaped_addr(p);
+            }
+
             if not observe and unknown_contract {
+                graph.clear_isolated_place(p);
                 self
                     .output
                     .resources
@@ -620,6 +651,10 @@ impl:origins Analysis {
         op match {
             .mem_ptr_addr => {
                 return error VerifyErr.CfgMalformed while result != TypeRef.pure_core(TermId.ty_usize);
+                let origins = graph.origins(.register(base), id)!;
+                for i in 0usize..origins.len() {
+                    graph.clear_unescaped_addr(origins.get(i).unwrap());
+                }
             },
             .mem_ptr_read => {
                 return error VerifyErr.CfgMalformed while self.fc.*.pool.data_of(ptr.core)
@@ -682,6 +717,8 @@ impl:origins Analysis {
             let target = targets.get(i).unwrap();
             for j in 0usize..snapshot.len() {
                 let link = snapshot.get(j).unwrap();
+                graph.clear_isolated_place(link.place);
+                graph.clear_unescaped_addr(link.place);
                 self
                     .output
                     .resources

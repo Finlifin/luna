@@ -74,6 +74,12 @@ impl InlineBytes32 {
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
+        outcomes
+            modify(A.as(Allocator).alloc_state_view(allocator))
+                and verification.read(self'cell, .heap)
+                and verification.write(.heap)
+                and kill(.heap)
+                and system(),
     {
         let n = self.len.as(usize);
         return error AllocErr.InvalidLayout while n > 32usize;

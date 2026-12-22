@@ -6,9 +6,9 @@
 -}
 use affine_cleanup.CleanupPlan;
 use cfg.{Cfg, build_cfg}
-use contracts.boundary;
+use contracts.{boundary, extra_expr}
 use luna_base.{DeclId, ExtraSlice, emit_diag}
-use luna_body_ir.{BodyIr, ExprId}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx}
 use luna_fcu.{Fcu, FnVerificationSummary, PerThread}
 use luna_hir.FileHir;
 use luna_pool.TermId;
@@ -16,7 +16,7 @@ use luna_resolution.{BodyAssumptions, ImplOverlay}
 use memory_effects.{MemoryEffects, analyze}
 use oracle.{Behavior, Draft, Oracle}
 use passes.{CleanupSite, MAX_SCC_FIXPOINT_ROUNDS, VerifyErr, VerifyOutput}
-use places.Fact;
+use places.{Fact, Place}
 use purity_stack.{Certification, certify}
 use scalar_flow.{ScalarFlow, verify_scalar_flow}
 use scc.{Component, private_group}
@@ -33,6 +33,7 @@ struct LocalEvidence {
     sig: Signature,
     empty_views: EmptyViews,
     clone_trait: ?DeclId = null,
+    drop_trait: ?DeclId = null,
 }
 
 struct Certified {
@@ -51,13 +52,21 @@ fn prepare(
     let sig = Signature.read(fc, body.owner.*)!;
     let graph = build_cfg(body)!;
     purity_stack.safety(fc, body, graph.ref, sig.ref)!;
-    let scalar = verify_scalar_flow(fc.pool, body, graph.ref)!;
+    let is_verified = if fc.decls.source(body.owner.*) is src? do {
+        src.owner.modifiers.is_verified
+    } else {
+        true
+    }
+    let scalar = verify_scalar_flow(fc.pool, body, graph.ref, .require_static_assertions = is_verified)!;
     let text = verify_text_regions(fc.pool, body, graph.ref)!;
     let cleanup =
         affine_cleanup
             .check_locals(pt, body, graph.ref, overlay, private_group, .assumptions = assumptions)!;
-    let views = select_empty_views(pt, body, overlay)!;
+    var views = select_empty_views(pt, body, overlay)!;
+    select_drop_empty_views(pt, body, overlay, cleanup.sites.as_slice(), views.ref)!;
+    select_drop_empty_views(pt, body, overlay, cleanup.drop_calls.sites.as_slice(), views.ref)!;
     let clone_trait = overlay.lookup(.resource(.clone));
+    let drop_trait = overlay.lookup(.resource(.drop));
     LocalEvidence {
         cfg: graph,
         scalar: scalar,
@@ -66,6 +75,7 @@ fn prepare(
         sig: sig,
         empty_views: views,
         clone_trait: clone_trait,
+        drop_trait: drop_trait,
     }
 }
 
@@ -77,6 +87,7 @@ fn solve(
     cyclic: bool,
     .checks: ?*callbacks.CallbackChecks = null,
     .ptc: ?*luna_resolution.PtcSolver = null,
+    .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
 ) -> !VerifyErr Certified {
     let memory =
         analyze(
@@ -92,6 +103,9 @@ fn solve(
             .empty_views = proof.empty_views,
             .ptc = ptc,
             .clone_trait = proof.clone_trait.*,
+            .drop_trait = proof.drop_trait.*,
+            .copy_locals = proof.cleanup.copy_locals.as_slice(),
+            .runtime = runtime,
         )!;
     let required =
         callbacks
@@ -294,6 +308,10 @@ fn contract_kind(fc: *Fcu, id: DeclId) -> u8 {
     if fc.decls.source(id) is source? do {
         return 2u8 while source.owner.item_tag == .case_def;
         return 3u8 while source.owner.lexical_parent.is_some() and boundary(fc, id);
+    } else if fc.summary(id) is found! do {
+        if found is s? do {
+            return s.contract_boundary;
+        }
     }
     boundary(fc, id).select(1u8, 0u8)
 }
@@ -388,6 +406,7 @@ pub fn verify_fn_unit(
     overlay: *ImplOverlay,
     .hir: ?*FileHir = null,
     .assumptions: ?*BodyAssumptions = null,
+    .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
 ) -> #emit_diag !VerifyErr VerifyOutput where quote fc: *Fcu {
     return error VerifyErr.CfgMalformed while body.owner.* != decl;
     let proof = prepare(pt, body, overlay, .assumptions = assumptions)! {
@@ -395,7 +414,7 @@ pub fn verify_fn_unit(
     }
     var oracle = Oracle {}
     let ptc: ?*luna_resolution.PtcSolver = if assumptions is scope? do { scope.ptc } else { null }
-    let solved = solve(fc, body, proof.ref, oracle.ref, false, .ptc = ptc)! {
+    let solved = solve(fc, body, proof.ref, oracle.ref, false, .ptc = ptc, .runtime = runtime)! {
         e => return error diagnostic(fc, body, e, hir, .sig = proof.ref.sig)#,
     }
     publish(fc, body, proof.ref, solved.ref)! {
@@ -403,27 +422,42 @@ pub fn verify_fn_unit(
     }
 }
 
+fn body_hir(fallback: ?*FileHir, hirs: ?Slice<*FileHir>, index: usize) -> ?*FileHir {
+    if hirs is list? do {
+        if index < list.len() {
+            return list[index].*;
+        }
+    }
+    fallback
+}
+
 fn round(
-    fc: *Fcu,
+    pt: *PerThread<fc>,
+    overlay: *ImplOverlay,
     bodies: Slice<*BodyIr>,
     proofs: *Vec<LocalEvidence>,
     component: *Component,
     oracle: *Oracle,
     hir: ?*FileHir,
+    hirs: ?Slice<*FileHir>,
     assumptions: ?Slice<BodyAssumptions>,
-) -> #emit_diag !VerifyErr bool {
+) -> #emit_diag !VerifyErr bool where quote fc: *Fcu {
     var next = Vec<Draft>.new();
     for i in 0usize..component.members.len() {
         let index = component.members.get(i).unwrap();
         let body = bodies[index].*;
         let proof = proofs.get_ref(index).unwrap();
+        let member_hir = body_hir(hir, hirs, index);
+        refresh_empty_views(pt, body, overlay, oracle, proof.empty_views)! {
+            e => return error diagnostic(fc, body, e, member_hir, .sig = proof.sig)#,
+        }
         let ptc: ?*luna_resolution.PtcSolver = if assumptions is scopes? do {
             scopes[index].ptc
         } else {
             null
         }
         let result = solve(fc, body, proof, oracle, component.cyclic.*, .ptc = ptc)! {
-            e => return error diagnostic(fc, body, e, hir, .sig = proof.sig)#,
+            e => return error diagnostic(fc, body, e, member_hir, .sig = proof.sig)#,
         }
         let c = result.certification;
         let behavior = Behavior { purity: c.purity_tag(), flags: c.flags, stack: c.bounded_stack_bytes }
@@ -456,20 +490,22 @@ fn round(
 }
 
 fn stabilize(
-    fc: *Fcu,
+    pt: *PerThread<fc>,
+    overlay: *ImplOverlay,
     bodies: Slice<*BodyIr>,
     proofs: *Vec<LocalEvidence>,
     component: *Component,
     oracle: *Oracle,
     hir: ?*FileHir,
+    hirs: ?Slice<*FileHir>,
     assumptions: ?Slice<BodyAssumptions>,
-) -> #emit_diag !VerifyErr void {
+) -> #emit_diag !VerifyErr void where quote fc: *Fcu {
     for _ in 0u32..MAX_SCC_FIXPOINT_ROUNDS {
-        let changed = round(fc, bodies, proofs, component, oracle, hir, assumptions)#!;
+        let changed = round(pt, overlay, bodies, proofs, component, oracle, hir, hirs, assumptions)#!;
         return while not component.cyclic.* or not changed;
     }
     let first = component.members.get(0usize).unwrap();
-    error diagnostic(fc, bodies[first].*, VerifyErr.SccBudgetExceeded, hir)#
+    error diagnostic(fc, bodies[first].*, VerifyErr.SccBudgetExceeded, body_hir(hir, hirs, first))#
 }
 
 pub fn verify_group(
@@ -477,36 +513,43 @@ pub fn verify_group(
     bodies: Slice<*BodyIr>,
     overlay: *ImplOverlay,
     .hir: ?*FileHir = null,
+    .hirs: ?Slice<*FileHir> = null,
     .checks: ?*callbacks.CallbackChecks = null,
     .assumptions: ?Slice<BodyAssumptions> = null,
 ) -> #emit_diag !VerifyErr Vec<VerifyOutput> where quote fc: *Fcu {
     if assumptions is scopes? do {
         return error VerifyErr.CfgMalformed while scopes.len() != bodies.len();
     }
+    if hirs is files? do {
+        return error VerifyErr.CfgMalformed while files.len() != bodies.len();
+    }
     var proofs = Vec<LocalEvidence>.new();
     var recursive = Vec<bool>.new();
     for i in 0usize..bodies.len() {
         let body = bodies[i].*;
+        let member_hir = body_hir(hir, hirs, i);
         let facts = if assumptions is scopes? do { scopes[i] } else { null }
         let evidence = prepare(pt, body, overlay, .private_group = true, .assumptions = facts)! {
-            e => return error diagnostic(fc, body, e, hir)#,
+            e => return error diagnostic(fc, body, e, member_hir)#,
         }
 
         proofs.push(evidence);
         recursive.push(false);
     }
 
-    var graphs = Vec<*Cfg>.new();
-    for i in 0usize..proofs.len() {
-        graphs.push(proofs[i].cfg);
-    }
+    let groups = do {
+        var graphs = Vec<*Cfg>.new();
+        for i in 0usize..proofs.len() {
+            graphs.push(proofs[i].cfg);
+        }
 
-    let groups = private_group(fc, bodies, graphs.as_slice())! {
-        e => {
-            return error e while bodies.is_empty();
+        private_group(fc, bodies, graphs.as_slice())! {
+            e => {
+                return error e while bodies.is_empty();
 
-            return error diagnostic(fc, bodies[0usize].*, e, hir)#;
-        },
+                return error diagnostic(fc, bodies[0usize].*, e, body_hir(hir, hirs, 0usize))#;
+            },
+        }
     }
 
     var oracle = Oracle { indices: groups.indices, final_round: false }
@@ -516,7 +559,7 @@ pub fn verify_group(
 
     for i in 0usize..groups.order.len() {
         let component = groups.order.get_ref(i).unwrap();
-        stabilize(fc, bodies, proofs.ref, component, oracle.ref, hir, assumptions)#!;
+        stabilize(pt, overlay, bodies, proofs.ref, component, oracle.ref, hir, hirs, assumptions)#!;
 
         if component.cyclic.* {
             for j in 0usize..component.members.len() {
@@ -530,6 +573,10 @@ pub fn verify_group(
     for i in 0usize..bodies.len() {
         let body = bodies[i].*;
         let proof = proofs.get_ref(i).unwrap();
+        let member_hir = body_hir(hir, hirs, i);
+        refresh_empty_views(pt, body, overlay, oracle.ref, proof.empty_views)! {
+            e => return error diagnostic(fc, body, e, member_hir, .sig = proof.sig)#,
+        }
         let ptc: ?*luna_resolution.PtcSolver = if assumptions is scopes? do { scopes[i].ptc } else { null }
         let solved = solve(
             fc,
@@ -540,11 +587,11 @@ pub fn verify_group(
             .checks = checks,
             .ptc = ptc,
         )! {
-            e => return error diagnostic(fc, body, e, hir, .sig = proof.sig)#,
+            e => return error diagnostic(fc, body, e, member_hir, .sig = proof.sig)#,
         }
 
         let out = publish(fc, body, proof, solved.ref, .oracle = oracle.ref)! {
-            e => return error diagnostic(fc, body, e, hir)#,
+            e => return error diagnostic(fc, body, e, member_hir)#,
         }
 
         outputs.push(out);
@@ -555,11 +602,21 @@ pub fn verify_group(
 -- These proofs are local to a call and never cross a publication
 -- boundary. A missing, imported or unresolved selector retains the
 -- entire receiver footprint, including the usual read-only checks.
+struct DropEmptyView {
+    wi: luna_body_ir.WitnessIdx,
+    env: luna_pool.RuntimeEnvId,
+    place: places.Place,
+    member: DeclId,
+}
+
+derive Clone, Copy, Eq for DropEmptyView;
+
 struct EmptyViews {
     sites: Vec<ExprId> = Vec<ExprId>.new(),
     receivers: Vec<places.Place> = Vec<places.Place>.new(),
     members: Vec<DeclId> = Vec<DeclId>.new(),
     pure_trait_sites: Vec<ExprId> = Vec<ExprId>.new(),
+    drop_entries: Vec<DropEmptyView> = Vec<DropEmptyView>.new(),
 }
 
 impl EmptyViews {
@@ -578,6 +635,29 @@ impl EmptyViews {
                 and self.members.get(i) == member;
         }
         false
+    }
+
+    fn add_drop(
+        *self,
+        wi: luna_body_ir.WitnessIdx,
+        env: luna_pool.RuntimeEnvId,
+        place: places.Place,
+        member: DeclId,
+    ) {
+        return while self.includes_drop(wi, env, place, member);
+        self.drop_entries.push(DropEmptyView { wi: wi, env: env, place: place, member: member });
+    }
+
+    fn includes_drop(
+        *self,
+        wi: luna_body_ir.WitnessIdx,
+        env: luna_pool.RuntimeEnvId,
+        place: places.Place,
+        member: DeclId,
+    ) -> bool {
+        return false while place.depth != 0u32;
+        let want = DropEmptyView { wi: wi, env: env, place: place, member: member }
+        self.drop_entries.as_slice().contains(want.ref)
     }
 
     fn add_pure_trait_site(*self, site: ExprId) {
@@ -905,7 +985,10 @@ fn empty_override(
             _ => return error VerifyErr.CfgMalformed,
         }
         continue while conformance.member_for(fc, owner, iface, candidate)! != member;
-        let paths? = fc.decls.forwarded_views(candidate) else { return false; }
+        let paths_opt = fc.forwarded_views(candidate)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let paths? = paths_opt else { return false; }
         let selected? = signatures.selected_projections(fc, paths.as_slice())! else { return false; }
         return selected.is_empty();
     }
@@ -1054,6 +1137,340 @@ fn default_trait_site_is_read_only(
     true
 }
 
+fn is_impl_decl(fc: *Fcu, lane: u8, cand: DeclId) -> bool {
+    return fc.impl_index.unique_row(cand).is_some() while lane == 0u8;
+    let count = fc.impl_count(lane)! {
+        _ => return false,
+    }
+    for i in 0usize..count {
+        let entry = fc.impl_entry(lane, i)! {
+            _ => break,
+        }
+        return true while entry.impl_decl == cand;
+    }
+    false
+}
+
+-- Resolve the enclosing trait declaration owning a trait `spec fn` member.
+-- HIR lowers associated members before their enclosing trait (post-order),
+-- while synthetic or pre-order registration can place the trait before its
+-- members; scan forward first, then backward within the owning file or range.
+fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
+    let member_meta = fc.metadata(member)! {
+        _ => return null,
+    }
+    return null while member_meta.inherent_member;
+
+    if fc.decls.source(member) is src? do {
+        return null while src.trait_impl.is_some();
+        let parent_res? = src.owner.lexical_parent else { return null; }
+        let first = fc.decls.first_local();
+        let end = first.saturating_add(fc.decls.len().as(u32));
+
+        var raw = member.raw_u32();
+        while end > 0u32 and raw < end - 1u32 {
+            raw += 1u32;
+            let cand = DeclId.new(raw)?;
+            let cand_src? = fc.decls.source(cand) else { break; }
+            break while cand_src.file != src.file;
+            if cand_src.owner.decl_id == parent_res {
+                return cand while cand_src.owner.item_tag == .trait_def
+                    and trait_owns_member(fc, cand, member);
+                return null;
+            }
+        }
+
+        raw = member.raw_u32();
+        while raw > first {
+            raw -= 1u32;
+            let cand = DeclId.new(raw)?;
+            let cand_src? = fc.decls.source(cand) else { break; }
+            break while cand_src.file != src.file;
+            if cand_src.owner.decl_id == parent_res {
+                return cand while cand_src.owner.item_tag == .trait_def
+                    and trait_owns_member(fc, cand, member);
+                return null;
+            }
+        }
+        return null;
+    }
+
+    let (lane, start, end) = if fc.upstream(member) is img? do {
+        let base = img.decl_base.*;
+        let count = img.section(.decl_table).entry_count;
+        let clamped: u32 = if count > u32.MAX.as(u64) { u32.MAX } else { count.as(u32) };
+        (img.lane.*, base, base.saturating_add(clamped))
+    } else if fc.decls.local_index(member).is_some() {
+        let base = fc.decls.first_local();
+        (0u8, base, base.saturating_add(fc.decls.len().as(u32)))
+    } else {
+        return null;
+    }
+
+    var raw = member.raw_u32();
+    while end > 0u32 and raw < end - 1u32 {
+        raw += 1u32;
+        let cand = DeclId.new(raw)?;
+        let meta = fc.metadata(cand)! {
+            _ => continue,
+        }
+        continue while meta.associated.is_empty() or not meta.fields.is_empty();
+        if fc.decls.source(cand) is cs? do {
+            continue while cs.owner.item_tag != .trait_def;
+        }
+        continue while not trait_owns_member(fc, cand, member);
+        return cand while not is_impl_decl(fc, lane, cand);
+    }
+
+    raw = member.raw_u32();
+    while raw > start {
+        raw -= 1u32;
+        let cand = DeclId.new(raw)?;
+        let meta = fc.metadata(cand)! {
+            _ => continue,
+        }
+        continue while meta.associated.is_empty() or not meta.fields.is_empty();
+        if fc.decls.source(cand) is cs? do {
+            continue while cs.owner.item_tag != .trait_def;
+        }
+        continue while not trait_owns_member(fc, cand, member);
+        return cand while not is_impl_decl(fc, lane, cand);
+    }
+    null
+}
+
+fn pointer_subject(fc: *Fcu, ty: TermId) -> ?luna_pool.TypeRef {
+    let carrier = memory_flow.argument_carrier(fc.pool, ty)! {
+        _ => return null,
+    }
+    return null while fc.pool.tag_of(carrier) != luna_pool.RawTermTag.pointer;
+    let inner = TermId.from_raw(fc.pool.data_of(carrier))?;
+    luna_pool.TypeRef.pure_core(inner)
+}
+
+fn global_subject(fc: *Fcu, raw: u32) -> !VerifyErr ?luna_pool.TypeRef {
+    let decl = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+    let sig = fc.signature(decl)! {
+        _ => return null,
+    }
+    let ty? = sig else { return null; }
+    luna_pool.TypeRef.pure_core(ty.term())
+}
+
+fn atom_subject(fc: *Fcu, body: *BodyIr, atom: luna_pool.RuntimeAtom) -> !VerifyErr ?luna_pool.TypeRef {
+    atom.kind match {
+        .global_singleton => global_subject(fc, atom.payload_a),
+        .local_slot => {
+            let local? = LocalIdx.new(atom.payload_a) else { return null; }
+            let meta? = body.locals_slice().get(local.index()) else { return null; }
+            if atom.payload_b == 1u32 {
+                return luna_pool.TypeRef.pure_core(meta.ty.core);
+            }
+            return null while atom.payload_b != 0u32;
+            pointer_subject(fc, meta.ty.core)
+        },
+        .rigid_param => {
+            return null while atom.payload_a != body.owner.*.raw_u32();
+            let list = body.env_params_slice();
+            for i in 0usize..list.len() {
+                let ep = list[i].*;
+                continue while ep.hole_index.as(u32) != atom.payload_b;
+                return pointer_subject(fc, ep.ty);
+            }
+            null
+        },
+        .bound_var => {
+            return null while atom.inherited_slot().is_some();
+            let list = body.env_params_slice();
+            for i in 0usize..list.len() {
+                let ep = list[i].*;
+                continue while ep.hole_index.as(u32) != atom.payload_a;
+                return pointer_subject(fc, ep.ty);
+            }
+            null
+        },
+        _ => null,
+    }
+}
+
+fn delivery_subject(
+    fc: *Fcu,
+    body: *BodyIr,
+    source: luna_pool.EnvDeliverySource,
+) -> !VerifyErr ?luna_pool.TypeRef {
+    source match {
+        .from_global_static(d) => global_subject(fc, d.raw_u32()),
+        .from_local_addr(i) => {
+            let meta? = body.locals_slice().get(i.as(usize)) else { return null; }
+            luna_pool.TypeRef.pure_core(meta.ty.core)
+        },
+        .from_local_value(i) => {
+            let meta? = body.locals_slice().get(i.as(usize)) else { return null; }
+            pointer_subject(fc, meta.ty.core)
+        },
+        .from_env_param(j) => {
+            let list = body.env_params_slice();
+            for e in 0usize..list.len() {
+                continue while list[e].hole_index.* != j;
+                return pointer_subject(fc, list[e].ty.*);
+            }
+            null
+        },
+        .omitted_default_global => null,
+    }
+}
+
+fn site_receiver_subject(
+    fc: *Fcu,
+    body: *BodyIr,
+    site: calls.Call,
+    place: Place,
+) -> !VerifyErr ?luna_pool.TypeRef {
+    let slot = place.ordinal.as(usize);
+    place.root match {
+        .impl_quote => {
+            let args = if site.witness.is_some() {
+                site.instance_args(body)!
+            } else {
+                let fn_id? = site.function else { return null; }
+                let view = BodyExprView<.body = body> { id: fn_id }
+                let .call(.function { arguments, ... }) = view else { return null; }
+                arguments
+            }
+            let actual? = args.get(body.extra_slice(), slot) else { return null; }
+            let tag = fc.pool.tag_of(actual.core);
+            if tag == luna_pool.RawTermTag.runtime_global {
+                return global_subject(fc, fc.pool.data_of(actual.core));
+            }
+            if tag == luna_pool.RawTermTag.hole and fc.pool.sort(actual.core) == .runtime_val {
+                let hole = fc.pool.data_of(actual.core)'bitvec[0..16].as(usize);
+                let atom? = fc.pool.env_atom(actual.env, hole) else { return null; }
+                return atom_subject(fc, body, atom);
+            }
+            null
+        },
+        .env_param => {
+            var k = slot;
+            if not site.runtime.is_empty() {
+                let atom? = fc.pool.env_atom(site.runtime, slot) else { return null; }
+                if (atom_subject(fc, body, atom)!) is subject? do {
+                    return subject;
+                }
+                for i in 0usize..slot {
+                    let prev? = fc.pool.env_atom(site.runtime, i) else { return null; }
+                    if prev.kind == .global_singleton {
+                        k -= 1usize;
+                    }
+                }
+            }
+            if k < site.environments.len_usize() {
+                let actual = extra_expr(body, site.environments, k)!;
+                let ty? = body.ty_of(actual) else { return null; }
+                return pointer_subject(fc, ty.core);
+            }
+            if site.witness is wi? do {
+                if wi.index() < body.witnesses_slice().len() {
+                    let plan =
+                        drop_effects
+                            .witness_env(body, body.witnesses_slice()[wi.index()].*, place.ordinal)!;
+                    if plan is source? do {
+                        return delivery_subject(fc, body, source);
+                    }
+                }
+            }
+            null
+        },
+        .param => {
+            return null while slot >= site.count();
+            let actual = site.argument(body, slot)!;
+            let ty? = body.ty_of(actual) else { return null; }
+            pointer_subject(fc, ty.core)
+        },
+        _ => null,
+    }
+}
+
+fn check_empty_view_fact(
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    id: ExprId,
+    site: calls.Call,
+    fact: Fact,
+    member: DeclId,
+    iface: DeclId,
+    out: *EmptyViews,
+) -> !VerifyErr void where quote fc: *Fcu {
+    return while not (fact.action matches .read or .write or .kill) or fact.place.depth != 0u32;
+    var receiver = fact.place;
+    receiver.projection = member;
+    return while out.includes(id, receiver, member);
+    let subject? = site_receiver_subject(fc, body, site, fact.place)! else { return; }
+    if (empty_override(pt, overlay, subject, iface, member)!) {
+        out.add(id, receiver, member);
+    }
+}
+
+fn refresh_empty_views(
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    oracle: *Oracle,
+    out: *EmptyViews,
+) -> !VerifyErr void where quote fc: *Fcu {
+    return while oracle.indices.is_empty();
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let site? = calls.Call.read(body, id)! else { continue; }
+        let callee_opt = if calls.ground_impl_callee(fc, body, site) is concrete? do {
+            concrete
+        } else {
+            site.callee
+        }
+        let callee? = callee_opt else { continue; }
+        let idx? = oracle.indices.get(callee) else { continue; }
+        continue while not boundary(fc, callee) and (call_projections.declared(fc, callee)!);
+        let draft = oracle.table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
+        for j in 0usize..draft.facts.len() {
+            let fact = draft.facts.get(j).unwrap();
+            let member? = fact.place.projection else { continue; }
+            let iface? = owning_trait(fc, member) else { continue; }
+            check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, out)!;
+        }
+    }
+}
+
+fn select_private_empty_views(
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    id: ExprId,
+    site: calls.Call,
+    callee: DeclId,
+    out: *EmptyViews,
+) -> !VerifyErr bool where quote fc: *Fcu {
+    let cert = fc.certificate(callee)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let value? = cert else { return false; }
+    let s = value.summary;
+    return false while boundary(fc, callee) and s.contract_boundary != 0u8;
+    return true while value.effect_members.is_empty();
+    return error VerifyErr.CfgMalformed while value.effect_members.len() % 2usize != 0usize;
+    let physical = s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
+    for j in 0usize..value.effect_members.len() / 2usize {
+        let index = value.effect_members.get(2usize * j).unwrap().as(usize);
+        let fact = Fact.decode(physical, index * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+        let member =
+            DeclId
+                .new(value.effect_members.get(2usize * j + 1usize).unwrap())
+                .ok_or(VerifyErr.CfgMalformed)!;
+        let iface? = owning_trait(fc, member) else { continue; }
+        check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, out)!;
+    }
+    true
+}
+
 fn select_empty_views(
     pt: *PerThread<fc>,
     body: *BodyIr,
@@ -1063,7 +1480,8 @@ fn select_empty_views(
     for i in 0usize..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
         let site? = calls.Call.read(body, id)! else { continue; }
-        if calls.ground_impl_callee(fc, body, site) is concrete? do {
+        let ground = calls.ground_impl_callee(fc, body, site);
+        if ground is concrete? do {
             let draft = oracle.Draft.from_declaration(fc, concrete)!;
             let slot = site.witness.unwrap();
             let record = body.witness_of(slot).unwrap();
@@ -1077,42 +1495,129 @@ fn select_empty_views(
         } else if (default_trait_site_is_read_only(pt, body, overlay, site)!) {
             result.ref.add_pure_trait_site(id);
         }
-        let callee? = site.callee else { continue; }
-        let views? = fc.decls.effect_views(callee) else { continue; }
-        let words = fc.decls.contract_words(callee).ok_or(VerifyErr.CfgMalformed)!;
-        let args = site.instance_args(body)!;
-        for j in 0usize..views.len() / 3usize {
-            let index = views.get(3usize * j).unwrap().as(usize);
-            let fact = Fact.decode(words.as_slice(), index * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+        let callee_opt = if ground is concrete? do { concrete } else { site.callee }
+        let callee? = callee_opt else { continue; }
 
-            -- An impl argument and a positional quote can both occupy
-            -- slot zero. Consult the matching substitution for each root.
-            continue while fact.place.depth != 0u32;
-            let slot = fact.place.ordinal.as(usize);
-            let global = fact.place.root match {
-                .impl_quote => {
-                    let actual? = args.get(body.extra_slice(), slot) else { continue; }
-                    continue while fc.pool.tag_of(actual.core) != luna_pool.RawTermTag.runtime_global;
-                    fc.pool.data_of(actual.core)
-                },
-                .env_param => {
-                    let atom? = fc.pool.env_atom(site.runtime, slot) else { continue; }
-                    continue while atom.kind != .global_singleton;
-                    atom.payload_a
-                },
-                _ => continue,
+        let use_private_cert =
+            (not boundary(fc, callee) or fc.decls.metadata(callee).is_none())
+                and not (call_projections.declared(fc, callee)!)
+                and (oracle.published_scope(fc, body.owner.*, callee)!);
+
+        let handled_private = if use_private_cert {
+            select_private_empty_views(pt, body, overlay, id, site, callee, result.ref)!
+        } else {
+            false
+        }
+
+        if not handled_private {
+            let views_opt = fc.effect_views(callee)! {
+                _ => return error VerifyErr.CfgMalformed,
             }
-            let decl = DeclId.new(global).ok_or(VerifyErr.CfgMalformed)!;
-            let ty? = fc.decls.signature(decl) else { continue; }
-            let member = DeclId.new(views.get(3usize * j + 1usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
-            let iface = DeclId.new(views.get(3usize * j + 2usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
-            let subject = luna_pool.TypeRef.pure_core(ty.term());
-            if (empty_override(pt, overlay, subject, iface, member)!) {
-                var receiver = fact.place;
-                receiver.projection = member;
-                result.ref.add(id, receiver, member);
+            let views? = views_opt else { continue; }
+            return error VerifyErr.CfgMalformed while views.len() % 3usize != 0usize;
+            let words_opt = fc.contract_words(callee)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            let words = words_opt.ok_or(VerifyErr.CfgMalformed)!;
+            for j in 0usize..views.len() / 3usize {
+                let index = views.get(3usize * j).unwrap().as(usize);
+                let fact = Fact.decode(words.as_slice(), index * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+                let member =
+                    DeclId.new(views.get(3usize * j + 1usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
+                let iface =
+                    DeclId.new(views.get(3usize * j + 2usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
+                check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, result.ref)!;
             }
         }
     }
     result
+}
+
+fn drop_receiver_subject(
+    fc: *Fcu,
+    body: *BodyIr,
+    w: luna_body_ir.BodyWitnessRecord,
+    env: luna_pool.RuntimeEnvId,
+    place: Place,
+) -> !VerifyErr ?luna_pool.TypeRef {
+    place.root match {
+        .impl_quote => {
+            let args = luna_body_ir.InstanceArgs { types: w.impl_subst, runtime: env }
+            let actual? = args.get(body.extra_slice(), place.ordinal.as(usize)) else { return null; }
+            let tag = fc.pool.tag_of(actual.core);
+            if tag == luna_pool.RawTermTag.runtime_global {
+                return global_subject(fc, fc.pool.data_of(actual.core));
+            }
+            if tag == luna_pool.RawTermTag.hole and fc.pool.sort(actual.core) == .runtime_val {
+                let hole = fc.pool.data_of(actual.core)'bitvec[0..16].as(usize);
+                let atom? = fc.pool.env_atom(actual.env, hole) else { return null; }
+                return atom_subject(fc, body, atom);
+            }
+            null
+        },
+        .env_param => {
+            let plan = drop_effects.witness_env(body, w, place.ordinal)!;
+            if plan is source? do {
+                return delivery_subject(fc, body, source);
+            }
+            if not env.is_empty() {
+                if fc.pool.env_atom(env, place.ordinal.as(usize)) is atom? do {
+                    return atom_subject(fc, body, atom);
+                }
+            }
+            null
+        },
+        _ => null,
+    }
+}
+
+fn select_drop_empty_views(
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    sites: Slice<CleanupSite>,
+    out: *EmptyViews,
+) -> !VerifyErr void where quote fc: *Fcu {
+    let records = body.witnesses_slice();
+    for i in 0usize..sites.len() {
+        let site = sites[i].*;
+        let wi? = site.witness else { continue; }
+        continue while wi.index() >= records.len();
+        let w = records[wi.index()].*;
+        let decl? = drop_effects.drop_method(fc, w)! else { continue; }
+        let env_source = site.kind match {
+            .drop_local(x) or .drop_trait_object(x) or .drop_field { local: x, field_idx: _ } => {
+                continue while x.index() >= body.locals_slice().len();
+                body.locals_slice()[x.index()].ty.env.*
+            },
+            .drop_temporary(id) => {
+                let ty? = body.ty_of(id) else { continue; }
+                ty.env
+            },
+        }
+        let env = if w.subject.env.is_empty() { env_source } else { w.subject.env }
+        let views_opt = fc.effect_views(decl)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let views? = views_opt else { continue; }
+        return error VerifyErr.CfgMalformed while views.len() % 3usize != 0usize;
+        let words_opt = fc.contract_words(decl)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let words = words_opt.ok_or(VerifyErr.CfgMalformed)!;
+        for j in 0usize..views.len() / 3usize {
+            let index = views.get(3usize * j).unwrap().as(usize);
+            let fact = Fact.decode(words.as_slice(), index * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+            continue while not (fact.action matches .read or .write or .kill) or fact.place.depth != 0u32;
+            let member = DeclId.new(views.get(3usize * j + 1usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
+            let iface = DeclId.new(views.get(3usize * j + 2usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
+            var receiver = fact.place;
+            receiver.projection = member;
+            continue while out.includes_drop(wi, env, receiver, member);
+            let subject? = drop_receiver_subject(fc, body, w, env, fact.place)! else { continue; }
+            if (empty_override(pt, overlay, subject, iface, member)!) {
+                out.add_drop(wi, env, receiver, member);
+            }
+        }
+    }
 }

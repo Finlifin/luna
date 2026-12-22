@@ -128,7 +128,7 @@ pub trait ExtendedVariadicCollector {
     assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void }
 
     fn extended_variadic_init() -> Tmp<Ps> where Ps;
-    fn extended_variadic_collect(tmp: *Tmp<Ps>, properties: Ps) -> Self where Ps;
+    fn extended_variadic_collect(tmp: *Tmp<Ps>, properties: Ps) -> &properties Self where Ps;
 
     ^attrs.comptime_phase
     comptime fn comptime_extended_variadic_collect(properties: Ps) -> Self where Ps;

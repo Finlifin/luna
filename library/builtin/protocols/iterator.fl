@@ -2248,6 +2248,10 @@ where
     requires I.Item == *Inner,
     requires Inner :- Copy,
 {
+    spec fn item_view(*self) -> MemoryView {
+        union_view(I.as(StepIterator).item_view(self.iter), self.iter.*'reach)
+    }
+
     fn next(*self) -> ?Inner {
         self.iter.as(StepIterator).next() match {
             ptr? => {

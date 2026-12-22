@@ -18,6 +18,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(graph, .heap) and system(),
 {
     let root? = graph.root_region.* else { return error FlowErr.InvalidRegionId; }
     return error FlowErr.InvalidRegionId while root.index() >= graph.region_count();

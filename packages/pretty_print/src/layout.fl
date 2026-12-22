@@ -280,7 +280,7 @@ impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(items'cell, .heap)
+                and read(items, .heap)
                 and write(.heap)
                 and kill(self.nodes.buffer())
                 and kill(.heap)
@@ -299,7 +299,7 @@ impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(items'cell, .heap)
+                and read(items, .heap)
                 and write(.heap)
                 and kill(self.nodes.buffer())
                 and kill(.heap)

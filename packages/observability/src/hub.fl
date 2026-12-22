@@ -78,7 +78,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(fields'cell, target, message, .heap)
+                and verification.read(fields, fields'cell, fields'reach, target, message, .heap)
                 and verification.write(.heap)
                 and kill(self.logger.records.buffer())
                 and kill(.heap)
@@ -95,7 +95,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(fields'cell, target, name, .heap)
+                and verification.read(fields, fields'cell, fields'reach, target, name, .heap)
                 and verification.write(.heap)
                 and kill(self.tracer.spans.buffer())
                 and kill(self.tracer.active_stack.buffer())
@@ -129,7 +129,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(field'cell, .heap)
+                and verification.read(field'cell, field'reach, .heap)
                 and verification.write(.heap)
                 and kill(self.tracer.spans.buffer())
                 and kill(.heap)
@@ -144,7 +144,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(labels'cell, name, .heap)
+                and verification.read(labels, labels'cell, labels'reach, name, .heap)
                 and verification.write(.heap)
                 and kill(self.metrics.counters.buffer())
                 and kill(.heap)
@@ -159,7 +159,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(labels'cell, name, .heap)
+                and verification.read(labels, labels'cell, labels'reach, name, .heap)
                 and verification.write(.heap)
                 and kill(self.metrics.gauges.buffer())
                 and kill(.heap)
@@ -174,7 +174,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(labels'cell, name, .heap)
+                and verification.read(labels, labels'cell, labels'reach, name, .heap)
                 and verification.write(.heap)
                 and kill(self.metrics.histograms.buffer())
                 and kill(.heap)

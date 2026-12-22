@@ -40,7 +40,7 @@ struct Argument {
     c_argument: bool = false,
     static_input: bool = false,
     value: ?ExprId = null,
-    semantic: ?TermId = null,
+    semantic: ?TypeRef = null,
 }
 
 derive Clone, Copy for Argument;
@@ -99,6 +99,22 @@ fn parameter_at(items: Slice<Argument>, index: usize) -> bool {
         return true while items[i].index.* == index;
     }
     false
+}
+
+fn body_is_open_field_query(fc: *Fcu, decl: DeclId) -> bool {
+    let loaded = fc.body_or_load(decl)! {
+        _ => return false,
+    }
+    let guard? = loaded else { return false; }
+    let body = guard.view();
+    let id? = expr_stage.query_root(body) else { return false; }
+    let query = BodyExprView<.body = body> { id: id }
+    let .reflection(.binary { op: .struct_field_type, left, right }) = query else { return false; }
+    let a = BodyExprView<.body = body> { id: left }
+    let b = BodyExprView<.body = body> { id: right }
+    let .local_read(ta) = a else { return false; }
+    let .local_read(tb) = b else { return false; }
+    ta.index() == 0usize and tb.index() == 1usize
 }
 
 impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
@@ -258,6 +274,62 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(word);
         }
         return t while not changed;
+        if tag == RawTermTag.error_qualified and words.len() >= 2usize {
+            let success = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
+            var errors = Vec<TermId>.new();
+            for i in 2usize..words.len() {
+                errors.push(TermId.from_raw(words.get(i).unwrap()).unwrap());
+            }
+            return fc.pool.error_result(success, errors.as_slice());
+        }
+        fc.pool.intern(tag, 0u32, words.as_slice())
+    }
+
+    fn shift_runtime_holes(*self, t: TermId, offset: u32, depth: u32) -> !ElabErr TermId {
+        return t while offset == 0u32;
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        self.unit.*.budgets.spend(1u64)!;
+        let tag = fc.pool.tag_of(t);
+        if tag == RawTermTag.hole {
+            let data = fc.pool.data_of(t);
+            if data / 65_536u32 == 2u32 {
+                let idx = data'bitvec[0..16].as(u32) + offset;
+                return error ElabErr.BudgetExhausted while idx > u16.MAX.as(u32);
+                return fc.pool.runtime_hole(idx.as(u16));
+            }
+            return t;
+        }
+        if data_is_term(tag) {
+            let raw = fc.pool.data_of(t);
+            let sub = self.shift_runtime_holes(TermId.from_raw(raw).unwrap(), offset, depth + 1u32)!;
+            return t while sub.raw_u32() == raw;
+            return fc.pool.alloc_term(tag, sub.raw_u32());
+        }
+        let n = fc.pool.extra_slice(t).len_usize();
+        return t while n == 0usize;
+        var words = Vec<u32>.new();
+        var changed = false;
+        for i in 0usize..n {
+            let old = fc.pool.extra_word(t, i).unwrap();
+            var word = old;
+            if fc.pool.extra_is_term(t, i) {
+                word =
+                    self
+                        .shift_runtime_holes(TermId.from_raw(old).unwrap(), offset, depth + 1u32)!
+                        .raw_u32();
+                changed = changed or word != old;
+            }
+            words.push(word);
+        }
+        return t while not changed;
+        if tag == RawTermTag.error_qualified and words.len() >= 2usize {
+            let success = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
+            var errors = Vec<TermId>.new();
+            for i in 2usize..words.len() {
+                errors.push(TermId.from_raw(words.get(i).unwrap()).unwrap());
+            }
+            return fc.pool.error_result(success, errors.as_slice());
+        }
         fc.pool.intern(tag, 0u32, words.as_slice())
     }
 
@@ -294,6 +366,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         args: Slice<Argument>,
         params: Slice<HirNodeId>,
         first: usize,
+        base_env: RuntimeEnvId,
+        pos_env: *RuntimeEnvId,
     ) -> !ElabErr TermId {
         let decl = source.default_owner;
         let owner = if decl is target? do { source.owner(target) } else { null }
@@ -337,20 +411,32 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     let a = args[j].*;
                     continue while a.index != i or a.via_protocol;
 
-                    let resolved = if a.defaulted {
-                        sigs.resolve_type(fc, source, decl.ok_or(ElabErr.InvalidCall)!, a.source)
+                    let resolved_ty = if a.defaulted {
+                        let t = sigs.resolve_type(fc, source, decl.ok_or(ElabErr.InvalidCall)!, a.source)! {
+                            _ => break,
+                        }
+                        TypeRef.pure_core(t)
+                    } else if is_type {
+                        self.local_type(a.source)! {
+                            _ => break,
+                        }
                     } else {
-                        self.type_at(a.source)
+                        let t = self.type_at(a.source)! {
+                            _ => break,
+                        }
+                        TypeRef.pure_core(t)
                     }
 
-                    let t = resolved! {
-                        _ => break,
-                    }
-
-                    break while fc.pool.sort(t)
+                    break while fc.pool.sort(resolved_ty.core)
                         != (if is_type { luna_pool.Sort.ty } else { luna_pool.Sort.comptime_val });
-                    actual = t;
-                    args[j].semantic.* = t;
+                    args[j].semantic.* = resolved_ty;
+                    if resolved_ty.has_runtime_env() {
+                        let offset = (fc.pool.env_len(base_env) + fc.pool.env_len(pos_env.*)).as(u32);
+                        actual = self.shift_runtime_holes(resolved_ty.core, offset, 0u32)!;
+                        pos_env.* = fc.pool.compose_env(pos_env.*, resolved_ty.env);
+                    } else {
+                        actual = resolved_ty.core;
+                    }
                     break;
                 }
             }
@@ -421,43 +507,53 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- instantiated components in postorder. Keep nominal and normal-form
     -- heads intact. A nested callable owns its own instantiation.
     fn type_calls(*self, term: TermId, depth: u32, probe: bool) -> !ElabErr ?TermId {
-        let pool = fc.pool;
-        let tag = pool.tag_of(term);
-        return null while (tag matches .primitive or .function) or pool.sort(term) != .ty;
+        let tag = fc.pool.tag_of(term);
+        return null while (tag matches .primitive or .function) or fc.pool.sort(term) != .ty;
         return error ElabErr.BudgetExhausted while depth >= 128u32;
         self.unit.*.budgets.spend(1u64)!;
         return term while probe and tag == RawTermTag.comptime_call;
 
         if data_is_term(tag) {
-            let raw = pool.data_of(term);
+            let raw = fc.pool.data_of(term);
             let changed? = self.type_calls(TermId.from_raw(raw).unwrap(), depth + 1u32, probe)! else {
                 return null;
             }
 
             return term while probe or changed.raw_u32() == raw;
-            return pool.alloc_term(tag, changed.raw_u32());
+            return fc.pool.alloc_term(tag, changed.raw_u32());
         }
 
-        let n = pool.extra_slice(term).len_usize();
+        let n = fc.pool.extra_slice(term).len_usize();
         return null while n == 0usize;
         var words = Vec<u32>.new();
 
         for i in 0usize..n {
-            continue while not pool.extra_is_term(term, i);
-            let child = TermId.from_raw(pool.extra_word(term, i).unwrap()).unwrap();
+            continue while not fc.pool.extra_is_term(term, i);
+            let child = TermId.from_raw(fc.pool.extra_word(term, i).unwrap()).unwrap();
             let changed? = self.type_calls(child, depth + 1u32, probe)! else { continue; }
             return term while probe;
             continue while child == changed;
 
             if words.is_empty() {
                 for j in 0usize..n {
-                    words.push(pool.extra_word(term, j).unwrap());
+                    words.push(fc.pool.extra_word(term, j).unwrap());
                 }
             }
 
             words.set(i, changed.raw_u32());
         }
-        let updated = if words.is_empty() { term } else { pool.intern(tag, 0u32, words.as_slice()) }
+        let updated = if words.is_empty() {
+            term
+        } else if tag == RawTermTag.error_qualified and words.len() >= 2usize {
+            let success = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
+            var errors = Vec<TermId>.new();
+            for i in 2usize..words.len() {
+                errors.push(TermId.from_raw(words.get(i).unwrap()).unwrap());
+            }
+            fc.pool.error_result(success, errors.as_slice())
+        } else {
+            fc.pool.intern(tag, 0u32, words.as_slice())
+        }
         return self.invoke_type(updated)! while tag == RawTermTag.comptime_call;
         return null while term == updated;
         updated
@@ -508,8 +604,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn reduce_type_call(*self, value: TypeRef) -> !ElabErr TypeRef {
-        let reduced? = self.type_calls(value.core, 0u32, false)! else { return value; }
-        self.component(value, reduced)
+        let normalized =
+            sigs
+                .normalize_instance_type<
+                    fc>(self.input.*, self.unit.*, value, 0u32, .owner = self.source_owner())!;
+        let reduced? = self.type_calls(normalized.core, 0u32, false)! else { return normalized; }
+        let out = self.component(normalized, reduced);
+        sigs.normalize_instance_type<fc>(self.input.*, self.unit.*, out, 0u32, .owner = self.source_owner())
     }
 
     -- A field projection substitutes the actual arguments into a declared
@@ -521,16 +622,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let tag = fc.pool.tag_of(subject);
         return false while not (tag matches .nominal or .record)
             or fc.pool.tag_of(args[1usize].*) != .val_symbol;
-        let guard? = fc.decls.body(decl) else { return false; }
-        let body = guard.view();
-        let id? = expr_stage.query_root(body) else { return false; }
-        let query = BodyExprView<.body = body> { id: id }
-        let .reflection(.binary { op: .struct_field_type, left, right }) = query else { return false; }
-        let a = BodyExprView<.body = body> { id: left }
-        let b = BodyExprView<.body = body> { id: right }
-        let .local_read(ta) = a else { return false; }
-        let .local_read(tb) = b else { return false; }
-        ta.index() == 0usize and tb.index() == 1usize
+        body_is_open_field_query(fc, decl)
     }
 
     -- Ordinary comptime functions need not be injective. First let the
@@ -547,7 +639,39 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let count = pool.extra_word(t, 3usize).unwrap().as(usize);
         return error ElabErr.InvalidCall while pool.extra_slice(t).len_usize() != 4usize + n + count;
 
-        let file? = self.input.*.for_decl(d) else { return t; }
+        let file? = self.input.*.for_decl(d) else {
+            return t while n != 0usize or not sigs.is_pure_comptime_decl(fc, d);
+            var terms = Vec<TermId>.new();
+            for i in 0usize..count {
+                let actual =
+                    TermId.from_raw(pool.extra_word(t, 4usize + i).unwrap()).ok_or(ElabErr.InvalidCall)!;
+                terms.push(actual);
+            }
+            return t while not luna_pool.all_closed(pool, terms.as_slice())
+                and not self.open_field_query(d, terms.as_slice());
+            let owned? = sigs.load_owned_body(fc, d) else { return t; }
+            return t while owned.flags.has_inline_control;
+            var budget = luna_comptime.VmBudget.default_budget();
+            budget.max_steps = self.unit.*.budgets.steps.*;
+            let pt = self.pt.*;
+            let source = self.input.*;
+            let owner = self.source_owner();
+            var messages = Vec<luna_base.CompilerDiag>.new();
+            let result = infra_eval
+                .eval_frozen(
+                    pt,
+                    owned.ref,
+                    terms.as_slice(),
+                    budget.ref,
+                    .input = source,
+                    .caller = owner,
+                )# {
+                luna_base.emit_diag(diag) => host.capture(messages.ref, diag),
+            }
+            let value = result!;
+            return error ElabErr.InvalidType while fc.pool.sort(value) != .ty;
+            return value;
+        }
         let target = file.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
         return t while not target.modifiers.is_comptime
             or not target.modifiers.is_pure
@@ -610,6 +734,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 method_inputs.push(actual);
                 invocation.substitutions.push(actual);
             }
+        }
+
+        -- Generic or impl-scoped type functions bake their `where`/`impl`
+        -- substitutions into the elaborated body without passing them in
+        -- `invocation.args`. Disable shared `ComptimeMemo` caching whenever
+        -- `n > 0` (or substitutions differ from positional args) so distinct
+        -- instantiations such as `Tuple<A, B>.ElementType(0)` vs
+        -- `Tuple<C, D>.ElementType(0)` cannot alias one another in the cache.
+        if n > 0usize or invocation.substitutions.len() != invocation.args.len() {
+            source.memo = null;
         }
         requirements
             .check(
@@ -1044,11 +1178,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return error ElabErr.InvalidCall while domain.has_runtime_env();
                 let body = self.unit.*.body.body;
                 let view = BodyExprView<.body = body> { id: expr }
-                let term = if a.semantic is bound? do {
+                let bound_ty = if a.semantic is bound? do {
                     bound
                 } else {
                     view match {
-                        .constant(.comptime_value(t)) or .constant(.type_value(t)) => t.core,
+                        .constant(.comptime_value(t)) or .constant(.type_value(t)) => t,
                         .residual(_) if not self.unit.*.normalized_instance.* => {
                             -- No physical key exists yet. The caller is replayed
                             -- under its own instance before call discovery.
@@ -1058,14 +1192,29 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         _ => return error ElabErr.ComptimeFailed,
                     }
                 }
-                return error ElabErr.InvalidCall while fc.pool.sort(term) == .runtime_val;
-                actuals.push(ty(term));
+                return error ElabErr.InvalidCall while fc.pool.sort(bound_ty.core) == .runtime_val;
+                actuals.push(bound_ty);
                 break;
             }
         }
         return while actuals.is_empty();
+        let saved_sig = fc.signature(decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        let sig_core = if saved_sig is value? do { sigs.function_core(fc, value.term()) } else { null }
         for i in 0usize..params.len() {
-            continue while not has(source.hir.node(params[i].*).unwrap().flags, 256u16);
+            let flags = source.hir.node(params[i].*).unwrap().flags;
+            var need = has(flags, 256u16);
+            if not need and not has(flags, 2u16) {
+                if sig_core is core? do {
+                    if fc.pool.extra_word(core, i + 2usize) is raw? do {
+                        if TermId.from_raw(raw) is formal_ty? do {
+                            need = sigs.needs_carrier_actual(fc.pool, flags, formal_ty);
+                        }
+                    }
+                }
+            }
+            continue while not need;
             for j in 0usize..args.len() {
                 let a = args[j].*;
                 continue while a.index != i;
@@ -1188,11 +1337,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let target_decl = static_target(self.unit.*.body.body, callee, invoke.witness.is_some())!;
 
         if target_decl is declared? do {
-            if fc.decls.source(declared) is source? do {
+            if sigs.is_spec_decl(fc, declared) {
                 let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
                 if
-                    source.owner.modifiers.is_spec
-                        and not self.checking_contract.*
+                    not self.checking_contract.*
                         and not owner.modifiers.is_spec
                         and self.phase() == .runtime_phase
                 {
@@ -1345,7 +1493,21 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
         }
-        sig = self.positional_signature(sig, clauses.input, args.as_slice(), params, metas.len())!;
+        var pos_env = RuntimeEnvId.empty;
+        sig =
+            self
+                .positional_signature(
+                    sig,
+                    clauses.input,
+                    args.as_slice(),
+                    params,
+                    metas.len(),
+                    env,
+                    pos_env.ref,
+                )!;
+        if not pos_env.is_empty() {
+            env = fc.pool.compose_env(env, pos_env);
+        }
         if invoke.receiver is receiver? do {
             if not clauses.infer_runtime {
                 let formal = self.signature_term(sig, 2usize)!;
@@ -1354,7 +1516,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         if clauses.infer_runtime {
-            env = self.infer_runtime_arguments(n, sig, self.value_type(callee).env, clauses.ref, args.ref)!;
+            env =
+                self
+                    .infer_runtime_arguments(
+                        n,
+                        sig,
+                        self.value_type(callee).env,
+                        clauses.ref,
+                        args.ref,
+                        .extra_env = pos_env,
+                    )!;
         }
         let result = self.signature_term(sig, 0usize)!;
 
@@ -1613,27 +1784,30 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if target_decl is d? do {
             -- Default expressions use the declaration's names but not
             -- its substitutions. A constraint needs both.
-            let file = clauses.input.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
-            self.check_static_guards(file, d, selected.callee)!;
+            if clauses.input.for_decl(d) is file? do {
+                self.check_static_guards(file, d, selected.callee)!;
+            }
         }
 
         let call =
             self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out, clauses.env)!;
         if self.phase() == .runtime_phase and target_decl.is_some() {
             let decl = target_decl.unwrap();
-
-            if clauses.input.owner(decl) is owner? do {
-                if owner.modifiers.is_comptime {
-                    return self
-                        .fold_call(
-                            n,
-                            call,
-                            mark,
-                            .open_receiver = selected.open_receiver,
-                            .failure = luna_base.diag_codes.E2502,
-                            .at = self.input.*.span(candidate),
-                        );
-                }
+            let is_comptime = if clauses.input.owner(decl) is owner? do {
+                owner.modifiers.is_comptime
+            } else {
+                sigs.is_comptime_decl(fc, decl)
+            }
+            if is_comptime {
+                return self
+                    .fold_call(
+                        n,
+                        call,
+                        mark,
+                        .open_receiver = selected.open_receiver,
+                        .failure = luna_base.diag_codes.E2502,
+                        .at = self.input.*.span(candidate),
+                    );
             }
         }
         if (self.checking_contract.* or self.spec_depth.* != 0u32) and out.core == TermId.ty_memory_effect {
@@ -1977,6 +2151,34 @@ impl:closed_guards Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase:
         let h = file.hir;
         var goals = Vec<HirNodeId>.new();
         var binder = sigs.Binder.open(fc, file, decl)!;
+        var impl_frame: ?luna_body_ir.ImplFrame = null;
+        if binder.ref.parent() is outer_id? do {
+            if file.owner(outer_id) is outer? do {
+                if outer.item_tag matches .impl_def or .impl_trait_def {
+                    var frame = luna_body_ir.ImplFrame {
+                        ordinary: 0u32,
+                        quotes: 0u32,
+                        nested: binder.ref.has_method_frame(),
+                    }
+                    for pi in 0usize..h.node(outer.node).unwrap().children.len_usize() {
+                        let pn = h.node(h.child(outer.node, pi).unwrap()).unwrap();
+                        continue while not (pn.element matches .clause(.clause_parameter));
+                        if has(pn.flags, 1u16) {
+                            frame.quotes += 1u32;
+                        } else {
+                            frame.ordinary += 1u32;
+                        }
+                    }
+                    impl_frame = frame;
+                }
+            }
+        }
+        var checked = unit_elab.UnitElab.new(decl);
+        checked.normalized_instance = true;
+        checked.ref.subst.extend_from_slice(actual.as_slice());
+        checked.ref.body.body.impl_frame.* = impl_frame;
+        binder.evidence = checked.ref;
+        binder.alias_args = sigs.unit_alias_args(checked.ref);
         for i in 0usize..h.node(item.node).unwrap().children.len_usize() {
             let clause = h.child(item.node, i).unwrap();
             let node = h.node(clause).unwrap();
@@ -1994,7 +2196,6 @@ impl:closed_guards Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase:
                         let arg = h.child(id, 1usize).unwrap();
                         let .expr(a) = h.element(arg).unwrap() else { continue; }
                         continue while h.expr_tag(a) != .resolved_clause_param;
-                        binder.alias_args = actual.as_slice();
                         let t = binder.ref.resolve(arg)!;
                         let verdict = if axis < 16u32 {
                             luna_resolution.type_qualifier(fc.pool.tag_of(t), axis)
@@ -2015,9 +2216,6 @@ impl:closed_guards Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase:
             }
         }
         return while goals.is_empty();
-        var checked = unit_elab.UnitElab.new(decl);
-        checked.normalized_instance = true;
-        checked.ref.subst.extend_from_slice(actual.as_slice());
         sigs.bind_parameters<fc>(file, checked.ref)!;
         var state = Expressions<fc, exprs.RuntimeOwner> {
             pt: self.pt.*,
@@ -2055,6 +2253,68 @@ test closed_guards_see_the_selected_type_and_value_arguments {
     let _ = expr_tests.program(valid, code.ref).unwrap();
     let rejected = expr_tests.program(invalid, code.ref);
     std.panic.assert(rejected matches error ElabErr.TypeMismatch);
+
+    -- Generic method inside a generic `impl` must resolve method-local clause params against the
+    -- suffix after `impl_frame.prefix()` and enclosing impl params against the prefix.
+    let prefix =
+        "struct Types where T {} "
+        "pub const Product: pure comptime fn<...Es: Types<Type>> -> Type = .Tuple'builtin; "
+        "struct Scope where M, S, A {} "
+        "impl Scope<M, S, A> where M, S, A { "
+        "    fn accept(*self, h: H, t: T) -> u32 where H, T, "
+        "        requires Type.predicates.is_tuple(H), "
+        "        requires Type.predicates.is_tuple(T), "
+        "        requires Type.predicates.is_int(M), { 1u32 } "
+        "} ";
+    let method_ok =
+        std
+            .fmt
+            .format(
+                "{} fn run(s: *Scope<usize, bool, u8>) -> u32 {{ s.accept((1u32, true), (2u8, 3u16)) }}",
+                prefix,
+            );
+    let method_bad_local =
+        std
+            .fmt
+            .format(
+                "{} fn run(s: *Scope<usize, bool, u8>) -> u32 {{ s.accept(1u32, (2u8, 3u16)) }}",
+                prefix,
+            );
+    let method_bad_impl =
+        std
+            .fmt
+            .format(
+                "{} fn run(s: *Scope<bool, bool, u8>) -> u32 {{ s.accept((1u32, true), (2u8, 3u16)) }}",
+                prefix,
+            );
+    let _ = expr_tests
+        .program(method_ok.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("method_ok failed {} {}", code, err'tag_name),
+    }
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    method_bad_local.as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                    .load_bindings = true,
+                )
+                matches error ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    method_bad_impl.as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                    .load_bindings = true,
+                )
+                matches error ElabErr.TypeMismatch,
+        );
 }
 
 test unconstrained_extended_variadic_argument_infers_structural_record {
@@ -2126,4 +2386,224 @@ test type_call_reduces_on_receiver_with_runtime_env {
             expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test generic_inherent_type_call_does_not_poison_shared_comptime_memo {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "struct Pair where A: Type, B: Type { a: A, b: B, } "
+        "impl Pair<A, B> where A: Type, B: Type { "
+        "    pub pure comptime fn Pick(idx: usize) -> Type { if idx == 0usize { A } else { B } } "
+        "    pub fn put(*self, comptime idx: usize, v: Pair<A, B>.Pick(idx)) -> bool { let _ = v; true } "
+        "} "
+        "fn run(p1: *Pair<f32, u64>, p2: *Pair<bool, u8>) -> bool { "
+        "    p1.put(0usize, 1.0f32) and p2.put(0usize, true) and p2.put(1usize, 7u8) "
+        "} "
+        "fn bad(p1: *Pair<f32, u64>, p2: *Pair<bool, u8>) -> bool { "
+        "    p1.put(0usize, 1.0f32) and p2.put(0usize, 2.0f32) "
+        "}";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var memo = luna_comptime.ComptimeMemo.new();
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.memo = memo.ref;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        luna_base.emit_diag(d) => std.panic.panic("memo impl diag {}", d.code.number),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let run_id = infra_tests.find(fc.ref, input, "run");
+    let ok = freeze.elaborate_and_publish_body(pt.ref, input, run_id)# {
+        luna_base.emit_diag(d) => std.panic.panic("memo run diag {} {}", d.code.number, d.message.as_str()),
+    }
+    ok.unwrap();
+    let bad_id = infra_tests.find(fc.ref, input, "bad");
+    let rejected = freeze.elaborate_and_publish_body(pt.ref, input, bad_id)# {
+        luna_base.emit_diag(_) => {},
+    }
+    std.panic.assert(rejected matches error ElabErr.TypeMismatch);
+}
+
+test positional_comptime_type_resorts_error_row_and_preserves_runtime_env {
+    var code = 0u16;
+
+    -- C3: substituting positional `comptime D: Type` into `![AllocErr, D] T` must
+    -- re-sort the error row so `infer_argument` unifies cleanly when `want == null`.
+    let resort =
+        "enum AllocErr { Oom } "
+        "fn forward(comptime D: Type, r: ![AllocErr, D] T) -> !D T where T: Type { "
+        "    r! { AllocErr.Oom => while true {}, } "
+        "} "
+        "enum ResolveErr { Missing } "
+        "fn produce() -> ![AllocErr, ResolveErr] ?u32 { 7u32 } "
+        "fn run() -> !ResolveErr u32 { "
+        "    let v? = forward(ResolveErr, produce())! else { return 0u32; } "
+        "    v "
+        "}";
+    let b_resort = expr_tests.program(resort, code.ref)! {
+        err => std.panic.panic("error row resort failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(b_resort.ref, RawOp.error_propagate));
+
+    -- C4: positional `comptime T: Type` with dependent runtime env works for both
+    -- local slots and quote parameters, while rejecting mismatched runtime env.
+    let env_defs =
+        "struct Map {} "
+        "struct Tree where quote m: *Map { x: u32 } "
+        "fn raw_ptr(comptime T: Type, addr: usize) -> *T; "
+        "fn take_ptr(p: *Tree<m>) -> u32 where quote m: *Map { 1u32 } ";
+    let ok_local =
+        std
+            .fmt
+            .format(
+                "{}fn run(addr: usize) -> u32 {{ let m = Map {{}}; let p = raw_ptr(Tree<m.ref>, addr); take_ptr<m.ref>(p) }}",
+                env_defs,
+            );
+    let b_local = expr_tests.program(ok_local.as_str(), code.ref)! {
+        err => std.panic.panic("local runtime env raw_ptr failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(b_local.ref, RawOp.type_value));
+
+    let ok_quote =
+        std
+            .fmt
+            .format(
+                "{}fn run(addr: usize) -> u32 where quote m: *Map {{ let p = raw_ptr(Tree<m>, addr); take_ptr<m>(p) }}",
+                env_defs,
+            );
+    let b_quote = expr_tests.program(ok_quote.as_str(), code.ref)! {
+        err => std.panic.panic("quote runtime env raw_ptr failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(b_quote.ref, RawOp.type_value));
+
+    let bad_env =
+        std
+            .fmt
+            .format(
+                "{}fn run(addr: usize) -> u32 {{ "
+                "let m1 = Map {{}}; let m2 = Map {{}}; "
+                "let p = raw_ptr(Tree<m1.ref>, addr); take_ptr<m2.ref>(p) }}",
+                env_defs,
+            );
+    std.panic.assert(expr_tests.program(bad_env.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test defaulted_comptime_arguments_resolve_earlier_comptime_params_on_specialization {
+    let src =
+        "impl *T where T: Type { "
+        "    pub unsafe fn cast_ptr(self, comptime Dst: Type, comptime .align: usize = Type.align_of(Dst)) -> *Dst { "
+        "        let _a = align; "
+        "        self.cast_ptr(Dst, .align = align) "
+        "    } "
+        "} "
+        "struct FixedBuf where T, N: usize { raw: *T, } "
+        "impl FixedBuf<T, N> where T, N: usize { "
+        "    pub unsafe fn as_ptr(*self) -> *T { "
+        "        self.cast_ptr(T) "
+        "    } "
+        "} "
+        "fn add_step(comptime base: usize, comptime .next: usize = base + 1usize) -> usize { next } "
+        "fn use_default(p: *FixedBuf<u64, 4usize>) -> usize { "
+        "    let _q = unsafe { p.as_ptr() }; "
+        "    add_step(41usize) "
+        "} ";
+
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    let range = ingest.ingest_file(fc.ref, file.ref);
+    let input = UnitInput.new(file.ref, range).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+    }
+
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let collected = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        luna_base.emit_diag(d) => std.panic.panic("default comptime impl diag {}", d.code.number),
+    }
+    collected.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+
+    var as_ptr_id: ?DeclId = null;
+    for i in 0usize..input.range.len_usize() {
+        let id = input.decl(i).unwrap();
+        let owner = input.owner(id).unwrap();
+        if owner.item_tag == .fn_def and fc.ref.strings.get(owner.name) == "as_ptr" {
+            as_ptr_id = id;
+            break;
+        }
+    }
+    let target_as_ptr = as_ptr_id.unwrap();
+    let use_id = infra_tests.find(fc.ref, input, "use_default");
+    let add_id = infra_tests.find(fc.ref, input, "add_step");
+
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let to_publish = [target_as_ptr, add_id, use_id];
+    for i in 0usize..to_publish.len() {
+        let id = to_publish[i].*;
+        let published = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+            luna_base.emit_diag(
+                d,
+            ) => std.panic.panic("default comptime body diag {} {}", d.code.number, d.message.as_str()),
+        }
+        published.unwrap();
+    }
+
+    let summary =
+        luna_fcu.FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
+    std.panic.assert(fc.ref.decls.set_summary(target_as_ptr, sealed));
+
+    -- Specialize `FixedBuf<u64, 4usize>.as_ptr`: `self.cast_ptr(T)` must bind
+    -- `Dst = u64` when evaluating `.align = Type.align_of(Dst)` -> `8usize`.
+    let four = fc.ref.pool.alloc_term(RawTermTag.val_int, 4u32);
+    let actuals = [TypeRef.pure_core(TermId.ty_u64), TypeRef.pure_core(four)];
+    let specialized = freeze
+        .elaborate_verified_instance(pt.ref, input, target_as_ptr, actuals.as_slice())# {
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("as_ptr spec diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let spec_body = specialized.unwrap();
+    std.panic.assert(not spec_body.flags.has_residual_comptime);
+    var saw_align_8 = false;
+    for i in 0usize..spec_body.expr_count() {
+        let eid = ExprId.new(i.as(u32)).unwrap();
+        let view = BodyExprView<.body = spec_body.ref> { id: eid }
+        if view is .constant(.comptime_value(val)) do {
+            if
+                fc.ref.pool.tag_of(val.core) == RawTermTag.val_int and fc.ref.pool.data_of(val.core) == 8u32
+            {
+                saw_align_8 = true;
+            }
+        }
+    }
+    std.panic.assert(saw_align_8);
+
+    -- Direct caller `add_step(41usize)` must also fold `.next = base + 1usize` -> `42usize`.
+    let use_guard = fc.ref.decls.body(use_id).unwrap();
+    let use_body = use_guard.view();
+    std.panic.assert(not use_body.flags.*.has_residual_comptime);
+    var saw_42 = false;
+    for i in 0usize..use_body.expr_count() {
+        let eid = ExprId.new(i.as(u32)).unwrap();
+        let view = BodyExprView<.body = use_body> { id: eid }
+        if view is .constant(.comptime_value(val)) do {
+            if
+                fc.ref.pool.tag_of(val.core) == RawTermTag.val_int
+                    and fc.ref.pool.data_of(val.core) == 42u32
+            {
+                saw_42 = true;
+            }
+        }
+    }
+    std.panic.assert(saw_42);
 }

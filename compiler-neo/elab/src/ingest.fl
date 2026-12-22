@@ -77,17 +77,111 @@ derive Copy, Clone for Entry;
 -- Neither is eligible for a language protocol.
 pub struct LanguageItems {
     symbols: HashMap<SymId, ?DeclId>,
+    symbol_keys: Vec<SymId>,
     protocols: Vec<Entry>,
     standalone: bool,
     runtime: HashMap<SymId, ?DeclId>,
+    runtime_keys: Vec<SymId>,
     records: HashMap<SymId, ?DeclId>,
+    record_keys: Vec<SymId>,
 }
 
-fn record(table: *HashMap<SymId, ?DeclId>, key: SymId, decl: DeclId) {
+fn record(table: *HashMap<SymId, ?DeclId>, keys: *Vec<SymId>, key: SymId, decl: DeclId) {
     if table.contains_key(key) {
         let _ = table.insert(key, null);
     } else {
+        keys.push(key);
         let _ = table.insert(key, decl);
+    }
+}
+
+fn record_ambiguous(table: *HashMap<SymId, ?DeclId>, keys: *Vec<SymId>, key: SymId) {
+    if not table.contains_key(key) {
+        keys.push(key);
+    }
+    let _ = table.insert(key, null);
+}
+
+const RECORD_SYMBOL: u32 = 1u32;
+const RECORD_RUNTIME: u32 = 2u32;
+const RECORD_STRUCT: u32 = 3u32;
+const RECORD_PROTOCOL: u32 = 4u32;
+const RECORD_COMPTIME_TRAIT: u32 = 5u32;
+
+fn protocol_code(key: Protocol) -> ?Tuple<u32, u32> {
+    key match {
+        .option_case => (RECORD_PROTOCOL, 1u32),
+        .pattern(.list_view) => (RECORD_PROTOCOL, 2u32),
+        .pattern(.list_view_endless) => (RECORD_PROTOCOL, 3u32),
+        .pattern(.range_view) => (RECORD_PROTOCOL, 4u32),
+        .pattern(.concat_view) => (RECORD_PROTOCOL, 5u32),
+        .pattern(.map_view) => (RECORD_PROTOCOL, 6u32),
+        .pattern(.struct_view) => (RECORD_PROTOCOL, 7u32),
+        .pattern(.variant_view) => (RECORD_PROTOCOL, 8u32),
+        .stable(.list_view) => (RECORD_PROTOCOL, 9u32),
+        .stable(.list_view_endless) => (RECORD_PROTOCOL, 10u32),
+        .stable(.range_view) => (RECORD_PROTOCOL, 11u32),
+        .stable(.concat_view) => (RECORD_PROTOCOL, 12u32),
+        .stable(.map_view) => (RECORD_PROTOCOL, 13u32),
+        .stable(.struct_view) => (RECORD_PROTOCOL, 14u32),
+        .stable(.variant_view) => (RECORD_PROTOCOL, 15u32),
+        .capability(.handle_error) => (RECORD_PROTOCOL, 16u32),
+        .capability(.handle_effect) => (RECORD_PROTOCOL, 17u32),
+        .capability(.handle_capturing_effect) => (RECORD_PROTOCOL, 18u32),
+        .capability(.await_cap) => (RECORD_PROTOCOL, 19u32),
+        .capability(.async_runtime) => (RECORD_PROTOCOL, 20u32),
+        .capability(.implicit_passing) => (RECORD_PROTOCOL, 21u32),
+        .capability(.variadic_collector) => (RECORD_PROTOCOL, 22u32),
+        .capability(.literal_into) => (RECORD_PROTOCOL, 23u32),
+        .resource(.copy) => (RECORD_PROTOCOL, 24u32),
+        .resource(.clone) => (RECORD_PROTOCOL, 25u32),
+        .resource(.once) => (RECORD_PROTOCOL, 26u32),
+        .resource(.linear) => (RECORD_PROTOCOL, 27u32),
+        .resource(.drop) => (RECORD_PROTOCOL, 28u32),
+        .resource(.send) => (RECORD_PROTOCOL, 29u32),
+        .resource(.sync) => (RECORD_PROTOCOL, 30u32),
+        .comptime_trait(runtime_decl) => (RECORD_COMPTIME_TRAIT, runtime_decl.raw_u32()),
+    }
+}
+
+fn protocol_from_code(kind: u32, aux: u32, decl_base: u32) -> ?Protocol {
+    if kind == RECORD_COMPTIME_TRAIT {
+        let raw = aux.checked_add(decl_base)?;
+        return .comptime_trait(DeclId.new(raw)?);
+    }
+    return null while kind != RECORD_PROTOCOL;
+    aux match {
+        1u32 => .option_case,
+        2u32 => .pattern(.list_view),
+        3u32 => .pattern(.list_view_endless),
+        4u32 => .pattern(.range_view),
+        5u32 => .pattern(.concat_view),
+        6u32 => .pattern(.map_view),
+        7u32 => .pattern(.struct_view),
+        8u32 => .pattern(.variant_view),
+        9u32 => .stable(.list_view),
+        10u32 => .stable(.list_view_endless),
+        11u32 => .stable(.range_view),
+        12u32 => .stable(.concat_view),
+        13u32 => .stable(.map_view),
+        14u32 => .stable(.struct_view),
+        15u32 => .stable(.variant_view),
+        16u32 => .capability(.handle_error),
+        17u32 => .capability(.handle_effect),
+        18u32 => .capability(.handle_capturing_effect),
+        19u32 => .capability(.await_cap),
+        20u32 => .capability(.async_runtime),
+        21u32 => .capability(.implicit_passing),
+        22u32 => .capability(.variadic_collector),
+        23u32 => .capability(.literal_into),
+        24u32 => .resource(.copy),
+        25u32 => .resource(.clone),
+        26u32 => .resource(.once),
+        27u32 => .resource(.linear),
+        28u32 => .resource(.drop),
+        29u32 => .resource(.send),
+        30u32 => .resource(.sync),
+        _ => null,
     }
 }
 
@@ -95,11 +189,100 @@ impl LanguageItems {
     pub fn new() -> Self {
         Self {
             runtime: HashMap<SymId, ?DeclId>.new(),
+            runtime_keys: Vec<SymId>.new(),
             records: HashMap<SymId, ?DeclId>.new(),
+            record_keys: Vec<SymId>.new(),
             symbols: HashMap<SymId, ?DeclId>.new(),
+            symbol_keys: Vec<SymId>.new(),
             protocols: Vec<Entry>.new(),
             standalone: true,
         }
+    }
+
+    pub fn is_standalone(*self) -> bool = self.standalone.*;
+
+    pub fn export_records(*self) -> Vec<Tuple<u32, SymId, DeclId, u32>> {
+        var out = Vec<Tuple<u32, SymId, DeclId, u32>>.new();
+        let placeholder = DeclId.new(0u32).unwrap();
+        for i in 0usize..self.symbol_keys.len() {
+            let key = self.symbol_keys.get(i).unwrap();
+            let val = self.symbols.get(key).unwrap_or(null);
+            if val is decl? do {
+                out.push((RECORD_SYMBOL, key, decl, 0u32));
+            } else {
+                out.push((RECORD_SYMBOL, key, placeholder, 1u32));
+            }
+        }
+        for i in 0usize..self.runtime_keys.len() {
+            let key = self.runtime_keys.get(i).unwrap();
+            let val = self.runtime.get(key).unwrap_or(null);
+            if val is decl? do {
+                out.push((RECORD_RUNTIME, key, decl, 0u32));
+            } else {
+                out.push((RECORD_RUNTIME, key, placeholder, 1u32));
+            }
+        }
+        for i in 0usize..self.record_keys.len() {
+            let key = self.record_keys.get(i).unwrap();
+            let val = self.records.get(key).unwrap_or(null);
+            if val is decl? do {
+                out.push((RECORD_STRUCT, key, decl, 0u32));
+            } else {
+                out.push((RECORD_STRUCT, key, placeholder, 1u32));
+            }
+        }
+        for i in 0usize..self.protocols.len() {
+            let row = self.protocols.get(i).unwrap();
+            if protocol_code(row.key) is encoded? do {
+                let (kind, aux) = encoded;
+                out.push((kind, SymId.empty, row.decl, aux));
+            }
+        }
+        out
+    }
+
+    pub fn from_records(
+        standalone: bool,
+        records: Slice<Tuple<u32, SymId, DeclId, u32>>,
+        .decl_base: u32 = 0u32,
+    ) -> Self {
+        var result = Self.new();
+        result.standalone = standalone;
+        for i in 0usize..records.len() {
+            let (kind, key, decl, aux) = records[i].*;
+            if kind == RECORD_SYMBOL {
+                if aux != 0u32 {
+                    record_ambiguous(result.ref.symbols, result.ref.symbol_keys, key);
+                } else if decl.raw_u32().checked_add(decl_base) is raw? do {
+                    if DeclId.new(raw) is rebased? do {
+                        record(result.ref.symbols, result.ref.symbol_keys, key, rebased);
+                    }
+                }
+            } else if kind == RECORD_RUNTIME {
+                if aux != 0u32 {
+                    record_ambiguous(result.ref.runtime, result.ref.runtime_keys, key);
+                } else if decl.raw_u32().checked_add(decl_base) is raw? do {
+                    if DeclId.new(raw) is rebased? do {
+                        record(result.ref.runtime, result.ref.runtime_keys, key, rebased);
+                    }
+                }
+            } else if kind == RECORD_STRUCT {
+                if aux != 0u32 {
+                    record_ambiguous(result.ref.records, result.ref.record_keys, key);
+                } else if decl.raw_u32().checked_add(decl_base) is raw? do {
+                    if DeclId.new(raw) is rebased? do {
+                        record(result.ref.records, result.ref.record_keys, key, rebased);
+                    }
+                }
+            } else if protocol_from_code(kind, aux, decl_base) is proto? do {
+                if decl.raw_u32().checked_add(decl_base) is raw? do {
+                    if DeclId.new(raw) is rebased? do {
+                        result.protocols.push(Entry { key: proto, decl: rebased });
+                    }
+                }
+            }
+        }
+        result
     }
 
     pub fn collect(fc: *Fcu, input: UnitInput) -> Self {
@@ -109,6 +292,7 @@ impl LanguageItems {
 
         var order = Vec<SymId>.new();
         var pairs = HashMap<SymId, ?DeclId>.new();
+        var pair_keys = Vec<SymId>.new();
         let count = if input.files is files? do { files.len() } else { 1usize }
 
         for i in 0usize..count {
@@ -122,7 +306,12 @@ impl LanguageItems {
                 let owner = owners[j].*;
 
                 if symbol_of(file, owner) is symbol? do {
-                    record(result.ref.symbols, symbol, DeclId.new(range.start + j.as(u32)).unwrap());
+                    record(
+                        result.ref.symbols,
+                        result.ref.symbol_keys,
+                        symbol,
+                        DeclId.new(range.start + j.as(u32)).unwrap(),
+                    );
                 }
 
                 continue while owner.lexical_parent.is_some();
@@ -130,11 +319,11 @@ impl LanguageItems {
                 let id = DeclId.new(range.start + j.as(u32)).unwrap();
 
                 if primary and owner.item_tag == .struct_def {
-                    record(result.ref.records, owner.name, id);
+                    record(result.ref.records, result.ref.record_keys, owner.name, id);
                 }
                 continue while owner.item_tag != .trait_def;
                 if primary or (trusted(input, file.pkg.*) and fc.strings.get(owner.name) == "AsCell") {
-                    record(result.ref.runtime, owner.name, id);
+                    record(result.ref.runtime, result.ref.runtime_keys, owner.name, id);
                     order.push(owner.name);
                 }
 
@@ -142,7 +331,7 @@ impl LanguageItems {
                 let text? = fc.strings.get(owner.name) else { continue; }
                 let ordinary? = text.strip_prefix("Comptime") else { continue; }
                 let symbol? = fc.strings.lookup(ordinary) else { continue; }
-                record(pairs.ref, symbol, id);
+                record(pairs.ref, pair_keys.ref, symbol, id);
             }
         }
 
@@ -281,4 +470,35 @@ test protocol_catalog_uses_the_rooted_pair_and_ignores_nested_names {
     let overlay = protocol_overlay<fc.ref>(input);
     std.panic.assert_eq(overlay.lookup(.comptime_trait(key)), input.decl(1usize));
     std.panic.assert_eq(overlay.lookup(.resource(.copy)), input.decl(2usize));
+}
+
+test language_items_round_trip_export_and_rebasing {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pub const Tuple: pure comptime fn<T: Type> -> Type = .Tuple'builtin; "
+                "pub struct Range {} "
+                "pub trait Eq {} "
+                "pub pure comptime trait ComptimeEq {} "
+                "pub trait Copy {}",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    let items = LanguageItems.collect(fc.ref, input);
+    std.panic.assert(not items.is_standalone());
+
+    let exported = items.export_records();
+    let restored =
+        LanguageItems.from_records(items.is_standalone(), exported.as_slice(), .decl_base = 10u32);
+    std.panic.assert(not restored.is_standalone());
+
+    input.language_items = restored.ref;
+    std.panic.assert_eq(builtin_binding(fc.ref, input, "Tuple"), DeclId.new(10u32));
+    std.panic.assert_eq(builtin_record(fc.ref, input, "Range"), DeclId.new(11u32));
+    std.panic.assert_eq(builtin_trait(fc.ref, input, "Eq"), DeclId.new(12u32));
+    let overlay = protocol_overlay<fc.ref>(input);
+    std.panic.assert_eq(overlay.lookup(.comptime_trait(DeclId.new(12u32).unwrap())), DeclId.new(13u32));
+    std.panic.assert_eq(overlay.lookup(.resource(.copy)), DeclId.new(14u32));
 }

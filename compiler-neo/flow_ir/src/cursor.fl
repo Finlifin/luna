@@ -73,7 +73,7 @@ where
 {
     pub from_epoch: u64,
     pub to_epoch: u64,
-    pub pairs: Vec<Tuple<FlowNodeId, FlowNodeId>, .A = A, .allocator = allocator>,
+    pub pairs: Vec<Tuple<FlowNodeId, ?FlowNodeId>, .A = A, .allocator = allocator>,
 }
 
 impl CursorForwardMap<.A = A, .allocator = alloc>
@@ -88,7 +88,7 @@ where
         Self {
             from_epoch: from_epoch,
             to_epoch: to_epoch,
-            pairs: Vec<Tuple<FlowNodeId, FlowNodeId>, .A = A, .allocator = alloc>.new(),
+            pairs: Vec<Tuple<FlowNodeId, ?FlowNodeId>, .A = A, .allocator = alloc>.new(),
         }
     }
 
@@ -101,7 +101,8 @@ where
                 and kill(self.pairs_view(), .heap)
                 and system(),
     {
-        self.pairs.try_push((old_id, new_id))
+        let mapped: ?FlowNodeId = new_id;
+        self.pairs.try_push((old_id, mapped))
     }
 
     pub fn try_record_deleted(*self, old_id: FlowNodeId) -> !AllocErr void
@@ -113,7 +114,7 @@ where
                 and kill(self.pairs_view(), .heap)
                 and system(),
     {
-        self.pairs.try_push((old_id, FlowNodeId.invalid))
+        self.pairs.try_push((old_id, null))
     }
 
     -- 将旧 epoch 游标精确转发至新 epoch；若目标节点被删除则返回 CursorErr.StaleCursor
@@ -131,7 +132,7 @@ where
         for i in 0usize..self.pairs.len() {
             let (old_id, mapped) = self.pairs[i].*;
             continue while old_id.raw_u32() != cur.node.raw_u32();
-            let dst? = mapped.to_opt() else { return error CursorErr.StaleCursor; }
+            let dst? = mapped else { return error CursorErr.StaleCursor; }
             return FlowCursor<
                 .graph = graph,
                 .A = GA,

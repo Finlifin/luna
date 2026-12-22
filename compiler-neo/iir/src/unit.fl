@@ -26,7 +26,6 @@ use std.sync.{Send, Sync}
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum IirInstId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -56,9 +55,6 @@ impl Hash for IirInstId {
 
 impl Debug for IirInstId {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        if self.* == Self.invalid {
-            return output.write_str("IirInstId.invalid");
-        }
         output.write_str("IirInstId(")!;
         let bits = self.*.raw_u32();
         bits.as(Debug).write_debug(output)!;
@@ -71,14 +67,6 @@ unsafe impl Send for IirInstId {}
 unsafe impl Sync for IirInstId {}
 
 impl IirInstId {
-    pub const INVALID: Self = Self.invalid;
-
-    ^attrs.compilation.inline_always
-    pub pure fn is_valid(self) -> bool = self != Self.invalid;
-
-    ^attrs.compilation.inline_always
-    pub pure fn is_invalid(self) -> bool = self == Self.invalid;
-
     ^attrs.compilation.inline_always
     pub pure fn new(raw: u32) -> ?Self {
         return null while raw == 0xFFFF_FFFFu32;
@@ -429,6 +417,15 @@ impl Clone for PointerParamAttrs {
 
 impl Copy for PointerParamAttrs {}
 
+impl Debug for PointerParamAttrs {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("PointerParamAttrs(")!;
+        let bits = self.*'bitvec.as(u8);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
 ^attrs.packed.bit
 pub struct BehaviorAttributes {
     pub terminates: bool,
@@ -446,6 +443,15 @@ impl Clone for BehaviorAttributes {
 }
 
 impl Copy for BehaviorAttributes {}
+
+impl Debug for BehaviorAttributes {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("BehaviorAttributes(")!;
+        let bits = self.*'bitvec.as(u8);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
 
 impl BehaviorAttributes {
     pub const CONSERVATIVE: Self = Self {
@@ -522,6 +528,31 @@ pub struct IirParam {
 
 derive Clone, Copy, Debug for IirParam;
 
+pub struct MatchLeafDrop {
+    pub leaf_body: IirInstId,
+    pub scrutinee: IirInstId,
+    pub consumes_whole: bool,
+    pub consumed_fields: ExtraSlice,
+    pub bound_locals: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for MatchLeafDrop;
+
+pub struct SwitchTagViewCall {
+    pub switch_inst: ?IirInstId = null,
+    pub decision_idx: u32,
+    pub method: DeclId,
+    pub iface: DeclId,
+    pub is_default: bool = false,
+    pub subject: TypeRef,
+    pub type_args: ExtraSlice,
+    pub carried_insts: ExtraSlice = ExtraSlice.EMPTY,
+    pub tag_term: TermId,
+    pub callee: ?PhysicalCodegenKey = null,
+}
+
+derive Clone, Copy, Eq, Debug for SwitchTagViewCall;
+
 pub struct IirHotRow {
     pub op: RawIirOp,
     pub data: u64,
@@ -581,6 +612,11 @@ where
     pub instance_drops: Vec<InstanceDrop, .A = A, .allocator = allocator>,
     pub drop_types: Vec<TypeRef, .A = A, .allocator = allocator>,
     pub c_barriers: Vec<IirInstId, .A = A, .allocator = allocator>,
+    pub match_leaf_drops: Vec<MatchLeafDrop, .A = A, .allocator = allocator>,
+    pub match_leaf_words: Vec<u32, .A = A, .allocator = allocator>,
+    pub local_is_copy: Vec<bool, .A = A, .allocator = allocator>,
+    pub switch_tag_calls: Vec<SwitchTagViewCall, .A = A, .allocator = allocator>,
+    pub switch_tag_env_insts: Vec<IirInstId, .A = A, .allocator = allocator>,
 }
 
 impl IirUnit<.A = A, .allocator = alloc>
@@ -591,6 +627,26 @@ where
 {
     pub spec fn hot_view(*self) -> MemoryView {
         self.hot.buffer()
+    }
+
+    pub fn find_match_leaf_drop(*self, leaf_body: IirInstId) -> ?MatchLeafDrop {
+        for i in 0usize..self.match_leaf_drops.len() {
+            let item = self.match_leaf_drops.get(i).unwrap();
+            return item while item.leaf_body == leaf_body;
+        }
+        null
+    }
+
+    pub fn find_switch_tag_call(*self, switch_inst: IirInstId, decision_idx: u32) -> ?SwitchTagViewCall {
+        for i in 0usize..self.switch_tag_calls.len() {
+            let item = self.switch_tag_calls.get(i).unwrap();
+            return item while item.switch_inst == switch_inst and item.decision_idx == decision_idx;
+        }
+        null
+    }
+
+    pub fn is_local_copy(*self, local: usize) -> bool {
+        self.local_is_copy.get(local).unwrap_or(false)
     }
 
     -- No drop frame or thunk in functions without live unwind edges.
@@ -622,6 +678,14 @@ where
 
     ^attrs.compilation.inline_always
     pub fn pattern_word(*self, i: usize) -> ?u32 = self.patterns.extra.get(i);
+
+    fn set_pattern_word(*self, i: usize, word: u32) {
+        let _ = self.patterns.extra.set(i, word);
+    }
+
+    fn set_pattern_data(*self, id: PatId, data: u64) {
+        std.panic.assert(self.patterns.hot.col_set(.data, id.index(), data));
+    }
 
     ^attrs.compilation.inline_always
     pub fn op_of(*self, id: IirInstId) -> ?RawIirOp = self.hot.col_get(.op, id.index());
@@ -666,6 +730,11 @@ where
             instance_drops: Vec<InstanceDrop, .A = A, .allocator = alloc>.new(),
             drop_types: Vec<TypeRef, .A = A, .allocator = alloc>.new(),
             c_barriers: Vec<IirInstId, .A = A, .allocator = alloc>.new(),
+            match_leaf_drops: Vec<MatchLeafDrop, .A = A, .allocator = alloc>.new(),
+            match_leaf_words: Vec<u32, .A = A, .allocator = alloc>.new(),
+            local_is_copy: Vec<bool, .A = A, .allocator = alloc>.new(),
+            switch_tag_calls: Vec<SwitchTagViewCall, .A = A, .allocator = alloc>.new(),
+            switch_tag_env_insts: Vec<IirInstId, .A = A, .allocator = alloc>.new(),
         }
     }
 

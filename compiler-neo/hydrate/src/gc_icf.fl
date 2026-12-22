@@ -21,7 +21,7 @@ pub struct GcSecNode {
     pub sec_id: GlobalSecId,
     pub cgu_id: InputCguId,
     pub is_eh_frame: bool,
-    pub eh_owner_sec: GlobalSecId = GlobalSecId.invalid,
+    pub eh_owner_sec: ?GlobalSecId = null,
     pub edge_start: u32,
     pub edge_count: u32,
 }
@@ -77,14 +77,11 @@ pub fn run_gc_sections(
     for i in 0usize..n {
         let node = nodes[i].*;
         if node.is_eh_frame {
-            node.eh_owner_sec match {
-                .invalid => {},
-                .at(owner_raw) => {
-                    let owner_idx = owner_raw.as(usize);
-                    if owner_idx < n and alive.get(owner_idx).unwrap() {
-                        alive.set(i, true);
-                    }
-                },
+            if node.eh_owner_sec is owner? do {
+                let owner_idx = owner.index();
+                if owner_idx < n and alive.get(owner_idx).unwrap() {
+                    alive.set(i, true);
+                }
             }
         }
     }

@@ -426,6 +426,7 @@ fn try_run_copy_prop_round(
 where
     A :- Allocator,
     quote alloc: lift *A,
+    requires separated(report, func.state_view()),
     outcomes
         modify(func, dom, report, A.as(Allocator).alloc_state_view(alloc), .heap)
             and kill(

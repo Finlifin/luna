@@ -242,6 +242,7 @@ fn try_emit_mov_lea_inst(
     func: *MachFunc<.A = FA, .allocator = fa>,
     op: X86MachOp,
     ops: Slice<MachOperand>,
+    preserve_flags: bool,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
@@ -297,7 +298,7 @@ where
         .mov_ri32 => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let imm = ops[1usize].*.payload;
-            if imm == 0u32 {
+            if imm == 0u32 and not preserve_flags {
                 code.try_xor_rr32(dst, dst)!;
             } else {
                 code.try_mov_ri32(dst, imm)!;
@@ -1361,6 +1362,7 @@ fn try_emit_mach_inst(
     has_frame: bool,
     emit_vzeroupper: bool,
     use_vex: bool,
+    preserve_flags: bool,
     pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
@@ -1377,7 +1379,7 @@ where
     return while op == .nop or op == .osdc_drop_anchor;
     let ops = func.inst_operands(inst_id);
 
-    return while try_emit_mov_lea_inst(func, op, ops, code)!;
+    return while try_emit_mov_lea_inst(func, op, ops, preserve_flags, code)!;
     return while try_emit_alu_bit_inst(func, op, ops, code)!;
     return while try_emit_simd_inst(func, op, ops, use_vex, code)!;
 

@@ -193,6 +193,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let n_reg = graph.region_count();
     var nodes = SoaVec<NestNodeRow, .A = A, .allocator = alloc>.new();
@@ -305,6 +311,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     deliver_alloc<alloc>(try_build_nesting_tree(graph))
 }

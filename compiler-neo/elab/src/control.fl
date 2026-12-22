@@ -476,7 +476,24 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
         }
-        self.fold_call(self.node(id), value, mark)
+        let folded = self.fold_call(self.node(id), value, mark)!;
+        if
+            self.unit.*.body.body.op_of(folded) == RawOp.residual_comptime
+                and self.value_type(folded) == ty(TermId.ty_type)
+                and self.kind(id) == .call
+        {
+            if self.type_at(id).ok() is term? do {
+                if
+                    fc.pool.tag_of(term) == RawTermTag.comptime_call
+                        and fc.pool.extra_word(term, 1usize) == TermId.ty_type.raw_u32()
+                {
+                    self.unit.*.body.rollback(mark);
+                    return self
+                        .emit(self.node(id), RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type));
+                }
+            }
+        }
+        folded
     }
 
     fn bind(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
@@ -540,10 +557,45 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             return self.emit(n, RawOp.let_op, pack2(idx.raw_u32(), value.raw_u32()), void_ty);
         }
-        self.bind_pattern(n, pattern, value, otherwise)
+        self.bind_pattern(n, pattern, value, otherwise, .mutable = tag == .var_stmt)
     }
 
-    fn branch(*self, n: HirNode, condition: ExprId, yes: ExprId, no: ?ExprId) -> !ElabErr ExprId {
+    fn is_null_branch(*self, id: HirNodeId) -> bool {
+        var cur = id;
+        for _ in 0usize..32usize {
+            let tag = self.kind(cur);
+            return true while tag == .null_val;
+            return false while tag != .block_expr;
+            let node = self.node(cur);
+            return false while node.children.len != 1u32 or node.flags != 0u16;
+            let next? = self.input.hir.*.child(cur, 0usize) else { return false; }
+            cur = next;
+        }
+        false
+    }
+
+    fn optional_of(*self, t: TypeRef) -> TypeRef {
+        if fc.pool.tag_of(t.core) == RawTermTag.optional {
+            t
+        } else {
+            TypeRef.with_env(fc.pool.alloc_term(RawTermTag.optional, t.core.raw_u32()), t.env)
+        }
+    }
+
+    fn branch(*self, n: HirNode, condition: ExprId, raw_yes: ExprId, raw_no: ?ExprId) -> !ElabErr ExprId {
+        var yes = raw_yes;
+        var no = raw_no;
+        if no is e? do {
+            let x = self.value_operand(self.value_type(yes)).ok_or(ElabErr.InvalidType)!;
+            let y = self.value_operand(self.value_type(e)).ok_or(ElabErr.InvalidType)!;
+            if x != y and x.core != TermId.ty_noreturn and y.core != TermId.ty_noreturn {
+                if fc.pool.tag_of(x.core) == RawTermTag.optional and self.operand_type(x) == y {
+                    no = self.coerce(n, e, x)!;
+                } else if fc.pool.tag_of(y.core) == RawTermTag.optional and self.operand_type(y) == x {
+                    yes = self.coerce(n, yes, y)!;
+                }
+            }
+        }
         let result = if no is e? do { self.joined(yes, e)! } else { ty(TermId.ty_void) }
         let items = [BodyOperand.expr(yes), BodyOperand.word(encoded(no))];
         self
@@ -560,11 +612,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     -- again. Runtime state and unknown subjects retain both arms.
     fn selected_condition(*self, condition: ExprId) -> ?bool {
         return null while self.unit.*.subst.is_empty() or self.phase() != .comptime_phase;
-        let needs_expansion = do {
-            let checked = fc.decls.body(self.source_owner())?;
-            checked.view().flags.*.has_inline_control
-        }
-        return null while not needs_expansion;
+        let owner = self.source_owner();
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
         let .reflection(.query { op, selector, operand }) = view else { return null; }
@@ -573,6 +621,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let .constant(.type_value(t)) = argument else { return null; }
         let tag = fc.pool.tag_of(t.core);
         return null while (tag matches .bound or .bound_large or .rigid_type or .associated_type);
+        let needs_expansion = sigs.body_has_inline_control(fc, owner)?;
+        return null while not needs_expansion;
         luna_resolution.type_kind(fc, t.core, selector.as(u32))
     }
 
@@ -595,20 +645,184 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
         }
-        self.site.* = condition_id;
 
-        let yes = infra_contracts.check_branch(self, condition, true, success, expected)!;
-        var no: ?ExprId = null;
-        if two {
-            var other = want;
-            let a = self.value_type(yes);
-
-            if other.is_none() and a.core != TermId.ty_noreturn {
-                other = a;
+        if two and want.is_none() {
+            let else_id = self.child(n, 2usize)!;
+            let yes_null = self.is_null_branch(success);
+            let no_null = self.is_null_branch(else_id);
+            if yes_null and not no_null {
+                self.site.* = condition_id;
+                let no_raw = infra_contracts.check_branch(self, condition, false, else_id, null)!;
+                let b = self.value_operand(self.value_type(no_raw)).ok_or(ElabErr.InvalidType)!;
+                if b.core != TermId.ty_noreturn {
+                    let opt_ty = self.optional_of(b);
+                    let no_val = self.coerce(self.node(else_id), no_raw, opt_ty)!;
+                    self.site.* = condition_id;
+                    let yes_val = infra_contracts.check_branch(self, condition, true, success, opt_ty)!;
+                    return self.branch(n, condition, yes_val, no_val);
+                }
+                self.site.* = condition_id;
+                let yes_val = infra_contracts.check_branch(self, condition, true, success, null)!;
+                return self.branch(n, condition, yes_val, no_raw);
+            } else if not yes_null and no_null {
+                self.site.* = condition_id;
+                let yes_raw = infra_contracts.check_branch(self, condition, true, success, null)!;
+                let a = self.value_operand(self.value_type(yes_raw)).ok_or(ElabErr.InvalidType)!;
+                if a.core != TermId.ty_noreturn {
+                    let opt_ty = self.optional_of(a);
+                    let yes_val = self.coerce(self.node(success), yes_raw, opt_ty)!;
+                    self.site.* = condition_id;
+                    let no_val = infra_contracts.check_branch(self, condition, false, else_id, opt_ty)!;
+                    return self.branch(n, condition, yes_val, no_val);
+                }
+                self.site.* = condition_id;
+                let no_val = infra_contracts.check_branch(self, condition, false, else_id, null)!;
+                return self.branch(n, condition, yes_raw, no_val);
             }
+        }
+        self.site.* = condition_id;
+        if not two or want.is_some() {
+            let yes = infra_contracts.check_branch(self, condition, true, success, expected)!;
+            var no: ?ExprId = null;
+            if two {
+                self.site.* = condition_id;
+                no = infra_contracts.check_branch(self, condition, false, self.child(n, 2usize)!, want)!;
+            }
+            return self.branch(n, condition, yes, no);
+        }
 
+        let else_id = self.child(n, 2usize)!;
+        let u = self.unit.*;
+        let before_yes_inf = u.inf.checkpoint();
+        let before_yes_ptc = u.ptc.checkpoint();
+        let before_yes_ov = u.overlay.checkpoint();
+        let before_yes_body = u.body.checkpoint();
+        let before_yes_staged = u.staged.checkpoint();
+        let before_yes_sched = u.scheduler.checkpoint();
+        let before_yes_slots = u.slots.len();
+        let before_yes_uninit = u.uninitialized.len();
+        let before_yes_issues = self.issues.len();
+        let before_yes_unreachable = self.unreachable.len();
+
+        var yes = infra_contracts.check_branch(self, condition, true, success, null)! {
+            err => {
+                u.scheduler.rollback(before_yes_sched);
+                return error err;
+            },
+        }
+        let a = self.value_type(yes);
+        let a_op = self.value_operand(a).unwrap_or(a);
+        var no: ?ExprId = null;
+
+        if a_op.core == TermId.ty_integer or a_op.core == TermId.ty_float {
             self.site.* = condition_id;
-            no = infra_contracts.check_branch(self, condition, false, self.child(n, 2usize)!, other)!;
+            let probe_no = infra_contracts.check_branch(self, condition, false, else_id, null)! {
+                err => {
+                    u.scheduler.rollback(before_yes_sched);
+                    return error err;
+                },
+            }
+            let b = self.value_type(probe_no);
+            let b_op = self.value_operand(b).unwrap_or(b);
+            if b_op.core != TermId.ty_noreturn and b_op != a_op {
+                u.scheduler.rollback(before_yes_sched);
+                u.staged.rollback(before_yes_staged);
+                u.slots.truncate(before_yes_slots);
+                u.uninitialized.truncate(before_yes_uninit);
+                u.inf.rollback(before_yes_inf);
+                u.ptc.rollback(before_yes_ptc);
+                u.overlay.rollback(before_yes_ov);
+                u.body.rollback(before_yes_body);
+                self.issues.truncate(before_yes_issues);
+                self.unreachable.truncate(before_yes_unreachable);
+                self.site.* = condition_id;
+                yes = infra_contracts.check_branch(self, condition, true, success, b)!;
+                self.site.* = condition_id;
+                no = infra_contracts.check_branch(self, condition, false, else_id, b)!;
+            } else {
+                u.scheduler.commit(before_yes_sched);
+                no = probe_no;
+            }
+        } else {
+            u.scheduler.commit(before_yes_sched);
+            if a_op.core != TermId.ty_noreturn and fc.pool.tag_of(a_op.core) != RawTermTag.optional {
+                let e_inf = u.inf.checkpoint();
+                let e_ptc = u.ptc.checkpoint();
+                let e_ov = u.overlay.checkpoint();
+                let e_body = u.body.checkpoint();
+                let e_staged = u.staged.checkpoint();
+                let e_sched = u.scheduler.checkpoint();
+                let e_slots = u.slots.len();
+                let e_uninit = u.uninitialized.len();
+                let e_issues = self.issues.len();
+                let e_unreachable = self.unreachable.len();
+                self.site.* = condition_id;
+                let attempt = infra_contracts.check_branch(self, condition, false, else_id, a);
+                if attempt is checked! do {
+                    u.scheduler.commit(e_sched);
+                    no = checked;
+                } else if attempt matches error ElabErr.TypeMismatch {
+                    u.scheduler.rollback(e_sched);
+                    u.staged.rollback(e_staged);
+                    u.slots.truncate(e_slots);
+                    u.uninitialized.truncate(e_uninit);
+                    u.inf.rollback(e_inf);
+                    u.ptc.rollback(e_ptc);
+                    u.overlay.rollback(e_ov);
+                    u.body.rollback(e_body);
+                    self.issues.truncate(e_issues);
+                    self.unreachable.truncate(e_unreachable);
+                    self.site.* = condition_id;
+                    let r_sched = u.scheduler.checkpoint();
+                    let retry = infra_contracts.check_branch(self, condition, false, else_id, null);
+                    if retry is widened! do {
+                        let b_op =
+                            self
+                                .value_operand(self.value_type(widened))
+                                .unwrap_or(self.value_type(widened));
+                        if
+                            fc.pool.tag_of(b_op.core) == RawTermTag.optional
+                                and self.operand_type(b_op) == a_op
+                        {
+                            u.scheduler.commit(r_sched);
+                            no = widened;
+                        } else {
+                            u.scheduler.rollback(r_sched);
+                            u.staged.rollback(e_staged);
+                            u.slots.truncate(e_slots);
+                            u.uninitialized.truncate(e_uninit);
+                            u.inf.rollback(e_inf);
+                            u.ptc.rollback(e_ptc);
+                            u.overlay.rollback(e_ov);
+                            u.body.rollback(e_body);
+                            self.issues.truncate(e_issues);
+                            self.unreachable.truncate(e_unreachable);
+                            self.site.* = condition_id;
+                            no = infra_contracts.check_branch(self, condition, false, else_id, a)!;
+                        }
+                    } else {
+                        u.scheduler.rollback(r_sched);
+                        u.staged.rollback(e_staged);
+                        u.slots.truncate(e_slots);
+                        u.uninitialized.truncate(e_uninit);
+                        u.inf.rollback(e_inf);
+                        u.ptc.rollback(e_ptc);
+                        u.overlay.rollback(e_ov);
+                        u.body.rollback(e_body);
+                        self.issues.truncate(e_issues);
+                        self.unreachable.truncate(e_unreachable);
+                        self.site.* = condition_id;
+                        no = infra_contracts.check_branch(self, condition, false, else_id, a)!;
+                    }
+                } else {
+                    u.scheduler.rollback(e_sched);
+                    no = attempt!;
+                }
+            } else {
+                let other: ?TypeRef = if a.core != TermId.ty_noreturn { a } else { null }
+                self.site.* = condition_id;
+                no = infra_contracts.check_branch(self, condition, false, else_id, other)!;
+            }
         }
         self.branch(n, condition, yes, no)
     }
@@ -661,12 +875,24 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         -- The interval checker admits only value comparisons over Integer.
         -- It proves this equation for one arm, never for its siblings.
+        -- Project the refined core through `expected`'s runtime environment
+        -- so a `quote`-carrying associated type family checks pure arms
+        -- without env mismatches while preserving exact runtime holes on
+        -- arms that reference `quote` parameters.
+        let expected = want.unwrap();
+        let arm_want = self.component(expected, inferred);
         let ptc = self.unit.*.ptc;
         let mark = ptc.checkpoint();
-        ptc.assume(.ty_eq(want.unwrap().core, inferred));
-        let result = self.check(item, want);
+        ptc.assume(.ty_eq(expected.core, inferred));
+        let checked = self.check(item, arm_want);
         ptc.rollback(mark);
-        result
+        let value = checked!;
+        return value while self.value_type(value) == expected;
+        let actual = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
+        return value while actual.core == TermId.ty_noreturn;
+        self.unit.*.body.block(Slice<ExprId>.empty(), value, expected, .span = self.node(item).span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
     }
 
     -- Propagation transfers absence at the function's optional result type.
@@ -1016,4 +1242,46 @@ test pattern_loops_dispatch_once_and_break_on_failure {
     std.panic.assert(wrong matches error _);
     let ordinary = expr_tests.program("fn run(n:?u32) { while n { break; } }", code.ref);
     std.panic.assert(ordinary matches error ElabErr.TypeMismatch);
+}
+
+test if_else_bidirectional_null_inference_lifts_payload_and_optional {
+    var code = 0u16;
+    let cases =
+        [
+            "fn run(c: bool) -> ?u32 { let k = if c { null } else { 7u32 }; k }",
+            "fn run(c: bool, opt: ?u32) -> ?u32 { let k = if c { null } else { opt }; k }",
+            "fn run(c: bool) -> ?u32 { let k = if c { 7u32 } else { null }; k }",
+            "fn run(c: bool, opt: ?u32) -> ?u32 { let k = if c { opt } else { null }; k }",
+        ];
+    for i in 0usize..cases.len() {
+        let body = expr_tests.program(cases[i].*, code.ref)! {
+            err => std.panic.panic("if null LUB case {} failed {} {}", i, code, err'tag_name),
+        }
+        std.panic.assert(expr_tests.contains(body.ref, RawOp.if_op));
+        std.panic.assert(expr_tests.contains(body.ref, RawOp.optional_absent));
+    }
+
+    -- Negative: both branches bare `null` without expected type remains rejected.
+    let both_null = "fn run(c: bool) { let _k = if c { null } else { null }; }";
+    std.panic.assert(expr_tests.program(both_null, code.ref) matches error _);
+}
+
+test if_else_joins_untyped_numeric_and_optional_widening {
+    var code = 0u16;
+    let cases =
+        [
+            "fn clamp(raw: f64) -> f64 { let x = if raw > 64.0 { 64.0 } else { raw }; x }",
+            "fn fallback(c: bool, raw: u32) -> u32 { let x = if c { 0 } else { raw }; x }",
+            "fn opt_join(c: bool, a: u32, b: ?u32) -> ?u32 { let x = if c { a } else { b }; x }",
+        ];
+    for i in 0usize..cases.len() {
+        let body = expr_tests.program(cases[i].*, code.ref)! {
+            err => std.panic.panic("if join case {} failed {} {}", i, code, err'tag_name),
+        }
+        std.panic.assert(expr_tests.contains(body.ref, RawOp.if_op));
+    }
+
+    -- Negative: incompatible non-optional branches still reject.
+    let bad = "fn run(c: bool) { let _x = if c { 1u32 } else { true }; }";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
 }

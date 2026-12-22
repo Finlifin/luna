@@ -924,6 +924,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(pre_nodes, graph.hot_view()),
+    requires separated(pre_nodes, graph.cold_view()),
+    requires separated(pre_nodes, graph.extra_view()),
+    requires separated(pre_nodes, graph.env_view()),
     outcomes
         modify(graph, pre_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
@@ -966,6 +970,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(pre_nodes, graph.hot_view()),
+    requires separated(pre_nodes, graph.cold_view()),
+    requires separated(pre_nodes, graph.extra_view()),
+    requires separated(pre_nodes, graph.env_view()),
     outcomes
         modify(graph, pre_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)

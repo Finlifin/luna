@@ -7,6 +7,7 @@ use graph.{HirElement, HirNodeId}
 use ir.{HirExprId, HirExprTag, HirPatTag}
 use lower.{Builder, Frame, Local, Storage}
 use luna_base.{CompilerDiag, DiagSpan, ModuleId, SymId, diag_codes}
+use luna_lex.{TokenId, TokenKind}
 use luna_resolve.BindingTarget;
 use luna_syntax.{AstId, AstTag}
 use source_map.{FileId, SourceMap}
@@ -44,7 +45,16 @@ where
             let name? = ast.symbol(child) else { continue; }
             let token = ast.first_token(child).unwrap();
             let decl? = self.resolved.*.tree.decl_for_item(file, token) else { continue; }
-            self.storage.try_push(Storage { name: name, decl: decl, local_start: self.locals.len() })!;
+            self
+                .storage
+                .try_push(
+                    Storage {
+                        name: name,
+                        tag: HirExprTag.resolved_def,
+                        raw: decl.raw_u32(),
+                        local_start: self.locals.len(),
+                    },
+                )!;
         }
     }
 
@@ -54,23 +64,36 @@ where
         let start = self.locals.len();
         for i in 0usize..ast.child_count(node) {
             let child = ast.child(node, i).unwrap();
-            let tag = ast.tag(child) match {
-                .clause_param? => HirExprTag.resolved_clause_param,
-                .param_node? => HirExprTag.resolved_param,
-                _ => continue,
+            ast.tag(child) match {
+                .clause_param? => {
+                    generic = true;
+                    if ast.symbol(child) is name? do {
+                        self.declare_local(start, name, .resolved_clause_param, self.name_site(child))!;
+                    }
+                },
+                .param_node? => {
+                    let mode = self.parameter_mode(child);
+                    generic = generic or mode.is_comptime or mode.is_quote;
+                },
+                _ => {},
             }
-            let mode = self.parameter_mode(child);
-            generic = generic or tag == .resolved_clause_param or mode.is_comptime or mode.is_quote;
-            let name? = ast.symbol(child) else { continue; }
-            self.declare_local(start, name, tag, self.name_site(child))!;
         }
         generic
     }
 
     -- Guard expressions, sequential patterns and arm bodies see only
     -- bindings established to their left. An else branch sees none.
+    -- Block-scoped `use` statements bind imported declarations for all
+    -- subsequent statements in the same block, and are truncated when
+    -- the block frame exits.
     fn bind_for_child(*self, frame: Frame) -> !AllocErr void {
         let index = frame.next;
+        if (frame.tag matches .expr_block or .expr_do_block) and index > 0usize {
+            if self.ast.*.child(frame.node, index - 1usize) is prev? do {
+                self.bind_local_use(frame, prev)!;
+            }
+            return;
+        }
         let slot = frame.tag match {
             .aux_match_arm or .aux_catch_arm or .pat_guard or .pat_and_is or .pat_handler_bind
                 if index == 1usize => 0usize,
@@ -85,6 +108,175 @@ where
         }
         let id? = self.pending.get(frame.start + slot) else { return; }
         self.bind_pattern(id)
+    }
+
+    fn local_use_target(*self, frame: Frame, dots: usize, route: Slice<SymId>) -> !AllocErr ?BindingTarget {
+        return null while route.is_empty();
+        let tree = self.resolved.*.tree;
+        var current = frame.module;
+        if dots > 0usize {
+            for _ in 0usize..dots {
+                let meta? = tree.get(current) else { return null; }
+                let parent? = meta.parent else { return null; }
+                current = parent;
+            }
+        }
+        var target: ?BindingTarget = null;
+        for i in 0usize..route.len() {
+            let sym = route[i].*;
+            let step = if i == 0usize and dots == 0usize {
+                tree.try_lookup(frame.module, sym)
+            } else {
+                tree.try_member(frame.module, current, sym)
+            }
+            let found = step! {
+                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                _ => return null,
+            }
+            let item? = found else { return null; }
+            if i + 1usize < route.len() {
+                current = item match {
+                    .module_ref(child) => child,
+                    .package_ref(pkg) => {
+                        let root? = tree.package_root(pkg) else { return null; }
+                        root
+                    },
+                    _ => return null,
+                }
+            } else {
+                target = item;
+            }
+        }
+        target
+    }
+
+    fn bind_local_target(*self, name: SymId, target: BindingTarget) -> !AllocErr void {
+        let (tag, raw) = target match {
+            .decl(d) or .macro_def(d) => (HirExprTag.resolved_def, d.raw_u32()),
+            .named_impl(d) or .named_derive(d) => {
+                return while self.resolved.*.tree.mount_of(d).is_some();
+                (HirExprTag.resolved_def, d.raw_u32())
+            },
+            .module_ref(child) => (HirExprTag.resolved_module, child.raw_u32()),
+            .package_ref(pkg) => {
+                let root? = self.resolved.*.tree.package_root(pkg) else { return; }
+                (HirExprTag.resolved_module, root.raw_u32())
+            },
+        }
+        self.storage.try_push(Storage { name: name, tag: tag, raw: raw, local_start: self.locals.len() })
+    }
+
+    fn bind_local_use(*self, frame: Frame, node: AstId) -> !AllocErr void {
+        let ast = self.ast.*;
+        var stmt = node;
+        while ast.tag(stmt) == AstTag.expr_attributed {
+            let count = ast.child_count(stmt);
+            return while count == 0usize;
+            stmt = ast.child(stmt, count - 1usize).unwrap();
+        }
+        return while ast.tag(stmt) != AstTag.item_use;
+        let child_count = ast.child_count(stmt);
+        return while child_count == 0usize;
+        let root_path? = ast.child(stmt, child_count - 1usize) else { return; }
+        let start_tok? = ast.first_token(root_path) else { return; }
+        return while ast.token_kind(start_tok) == TokenKind.punct_at;
+        var dots = 0usize;
+        var tok = start_tok;
+        while ast.token_kind(tok) == TokenKind.punct_dot {
+            dots += 1usize;
+            let next_tok? = TokenId.new(tok.raw_u32() + 1u32) else { return; }
+            tok = next_tok;
+        }
+
+        var work_nodes = Vec<AstId, .A = A, .allocator = alloc>.new();
+        var work_starts = Vec<usize, .A = A, .allocator = alloc>.new();
+        var work_lens = Vec<usize, .A = A, .allocator = alloc>.new();
+        var seg_pool = Vec<SymId, .A = A, .allocator = alloc>.new();
+        work_nodes.try_push(root_path)!;
+        work_starts.try_push(0usize)!;
+        work_lens.try_push(0usize)!;
+
+        while not work_nodes.is_empty() {
+            let cur = work_nodes.pop().unwrap();
+            let prefix_start = work_starts.pop().unwrap();
+            let prefix_len = work_lens.pop().unwrap();
+            let head? = ast.symbol(cur) else { continue; }
+
+            var route = Vec<SymId, .A = A, .allocator = alloc>.new();
+            for k in 0usize..prefix_len {
+                route.try_push(seg_pool[prefix_start + k].*)!;
+            }
+            route.try_push(head)!;
+
+            var alias: ?SymId = null;
+            var is_group = false;
+            var malformed = false;
+            for i in 0usize..ast.child_count(cur) {
+                let ch = ast.child(cur, i).unwrap();
+                ast.tag(ch) match {
+                    .aux_path? => is_group = true,
+                    .aux_opt_arg? => alias = ast.symbol(ch),
+                    .expr_ident? => {
+                        let seg? = ast.symbol(ch) else {
+                            malformed = true;
+                            break;
+                        }
+                        route.try_push(seg)!;
+                    },
+                    _ => {
+                        malformed = true;
+                        break;
+                    },
+                }
+            }
+            continue while malformed;
+
+            if is_group {
+                let base = seg_pool.len();
+                for k in 0usize..route.len() {
+                    seg_pool.try_push(route[k].*)!;
+                }
+                let nch = ast.child_count(cur);
+                for i in 0usize..nch {
+                    let ch = ast.child(cur, nch - 1usize - i).unwrap();
+                    continue while ast.tag(ch) != .aux_path;
+                    work_nodes.try_push(ch)!;
+                    work_starts.try_push(base)!;
+                    work_lens.try_push(route.len())!;
+                }
+                continue;
+            }
+
+            let target? = self.local_use_target(frame, dots, route.as_slice())! else { continue; }
+            let last_tok? = ast.last_token(cur) else { continue; }
+            if ast.token_kind(last_tok) == TokenKind.punct_star {
+                let scope = target match {
+                    .module_ref(child) => child,
+                    .package_ref(pkg) => {
+                        let root? = self.resolved.*.tree.package_root(pkg) else { continue; }
+                        root
+                    },
+                    _ => continue,
+                }
+                let visible = self.resolved.*.tree.visible_names(frame.module, .qualified = scope);
+                for i in 0usize..visible.len() {
+                    let sym = visible[i].*;
+                    let member = self.resolved.*.tree.try_member(frame.module, scope, sym)! {
+                        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                        _ => continue,
+                    }
+                    if member is found? do {
+                        self.bind_local_target(sym, found)!;
+                    }
+                }
+                continue;
+            }
+
+            let bind_name = alias.unwrap_or(route[route.len() - 1usize].*);
+            self.bind_local_target(bind_name, target)!;
+        }
     }
 
     fn bind_statement(*self, id: HirNodeId) -> !AllocErr void {
@@ -205,7 +397,7 @@ where
             }
         }
         if storage is target? do {
-            return (HirExprTag.resolved_def, target.decl.raw_u32().as(u64));
+            return (target.tag, target.raw.as(u64));
         }
         self.static_name(frame, name, null)
     }
@@ -350,4 +542,146 @@ test storage_does_not_consume_local_slots_or_capture_parameters {
         references += 1usize;
     }
     std.panic.assert_eq(references, 2usize);
+}
+
+test block_local_use_binds_single_grouped_aliased_and_respects_block_exit {
+    var strings = luna_base.StringPool.new();
+    let hir =
+        regression
+            .build(
+                "mod inner { pub struct Alpha {} pub struct Beta {} } "
+                "fn run() -> u32 { "
+                "    do { use inner.Alpha; use inner.{Beta as B}; let _ = Alpha {}; let _ = B {}; } "
+                "    let _ = Alpha {}; "
+                "    0u32 "
+                "}",
+                strings.ref,
+            );
+    let alpha_sym = strings.lookup("Alpha").unwrap();
+    let b_sym = strings.lookup("B").unwrap();
+    var resolved_alpha = 0usize;
+    var unresolved_alpha = 0usize;
+    var resolved_b = 0usize;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let .expr(expr) = node.element else { continue; }
+        let tag = hir.expr_tag(expr).unwrap();
+        if node.name == alpha_sym {
+            if tag == HirExprTag.resolved_def {
+                resolved_alpha += 1usize;
+            } else if tag == HirExprTag.path {
+                unresolved_alpha += 1usize;
+            }
+        }
+        if node.name == b_sym and tag == HirExprTag.resolved_def {
+            resolved_b += 1usize;
+        }
+    }
+
+    -- Inside the inner `do` block, `Alpha` and `B` resolve to declarations;
+    -- after the block exits, `Alpha` is no longer in scope (1 path inside `use`, 1 unresolved after `do`).
+    -- Inside the inner `do` block, `Alpha` and `B` resolve to declarations;
+    -- after the block exits, `Alpha` is no longer in scope (1 path inside `use`, 1 unresolved after `do`).
+    std.panic.assert_eq(resolved_alpha, 1usize);
+    std.panic.assert_eq(resolved_b, 1usize);
+    std.panic.assert_eq(unresolved_alpha, 2usize);
+    var unresolved_alpha_refs = 0usize;
+    var unresolved_b_refs = 0usize;
+    for i in 0usize..hir.unresolved.len() {
+        let (nid, _) = hir.unresolved[i].*;
+        let n = hir.node(nid).unwrap();
+        if n.name == alpha_sym {
+            unresolved_alpha_refs += 1usize;
+        }
+        if n.name == b_sym {
+            unresolved_b_refs += 1usize;
+        }
+    }
+    std.panic.assert_eq(unresolved_alpha_refs, 1usize);
+    std.panic.assert_eq(unresolved_b_refs, 0usize);
+}
+
+test param_name_does_not_shadow_module_in_own_type_annotation {
+    var strings = luna_base.StringPool.new();
+    let hir =
+        regression
+            .build(
+                "mod unit { pub struct IirUnit {} } "
+                "fn inspect(unit: *unit.IirUnit, tag: u32) -> bool { let _ = unit; let _ = tag; true }",
+                strings.ref,
+            );
+    let unit_sym = strings.lookup("unit").unwrap();
+    let iir_sym = strings.lookup("IirUnit").unwrap();
+    var resolved_mod = 0usize;
+    var resolved_iir = 0usize;
+    var resolved_param = 0usize;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let .expr(expr) = node.element else { continue; }
+        let tag = hir.expr_tag(expr).unwrap();
+        if node.name == unit_sym {
+            if tag == HirExprTag.resolved_module {
+                resolved_mod += 1usize;
+            } else if tag == HirExprTag.resolved_param {
+                resolved_param += 1usize;
+            }
+        }
+        if node.name == iir_sym and tag == HirExprTag.resolved_def {
+            resolved_iir += 1usize;
+        }
+    }
+    std.panic.assert_eq(resolved_mod, 1usize);
+    std.panic.assert_eq(resolved_iir, 1usize);
+    std.panic.assert_eq(resolved_param, 1usize);
+}
+
+test block_local_use_binds_module_and_aliased_module_and_respects_block_exit {
+    var strings = luna_base.StringPool.new();
+    let hir =
+        regression
+            .build(
+                "mod outer { pub mod codes { pub const E1: u32 = 1u32; } } "
+                "fn run() -> u32 { "
+                "    do { "
+                "        use outer.codes; "
+                "        use outer.codes as alias_codes; "
+                "        let _ = codes.E1; "
+                "        let _ = alias_codes.E1; "
+                "    } "
+                "    let _ = codes.E1; "
+                "    0u32 "
+                "}",
+                strings.ref,
+            );
+    let codes_sym = strings.lookup("codes").unwrap();
+    let alias_sym = strings.lookup("alias_codes").unwrap();
+    let e1_sym = strings.lookup("E1").unwrap();
+    var resolved_codes_mod = 0usize;
+    var resolved_alias_mod = 0usize;
+    var resolved_e1 = 0usize;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let .expr(expr) = node.element else { continue; }
+        let tag = hir.expr_tag(expr).unwrap();
+        if node.name == codes_sym and tag == HirExprTag.resolved_module {
+            resolved_codes_mod += 1usize;
+        }
+        if node.name == alias_sym and tag == HirExprTag.resolved_module {
+            resolved_alias_mod += 1usize;
+        }
+        if node.name == e1_sym and tag == HirExprTag.resolved_def {
+            resolved_e1 += 1usize;
+        }
+    }
+    std.panic.assert_eq(resolved_codes_mod, 1usize);
+    std.panic.assert_eq(resolved_alias_mod, 1usize);
+    std.panic.assert_eq(resolved_e1, 2usize);
+    var unresolved_codes = 0usize;
+    for i in 0usize..hir.unresolved.len() {
+        let (nid, _) = hir.unresolved[i].*;
+        if hir.node(nid).unwrap().name == codes_sym {
+            unresolved_codes += 1usize;
+        }
+    }
+    std.panic.assert_eq(unresolved_codes, 1usize);
 }

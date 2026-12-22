@@ -24,6 +24,16 @@ fn instantiate(
     body.instance_type(pool, ty, args, .receiver = receiver)
 }
 
+struct ResolvedCall {
+    site: unit.IirInstId,
+    decl: DeclId,
+    receiver: ?keys.MethodReceiver = null,
+    type_args: ExtraSlice,
+    runtime: RuntimeEnvId = RuntimeEnvId.empty,
+}
+
+derive Clone, Copy for ResolvedCall;
+
 -- Cleanup indices refer to certificate records. For ordinary calls and
 -- function values, keep only sites that reached the emitted instruction
 -- stream. The body also contains proof-only calls and discarded branches.
@@ -31,6 +41,46 @@ pub struct Discovered {
     pub keys: Vec<PhysicalCodegenKey>,
     indices: Vec<u32>,
     refs: Vec<Tuple<ExprId, unit.IirInstId>> = Vec<Tuple<ExprId, unit.IirInstId>>.new(),
+    resolved_calls: Vec<ResolvedCall> = Vec<ResolvedCall>.new(),
+    resolved_types: Vec<TypeRef> = Vec<TypeRef>.new(),
+}
+
+impl Discovered {
+    fn record_resolved_call(
+        *self,
+        site: unit.IirInstId,
+        decl: DeclId,
+        receiver: ?keys.MethodReceiver,
+        args: Slice<TypeRef>,
+        runtime: RuntimeEnvId,
+    ) -> !pipeline.IirVerifyErr void {
+        let range =
+            ExtraSlice
+                .new(self.resolved_types.len().as(u32), args.len().as(u32))
+                .ok_or(pipeline.IirVerifyErr.InvalidTableIndex)!;
+        for i in 0usize..args.len() {
+            self.resolved_types.push(args[i].*);
+        }
+        self
+            .resolved_calls
+            .push(
+                ResolvedCall {
+                    site: site,
+                    decl: decl,
+                    receiver: receiver,
+                    type_args: range,
+                    runtime: runtime,
+                },
+            );
+    }
+
+    fn resolved_call_for(*self, site: unit.IirInstId) -> ?ResolvedCall {
+        for i in 0usize..self.resolved_calls.len() {
+            let entry = self.resolved_calls.get(i).unwrap();
+            return entry while entry.site == site;
+        }
+        null
+    }
 }
 
 struct Target {
@@ -313,9 +363,18 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             receiver = keys.MethodReceiver { iface: r.iface, subject: subject }
         }
         let env = rename<fc>(t.runtime.*, parent, types)!;
-        let guard? = fc.decls.body(t.decl.*) else {
-            let row = fc.decls.source(t.decl.*).ok_or(MonoErr.MissingBody)!;
-            return while row.owner.body.is_none();
+        let loaded = fc.body_or_load(t.decl.*)! {
+            _ => return error MonoErr.MissingBody,
+        }
+        let guard? = loaded else {
+            if fc.decls.source(t.decl.*) is row? do {
+                return while row.owner.body.is_none();
+                return error MonoErr.MissingBody;
+            }
+            let meta = fc.metadata(t.decl.*)! {
+                _ => return error MonoErr.MissingBody,
+            }
+            return while meta.abi.is_some();
             return error MonoErr.MissingBody;
         }
         let child = guard.view();
@@ -344,10 +403,18 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     ) -> !MonoErr void
     where
         outcomes
-            modify(self, ir)
+            modify(self, ir, fc)
                 and read(body, edges, .heap, .external)
                 and write(.heap, .external)
-                and kill(self.storage(), ir.callees.buffer(), ir.callee_sites.buffer(), .heap, .external)
+                and kill(
+                    self.storage(),
+                    ir.callees.buffer(),
+                    ir.callee_sites.buffer(),
+                    fc.decls,
+                    fc.pool,
+                    .heap,
+                    .external,
+                )
                 and system(),
     {
         let n_refs = edges.refs.len();
@@ -361,6 +428,43 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
         }
         for i in 0usize..n_refs {
             let (source, site) = edges.refs.get(i).unwrap();
+            if edges.resolved_call_for(site) is resolved? do {
+                let loaded = fc.body_or_load(resolved.decl)! {
+                    _ => return error MonoErr.MissingBody,
+                }
+                let guard? = loaded else {
+                    if fc.decls.source(resolved.decl) is row? do {
+                        continue while row.owner.body.is_none();
+                        return error MonoErr.MissingBody;
+                    }
+                    let meta = fc.metadata(resolved.decl)! {
+                        _ => return error MonoErr.MissingBody,
+                    }
+                    continue while meta.abi.is_some();
+                    return error MonoErr.MissingBody;
+                }
+                let child = guard.view();
+                let start = resolved.type_args.start_usize();
+                let end = resolved.type_args.end_usize();
+                return error MonoErr.InvalidArgument while end > edges.resolved_types.len();
+                var resolved_args = Vec<TypeRef>.with_capacity(end - start);
+                for j in start..end {
+                    resolved_args.push(edges.resolved_types.get(j).unwrap());
+                }
+                let next =
+                    self
+                        .enqueue(
+                            child,
+                            resolved_args.as_slice(),
+                            resolved.runtime,
+                            .caller = body,
+                            .parent = parent,
+                            .receiver = resolved.receiver,
+                        )!;
+                ir.callees.push(next.physical);
+                ir.callee_sites.push(site);
+                continue;
+            }
             let candidate = ir.op_of(site).ok_or(MonoErr.InvalidArgument)! match {
                 .fn_ref => target(body, source)!,
                 .call_direct => call(fc, body, source)!,
@@ -373,6 +477,40 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                 ir.callee_sites.push(site);
             }
         }
+        let n_tag_calls = ir.switch_tag_calls.len();
+        for i in 0usize..n_tag_calls {
+            let edge = ir.switch_tag_calls.get(i).unwrap();
+            let loaded = fc.body_or_load(edge.method)! {
+                _ => return error MonoErr.MissingBody,
+            }
+            let guard = loaded.ok_or(MonoErr.MissingBody)!;
+            let child = guard.view();
+            let start = edge.type_args.start_usize();
+            let end = edge.type_args.end_usize();
+            return error MonoErr.InvalidArgument while end > ir.drop_types.len();
+            var tag_args = Vec<TypeRef>.with_capacity(end - start);
+            for j in start..end {
+                tag_args.push(ir.drop_types.get(j).unwrap());
+            }
+            let receiver: ?keys.MethodReceiver = if edge.is_default {
+                keys.MethodReceiver { iface: edge.iface, subject: edge.subject }
+            } else {
+                null
+            }
+            let instance =
+                self
+                    .enqueue(
+                        child,
+                        tag_args.as_slice(),
+                        RuntimeEnvId.empty,
+                        .caller = body,
+                        .parent = parent,
+                        .receiver = receiver,
+                    )!;
+            var updated = edge;
+            updated.callee = instance.physical;
+            let _ = ir.switch_tag_calls.set(i, updated);
+        }
     }
 
     -- A generic drop obligation can select a method only once its
@@ -380,13 +518,15 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     pub fn discover_drops(*self, body: *BodyIr, unit: *unit.IirUnit) -> !MonoErr void
     where
         outcomes
-            modify(self, unit)
+            modify(self, unit, fc)
                 and read(body, .heap, .external)
                 and write(.heap, .external)
                 and kill(
                     self.storage(),
                     unit.callees.buffer(),
                     unit.callee_sites.buffer(),
+                    fc.decls,
+                    fc.pool,
                     .heap,
                     .external,
                 )
@@ -394,7 +534,10 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     {
         for i in 0usize..unit.instance_drops.len() {
             let edge = unit.instance_drops.get(i).unwrap();
-            let guard = fc.decls.body(edge.method).ok_or(MonoErr.MissingBody)!;
+            let loaded = fc.body_or_load(edge.method)! {
+                _ => return error MonoErr.MissingBody,
+            }
+            let guard = loaded.ok_or(MonoErr.MissingBody)!;
             let child = guard.view();
             let args = unit.drop_types.as_slice();
             let types =
@@ -414,10 +557,10 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     pub fn discover(*self, parent: Instance, body: *BodyIr, cert: *Certificate) -> !MonoErr Discovered
     where
         outcomes
-            modify(self)
+            modify(self, fc)
                 and read(body, cert, .heap, .external)
                 and write(.heap, .external)
-                and kill(self.storage(), .heap, .external)
+                and kill(self.storage(), fc.decls, fc.pool, .heap, .external)
                 and system(),
     {
         return error MonoErr.InvalidArgument while parent.key.decl != body.owner.*;

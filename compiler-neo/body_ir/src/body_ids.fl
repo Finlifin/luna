@@ -15,7 +15,6 @@ use std.sync.{Send, Sync}
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 enum DenseU32 {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -44,8 +43,8 @@ impl Hash for DenseU32 {
     }
 }
 
--- Tag separates index domains without occupying a field. The max value
--- `0xFFFF_FFFF` serves as the inline `invalid()` sentinel.
+-- Tag separates index domains without occupying a field. Leaving `0xFFFF_FFFF`
+-- unused in `DenseU32` gives `?Id<Tag>` a zero-overhead `null` niche (4B).
 pub struct Id where Tag {
     raw: DenseU32,
 }
@@ -76,12 +75,6 @@ unsafe impl Send for Id<Tag> where Tag {}
 unsafe impl Sync for Id<Tag> where Tag {}
 
 impl Id<Tag> where Tag {
-    ^attrs.compilation.inline_always
-    pub pure fn invalid() -> Self = Self { raw: DenseU32.invalid }
-
-    ^attrs.compilation.inline_always
-    pub pure fn is_valid(self) -> bool = not (self.raw matches .invalid);
-
     ^attrs.compilation.inline_always
     pub pure fn new(raw: u32) -> ?Self {
         return null while raw == 0xFFFF_FFFFu32;

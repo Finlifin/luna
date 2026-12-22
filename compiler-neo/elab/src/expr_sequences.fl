@@ -56,7 +56,10 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         .mutable: bool = false,
         .is_comptime: bool = false,
     ) -> !ElabErr Temporary {
-        let temp = self.declare(SymId.empty, self.value_type(v), mutable, is_comptime)!;
+        -- Peel any callee-namespace reachability refinement before declaring
+        -- an unnamed compiler temporary, matching `control.fl:bind`.
+        let temp_ty = self.value_operand(self.value_type(v)).ok_or(ElabErr.InvalidType)!;
+        let temp = self.declare(SymId.empty, temp_ty, mutable, is_comptime)!;
         let _ = self.unit.*.slots.pop();
         let binding = self.emit(n, RawOp.let_op, pack2(temp.raw_u32(), v.raw_u32()), ty(TermId.ty_void));
         let value = self.unit.*.body.local_read(temp, .span = n.span)! {

@@ -44,7 +44,11 @@ impl:walks Csr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         order: *Vec<usize, .A = A, .allocator = alloc>,
         post: bool,
         reverse: bool,
-    ) -> !AllocErr void {
+    ) -> !AllocErr void
+    where
+        requires separated(self, stack),
+        requires separated(self, order),
+    {
         let rows = self.rows(reverse);
         stack.try_push(Frame { node: start, next: 0usize })!;
         seen[start].* = true;

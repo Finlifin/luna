@@ -98,8 +98,8 @@ struct MethodPair {
 derive Clone, Copy for MethodPair;
 
 fn signature(b: *Binder) -> !ElabErr TermId {
-    if b.fc.*.decls.signature(b.decl.*) is published? do {
-        return published.term();
+    if sigs.published_sig(b.fc.*, b.decl.*) is published? do {
+        return published;
     }
     let declaration = b.owner.*;
     let attrs = infra_attrs.read(b)!;
@@ -303,11 +303,10 @@ where
         modify(b, pending)
             and read(args, slots, .heap, .external)
             and write(.heap, .external)
-            and kill(b.fc.*.pool.bindings_view(), .heap, .external)
+            and kill(b.fc.*.decls, b.fc.*.pool, b.fc.*.pool.bindings_view(), .heap, .external)
             and system(),
 {
     let fc = b.fc.*;
-    let pool = fc.pool;
     var declared = b.nested(pair.contract)!;
     var provided = b.nested(pair.implementation)!;
     let a = declared.owner.modifiers;
@@ -332,16 +331,16 @@ where
     declared.ref.check_applied_views()!;
     return while expected == given;
 
-    let count = pool.extra_word(expected, 1usize).unwrap().as(usize);
-    let width = pool.extra_slice(expected).len_usize();
-    return error ElabErr.TypeMismatch while pool.extra_word(given, 1usize).unwrap().as(usize) != count
-        or pool.extra_slice(given).len_usize() != width;
+    let count = fc.pool.extra_word(expected, 1usize).unwrap().as(usize);
+    let width = fc.pool.extra_slice(expected).len_usize();
+    return error ElabErr.TypeMismatch while fc.pool.extra_word(given, 1usize).unwrap().as(usize) != count
+        or fc.pool.extra_slice(given).len_usize() != width;
     var scope = b.nested(iface)!;
     var instance = Interface { scope: scope.ref, subject: subject, args: args, slots: slots }
 
     for i in 0usize..width {
-        let left = pool.extra_word(expected, i).unwrap();
-        let right = pool.extra_word(given, i).unwrap();
+        let left = fc.pool.extra_word(expected, i).unwrap();
+        let right = fc.pool.extra_word(given, i).unwrap();
         continue while left == right;
         return error ElabErr.TypeMismatch while i == 1usize or i >= count + 2usize;
         instance.delayed = false;
@@ -447,6 +446,119 @@ fn resolve_projection_ref(b: *Binder, facts: *UnitElab, projection: TypeRef) -> 
         .budget_exceeded => error ElabErr.BudgetExhausted,
         _ => error ElabErr.UnresolvedMandatoryObligation,
     }
+}
+
+-- Resolve an `associated_type_call` (`Self.as(Trait).View(arg...)`) by
+-- normalizing its associated function via trait resolution and lowering a
+-- concrete `fn_def` family to `RawTermTag.comptime_call`, preserving any
+-- runtime environments carried by captures or call arguments. Rigid
+-- projections and inline `assoc_decl` lambdas remain `associated_type_call`.
+fn resolve_projection_call_ref(b: *Binder, facts: *UnitElab, projection: TypeRef) -> !ElabErr TypeRef {
+    let term = projection.core;
+    let fc = b.fc.*;
+    let pool = fc.pool;
+    let iface = DeclId.new(pool.extra_word(term, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
+    let member = DeclId.new(pool.extra_word(term, 1usize).unwrap()).ok_or(ElabErr.InvalidType)!;
+    let phase = luna_resolution.signature_phase(fc, iface, member)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+    let receiver = projection_input(fc, projection, 2usize)!;
+    let iface_args_count = pool.extra_word(term, 3usize).unwrap().as(usize);
+    let call_args_count = pool.extra_word(term, 4usize).unwrap().as(usize);
+    let total = pool.extra_slice(term).len_usize();
+    return error ElabErr.InvalidType while total != 5usize + iface_args_count + call_args_count;
+    let i = member_index(b, iface, member).ok_or(ElabErr.InvalidDeclaration)!;
+    return error ElabErr.InvalidDeclaration while i > u16.MAX.as(usize);
+
+    var trait_args = Vec<TypeRef>.new();
+    for j in 0usize..iface_args_count {
+        trait_args.push(projection_input(fc, projection, 5usize + j)!);
+    }
+
+    var pt = PerThread<fc>.new(0u8);
+    let outcome =
+        luna_resolution
+            .normalize_assoc_type(
+                pt.ref,
+                receiver,
+                iface,
+                i.as(u16),
+                phase,
+                facts.overlay,
+                facts.inf,
+                facts.ptc,
+                .trait_args = trait_args.as_slice(),
+            );
+    let fn_ref = outcome match {
+        .normalized(t) => t,
+        .rigid_projection(_) => return projection,
+        .budget_exceeded => return error ElabErr.BudgetExhausted,
+        _ => return error ElabErr.UnresolvedMandatoryObligation,
+    }
+
+    let fn_tag = pool.tag_of(fn_ref.core);
+    let (fn_decl_raw, cap_count) = if fn_tag == RawTermTag.val_fn_nullary {
+        (pool.data_of(fn_ref.core), 0usize)
+    } else if fn_tag == RawTermTag.val_fn {
+        (
+            pool.extra_word(fn_ref.core, 0usize).unwrap(),
+            pool.extra_word(fn_ref.core, 1usize).unwrap().as(usize),
+        )
+    } else {
+        return projection;
+    }
+
+    let fn_decl = DeclId.new(fn_decl_raw).ok_or(ElabErr.InvalidType)!;
+    if b.input.*.for_decl(fn_decl) is fn_file? do {
+        let fn_owner = fn_file.owner(fn_decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return projection while fn_owner.item_tag != .fn_def;
+    } else {
+        return projection while not sigs.is_pure_comptime_decl(fc, fn_decl);
+    }
+
+    var inputs = Vec<TypeRef>.new();
+    var any_env = false;
+    for ci in 0usize..cap_count {
+        let cap_word = pool.extra_word(fn_ref.core, 2usize + ci).unwrap();
+        let cap_core = TermId.from_raw(cap_word).ok_or(ElabErr.InvalidType)!;
+        let cap_ref = if fn_ref.has_runtime_env() {
+            pool.try_instantiate(TypeRef.with_env(cap_core, fn_ref.env), Slice<TypeRef>.empty()).unwrap()
+        } else {
+            TypeRef.pure_core(cap_core)
+        }
+        any_env = any_env or cap_ref.has_runtime_env();
+        inputs.push(cap_ref);
+    }
+
+    let call_start = 5usize + iface_args_count;
+    for ai in 0usize..call_args_count {
+        let arg_ref = projection_input(fc, projection, call_start + ai)!;
+        any_env = any_env or arg_ref.has_runtime_env();
+        inputs.push(arg_ref);
+    }
+
+    var words = Vec<u32>.new();
+    words.push(fn_decl_raw);
+    words.push(TermId.ty_type.raw_u32());
+    words.push(cap_count.as(u32));
+    words.push(call_args_count.as(u32));
+    if not any_env {
+        for k in 0usize..inputs.len() {
+            words.push(inputs.get(k).unwrap().core.raw_u32());
+        }
+        return TypeRef.pure_core(pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice()));
+    }
+
+    for k in 0usize..inputs.len() {
+        let sort = pool.sort(inputs.get(k).unwrap().core) match {
+            .ty => 0u32,
+            .comptime_val => 1u32,
+            .runtime_val => 2u32,
+        }
+        words.push(pool.try_bound(0u32, k.as(u32), sort).unwrap().raw_u32());
+    }
+    let shape = pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice());
+    pool.try_instantiate(TypeRef.pure_core(shape), inputs.as_slice(), .open_function = true).unwrap()
 }
 
 fn discharge(fc: *Fcu, file: UnitInput, obligation: ProjectionObligation) -> !ElabErr void {

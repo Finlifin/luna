@@ -29,6 +29,7 @@ pub use outcome_cases.conditional_effects;
 pub use postconditions.prove_exit;
 pub use scalar_flow.{ScalarFlow, verify_scalar_flow}
 pub use signatures.{append_parametric_roots, append_view_root}
+use alias_domain;
 use graphs;
 use oracle;
 pub use affine_cleanup.{CleanupPlan, ConcreteCleanup, ConcreteDrop, concrete_cleanup, verify_affine_cleanup}

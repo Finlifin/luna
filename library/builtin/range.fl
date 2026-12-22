@@ -409,126 +409,164 @@ impl RangeBounds<T> for RangeInclusive<T> where T: Type {
 
 -- ── Integer Iterator implementations ────────────────────────────────────────
 trait RangeIntegerStep :- Copy + Eq + Ord {
-    fn next_before(self, bound: Self) -> Self;
-    fn checked_next(self) -> ?Self;
+    pure fn step_lt(self, bound: Self) -> bool;
+    pure fn step_gt(self, bound: Self) -> bool;
+    pure fn next_before(self, bound: Self) -> Self;
+    pure fn checked_next(self) -> ?Self;
 }
 
 impl RangeIntegerStep for u8 {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         if self < 255 { self + 1 } else { null }
     }
 }
 
 impl RangeIntegerStep for u16 {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         if self < 65535 { self + 1 } else { null }
     }
 }
 
 impl RangeIntegerStep for u32 {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         if self < 4294967295 { self + 1 } else { null }
     }
 }
 
 impl RangeIntegerStep for u64 {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         if self < 18446744073709551615 { self + 1 } else { null }
     }
 }
 
 impl RangeIntegerStep for u128 {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         if self < 340282366920938463463374607431768211455 { self + 1 } else { null }
     }
 }
 
 impl RangeIntegerStep for usize {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         raw_mem.checked_add_usize(self, 1)
     }
 }
 
 impl RangeIntegerStep for i8 {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         if self < 127 { self + 1 } else { null }
     }
 }
 
 impl RangeIntegerStep for i16 {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         if self < 32767 { self + 1 } else { null }
     }
 }
 
 impl RangeIntegerStep for i32 {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         if self < 2147483647 { self + 1 } else { null }
     }
 }
 
 impl RangeIntegerStep for i64 {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         if self < 9223372036854775807 { self + 1 } else { null }
     }
 }
 
 impl RangeIntegerStep for i128 {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         if self < 170141183460469231731687303715884105727 { self + 1 } else { null }
     }
 }
 
 impl RangeIntegerStep for isize {
-    fn next_before(self, bound: Self) -> Self {
+    pure fn step_lt(self, bound: Self) -> bool = self < bound;
+    pure fn step_gt(self, bound: Self) -> bool = self > bound;
+
+    pure fn next_before(self, bound: Self) -> Self {
         if self < bound { self + 1 } else { self }
     }
 
-    fn checked_next(self) -> ?Self {
+    pure fn checked_next(self) -> ?Self {
         if self < 0 {
             self + 1
         } else {
@@ -540,18 +578,21 @@ impl RangeIntegerStep for isize {
     }
 }
 
-fn range_step_lt(a: I, b: I) -> bool where I :- Copy + Ord {
-    a.as(Ord).lt(b.ref)
+pure fn range_step_lt(a: I, b: I) -> bool where I :- RangeIntegerStep {
+    a.as(RangeIntegerStep).step_lt(b)
 }
 
-fn range_step_gt(a: I, b: I) -> bool where I :- Copy + Ord {
-    a.as(Ord).gt(b.ref)
+pure fn range_step_gt(a: I, b: I) -> bool where I :- RangeIntegerStep {
+    a.as(RangeIntegerStep).step_gt(b)
 }
 
 impl Iterator for Range<I> where I :- RangeIntegerStep {
     assoc Item: Type = I;
 
-    inline fn iterate(self) -> #emit_item<I> void {
+    inline fn iterate(self) -> #emit_item<I> void
+    where
+        outcomes empty_effect(),
+    {
         var cur: I = self.start;
         let end: I = self.end;
         while range_step_lt(cur, end) {
@@ -564,7 +605,10 @@ impl Iterator for Range<I> where I :- RangeIntegerStep {
 impl Iterator for RangeInclusive<I> where I :- RangeIntegerStep {
     assoc Item: Type = I;
 
-    inline fn iterate(self) -> #emit_item<I> void {
+    inline fn iterate(self) -> #emit_item<I> void
+    where
+        outcomes empty_effect(),
+    {
         if self.exhausted or range_step_gt(self.start, self.end) {
             return;
         }
@@ -581,7 +625,10 @@ impl Iterator for RangeInclusive<I> where I :- RangeIntegerStep {
 impl Iterator for RangeFrom<I> where I :- RangeIntegerStep {
     assoc Item: Type = I;
 
-    inline fn iterate(self) -> #emit_item<I> void {
+    inline fn iterate(self) -> #emit_item<I> void
+    where
+        outcomes empty_effect(),
+    {
         var cur: I = self.start;
         var has_next = true;
         while has_next {

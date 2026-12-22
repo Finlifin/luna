@@ -51,7 +51,10 @@ fn callback_signature(
     callback: DeclId,
 ) -> ?Projection {
     let pool = fc.pool;
-    var sig = fc.decls.signature(callback)?.term();
+    let saved: ?luna_pool.TypeId = fc.signature(callback)! {
+        _ => null,
+    }
+    var sig = saved?.term();
     if pool.tag_of(sig) == RawTermTag.pure_function {
         sig = TermId.from_raw(pool.data_of(sig))?;
     }
@@ -158,8 +161,610 @@ fn discover(fc: *Fcu, inputs: Slice<luna_elab.UnitInput>) -> !DriverErr Vec<Proj
 }
 
 -- Own sources only while this code-generation request has concrete
--- projection work. UnitInput stores borrows and is reconstructed at each
--- invocation, after all vectors have moved to their final address.
+-- projection work or mounted upstream deferred templates. UnitInput
+-- stores borrows and is reconstructed at each invocation, after all
+-- vectors have moved to their final address.
+struct UpstreamFileEntry {
+    range: ExtraSlice,
+    file: source_map.FileId,
+    pkg: luna_base.PackageId,
+    module: luna_base.ModuleId,
+    path: String,
+    is_deriver: bool = false,
+    hydrated: bool = false,
+    body_scanned: bool = false,
+}
+
+struct UpstreamDerivedEntry {
+    range: ExtraSlice,
+    source_file: source_map.FileId,
+    pkg: luna_base.PackageId,
+    module: luna_base.ModuleId,
+    ordinal: usize,
+    hydrated: bool = false,
+    body_scanned: bool = false,
+}
+
+fn find_upstream_file(entries: Slice<UpstreamFileEntry>, id: DeclId) -> ?usize {
+    let idx = id.index();
+    var low = 0usize;
+    var high = entries.len();
+    while low < high {
+        let mid = low + (high - low) / 2usize;
+        if entries[mid].range.*.end_usize() <= idx {
+            low = mid + 1usize;
+        } else {
+            high = mid;
+        }
+    }
+    return low while low < entries.len() and entries[low].range.*.start_usize() <= idx;
+    null
+}
+
+fn find_upstream_derived(entries: Slice<UpstreamDerivedEntry>, id: DeclId) -> ?usize {
+    let idx = id.index();
+    var low = 0usize;
+    var high = entries.len();
+    while low < high {
+        let mid = low + (high - low) / 2usize;
+        if entries[mid].range.*.end_usize() <= idx {
+            low = mid + 1usize;
+        } else {
+            high = mid;
+        }
+    }
+    return low while low < entries.len() and entries[low].range.*.start_usize() <= idx;
+    null
+}
+
+fn find_range_index(ranges: Slice<ExtraSlice>, id: DeclId) -> ?usize {
+    let idx = id.index();
+    var low = 0usize;
+    var high = ranges.len();
+    while low < high {
+        let mid = low + (high - low) / 2usize;
+        if ranges[mid].*.end_usize() <= idx {
+            low = mid + 1usize;
+        } else {
+            high = mid;
+        }
+    }
+    return low while low < ranges.len() and ranges[low].*.start_usize() <= idx;
+    null
+}
+
+fn insert_sorted_hir(
+    files: *Vec<luna_hir.FileHir>,
+    ranges: *Vec<ExtraSlice>,
+    hir: luna_hir.FileHir,
+    range: ExtraSlice,
+) {
+    var pos = ranges.len();
+    for i in 0usize..ranges.len() {
+        let existing = ranges[i].*;
+        if existing.start == range.start and existing.len == range.len {
+            return;
+        }
+        if existing.start > range.start {
+            pos = i;
+            break;
+        }
+    }
+    let _ = files.insert(pos, hir);
+    let _ = ranges.insert(pos, range);
+}
+
+fn read_upstream_text(
+    sources: ?*source_map.SourceMap,
+    path: str,
+    original_files: usize,
+) -> !DriverErr String {
+    if sources is map? do {
+        let limit = if original_files > 0usize and original_files <= map.len() {
+            original_files
+        } else {
+            map.len()
+        }
+        for i in 0usize..limit {
+            let fid = source_map.FileId.from_raw(i.as(u32)).unwrap();
+            if map.name(fid) == path {
+                if map.text(fid) is text? do {
+                    if not text.is_empty() {
+                        return String.from_str(text);
+                    }
+                }
+            }
+        }
+    }
+    std.fs.read_to_string(path)! {
+        _ => return error DriverErr.IoFailed,
+    }
+}
+
+fn hydrate_single_file(
+    scope: *luna_resolve.ResolvedPackageSet,
+    pool: *luna_base.StringPool,
+    file: source_map.FileId,
+    pkg: luna_base.PackageId,
+    module: luna_base.ModuleId,
+    path: str,
+    sources: ?*source_map.SourceMap,
+    original_files: usize,
+) -> !DriverErr luna_hir.FileHir {
+    let text = read_upstream_text(sources, path, original_files)!;
+    var scratch = source_map.SourceMap.new();
+    while true {
+        let probe = source_map.FileId.from_raw(scratch.len().as(u32)).unwrap();
+        break while probe == file;
+        let _ = scratch.add("", "");
+    }
+    let placed = scratch.add(path, text.as_str());
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    var tokens = frontend.scan<scratch.ref, placed>(pool, diags.ref)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    var tree = frontend.parse(tokens.ref, pool, diags.ref);
+    lowering.lower(tree.ref, scope, pool, pkg, module, diags.ref)
+}
+
+fn collect_term_decls(
+    pool: *luna_pool.SemanticPool,
+    root: TermId,
+    upstream_end: u32,
+    out: *Vec<DeclId>,
+    seen: *std.collections.HashMap<TermId, bool>,
+) {
+    var stack = Vec<TermId>.new();
+    stack.push(root);
+    while stack.pop() is id? do {
+        continue while id.is_preinterned() or not pool.contains(id);
+        continue while seen.contains_key(id);
+        let _ = seen.insert(id, true);
+        let tag = pool.tag_of(id);
+        if luna_pool.data_is_decl(tag) {
+            let raw = pool.data_of(id);
+            if raw < upstream_end {
+                if DeclId.new(raw) is d? do {
+                    out.push(d);
+                }
+            }
+        } else if luna_pool.data_is_term(tag) {
+            if TermId.from_raw(pool.data_of(id)) is child? do {
+                stack.push(child);
+            }
+        }
+        let n = pool.extra_slice(id).len_usize();
+        for i in 0usize..n {
+            let word? = pool.extra_word(id, i) else { continue; }
+            if pool.extra_is_decl(id, i) {
+                if word < upstream_end {
+                    if DeclId.new(word) is d? do {
+                        out.push(d);
+                    }
+                }
+            } else if pool.extra_is_term(id, i) {
+                if TermId.from_raw(word) is child? do {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
+fn scan_hir_refs(
+    hir: *luna_hir.FileHir,
+    links: Slice<?DeclId>,
+    upstream_end: u32,
+    include_runtime_bodies: bool,
+    out: *Vec<DeclId>,
+    names: ?*std.collections.HashMap<SymId, bool>,
+) {
+    if include_runtime_bodies {
+        let tags = hir.expr_tags_slice();
+        for i in 0usize..tags.len() {
+            continue while tags[i].* != .resolved_def;
+            let eid = luna_hir.HirExprId.new(i.as(u32)).unwrap();
+            let raw = hir.expr_raw_data(eid).unwrap().as(u32);
+            if raw.as(usize) < links.len() {
+                if links[raw.as(usize)].* is mapped? do {
+                    if mapped.raw_u32() < upstream_end {
+                        out.push(mapped);
+                    }
+                }
+            }
+        }
+        if names is name_map? do {
+            for i in 0usize..hir.node_count() {
+                let nid = luna_hir.HirNodeId.new(i).unwrap();
+                if hir.node(nid) is node? do {
+                    if node.name is sym? do {
+                        let _ = name_map.insert(sym, true);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    var stack = Vec<luna_hir.HirNodeId>.new();
+    let owners = hir.owners_slice();
+    for j in 0usize..owners.len() {
+        let owner = owners[j].*;
+        let skip_body =
+            not owner.is_transparent_body
+                and (owner.item_tag == .fn_def or owner.item_tag == .test_def)
+                and not owner.modifiers.is_comptime
+                and not owner.modifiers.is_inline
+                and not owner.modifiers.is_spec;
+        for a in 0usize..owner.attrs.len_usize() {
+            if hir.edge(owner.attrs, a) is attr_node? do {
+                stack.push(attr_node);
+            }
+        }
+        for c in 0usize..owner.configs.len_usize() {
+            if hir.edge(owner.configs, c) is cfg_node? do {
+                stack.push(cfg_node);
+            }
+        }
+        stack.push(owner.node);
+        while stack.pop() is n? do {
+            if n != owner.node {
+                continue while skip_body and owner.body == n;
+                if hir.element(n) matches .item(_)? {
+                    continue;
+                }
+            }
+            if names is name_map? do {
+                if hir.node(n) is node? do {
+                    if node.name is sym? do {
+                        let _ = name_map.insert(sym, true);
+                    }
+                }
+            }
+            hir.element(n) match {
+                .expr(e)? => {
+                    if hir.expr_tag(e) == .resolved_def {
+                        let raw = hir.expr_raw_data(e).unwrap().as(u32);
+                        if raw.as(usize) < links.len() {
+                            if links[raw.as(usize)].* is mapped? do {
+                                if mapped.raw_u32() < upstream_end {
+                                    out.push(mapped);
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if hir.node(n) is node? do {
+                for k in 0usize..node.children.len_usize() {
+                    if hir.child(n, k) is child? do {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn subject_head_decl(pool: *luna_pool.SemanticPool, subject: TermId) -> ?DeclId {
+    pool.tag_of(subject) match {
+        .nominal_nullary or .trait_object_nullary => DeclId.new(pool.data_of(subject)),
+        .nominal or .trait_object or .normal_form_type => DeclId.new(pool.extra_word(subject, 0usize)?),
+        _ => null,
+    }
+}
+
+fn is_blanket_or_structural_subject(pool: *luna_pool.SemanticPool, subject: TermId) -> bool {
+    pool.tag_of(subject) match {
+        .bound
+        or .bound_large
+        or .rigid_type
+        or .hole
+        or .pointer
+        or .optional
+        or .error_qualified
+        or .primitive
+        or .primitive_bitvec => true,
+        _ => false,
+    }
+}
+
+fn register_derived_links(hir: *luna_hir.FileHir, range: ExtraSlice, links: *Vec<?DeclId>) {
+    let owners = hir.owners_slice();
+    for k in 0usize..owners.len() {
+        if DeclId.new(range.start + k.as(u32)) is mapped_decl? do {
+            let src_idx = owners[k].decl_id.*.index();
+            while links.len() <= src_idx {
+                links.push(null);
+            }
+            if links.get(src_idx).unwrap().is_none() {
+                links[src_idx].* = mapped_decl;
+            }
+        }
+    }
+}
+
+fn hydrate_closure(
+    fc: *Fcu,
+    scope: *luna_resolve.ResolvedPackageSet,
+    files: *Vec<luna_hir.FileHir>,
+    ranges: *Vec<ExtraSlice>,
+    links: *Vec<?DeclId>,
+    upstream_files: *Vec<UpstreamFileEntry>,
+    upstream_derived: *Vec<UpstreamDerivedEntry>,
+    upstream_decl_end: u32,
+    seeds: Slice<DeclId>,
+    referenced_names: ?*std.collections.HashMap<SymId, bool>,
+    sources: ?*source_map.SourceMap,
+    original_files: usize,
+    include_runtime_bodies: bool,
+) -> !DriverErr bool {
+    return false while upstream_decl_end == 0u32 or fc.mounted_image_count() == 0usize;
+
+    -- Build a compact subject_nominal -> impl_decl reverse index from the mounted .flimg impl table
+    -- and simultaneously seed impls matching referenced method names or blanket/primitive subjects.
+    var queue = Vec<DeclId>.new();
+    for i in 0usize..seeds.len() {
+        let d = seeds[i].*;
+        if d.raw_u32() < upstream_decl_end {
+            queue.push(d);
+        }
+    }
+
+    var impl_bucket_idx = std.collections.HashMap<DeclId, usize>.new();
+    var impl_buckets = Vec<Vec<DeclId>>.new();
+    let lane = 128u8;
+    let total_impls = fc.impl_count(lane)! {
+        _ => 0usize,
+    }
+    for i in 0usize..total_impls {
+        let entry = fc.impl_entry(lane, i)! {
+            _ => continue,
+        }
+        let impl_decl = entry.impl_decl;
+        continue while impl_decl.raw_u32() >= upstream_decl_end;
+
+        if subject_head_decl(fc.pool, entry.subject) is subj? do {
+            if subj.raw_u32() < upstream_decl_end {
+                if impl_bucket_idx.get(subj) is bidx? do {
+                    impl_buckets[bidx].push(impl_decl);
+                } else {
+                    let bidx = impl_buckets.len();
+                    var fresh = Vec<DeclId>.new();
+                    fresh.push(impl_decl);
+                    impl_buckets.push(fresh);
+                    let _ = impl_bucket_idx.insert(subj, bidx);
+                }
+            }
+        } else if is_blanket_or_structural_subject(fc.pool, entry.subject) {
+            if not entry.inherent {
+                queue.push(impl_decl);
+            }
+        }
+
+        if referenced_names is names_map? do {
+            let meta = fc.metadata(impl_decl)! {
+                _ => continue,
+            }
+            for j in 0usize..meta.associated.len_usize() {
+                let member = fc.associated(impl_decl, j)! {
+                    _ => continue,
+                }
+                let mmeta = fc.metadata(member)! {
+                    _ => continue,
+                }
+                if names_map.contains_key(mmeta.name) {
+                    queue.push(impl_decl);
+                    break;
+                }
+            }
+        }
+    }
+
+    var seen_decls = std.collections.HashMap<DeclId, bool>.new();
+    var seen_terms = std.collections.HashMap<TermId, bool>.new();
+    var derivers_loaded = false;
+    var added = false;
+
+    while queue.pop() is d? do {
+        continue while d.raw_u32() >= upstream_decl_end;
+        continue while seen_decls.contains_key(d);
+        let _ = seen_decls.insert(d, true);
+
+        -- Enqueue types referenced by this decl's signature and fields, plus impls for nominal subjects.
+        let sig: ?TypeId = fc.signature(d)! {
+            _ => null,
+        }
+        if sig is ty? do {
+            collect_term_decls(fc.pool, ty.term(), upstream_decl_end, queue.ref, seen_terms.ref);
+        }
+        let fcount = fc.field_count(d);
+        for fi in 0usize..fcount {
+            if fc.field_type(d, fi) is fty? do {
+                collect_term_decls(fc.pool, fty, upstream_decl_end, queue.ref, seen_terms.ref);
+            }
+        }
+        if impl_bucket_idx.get(d) is bidx? do {
+            let bucket = impl_buckets[bidx];
+            for bi in 0usize..bucket.len() {
+                queue.push(bucket.get(bi).unwrap());
+            }
+        }
+
+        -- Case 1: Original upstream source file.
+        if find_upstream_file(upstream_files.as_slice(), d) is fidx? do {
+            let already_hydrated = upstream_files[fidx].hydrated.*;
+            let already_body_scanned = upstream_files[fidx].body_scanned.*;
+            if not already_hydrated {
+                let entry_file = upstream_files[fidx].file.*;
+                let entry_pkg = upstream_files[fidx].pkg.*;
+                let entry_mod = upstream_files[fidx].module.*;
+                let entry_range = upstream_files[fidx].range.*;
+                let entry_path = String.from_str(upstream_files[fidx].path.as_str());
+                let hir =
+                    hydrate_single_file(
+                        scope,
+                        fc.strings,
+                        entry_file,
+                        entry_pkg,
+                        entry_mod,
+                        entry_path.as_str(),
+                        sources,
+                        original_files,
+                    )!;
+                scan_hir_refs(
+                    hir.ref,
+                    links.as_slice(),
+                    upstream_decl_end,
+                    include_runtime_bodies,
+                    queue.ref,
+                    null,
+                );
+                insert_sorted_hir(files, ranges, hir, entry_range);
+                upstream_files[fidx].hydrated.* = true;
+                upstream_files[fidx].body_scanned.* = include_runtime_bodies;
+                added = true;
+            } else if include_runtime_bodies and not already_body_scanned {
+                if find_range_index(ranges.as_slice(), d) is pos? do {
+                    scan_hir_refs(files[pos], links.as_slice(), upstream_decl_end, true, queue.ref, null);
+                }
+                upstream_files[fidx].body_scanned.* = true;
+            }
+            continue;
+        }
+
+        -- Case 2: Derived upstream impl FileHir (re-instantiate deterministically from source_file).
+        if find_upstream_derived(upstream_derived.as_slice(), d) is didx? do {
+            let already_hydrated = upstream_derived[didx].hydrated.*;
+            let already_body_scanned = upstream_derived[didx].body_scanned.*;
+            if already_hydrated {
+                if include_runtime_bodies and not already_body_scanned {
+                    if find_range_index(ranges.as_slice(), d) is pos? do {
+                        scan_hir_refs(
+                            files[pos],
+                            links.as_slice(),
+                            upstream_decl_end,
+                            true,
+                            queue.ref,
+                            null,
+                        );
+                    }
+                    upstream_derived[didx].body_scanned.* = true;
+                }
+                continue;
+            }
+            let target_file = upstream_derived[didx].source_file.*;
+
+            -- Hydrate all deriver files once so `derivations.expand` sees every strategy.
+            if not derivers_loaded {
+                derivers_loaded = true;
+                for ui in 0usize..upstream_files.len() {
+                    continue while not upstream_files[ui].is_deriver.* or upstream_files[ui].hydrated.*;
+                    let u_file = upstream_files[ui].file.*;
+                    let u_pkg = upstream_files[ui].pkg.*;
+                    let u_mod = upstream_files[ui].module.*;
+                    let u_range = upstream_files[ui].range.*;
+                    let u_path = String.from_str(upstream_files[ui].path.as_str());
+                    let u_hir =
+                        hydrate_single_file(
+                            scope,
+                            fc.strings,
+                            u_file,
+                            u_pkg,
+                            u_mod,
+                            u_path.as_str(),
+                            sources,
+                            original_files,
+                        )!;
+                    scan_hir_refs(
+                        u_hir.ref,
+                        links.as_slice(),
+                        upstream_decl_end,
+                        include_runtime_bodies,
+                        queue.ref,
+                        null,
+                    );
+                    insert_sorted_hir(files, ranges, u_hir, u_range);
+                    upstream_files[ui].hydrated.* = true;
+                    upstream_files[ui].body_scanned.* = include_runtime_bodies;
+                    added = true;
+                }
+            }
+
+            -- Ensure the source file containing the `derive` directive is hydrated.
+            for ui in 0usize..upstream_files.len() {
+                continue while upstream_files[ui].file.* != target_file;
+                if not upstream_files[ui].hydrated.* {
+                    let u_file = upstream_files[ui].file.*;
+                    let u_pkg = upstream_files[ui].pkg.*;
+                    let u_mod = upstream_files[ui].module.*;
+                    let u_range = upstream_files[ui].range.*;
+                    let u_path = String.from_str(upstream_files[ui].path.as_str());
+                    let u_hir =
+                        hydrate_single_file(
+                            scope,
+                            fc.strings,
+                            u_file,
+                            u_pkg,
+                            u_mod,
+                            u_path.as_str(),
+                            sources,
+                            original_files,
+                        )!;
+                    scan_hir_refs(
+                        u_hir.ref,
+                        links.as_slice(),
+                        upstream_decl_end,
+                        include_runtime_bodies,
+                        queue.ref,
+                        null,
+                    );
+                    insert_sorted_hir(files, ranges, u_hir, u_range);
+                    upstream_files[ui].hydrated.* = true;
+                    upstream_files[ui].body_scanned.* = include_runtime_bodies;
+                    added = true;
+                }
+                break;
+            }
+
+            var problems = Vec<luna_base.CompilerDiag>.new();
+            var expanded = derivations.expand(fc, files.as_slice(), problems.ref)!;
+            let total_expanded = expanded.len();
+            var matched_ord = 0usize;
+            for _ in 0usize..total_expanded {
+                let candidate = expanded.remove(0usize).unwrap();
+                continue while candidate.file != target_file;
+                let ord = matched_ord;
+                matched_ord += 1usize;
+                for di in 0usize..upstream_derived.len() {
+                    continue while upstream_derived[di].source_file.* != target_file
+                        or upstream_derived[di].ordinal.* != ord;
+                    if not upstream_derived[di].hydrated.* {
+                        let derived_range = upstream_derived[di].range.*;
+                        register_derived_links(candidate.ref, derived_range, links);
+                        scan_hir_refs(
+                            candidate.ref,
+                            links.as_slice(),
+                            upstream_decl_end,
+                            include_runtime_bodies,
+                            queue.ref,
+                            null,
+                        );
+                        insert_sorted_hir(files, ranges, candidate, derived_range);
+                        upstream_derived[di].hydrated.* = true;
+                        upstream_derived[di].body_scanned.* = include_runtime_bodies;
+                        added = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    added
+}
+
 struct Sources {
     files: Vec<luna_hir.FileHir>,
     ranges: Vec<ExtraSlice>,
@@ -173,6 +778,10 @@ struct Sources {
     builtin_root: ?luna_base.ModuleId,
     sysroot_count: usize,
     fuel: u64,
+    upstream_scope: ?luna_resolve.ResolvedPackageSet = null,
+    upstream_files: Vec<UpstreamFileEntry> = Vec<UpstreamFileEntry>.new(),
+    upstream_derived: Vec<UpstreamDerivedEntry> = Vec<UpstreamDerivedEntry>.new(),
+    upstream_decl_end: u32 = 0u32,
 }
 
 impl Sources {
@@ -189,6 +798,10 @@ impl Sources {
         builtin_root: ?luna_base.ModuleId,
         count: usize,
         fuel: u64,
+        .upstream_scope: ?luna_resolve.ResolvedPackageSet = null,
+        .upstream_files: Vec<UpstreamFileEntry> = Vec<UpstreamFileEntry>.new(),
+        .upstream_derived: Vec<UpstreamDerivedEntry> = Vec<UpstreamDerivedEntry>.new(),
+        .upstream_decl_end: u32 = 0u32,
     ) -> Self {
         Self {
             files: files,
@@ -203,7 +816,95 @@ impl Sources {
             builtin_root: builtin_root,
             sysroot_count: count,
             fuel: fuel,
+            upstream_scope: upstream_scope,
+            upstream_files: upstream_files,
+            upstream_derived: upstream_derived,
+            upstream_decl_end: upstream_decl_end,
         }
+    }
+
+    fn pkg_for_decl(*self, id: DeclId) -> ?luna_base.PackageId {
+        if find_upstream_file(self.upstream_files.as_slice(), id) is idx? do {
+            return self.upstream_files[idx].pkg.*;
+        }
+        if find_upstream_derived(self.upstream_derived.as_slice(), id) is idx? do {
+            return self.upstream_derived[idx].pkg.*;
+        }
+        if find_range_index(self.ranges.as_slice(), id) is idx? do {
+            return self.files[idx].pkg.*;
+        }
+        null
+    }
+
+    fn is_decl_body_hydrated(*self, d: DeclId) -> bool {
+        return true while d.raw_u32() >= self.upstream_decl_end.*;
+        if find_upstream_file(self.upstream_files.as_slice(), d) is fidx? do {
+            return self.upstream_files[fidx].hydrated.* and self.upstream_files[fidx].body_scanned.*;
+        }
+        if find_upstream_derived(self.upstream_derived.as_slice(), d) is didx? do {
+            return self.upstream_derived[didx].hydrated.* and self.upstream_derived[didx].body_scanned.*;
+        }
+        true
+    }
+
+    fn ensure_hydrated(
+        *self,
+        fc: *Fcu,
+        d: DeclId,
+        .actuals: Slice<TypeRef> = Slice<TypeRef>.empty(),
+        .receiver: ?TermId = null,
+        .iface: ?DeclId = null,
+    ) -> !DriverErr void {
+        let up_end = self.upstream_decl_end.*;
+        return while up_end == 0u32;
+        var seeds = Vec<DeclId>.new();
+        var seen_terms = std.collections.HashMap<TermId, bool>.new();
+        if d.raw_u32() < up_end {
+            seeds.push(d);
+        }
+        if iface is iface_d? do {
+            if iface_d.raw_u32() < up_end {
+                seeds.push(iface_d);
+            }
+        }
+        if receiver is recv_term? do {
+            collect_term_decls(fc.pool, recv_term, up_end, seeds.ref, seen_terms.ref);
+        }
+        for i in 0usize..actuals.len() {
+            collect_term_decls(fc.pool, actuals[i].core.*, up_end, seeds.ref, seen_terms.ref);
+        }
+        return while seeds.is_empty();
+
+        var all_ready = true;
+        for i in 0usize..seeds.len() {
+            if not self.is_decl_body_hydrated(seeds.get(i).unwrap()) {
+                all_ready = false;
+                break;
+            }
+        }
+        return while all_ready;
+
+        let scope? = self.upstream_scope else { return; }
+
+        -- `hydrate_closure` only inserts upstream (`< upstream_decl_end`) files, whereas
+        -- `self.index` (`SourceNames`) indexes strictly local (`>= upstream_decl_end`)
+        -- declarations so `sigs.lookup` never sees duplicate upstream entries.
+        let _ =
+            hydrate_closure(
+                fc,
+                scope,
+                self.files,
+                self.ranges,
+                self.links,
+                self.upstream_files,
+                self.upstream_derived,
+                up_end,
+                seeds.as_slice(),
+                null,
+                null,
+                0usize,
+                true,
+            )!;
     }
 
     fn input(*self, d: DeclId) -> &self ?luna_elab.UnitInput {
@@ -282,12 +983,15 @@ fn run_callback(
     job: Projection,
     sources: *Sources,
     session: *MetaSession,
-) -> !DriverErr void where quote fc: *Fcu {
-    let read? = fc.decls.body(job.callback) else {
-        return error codegen
-            .failure(fc, job.callback, "pipeline projection", "callback body is unavailable");
-    }
-
+) -> !DriverErr void
+where
+    quote fc: *Fcu,
+    requires separated(fc, unit),
+    requires separated(fc, session),
+    requires separated(sources, unit),
+    requires separated(sources, session),
+{
+    sources.ensure_hydrated(fc, job.callback)!;
     var input = sources.input(job.callback).ok_or(DriverErr.CompilationFailed)!;
     input.meta_session = session;
     var budget = VmBudget.default_budget();
@@ -296,8 +1000,23 @@ fn run_callback(
     var pt = luna_fcu.PerThread<fc>.new(0u8);
     let args = [handle(fc, unit, job, session)];
     var diags = Vec<luna_base.CompilerDiag>.new();
-    let value = luna_elab.eval_frozen(pt.ref, read.view(), args.as_slice(), budget.ref, .input = input)# {
-        luna_base.emit_diag(d) => frontend.record(diags.ref, d),
+    let value = if fc.mounted_image_count() > 0usize {
+        let owned = codegen.load_owned_body(fc, job.callback)! {
+            _ =>
+                return error codegen
+                    .failure(fc, job.callback, "pipeline projection", "callback body is unavailable"),
+        }
+        luna_elab.eval_frozen(pt.ref, owned.ref, args.as_slice(), budget.ref, .input = input)# {
+            luna_base.emit_diag(d) => frontend.record(diags.ref, d),
+        }
+    } else {
+        let read? = fc.decls.body(job.callback) else {
+            return error codegen
+                .failure(fc, job.callback, "pipeline projection", "callback body is unavailable");
+        }
+        luna_elab.eval_frozen(pt.ref, read.view(), args.as_slice(), budget.ref, .input = input)# {
+            luna_base.emit_diag(d) => frontend.record(diags.ref, d),
+        }
     }
 
     while diags.pop() is diagnostic? do {
@@ -337,7 +1056,13 @@ impl Plan {
         false
     }
 
-    fn dispatch(*self) -> !DriverErr void where quote fc: *Fcu, quote unit: *IirUnit {
+    fn dispatch(*self) -> !DriverErr void
+    where
+        quote fc: *Fcu,
+        quote unit: *IirUnit,
+        requires separated(fc, unit),
+        requires separated(self, unit),
+    {
         let d = unit.key.decl.*;
         for i in 0usize..self.jobs.len() {
             let job = self.jobs.get(i).unwrap();
@@ -374,10 +1099,13 @@ impl Plan {
     }
 }
 
-fn local_name(fc: *Fcu, unit: *IirUnit, index: usize) -> ?SymId {
-    let local = unit.params.get(index)?.local?;
-    let read = fc.decls.body(unit.key.decl.*)?;
-    let row = read.view().locals_slice().get(local.index())?;
+fn local_name(fc: *Fcu, decl: DeclId, local: ?luna_body_ir.LocalIdx) -> ?SymId {
+    let idx = local?;
+    let loaded = fc.body_or_load(decl)! {
+        _ => return null,
+    }
+    let read = loaded?;
+    let row = read.view().locals_slice().get(idx.index())?;
     return null while row.name == SymId.empty;
     row.name
 }
@@ -408,24 +1136,26 @@ where
         modify(fc)
             and read(unit, .heap, .external)
             and write(.heap, .external)
-            and kill(fc.strings.buffer(), fc.strings.meta_view(), .heap, .external)
+            and kill(fc.strings.buffer(), fc.strings.meta_view(), fc.decls, fc.pool, .heap, .external)
             and system(),
 {
     luna_iir.verify_iir_unit(unit, fc.pool)! {
         _ => return error DriverErr.CompilationFailed,
     }
 
+    let decl = unit.key.decl.*;
     let symbol = unit.symbol.*;
     return error DriverErr.CompilationFailed while symbol == SymId.empty
         or fc.strings.get(symbol).is_none();
 
-    -- Finish all borrowed reads before growing the FCU string pool or
-    -- entering the caller's formatter, which can itself observe the FCU.
-    var formals = Vec<Tuple<?SymId, TypeRef>>.new();
-
+    -- Finish all borrowed reads of `unit` before demand-loading bodies or growing
+    -- the FCU string pool, which can mutate FCU storage.
+    var param_locals = Vec<?luna_body_ir.LocalIdx>.new();
+    var param_types = Vec<TypeRef>.new();
     for i in 0usize..unit.params.len() {
         let formal = unit.params.get(i).unwrap();
-        formals.push((local_name(fc, unit, i), TypeRef.with_env(formal.ty.term(), formal.env)));
+        param_locals.push(formal.local);
+        param_types.push(TypeRef.with_env(formal.ty.term(), formal.env));
     }
 
     var blocks = 0usize;
@@ -439,6 +1169,11 @@ where
     let count = ops.len();
     let result = TypeRef.with_env(unit.return_ty.*.term(), unit.return_env.*);
     let body = luna_iir.dump_iir(unit, fc.pool);
+
+    var formals = Vec<Tuple<?SymId, TypeRef>>.new();
+    for i in 0usize..param_locals.len() {
+        formals.push((local_name(fc, decl, param_locals.get(i).unwrap()), param_types.get(i).unwrap()));
+    }
     var parameters = Vec<IirParameter>.new();
 
     for i in 0usize..formals.len() {

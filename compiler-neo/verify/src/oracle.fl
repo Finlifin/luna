@@ -64,6 +64,7 @@ impl Behavior {
 
 struct Draft {
     behavior: Behavior,
+    effects: luna_pool.EffectRowId = luna_pool.EffectRowId.EMPTY,
     facts: Vec<Fact> = Vec<Fact>.new(),
 
     -- A declaration may project the result of a callback. Its argument
@@ -213,7 +214,13 @@ impl Draft {
         .implementation: ?DeclId = null,
     ) -> !VerifyErr Self {
         let method_bound = implementation.is_some();
-        var d = Self { behavior: Behavior { purity: sig.pure_call.select(4u8, 0u8), stack: null } }
+        var d = Self {
+            behavior: Behavior {
+                purity: (sig.pure_call and sig.effects == luna_pool.EffectRowId.EMPTY).select(4u8, 0u8),
+                stack: null,
+            },
+            effects: sig.effects,
+        }
         if not method_bound and not sig.views.is_empty() {
             if declaration.is_some() {
                 for i in 0usize..sig.views.len() {
@@ -240,6 +247,22 @@ impl Draft {
                 d.behavior.flags.is_spec = true;
                 d.behavior.purity = d.behavior.purity.max(3u8);
             }
+        } else {
+            var is_spec = false;
+            if fc.metadata(id) is meta! do {
+                is_spec = meta.is_spec;
+            }
+            if not is_spec {
+                if fc.summary(id) is found! do {
+                    if found is s? do {
+                        is_spec = s.flags.is_spec;
+                    }
+                }
+            }
+            if is_spec {
+                d.behavior.flags.is_spec = true;
+                d.behavior.purity = d.behavior.purity.max(3u8);
+            }
         }
         var contract = fc.contract_words(id)! {
             _ => return error VerifyErr.CfgMalformed,
@@ -255,7 +278,13 @@ impl Draft {
 
             -- Projection templates belong to signature resolution.
             -- Never widen an explicit implementation return constraint.
-            let views: ?Vec<u32> = if method_bound { null } else { fc.decls.effect_views(id) }
+            let views: ?Vec<u32> = if method_bound {
+                null
+            } else {
+                fc.effect_views(id)! {
+                    _ => return error VerifyErr.CfgMalformed,
+                }
+            }
             if views is list? do {
                 d.decode(words.as_slice(), .spec_projection = true, .views = list.ref)!;
             } else {
@@ -264,9 +293,11 @@ impl Draft {
         }
 
         -- A concrete member without its own outcomes is still bound
-        -- by the trait contract checked for this exact implementation.
-        -- Keep its own result and preconditions. An absent specialization
-        -- carries no such evidence and keeps the signature default.
+        -- by the trait contract checked for this exact implementation
+        -- (first checking any specialized `trait_bound`, then falling back
+        -- to the trait requirement's own concrete outcomes). Keep its own
+        -- result and preconditions. An absent or unexpanded `trait_effect`
+        -- contract keeps the signature default.
         if not method_bound and not sig.pure_call and not d.has_outcomes() {
             if fc.decls.contract_words(id, .trait_bound = true) is bound? do {
                 var applied = Self { behavior: d.behavior }
@@ -276,13 +307,47 @@ impl Draft {
                     continue while fact.action matches .separated or .sub_view or .capability;
                     d.facts.push(fact);
                 }
+            } else if (conformance.requirement(fc, id)!) is required? do {
+                let req_words = fc.contract_words(required)! {
+                    _ => return error VerifyErr.CfgMalformed,
+                }
+                if req_words is bound? do {
+                    var applied = Self { behavior: d.behavior }
+                    let req_views = fc.effect_views(required)! {
+                        _ => return error VerifyErr.CfgMalformed,
+                    }
+                    if req_views is list? do {
+                        applied.decode(bound.as_slice(), .spec_projection = true, .views = list.ref)!;
+                    } else {
+                        applied.decode(bound.as_slice(), .spec_projection = true)!;
+                    }
+                    var has_trait_effect = false;
+                    for i in 0usize..applied.facts.len() {
+                        if applied.facts.get(i).unwrap().action == .trait_effect {
+                            has_trait_effect = true;
+                            break;
+                        }
+                    }
+                    if not has_trait_effect {
+                        for i in 0usize..applied.facts.len() {
+                            let fact = applied.facts.get(i).unwrap();
+                            continue while fact.action matches .separated or .sub_view or .capability;
+                            d.facts.push(fact);
+                        }
+                    }
+                }
             }
         }
         let explicit = d.has_outcomes();
         let implicit_p4 = sig.pure_call and not (method_bound and sig.comptime_phase);
         d.default_bound = not explicit and not implicit_p4;
-        if implicit_p4 or (explicit and d.read_only_outcomes()) {
-            d.behavior.purity = d.behavior.purity.max(4u8);
+        if
+            (implicit_p4 or (explicit and d.read_only_outcomes()))
+                and not flow_slots.non_direct_row(fc, sig.effects)
+        {
+            if sig.effects == luna_pool.EffectRowId.EMPTY {
+                d.behavior.purity = d.behavior.purity.max(4u8);
+            }
             d.behavior.flags.no_sync = true;
             d.behavior.flags.no_free = true;
         }
@@ -296,23 +361,34 @@ impl Draft {
         if (conformance.receiver_input(fc, id)!) {
             d.facts.push(Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } });
         }
-        d.add_returns(sig.ref);
-        if not method_bound and not sig.declares_reach and sig.function.is_some() {
-            let inputs = element_origins.abstract_inputs(fc, sig.function.unwrap())!;
+        var resolved_sig = sig;
+        if not method_bound and not resolved_sig.declares_reach and resolved_sig.function.is_some() {
+            let inputs = element_origins.abstract_inputs(fc, resolved_sig.function.unwrap())!;
+            let was_parametric =
+                not resolved_sig.transports_elements and not resolved_sig.returns.is_empty();
             for i in 0usize..inputs.len() {
-                d.facts.push(Fact { action: .returned, place: inputs.get(i).unwrap() });
+                let item = inputs.get(i).unwrap();
+                if not resolved_sig.returns.as_slice().contains(item.ref) {
+                    resolved_sig.returns.push(item);
+                }
             }
-            if not inputs.is_empty() and not d.parametric_returns {
-                d.transports_elements = true;
+            if not inputs.is_empty() and not was_parametric {
+                resolved_sig.transports_elements = true;
             }
         }
+        d.add_returns(resolved_sig.ref);
 
         -- A default effect bound does not imply a default borrow. When
         -- every input type is closed, a checked interface with no result
         -- sources cannot hide an element of a still-open type parameter.
         -- Preserve opaque dispatch for unresolved formal types.
-        if d.declared_bound and not sig.declares_reach and sig.returns.is_empty() and sig.result.is_some() {
-            if sig.function is callable? do {
+        if
+            d.declared_bound
+                and not resolved_sig.declares_reach
+                and resolved_sig.returns.is_empty()
+                and resolved_sig.result.is_some()
+        {
+            if resolved_sig.function is callable? do {
                 let n = fc.pool.extra_word(callable, 1usize).ok_or(VerifyErr.CfgMalformed)!;
                 var formals = Vec<luna_pool.TermId>.new();
                 for i in 0usize..n.as(usize) {
@@ -324,30 +400,51 @@ impl Draft {
         d
     }
 
-    -- An explicit indirect return bound names the live storage on
-    -- exit. Only a writable owner can replace the storage reached
-    -- through it. A bare address cannot acquire another generation.
+    -- An explicit return bound names the live storage on exit. Only a
+    -- writable owner can replace the storage reached through it (either
+    -- behind an indirection, or via strict sub-path kills on the same
+    -- formal such as `body_or_load` / `Condvar.wait_while`). A bare
+    -- depth-0 `kill(param)` (`free(p)`) never acquires a new generation.
     fn replaces(*self, path: Place) -> bool {
-        return false while path.root != .param
-            or path.projection.is_some()
-            or builtin.math.bit_and(path.indirect, 1u32) == 0u32;
+        return false while path.root != .param or path.projection.is_some();
+        let indirect_target = builtin.math.bit_and(path.indirect, 1u32) != 0u32;
 
         var write_owner = false;
         var kill_target = false;
         for i in 0usize..self.facts.len() {
             let fact = self.facts.get(i).unwrap();
-            if fact.action == .write and path.reached_through(fact.place) {
+            if
+                fact.action == .write
+                    and (fact.place == path
+                        or path.reached_through(fact.place)
+                        or fact.place.covers(path)
+                        or (path.carried
+                            and fact.place.root == path.root
+                            and fact.place.ordinal == path.ordinal
+                            and fact.place.depth == 0u32))
+            {
                 write_owner = true;
             }
-            if
-                fact.action == .kill
-                    and (fact.place == path
-                        or (fact.place.root == path.root
-                            and fact.place.ordinal == path.ordinal
-                            and fact.place.indirect != 0u32
-                            and not fact.place.disjoint(path)))
-            {
-                kill_target = true;
+            if fact.action == .kill {
+                if indirect_target {
+                    if
+                        fact.place == path
+                            or path.reached_through(fact.place)
+                            or (fact.place.root == path.root
+                                and fact.place.ordinal == path.ordinal
+                                and fact.place.indirect != 0u32
+                                and not fact.place.disjoint(path))
+                    {
+                        kill_target = true;
+                    }
+                } else if
+                    fact.place.root == path.root
+                        and fact.place.ordinal == path.ordinal
+                        and path.covers(fact.place)
+                        and fact.place.depth > path.depth
+                {
+                    kill_target = true;
+                }
             }
         }
         write_owner and kill_target
@@ -356,20 +453,41 @@ impl Draft {
     -- A view may select disjoint subobjects of a single formal, for
     -- example the backing store of either variant. Require the complete
     -- set of alternatives to have an explicit replacement contract.
+    -- A mutating container operation returning a transported element
+    -- (e.g. `insert` returning `?V`) renews only its replaced indirect
+    -- receiver paths while keeping non-replaced inputs subject to kills.
     fn collect_renewals(*self, sig: *Signature) {
-        return while not self.declared_bound.*
-            or self.default_bound.*
-            or not sig.declares_reach.*
-            or not sig.views.is_empty();
-        let first? = sig.returns.get(0usize) else { return; }
+        return while not self.declared_bound.* or self.default_bound.* or not sig.views.is_empty();
+        if sig.declares_reach.* {
+            let first? = sig.returns.get(0usize) else { return; }
+            for i in 0usize..sig.returns.len() {
+                let path = sig.returns.get(i).unwrap();
+                return while path.ordinal != first.ordinal or not self.replaces(path);
+                for j in 0usize..i {
+                    return while path.overlaps(sig.returns.get(j).unwrap());
+                }
+            }
+            self.renewed_results.extend_from_slice(sig.returns.as_slice());
+            return;
+        }
+        return while not sig.transports_elements.*;
+
+        var owner: ?u32 = null;
+        var replaced = Vec<Place>.new();
         for i in 0usize..sig.returns.len() {
             let path = sig.returns.get(i).unwrap();
-            return while path.ordinal != first.ordinal or not self.replaces(path);
-            for j in 0usize..i {
-                return while path.overlaps(sig.returns.get(j).unwrap());
+            continue while not self.replaces(path);
+            if owner is prev? do {
+                return while prev != path.ordinal;
+            } else {
+                owner = path.ordinal;
             }
+            for j in 0usize..replaced.len() {
+                return while path.overlaps(replaced.get(j).unwrap());
+            }
+            replaced.push(path);
         }
-        self.renewed_results.extend_from_slice(sig.returns.as_slice());
+        self.renewed_results.extend_from_slice(replaced.as_slice());
     }
 
     fn add_returns(*self, sig: *Signature) {
@@ -390,17 +508,40 @@ struct Oracle {
     table: Vec<Draft> = Vec<Draft>.new(),
 }
 
--- Never make a private fixed point depend on which other module ran
--- first. Interface bodies run after the private publication barrier,
+-- Never make a private fixed point depend on which other package ran
+-- first. Private helpers within one package are batched into one SCC
+-- group; interface bodies run after the private publication barrier,
 -- and mounted `.flimg` images are already sealed before verification.
 fn published_scope(fc: *Fcu, caller: DeclId, callee: DeclId) -> !VerifyErr bool {
-    let a = fc.decls.metadata(caller).ok_or(VerifyErr.CfgMalformed)!;
+    let a = fc.metadata(caller)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
     let b? = fc.decls.metadata(callee) else { return true; }
     return true while boundary(fc, caller);
-    return false while a.module != b.module;
-    let owner? = fc.decls.source(caller) else { return true; }
-    let target? = fc.decls.source(callee) else { return true; }
-    owner.pkg == target.pkg
+    return false while fc.decls.metadata(caller).is_none();
+    if fc.decls.source(caller) is owner? do {
+        if fc.decls.source(callee) is target? do {
+            return owner.pkg == target.pkg;
+        }
+        return false;
+    }
+    return false while fc.decls.source(callee).is_some();
+    a.module == b.module
+}
+
+fn is_spec_decl(fc: *Fcu, id: DeclId) -> bool {
+    if fc.decls.source(id) is src? do {
+        return src.owner.modifiers.is_spec;
+    }
+    if fc.metadata(id) is meta! do {
+        return true while meta.is_spec;
+    }
+    if fc.summary(id) is found! do {
+        if found is s? do {
+            return s.flags.is_spec;
+        }
+    }
+    false
 }
 
 impl Oracle {
@@ -413,13 +554,14 @@ impl Oracle {
         }
         if self.indices.get(id) is idx? do {
             let item = self.table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
-            var d = Draft { behavior: item.behavior.* }
+            var d = Draft { behavior: item.behavior.*, effects: item.effects.* }
             d.facts.extend_from_slice(item.facts.as_slice());
             return d;
         }
         let local_private = not boundary(fc, id);
         let mounted = fc.decls.metadata(id).is_none();
-        if local_private or mounted {
+        let caller_spec = is_spec_decl(fc, caller);
+        if local_private or mounted or caller_spec {
             if (published_scope(fc, caller, id)!) {
                 let cert = fc.certificate(id)! {
                     _ => return error VerifyErr.CfgMalformed,
@@ -430,10 +572,19 @@ impl Oracle {
                     -- Mounted declarations include public exports and trait methods
                     -- (`contract_boundary != 0`), which remain checked against their
                     -- declared interface contracts rather than their body summaries.
-                    if local_private or s.contract_boundary == 0u8 {
+                    -- Inside a ghost `spec fn`, concrete verified P3+ read-only
+                    -- observers (e.g. `Vec.index`) may use their verified summary.
+                    let spec_read_only =
+                        caller_spec
+                            and s.purity >= 3u8
+                            and s.flags.no_sync
+                            and s.flags.no_free
+                            and s.memory_effect <= 1u8;
+                    if local_private or s.contract_boundary == 0u8 or spec_read_only {
                         let bytes: ?u32 = if s.stack_bound_kind != 0u8 { s.stack_bytes } else { null }
                         var d = Draft {
                             behavior: Behavior { purity: s.purity, flags: s.flags, stack: bytes },
+                            effects: s.effect_row,
                         }
                         let physical =
                             s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
@@ -441,6 +592,16 @@ impl Oracle {
                         d.decode(s.words(value.words.as_slice(), 1usize).ok_or(VerifyErr.CfgMalformed)!)!;
                         if s.contract_boundary == 0u8 and s.reachability.len != 0u32 {
                             d.restore_projection(fc, id)!;
+                            let decl_sig = Signature.declared(fc, id)!;
+                            if not decl_sig.declares_reach {
+                                if decl_sig.function is callable? do {
+                                    let qualified = signatures.term(fc.pool, callable, 0usize)!;
+                                    let transported = element_origins.transport(fc, qualified, callable)!;
+                                    if not transported.is_empty() {
+                                        d.transports_elements = true;
+                                    }
+                                }
+                            }
                         }
                         return d;
                     }

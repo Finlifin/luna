@@ -9,8 +9,8 @@ use input.UnitInput;
 use luna_base.{DeclId, StagePhase}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
-use luna_pool.{TermId, TypeRef}
-use luna_resolution.{PtcProp, select_trait_impl}
+use luna_pool.{RawTermTag, TermId, TypeRef, data_is_term}
+use luna_resolution.{PtcProp, select_trait_impl_with_normalizer}
 use sigs.Binder;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -269,8 +269,26 @@ impl Requirements<fc> where quote fc: *Fcu {
     }
 
     fn normalize(*self, term: TypeRef) -> !ElabErr TypeRef {
-        return term while fc.pool.tag_of(term.core) != luna_pool.RawTermTag.associated_type;
-        infra_methods.resolve_projection_ref(self.binder.*, self.u.*, term)
+        var current = term;
+        if fc.pool.tag_of(current.core) == RawTermTag.associated_type {
+            current = infra_methods.resolve_projection_ref(self.binder.*, self.u.*, current)!;
+        }
+        if has_comptime_call(fc.pool, current.core, 0u32) {
+            var state = exprs.Expressions<fc, exprs.RuntimeOwner> {
+                pt: self.pt.*,
+                input: self.binder.*.input.*,
+                unit: self.u.*,
+                returns: self.u.*.result.*,
+                site: self.binder.*.owner.node.*,
+                checking_contract: false,
+                frames: Vec<closures.Frame>.new(),
+            }
+            current = state.ref.reduce_type_call(current)!;
+            if fc.pool.tag_of(current.core) == RawTermTag.associated_type {
+                current = infra_methods.resolve_projection_ref(self.binder.*, self.u.*, current)!;
+            }
+        }
+        current
     }
 
     fn satisfy(*self, subject: TermId, bound: HirNodeId, depth: u32) -> !ElabErr void {
@@ -291,7 +309,14 @@ impl Requirements<fc> where quote fc: *Fcu {
             let argument = self.instantiate(formal.get(i).unwrap())!;
             args.push(self.normalize(argument)!);
         }
-        var query = TraitQuery<fc> { pt: self.pt.*, u: self.u.*, construction: self.construction.* }
+        var query = TraitQuery<fc> {
+            pt: self.pt.*,
+            u: self.u.*,
+            construction: self.construction.*,
+            input: b.input.*,
+            caller: b.decl.*,
+            site: b.owner.node.*,
+        }
         query
             .check_trait(
                 actual,
@@ -338,6 +363,11 @@ impl Requirements<fc> where quote fc: *Fcu {
                 if lhs.env == rhs.env {
                     return while self.proved(flipped, lhs.core, rhs.core)!;
                 }
+                let a = self.normalize(lhs)!;
+                let z = self.normalize(rhs)!;
+                if a.env == z.env and (a != lhs or z != rhs) {
+                    return while self.proved(flipped, a.core, z.core)!;
+                }
                 return error ElabErr.TypeMismatch;
             }
             if inner_op == ":-" {
@@ -367,8 +397,16 @@ impl Requirements<fc> where quote fc: *Fcu {
                     .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
                     _ => {},
                 }
+                var norm = ElabNormalizer<
+                    fc> {
+                    pt: self.pt.*,
+                    input: b.input.*,
+                    steps: self.u.*.budgets.steps.*,
+                    caller: b.decl.*,
+                    site: b.owner.node.*,
+                }
                 let pick =
-                    select_trait_impl(
+                    select_trait_impl_with_normalizer(
                         self.pt.*,
                         actual,
                         iface,
@@ -377,6 +415,7 @@ impl Requirements<fc> where quote fc: *Fcu {
                         self.u.*.overlay,
                         self.u.*.inf,
                         self.u.*.ptc,
+                        norm.ref,
                     );
                 pick match {
                     .selected(_) => return error ElabErr.TypeMismatch,
@@ -500,10 +539,142 @@ impl Requirements<fc> where quote fc: *Fcu {
     }
 }
 
+fn reduce_comptime_call(
+    pt: *PerThread<fc>,
+    input: ?UnitInput,
+    steps: u64,
+    caller: ?DeclId,
+    site: ?HirNodeId,
+    call: TermId,
+) -> ?TermId where quote fc: *Fcu {
+    let pool = fc.pool;
+    return null while pool.tag_of(call) != RawTermTag.comptime_call;
+    let d? = DeclId.new(pool.extra_word(call, 0usize)?) else { return null; }
+    let domain? = TermId.from_raw(pool.extra_word(call, 1usize)?) else { return null; }
+    let n = pool.extra_word(call, 2usize)?.as(usize);
+    let count = pool.extra_word(call, 3usize)?.as(usize);
+    return null while pool.extra_slice(call).len_usize() != 4usize + n + count;
+
+    var terms = Vec<TermId>.new();
+    var args = Vec<TermId>.new();
+    for i in 0usize..n + count {
+        let actual? = TermId.from_raw(pool.extra_word(call, 4usize + i)?) else { return null; }
+        terms.push(actual);
+        if i >= n {
+            args.push(actual);
+        }
+    }
+    return null while not luna_pool.all_closed(pool, terms.as_slice());
+
+    -- Fast path: evaluate an already-published pure comptime body directly.
+    -- Works even when `input` is absent (e.g. deferred `Bound` goals in `call_goals`).
+    if n == 0usize {
+        if fc.mounted_image_count() > 0usize {
+            if sigs.load_owned_body(fc, d) is owned? do {
+                if not owned.flags.has_inline_control {
+                    var budget = luna_comptime.VmBudget.default_budget();
+                    budget.max_steps = steps;
+                    var messages = Vec<luna_base.CompilerDiag>.new();
+                    let memo = if input is src? do { src.memo } else { null }
+                    let res = infra_eval
+                        .eval_frozen(
+                            pt,
+                            owned.ref,
+                            args.as_slice(),
+                            budget.ref,
+                            .memo = memo,
+                            .input = input,
+                            .caller = caller,
+                        )# {
+                        luna_base.emit_diag(diag) => host.capture(messages.ref, diag),
+                    }
+                    if res is value! do {
+                        return value;
+                    }
+                    return null;
+                }
+            }
+        } else if fc.decls.body(d) is read? do {
+            if not read.view().flags.*.has_inline_control {
+                var budget = luna_comptime.VmBudget.default_budget();
+                budget.max_steps = steps;
+                var messages = Vec<luna_base.CompilerDiag>.new();
+                let memo = if input is src? do { src.memo } else { null }
+                let res = infra_eval
+                    .eval_frozen(
+                        pt,
+                        read.view(),
+                        args.as_slice(),
+                        budget.ref,
+                        .memo = memo,
+                        .input = input,
+                        .caller = caller,
+                    )# {
+                    luna_base.emit_diag(diag) => host.capture(messages.ref, diag),
+                }
+                if res is value! do {
+                    return value;
+                }
+                return null;
+            }
+        }
+    }
+
+    -- General path: elaborate & evaluate via `infra_invocations.Invocations` using
+    -- the call's declared result `domain` (`bool`, `Type`, `List<Type>`, etc.).
+    let source? = input else { return null; }
+    let file? = source.for_decl(d) else { return null; }
+    let target? = file.owner(d) else { return null; }
+    return null while target.item_tag != .fn_def
+        or not target.modifiers.is_comptime
+        or not target.modifiers.is_pure
+        or target.body.is_none();
+
+    var invocation = infra_invocations.Invocations.new();
+    for i in 0usize..n {
+        invocation.substitutions.push(TypeRef.pure_core(terms.get(i).unwrap()));
+    }
+    invocation.args.extend_from_slice(args.as_slice());
+    invocation.remaining = steps;
+    invocation.pending = infra_invocations.Site {
+        caller: caller.unwrap_or(d),
+        expression: site.unwrap_or(target.node),
+        callee: d,
+        domain: domain,
+    }
+    var messages = Vec<luna_base.CompilerDiag>.new();
+    let evaluated = invocation.ref.evaluate(pt, source)# {
+        luna_base.emit_diag(diag) => host.capture(messages.ref, diag),
+    }
+    if evaluated is _! do {
+        if invocation.done.get(0usize) is ans? do {
+            return ans.value;
+        }
+    }
+    null
+}
+
+struct ElabNormalizer where quote fc: *Fcu {
+    pt: *PerThread<fc>,
+    input: ?UnitInput = null,
+    steps: u64,
+    caller: ?DeclId = null,
+    site: ?HirNodeId = null,
+}
+
+impl luna_resolution.TermNormalizer for ElabNormalizer<fc> where quote fc: *Fcu {
+    fn normalize_comptime_call(*self, call: TermId) -> ?TermId {
+        reduce_comptime_call<fc>(self.pt.*, self.input.*, self.steps.*, self.caller.*, self.site.*, call)
+    }
+}
+
 struct TraitQuery where quote fc: *Fcu {
     construction: ?*derivation.Construction = null,
     pt: *PerThread<fc>,
     u: *UnitElab,
+    input: ?UnitInput = null,
+    caller: ?DeclId = null,
+    site: ?HirNodeId = null,
 }
 
 impl TraitQuery<fc> where quote fc: *Fcu {
@@ -528,7 +699,26 @@ impl TraitQuery<fc> where quote fc: *Fcu {
             _ => return error ElabErr.TypeMismatch,
         }
 
-        var answer = select_trait_impl(self.pt.*, subject, iface, args, phase, u.overlay, u.inf, u.ptc);
+        var norm = ElabNormalizer<
+            fc> {
+            pt: self.pt.*,
+            input: self.input.*,
+            steps: u.budgets.steps.*,
+            caller: self.caller.*,
+            site: self.site.*,
+        }
+        var answer =
+            select_trait_impl_with_normalizer(
+                self.pt.*,
+                subject,
+                iface,
+                args,
+                phase,
+                u.overlay,
+                u.inf,
+                u.ptc,
+                norm.ref,
+            );
         if
             (answer matches .no_matching_impl)
                 and args.is_empty()
@@ -537,7 +727,17 @@ impl TraitQuery<fc> where quote fc: *Fcu {
         {
             if u.overlay.lookup(.resource(.once)) is once_id? do {
                 let entailed =
-                    select_trait_impl(self.pt.*, subject, once_id, args, phase, u.overlay, u.inf, u.ptc);
+                    select_trait_impl_with_normalizer(
+                        self.pt.*,
+                        subject,
+                        once_id,
+                        args,
+                        phase,
+                        u.overlay,
+                        u.inf,
+                        u.ptc,
+                        norm.ref,
+                    );
                 if not (entailed matches .no_matching_impl) {
                     answer = entailed;
                 }
@@ -576,7 +776,7 @@ where
         modify(pt, u, b, fc)
             and read(args, parent_inputs, .heap, .external)
             and write(.heap, .external)
-            and kill(.heap, .external)
+            and kill(fc.decls, fc.pool, .heap, .external)
             and system(),
 {
     let phase: StagePhase = if b.owner.modifiers.is_comptime.* { .comptime_phase } else { .runtime_phase }
@@ -606,23 +806,25 @@ where
         modify(caller, callee)
             and read(args, parent_inputs, .heap, .external)
             and write(.heap, .external)
-            and kill(.heap, .external)
+            and kill(caller.fc.*.decls, caller.fc.*.pool, .heap, .external)
             and system(),
 {
     return while not constrained(callee.input.*, owner);
     let fc = caller.fc.*;
     var pt = PerThread<fc>.new(0u8);
     if caller.evidence.* is live? do {
-        return check(
-            pt.ref,
-            live,
-            callee,
-            owner,
-            args,
-            .frames = caller.frames.*,
-            .receiver = receiver,
-            .parent_inputs = parent_inputs,
-        );
+        if live.owner.* == caller.decl.* or caller.alias_args.*.is_some() {
+            return check(
+                pt.ref,
+                live,
+                callee,
+                owner,
+                args,
+                .frames = caller.frames.*,
+                .receiver = receiver,
+                .parent_inputs = parent_inputs,
+            );
+        }
     }
     var unit = UnitElab.new(caller.decl.*);
     infra_contracts.bind<fc>(unit.ref, caller.input.*, caller.decl.*, .frames = caller.frames.*)!;
@@ -712,7 +914,7 @@ where
         modify(pt, u, fc)
             and read(metas, args, .heap, .external)
             and write(.heap, .external)
-            and kill(.heap, .external)
+            and kill(fc.decls, fc.pool, .heap, .external)
             and system(),
 {
     -- Check both halves of witness dispatch. An implementation cannot
@@ -781,20 +983,23 @@ fn append_formals(
 
         let sort = b.domain_sort(id, param);
         var actual = TypeRef.pure_core(b.formal_term(inputs.len().as(u32), sort)!);
-        if sort == 0u32 and param.name.is_some() {
+        if (sort == 0u32 or sort == 1u32) and param.name.is_some() {
             for j in 0usize..args.len() {
                 continue while args[j].index.* != slot;
 
                 if args[j].semantic.* is term? do {
-                    actual = TypeRef.pure_core(term);
+                    actual = term;
                     break;
                 }
 
-                let value = args[j].value.*.ok_or(ElabErr.InvalidCall)!;
-                let view = luna_body_ir.BodyExprView<.body = body> { id: value }
-                view match {
-                    .constant(.type_value(t)) or .constant(.comptime_value(t)) => actual = t,
-                    _ => return error ElabErr.UnresolvedMandatoryObligation,
+                if args[j].value.* is value? do {
+                    let view = luna_body_ir.BodyExprView<.body = body> { id: value }
+                    view match {
+                        .constant(.type_value(t)) or .constant(.comptime_value(t)) => actual = t,
+                        _ => return error ElabErr.UnresolvedMandatoryObligation while sort == 0u32,
+                    }
+                } else {
+                    return error ElabErr.InvalidCall while sort == 0u32;
                 }
                 break;
             }
@@ -802,6 +1007,23 @@ fn append_formals(
 
         inputs.push(actual);
     }
+}
+
+fn has_comptime_call(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
+    return false while depth >= 64u32;
+    let tag = pool.tag_of(term);
+    return true while tag == RawTermTag.comptime_call;
+    return false while (tag matches .primitive or .function) or pool.sort(term) != .ty;
+    if data_is_term(tag) {
+        let inner? = TermId.from_raw(pool.data_of(term)) else { return false; }
+        return has_comptime_call(pool, inner, depth + 1u32);
+    }
+    for i in 0usize..pool.extra_slice(term).len_usize() {
+        continue while not pool.extra_is_term(term, i);
+        let child? = TermId.from_raw(pool.extra_word(term, i).unwrap()) else { continue; }
+        return true while has_comptime_call(pool, child, depth + 1u32);
+    }
+    false
 }
 
 test generic_methods_forward_their_enclosing_disjunction_to_inherent_heads {
@@ -965,4 +1187,349 @@ test comptime_requirements_read_runtime_associated_types_without_phase_dispatch 
     let _ = expr_tests.program(ok.as_str(), code.ref).unwrap();
     let wrong = std.fmt.format("{}{}", head, "pure comptime fn run() -> u8 { take(42u8) }");
     std.panic.assert(expr_tests.program(wrong.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test comptime_value_param_requirements_reduce_type_calls_before_trait_dispatch {
+    let head =
+        "pub trait Copy {} impl Copy for u32 {} impl Copy for f32 {} "
+        "struct NonCopy { id: u32, } "
+        "struct Particle { x: f32, tag: NonCopy, } "
+        "pub pure comptime fn FieldType(comptime S: Type, comptime name: Symbol) -> Type "
+        "{ .struct_field_type'builtin(S, name) } "
+        "struct Holder where T: Type { marker: u8, } "
+        "impl Holder<T> where T: Type { "
+        "    pub fn get_field(*self, comptime field: Symbol) -> ?FieldType(T, field) "
+        "    where requires FieldType(T, field) :- Copy { null } "
+        "} ";
+    var code = 0u16;
+    let ok = std.fmt.format("{}fn run(h: *Holder<Particle>) -> ?f32 {{ h.get_field(.x) }}", head);
+    let _ = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("comptime_call requirement failed {} {}", code, err'tag_name),
+    }
+
+    let bad_non_copy =
+        std.fmt.format("{}fn run(h: *Holder<Particle>) -> ?NonCopy {{ h.get_field(.tag) }}", head);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_non_copy.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test dependent_quote_struct_domain_uses_struct_own_requirements {
+    var code = 0u16;
+    let defs =
+        "pub trait Alloc {} "
+        "struct SysAlloc {} impl Alloc for SysAlloc {} "
+        "struct ArenaAlloc {} impl Alloc for ArenaAlloc {} "
+        "struct BadAlloc {} "
+        "static GLOBAL: SysAlloc = SysAlloc {} "
+        "struct Tree where .A: Type = SysAlloc, requires A :- Alloc, quote .alloc: lift *A = GLOBAL.ref { x: u32 } "
+        "struct View where .A: Type = SysAlloc, requires A :- Alloc, quote .alloc: lift *A = GLOBAL.ref, "
+        "quote tree: *Tree<.A = A, .alloc = alloc> { id: u32 } ";
+
+    -- Positive 1: default allocator local `.ref` and `*Tree` pointer local.
+    let ok_default =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let t = Tree {{ x: 1u32 }}; "
+                "let tp: *Tree = t.ref; "
+                "let v1 = View<.tree = t.ref> {{ id: 2u32 }}; "
+                "let v2 = View<.tree = tp> {{ id: 1u32 }}; "
+                "v1.id + v2.id }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_default.as_str(), code.ref)! {
+        err => std.panic.panic("dependent_quote_struct default failed {} {}", code, err'tag_name),
+    }
+
+    -- Positive 2: custom allocator with `.tree` supplied before `.A` and `.alloc`.
+    let ok_custom =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let a = ArenaAlloc {{}}; "
+                "let t = Tree<.A = ArenaAlloc, .alloc = a.ref> {{ x: 1u32 }}; "
+                "let v = View<.tree = t.ref, .A = ArenaAlloc, .alloc = a.ref> {{ id: 3u32 }}; "
+                "v.id }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok_custom.as_str(), code.ref)! {
+        err => std.panic.panic("dependent_quote_struct custom failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative 1: mismatched allocator carrier still rejects with TypeMismatch.
+    let bad_carrier =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let a = ArenaAlloc {{}}; "
+                "let t = Tree<.A = ArenaAlloc, .alloc = a.ref> {{ x: 1u32 }}; "
+                "let v = View<.tree = t.ref> {{ id: 4u32 }}; "
+                "v.id }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad_carrier.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+
+    -- Negative 2: non-Alloc type argument still fails View's own `requires A :- Alloc`.
+    let bad_trait =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let b = BadAlloc {{}}; "
+                "let t = Tree {{ x: 1u32 }}; "
+                "let v = View<.A = BadAlloc, .alloc = b.ref, .tree = t.ref> {{ id: 5u32 }}; "
+                "v.id }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad_trait.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test recursive_comptime_predicate_impl_and_is_bitvec_blanket {
+    var code = 0u16;
+
+    -- 1. Recursive trait impl with comptime-call boolean predicate and type/list reducers
+    --    (mirroring `library/builtin/types/equality.fl` `impl Eq for Tuple<.Es = Es>`).
+    let tuple_defs =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "const list_len: comptime fn(comptime T: Type, List<T>) -> Integer = .list_length'builtin; "
+        "const list_cat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> = .list_concat'builtin; "
+        "pub pure comptime fn TupleElemType(es: List<Type>, idx: Integer) -> Type { es[idx] } "
+        "pure comptime fn non_empty(es: List<Type>) -> bool { list_len(Type, es) > 0 } "
+        "pure comptime fn tail_types(es: List<Type>) -> List<Type> { "
+        "    let n = list_len(Type, es); "
+        "    var out: List<Type> = []; "
+        "    var i: Integer = 1; "
+        "    while i < n { out = list_cat(Type, out, [es[i]]); i += 1; } "
+        "    out "
+        "} "
+        "pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
+        "impl Eq for u64 { fn eq(*self, other: *Self) -> bool { self.* == other.* } } "
+        "impl Eq for Tuple<> { fn eq(*self, _other: *Self) -> bool { true } } "
+        "impl Eq for Tuple<.Es = Es> "
+        "where Es: List<Type>, requires non_empty(Es), "
+        "requires TupleElemType(Es, 0) :- Eq, "
+        "requires Tuple<.Es = tail_types(Es)> :- Eq "
+        "{ fn eq(*self, _other: *Self) -> bool { true } } "
+        "struct NoEq { x: u64 } "
+        "fn check_eq(a: T, b: T) -> bool where T: Type, requires T :- Eq { a.as(Eq).eq(b.ref) } ";
+
+    -- Positive: inferred generic `check_eq` (deferred Bound goal in `call_goals`) + direct `.as(Eq)`.
+    let ok_tuple =
+        std
+            .fmt
+            .format(
+                "{}fn run(a: Tuple<u64, u64>, b: Tuple<u64, u64>) -> bool {{ "
+                "check_eq(a, b) and a.as(Eq).eq(b.ref) }}",
+                tuple_defs,
+            );
+    let _ = expr_tests
+        .program(ok_tuple.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("recursive tuple Eq failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: `Tuple<u64, NoEq>` fails the recursive element bound (`NoEq :- Eq`).
+    let bad_tuple =
+        std
+            .fmt
+            .format(
+                "{}fn run(a: Tuple<u64, NoEq>, b: Tuple<u64, NoEq>) -> bool {{ check_eq(a, b) }}",
+                tuple_defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_tuple.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                matches error ElabErr.TypeMismatch,
+        );
+
+    -- 2. `Type.predicates.is_bitvec(T)` Precision-0 blanket impls satisfy arbitrary widths
+    --    (`BitVec<31>`) without conflicting with concrete `BitVec<32>` and reject non-BitVec types.
+    let bv_defs =
+        "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
+        "pub trait Clone { fn clone(*self) -> Self; } "
+        "pub trait Copy :- Clone {} "
+        "impl Clone for T where T, requires Type.predicates.is_bitvec(T) { fn clone(*self) -> Self { self.* } } "
+        "impl Copy for T where T, requires Type.predicates.is_bitvec(T) {} "
+        "impl Clone for BitVec<32> { fn clone(*self) -> Self { self.* } } "
+        "impl Copy for BitVec<32> {} "
+        "struct Opaque { x: u32 } "
+        "fn dup(x: *T) -> T where T, requires T :- Copy { x.as(Clone).clone() } ";
+
+    let ok_bv =
+        std
+            .fmt
+            .format(
+                "{}fn run(a: *BitVec<31>, b: *BitVec<32>) -> BitVec<31> {{ let _ = dup(b); dup(a) }}",
+                bv_defs,
+            );
+    let _ = expr_tests.program(ok_bv.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("is_bitvec blanket failed {} {}", code, err'tag_name),
+    }
+
+    let bad_bv = std.fmt.format("{}fn run(o: *Opaque) -> Opaque {{ dup(o) }}", bv_defs);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_bv.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test deferred_bound_reduces_unpublished_comptime_predicates {
+    let source =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "const list_len: comptime fn(comptime T: Type, List<T>) -> Integer = .list_length'builtin; "
+        "const list_cat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> = .list_concat'builtin; "
+        "pub pure comptime fn TupleElemType(es: List<Type>, idx: Integer) -> Type { es[idx] } "
+        "pub pure comptime fn non_empty(es: List<Type>) -> bool { list_len(Type, es) > 0 } "
+        "pub pure comptime fn tail_types(es: List<Type>) -> List<Type> { "
+        "    let n = list_len(Type, es); "
+        "    var out: List<Type> = []; "
+        "    var i: Integer = 1; "
+        "    while i < n { out = list_cat(Type, out, [es[i]]); i += 1; } "
+        "    out "
+        "} "
+        "pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
+        "impl Eq for u64 { fn eq(*self, other: *Self) -> bool { self.* == other.* } } "
+        "impl Eq for Tuple<> { fn eq(*self, _other: *Self) -> bool { true } } "
+        "impl Eq for Tuple<.Es = Es> "
+        "where Es: List<Type>, requires non_empty(Es), "
+        "requires TupleElemType(Es, 0) :- Eq, "
+        "requires Tuple<.Es = tail_types(Es)> :- Eq "
+        "{ fn eq(*self, _other: *Self) -> bool { true } } "
+        "struct NoEq { x: u64 } "
+        "pub fn check_eq(a: T, b: T) -> bool where T: Type, requires T :- Eq { a.as(Eq).eq(b.ref) } "
+        "fn run_ok(a: Tuple<u64, u64>, b: Tuple<u64, u64>) -> bool { check_eq(a, b) } "
+        "fn run_bad(a: Tuple<u64, NoEq>, b: Tuple<u64, NoEq>) -> bool { check_eq(a, b) }";
+
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    let range = fc.ref.decls.register_hir(file.ref);
+    var unit_in = UnitInput.new(file.ref, range).unwrap();
+    unit_in.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, unit_in);
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        for i in 0usize..range.len_usize() {
+            let decl = unit_in.decl(i).unwrap();
+            continue while unit_in.owner(decl).unwrap().item_tag
+                matches .mod_def or .use_stmt or .impl_use_stmt;
+            let sig = infra_headers.elaborate_decl_sig(pt.ref, unit_in, decl)# {
+                luna_base.emit_diag(_) => {},
+            }
+            std
+                .panic
+                .assert(
+                    fc
+                        .ref
+                        .decls
+                        .set_signature(
+                            decl,
+                            luna_pool.TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap(),
+                        ),
+                );
+        }
+    }
+    for i in 0usize..range.len_usize() {
+        let decl = unit_in.decl(i).unwrap();
+        let row = unit_in.owner(decl).unwrap();
+        continue while row.item_tag != .const_def or ingest.compiler_symbol(unit_in, decl).is_none();
+        let term = infra_eval.builtin_value(fc.ref, unit_in, decl, row.body.unwrap()).unwrap();
+        let value = luna_pool.FrozenConstant.from_term(fc.ref.pool, term).unwrap();
+        std.panic.assert(fc.ref.decls.set_const_value(decl, value));
+    }
+    var candidates = luna_fcu.ImplIndexBuilder.new();
+    let built = infra_impls.collect_impls(fc.ref, unit_in, candidates.ref)# {
+        luna_base.emit_diag(_) => {},
+    }
+    std.panic.assert(built matches _!);
+    fc.ref.impl_index.* = candidates.freeze();
+
+    -- Deliberately elaborate `run_ok` / `run_bad` BEFORE `TupleElemType` / `non_empty` / `tail_types`
+    -- bodies are published in `fc.decls`, mirroring `driver/src/jobs.fl`'s local-before-public order.
+    var pt = PerThread<fc.ref>.new(0u8);
+    let ok_id = infra_tests.find(fc.ref, unit_in, "run_ok");
+    let ok_res = freeze.elaborate_fn_body(pt.ref, unit_in, ok_id)# {
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("unpublished deferred bound failed {} {}", d.code.number, d.message.as_str()),
+    }
+    std.panic.assert(ok_res matches _!);
+
+    let bad_id = infra_tests.find(fc.ref, unit_in, "run_bad");
+    let bad_res = freeze.elaborate_fn_body(pt.ref, unit_in, bad_id)# {
+        luna_base.emit_diag(_) => {},
+    }
+    std.panic.assert(bad_res matches error ElabErr.TypeMismatch);
+}
+
+test recursive_tuple_eq_with_self_referential_list_slice_methods {
+    -- Mirrors `library/builtin/types/{equality,tuple}.fl` + `library/meta/data/list.fl`:
+    -- `es.slice(1, es.len())` invokes `es.len()` while `es` is the `by_ref` receiver
+    -- of `slice`, and `TupleElemType` takes `idx: usize` with `es.get(idx.as(Integer))`.
+    let defs =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "const list_len: comptime fn(comptime T: Type, List<T>) -> Integer = .list_length'builtin; "
+        "const list_cat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> = .list_concat'builtin; "
+        "impl List<T> where T { "
+        "    pub pure comptime fn len(self) -> Integer { list_len(T, self) } "
+        "    pub pure comptime fn get(self, index: Integer) -> ?T { "
+        "        if index < 0 or index >= self.len() { return null; } self[index] "
+        "    } "
+        "    pub comptime fn append(self, value: T) { self = list_cat(T, self, [value]); } "
+        "    comptime fn append_range(self, values: List<T>, start: Integer, end: Integer) { "
+        "        for index in start..end { self.append(values[index]); } "
+        "    } "
+        "    pub comptime fn slice(self, start: Integer, end: Integer) -> ?List<T> { "
+        "        let count = self.len(); "
+        "        if start < 0 or end < start or end > count { return null; } "
+        "        var output: List<T> = []; "
+        "        output.append_range(self, start, end); "
+        "        output "
+        "    } "
+        "} "
+        "pub pure comptime fn TupleElemType(es: List<Type>, idx: usize) -> Type { "
+        "    es.get(idx.as(Integer)) match { elem? => elem, null => void } "
+        "} "
+        "pure comptime fn tuple_non_empty(es: List<Type>) -> bool { es.len() > 0 } "
+        "pure comptime fn tuple_tail_types(es: List<Type>) -> List<Type> { "
+        "    es.slice(1, es.len()) match { sliced? => sliced, null => [] } "
+        "} "
+        "pub trait Eq { fn eq(*self, other: *Self) -> bool; } "
+        "impl Eq for u64 { fn eq(*self, other: *Self) -> bool { self.* == other.* } } "
+        "impl Eq for Tuple<> { fn eq(*self, _other: *Self) -> bool { true } } "
+        "impl Eq for Tuple<.Es = Es> "
+        "where Es: List<Type>, requires tuple_non_empty(Es), "
+        "requires TupleElemType(Es, 0) :- Eq, "
+        "requires Tuple<.Es = tuple_tail_types(Es)> :- Eq "
+        "{ fn eq(*self, _other: *Self) -> bool { true } } "
+        "struct NoEq { x: u64 } "
+        "fn assert_eq(a: T, b: T) -> void where T: Type, requires T :- Eq { let _ = a.as(Eq).eq(b.ref); } ";
+
+    var code = 0u16;
+    let ok =
+        std.fmt.format("{}fn run(a: Tuple<u64, u64>, b: Tuple<u64, u64>) {{ assert_eq(a, b); }}", defs);
+    let _ = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("real List.slice Tuple<u64, u64> Eq failed {} {}", code, err'tag_name),
+    }
+
+    let bad =
+        std.fmt.format("{}fn run(a: Tuple<u64, NoEq>, b: Tuple<u64, NoEq>) {{ assert_eq(a, b); }}", defs);
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

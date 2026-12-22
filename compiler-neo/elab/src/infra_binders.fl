@@ -327,7 +327,7 @@ impl:binders Binder {
             modify(self, binder, values, substitutions)
                 and read(args, names, named, addresses, .heap, .external)
                 and write(.heap, .external)
-                and kill(.heap, .external)
+                and kill(self.fc.*.decls, self.fc.*.pool, .heap, .external)
                 and system(),
     {
         let fc = self.fc.*;
@@ -419,14 +419,15 @@ impl:binders Binder {
             if has(parameter.flags, 1u16) {
                 return error ElabErr.InvalidType while fc.pool.sort(actual) != .runtime_val;
 
+                var address_ref: ?TypeRef = if address is a? do { TypeRef.pure_core(a) } else { null }
                 if self.runtime_scope.* is live? do {
                     if fc.pool.tag_of(actual) == RawTermTag.hole {
                         let ordinal = fc.pool.data_of(actual)'bitvec[0..16].as(usize);
-                        address = live.carriers.get(ordinal).ok_or(ElabErr.InvalidType)!;
+                        address_ref = live.carriers.get(ordinal).ok_or(ElabErr.InvalidType)!;
                     }
                 }
 
-                if address is carrier? do {
+                if address_ref is raw_carrier? do {
                     let formal =
                         fc
                             .pool
@@ -443,7 +444,30 @@ impl:binders Binder {
                         formal
                     }
 
-                    return error ElabErr.TypeMismatch while raw != TermId.ty_any and carrier != raw;
+                    if raw != TermId.ty_any {
+                        var peeled = raw_carrier;
+                        for _ in 0usize..128usize {
+                            break while fc.pool.tag_of(peeled.core) != RawTermTag.refinement
+                                or fc.pool.extra_slice(peeled.core).len != 3u32
+                                or fc.pool.extra_word(peeled.core, 1usize)
+                                    != TermId.ty_reachability.raw_u32();
+                            let base =
+                                TermId.from_raw(fc.pool.extra_word(peeled.core, 0usize).unwrap()).unwrap();
+                            peeled = TypeRef.with_env(base, peeled.env);
+                        }
+                        let live_env = if self.runtime_scope.* is live? do {
+                            fc.pool.intern_env(live.atoms.as_slice())
+                        } else {
+                            luna_pool.RuntimeEnvId.empty
+                        }
+                        let expected_ty =
+                            fc
+                                .pool
+                                .try_instantiate(TypeRef.with_env(raw, live_env), Slice<TypeRef>.empty())
+                                .unwrap();
+                        let actual_ty = fc.pool.try_instantiate(peeled, Slice<TypeRef>.empty()).unwrap();
+                        return error ElabErr.TypeMismatch while actual_ty != expected_ty;
+                    }
                 }
             } else {
                 return error ElabErr.TypeMismatch while address.is_some();

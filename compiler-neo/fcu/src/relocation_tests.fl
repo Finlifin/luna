@@ -289,6 +289,7 @@ test negative_impl_flag_survives_flimg_and_rejects_opposite_polarity_overlap {
 use luna_base.ExtraSlice;
 use luna_pool.TypeLayout;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use publication.VerificationRecord;
 use std.sync.Send;
 use verify_summary.FnVerificationSummary;
 
@@ -302,8 +303,15 @@ struct Publish {
 unsafe impl Send for Publish {}
 
 impl Task for Publish {
-    fn run(self, worker: usize) -> Control {
-        let table = self.fc.decls;
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes
+            modify(self.fc)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.fc.decls.storage, .heap, .external)
+                and system(),
+    {
         let id = DeclId.new(self.i).unwrap();
         let item = DeclId.new(63u32 - self.i).unwrap();
         let core = (self.i % 2u32 == 0u32).select(TermId.ty_u8, TermId.ty_u32);
@@ -318,22 +326,24 @@ impl Task for Publish {
             is_zst: false,
         }
 
-        std.panic.assert(table.set_signature(id, luna_pool.TypeId.from_term(self.fc.pool, core).unwrap()));
-        std.panic.assert(table.set_fields(id, fields.as_slice()));
-        std.panic.assert(table.set_layout(id, layout, offsets.as_slice()));
-        std.panic.assert(table.set_associated(id, assoc_items.as_slice()));
+        let sig_ty = luna_pool.TypeId.from_term(self.fc.pool, core).unwrap();
+        std.panic.assert(self.fc.decls.set_signature(id, sig_ty));
+        std.panic.assert(self.fc.decls.set_fields(id, fields.as_slice()));
+        std.panic.assert(self.fc.decls.set_layout(id, layout, offsets.as_slice()));
+        std.panic.assert(self.fc.decls.set_associated(id, assoc_items.as_slice()));
 
         let words = [self.i, item.raw_u32()];
         var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
-        cert.cleanup_sites = table.append_extra(words.as_slice());
+        cert.cleanup_sites = self.fc.decls.append_extra(words.as_slice());
 
-        let sealed = table.seal_summary(self.fc.pool, cert).unwrap();
-        std.panic.assert(table.set_summary(id, sealed));
-        std.panic.assert_eq(table.summary_word(sealed.cleanup_sites, 0usize), self.i);
-        std.panic.assert_eq(table.signature(id).unwrap().term(), core);
-        std.panic.assert_eq(table.field_type(id, 0usize), core);
-        std.panic.assert_eq(table.associated(id, 0usize), item);
-        std.panic.assert_eq(table.layout_offset(table.layout(id).unwrap(), 0usize), self.i.as(u64));
+        let sealed = self.fc.decls.seal_summary(self.fc.pool, cert).unwrap();
+        std.panic.assert(self.fc.decls.set_summary(id, sealed));
+        std.panic.assert_eq(self.fc.decls.summary_word(sealed.cleanup_sites, 0usize), self.i);
+        std.panic.assert_eq(self.fc.decls.signature(id).unwrap().term(), core);
+        std.panic.assert_eq(self.fc.decls.field_type(id, 0usize), core);
+        std.panic.assert_eq(self.fc.decls.associated(id, 0usize), item);
+        let saved_layout = self.fc.decls.layout(id).unwrap();
+        std.panic.assert_eq(self.fc.decls.layout_offset(saved_layout, 0usize), self.i.as(u64));
         Control.proceed
     }
 }
@@ -372,4 +382,153 @@ test parallel_publication_keeps_ordered_slabs {
         std.panic.assert_eq(fc.field_type(id, 0usize), fc.signature(id).unwrap().unwrap().term());
     }
     std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test spec_flag_survives_flimg_without_verification_summary {
+    let path = std.fmt.format("/tmp/luna-spec-meta-{}.flimg", std.process.id());
+    let key = do {
+        var up = Fcu.new(TargetSpec.host_x86_64_linux());
+        let free_spec =
+            up.ref.decls.add(.name = up.ref.strings.intern("empty_view").unwrap(), .exported = true);
+        let member_spec = up.ref.decls.add(.name = up.ref.strings.intern("length").unwrap());
+        let _ = up.ref.decls.add(.name = up.ref.strings.intern("push").unwrap(), .exported = true);
+        std.panic.assert(up.ref.decls.mark_spec(free_spec));
+        std.panic.assert(up.ref.decls.mark_spec(member_spec));
+        up.export_flimg(PackageId.new(1u16).unwrap(), path.as_str()).unwrap()
+    }
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let d0 = DeclId.new(0u32).unwrap();
+    let d1 = DeclId.new(1u32).unwrap();
+    let d2 = DeclId.new(2u32).unwrap();
+    std.panic.assert(fc.summary(d0).unwrap().is_none());
+    std.panic.assert(fc.summary(d1).unwrap().is_none());
+    std.panic.assert(fc.metadata(d0).unwrap().is_spec);
+    std.panic.assert(fc.metadata(d1).unwrap().is_spec);
+    std.panic.assert(not fc.metadata(d2).unwrap().is_spec);
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test ephemeral_staged_terms_are_excluded_from_flimg_export {
+    let ok_path = std.fmt.format("/tmp/luna-staged-ok-{}.flimg", std.process.id());
+    let bad_path = std.fmt.format("/tmp/luna-staged-bad-{}.flimg", std.process.id());
+
+    let key = do {
+        var up = Fcu.new(TargetSpec.host_x86_64_linux());
+        let staged = up.ref.pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32);
+        let ptr_staged = up.ref.pool.alloc_term(RawTermTag.pointer, staged.raw_u32());
+        let fn_staged_words = [ptr_staged.raw_u32(), 0u32];
+        let _ = up.ref.pool.intern(RawTermTag.function, 0u32, fn_staged_words.as_slice());
+
+        let target = up.ref.decls.add(.name = up.ref.strings.intern("Lib").unwrap(), .exported = true);
+        let method =
+            up.ref.decls.add(.name = up.ref.strings.intern("instantiate").unwrap(), .public_member = true);
+        let real_ty = up.ref.pool.alloc_term(RawTermTag.nominal_nullary, target.raw_u32());
+        let fn_real_words = [real_ty.raw_u32(), 0u32];
+        let fn_real = up.ref.pool.intern(RawTermTag.function, 0u32, fn_real_words.as_slice());
+        std
+            .panic
+            .assert(
+                up
+                    .ref
+                    .decls
+                    .set_signature(method, luna_pool.TypeId.from_term(up.ref.pool, fn_real).unwrap()),
+            );
+        up.export_flimg(PackageId.new(1u16).unwrap(), ok_path.as_str()).unwrap()
+    }
+
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(ok_path.as_str(), key).unwrap();
+    let mounted_method = DeclId.new(1u32).unwrap();
+    let meta = fc.metadata(mounted_method).unwrap();
+    std.panic.assert(meta.public_member and not meta.exported);
+    let sig = fc.signature(mounted_method).unwrap().unwrap().term();
+    std.panic.assert_eq(fc.ref.pool.tag_of(sig), RawTermTag.function);
+
+    var leaking = Fcu.new(TargetSpec.host_x86_64_linux());
+    let staged = leaking.ref.pool.alloc_term(RawTermTag.rigid_type, 0x8000_0001u32);
+    let ptr_staged = leaking.ref.pool.alloc_term(RawTermTag.pointer, staged.raw_u32());
+    let bad_decl = leaking.ref.decls.add(.name = leaking.ref.strings.intern("leak").unwrap());
+    std
+        .panic
+        .assert(
+            leaking
+                .ref
+                .decls
+                .set_signature(bad_decl, luna_pool.TypeId.from_term(leaking.ref.pool, ptr_staged).unwrap()),
+        );
+    std
+        .panic
+        .assert(
+            leaking.export_flimg(PackageId.new(2u16).unwrap(), bad_path.as_str())
+                matches error FlimgErr.InvalidHandle,
+        );
+
+    std.fs.remove_file(ok_path.as_str()).unwrap();
+}
+
+test certificate_effect_members_roundtrip_and_relocate_across_nonzero_decl_base {
+    let spacer_path = std.fmt.format("/tmp/luna-em-spacer-{}.flimg", std.process.id());
+    let prefix_path = std.fmt.format("/tmp/luna-em-prefix-{}.flimg", std.process.id());
+    let target_path = std.fmt.format("/tmp/luna-em-target-{}.flimg", std.process.id());
+
+    let spacer_key = save(spacer_path.as_str(), "Spacer").unwrap();
+    let prefix_key = do {
+        var pre = Fcu.new(TargetSpec.host_x86_64_linux());
+        let _ = pre.ref.decls.add(.name = pre.ref.strings.intern("pad0").unwrap(), .exported = true);
+        let _ =
+            pre.ref.decls.add(.name = pre.ref.strings.intern("imported_view").unwrap(), .exported = true);
+        let _ = pre.ref.decls.add(.name = pre.ref.strings.intern("pad2").unwrap(), .exported = true);
+        pre.export_flimg(PackageId.new(0u16).unwrap(), prefix_path.as_str()).unwrap()
+    }
+
+    let target_key = do {
+        var up = Fcu.new(TargetSpec.host_x86_64_linux());
+        up.mount_upstream_flimg(prefix_path.as_str(), prefix_key).unwrap();
+        let imported_view = DeclId.new(1u32).unwrap();
+        let local_view =
+            up.ref.decls.add(.name = up.ref.strings.intern("alloc_state_view").unwrap(), .exported = true);
+        let helper = up.ref.decls.add(.name = up.ref.strings.intern("args_alloc").unwrap());
+        let plain = up.ref.decls.add(.name = up.ref.strings.intern("plain").unwrap());
+
+        let words = [7u32, 8u32, 9u32];
+        var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+        cert.cleanup_sites = ExtraSlice.new(0u32, 3u32).unwrap();
+        let sealed = cert.seal(up.ref.pool, words.as_slice()).unwrap();
+        let em = [0u32, local_view.raw_u32(), 1u32, imported_view.raw_u32()];
+        let recs =
+            [
+                VerificationRecord {
+                    decl: helper,
+                    summary: sealed,
+                    words: words.as_slice(),
+                    effect_members: em.as_slice(),
+                },
+                VerificationRecord { decl: plain, summary: sealed, words: words.as_slice() },
+            ];
+        std.panic.assert(up.ref.decls.publish_verified(up.ref.pool, recs.as_slice()));
+        up.export_flimg(PackageId.new(1u16).unwrap(), target_path.as_str()).unwrap()
+    }
+
+    -- Mount `spacer` (0..1) ahead of `prefix` (1..4) and `target` (4..7) so
+    -- both local (`3 -> 4`) and imported (`1 -> 2`) `effect_members` relocate.
+    var reader = Fcu.new(TargetSpec.host_x86_64_linux());
+    reader.mount_upstream_flimg(spacer_path.as_str(), spacer_key).unwrap();
+    reader.mount_upstream_flimg(prefix_path.as_str(), prefix_key).unwrap();
+    reader.mount_upstream_flimg(target_path.as_str(), target_key).unwrap();
+
+    let mounted_helper = DeclId.new(5u32).unwrap();
+    let mounted_plain = DeclId.new(6u32).unwrap();
+    let cert_helper = reader.certificate(mounted_helper).unwrap().unwrap();
+    std.panic.assert_eq(cert_helper.effect_members.len(), 4usize);
+    std.panic.assert_eq(cert_helper.effect_members.get(0usize), 0u32);
+    std.panic.assert_eq(cert_helper.effect_members.get(1usize), 4u32);
+    std.panic.assert_eq(cert_helper.effect_members.get(2usize), 1u32);
+    std.panic.assert_eq(cert_helper.effect_members.get(3usize), 2u32);
+    let cert_plain = reader.certificate(mounted_plain).unwrap().unwrap();
+    std.panic.assert(cert_plain.effect_members.is_empty());
+
+    std.fs.remove_file(spacer_path.as_str()).unwrap();
+    std.fs.remove_file(prefix_path.as_str()).unwrap();
+    std.fs.remove_file(target_path.as_str()).unwrap();
 }

@@ -21,7 +21,7 @@ struct RuntimeScope {
     slots: Slice<LocalIdx>,
     locals: Slice<luna_body_ir.LocalMeta>,
     atoms: Vec<RuntimeAtom> = Vec<RuntimeAtom>.new(),
-    carriers: Vec<TermId> = Vec<TermId>.new(),
+    carriers: Vec<TypeRef> = Vec<TypeRef>.new(),
 }
 
 impl RuntimeScope {
@@ -48,10 +48,12 @@ impl RuntimeScope {
                 or self.atoms.len() > u16.MAX.as(usize);
             let hole = pool.runtime_hole(self.atoms.len().as(u16));
             var atom = RuntimeAtom.local_slot(slot.raw_u32());
-            var carrier = entry.ty.core;
+            var carrier = entry.ty;
             if address {
                 atom.payload_b = 1u32;
-                carrier = pool.alloc_term(RawTermTag.pointer, carrier.raw_u32());
+                carrier =
+                    TypeRef
+                        .with_env(pool.alloc_term(RawTermTag.pointer, carrier.core.raw_u32()), carrier.env);
             }
             self.atoms.push(atom);
             self.carriers.push(carrier);
@@ -91,17 +93,27 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let formals = body.env_params_slice();
+        let use_instance =
+            self.unit.*.normalized_instance.*
+                and not self.unit.*.instance_runtime.*.is_empty()
+                and fc.pool.env_len(self.unit.*.instance_runtime.*) == formals.len();
         for i in 0usize..formals.len() {
-            scope
-                .atoms
-                .push(
-                    RuntimeAtom {
-                        kind: .rigid_param,
-                        payload_a: self.unit.*.owner.*.raw_u32(),
-                        payload_b: i.as(u32),
-                    },
-                );
-            scope.carriers.push(formals[i].ty.*);
+            let atom = if use_instance {
+                fc.pool.env_atom(self.unit.*.instance_runtime.*, i).unwrap()
+            } else {
+                RuntimeAtom {
+                    kind: .rigid_param,
+                    payload_a: self.unit.*.owner.*.raw_u32(),
+                    payload_b: i.as(u32),
+                }
+            }
+            scope.atoms.push(atom);
+            let formal_carrier = if formals[i].local.*.index() < body.locals_slice().len() {
+                body.locals_slice()[formals[i].local.*.index()].ty.*
+            } else {
+                TypeRef.pure_core(formals[i].ty.*)
+            }
+            scope.carriers.push(formal_carrier);
         }
 
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
@@ -118,6 +130,60 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let args = self.field_arguments()!;
         if not args.is_empty() {
+            let (instance, _) = self.field_defaults.get(self.field_defaults.len() - 1usize).unwrap();
+            if instance.has_runtime_env() {
+                scope.atoms.clear();
+                scope.carriers.clear();
+                for i in 0usize..fc.pool.env_len(instance.env) {
+                    let atom = fc.pool.env_atom(instance.env, i).unwrap();
+                    scope.atoms.push(atom);
+                    let carrier = atom.kind match {
+                        .local_slot => {
+                            let idx = atom.payload_a.as(usize);
+                            if idx < body.locals_slice().len() {
+                                let base = body.locals_slice()[idx].ty.*;
+                                if atom.payload_b == 1u32 {
+                                    TypeRef
+                                        .with_env(
+                                            fc.pool.alloc_term(RawTermTag.pointer, base.core.raw_u32()),
+                                            base.env,
+                                        )
+                                } else {
+                                    base
+                                }
+                            } else {
+                                TypeRef.pure_core(TermId.ty_any)
+                            }
+                        },
+                        .rigid_param => {
+                            let idx = atom.payload_b.as(usize);
+                            if atom.payload_a == self.unit.*.owner.*.raw_u32() and idx < formals.len() {
+                                if formals[idx].local.*.index() < body.locals_slice().len() {
+                                    body.locals_slice()[formals[idx].local.*.index()].ty.*
+                                } else {
+                                    TypeRef.pure_core(formals[idx].ty.*)
+                                }
+                            } else {
+                                TypeRef.pure_core(TermId.ty_any)
+                            }
+                        },
+                        .global_singleton => {
+                            if DeclId.new(atom.payload_a) is d? do {
+                                if self.signature(d) is gsig! do {
+                                    TypeRef
+                                        .pure_core(fc.pool.alloc_term(RawTermTag.pointer, gsig.raw_u32()))
+                                } else {
+                                    TypeRef.pure_core(TermId.ty_any)
+                                }
+                            } else {
+                                TypeRef.pure_core(TermId.ty_any)
+                            }
+                        },
+                        _ => TypeRef.pure_core(TermId.ty_any),
+                    }
+                    scope.carriers.push(carrier);
+                }
+            }
             binder.alias_args = args.as_slice();
         } else if self.input.default_owner.*.is_none() {
             binder.alias_args = sigs.unit_alias_args(self.unit.*);
@@ -236,6 +302,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     if not any_carrier {
                         self.check_carrier(inner, actual, clauses, domain.env)!;
                     }
+                    if atom.kind == .global_singleton {
+                        return atom;
+                    }
 
                     let _ = self
                         .unit
@@ -318,8 +387,16 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn quote_local(*self, local: LocalIdx, parameter: bool) -> !ElabErr RuntimeAtom {
         return RuntimeAtom.local_slot(local.raw_u32()) while not parameter;
         let env = self.unit.*.body.body.env_params_slice();
+        let use_instance =
+            self.unit.*.normalized_instance.*
+                and not self.unit.*.instance_runtime.*.is_empty()
+                and fc.pool.env_len(self.unit.*.instance_runtime.*) == env.len();
         for i in 0usize..env.len() {
             if env[i].local.* == local {
+                let hole = env[i].hole_index.*.as(usize);
+                if use_instance and hole < fc.pool.env_len(self.unit.*.instance_runtime.*) {
+                    return fc.pool.env_atom(self.unit.*.instance_runtime.*, hole).unwrap();
+                }
                 return RuntimeAtom {
                     kind: .rigid_param,
                     payload_a: self.unit.*.owner.*.raw_u32(),
@@ -476,8 +553,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         receiver: RuntimeEnvId,
         clauses: *Clauses,
         args: *Vec<calls.Argument>,
+        .extra_env: RuntimeEnvId = RuntimeEnvId.empty,
     ) -> !ElabErr RuntimeEnvId {
-        let open_env = fc.pool.compose_env(receiver, clauses.env.*);
+        var open_env = fc.pool.compose_env(receiver, clauses.env.*);
+        if not extra_env.is_empty() {
+            open_env = fc.pool.compose_env(open_env, extra_env);
+        }
         var atoms = Vec<RuntimeAtom>.new();
         for i in 0usize..fc.pool.env_len(clauses.env.*) {
             atoms.push(fc.pool.env_atom(clauses.env.*, i).unwrap());
@@ -509,7 +590,10 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             count += 1usize;
         }
         clauses.env.* = fc.pool.intern_env(atoms.as_slice());
-        let env = fc.pool.compose_env(receiver, clauses.env.*);
+        var env = fc.pool.compose_env(receiver, clauses.env.*);
+        if not extra_env.is_empty() {
+            env = fc.pool.compose_env(env, extra_env);
+        }
         for i in 0usize..args.len() {
             let a = args.get(i).unwrap();
             let v? = a.value else { continue; }
@@ -893,4 +977,170 @@ test explicit_type_arguments_preserve_caller_runtime_environment {
     let body = expr_tests.program(source, code.ref).unwrap();
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(expr_tests.contains(body.ref, RawOp.function_instance));
+}
+
+test quote_param_specialization_instantiates_carrier_and_resolves_inline_identity {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "struct SysAlloc {} "
+        "struct ArenaAlloc {} "
+        "static GLOBAL: SysAlloc = SysAlloc {} "
+        "struct Id where quote x: lift Type.vars.Any {} "
+        "enum AllocErr { Oom } "
+        "enum IoErr { Failed } "
+        "pure comptime fn DecideAllocErr(quote a: lift Type.vars.Any) -> List<Type> { "
+        "    if Id<a> == Id<GLOBAL.ref> { [] } else { [AllocErr] } "
+        "} "
+        "fn abort_now() -> NoReturn { while true {} } "
+        "fn inner() -> ![IoErr, AllocErr] u32 where A, quote alloc: lift *A { 42u32 } "
+        "fn outer() -> !DecideAllocErr(alloc) !IoErr u32 "
+        "where .A: Type = SysAlloc, quote .alloc: lift *A = GLOBAL.ref { "
+        "    inline if Id<alloc> == Id<GLOBAL.ref> { "
+        "        inner<A, alloc>()! { AllocErr.Oom => abort_now(), } "
+        "    } else { "
+        "        inner<A, alloc>() "
+        "    } "
+        "}";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        luna_base.emit_diag(d) => std.panic.panic("quote spec impl diag {}", d.code.number),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let names = ["abort_now", "inner", "outer"];
+    for i in 0usize..names.len() {
+        let id = infra_tests.find(fc.ref, input, names[i].*);
+        let published = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+            luna_base.emit_diag(
+                d,
+            ) => std.panic.panic("quote spec body {} {} {}", names[i].*, d.code.number, d.message.as_str()),
+        }
+        published.unwrap();
+    }
+
+    let outer_id = infra_tests.find(fc.ref, input, "outer");
+    let sys_id = infra_tests.find(fc.ref, input, "SysAlloc");
+    let arena_id = infra_tests.find(fc.ref, input, "ArenaAlloc");
+    let global_id = infra_tests.find(fc.ref, input, "GLOBAL");
+    let sys_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, sys_id.raw_u32());
+    let arena_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, arena_id.raw_u32());
+    let summary =
+        luna_fcu.FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
+    std.panic.assert(fc.ref.decls.set_summary(outer_id, sealed));
+
+    -- 1. Default global singleton allocator selects the `then` branch (with `error_elim`)
+    --    and binds `alloc`'s local type to `*SysAlloc` with zero open inline control.
+    let global_env =
+        fc
+            .ref
+            .pool
+            .intern_env([RuntimeAtom.global(GlobalRuntimeId.new(global_id.raw_u32()).unwrap())].as_slice());
+    let def_spec = freeze
+        .elaborate_verified_instance(
+            pt.ref,
+            input,
+            outer_id,
+            [ty(sys_ty)].as_slice(),
+            .runtime = global_env,
+        )# {
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("default spec diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let def_body = def_spec.unwrap();
+    std.panic.assert(not def_body.flags.has_inline_control);
+    std.panic.assert(expr_tests.contains(def_body.ref, RawOp.error_elim));
+
+    -- 2. Custom non-global allocator (`rigid_param`) selects the `else` branch (no `error_elim`),
+    --    instantiates `alloc` to `*ArenaAlloc`, and resolves `DecideAllocErr(alloc)` -> `[AllocErr]`.
+    let custom_env =
+        fc
+            .ref
+            .pool
+            .intern_env(
+                [RuntimeAtom { kind: .rigid_param, payload_a: outer_id.raw_u32(), payload_b: 0u32 }]
+                    .as_slice(),
+            );
+    let custom_spec = freeze
+        .elaborate_verified_instance(
+            pt.ref,
+            input,
+            outer_id,
+            [ty(arena_ty)].as_slice(),
+            .runtime = custom_env,
+        )# {
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("custom spec diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let custom_body = custom_spec.unwrap();
+    std.panic.assert(not custom_body.flags.has_inline_control);
+    std.panic.assert(not expr_tests.contains(custom_body.ref, RawOp.error_elim));
+}
+
+test dependent_quote_struct_carrier_preserves_env_and_rejects_mismatch {
+    var code = 0u16;
+    let defs =
+        "struct SysAlloc {} "
+        "struct ArenaAlloc {} "
+        "static GLOBAL: SysAlloc = SysAlloc {} "
+        "struct Tree where .A: Type = SysAlloc, quote .alloc: lift *A = GLOBAL.ref { x: u32 } "
+        "struct View where .A: Type = SysAlloc, quote .alloc: lift *A = GLOBAL.ref, "
+        "quote tree: *Tree<.A = A, .alloc = alloc> { id: u32 } "
+        "struct DefaultOnlyView where quote tree: *Tree { id: u32 } ";
+
+    -- Positive 1: default global allocator nested dependent quote struct literal.
+    let ok_default =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ let t = Tree {{ x: 1u32 }}; let v = View<.tree = t.ref> {{ id: 2u32 }}; v.id }}",
+                defs,
+            );
+    let b1 = expr_tests.program(ok_default.as_str(), code.ref)! {
+        err => std.panic.panic("default dependent quote struct failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(b1.ref, RawOp.record));
+
+    -- Positive 2: custom local allocator nested dependent quote struct literal.
+    let ok_custom =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let a = ArenaAlloc {{}}; "
+                "let t = Tree<.A = ArenaAlloc, .alloc = a.ref> {{ x: 1u32 }}; "
+                "let v = View<.A = ArenaAlloc, .alloc = a.ref, .tree = t.ref> {{ id: 3u32 }}; "
+                "v.id }}",
+                defs,
+            );
+    let b2 = expr_tests.program(ok_custom.as_str(), code.ref)! {
+        err => std.panic.panic("custom dependent quote struct failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(b2.ref, RawOp.record));
+
+    -- Negative: passing an arena-backed Tree where DefaultOnlyView requires default allocator must fail.
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let a = ArenaAlloc {{}}; "
+                "let t = Tree<.A = ArenaAlloc, .alloc = a.ref> {{ x: 1u32 }}; "
+                "let v = DefaultOnlyView<t.ref> {{ id: 4u32 }}; "
+                "v.id }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }

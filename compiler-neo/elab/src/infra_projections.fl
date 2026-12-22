@@ -33,6 +33,38 @@ impl:projections Binder {
         name: SymId,
         .spec_method: bool = false,
     ) -> !ElabErr ?TermId {
+        if self.input.*.for_decl(iface).is_none() {
+            let fc = self.fc.*;
+            let member? = self.member(iface, name) else { return null; }
+            let md = fc.metadata(member)! {
+                _ => return null,
+            }
+            var tag = RawTermTag.associated_value;
+            if spec_method {
+                return null while not md.is_spec;
+            } else {
+                return null while md.is_spec or md.comptime_phase;
+                let sig_opt = fc.signature(member)! {
+                    _ => return null,
+                }
+                let sig? = sig_opt else { return null; }
+                if sigs.function_core(fc, sig.term()) is core? do {
+                    return null while not sigs.is_comptime_decl(fc, member)
+                        or fc.pool.extra_word(core, 0usize) != TermId.ty_type.raw_u32();
+                } else if sig.term() == TermId.ty_type {
+                    tag = RawTermTag.associated_type;
+                }
+            }
+            var words = Vec<u32>.new();
+            words.push(iface.raw_u32());
+            words.push(member.raw_u32());
+            words.push(base.raw_u32());
+            words.push(args.len().as(u32));
+            for i in 0usize..args.len() {
+                words.push(args[i].*.raw_u32());
+            }
+            return fc.pool.intern(tag, 0u32, words.as_slice());
+        }
         var scope = self.nested(iface)!;
         return null while scope.owner.item_tag != .trait_def;
         let file = scope.input;
@@ -284,28 +316,56 @@ impl:projections Binder {
 
         let member =
             DeclId.new(pool.extra_word(target, 1usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
-        var binder = self.nested(member)!;
-        let scope = binder.input.hir;
-        let annotation = binder.expression(binder.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
-        let .expr(kind) = scope.element(annotation).unwrap() else { return error ElabErr.InvalidCall; }
-        let family = scope.expr_tag(kind).unwrap();
-        return error ElabErr.InvalidCall while not (family matches .ty_for or .ty_fn or .ty_nf_fn)
-            or nf != (family != .ty_fn);
-        let output = binder.expression(annotation, 0usize).ok_or(ElabErr.InvalidType)!;
-        return error ElabErr.InvalidType while binder.resolve(output)! != TermId.ty_type;
-
         var count = 0usize;
-        for i in 0usize..scope.node(annotation).unwrap().children.len_usize() {
-            let edge = binder.child(annotation, i)!;
-            let param = scope.node(edge).unwrap();
-            continue while not (param.element matches .clause(.parameter));
-            return error ElabErr.InvalidCall while count >= args.len();
+        if self.input.*.for_decl(member).is_some() {
+            var binder = self.nested(member)!;
+            let scope = binder.input.hir;
+            let annotation = binder.expression(binder.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
+            let .expr(kind) = scope.element(annotation).unwrap() else { return error ElabErr.InvalidCall; }
+            let family = scope.expr_tag(kind).unwrap();
+            return error ElabErr.InvalidCall while not (family matches .ty_for or .ty_fn or .ty_nf_fn)
+                or nf != (family != .ty_fn);
+            let output = binder.expression(annotation, 0usize).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.InvalidType while binder.resolve(output)! != TermId.ty_type;
 
-            let domain = binder.domain_sort(edge, param);
-            let sort = pool.sort(args[count].*);
-            return error ElabErr.InvalidType while (domain == 0u32 and sort != .ty)
-                or (domain == 1u32 and sort != .comptime_val);
-            count += 1usize;
+            for i in 0usize..scope.node(annotation).unwrap().children.len_usize() {
+                let edge = binder.child(annotation, i)!;
+                let param = scope.node(edge).unwrap();
+                continue while not (param.element matches .clause(.parameter));
+                return error ElabErr.InvalidCall while count >= args.len();
+
+                let domain = binder.domain_sort(edge, param);
+                let sort = pool.sort(args[count].*);
+                return error ElabErr.InvalidType while (domain == 0u32 and sort != .ty)
+                    or (domain == 1u32 and sort != .comptime_val);
+                count += 1usize;
+            }
+        } else {
+            let fc = self.fc.*;
+            let sig_opt = fc.signature(member)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            let sig? = sig_opt else { return error ElabErr.InvalidDeclaration; }
+            var raw = sig.term();
+            while pool.tag_of(raw) matches .pure_function or .unsafe_function {
+                raw = TermId.from_raw(pool.data_of(raw)).ok_or(ElabErr.InvalidType)!;
+            }
+            let is_nf = pool.tag_of(raw) matches .nf_function or .nf_function_collected;
+            let core? = sigs.function_core(fc, sig.term()) else { return error ElabErr.InvalidCall; }
+            return error ElabErr.InvalidCall while nf != is_nf;
+            let output =
+                TermId.from_raw(pool.extra_word(core, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.InvalidType while output != TermId.ty_type;
+            count = pool.extra_word(core, 1usize).unwrap().as(usize);
+            return error ElabErr.InvalidCall while count != args.len();
+            for i in 0usize..count {
+                let param_ty =
+                    TermId.from_raw(pool.extra_word(core, 2usize + i).unwrap()).ok_or(ElabErr.InvalidType)!;
+                let domain = if param_ty == TermId.ty_type { 0u32 } else { 1u32 }
+                let sort = pool.sort(args[i].*);
+                return error ElabErr.InvalidType while (domain == 0u32 and sort != .ty)
+                    or (domain == 1u32 and sort != .comptime_val);
+            }
         }
 
         return error ElabErr.InvalidCall while count != args.len();

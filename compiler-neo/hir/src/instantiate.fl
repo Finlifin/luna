@@ -107,7 +107,10 @@ impl Expansion {
         e
     }
 
-    fn copy_node(*self, src: *FileHir, id: HirNodeId, parent: DeclId, depth: u32) -> !DeriveErr HirNodeId {
+    fn copy_node(*self, src: *FileHir, id: HirNodeId, parent: DeclId, depth: u32) -> !DeriveErr HirNodeId
+    where
+        requires separated(self, src),
+    {
         return error DeriveErr.LimitExceeded while depth >= 256u32;
         var node = src.node(id).ok_or(DeriveErr.InvalidTemplate)!;
         var children = Vec<HirNodeId>.new();

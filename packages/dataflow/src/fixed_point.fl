@@ -73,6 +73,8 @@ where
         requires repeatable(seed),
         requires repeatable(join),
         requires repeatable(transfer),
+        requires returns_only(join),
+        requires returns_only(transfer),
         outcomes
             modify(self, seed'cell, join'cell, transfer'cell)
                 and verification.read(graph, .external)
@@ -81,7 +83,8 @@ where
                 and system()
                 and connect(seed'cell, self)
                 and connect(join'cell, self)
-                and connect(transfer'cell, self),
+                and connect(transfer'cell, self)
+                and connect(self, self),
     {
         self.converged.* = false;
         let n = graph.len();

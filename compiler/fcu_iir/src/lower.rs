@@ -190,9 +190,7 @@ impl LayoutWorld for FcuLayoutWorld<'_> {
     }
 
     fn field_alignment(&mut self, decl: DeclId, index: u32) -> Option<u64> {
-        self.fcu
-            .decls
-            .field_alignment(&self.fcu.pool, decl, index)
+        self.fcu.decls.field_alignment(&self.fcu.pool, decl, index)
     }
 
     fn is_c_abi_nominal(&mut self, decl: DeclId) -> bool {
@@ -792,6 +790,49 @@ impl<'a> UnitLowerer<'a> {
 
         // 5. Lower patterns & match_plans (substituting concrete types).
         self.lower_patterns_and_match_plans()?;
+
+        // 5b. Pre-allocate every dynamic drop flag referenced anywhere in `cleanup_by_expr`
+        // in deterministic sorted order BEFORE lowering `body.root`, so `ConditionalDrop`
+        // never sees a missing flag entry and falls back to an unconditional `DropCall`.
+        {
+            let mut flag_keys: Vec<(u32, Option<u32>)> = Vec::new();
+            for sites in self.cleanup_by_expr.values() {
+                for site in sites {
+                    if matches!(
+                        site.action,
+                        CleanupActionKind::SetDropFlag
+                            | CleanupActionKind::ClearDropFlag
+                            | CleanupActionKind::ConditionalDrop
+                    ) {
+                        flag_keys.push((site.local.0, site.field_index));
+                    }
+                }
+            }
+            flag_keys.sort_unstable();
+            flag_keys.dedup();
+            for (loc_raw, field_idx) in flag_keys {
+                self.get_or_alloc_drop_flag(LocalIdx(loc_raw), field_idx);
+            }
+            // Parameter drop flags are initialized to `true` at function entry
+            // (`scope_depth == u16::MAX`), so drop any redundant entry-marker `SetDropFlag`
+            // attached to `body.root` (unless `body.root` itself is an `AssignLocal` to that param).
+            if self.body.root.is_some()
+                && let Some(root_sites) = self.cleanup_by_expr.get_mut(&self.body.root.0)
+            {
+                let root_assign_local = match self.body.expr_view(self.body.root) {
+                    ExprView::AssignLocal { root, .. } => Some(root),
+                    _ => None,
+                };
+                root_sites.retain(|s| {
+                    !(s.action == CleanupActionKind::SetDropFlag
+                        && self.unit.params.iter().any(|p| p.local == s.local)
+                        && root_assign_local != Some(s.local))
+                });
+                if root_sites.is_empty() {
+                    self.cleanup_by_expr.remove(&self.body.root.0);
+                }
+            }
+        }
 
         // 6. Lower expression DAG rooted at `body.root`.
         if self.body.root.is_some() {
@@ -3065,31 +3106,43 @@ impl<'a> UnitLowerer<'a> {
 
     fn sort_cleanup_sites_lifo(sites: &mut [SummaryCleanupSite]) {
         // `fcu_verify::SummaryDraft::canonicalize` sorts `cleanup_sites` by ascending
-        // `(expr_id, action, local)` for hash stability; restore LIFO drop order
-        // (descending `LocalIdx`, and descending `field_index` for partial field drops).
-        sites.sort_by(|a, b| {
-            let is_drop = |k: CleanupActionKind| {
-                matches!(
-                    k,
-                    CleanupActionKind::InvokeDrop
-                        | CleanupActionKind::ConditionalDrop
-                        | CleanupActionKind::DropPartialField
-                        | CleanupActionKind::ScopeExitDrop
-                        | CleanupActionKind::RestoreStackPool
-                        | CleanupActionKind::DropOnRoot
-                        | CleanupActionKind::Release
-                        | CleanupActionKind::DropTraitObject
-                        | CleanupActionKind::SwitchVariant
-                )
-            };
-            if is_drop(a.action) && is_drop(b.action) {
-                b.local
-                    .0
-                    .cmp(&a.local.0)
-                    .then_with(|| b.field_index.cmp(&a.field_index))
-            } else {
-                std::cmp::Ordering::Equal
+        // `(expr_id, action, local)` for hash stability. Use a strict weak ordering:
+        // phase 0: `ClearDropFlag` (clear flags before any drop on the same expr),
+        // phase 1: drops / releases / restores in LIFO descending `(local, field_index)` order,
+        // phase 2: `SetDropFlag` and remaining non-drop actions.
+        let phase = |k: CleanupActionKind| -> u8 {
+            match k {
+                CleanupActionKind::ClearDropFlag => 0,
+                CleanupActionKind::InvokeDrop
+                | CleanupActionKind::ConditionalDrop
+                | CleanupActionKind::DropPartialField
+                | CleanupActionKind::ScopeExitDrop
+                | CleanupActionKind::RestoreStackPool
+                | CleanupActionKind::DropOnRoot
+                | CleanupActionKind::Release
+                | CleanupActionKind::DropTraitObject
+                | CleanupActionKind::SwitchVariant => 1,
+                CleanupActionKind::SetDropFlag | CleanupActionKind::ConsumeClosureEnv => 2,
             }
+        };
+        sites.sort_by(|a, b| {
+            let pa = phase(a.action);
+            let pb = phase(b.action);
+            pa.cmp(&pb).then_with(|| {
+                if pa == 1 {
+                    b.local
+                        .0
+                        .cmp(&a.local.0)
+                        .then_with(|| b.field_index.cmp(&a.field_index))
+                        .then_with(|| (a.action as u8).cmp(&(b.action as u8)))
+                } else {
+                    a.local
+                        .0
+                        .cmp(&b.local.0)
+                        .then_with(|| a.field_index.cmp(&b.field_index))
+                        .then_with(|| (a.action as u8).cmp(&(b.action as u8)))
+                }
+            })
         });
     }
 
@@ -3947,11 +4000,7 @@ impl<'a> UnitLowerer<'a> {
                             None => result,
                             Some(err_t) if err_t == TermId::ANY_TYPE => {
                                 let mut ev: SmallVec<[TermId; 4]> = errors.into_iter().collect();
-                                if ev.len() == 1 {
-                                    ev.remove(0)
-                                } else {
-                                    core
-                                }
+                                if ev.len() == 1 { ev.remove(0) } else { core }
                             }
                             Some(err_t) => err_t,
                         };
@@ -4041,6 +4090,95 @@ impl<'a> UnitLowerer<'a> {
 
     fn term_needs_drop_lower(&self, ty: TermId) -> bool {
         term_needs_drop_iir_with_tid(self.fcu, self.tid, ty, 0)
+    }
+
+    fn collect_pat_binding_locals(&self, pat: body_ir::PatId, out: &mut SmallVec<[LocalIdx; 4]>) {
+        if pat.is_none() || pat.index() >= self.unit.patterns.len() {
+            return;
+        }
+        match self.unit.patterns.view(pat) {
+            PatView::Binding { local, inner } => {
+                if !out.contains(&local) {
+                    out.push(local);
+                }
+                self.collect_pat_binding_locals(inner, out);
+            }
+            PatView::Observe { inner, .. }
+            | PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Guard { pattern: inner, .. }
+            | PatView::Remap { pattern: inner, .. } => {
+                self.collect_pat_binding_locals(inner, out);
+            }
+            PatView::Variant { fields, .. }
+            | PatView::Record { fields, .. }
+            | PatView::Tuple(fields)
+            | PatView::TypeTuple(fields)
+            | PatView::NominalType { fields, .. }
+            | PatView::NormalForm {
+                arguments: fields, ..
+            }
+            | PatView::Or(fields) => {
+                for p in fields.iter() {
+                    self.collect_pat_binding_locals(p, out);
+                }
+            }
+            PatView::AnonRecord(fields) => {
+                for (_, p) in fields.iter() {
+                    self.collect_pat_binding_locals(p, out);
+                }
+            }
+            PatView::Then { first, next, .. } => {
+                self.collect_pat_binding_locals(first, out);
+                self.collect_pat_binding_locals(next, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// Extract and lower arm-entry drop-flag transitions attached to `arm_body`
+    /// (`ClearDropFlag` for a consumed `Match` scrutinee local and `SetDropFlag` for
+    /// pattern-bound arm locals), removing them from `arm_body`'s post-body cleanup sites
+    /// so they execute immediately upon entering the arm (after pattern + guard succeed).
+    fn hoist_arm_entry_drop_flags(
+        &mut self,
+        pat: body_ir::PatId,
+        arm_body: ExprId,
+        direct_scrut_local: Option<LocalIdx>,
+        span: SourceRange,
+    ) -> SmallVec<[IirId; 4]> {
+        let mut arm_entry_stmts: SmallVec<[IirId; 4]> = SmallVec::new();
+        if !arm_body.is_some() {
+            return arm_entry_stmts;
+        }
+        let mut arm_bound_locals: SmallVec<[LocalIdx; 4]> = SmallVec::new();
+        self.collect_pat_binding_locals(pat, &mut arm_bound_locals);
+        let mut arm_entry_sites: SmallVec<[SummaryCleanupSite; 4]> = SmallVec::new();
+        if let Some(sites) = self.cleanup_by_expr.get_mut(&arm_body.0) {
+            let mut kept: SmallVec<[SummaryCleanupSite; 2]> = SmallVec::with_capacity(sites.len());
+            for site in sites.drain(..) {
+                let is_scrut_clear = site.action == CleanupActionKind::ClearDropFlag
+                    && Some(site.local) == direct_scrut_local
+                    && !arm_bound_locals.is_empty();
+                let is_pat_bind_set = site.action == CleanupActionKind::SetDropFlag
+                    && arm_bound_locals.contains(&site.local);
+                if is_scrut_clear || is_pat_bind_set {
+                    arm_entry_sites.push(site);
+                } else {
+                    kept.push(site);
+                }
+            }
+            if kept.is_empty() {
+                self.cleanup_by_expr.remove(&arm_body.0);
+            } else {
+                *sites = kept;
+            }
+        }
+        for site in arm_entry_sites {
+            let (inst_id, _, _) = self.lower_cleanup_site_inst(site, span);
+            arm_entry_stmts.push(inst_id);
+        }
+        arm_entry_stmts
     }
 
     fn pat_moves_non_copy(&self, pat: body_ir::PatId) -> bool {
@@ -5470,8 +5608,14 @@ impl<'a> UnitLowerer<'a> {
                         Vec::with_capacity(hd.arm_count());
                     for arm in hd.arms() {
                         self.lower_pat_exprs(arm.pattern)?;
+                        let arm_entry_stmts =
+                            self.hoist_arm_entry_drop_flags(arm.pattern, arm.body, None, span);
                         let g = self.lower_isolated_temp_scope(arm.guard, span)?;
-                        let b = self.lower_isolated_temp_scope(arm.body, span)?;
+                        let mut b = self.lower_isolated_temp_scope(arm.body, span)?;
+                        if !arm_entry_stmts.is_empty() {
+                            let b_ty = self.unit.tys[b.index()];
+                            b = self.wrap_with_hoisted_stmts(arm_entry_stmts, b, b_ty, span);
+                        }
                         lowered_arms.push((arm.pattern, g, b));
                     }
                     let abi_word = (hd.abi as u32) | ((hd.is_inline as u32) << 8);
@@ -5847,6 +5991,10 @@ impl<'a> UnitLowerer<'a> {
                 let mut all_arms_bind_whole = true;
                 let mut any_arm_moves_non_copy = false;
                 let mut lowered_arms: Vec<(body_ir::PatId, IirId, IirId, bool)> = Vec::new();
+                let direct_scrut_local = match self.body.expr_view(value) {
+                    ExprView::Local(l) => Some(l),
+                    _ => None,
+                };
                 for arm in ExprView::match_arms(arms_raw) {
                     if !v_ty.env.is_empty() {
                         self.propagate_pattern_env(arm.pattern, v_ty);
@@ -5863,8 +6011,18 @@ impl<'a> UnitLowerer<'a> {
                         any_arm_moves_non_copy = true;
                         self.register_pat_wild_drop_glues(arm.pattern, v_ty, false);
                     }
+                    let arm_entry_stmts = self.hoist_arm_entry_drop_flags(
+                        arm.pattern,
+                        arm.body,
+                        direct_scrut_local,
+                        span,
+                    );
                     let g = self.lower_isolated_combined_guard(arm.pattern, arm.guard, span)?;
-                    let b = self.lower_isolated_temp_scope(arm.body, span)?;
+                    let mut b = self.lower_isolated_temp_scope(arm.body, span)?;
+                    if !arm_entry_stmts.is_empty() {
+                        let b_ty = self.unit.tys[b.index()];
+                        b = self.wrap_with_hoisted_stmts(arm_entry_stmts, b, b_ty, span);
+                    }
                     lowered_arms.push((arm.pattern, g, b, arm_moves));
                 }
                 let all_arms_bind_whole = !lowered_arms.is_empty() && all_arms_bind_whole;
@@ -10269,9 +10427,9 @@ impl<'a> UnitLowerer<'a> {
         let (r, r_tmp) = self.maybe_hoist_temp_drop_operand(right, r_raw, span);
         let extra_idx = self.unit.extra.len() as u32;
         self.unit.extra.extend_from_slice(&[l.0, r.0]);
-        let cmp_id = self
-            .unit
-            .push_inst(IirOp::ScalarCmp, pack_sub(cmp as u8, extra_idx), ty, span);
+        let cmp_id =
+            self.unit
+                .push_inst(IirOp::ScalarCmp, pack_sub(cmp as u8, extra_idx), ty, span);
         Ok(self.wrap_temp_drop_pair(cmp_id, l_tmp, r_tmp, ty, span))
     }
 
@@ -10342,7 +10500,8 @@ impl<'a> UnitLowerer<'a> {
                 TermData::ValError {
                     label: None, value, ..
                 } => {
-                    let iv = self.lower_const_term_value(value, TypeRef::new(result, ty.env), span)?;
+                    let iv =
+                        self.lower_const_term_value(value, TypeRef::new(result, ty.env), span)?;
                     return Ok(self.unit.push_inst(
                         IirOp::ErrorWrap,
                         pack_sub(body_ir::ErrorConversion::Success as u8, iv.0),
@@ -10355,7 +10514,8 @@ impl<'a> UnitLowerer<'a> {
                     value,
                     ..
                 } => {
-                    let iv = self.lower_const_term_value(value, TypeRef::new(err_ty, ty.env), span)?;
+                    let iv =
+                        self.lower_const_term_value(value, TypeRef::new(err_ty, ty.env), span)?;
                     return Ok(self.unit.push_inst(
                         IirOp::ErrorWrap,
                         pack_sub(body_ir::ErrorConversion::Failure as u8, iv.0),

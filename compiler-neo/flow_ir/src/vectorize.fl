@@ -668,6 +668,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
     outcomes
         modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(val_in, .heap)
@@ -734,6 +738,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
     outcomes
         modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(val_in, state_in, state_out, .heap)
@@ -795,6 +803,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
     outcomes
         modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
@@ -861,6 +873,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(preheader_nodes, graph.hot_view()),
+    requires separated(preheader_nodes, graph.cold_view()),
+    requires separated(preheader_nodes, graph.extra_view()),
+    requires separated(preheader_nodes, graph.env_view()),
 {
     let raw = scalar_val.raw_u32();
     for i in 0usize..splat_keys.len() {
@@ -914,6 +930,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(preheader_nodes, graph.hot_view()),
+    requires separated(preheader_nodes, graph.cold_view()),
+    requires separated(preheader_nodes, graph.extra_view()),
+    requires separated(preheader_nodes, graph.env_view()),
 {
     let mapped = lookup_val_remap(vec_keys, vec_vals, scalar_val);
     return mapped while mapped.raw_u32() != scalar_val.raw_u32();

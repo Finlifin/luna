@@ -42,8 +42,10 @@ use luna_iir.{
     ErrorTransfer,
     Handler,
     IirInstId,
+    IirInstView,
     IirUnit,
     Indirect,
+    InstList,
     Invocation,
     StackPoolScope,
     Switch,
@@ -52,9 +54,11 @@ use luna_iir.{
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeId}
 use native_lower.{
     ActiveEffectScope,
+    FlowDropCell,
     FlowLowerer,
     SyntheticFlowUnit,
     align_up_8_u32,
+    closure_fn_offset,
     error_row_err_max_payload_bytes,
     error_row_tag_for,
     error_rows_same_tag_map,
@@ -67,6 +71,7 @@ use native_lower.{
     nominal_decl_for_term,
     region_ends_with_exit,
     ret_abi_for_term,
+    unwrap_callable_term,
     unwrap_effect_term,
     width_hint_for_term,
 }
@@ -154,7 +159,9 @@ impl:calls FlowLowerer {
         for i in 0usize..n_ord {
             let arg = u.argument(inv, i).ok_or(DriverErr.CompilationFailed)!;
             let val = if arg.passing == .value {
-                self.lower_inst(rid, arg.value)!
+                let v = self.lower_inst(rid, arg.value)!;
+                self.clear_move_flag(rid, arg.value, span, inst);
+                v
             } else {
                 self.lower_address_of(rid, arg.value, span, inst)!
             }
@@ -186,6 +193,7 @@ impl:calls FlowLowerer {
             for k in 0usize..c.arguments.len() {
                 let child = u.input(c.arguments, k).ok_or(DriverErr.CompilationFailed)!;
                 flat.push(self.lower_inst(rid, child)!);
+                self.clear_move_flag(rid, child, span, inst);
             }
             flat
         }
@@ -216,7 +224,38 @@ impl:calls FlowLowerer {
         self.call_facts.has_indirect_call.* = true;
         let u = self.unit.*;
         let pool = self.fc.*.pool;
-        let callee_v = self.lower_inst(rid, ind.callee)!;
+        let callee_ty = u.ty_of(ind.callee).unwrap_or(self.ty_u64.*);
+        let callee_core = unwrap_callable_term(pool, callee_ty.term());
+        let callee_tag = pool.tag_of(callee_core);
+        let is_closure_struct =
+            callee_tag == RawTermTag.closure_qualified or callee_tag == RawTermTag.contextual_closure;
+
+        let (code_ptr, env_ptr_opt): Tuple<FlowValId, ?FlowValId> = if is_closure_struct {
+            let closure_sz = flow_value_size_bytes(pool, self.layouts.*, callee_core);
+            if closure_sz > 8u32 {
+                let cview = IirInstView<.unit = u> { id: ind.callee }
+                let env_ptr = if cview is .local(lidx) do {
+                    let li = lidx.index();
+                    if li < self.needs_slot.len() and self.needs_slot.get(li).unwrap() {
+                        self.ensure_local_slot(li, callee_ty, span)
+                    } else {
+                        self.lower_inst(rid, ind.callee)!
+                    }
+                } else {
+                    self.lower_inst(rid, ind.callee)!
+                }
+                let fn_off = closure_fn_offset(self.layouts.*, self.fc.*, callee_core);
+                let fp = self.emit_mem_load(rid, env_ptr, fn_off, self.ty_u64.*, false, span, inst);
+                (fp, env_ptr)
+            } else {
+                let fp = self.lower_inst(rid, ind.callee)!;
+                let zero_env = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                (fp, zero_env)
+            }
+        } else {
+            (self.lower_inst(rid, ind.callee)!, null)
+        }
+
         let call_args = if u.indirect_call(ind) is inv? do {
             self.lower_invocation_args(rid, inv, span, inst)!
         } else {
@@ -224,6 +263,7 @@ impl:calls FlowLowerer {
             for k in 0usize..ind.arguments.len() {
                 let child = u.input(ind.arguments, k).ok_or(DriverErr.CompilationFailed)!;
                 flat.push(self.lower_inst(rid, child)!);
+                self.clear_move_flag(rid, child, span, inst);
             }
             flat
         }
@@ -231,11 +271,14 @@ impl:calls FlowLowerer {
         let val_ty = TypeId.from_term(pool, val_term).unwrap_or(ty);
         let (ret_abi, ret_bytes) = ret_abi_for_term(pool, self.layouts.*, val_term);
         let is_eff = pool.tag_of(ty.term()) == RawTermTag.effect_qualified;
-        var vin = Vec<FlowValId>.with_capacity(3usize + call_args.len());
-        vin.push(callee_v);
+        var vin = Vec<FlowValId>.with_capacity(4usize + call_args.len());
+        vin.push(code_ptr);
         if ret_abi == FLOW_RET_ABI_SRET {
             let sret_slot = self.alloc_root_stack_slot(ret_bytes, span);
             vin.push(sret_slot);
+        }
+        if env_ptr_opt is env_ptr? do {
+            vin.push(env_ptr);
         }
         for i in 0usize..call_args.len() {
             vin.push(call_args.get(i).unwrap());
@@ -281,6 +324,9 @@ impl:calls FlowLowerer {
         for k in 0usize..dc.arguments.len() {
             let child = u.input(dc.arguments, k).ok_or(DriverErr.CompilationFailed)!;
             vin.push(self.lower_inst(rid, child)!);
+            if k > 0usize or dc.by_value {
+                self.clear_move_flag(rid, child, span, inst);
+            }
         }
         if pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
             let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
@@ -323,6 +369,9 @@ impl:calls FlowLowerer {
         for k in 0usize..dc.arguments.len() {
             let child = u.input(dc.arguments, k).ok_or(DriverErr.CompilationFailed)!;
             vin.push(self.lower_inst(rid, child)!);
+            if not dc.by_pointer {
+                self.clear_move_flag(rid, child, span, inst);
+            }
         }
         let aux = [dc.iface.raw_u32(), dc.selected.raw_u32()];
         self.emit_pure_packet(rid, .dyn_cast, ty, vin.as_slice(), aux.as_slice(), span, inst)
@@ -559,6 +608,7 @@ impl:calls FlowLowerer {
         let lidx = data'bitvec[0..32].as(u32).as(usize);
         let row_ty = TypeId.from_term(self.fc.*.pool, src_row).unwrap_or(self.ty_u64.*);
         self.bind_local_val(rid, lidx, err_slot, row_ty, span, origin);
+        self.set_local_drop_flags(rid, lidx, 1u64, span, origin);
     }
 
     fn lower_catch_region(
@@ -746,6 +796,18 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
+        self.lower_error_elim_with_unwind(rid, ec, ty, null, span, inst)
+    }
+
+    fn lower_error_elim_with_unwind(
+        *self,
+        rid: FlowRegionId,
+        ec: Catch,
+        ty: TypeId,
+        unwind_drops: ?InstList,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
         -- `err_elim`: `val_in = [err_slot_ptr, sret_ptr?]`, `aux = [propagates, catch_rid_or_0, ok_w, ret_abi]`.
         let pool = self.fc.*.pool;
         let src = self.lower_inst(rid, ec.source)!;
@@ -767,7 +829,8 @@ impl:calls FlowLowerer {
             let same_tags = error_rows_same_tag_map(pool, src_row, self.fn_ret_term.*);
             let err_max = error_row_err_max_payload_bytes(pool, self.layouts.*, src_row);
             let can_fast_prop =
-                same_tags
+                unwind_drops.is_none()
+                    and same_tags
                     and self.effect_scopes.is_empty()
                     and ((self.fn_ret_abi.* == FLOW_RET_ABI_PAIR16 and (ok_w > 0u32 or err_max == 0u32))
                         or (self.fn_ret_abi.* == FLOW_RET_ABI_SRET and ok_w >= err_max));
@@ -815,10 +878,13 @@ impl:calls FlowLowerer {
             }
 
             -- Propagate via `catch_rid(err_slot_ptr)` so tag remapping, `void`-ok + `AllocErr`
-            -- payload, and `PAIR16` -> `SRET` propagation copy exact error bytes.
+            -- payload, `PAIR16` -> `SRET` propagation, and unwind cleanup drops all execute in order.
             let crid = self.alloc_child_region(rid, .gamma);
             let err_arg = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
             self.set_region_args(crid, [err_arg].as_slice())!;
+            if unwind_drops is udrops? do {
+                self.emit_unwind_cleanup_drops(crid, udrops)!;
+            }
             self.emit_propagate_error_exit(crid, err_arg, src_row, span, inst)!;
             let vin = [src];
             let aux = [0u32, crid.raw_u32(), ok_w, self.fn_ret_abi.*];
@@ -1961,6 +2027,416 @@ impl:calls FlowLowerer {
         self.emit_const_unit(rid, span)
     }
 
+    fn drop_cell_step_count(*self, cell: FlowDropCell) -> usize {
+        return cell.path.len_usize() while not cell.path.is_empty();
+        (cell.field == u32.MAX).select(0usize, 1usize)
+    }
+
+    fn drop_cell_step_index(*self, cell: FlowDropCell, i: usize) -> u32 {
+        return cell.field while cell.path.is_empty();
+        self.unit.*.extra_slice()[cell.path.start_usize() + i].*
+    }
+
+    fn find_drop_cell(*self, subject: u32, field: u32, temporary: bool, path: ExtraSlice) -> ?FlowDropCell {
+        let words = self.unit.*.extra_slice();
+        for i in 0usize..self.drop_cells.len() {
+            let item = self.drop_cells.get(i).unwrap();
+            continue while item.subject != subject
+                or item.field != field
+                or item.temporary != temporary
+                or item.path.len != path.len;
+            var same = true;
+            for j in 0usize..path.len_usize() {
+                same = same and words[path.start_usize() + j].* == words[item.path.start_usize() + j].*;
+            }
+            return item while same;
+        }
+        null
+    }
+
+    fn inst_is_pattern_scrutinee(*self, subject: u32) -> bool {
+        let u = self.unit.*;
+        for i in 0usize..u.inst_count() {
+            let id = IirInstId.from_index(i).unwrap();
+            let view = IirInstView<.unit = u> { id: id }
+            view match {
+                .match_op(sw) if sw.scrutinee.raw_u32() == subject => return true,
+                .let_pattern(pb) => {
+                    if u.input(pb.inputs, 0usize) is src? do {
+                        return true while src.raw_u32() == subject;
+                    }
+                },
+                _ => {},
+            }
+        }
+        false
+    }
+
+    fn prepare_drop_cells(*self, root_rid: FlowRegionId) -> !DriverErr void {
+        let u = self.unit.*;
+        let span = ItemRelSpan.SYNTHETIC;
+        for i in 0usize..u.inst_count() {
+            let id = IirInstId.from_index(i).unwrap();
+            let view = IirInstView<.unit = u> { id: id }
+            let (subject, field, temporary, path) = view match {
+                .drop_call(ds) or .drop_trait_object(ds) => (ds.local.raw_u32(), ds.field, false, ds.path),
+                .drop_call_ptr(td) => (td.value.raw_u32(), u32.MAX, true, td.path),
+                _ => continue,
+            }
+            continue while self.find_drop_cell(subject, field, temporary, path).is_some();
+
+            let flag_slot = self.alloc_root_stack_slot(8u32, span);
+            var active = false;
+            var is_pattern_scrutinee = false;
+            var temp_slot: ?FlowValId = null;
+            if temporary {
+                is_pattern_scrutinee = self.inst_is_pattern_scrutinee(subject);
+                var existing_temp: ?FlowValId = null;
+                for j in 0usize..self.drop_cells.len() {
+                    let c = self.drop_cells.get(j).unwrap();
+                    if c.temporary and c.subject == subject {
+                        existing_temp = c.temp_slot;
+                        break;
+                    }
+                }
+                if existing_temp is saved? do {
+                    temp_slot = saved;
+                } else {
+                    let subj_id = IirInstId.new(subject).ok_or(DriverErr.CompilationFailed)!;
+                    let t_term = u.ty_of(subj_id).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+                    let t_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, t_term).max(8u32);
+                    temp_slot = self.alloc_root_stack_slot(t_sz, span);
+                }
+            } else {
+                let at = subject.as(usize);
+                for j in 0usize..u.params.len() {
+                    let param = u.params[j].*;
+                    let local = if param.local is v? do { v.index() } else { j }
+                    active = active or at == local;
+                }
+            }
+            let init_v = self.emit_const_int(root_rid, self.ty_bool.*, active.select(1u64, 0u64), span);
+            self.emit_mem_store(root_rid, flag_slot, init_v, self.ty_u64.*, 0i32, false, span, null);
+            self
+                .drop_cells
+                .push(
+                    FlowDropCell {
+                        subject: subject,
+                        field: field,
+                        path: path,
+                        temporary: temporary,
+                        is_pattern_scrutinee: is_pattern_scrutinee,
+                        flag_slot: flag_slot,
+                        temp_slot: temp_slot,
+                    },
+                );
+        }
+    }
+
+    fn set_local_drop_flags(
+        *self,
+        rid: FlowRegionId,
+        local: usize,
+        val: u64,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        return while self.drop_cells.is_empty();
+        let target = local.as(u32);
+        var flag_v: ?FlowValId = null;
+        for i in 0usize..self.drop_cells.len() {
+            let cell = self.drop_cells.get(i).unwrap();
+            continue while cell.temporary or cell.subject != target;
+            if flag_v.is_none() {
+                flag_v = self.emit_const_int(rid, self.ty_bool.*, val, span);
+            }
+            self
+                .emit_mem_store(
+                    rid,
+                    cell.flag_slot,
+                    flag_v.unwrap(),
+                    self.ty_u64.*,
+                    0i32,
+                    false,
+                    span,
+                    origin,
+                );
+        }
+    }
+
+    fn set_place_drop_flags(
+        *self,
+        rid: FlowRegionId,
+        local: u32,
+        path: ExtraSlice,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        return while self.drop_cells.is_empty() or path.len_usize() < 2usize;
+        let words = self.unit.*.extra_slice();
+        let mode = words[path.start_usize() + 1usize].*;
+        return while mode == 1u32;
+        let stride = (mode == 0u32).select(2usize, 1usize);
+        let n = (path.len_usize() - 2usize) / stride;
+        var one_v: ?FlowValId = null;
+        for i in 0usize..self.drop_cells.len() {
+            let cell = self.drop_cells.get(i).unwrap();
+            continue while cell.temporary or cell.subject != local or self.drop_cell_step_count(cell) < n;
+            var covers = true;
+            for j in 0usize..n {
+                let where_index = path.start_usize() + 1usize + (j + 1usize) * stride;
+                covers = covers and self.drop_cell_step_index(cell, j) == words[where_index].*;
+            }
+            if covers {
+                if one_v.is_none() {
+                    one_v = self.emit_const_int(rid, self.ty_bool.*, 1u64, span);
+                }
+                self
+                    .emit_mem_store(
+                        rid,
+                        cell.flag_slot,
+                        one_v.unwrap(),
+                        self.ty_u64.*,
+                        0i32,
+                        false,
+                        span,
+                        origin,
+                    );
+            }
+        }
+    }
+
+    fn clear_move_source_flag(
+        *self,
+        rid: FlowRegionId,
+        src_inst: IirInstId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        self.clear_move_source_flag_at(rid, src_inst, Slice<u32>.empty(), span, origin);
+    }
+
+    fn clear_move_source_flag_at(
+        *self,
+        rid: FlowRegionId,
+        src_inst: IirInstId,
+        extra_path: Slice<u32>,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        return while self.drop_cells.is_empty();
+        var zero_v: ?FlowValId = null;
+        let u = self.unit.*;
+        var path = Vec<u32>.with_capacity(extra_path.len() + 2usize);
+        var ep = extra_path.len();
+        while ep > 0usize {
+            ep -= 1usize;
+            path.push(extra_path[ep].*);
+        }
+        var current = src_inst;
+        for _ in 0usize..u.inst_count() {
+            let view = IirInstView<.unit = u> { id: current }
+            view match {
+                .local(lidx) => {
+                    for i in 0usize..self.drop_cells.len() {
+                        let cell = self.drop_cells.get(i).unwrap();
+                        continue while cell.temporary
+                            or cell.subject != lidx.raw_u32()
+                            or self.drop_cell_step_count(cell) < path.len();
+                        var matches_path = true;
+                        for j in 0usize..path.len() {
+                            matches_path =
+                                matches_path
+                                    and path.get(path.len() - 1usize - j)
+                                        == self.drop_cell_step_index(cell, j);
+                        }
+                        if matches_path {
+                            if zero_v.is_none() {
+                                zero_v = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
+                            }
+                            self
+                                .emit_mem_store(
+                                    rid,
+                                    cell.flag_slot,
+                                    zero_v.unwrap(),
+                                    self.ty_u64.*,
+                                    0i32,
+                                    false,
+                                    span,
+                                    origin,
+                                );
+                        }
+                    }
+                    return;
+                },
+                .field(p) or .anon_field(p) => {
+                    path.push(p.index);
+                    current = p.base;
+                },
+                .cleanup_scope(c) => current = c.value,
+                .optional_present(x) => current = x,
+                .error_wrap(ew) if ew.kind != .error_check => current = ew.source,
+                .unsafe_scope(inner) => current = inner,
+                _ => return,
+            }
+        }
+    }
+
+    fn clear_move_flag(
+        *self,
+        rid: FlowRegionId,
+        src_inst: IirInstId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        return while self.drop_cells.is_empty();
+        var zero_v: ?FlowValId = null;
+        for i in 0usize..self.drop_cells.len() {
+            let cell = self.drop_cells.get(i).unwrap();
+            if cell.temporary and cell.subject == src_inst.raw_u32() {
+                if zero_v.is_none() {
+                    zero_v = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
+                }
+                self
+                    .emit_mem_store(
+                        rid,
+                        cell.flag_slot,
+                        zero_v.unwrap(),
+                        self.ty_u64.*,
+                        0i32,
+                        false,
+                        span,
+                        origin,
+                    );
+            }
+        }
+        self.clear_move_source_flag(rid, src_inst, span, origin);
+    }
+
+    fn clear_inst_list_move_flags(
+        *self,
+        rid: FlowRegionId,
+        items: InstList,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        return while self.drop_cells.is_empty();
+        let u = self.unit.*;
+        for i in 0usize..items.len() {
+            if u.input(items, i) is child? do {
+                self.clear_move_flag(rid, child, span, origin);
+            }
+        }
+    }
+
+    fn track_drop_lifecycle(
+        *self,
+        rid: FlowRegionId,
+        inst: IirInstId,
+        val: FlowValId,
+        ty: TypeId,
+        span: ItemRelSpan,
+    ) {
+        return while self.drop_cells.is_empty();
+        var saved = false;
+        var suppress_source_clear = false;
+        var one_v: ?FlowValId = null;
+        for i in 0usize..self.drop_cells.len() {
+            let cell = self.drop_cells.get(i).unwrap();
+            continue while not cell.temporary or cell.subject != inst.raw_u32();
+            if cell.is_pattern_scrutinee {
+                suppress_source_clear = true;
+            }
+            if not saved {
+                if cell.temp_slot is tslot? do {
+                    self.emit_mem_store(rid, tslot, val, ty, 0i32, false, span, inst);
+                    saved = true;
+                }
+            }
+            if one_v.is_none() {
+                one_v = self.emit_const_int(rid, self.ty_bool.*, 1u64, span);
+            }
+            self
+                .emit_mem_store(
+                    rid,
+                    cell.flag_slot,
+                    one_v.unwrap(),
+                    self.ty_u64.*,
+                    0i32,
+                    false,
+                    span,
+                    inst,
+                );
+        }
+        if saved and not suppress_source_clear {
+            self.clear_move_source_flag(rid, inst, span, inst);
+        }
+        let u = self.unit.*;
+        let view = IirInstView<.unit = u> { id: inst }
+        view match {
+            .tuple_value(list)
+            or .array_value(list) => self.clear_inst_list_move_flags(rid, list, span, inst),
+            .record_value(c)
+            or .union_init(c)
+            or .variant_value(c)
+            or .variant_unit(c) => self.clear_inst_list_move_flags(rid, c.fields, span, inst),
+            .anon_record(c) => self.clear_inst_list_move_flags(rid, c.inputs, span, inst),
+            .optional_present(x) => self.clear_move_flag(rid, x, span, inst),
+            .error_wrap(e) => {
+                if e.kind != .error_check {
+                    self.clear_move_flag(rid, e.source, span, inst);
+                }
+            },
+            .dyn_cast(dc) => {
+                if not dc.by_pointer {
+                    self.clear_inst_list_move_flags(rid, dc.arguments, span, inst);
+                }
+            },
+            .closure(cl) => self.clear_inst_list_move_flags(rid, cl.captures, span, inst),
+            _ => {},
+        }
+    }
+
+    fn cleanup_has_unwind_drops(*self, drops: InstList) -> bool {
+        let u = self.unit.*;
+        for k in 0usize..drops.len() {
+            let drop_id? = u.input(drops, k) else { continue; }
+            let view = IirInstView<.unit = u> { id: drop_id }
+            view match {
+                .drop_call(ds) or .drop_trait_object(ds) if ds.unwind => return true,
+                .drop_call_ptr(td) if td.unwind => return true,
+                _ => {},
+            }
+        }
+        false
+    }
+
+    fn emit_cleanup_drops(*self, rid: FlowRegionId, drops: InstList) -> !DriverErr void {
+        let u = self.unit.*;
+        for k in 0usize..drops.len() {
+            let drop_id = u.input(drops, k).ok_or(DriverErr.CompilationFailed)!;
+            let _ = self.lower_inst(rid, drop_id)!;
+        }
+    }
+
+    fn emit_unwind_cleanup_drops(*self, rid: FlowRegionId, drops: InstList) -> !DriverErr void {
+        let u = self.unit.*;
+        for k in 0usize..drops.len() {
+            let drop_id = u.input(drops, k).ok_or(DriverErr.CompilationFailed)!;
+            let span = u.span_of(drop_id).unwrap_or(ItemRelSpan.SYNTHETIC);
+            let view = IirInstView<.unit = u> { id: drop_id }
+            view match {
+                .drop_call(ds) or .drop_trait_object(ds) => {
+                    let _ = self.lower_drop_call_with_mode(rid, ds, span, drop_id, true)!;
+                },
+                .drop_call_ptr(td) => {
+                    let _ = self.lower_drop_call_ptr_with_mode(rid, td, span, drop_id, true)!;
+                },
+                _ => {},
+            }
+        }
+    }
+
     fn lower_cleanup_scope(
         *self,
         rid: FlowRegionId,
@@ -1973,12 +2449,51 @@ impl:calls FlowLowerer {
                 self.call_facts.local_frame_est_bytes.*.saturating_add(32u32);
             let _ = self.emit_inline(rid, .osdc_drop_node, self.ty_u64.*, 32u64, span, inst);
         }
-        let val = self.lower_inst(rid, cl.value)!;
         let u = self.unit.*;
-        for k in 0usize..cl.drops.len() {
-            let drop_id = u.input(cl.drops, k).ok_or(DriverErr.CompilationFailed)!;
-            let _ = self.lower_inst(rid, drop_id)!;
+        let val_span = u.span_of(cl.value).unwrap_or(span);
+        let val_ty = u.ty_of(cl.value).unwrap_or(self.ty_unit.*);
+        let inner_view = IirInstView<.unit = u> { id: cl.value }
+        inner_view match {
+            .return_op(maybe_val) => {
+                var val_opt: ?FlowValId = null;
+                if maybe_val is rv? do {
+                    val_opt = self.lower_inst(rid, rv)!;
+                    self.clear_move_flag(rid, rv, val_span, cl.value);
+                }
+                self.emit_cleanup_drops(rid, cl.drops)!;
+                return self.finish_return_expr(rid, val_opt, val_span, cl.value);
+            },
+            .break_op(lv) => {
+                var val_opt: ?FlowValId = null;
+                if lv.result is rv? do {
+                    val_opt = self.lower_inst(rid, rv)!;
+                    self.clear_move_flag(rid, rv, val_span, cl.value);
+                }
+                self.emit_cleanup_drops(rid, cl.drops)!;
+                return self.finish_break_expr(rid, lv, val_opt, val_ty, val_span, cl.value);
+            },
+            .continue_op(label) => {
+                self.emit_cleanup_drops(rid, cl.drops)!;
+                return self.lower_continue_expr(rid, label, val_ty, val_span, cl.value);
+            },
+            .assign_local(st) => {
+                let rhs = self.lower_inst(rid, st.value)!;
+                self.clear_move_flag(rid, st.value, val_span, cl.value);
+                self.emit_cleanup_drops(rid, cl.drops)!;
+                return self.finish_local_write(rid, st, rhs, val_ty, val_span, cl.value);
+            },
+            .assign_place(st) => {
+                return self.lower_assign_place_with_drops(rid, st, cl.drops, val_span, cl.value);
+            },
+            .error_elim(ec) if ec.propagates and self.cleanup_has_unwind_drops(cl.drops) => {
+                let val = self.lower_error_elim_with_unwind(rid, ec, val_ty, cl.drops, val_span, cl.value)!;
+                self.emit_cleanup_drops(rid, cl.drops)!;
+                return val;
+            },
+            _ => {},
         }
+        let val = self.lower_inst(rid, cl.value)!;
+        self.emit_cleanup_drops(rid, cl.drops)!;
         val
     }
 
@@ -2070,87 +2585,50 @@ impl:calls FlowLowerer {
         self.emit_const_unit(rid, span)
     }
 
-    fn project_drop_target(
+    fn emit_projected_drop_rec(
         *self,
         rid: FlowRegionId,
-        base_ptr: FlowValId,
-        base_term: TermId,
-        field: u32,
-        path: ExtraSlice,
+        cur_ptr: FlowValId,
+        cur_term: TermId,
+        steps: Slice<u32>,
+        step_idx: usize,
+        witness: ?DeclId,
+        deliveries: ExtraSlice,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> FlowValId {
-        var cur_ptr = base_ptr;
-        var cur_term = base_term;
-        let pool = self.fc.*.pool;
-        let step_count = if not path.is_empty() {
-            path.len_usize()
-        } else if field != u32.MAX {
-            1usize
-        } else {
-            0usize
+    ) -> !DriverErr void {
+        if step_idx >= steps.len() {
+            let _ = self.emit_osdc_drop_call(rid, cur_ptr, witness, deliveries, span, inst)!;
+            return;
         }
-        for si in 0usize..step_count {
-            let idx = if not path.is_empty() {
-                self.unit.*.extra_slice().get(path.start_usize() + si).unwrap_or(0u32)
-            } else {
-                field
-            }
-            let tag = pool.tag_of(cur_term);
-            if tag == RawTermTag.optional {
-                if TermId.from_raw(pool.data_of(cur_term)) is inner? do {
-                    let inner_layout = self.layouts.*.layout_of(inner)! {
-                        _ => break,
-                    }
-                    if inner_layout.niche == .none {
-                        let vin = [cur_ptr];
-                        let aux = [inner_layout.align];
-                        cur_ptr =
-                            self
-                                .emit_pure_packet(
-                                    rid,
-                                    .ptr_field,
-                                    self.ty_u64.*,
-                                    vin.as_slice(),
-                                    aux.as_slice(),
-                                    span,
-                                    inst,
-                                );
-                    }
-                    cur_term = inner;
+        let idx = steps[step_idx].*;
+        let pool = self.fc.*.pool;
+        let tag = pool.tag_of(cur_term);
+        if tag == RawTermTag.optional {
+            if TermId.from_raw(pool.data_of(cur_term)) is inner? do {
+                let inner_layout = self.layouts.*.layout_of(inner)! {
+                    _ => return,
                 }
-                continue;
-            }
-            if tag == RawTermTag.error_qualified {
-                let vin = [cur_ptr];
-                let aux = [8u32];
-                cur_ptr =
-                    self
-                        .emit_pure_packet(
-                            rid,
-                            .ptr_field,
-                            self.ty_u64.*,
-                            vin.as_slice(),
-                            aux.as_slice(),
-                            span,
-                            inst,
-                        );
-                cur_term =
-                    pool
-                        .extra_word(cur_term, 0usize)
-                        .and_then(|r| TermId.from_raw(r))
-                        .unwrap_or(TermId.ty_u64);
-                continue;
-            }
-            if nominal_decl_for_term(self.fc.*, self.info.*, cur_term) is decl? do {
-                if decl.kind == .enumeration {
-                    let off = layout_type_align_bytes(self.layouts.*, cur_term);
+                let tag_v = if flow_value_size_bytes(pool, self.layouts.*, cur_term) > 8u32 {
+                    self.emit_tag_value(rid, cur_ptr, cur_term, 2u32, span, inst)!
+                } else {
+                    let opt_ty = TypeId.from_term(pool, cur_term).unwrap_or(self.ty_u64.*);
+                    let loaded = self.emit_mem_load(rid, cur_ptr, 0i32, opt_ty, false, span, inst);
+                    self.emit_tag_value(rid, loaded, cur_term, 2u32, span, inst)!
+                }
+                let zero_v = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                let is_some =
+                    self.emit_scalar_cmp(rid, FlowCmpKind.ne, self.ty_bool.*, tag_v, zero_v, span, inst);
+                let run_rid = self.alloc_child_region(rid, .gamma);
+                let skip_rid = self.alloc_child_region(rid, .gamma);
+                var next_ptr = cur_ptr;
+                if inner_layout.niche == .none {
                     let vin = [cur_ptr];
-                    let aux = [off];
-                    cur_ptr =
+                    let aux = [inner_layout.align];
+                    next_ptr =
                         self
                             .emit_pure_packet(
-                                rid,
+                                run_rid,
                                 .ptr_field,
                                 self.ty_u64.*,
                                 vin.as_slice(),
@@ -2158,18 +2636,106 @@ impl:calls FlowLowerer {
                                 span,
                                 inst,
                             );
-                    cur_term = layout_member_term(self.fc.*, self.info.*, cur_term, idx.as(usize));
-                    continue;
                 }
+                self
+                    .emit_projected_drop_rec(
+                        run_rid,
+                        next_ptr,
+                        inner,
+                        steps,
+                        step_idx + 1usize,
+                        witness,
+                        deliveries,
+                        span,
+                        inst,
+                    )!;
+                let _ = self.emit_gamma_branch(rid, is_some, run_rid, skip_rid, true, span, inst)!;
             }
-            let foff = layout_field_byte_offset(self.layouts.*, self.fc.*, cur_term, idx);
-            if foff != 0i32 {
+            return;
+        }
+        if tag == RawTermTag.error_qualified {
+            let tag_v = self.emit_mem_load(rid, cur_ptr, 0i32, self.ty_u64.*, false, span, inst);
+            let exp_v = self.emit_const_int(rid, self.ty_u64.*, idx.as(u64), span);
+            let matched =
+                self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, tag_v, exp_v, span, inst);
+            let run_rid = self.alloc_child_region(rid, .gamma);
+            let skip_rid = self.alloc_child_region(rid, .gamma);
+            let off = layout_type_align_bytes(self.layouts.*, cur_term).max(8u32);
+            let vin = [cur_ptr];
+            let aux = [off];
+            let next_ptr =
+                self
+                    .emit_pure_packet(
+                        run_rid,
+                        .ptr_field,
+                        self.ty_u64.*,
+                        vin.as_slice(),
+                        aux.as_slice(),
+                        span,
+                        inst,
+                    );
+            let word_idx = if idx == 0u32 { 0usize } else { idx.as(usize) + 1usize }
+            let next_term =
+                pool
+                    .extra_word(cur_term, word_idx)
+                    .and_then(|r| TermId.from_raw(r))
+                    .unwrap_or(TermId.ty_u64);
+            self
+                .emit_projected_drop_rec(
+                    run_rid,
+                    next_ptr,
+                    next_term,
+                    steps,
+                    step_idx + 1usize,
+                    witness,
+                    deliveries,
+                    span,
+                    inst,
+                )!;
+            let _ = self.emit_gamma_branch(rid, matched, run_rid, skip_rid, true, span, inst)!;
+            return;
+        }
+        if tag == RawTermTag.lift_op or tag == RawTermTag.effect_qualified or tag == RawTermTag.refinement {
+            let next_term = if tag == RawTermTag.lift_op {
+                TermId.from_raw(pool.data_of(cur_term)).unwrap_or(TermId.ty_u64)
+            } else {
+                pool.extra_word(cur_term, 0usize).and_then(|r| TermId.from_raw(r)).unwrap_or(TermId.ty_u64)
+            }
+            self
+                .emit_projected_drop_rec(
+                    rid,
+                    cur_ptr,
+                    next_term,
+                    steps,
+                    step_idx + 1usize,
+                    witness,
+                    deliveries,
+                    span,
+                    inst,
+                )!;
+            return;
+        }
+        if nominal_decl_for_term(self.fc.*, self.info.*, cur_term) is decl? do {
+            if decl.kind == .enumeration {
+                let tag_v = if flow_value_size_bytes(pool, self.layouts.*, cur_term) > 8u32 {
+                    self.emit_tag_value(rid, cur_ptr, cur_term, decl.fields.len, span, inst)!
+                } else {
+                    let enum_ty = TypeId.from_term(pool, cur_term).unwrap_or(self.ty_u64.*);
+                    let loaded = self.emit_mem_load(rid, cur_ptr, 0i32, enum_ty, false, span, inst);
+                    self.emit_tag_value(rid, loaded, cur_term, decl.fields.len, span, inst)!
+                }
+                let exp_v = self.emit_const_int(rid, self.ty_u64.*, idx.as(u64), span);
+                let matched =
+                    self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, tag_v, exp_v, span, inst);
+                let run_rid = self.alloc_child_region(rid, .gamma);
+                let skip_rid = self.alloc_child_region(rid, .gamma);
+                let off = layout_type_align_bytes(self.layouts.*, cur_term);
                 let vin = [cur_ptr];
-                let aux = [foff'bitvec.as(u32)];
-                cur_ptr =
+                let aux = [off];
+                let next_ptr =
                     self
                         .emit_pure_packet(
-                            rid,
+                            run_rid,
                             .ptr_field,
                             self.ty_u64.*,
                             vin.as_slice(),
@@ -2177,10 +2743,88 @@ impl:calls FlowLowerer {
                             span,
                             inst,
                         );
+                let next_term = layout_member_term(self.fc.*, self.info.*, cur_term, idx.as(usize));
+                self
+                    .emit_projected_drop_rec(
+                        run_rid,
+                        next_ptr,
+                        next_term,
+                        steps,
+                        step_idx + 1usize,
+                        witness,
+                        deliveries,
+                        span,
+                        inst,
+                    )!;
+                let _ = self.emit_gamma_branch(rid, matched, run_rid, skip_rid, true, span, inst)!;
+                return;
             }
-            cur_term = layout_member_term(self.fc.*, self.info.*, cur_term, idx.as(usize));
         }
-        cur_ptr
+        var next_ptr = cur_ptr;
+        let foff = layout_field_byte_offset(self.layouts.*, self.fc.*, cur_term, idx);
+        if foff != 0i32 {
+            let vin = [cur_ptr];
+            let aux = [foff'bitvec.as(u32)];
+            next_ptr =
+                self
+                    .emit_pure_packet(
+                        rid,
+                        .ptr_field,
+                        self.ty_u64.*,
+                        vin.as_slice(),
+                        aux.as_slice(),
+                        span,
+                        inst,
+                    );
+        }
+        let next_term = layout_member_term(self.fc.*, self.info.*, cur_term, idx.as(usize));
+        self
+            .emit_projected_drop_rec(
+                rid,
+                next_ptr,
+                next_term,
+                steps,
+                step_idx + 1usize,
+                witness,
+                deliveries,
+                span,
+                inst,
+            )!;
+    }
+
+    fn emit_projected_drop(
+        *self,
+        rid: FlowRegionId,
+        base_ptr: FlowValId,
+        base_term: TermId,
+        field: u32,
+        path: ExtraSlice,
+        witness: ?DeclId,
+        deliveries: ExtraSlice,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        var steps = Vec<u32>.with_capacity(if not path.is_empty() { path.len_usize() } else { 1usize });
+        if not path.is_empty() {
+            for si in 0usize..path.len_usize() {
+                steps.push(self.unit.*.extra_slice().get(path.start_usize() + si).unwrap_or(0u32));
+            }
+        } else if field != u32.MAX {
+            steps.push(field);
+        }
+        self
+            .emit_projected_drop_rec(
+                rid,
+                base_ptr,
+                base_term,
+                steps.as_slice(),
+                0usize,
+                witness,
+                deliveries,
+                span,
+                inst,
+            )!;
+        self.emit_const_unit(rid, span)
     }
 
     fn lower_drop_call(
@@ -2190,13 +2834,57 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
-        return self.emit_const_unit(rid, span) while ds.unwind;
+        self.lower_drop_call_with_mode(rid, ds, span, inst, false)
+    }
+
+    fn lower_drop_call_with_mode(
+        *self,
+        rid: FlowRegionId,
+        ds: DropSite,
+        span: ItemRelSpan,
+        inst: IirInstId,
+        allow_unwind: bool,
+    ) -> !DriverErr FlowValId {
+        return self.emit_const_unit(rid, span) while ds.unwind != allow_unwind;
         let lidx = ds.local.index();
         let local_core = self.unit.*.locals.get(lidx).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
         let local_ty = TypeId.from_term(self.fc.*.pool, local_core).unwrap_or(self.ty_u64.*);
+        if self.find_drop_cell(ds.local.raw_u32(), ds.field, false, ds.path) is cell? do {
+            let alive = self.emit_mem_load(rid, cell.flag_slot, 0i32, self.ty_u64.*, false, span, inst);
+            let run_rid = self.alloc_child_region(rid, .gamma);
+            let skip_rid = self.alloc_child_region(rid, .gamma);
+            let zero = self.emit_const_int(run_rid, self.ty_bool.*, 0u64, span);
+            self.emit_mem_store(run_rid, cell.flag_slot, zero, self.ty_u64.*, 0i32, false, span, inst);
+            let base_ptr = self.ensure_local_slot(lidx, local_ty, span);
+            let _ =
+                self
+                    .emit_projected_drop(
+                        run_rid,
+                        base_ptr,
+                        local_core,
+                        ds.field,
+                        ds.path,
+                        ds.witness,
+                        ds.deliveries,
+                        span,
+                        inst,
+                    )!;
+            let _ = self.emit_gamma_branch(rid, alive, run_rid, skip_rid, true, span, inst)!;
+            return self.emit_const_unit(rid, span);
+        }
         let base_ptr = self.ensure_local_slot(lidx, local_ty, span);
-        let target_ptr = self.project_drop_target(rid, base_ptr, local_core, ds.field, ds.path, span, inst);
-        self.emit_osdc_drop_call(rid, target_ptr, ds.witness, ds.deliveries, span, inst)
+        self
+            .emit_projected_drop(
+                rid,
+                base_ptr,
+                local_core,
+                ds.field,
+                ds.path,
+                ds.witness,
+                ds.deliveries,
+                span,
+                inst,
+            )
     }
 
     fn lower_drop_call_ptr(
@@ -2206,7 +2894,43 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
-        return self.emit_const_unit(rid, span) while td.unwind;
+        self.lower_drop_call_ptr_with_mode(rid, td, span, inst, false)
+    }
+
+    fn lower_drop_call_ptr_with_mode(
+        *self,
+        rid: FlowRegionId,
+        td: TemporaryDrop,
+        span: ItemRelSpan,
+        inst: IirInstId,
+        allow_unwind: bool,
+    ) -> !DriverErr FlowValId {
+        return self.emit_const_unit(rid, span) while td.unwind != allow_unwind;
+        if self.find_drop_cell(td.value.raw_u32(), u32.MAX, true, td.path) is cell? do {
+            if cell.temp_slot is tslot? do {
+                let val_core = self.unit.*.ty_of(td.value).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+                let alive = self.emit_mem_load(rid, cell.flag_slot, 0i32, self.ty_u64.*, false, span, inst);
+                let run_rid = self.alloc_child_region(rid, .gamma);
+                let skip_rid = self.alloc_child_region(rid, .gamma);
+                let zero = self.emit_const_int(run_rid, self.ty_bool.*, 0u64, span);
+                self.emit_mem_store(run_rid, cell.flag_slot, zero, self.ty_u64.*, 0i32, false, span, inst);
+                let _ =
+                    self
+                        .emit_projected_drop(
+                            run_rid,
+                            tslot,
+                            val_core,
+                            u32.MAX,
+                            td.path,
+                            td.witness,
+                            td.deliveries,
+                            span,
+                            inst,
+                        )!;
+                let _ = self.emit_gamma_branch(rid, alive, run_rid, skip_rid, true, span, inst)!;
+                return self.emit_const_unit(rid, span);
+            }
+        }
         let base_ptr = self.lower_inst(rid, td.value)!;
         let ptr_core = self.unit.*.ty_of(td.value).map(|t| t.term()).unwrap_or(TermId.ty_ptr_u8);
         let pointee = if self.fc.*.pool.tag_of(ptr_core) == RawTermTag.pointer {
@@ -2214,8 +2938,18 @@ impl:calls FlowLowerer {
         } else {
             ptr_core
         }
-        let target_ptr = self.project_drop_target(rid, base_ptr, pointee, u32.MAX, td.path, span, inst);
-        self.emit_osdc_drop_call(rid, target_ptr, td.witness, td.deliveries, span, inst)
+        self
+            .emit_projected_drop(
+                rid,
+                base_ptr,
+                pointee,
+                u32.MAX,
+                td.path,
+                td.witness,
+                td.deliveries,
+                span,
+                inst,
+            )
     }
 
     fn lower_runtime_check(

@@ -298,7 +298,12 @@ impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
     fn extended_variadic_collect(_tmp: *Tmp<Ps>, properties: Ps) -> Self where Ps {
         var p = UiProps.default();
         inline if Type.predicates.has_field(Ps, .appearance) {
-            apply_appearance(p.ref, meta.structs.field_ptr(properties.ref, .appearance).*);
+            const A = meta.structs.FieldType(Ps, .appearance);
+            inline if A == Appearance {
+                apply_appearance(p.ref, meta.structs.field_ptr(properties.ref, .appearance).*);
+            } else {
+                meta.compilation.err("appearance property must have type Appearance")
+            }
         }
         const names = meta.reflection.record_field_names(Ps);
         inline for i in 0..names.len() {
@@ -329,28 +334,33 @@ impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
                 inline if key == .value or key == .progress_value {
                     meta.compilation.err("pass the progress ratio as the first argument")
                 }
-                let value = meta.structs.field_ptr(properties.ref, key);
-                inline if key == .bg {
-                    assign_prop(p.fill.ref, value);
-                }
-                inline if key == .color {
-                    assign_prop(p.text_color.ref, value);
-                }
-                inline if key == .clip {
-                    assign_prop(p.clip_children.ref, value);
-                }
-                inline if
-                    Type.predicates.has_field(UiProps, key) and key != .style and key != .fill and key != .text_color and key != .clip_children
-                {
-                    assign_prop(meta.structs.field_ptr(p.ref, key), value);
-                } else {
-                    inline if Type.predicates.has_field(LayoutStyle, key) {
-                        assign_prop(meta.structs.field_ptr(p.style.ref, key), value);
+                const F = meta.structs.FieldType(Ps, key);
+                inline if F :- Copy {
+                    let value = meta.structs.field_ptr(properties.ref, key);
+                    inline if key == .bg {
+                        assign_prop(p.fill.ref, value);
+                    }
+                    inline if key == .color {
+                        assign_prop(p.text_color.ref, value);
+                    }
+                    inline if key == .clip {
+                        assign_prop(p.clip_children.ref, value);
+                    }
+                    inline if
+                        Type.predicates.has_field(UiProps, key) and key != .style and key != .fill and key != .text_color and key != .clip_children
+                    {
+                        assign_prop(meta.structs.field_ptr(p.ref, key), value);
                     } else {
-                        inline if key != .appearance and key != .bg and key != .color and key != .clip {
-                            meta.compilation.err("unknown Silver property")
+                        inline if Type.predicates.has_field(LayoutStyle, key) {
+                            assign_prop(meta.structs.field_ptr(p.style.ref, key), value);
+                        } else {
+                            inline if key != .appearance and key != .bg and key != .color and key != .clip {
+                                meta.compilation.err("unknown Silver property")
+                            }
                         }
                     }
+                } else {
+                    meta.compilation.err("Silver property must be Copy")
                 }
             }
         }
@@ -553,9 +563,15 @@ impl UiNode {
 
 -- Components borrow their model and produce an owned subtree.
 pub trait Component {
-    fn view(*self) -> #[theme_ctx] UiNode;
+    fn view(*self) -> #[theme_ctx] UiNode
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system();
 
-    fn present(*self, scene: *app.SilverApp) -> !app.GuiErr silver_draw.FrameSubmission {
+    fn present(*self, scene: *app.SilverApp) -> !app.GuiErr silver_draw.FrameSubmission
+    where
+        requires separated(self, scene),
+        outcomes modify(self, scene) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    {
         let theme = scene.theme();
         let root = self.view()# {
             theme_ctx() => theme,
@@ -568,6 +584,7 @@ pub fn components(data: Slice<T>) -> #[theme_ctx] UiChildren
 where
     T: Type,
     requires T :- Component,
+    outcomes modify(data) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
 {
     var children = UiChildren.with_capacity(data.len());
     for i in 0usize..data.len() {

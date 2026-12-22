@@ -3,7 +3,7 @@ use std.ffi.with_cstr;
 use std.fs.File;
 
 ^attrs.abi(.c)
-fn memfd_create(name: *u8, flags: u32) -> i32;
+fn memfd_create(name: usize, flags: u32) -> i32;
 
 fn fail() -> NoReturn = std.process.abort();
 
@@ -34,7 +34,7 @@ test anonymous_pages {
 test file_writeback {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         -- Private kernel file. The name only lives through memfd_create.
-        let fd = with_cstr("mmap-test", |p| unsafe { memfd_create(p, 0u32) })! {
+        let fd = with_cstr("mmap-test", |p| unsafe { memfd_create(p.addr(), 0u32) })! {
             _ => fail(),
         }
         if fd < 0i32 {

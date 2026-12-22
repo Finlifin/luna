@@ -116,16 +116,18 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let base = self.unit.*.body.body.locals_slice().len();
         self.frames.push(Frame { base: base, captures: Vec<LocalIdx>.new() });
         var signature: ?TermId = null;
+        var required_sig: ?TypeRef = null;
 
         if want is required? do {
             return error ElabErr.TypeMismatch while self.callable(required.core).is_none();
             signature = self.callable_signature(required.core)!;
+            required_sig = required;
         }
 
         var result: ?TypeRef = null;
         var count = 0usize;
         if signature is sig? do {
-            result = ty(self.signature_term(sig, 0usize)!);
+            result = self.component(required_sig.unwrap(), self.signature_term(sig, 0usize)!);
             count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
         }
 
@@ -143,7 +145,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let param = self.node(id);
 
             if not (param.element matches .clause(.parameter)) {
-                let announced = ty(self.type_at(id)!);
+                let announced = self.local_type(id)!;
                 return error ElabErr.TypeMismatch while result.is_some() and result != announced;
                 result = announced;
                 continue;
@@ -152,14 +154,14 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             var kind: ?TypeRef = null;
             if signature is sig? do {
                 return error ElabErr.InvalidCall while i >= count;
-                kind = ty(self.signature_term(sig, i + 2usize)!);
+                kind = self.component(required_sig.unwrap(), self.signature_term(sig, i + 2usize)!);
             } else if inputs is domains? do {
                 return error ElabErr.InvalidCall while i >= domains.len();
                 kind = domains[i].*;
             }
 
             if param.children.len != 0u32 {
-                let given = ty(self.type_at(self.child(param, 0usize)!)!);
+                let given = self.local_type(self.child(param, 0usize)!)!;
                 return error ElabErr.TypeMismatch while kind.is_some() and kind != given;
                 kind = given;
             }
@@ -371,4 +373,46 @@ test inferred_lambda_rows_discharge_earlier_propagations {
     let rejected = expr_tests.program(std.fmt.format("{}{}", defs, wrong).as_str(), code.ref);
     std.panic.assert(rejected.is_err());
     std.panic.assert_eq(code, 2241u16);
+}
+
+test closure_preserves_runtime_env_on_params_and_return_types {
+    var code = 0u16;
+    let defs =
+        "struct Ctx { n: u32, } "
+        "struct Handle where quote c: *Ctx { v: u32, } "
+        "fn invoke(f: %cl fn(*Handle<c>) -> Handle<c>, h: *Handle<c>) -> Handle<c> "
+        "where quote c: *Ctx, cl: Type.vars.Closure { f(h) } ";
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let ctx = Ctx {{ n: 1u32 }}; "
+                "let h = Handle<ctx.ref> {{ v: 7u32 }}; "
+                "let a = invoke<ctx.ref>(|p: *Handle<ctx.ref>| -> Handle<ctx.ref> {{ "
+                "    Handle<ctx.ref> {{ v: p.v.* }} "
+                "}}, h.ref); "
+                "let b = invoke<ctx.ref>(|p| Handle<ctx.ref> {{ v: p.v.* }}, a.ref); "
+                "b.v }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok.as_str(), code.ref)! {
+        err => std.panic.panic("closure runtime env preservation failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative: mismatched runtime env in closure annotation must reject.
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 {{ "
+                "let c1 = Ctx {{ n: 1u32 }}; "
+                "let c2 = Ctx {{ n: 2u32 }}; "
+                "let h = Handle<c1.ref> {{ v: 7u32 }}; "
+                "let out = invoke<c1.ref>(|p: *Handle<c2.ref>| -> Handle<c1.ref> {{ "
+                "    Handle<c1.ref> {{ v: p.v.* }} "
+                "}}, h.ref); out.v }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }

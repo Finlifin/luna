@@ -520,13 +520,16 @@ impl MonoQueue<fc> where quote fc: *Fcu {
     pub fn root(*self, decl: DeclId, .arguments: ?Slice<TypeRef> = null) -> !MonoErr Instance
     where
         outcomes
-            modify(self)
+            modify(self, fc)
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.storage(), .heap, .external)
+                and kill(self.storage(), fc.decls, fc.pool, .heap, .external)
                 and system(),
     {
-        let guard = fc.decls.body(decl).ok_or(MonoErr.MissingBody)!;
+        let loaded = fc.body_or_load(decl)! {
+            _ => return error MonoErr.MissingBody,
+        }
+        let guard = loaded.ok_or(MonoErr.MissingBody)!;
         let empty = Vec<TypeRef>.new();
         self.enqueue(guard.view(), arguments.unwrap_or(empty.as_slice()), RuntimeEnvId.empty)
     }

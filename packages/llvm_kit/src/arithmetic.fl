@@ -5,6 +5,7 @@
 -}
 use bindings.{Handle, Llvm}
 use ir.{Builder, Context, Function, LlvmErr, LlvmType, Value, require_integer}
+use std.ffi.c;
 use std.prelude.*;
 
 pub enum FloatKind {
@@ -183,7 +184,9 @@ impl:constants Function {
         return error LlvmErr.Width while words.len() != (width.as(usize) + 63usize) / 64usize;
         let tail = width % 64u32;
         return error LlvmErr.Width while tail != 0u32 and words[words.len() - 1usize].*.wrapping_shr(tail) != 0u64;
-        let raw = unsafe { api.LLVMConstIntOfArbitraryPrecision.get()(ty.raw, words.len().as(u32), words.as_ptr()) }
+        let raw = unsafe {
+            api.LLVMConstIntOfArbitraryPrecision.get()(ty.raw, words.len().as(u32), c.ConstPtr<u64>.from_raw_unchecked(words.as_ptr().addr()))
+        }
         Value { module: self.module, function: self.raw, raw: raw }
     }
 }

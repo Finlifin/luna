@@ -106,6 +106,15 @@ impl Eq for FnModifiers {
     }
 }
 
+impl builtin.fmt.Debug for FnModifiers {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- builtin.fmt.ByteWriter {
+        let bits = self.*.to_u16();
+        output.write_str("FnModifiers(")!;
+        bits.as(builtin.fmt.Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
 unsafe impl Send for FnModifiers {}
 
 unsafe impl Sync for FnModifiers {}

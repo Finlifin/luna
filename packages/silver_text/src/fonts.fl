@@ -74,8 +74,9 @@ impl Catalog {
     fn render(*self, cache: *Vec<CachedFace>, cp: u32, px: f32, phase: u8) -> ?Mask {
         -- FcFontSort returns a counted array of pattern pointers.
         let set = unsafe { builtin.mem.raw_ptr(FontSet, self.handle.*) }
-        return null while set.count.* <= 0i32;
-        let fonts = unsafe { Slice<usize>.from_raw_parts(set.fonts.*, set.count.*.as(usize)) }
+        let count = set.count.*;
+        return null while count <= 0i32;
+        let fonts = unsafe { Slice<usize>.from_raw_parts(set.fonts.*, count.as(usize)) }
         var at = 0usize;
         for i in 0usize..fonts.len() {
             let pattern = fonts[i].*;

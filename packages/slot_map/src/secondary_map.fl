@@ -104,8 +104,8 @@ where
     pub fn try_insert(*self, key: SlotKey, value: V) -> !AllocErr ?V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -139,8 +139,8 @@ where
     pub fn insert(*self, key: SlotKey, value: V) -> !DecideAllocErr(alloc) ?V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -155,7 +155,9 @@ where
     where
         R,
         c: Type.vars.Closure,
-        outcomes modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        requires nonescaping_args(f),
+        outcomes
+            modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let dense_idx? = self.dense_index_of(key) else { return null; }
         f(self.entries[dense_idx].value_ptr())
@@ -164,8 +166,8 @@ where
     pub fn replace(*self, key: SlotKey, value: V) -> ?V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -180,8 +182,8 @@ where
     pub fn set(*self, key: SlotKey, value: V) -> bool
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
+                and verification.read(value'reach, .heap)
                 and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.buffer())
@@ -263,7 +265,9 @@ where
     where
         c: Type.vars.Closure,
         requires repeatable(f),
-        outcomes modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        requires nonescaping_args(f),
+        outcomes
+            modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         for i in 0usize..self.len() {
             let entry = self.entries[i];

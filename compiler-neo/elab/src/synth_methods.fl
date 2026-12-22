@@ -514,8 +514,9 @@ fn materialize_impls(
                     .add(
                         .name = m_name,
                         .module = target_module,
-                        .exported = is_public,
+                        .exported = false,
                         .transparent = is_inline,
+                        .public_member = is_public,
                     );
             return error ElabErr.FreezeFailed while not fc.decls.set_signature(d, sig_id);
             associated.push(d);

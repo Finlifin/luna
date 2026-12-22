@@ -85,6 +85,7 @@ pub unsafe fn flurry_osdc_unwind_with(
 where
     c: Type.vars.Closure,
     requires repeatable(invoke_thunk),
+    requires nonescaping_args(invoke_thunk),
 {
     var cur = head_addr;
     var executed: usize = 0usize;

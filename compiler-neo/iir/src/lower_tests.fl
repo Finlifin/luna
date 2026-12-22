@@ -1584,3 +1584,434 @@ test specialized_handlers_keep_only_possible_error_labels {
         }
     }
 }
+
+test default_trait_method_resolves_sibling_witnesses_and_assoc_errors {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let name_err = fc.strings.intern("Err").unwrap();
+    let name_read = fc.strings.intern("read").unwrap();
+    let name_read_into = fc.strings.intern("read_into").unwrap();
+    let name_read_to_end = fc.strings.intern("read_to_end").unwrap();
+
+    let iface = fc.decls.add();
+    let assoc_err = fc.decls.add(.name = name_err);
+    let trait_read = fc.decls.add(.name = name_read);
+    let trait_read_into = fc.decls.add(.name = name_read_into);
+    let trait_read_to_end = fc.decls.add(.name = name_read_to_end);
+
+    let file_decl = fc.decls.add();
+    let unimpl_decl = fc.decls.add();
+    let incomplete_decl = fc.decls.add();
+    let io_err_decl = fc.decls.add();
+    let alloc_err_decl = fc.decls.add();
+    let impl_decl = fc.decls.add();
+    let incomplete_impl_decl = fc.decls.add();
+    let impl_read = fc.decls.add(.name = name_read);
+
+    let trait_members = [assoc_err, trait_read, trait_read_into, trait_read_to_end];
+    std.panic.assert(fc.decls.set_associated(iface, trait_members.as_slice()));
+    let impl_members = [impl_read];
+    std.panic.assert(fc.decls.set_associated(impl_decl, impl_members.as_slice()));
+
+    let file_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, file_decl.raw_u32());
+    let unimpl_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, unimpl_decl.raw_u32());
+    let incomplete_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, incomplete_decl.raw_u32());
+    let io_err_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, io_err_decl.raw_u32());
+    let alloc_err_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, alloc_err_decl.raw_u32());
+    let self_ty = fc.pool.alloc_term(RawTermTag.rigid_type, iface.raw_u32());
+    let self_ptr_ty = fc.pool.alloc_term(RawTermTag.pointer, self_ty.raw_u32());
+    let file_ptr_ty = fc.pool.alloc_term(RawTermTag.pointer, file_ty.raw_u32());
+
+    let assoc_words = [iface.raw_u32(), assoc_err.raw_u32(), self_ty.raw_u32(), 0u32];
+    let self_err_ty = fc.pool.intern(RawTermTag.associated_type, 0u32, assoc_words.as_slice());
+    let read_into_res_ty = fc.pool.error_result(TermId.ty_usize, [self_err_ty, alloc_err_ty].as_slice());
+    let read_res_ty = fc.pool.error_result(TermId.ty_usize, [self_err_ty].as_slice());
+    let row_words = [2u32, self_err_ty.raw_u32(), alloc_err_ty.raw_u32()];
+    let raw_error_row = fc.pool.intern(RawTermTag.error_row, 0u32, row_words.as_slice());
+
+    -- Publish minimal bodies for sibling default `read_into` and concrete override `impl_read`.
+    do {
+        var b_into = BodyIrBuilder.new(trait_read_into);
+        let _ =
+            b_into
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: TypeRef.pure_core(self_ptr_ty),
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                        is_param: true,
+                    },
+                )
+                .unwrap();
+        let r_into =
+            b_into.push_expr(RawOp.lit_u64, 0u64, TypeRef.pure_core(TermId.ty_usize), .span = origin());
+        let body_into = b_into.finish(r_into).unwrap();
+        std.panic.assert(fc.decls.set_body(trait_read_into, body_into));
+
+        var b_impl = BodyIrBuilder.new(impl_read);
+        let _ =
+            b_impl
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: TypeRef.pure_core(file_ptr_ty),
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                        is_param: true,
+                    },
+                )
+                .unwrap();
+        let r_impl =
+            b_impl.push_expr(RawOp.lit_u64, 1u64, TypeRef.pure_core(TermId.ty_usize), .span = origin());
+        let body_impl = b_impl.finish(r_impl).unwrap();
+        std.panic.assert(fc.decls.set_body(impl_read, body_impl));
+    }
+
+    -- Build `Reader.read_to_end` calling sibling default `self.read_into()` and required `self.read()`
+    -- through a `.caller_assumption` witness on `Self`.
+    var b = BodyIrBuilder.new(trait_read_to_end);
+    let self_local =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: TypeRef.pure_core(self_ptr_ty),
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let witness_slot =
+        b
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .caller_assumption(0u32),
+                    trait_decl: iface,
+                    phase: .runtime_phase,
+                    subject: TypeRef.pure_core(self_ty),
+                    impl_subst: ExtraSlice.EMPTY,
+                    env_deliveries: ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+
+    let self_arg1 = b.local_read(self_local, .span = origin()).unwrap();
+    let method_into_ops =
+        [
+            luna_body_ir.BodyOperand.decl(iface),
+            luna_body_ir.BodyOperand.word(0u32),
+            luna_body_ir.BodyOperand.word(0u32),
+            luna_body_ir.BodyOperand.ty(TypeRef.pure_core(self_ty)),
+        ];
+    let callee_into =
+        b
+            .packet_expr(
+                RawOp.trait_method,
+                .decl(trait_read_into),
+                method_into_ops.as_slice(),
+                TypeRef.pure_core(TermId.ty_unit),
+                .span = origin(),
+            )
+            .unwrap();
+    let call_into =
+        b
+            .call_witness(
+                witness_slot,
+                [callee_into, self_arg1].as_slice(),
+                TypeRef.pure_core(read_into_res_ty),
+                .span = origin(),
+            )
+            .unwrap();
+
+    let self_arg2 = b.local_read(self_local, .span = origin()).unwrap();
+    let method_read_ops =
+        [
+            luna_body_ir.BodyOperand.decl(iface),
+            luna_body_ir.BodyOperand.word(0u32),
+            luna_body_ir.BodyOperand.word(0u32),
+            luna_body_ir.BodyOperand.ty(TypeRef.pure_core(self_ty)),
+        ];
+    let callee_read =
+        b
+            .packet_expr(
+                RawOp.trait_method,
+                .decl(trait_read),
+                method_read_ops.as_slice(),
+                TypeRef.pure_core(TermId.ty_unit),
+                .span = origin(),
+            )
+            .unwrap();
+    let call_read =
+        b
+            .call_witness(
+                witness_slot,
+                [callee_read, self_arg2].as_slice(),
+                TypeRef.pure_core(read_res_ty),
+                .span = origin(),
+            )
+            .unwrap();
+
+    let stmts = [call_into];
+    let root =
+        b.block(stmts.as_slice(), call_read, TypeRef.pure_core(read_res_ty), .span = origin()).unwrap();
+    let body = b.finish(root).unwrap();
+
+    var table = luna_fcu.ImplIndexBuilder.new();
+    let assoc_slice = table.terms([io_err_ty].as_slice());
+    let entry = luna_fcu.ImplEntry {
+        impl_decl: impl_decl,
+        trait_decl: iface,
+        subject: file_ty,
+        phase: .runtime,
+        assoc_types: assoc_slice,
+    }
+    std.panic.assert(table.add_for(fc.pool.ref, entry));
+    let incomplete_entry = luna_fcu.ImplEntry {
+        impl_decl: incomplete_impl_decl,
+        trait_decl: iface,
+        subject: incomplete_ty,
+        phase: .runtime,
+        assoc_types: assoc_slice,
+    }
+    std.panic.assert(table.add_for(fc.pool.ref, incomplete_entry));
+    fc.impl_index = table.freeze();
+    var overlay = luna_resolution.ImplOverlay.new();
+
+    var summary = certificate();
+    summary.error_row = ErrorRowId.from_term(fc.pool.ref, raw_error_row).unwrap();
+    let cert = luna_fcu.Certificate { summary: summary, words: Vec<u32>.new() }
+
+    var q = mono.MonoQueue<fc.ref>.new();
+    let receiver = keys.MethodReceiver { iface: iface, subject: TypeRef.pure_core(file_ty) }
+    let item =
+        q.enqueue(body.ref, Slice<TypeRef>.empty(), RuntimeEnvId.empty, .receiver = receiver).unwrap();
+    var edges = q.discover(item, body.ref, cert.ref).unwrap();
+
+    var ir =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            item.key,
+            item.physical,
+            Slice<TypeRef>.empty(),
+            .overlay = overlay.ref,
+            .edges = edges.ref,
+        )
+            .unwrap();
+
+    -- Verify `error_row` normalized `File.as(Reader).Err` -> `IoErr` alongside `AllocErr`.
+    let expected_row = lower_rows.canonical_error_row(fc.pool.ref, [io_err_ty, alloc_err_ty].as_slice());
+    std.panic.assert_eq(ir.error_row.term(), expected_row);
+
+    -- Verify emitted `call_direct` targets: sibling default `trait_read_into` + override `impl_read`.
+    var saw_default = false;
+    var saw_override = false;
+    for i in 0usize..ir.inst_count() {
+        let view = IirInstView<.unit = ir.ref> { id: IirInstId.from_index(i).unwrap() }
+        if view is .call_direct(call) do {
+            if call.target == trait_read_into {
+                saw_default = true;
+            } else if call.target == impl_read {
+                saw_override = true;
+            }
+        }
+    }
+    std.panic.assert(saw_default);
+    std.panic.assert(saw_override);
+
+    -- Verify `discover_references` enqueues both the inherited default method (with receiver)
+    -- and the concrete override (without receiver).
+    q.discover_references(item, body.ref, ir.ref, edges.ref).unwrap();
+    std.panic.assert_eq(ir.callees.len(), 2usize);
+    std.panic.assert_eq(ir.callee_sites.len(), 2usize);
+    let _ = q.next().unwrap();
+    let next1 = q.next().unwrap();
+    let next2 = q.next().unwrap();
+    std.panic.assert_eq(next1.key.decl, trait_read_into);
+    std.panic.assert_eq(next1.key.receiver, receiver);
+    std.panic.assert_eq(next2.key.decl, impl_read);
+    std.panic.assert(next2.key.receiver.is_none());
+
+    -- Negative control: missing implementation still fails closed with `UnresolvedMetaOrEvidence`.
+    let bad_receiver = keys.MethodReceiver { iface: iface, subject: TypeRef.pure_core(unimpl_ty) }
+    var bad_key = logical(trait_read_to_end);
+    bad_key.receiver = bad_receiver;
+    let bad =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            bad_key,
+            physical(trait_read_to_end),
+            Slice<TypeRef>.empty(),
+            .overlay = overlay.ref,
+        );
+    std.panic.assert(bad matches error IirVerifyErr.UnresolvedMetaOrEvidence);
+
+    -- Negative control: an impl omitting a bodyless required trait method (`trait_read`)
+    -- must fail closed rather than falling back to the bodyless trait declaration.
+    let incomplete_receiver = keys.MethodReceiver {
+        iface: iface,
+        subject: TypeRef.pure_core(incomplete_ty),
+    }
+    var incomplete_key = logical(trait_read_to_end);
+    incomplete_key.receiver = incomplete_receiver;
+    let missing_required =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            incomplete_key,
+            physical(trait_read_to_end),
+            Slice<TypeRef>.empty(),
+            .overlay = overlay.ref,
+        );
+    std.panic.assert(missing_required matches error IirVerifyErr.UnresolvedMetaOrEvidence);
+}
+
+test x86_scalar_intrinsics_verify_arity_and_unsafe_boundary {
+    var pool = luna_pool.SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let env = RuntimeEnvId.empty;
+    let ops = [luna_body_ir.IntrinsicOperation.x86_pause, .x86_syscall1, .x86_syscall3, .x86_prefetch_t0];
+    let variants = [7u32, 1u32, 3u32, 12u32];
+    for i in 0usize..ops.len() {
+        let op = ops[i].*;
+        var ir = tests.empty(ty);
+        var vals = Vec<IirInstId>.new();
+        for _ in 0usize..op.arity() {
+            vals.push(ir.append(RawIirOp.lit_u64, 0u64, ty, env, origin()));
+        }
+        let extra_arg = ir.append(RawIirOp.lit_u64, 1u64, ty, env, origin());
+        let binding = [1u32, variants[i].*, op.code(), 0u32];
+        let packet = ir.encode(vals.as_slice(), binding.as_slice());
+        let call = ir.append(RawIirOp.intrinsic_op, packet, ty, env, origin());
+
+        -- Outside `unsafe fn` / `unsafe_scope`: must fail closed with E8111.
+        ir.root = call;
+        tests.reject_code(ir.ref, pool.ref, luna_base.diag_codes.E8111, .located = true);
+
+        -- Inside an `unsafe fn` (`unsafe_function = true`): must pass with exact arity.
+        ir.unsafe_function = true;
+        verify_iir.verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+        -- Wrong arity (extra arg in valid postorder): must still fail closed with E8111.
+        vals.push(extra_arg);
+        let bad_packet = ir.encode(vals.as_slice(), binding.as_slice());
+        ir.rewrite(call, RawIirOp.intrinsic_op, bad_packet);
+        tests.reject_code(ir.ref, pool.ref, luna_base.diag_codes.E8111, .located = true);
+    }
+}
+
+test mounted_upstream_callee_strips_comptime_params_on_demand {
+    let path = std.fmt.format("/tmp/luna-iir-static-pos-{}.flimg", std.process.id());
+    var upstream = Fcu.new(TargetSpec.host_x86_64_linux());
+    let helper_name = upstream.strings.intern("slot_address").unwrap();
+    let helper = upstream.decls.add(.name = helper_name, .exported = true);
+    var hb = BodyIrBuilder.new(helper);
+    let _ =
+        hb
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: TypeRef.pure_core(TermId.ty_type),
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: true,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let addr_param =
+        hb
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: TypeRef.pure_core(TermId.ty_usize),
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let hroot = hb.local_read(addr_param).unwrap();
+    let hbody = hb.finish(hroot).unwrap();
+    std.panic.assert(upstream.decls.set_body(helper, hbody));
+    let merkle =
+        upstream
+            .export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str(), .include_all_bodies = true)
+            .unwrap();
+
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(path.as_str(), merkle).unwrap();
+    let mounted = DeclId.new(0u32).unwrap();
+    std.panic.assert(fc.decls.body(mounted).is_none());
+
+    let owner = fc.decls.add();
+    let usize_ty = TypeRef.pure_core(TermId.ty_usize);
+    let type_ty = TypeRef.pure_core(TermId.ty_type);
+    let u32_ty = TypeRef.pure_core(TermId.ty_u32);
+    var b = BodyIrBuilder.new(owner);
+    let base =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: usize_ty,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let read_base = b.local_read(base).unwrap();
+    let static_arg = b.push_expr(RawOp.type_value, TermId.ty_u32.raw_u32().as(u64), type_ty);
+    let inst_args = [BodyOperand.word(1u32), .env(RuntimeEnvId.empty), .ty(u32_ty)];
+    let inst_head =
+        b.packet_expr(RawOp.function_instance, .decl(mounted), inst_args.as_slice(), usize_ty).unwrap();
+    let call_args = [static_arg, read_base];
+    let call_a = b.call(inst_head, call_args.as_slice(), usize_ty, .span = origin()).unwrap();
+    let direct_head = b.push_expr(RawOp.function, mounted.raw_u32().as(u64), usize_ty, .span = origin());
+    let call_b = b.call(direct_head, call_args.as_slice(), usize_ty, .span = origin()).unwrap();
+    let root = b.binary(RawOp.int_add, call_a, call_b, usize_ty, .span = origin()).unwrap();
+    let body = b.finish(root).unwrap();
+    let summary = certificate();
+    let ir =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            logical(owner),
+            physical(owner),
+            Slice<TypeRef>.empty(),
+        )
+            .unwrap();
+    verify_iir.verify_iir_unit(ir.ref, fc.pool.ref).unwrap();
+
+    var direct_calls = 0usize;
+    for i in 0usize..ir.inst_count() {
+        let id = IirInstId.new(i.as(u32)).unwrap();
+        let view = IirInstView<.unit = ir.ref> { id: id }
+        if view is .call_direct(call) do {
+            direct_calls += 1usize;
+            std.panic.assert_eq(call.target, mounted);
+            let packet = ir.direct_call(call).unwrap();
+            std.panic.assert_eq(packet.arguments.len(), 1usize);
+            let arg0 = ir.input(packet.arguments, 0usize).unwrap();
+            std.panic.assert_eq(ir.op_of(arg0), RawIirOp.local);
+        }
+    }
+    std.panic.assert_eq(direct_calls, 2usize);
+    std.fs.remove_file(path.as_str()).unwrap();
+}

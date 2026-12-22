@@ -14,6 +14,22 @@ use std.mem.Allocator;
 use std.prelude.*;
 use union_find.RollbackUnionFind;
 
+struct NodeMeta {
+    tag: RawTermTag,
+    data: u32,
+    extra_start: usize,
+    extra_len: usize,
+}
+
+derive Clone, Copy for NodeMeta;
+
+struct ExtraEntry {
+    word: u32,
+    is_term: bool,
+}
+
+derive Clone, Copy for ExtraEntry;
+
 struct Graph where A :- Allocator, quote alloc: lift *A {
     terms: Vec<TermId, .A = A, .allocator = alloc>,
     ids: HashMap<TermId, usize, .A = A, .allocator = alloc>,
@@ -96,9 +112,16 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn expand(*self, context: ?*SemanticPool, start: usize) -> bool {
         let pool? = context else { return self.terms.is_empty() or self.unsupported(); }
+        let orig_len = self.terms.len();
+        var discovered = Vec<TermId, .A = A, .allocator = alloc>.new();
+        var seen = HashMap<TermId, usize, .A = A, .allocator = alloc>.new();
         var i = start;
-        while i < self.terms.len() {
-            let id = self.terms.get(i).unwrap();
+        while i < orig_len + discovered.len() {
+            let id = if i < orig_len {
+                self.terms.get(i).unwrap()
+            } else {
+                discovered.get(i - orig_len).unwrap()
+            }
             i += 1usize;
             return self.unsupported() while not pool.contains(id);
             let tag = pool.tag_of(id);
@@ -110,12 +133,45 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 or tag == RawTermTag.val_store_handle
                 or (tag == RawTermTag.refinement and n == 3usize);
             if data_is_term(tag) {
-                return false while not self.add(TermId.from_raw(pool.data_of(id)).unwrap());
+                let child = TermId.from_raw(pool.data_of(id)).unwrap();
+                if not (self.ids.get(child) matches _?) and not (seen.get(child) matches _?) {
+                    return false while not self.tick();
+                    let next_idx = orig_len + discovered.len();
+                    let _ = seen.try_insert(child, next_idx)! {
+                        _ => return self.failed(),
+                    }
+                    discovered.try_push(child)! {
+                        _ => return self.failed(),
+                    }
+                }
             }
             for j in 0usize..n {
                 return false while not self.tick();
                 continue while not pool.extra_is_term(id, j);
-                return false while not self.add(TermId.from_raw(pool.extra_word(id, j).unwrap()).unwrap());
+                let term = TermId.from_raw(pool.extra_word(id, j).unwrap()).unwrap();
+                if not (self.ids.get(term) matches _?) and not (seen.get(term) matches _?) {
+                    return false while not self.tick();
+                    let next_idx = orig_len + discovered.len();
+                    let _ = seen.try_insert(term, next_idx)! {
+                        _ => return self.failed(),
+                    }
+                    discovered.try_push(term)! {
+                        _ => return self.failed(),
+                    }
+                }
+            }
+        }
+        for k in 0usize..discovered.len() {
+            let term = discovered.get(k).unwrap();
+            let idx = self.terms.len();
+            let _ = self.ids.try_insert(term, idx)! {
+                _ => return self.failed(),
+            }
+            self.terms.try_push(term)! {
+                _ => {
+                    let _ = self.ids.remove(term);
+                    return self.failed();
+                },
             }
         }
         true
@@ -129,28 +185,27 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn congruent(
         *self,
-        p: *SemanticPool,
+        nodes: Slice<NodeMeta>,
+        extras: Slice<ExtraEntry>,
         uf: *RollbackUnionFind<.A = A, .allocator = alloc>,
-        a: TermId,
-        b: TermId,
+        ai: usize,
+        bi: usize,
     ) -> bool {
-        let tag = p.tag_of(a);
-        return false while tag != p.tag_of(b);
-        let n = p.extra_slice(a).len_usize();
-        return false while n != p.extra_slice(b).len_usize();
-        if n == 0usize {
-            return p.data_of(a) == p.data_of(b) while not data_is_term(tag);
-            return self
-                .same(uf, TermId.from_raw(p.data_of(a)).unwrap(), TermId.from_raw(p.data_of(b)).unwrap());
+        let a = nodes[ai].*;
+        let b = nodes[bi].*;
+        return false while a.tag != b.tag or a.extra_len != b.extra_len;
+        if a.extra_len == 0usize {
+            return a.data == b.data while not data_is_term(a.tag);
+            return self.same(uf, TermId.from_raw(a.data).unwrap(), TermId.from_raw(b.data).unwrap());
         }
-        for j in 0usize..n {
-            let term = p.extra_is_term(a, j);
-            return false while term != p.extra_is_term(b, j);
-            let x = p.extra_word(a, j).unwrap();
-            let y = p.extra_word(b, j).unwrap();
-            continue while x == y;
-            return false while not term;
-            return false while not self.same(uf, TermId.from_raw(x).unwrap(), TermId.from_raw(y).unwrap());
+        for j in 0usize..a.extra_len {
+            let ea = extras[a.extra_start + j].*;
+            let eb = extras[b.extra_start + j].*;
+            return false while ea.is_term != eb.is_term;
+            continue while ea.word == eb.word;
+            return false while not ea.is_term;
+            return false while not self
+                .same(uf, TermId.from_raw(ea.word).unwrap(), TermId.from_raw(eb.word).unwrap());
         }
         true
     }
@@ -333,42 +388,66 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         true
     }
 
-    fn decompose(*self, context: ?*SemanticPool, a: TermId, b: TermId) -> bool {
-        let p = context.unwrap();
-        let tag = p.tag_of(a);
-        let other = p.tag_of(b);
-        return true while not constructor(tag) or not constructor(other);
-        return self.clash() while tag != other;
-
-        let n = p.extra_slice(a).len_usize();
-        return self.clash() while n != p.extra_slice(b).len_usize();
-        if n == 0usize {
-            let x = p.data_of(a);
-            let y = p.data_of(b);
-            return x == y or self.clash() while not data_is_term(tag);
-
-            return self.equate(TermId.from_raw(x).unwrap(), TermId.from_raw(y).unwrap());
+    fn decompose(*self, nodes: Slice<NodeMeta>, extras: Slice<ExtraEntry>, ai: usize, bi: usize) -> bool {
+        let a = nodes[ai].*;
+        let b = nodes[bi].*;
+        return true while not constructor(a.tag) or not constructor(b.tag);
+        return self.clash() while a.tag != b.tag;
+        return self.clash() while a.extra_len != b.extra_len;
+        if a.extra_len == 0usize {
+            return a.data == b.data or self.clash() while not data_is_term(a.tag);
+            return self.equate(TermId.from_raw(a.data).unwrap(), TermId.from_raw(b.data).unwrap());
         }
-        for j in 0usize..n {
+        var merges = Vec<Tuple<TermId, TermId>, .A = A, .allocator = alloc>.new();
+        for j in 0usize..a.extra_len {
             return false while not self.graph.tick();
 
-            let p = context.unwrap();
-            let child = p.extra_is_term(a, j);
-            return self.clash() while child != p.extra_is_term(b, j);
-
-            let x = p.extra_word(a, j).unwrap();
-            let y = p.extra_word(b, j).unwrap();
-            continue while x == y;
-            return self.clash() while not child;
-            return false while not self.equate(TermId.from_raw(x).unwrap(), TermId.from_raw(y).unwrap());
+            let ea = extras[a.extra_start + j].*;
+            let eb = extras[b.extra_start + j].*;
+            return self.clash() while ea.is_term != eb.is_term;
+            continue while ea.word == eb.word;
+            return self.clash() while not ea.is_term;
+            merges.try_push((TermId.from_raw(ea.word).unwrap(), TermId.from_raw(eb.word).unwrap()))! {
+                _ => return self.graph.failed(),
+            }
+        }
+        for k in 0usize..merges.len() {
+            let (x, y) = merges.get(k).unwrap();
+            return false while not self.equate(x, y);
         }
         true
     }
 
     -- Propagate equality both upwards (congruence) and downwards
     -- (constructor injectivity), including hypothetical query merges.
-    fn saturate(*self, context: ?*SemanticPool, start: usize) -> bool {
-        let p? = context else { return true; }
+    fn saturate(*self, p: *SemanticPool, start: usize) -> bool {
+        let n_terms = self.graph.terms.len();
+        var nodes = Vec<NodeMeta, .A = A, .allocator = alloc>.try_with_capacity(n_terms)! {
+            _ => return self.graph.failed(),
+        }
+        var extras = Vec<ExtraEntry, .A = A, .allocator = alloc>.new();
+        for idx in 0usize..n_terms {
+            let t = self.graph.terms.get(idx).unwrap();
+            let tag = p.tag_of(t);
+            let data = p.data_of(t);
+            let extra_start = extras.len();
+            let extra_len = p.extra_slice(t).len_usize();
+            for j in 0usize..extra_len {
+                extras
+                    .try_push(
+                        ExtraEntry { word: p.extra_word(t, j).unwrap(), is_term: p.extra_is_term(t, j) },
+                    )! {
+                    _ => return self.graph.failed(),
+                }
+            }
+            nodes
+                .try_push(
+                    NodeMeta { tag: tag, data: data, extra_start: extra_start, extra_len: extra_len },
+                )! {
+                _ => return self.graph.failed(),
+            }
+        }
+
         self.changed.* = true;
         var first = start;
 
@@ -382,10 +461,10 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     let y = self.graph.terms.get(j).unwrap();
 
                     if self.uf.connected(i, j).unwrap() {
-                        return false while not self.decompose(context, x, y);
+                        return false while not self.decompose(nodes.as_slice(), extras.as_slice(), i, j);
                         return true while self.conflict.*;
                     } else {
-                        if self.graph.congruent(p, self.uf, x, y) {
+                        if self.graph.congruent(nodes.as_slice(), extras.as_slice(), self.uf, i, j) {
                             return false while not self.equate(x, y);
                         }
                     }
@@ -449,7 +528,9 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         args: Slice<TypeRef>,
         start: usize,
     ) -> ?bool {
-        return null while not self.saturate(pool, start);
+        if pool is p? do {
+            return null while not self.saturate(p, start);
+        }
         return true while self.conflict.*;
         for i in 0usize..self.facts.len() {
             let fact = facts[self.facts.get(i).unwrap()].*;

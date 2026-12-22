@@ -49,6 +49,7 @@ struct Analysis {
     isolated_exprs: Vec<bool> = Vec<bool>.new(),
     empty_views: ?*pipeline.EmptyViews = null,
     ptc: ?*luna_resolution.PtcSolver = null,
+    copy_locals: Slice<bool> = Slice<bool>.empty(),
 }
 
 fn borrowed(pool: *SemanticPool, ty: TermId) -> bool {
@@ -144,11 +145,10 @@ where
             let meta = fc.metadata(decl)! {
                 _ => return true,
             }
-            return true while meta.kind != .vector;
-            let elem_raw? = fc.pool.extra_word(ty.core, 2usize) else { return true; }
-            let elem? = TermId.from_raw(elem_raw) else { return true; }
-            return true while fc.pool.sort(elem) != .ty;
-            return carries_view(fc, luna_pool.TypeRef.with_env(elem, ty.env), depth + 1u32, .ptc = ptc);
+
+            -- Hardware SIMD vector storage (`SimdStorage<T, N>`) holds only
+            -- scalar numeric lanes, never pointers or borrowed views.
+            return meta.kind != .vector;
         },
         _ => return true,
     }
@@ -187,6 +187,7 @@ fn returned(ctx: *Analysis, graph: *DependencyGraph, value: ExprId, at: ExprId) 
                 .projected = graph.projected_result(.register(value), p),
                 .created = graph.origin(.register(value), p),
                 .fc = ctx.fc.*,
+                .body = ctx.body.*,
             )!;
     }
 }
@@ -304,6 +305,16 @@ fn isolated_disjoint(other: Place, local_ordinal: u32) -> bool {
     other.direct_private() and (other.root != .stack or other.ordinal != local_ordinal)
 }
 
+-- A fresh direct stack local whose address has never been stored into any
+-- other local, mutated, killed, moved, connected, or captured cannot alias
+-- any distinct stack local's indirect heap buffer or external formal root.
+-- Reject `.temporary`, `.heap`, `.external`, and `.tls` to stay fail-closed
+-- against inline temporary aggregates constructed in the same call expression.
+fn isolated_direct_disjoint(other: Place, local_ordinal: u32) -> bool {
+    return true while other.root matches .global or .constant or .param or .env_param or .impl_quote;
+    other.root == .stack and other.ordinal != local_ordinal
+}
+
 fn isolated_facts(facts: Slice<Fact>) -> bool {
     for i in 0usize..facts.len() {
         let act = facts[i].action.*;
@@ -327,6 +338,7 @@ impl Analysis {
             return error VerifyErr.CfgMalformed while packet.end_usize() - pos < 4usize;
             let local = LocalIdx.new(words[pos].*).ok_or(VerifyErr.CfgMalformed)!;
             graph.set_isolated(local, false);
+            graph.set_unescaped_addr(local, false);
             let source = if ExprId.new(words[pos + 3usize].*) is init? do {
                 Slot.register(init)
             } else {
@@ -382,6 +394,8 @@ impl Analysis {
 
             for j in 0usize..origins.len() {
                 let origin = origins.get(j).unwrap();
+                graph.clear_isolated_place(origin);
+                graph.clear_unescaped_addr(origin);
                 self
                     .output
                     .resources
@@ -591,12 +605,15 @@ impl Analysis {
                 let origins = graph.origins(.register(value), id)!;
 
                 for i in 0usize..origins.len() {
+                    let origin = origins.get(i).unwrap();
+                    graph.clear_isolated_place(origin);
+                    graph.clear_unescaped_addr(origin);
                     let target = Place { root: .env_param, ordinal: capture.raw_u32() }
                     self
                         .output
                         .resources
                         .record(
-                            Fact { action: .connect, place: origins.get(i).unwrap(), target: target },
+                            Fact { action: .connect, place: origin, target: target },
                             id,
                             .fc = self.fc.*,
                         )!;
@@ -668,6 +685,11 @@ impl Analysis {
                     )
                 {
                     graph.transfer(.register(value), reg, id)!;
+                } else {
+                    let origins = graph.origins(.register(value), id)!;
+                    for i in 0usize..origins.len() {
+                        graph.clear_unescaped_addr(origins.get(i).unwrap());
+                    }
                 }
             },
 
@@ -815,7 +837,21 @@ impl Analysis {
 
                 self.errors(graph, handlers, value, id)!;
             },
-            .effect_op(.request { arguments, ... }) => self.aggregate(graph, id, arguments, 1usize)!,
+            .effect_op(.request { arguments, ... }) => {
+                for i in 0usize..arguments.len_usize() {
+                    let arg = extra_expr(body, arguments, i)!;
+                    let origins = graph.origins(.register(arg), id)!;
+                    for j in 0usize..origins.len() {
+                        graph.clear_unescaped_addr(origins.get(j).unwrap());
+                    }
+                }
+                if
+                    not element_origins
+                        .dependency_free(self.fc.*, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!)
+                {
+                    self.aggregate(graph, id, arguments, 1usize)!;
+                }
+            },
             .effect_op(.handle { computation, handlers, ... }) => {
                 graph.transfer(.register(computation), reg, id)!;
                 self.effects(graph, handlers, computation, id)!;
@@ -913,7 +949,14 @@ impl Analysis {
         (value, left)
     }
 
-    fn origins(*self, graph: *DependencyGraph, site: Call, id: ExprId, p: Place) -> !VerifyErr Vec<Place> {
+    fn origins(
+        *self,
+        graph: *DependencyGraph,
+        site: Call,
+        id: ExprId,
+        p: Place,
+        .widen_budget: bool = true,
+    ) -> !VerifyErr Vec<Place> {
         let body = self.body.*;
         var out = Vec<Place>.new();
         if p.root == .impl_quote {
@@ -968,7 +1011,53 @@ impl Analysis {
         let paths = graph.origins(.register(operand), id)!;
         for i in 0usize..paths.len() {
             let source = paths.get(i).unwrap();
-            out.push(if left == p.depth { p.rebase(source, id)! } else { p.tail(left, source, id)! });
+            var mapped = if left == p.depth {
+                p.rebase(source, id)! {
+                    .MemoryBudgetExceeded(at) => {
+                        return error VerifyErr.MemoryBudgetExceeded(at) while not widen_budget;
+                        source
+                    },
+                    err => return error err,
+                }
+            } else {
+                p.tail(left, source, id)! {
+                    .MemoryBudgetExceeded(at) => {
+                        return error VerifyErr.MemoryBudgetExceeded(at) while not widen_budget;
+                        source
+                    },
+                    err => return error err,
+                }
+            }
+
+            -- A view projection proven bounded by its receiver's reachable
+            -- storage (via explicit `sub_view` contract, non-overridable
+            -- transparent `spec fn` body, or canonical `Clone` fallback)
+            -- applied to a pointer whose provenance is an abstract trait view
+            -- (`source.projection`) stays bounded by that same abstract view
+            -- rather than widening to the entire owning field.
+            if
+                left == p.depth
+                    and p.depth == 0u32
+                    and source.projection.is_some()
+                    and mapped.projection.is_none()
+            {
+                if p.projection is member? do {
+                    if
+                        graphs
+                            .view_bounded_by_receiver(
+                                self.fc.*,
+                                member,
+                                self.output.resources.clone_trait.*,
+                                .callee_decl = site.callee,
+                                .receiver_root = p.root,
+                                .receiver_ordinal = p.ordinal,
+                            )
+                    {
+                        mapped.projection = source.projection;
+                    }
+                }
+            }
+            out.push(mapped);
         }
         out
     }
@@ -1026,6 +1115,15 @@ impl Analysis {
                                     .projected_result = result_view,
                                     .transported_element = elements,
                                 );
+                            return;
+                        }
+
+                        -- A `Copy` local owns no storage freed at scope exit.
+                        -- When it carries no stack/param provenance (e.g.
+                        -- `Slice.from_raw_parts(addr, len)`), dereferencing
+                        -- through it (`indirect != 0`) refers to external
+                        -- memory rather than the local's stack frame.
+                        if meta.ty.env.is_empty() and self.copy_locals.get(local.index()).unwrap_or(false) {
                             return;
                         }
                     }
@@ -1101,6 +1199,7 @@ impl Analysis {
         pending: *Vec<Fact>,
         .elements: bool = false,
         .result_view: bool = false,
+        .callee_no_sync: bool = true,
     ) -> !VerifyErr void {
         return while f.action == .empty;
         if self.empty_views.* is evidence? do {
@@ -1142,7 +1241,7 @@ impl Analysis {
         if f.action == .sub_view {
             return while self.empty_carried(site, f.place)!;
         }
-        let to = self.origins(graph, site, id, f.target)!;
+        let to = self.origins(graph, site, id, f.target, .widen_budget = f.action != .sub_view)!;
 
         -- A recursive return may still lack its draft origins. Once the
         -- component stabilizes every separation claim must be justified.
@@ -1172,9 +1271,19 @@ impl Analysis {
                     let isolated_sep =
                         not p.overlaps(t)
                             and ((graph.is_isolated_indirect(p) and isolated_disjoint(t, p.ordinal))
-                                or (graph.is_isolated_indirect(t) and isolated_disjoint(p, t.ordinal)));
+                                or (graph.is_isolated_indirect(t) and isolated_disjoint(p, t.ordinal))
+                                or (graph.is_isolated_direct(p) and isolated_direct_disjoint(t, p.ordinal))
+                                or (graph.is_isolated_direct(t) and isolated_direct_disjoint(p, t.ordinal))
+                                or alias_domain
+                                    .typed_buffer_disjoint_from_direct_local(
+                                        self.fc.*,
+                                        self.body.*,
+                                        p,
+                                        t,
+                                        .drop_trait = self.output.resources.drop_trait.*,
+                                    ));
                     if not isolated_sep {
-                        self.output.resources.require_separation(p, t, id)!;
+                        self.output.resources.require_separation(p, t, id, .fc = self.fc.*)!;
                     }
                     continue;
                 }
@@ -1189,7 +1298,10 @@ impl Analysis {
                         );
                 let relocated = Fact { action: f.action, place: p, target: t }
 
-                if relocated.action matches .write or .move or .kill {
+                if
+                    (relocated.action matches .move or .kill)
+                        or (relocated.action == .write and callee_no_sync)
+                {
                     self.check_mutation(id, p)!;
                 }
 
@@ -1298,6 +1410,7 @@ impl Analysis {
                 idx,
                 fields,
                 .projected = projected,
+                .empty_views = self.empty_views.*,
             )!;
         }
     }
@@ -1408,6 +1521,15 @@ impl Analysis {
             flags.no_sync = flags.no_sync or inst_no_sync;
             flags.no_free = flags.no_free or inst_no_free;
         }
+        if
+            post_inst_read_only
+                and flags.no_sync
+                and flags.no_free
+                and not flags.has_non_direct_effect
+                and flow_slots.direct_effects_handled(fc, body, cfg, id, d.effects)
+        {
+            behavior.purity = behavior.purity.max(4u8);
+        }
         flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();
         flags.conservative_fallback = flags.conservative_fallback or d.default_bound;
         behavior.flags = flags;
@@ -1504,7 +1626,20 @@ impl Analysis {
             if d.renewed_results.len() > 1usize {
                 let input = site.argument(body, formal.ordinal.as(usize))!;
                 let (operand, _)? = self.projected_input(input, formal)! else { continue; }
-                if not graph.intact(.register(operand)) {
+                var root_op = operand;
+                for _ in 0usize..Place.MAX_DEPTH.as(usize) {
+                    let op_view = BodyExprView<.body = body> { id: root_op }
+                    op_view match {
+                        .memory(.field { op: _, pointer, index: _ }) => {
+                            root_op = pointer;
+                        },
+                        .reflection(.binary { op: .field_ptr, left, right: _ }) => {
+                            root_op = left;
+                        },
+                        _ => break,
+                    }
+                }
+                if not graph.intact(.register(root_op)) {
                     results.clear();
                     break;
                 }
@@ -1591,9 +1726,14 @@ impl Analysis {
                     }
                 } else if
                     fact.action == .kill
-                        and fact.place.root == .param
-                        and fact.place.indirect != 0u32
-                        and d.renewed_results.get(0usize).unwrap().ordinal == fact.place.ordinal
+                        and (fact.place.root == .heap
+                            or (fact.place.root == .param
+                                and d.renewed_results.get(0usize).unwrap().ordinal == fact.place.ordinal
+                                and (fact.place.indirect != 0u32
+                                    or d.renewed_results.get(0usize).unwrap().reached_through(fact.place)
+                                    or (d.renewed_results.get(0usize).unwrap().covers(fact.place)
+                                        and fact.place.depth
+                                            > d.renewed_results.get(0usize).unwrap().depth))))
                 {
                     self.relocate(graph, site, id, fact, previous.ref)!;
                     continue;
@@ -1608,6 +1748,7 @@ impl Analysis {
                     pending.ref,
                     .elements = d.transports_elements,
                     .result_view = result_view,
+                    .callee_no_sync = behavior.flags.no_sync,
                 )!;
         }
 
@@ -1617,24 +1758,46 @@ impl Analysis {
         -- Other formal kills, even if aliased at this call, still apply.
         for pass in 0usize..2usize {
             if pass == 1usize {
+                let cell_replace =
+                    not d.renewed_results.is_empty()
+                        and builtin.math.bit_and(d.renewed_results.get(0usize).unwrap().indirect, 1u32)
+                            != 0u32;
                 for i in 0usize..previous.len() {
+                    let prev_fact = previous.get(i).unwrap();
+                    let keep_cell_ptr =
+                        cell_replace
+                            and prev_fact.action == .kill
+                            and prev_fact.place.root == .param
+                            and prev_fact.place.depth == 0u32
+                            and prev_fact.place.indirect == 0u32;
                     graph
                         .apply(
-                            previous.get(i).unwrap(),
+                            prev_fact,
                             id,
                             self.output.resources,
                             .fc = fc,
                             .body = body,
+                            .ptc = self.ptc.*,
+                            .preserve_structural_root = keep_cell_ptr,
                         )!;
                 }
-                for i in 0usize..results.len() {
-                    self.return_path(graph, id, results.get(i).unwrap(), 4u32)!;
+                if not empty_elements {
+                    for i in 0usize..results.len() {
+                        self
+                            .return_path(
+                                graph,
+                                id,
+                                results.get(i).unwrap(),
+                                4u32,
+                                .elements = d.transports_elements,
+                            )!;
+                    }
                 }
             }
             for i in 0usize..pending.len() {
                 let f = pending.get(i).unwrap();
                 continue while pass == 1usize != (f.action matches .kill or .move);
-                graph.apply(f, id, self.output.resources, .fc = fc, .body = body)!;
+                graph.apply(f, id, self.output.resources, .fc = fc, .body = body, .ptc = self.ptc.*)!;
             }
         }
         if
@@ -1875,6 +2038,7 @@ fn run_region(
                         wi,
                         paths,
                         .projected = projected,
+                        .empty_views = ctx.empty_views.*,
                     )!;
                 }
             }
@@ -1896,6 +2060,50 @@ fn run_region(
     }
 }
 
+-- When verifying a specialized body whose `quote` env parameters were
+-- instantiated to compile-time `global_singleton` atoms, callers of the
+-- generic declaration already discharged its preconditions and bounds for
+-- those globals. Mirror matching `env_param` obligations onto the concrete
+-- global roots while keeping the original symbolic obligations for direct
+-- `local_read` references inside the body.
+fn specialize_env_place(
+    pool: *SemanticPool,
+    runtime: luna_pool.RuntimeEnvId,
+    p: Place,
+    id: ExprId,
+) -> !VerifyErr Place {
+    return p while p.root != .env_param or runtime.is_empty();
+    let slot = p.ordinal.as(usize);
+    let atom? = pool.env_atom(runtime, slot) else { return p; }
+    return p while atom.kind != .global_singleton;
+    let global = Place { root: .global, ordinal: atom.payload_a }
+    p.rebase(global, id)
+}
+
+fn append_specialized_obligations(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    runtime: luna_pool.RuntimeEnvId,
+    obligations: *Vec<Fact>,
+    id: ExprId,
+) -> !VerifyErr void {
+    return while runtime.is_empty() or pool.env_len(runtime) != body.env_params_slice().len();
+    let base_len = obligations.len();
+    for i in 0usize..base_len {
+        let f = obligations.get(i).unwrap();
+        let mp = specialize_env_place(pool, runtime, f.place, id)!;
+        let target_is_place = f.action matches .connect or .separated or .sub_view or .call_argument;
+        let mt = if target_is_place { specialize_env_place(pool, runtime, f.target, id)! } else { f.target }
+        continue while mp == f.place and mt == f.target;
+        continue while f.action == .separated and mp.overlaps(mt);
+        obligations.push(Fact { action: f.action, place: mp, target: mt });
+        if mp != f.place and mt != f.target {
+            obligations.push(Fact { action: f.action, place: mp, target: f.target });
+            obligations.push(Fact { action: f.action, place: f.place, target: mt });
+        }
+    }
+}
+
 fn analyze(
     fc: *Fcu,
     body: *BodyIr,
@@ -1909,21 +2117,33 @@ fn analyze(
     .empty_views: ?*pipeline.EmptyViews = null,
     .ptc: ?*luna_resolution.PtcSolver = null,
     .clone_trait: ?DeclId = null,
+    .drop_trait: ?DeclId = null,
+    .copy_locals: Slice<bool> = Slice<bool>.empty(),
+    .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool)!;
     let id = body.owner.*;
     let requirement = conformance.requirement(fc, id)!;
     sig.missing.clear();
 
+    let is_interface = if fc.decls.metadata(id).is_some() {
+        boundary(fc, id)
+    } else if fc.summary(id) is found! do {
+        if found is s? do { s.contract_boundary != 0u8 } else { true }
+    } else {
+        true
+    }
+
     var resources = ResourceGraph {
         obligations: bounds,
         explicit: not body.contracts.outcomes_exprs.*.is_empty(),
-        interface: boundary(fc, id),
+        interface: is_interface,
         explicit_return: sig.declares_reach.*,
         pure_call: sig.pure_call.*,
         requirement: requirement,
         collect_returns: true,
         clone_trait: clone_trait,
+        drop_trait: drop_trait,
     }
 
     -- Inferred private footprints still carry their preconditions.
@@ -1941,6 +2161,43 @@ fn analyze(
     for i in 0usize..sig.returns.len() {
         resources.obligations.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
     }
+
+    -- When a trait implementation method omits its own `outcomes` clause while
+    -- its trait method declares explicit concrete outcomes (not an unexpanded
+    -- `trait_effect` or open `system()` fallback), inherit those outcomes as
+    -- the method's upper bound so declared kills/writes are checked against the
+    -- trait contract instead of failing the unannotated-interface kill ban.
+    if not resources.explicit {
+        if requirement is required? do {
+            let interface = Signature.read(fc, required, .implementation = id)!;
+            let contract = Draft.from_signature(fc, interface, required, .implementation = id)!;
+            if not contract.default_bound and contract.has_outcomes() {
+                var has_trait_effect = false;
+                var has_system = false;
+                for i in 0usize..contract.facts.len() {
+                    let act = contract.facts.get(i).unwrap().action;
+                    if act == .trait_effect {
+                        has_trait_effect = true;
+                        break;
+                    }
+                    if act == .system_event {
+                        has_system = true;
+                    }
+                }
+                let open_trait_effect =
+                    has_system and (conformance.has_trait_effect_contract(fc, required)!);
+                if not has_trait_effect and not open_trait_effect {
+                    for i in 0usize..contract.facts.len() {
+                        let f = contract.facts.get(i).unwrap();
+                        continue while f.action matches .separated or .sub_view or .capability or .returned;
+                        resources.obligations.push(f);
+                    }
+                    resources.explicit = true;
+                }
+            }
+        }
+    }
+    append_specialized_obligations(fc.pool, body, runtime, resources.obligations.ref, cfg.entry.*)!;
 
     let count = body.expr_count();
     let output = MemoryEffects {
@@ -1964,6 +2221,7 @@ fn analyze(
     for _ in 0usize..count {
         ctx.isolated_exprs.push(false);
     }
+    ctx.copy_locals = copy_locals;
     if body.flags.*.has_async_effect or body.ops_slice().contains(RawOp.effect_handle.ref) {
         for _ in 0usize..body.locals_slice().len() {
             ctx.local_arms.push(null);

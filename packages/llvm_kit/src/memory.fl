@@ -6,6 +6,7 @@
 -}
 use bindings.{Handle, Llvm}
 use ir.{Builder, Function, LlvmErr, LlvmType, StackSlot, Value, require_integer}
+use std.ffi.c;
 use std.prelude.*;
 
 pub enum Ordering {
@@ -170,7 +171,18 @@ impl:memory Builder {
             ty = unsafe { api.LLVMGetElementType.get()(ty) }
         }
         indices.push(index.raw);
-        let raw = unsafe { api.LLVMBuildGEP2.get()(self.raw.*, base.ty, base.raw, indices.as_ptr(), indices.len().as(u32), "\0".ptr()) }
+        let raw = unsafe {
+            api
+                .LLVMBuildGEP2
+                .get()(
+                    self.raw.*,
+                    base.ty,
+                    base.raw,
+                    c.ConstPtr<Handle>.from_raw_unchecked(indices.as_ptr().addr()),
+                    indices.len().as(u32),
+                    c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()),
+                )
+        }
         StackSlot { module: base.module, function: base.function, raw: raw, ty: ty }
     }
 

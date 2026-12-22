@@ -10,7 +10,7 @@ use types.tuple.Tuple;
     both push-based `Iterator.drive` and pull-based `StepIterator.next`
     (plus `DoubleEndedIterator` / `ExactSizeIterator` where structurally exact).
 -}
-fn slice_or_empty(text: str, start: u64, end: u64) -> str {
+pure fn slice_or_empty(text: str, start: u64, end: u64) -> &text str {
     str_slice(text, start, end) match {
         s? => s,
         null => "",
@@ -106,16 +106,28 @@ impl BytesIter {
     pub pure fn new(text: str) -> &text Self {
         BytesIter { text: text, start: 0, end: str_byte_length(text) }
     }
+
+    fn step(*self) -> ?u8 {
+        let pos = self.start.*;
+        if pos >= self.end.* {
+            return null;
+        }
+        self.start.* = pos + 1;
+        str_byte(self.text.*, pos)
+    }
 }
 
 impl Iterator for BytesIter {
     assoc Item: Type = u8;
 
-    inline fn iterate(self) -> #emit_item<u8> void {
+    inline fn iterate(self) -> #emit_item<u8> void
+    where
+        outcomes read(self'reach),
+    {
         var it = self;
         var has_next = true;
         while has_next {
-            it.as(StepIterator).next() match {
+            it.step() match {
                 b? => emit_item(b)#,
                 null => {
                     has_next = false;
@@ -126,13 +138,11 @@ impl Iterator for BytesIter {
 }
 
 impl StepIterator for BytesIter {
-    fn next(*self) -> ?u8 {
-        let pos = self.start.*;
-        if pos >= self.end.* {
-            return null;
-        }
-        self.start.* = pos + 1;
-        str_byte(self.text.*, pos)
+    fn next(*self) -> ?u8
+    where
+        outcomes read(self) and write(self.start),
+    {
+        self.step()
     }
 }
 
@@ -187,27 +197,8 @@ impl CharsIter {
     pub fn as_str(*self) -> &self.text.* str {
         slice_or_empty(self.text.*, self.start.*, self.end.*)
     }
-}
 
-impl Iterator for CharsIter {
-    assoc Item: Type = char;
-
-    inline fn iterate(self) -> #emit_item<char> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                ch? => emit_item(ch)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for CharsIter {
-    fn next(*self) -> ?char {
+    fn step(*self) -> ?char {
         if self.start.* >= self.end.* {
             return null;
         }
@@ -221,6 +212,35 @@ impl StepIterator for CharsIter {
         }
         self.start.* = next_pos;
         ch
+    }
+}
+
+impl Iterator for CharsIter {
+    assoc Item: Type = char;
+
+    inline fn iterate(self) -> #emit_item<char> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                ch? => emit_item(ch)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for CharsIter {
+    fn next(*self) -> ?char
+    where
+        outcomes read(self) and write(self.start),
+    {
+        self.step()
     }
 }
 
@@ -271,27 +291,8 @@ impl CharIndicesIter {
     pub fn as_str(*self) -> &self.text.* str {
         slice_or_empty(self.text.*, self.start.*, self.end.*)
     }
-}
 
-impl Iterator for CharIndicesIter {
-    assoc Item: Type = Tuple<u64, char>;
-
-    inline fn iterate(self) -> #emit_item<Tuple<u64, char>> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                pair? => emit_item(pair)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for CharIndicesIter {
-    fn next(*self) -> ?Tuple<u64, char> {
+    fn step(*self) -> ?Tuple<u64, char> {
         let pos = self.start.*;
         if pos >= self.end.* {
             return null;
@@ -306,6 +307,35 @@ impl StepIterator for CharIndicesIter {
         }
         self.start.* = next_pos;
         (pos, ch)
+    }
+}
+
+impl Iterator for CharIndicesIter {
+    assoc Item: Type = Tuple<u64, char>;
+
+    inline fn iterate(self) -> #emit_item<Tuple<u64, char>> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                pair? => emit_item(pair)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for CharIndicesIter {
+    fn next(*self) -> ?Tuple<u64, char>
+    where
+        outcomes read(self) and write(self.start),
+    {
+        self.step()
     }
 }
 
@@ -352,31 +382,8 @@ impl LinesIter {
     pub pure fn new(text: str) -> &text Self {
         LinesIter { text: text, pos: 0, len: str_byte_length(text) }
     }
-}
 
-impl Iterator for LinesIter {
-    assoc Item: Type = str;
-
-    inline fn iterate(self) -> #emit_item<str> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                line? => emit_item(line)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for LinesIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?str {
+    fn step(*self) -> &self.text.* ?str {
         let len = self.len.*;
         let start = self.pos.*;
         if start >= len {
@@ -409,6 +416,39 @@ impl StepIterator for LinesIter {
     }
 }
 
+impl Iterator for LinesIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                line? => emit_item(line)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for LinesIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for LinesIter {}
 
 {- ── SplitWhitespaceIter & SplitAsciiWhitespaceIter ────────────────────────── -}
@@ -434,31 +474,8 @@ impl SplitWhitespaceIter {
     pub pure fn new(text: str) -> &text Self {
         SplitWhitespaceIter { text: text, pos: 0, len: str_byte_length(text) }
     }
-}
 
-impl Iterator for SplitWhitespaceIter {
-    assoc Item: Type = str;
-
-    inline fn iterate(self) -> #emit_item<str> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                word? => emit_item(word)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for SplitWhitespaceIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?str {
+    fn step(*self) -> &self.text.* ?str {
         let text = self.text.*;
         let len = self.len.*;
         var cur = self.pos.*;
@@ -494,6 +511,39 @@ impl StepIterator for SplitWhitespaceIter {
     }
 }
 
+impl Iterator for SplitWhitespaceIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                word? => emit_item(word)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitWhitespaceIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for SplitWhitespaceIter {}
 
 pub struct SplitAsciiWhitespaceIter {
@@ -518,31 +568,8 @@ impl SplitAsciiWhitespaceIter {
     pub pure fn new(text: str) -> &text Self {
         SplitAsciiWhitespaceIter { text: text, pos: 0, len: str_byte_length(text) }
     }
-}
 
-impl Iterator for SplitAsciiWhitespaceIter {
-    assoc Item: Type = str;
-
-    inline fn iterate(self) -> #emit_item<str> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                word? => emit_item(word)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for SplitAsciiWhitespaceIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?str {
+    fn step(*self) -> &self.text.* ?str {
         let text = self.text.*;
         let len = self.len.*;
         var cur = self.pos.*;
@@ -576,6 +603,39 @@ impl StepIterator for SplitAsciiWhitespaceIter {
     }
 }
 
+impl Iterator for SplitAsciiWhitespaceIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                word? => emit_item(word)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitAsciiWhitespaceIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for SplitAsciiWhitespaceIter {}
 
 {- ── SplitIter / RSplitIter / SplitInclusiveIter / SplitNIter / RSplitNIter ── -}
@@ -603,31 +663,8 @@ impl SplitIter {
     pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
         SplitIter { text: text, sep: sep, pos: 0, len: str_byte_length(text), finished: false }
     }
-}
 
-impl Iterator for SplitIter {
-    assoc Item: Type = str;
-
-    inline fn iterate(self) -> #emit_item<str> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                part? => emit_item(part)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for SplitIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?str {
+    fn step(*self) -> &self.text.* ?str {
         if self.finished.* {
             return null;
         }
@@ -679,6 +716,39 @@ impl StepIterator for SplitIter {
     }
 }
 
+impl Iterator for SplitIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                part? => emit_item(part)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos, self.finished),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for SplitIter {}
 
 pub struct RSplitIter {
@@ -704,31 +774,8 @@ impl RSplitIter {
     pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
         RSplitIter { text: text, sep: sep, end: str_byte_length(text), finished: false }
     }
-}
 
-impl Iterator for RSplitIter {
-    assoc Item: Type = str;
-
-    inline fn iterate(self) -> #emit_item<str> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                part? => emit_item(part)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for RSplitIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?str {
+    fn step(*self) -> &self.text.* ?str {
         if self.finished.* {
             return null;
         }
@@ -766,6 +813,39 @@ impl StepIterator for RSplitIter {
     }
 }
 
+impl Iterator for RSplitIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                part? => emit_item(part)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for RSplitIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.end, self.finished),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for RSplitIter {}
 
 pub struct SplitInclusiveIter {
@@ -791,31 +871,8 @@ impl SplitInclusiveIter {
     pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
         SplitInclusiveIter { text: text, sep: sep, pos: 0, len: str_byte_length(text) }
     }
-}
 
-impl Iterator for SplitInclusiveIter {
-    assoc Item: Type = str;
-
-    inline fn iterate(self) -> #emit_item<str> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                part? => emit_item(part)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for SplitInclusiveIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?str {
+    fn step(*self) -> &self.text.* ?str {
         let len = self.len.*;
         let start = self.pos.*;
         if start >= len {
@@ -850,6 +907,39 @@ impl StepIterator for SplitInclusiveIter {
     }
 }
 
+impl Iterator for SplitInclusiveIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                part? => emit_item(part)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitInclusiveIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for SplitInclusiveIter {}
 
 pub struct SplitNIter {
@@ -877,31 +967,8 @@ impl SplitNIter {
     pub pure fn new(text: str, n: usize, sep: str) -> &(text, sep) Self {
         SplitNIter { text: text, sep: sep, pos: 0, len: str_byte_length(text), remaining: n, finished: n == 0 }
     }
-}
 
-impl Iterator for SplitNIter {
-    assoc Item: Type = str;
-
-    inline fn iterate(self) -> #emit_item<str> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                part? => emit_item(part)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for SplitNIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?str {
+    fn step(*self) -> &self.text.* ?str {
         if self.finished.* or self.remaining.* == 0 {
             self.finished.* = true;
             return null;
@@ -944,6 +1011,39 @@ impl StepIterator for SplitNIter {
     }
 }
 
+impl Iterator for SplitNIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                part? => emit_item(part)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitNIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos, self.remaining, self.finished),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for SplitNIter {}
 
 pub struct RSplitNIter {
@@ -970,31 +1070,8 @@ impl RSplitNIter {
     pub pure fn new(text: str, n: usize, sep: str) -> &(text, sep) Self {
         RSplitNIter { text: text, sep: sep, end: str_byte_length(text), remaining: n, finished: n == 0 }
     }
-}
 
-impl Iterator for RSplitNIter {
-    assoc Item: Type = str;
-
-    inline fn iterate(self) -> #emit_item<str> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                part? => emit_item(part)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for RSplitNIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?str {
+    fn step(*self) -> &self.text.* ?str {
         if self.finished.* or self.remaining.* == 0 {
             self.finished.* = true;
             return null;
@@ -1036,6 +1113,39 @@ impl StepIterator for RSplitNIter {
     }
 }
 
+impl Iterator for RSplitNIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                part? => emit_item(part)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for RSplitNIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.end, self.remaining, self.finished),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for RSplitNIter {}
 
 {- ── SplitTerminatorIter & RSplitTerminatorIter ────────────────────────────── -}
@@ -1062,31 +1172,8 @@ impl SplitTerminatorIter {
     pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
         SplitTerminatorIter { text: text, sep: sep, pos: 0, len: str_byte_length(text) }
     }
-}
 
-impl Iterator for SplitTerminatorIter {
-    assoc Item: Type = str;
-
-    inline fn iterate(self) -> #emit_item<str> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                part? => emit_item(part)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for SplitTerminatorIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?str {
+    fn step(*self) -> &self.text.* ?str {
         let len = self.len.*;
         let start = self.pos.*;
         if start >= len {
@@ -1120,6 +1207,39 @@ impl StepIterator for SplitTerminatorIter {
     }
 }
 
+impl Iterator for SplitTerminatorIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                part? => emit_item(part)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitTerminatorIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.pos),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for SplitTerminatorIter {}
 
 pub struct RSplitTerminatorIter {
@@ -1148,31 +1268,8 @@ impl RSplitTerminatorIter {
         let adj_end = if sep_len > 0 and sep_len <= len and match_at(text, sep, len - sep_len, sep_len) { len - sep_len } else { len }
         RSplitTerminatorIter { text: text, sep: sep, end: adj_end, finished: len == 0 }
     }
-}
 
-impl Iterator for RSplitTerminatorIter {
-    assoc Item: Type = str;
-
-    inline fn iterate(self) -> #emit_item<str> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                part? => emit_item(part)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for RSplitTerminatorIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?str {
+    fn step(*self) -> &self.text.* ?str {
         if self.finished.* {
             return null;
         }
@@ -1210,6 +1307,39 @@ impl StepIterator for RSplitTerminatorIter {
     }
 }
 
+impl Iterator for RSplitTerminatorIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                part? => emit_item(part)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for RSplitTerminatorIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.end, self.finished),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for RSplitTerminatorIter {}
 
 {- ── MatchesIter / RMatchesIter / MatchIndicesIter / RMatchIndicesIter ────── -}
@@ -1237,31 +1367,8 @@ impl MatchIndicesIter {
     pub pure fn new(text: str, pat: str) -> &(text, pat) Self {
         MatchIndicesIter { text: text, pat: pat, pos: 0, len: str_byte_length(text), finished: false }
     }
-}
 
-impl Iterator for MatchIndicesIter {
-    assoc Item: Type = Tuple<u64, str>;
-
-    inline fn iterate(self) -> #emit_item<Tuple<u64, str>> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                item? => emit_item(item)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for MatchIndicesIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?Tuple<u64, str> {
+    fn step(*self) -> &self.text.* ?Tuple<u64, str> {
         if self.finished.* {
             return null;
         }
@@ -1299,6 +1406,39 @@ impl StepIterator for MatchIndicesIter {
     }
 }
 
+impl Iterator for MatchIndicesIter {
+    assoc Item: Type = Tuple<u64, str>;
+
+    inline fn iterate(self) -> #emit_item<Tuple<u64, str>> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                item? => emit_item(item)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for MatchIndicesIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?Tuple<u64, str>
+    where
+        outcomes read(self) and write(self.pos, self.finished),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for MatchIndicesIter {}
 
 pub struct RMatchIndicesIter {
@@ -1324,31 +1464,8 @@ impl RMatchIndicesIter {
     pub pure fn new(text: str, pat: str) -> &(text, pat) Self {
         RMatchIndicesIter { text: text, pat: pat, end: str_byte_length(text), finished: false }
     }
-}
 
-impl Iterator for RMatchIndicesIter {
-    assoc Item: Type = Tuple<u64, str>;
-
-    inline fn iterate(self) -> #emit_item<Tuple<u64, str>> void {
-        var it = self;
-        var has_next = true;
-        while has_next {
-            it.as(StepIterator).next() match {
-                item? => emit_item(item)#,
-                null => {
-                    has_next = false;
-                },
-            }
-        }
-    }
-}
-
-impl StepIterator for RMatchIndicesIter {
-    spec fn item_view(*self) -> MemoryView {
-        self.text.*
-    }
-
-    fn next(*self) -> ?Tuple<u64, str> {
+    fn step(*self) -> &self.text.* ?Tuple<u64, str> {
         if self.finished.* {
             return null;
         }
@@ -1385,6 +1502,39 @@ impl StepIterator for RMatchIndicesIter {
     }
 }
 
+impl Iterator for RMatchIndicesIter {
+    assoc Item: Type = Tuple<u64, str>;
+
+    inline fn iterate(self) -> #emit_item<Tuple<u64, str>> void
+    where
+        outcomes read(self'reach),
+    {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                item? => emit_item(item)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl StepIterator for RMatchIndicesIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
+    fn next(*self) -> ?Tuple<u64, str>
+    where
+        outcomes read(self) and write(self.end, self.finished),
+    {
+        self.step()
+    }
+}
+
 impl FusedIterator for RMatchIndicesIter {}
 
 pub struct MatchesIter {
@@ -1407,16 +1557,26 @@ impl MatchesIter {
     pub pure fn new(text: str, pat: str) -> &(text, pat) Self {
         MatchesIter { inner: MatchIndicesIter.new(text, pat) }
     }
+
+    fn step(*self) -> &self.inner.text.* ?str {
+        self.inner.step() match {
+            (_, s)? => s,
+            null => null,
+        }
+    }
 }
 
 impl Iterator for MatchesIter {
     assoc Item: Type = str;
 
-    inline fn iterate(self) -> #emit_item<str> void {
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
         var it = self;
         var has_next = true;
         while has_next {
-            it.as(StepIterator).next() match {
+            it.step() match {
                 s? => emit_item(s)#,
                 null => {
                     has_next = false;
@@ -1431,11 +1591,11 @@ impl StepIterator for MatchesIter {
         self.inner.text.*
     }
 
-    fn next(*self) -> ?str {
-        self.inner.as(StepIterator).next() match {
-            (_, s)? => s,
-            null => null,
-        }
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.inner.pos, self.inner.finished),
+    {
+        self.step()
     }
 }
 
@@ -1461,16 +1621,26 @@ impl RMatchesIter {
     pub pure fn new(text: str, pat: str) -> &(text, pat) Self {
         RMatchesIter { inner: RMatchIndicesIter.new(text, pat) }
     }
+
+    fn step(*self) -> &self.inner.text.* ?str {
+        self.inner.step() match {
+            (_, s)? => s,
+            null => null,
+        }
+    }
 }
 
 impl Iterator for RMatchesIter {
     assoc Item: Type = str;
 
-    inline fn iterate(self) -> #emit_item<str> void {
+    inline fn iterate(self) -> #emit_item<str> void
+    where
+        outcomes read(self'reach),
+    {
         var it = self;
         var has_next = true;
         while has_next {
-            it.as(StepIterator).next() match {
+            it.step() match {
                 s? => emit_item(s)#,
                 null => {
                     has_next = false;
@@ -1485,11 +1655,11 @@ impl StepIterator for RMatchesIter {
         self.inner.text.*
     }
 
-    fn next(*self) -> ?str {
-        self.inner.as(StepIterator).next() match {
-            (_, s)? => s,
-            null => null,
-        }
+    fn next(*self) -> ?str
+    where
+        outcomes read(self) and write(self.inner.end, self.inner.finished),
+    {
+        self.step()
     }
 }
 

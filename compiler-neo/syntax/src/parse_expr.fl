@@ -59,7 +59,7 @@ where
         if
             control_statement
                 and self.prev() == TokenKind.punct_rbrace
-                and ((self.peek() matches .punct_lparen or .punct_lbracket)
+                and ((self.peek() matches .punct_lparen or .punct_lbracket or .kw_do)
                     or self.starts_symbol_after_if(cp))
         {
             self.leave();

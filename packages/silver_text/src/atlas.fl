@@ -43,6 +43,25 @@ pub struct GlyphEntryFlags {
 
 derive Clone, Copy, Eq for GlyphEntryFlags;
 
+impl builtin.fmt.Debug for GlyphEntryFlags {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- builtin.fmt.ByteWriter {
+        let v = self.*;
+        output.write_str("GlyphEntryFlags { is_color: ")!;
+        output.write_str(if v.is_color { "true" } else { "false" })!;
+        output.write_str(", stem_darkened: ")!;
+        output.write_str(if v.stem_darkened { "true" } else { "false" })!;
+        output.write_str(", subpixel_bit0: ")!;
+        output.write_str(if v.subpixel_bit0 { "true" } else { "false" })!;
+        output.write_str(", subpixel_bit1: ")!;
+        output.write_str(if v.subpixel_bit1 { "true" } else { "false" })!;
+        output.write_str(", valid: ")!;
+        output.write_str(if v.valid { "true" } else { "false" })!;
+        output.write_str(", bitmap: ")!;
+        output.write_str(if v.bitmap { "true" } else { "false" })!;
+        output.write_str(" }")
+    }
+}
+
 impl GlyphEntryFlags {
     pub pure fn new(is_color: bool, stem_darkened: bool, subpixel_phase: u8) -> Self {
         let p = subpixel_phase % 4u8;

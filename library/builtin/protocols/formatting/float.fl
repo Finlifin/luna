@@ -616,19 +616,35 @@ fn write_unpacked_float(u: UnpackedFloat, require_decimal: bool, output: *W) -> 
     write_decimal_digits(u.sign, dec, require_decimal, output)
 }
 
-pub fn write_f64(value: f64, require_decimal: bool, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_f64(value: f64, require_decimal: bool, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     write_unpacked_float(unpack_f64(value), require_decimal, output)
 }
 
-pub fn write_f32(value: f32, require_decimal: bool, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_f32(value: f32, require_decimal: bool, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     write_unpacked_float(unpack_f32(value), require_decimal, output)
 }
 
-pub fn write_f16(value: f16, require_decimal: bool, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_f16(value: f16, require_decimal: bool, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     write_unpacked_float(unpack_f16(value), require_decimal, output)
 }
 
-pub fn write_bf16(value: bf16, require_decimal: bool, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_bf16(value: bf16, require_decimal: bool, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     write_unpacked_float(unpack_bf16(value), require_decimal, output)
 }
 
@@ -1160,18 +1176,34 @@ fn write_unpacked_float_formatted(u: UnpackedFloat, opts: FormatOptions, output:
     }
 }
 
-pub fn write_f64_formatted(value: f64, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_f64_formatted(value: f64, opts: FormatOptions, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     write_unpacked_float_formatted(unpack_f64(value), opts, output)
 }
 
-pub fn write_f32_formatted(value: f32, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_f32_formatted(value: f32, opts: FormatOptions, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     write_unpacked_float_formatted(unpack_f32(value), opts, output)
 }
 
-pub fn write_f16_formatted(value: f16, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_f16_formatted(value: f16, opts: FormatOptions, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     write_unpacked_float_formatted(unpack_f16(value), opts, output)
 }
 
-pub fn write_bf16_formatted(value: bf16, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_bf16_formatted(value: bf16, opts: FormatOptions, output: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     write_unpacked_float_formatted(unpack_bf16(value), opts, output)
 }

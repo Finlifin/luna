@@ -121,6 +121,16 @@ fn demands(fc: *Fcu, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<Requirem
     }
 
     -- A public declaration only exposes its declared signature.
+    -- Mounted private helpers (`contract_boundary == 0`) still expose
+    -- their sealed callback requirements from their `.flimg` summary.
+    if fc.decls.metadata(target).is_none() {
+        if fc.summary(target) is found! do {
+            if found is s? do {
+                return published(fc, target) while s.contract_boundary == 0u8;
+            }
+        }
+        return interface(fc, target);
+    }
     return interface(fc, target) while contracts.boundary(fc, target);
     published(fc, target)
 }
@@ -211,14 +221,18 @@ fn defer_use(
     checks: ?*CallbackChecks,
 ) -> !VerifyErr bool {
     return false while oracle.indices.get(target).is_some() or contracts.boundary(fc, target);
-    let a = fc.decls.metadata(body.owner.*).ok_or(VerifyErr.CfgMalformed)!;
-    let b = fc.decls.metadata(target).ok_or(VerifyErr.CfgMalformed)!;
+    let a = fc.metadata(body.owner.*)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let b = fc.metadata(target)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
     return false while a.module == b.module or not defined(fc, target);
 
     -- Cross-module callers cannot infer a new precondition from a
     -- different SCC. Their concrete evidence matters only once.
     return true while not oracle.final_round.*;
-    let source = fc.decls.source(body.owner.*).ok_or(VerifyErr.CfgMalformed)!;
+    let source? = fc.decls.source(body.owner.*) else { return false; }
     let ctx = verify_diagnostics.Context { fc: fc, body: body, source: source, hir: null, sig: null }
     let sig = signatures.Signature.declared(fc, target)!;
     let fun = sig.function.ok_or(VerifyErr.CfgMalformed)!;

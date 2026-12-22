@@ -33,7 +33,14 @@ where
     pub fn len(*self) -> usize = self.rows.len();
     pub fn is_empty(*self) -> bool = self.rows.is_empty();
     pub spec fn buffer(*self) -> MemoryView = self.rows.buffer();
-    pub fn index_of(*self, key: K) -> ?usize = self.positions.get(key);
+
+    pub fn index_of(*self, key: K) -> ?usize
+    where
+        outcomes modify(self) and verification.read(key'reach, .heap) and verification.write(.heap) and system(),
+    {
+        self.positions.get(key)
+    }
+
     pub fn contains(*self, key: K) -> bool = self.index_of(key).is_some();
 
     pub fn key_at(*self, i: usize) -> ?K {
@@ -62,8 +69,8 @@ where
     pub fn try_insert(*self, key: K, value: V) -> !AllocErr ?V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell, value'reach)
+                and verification.read(key'reach, value'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)
@@ -91,8 +98,8 @@ where
     pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell, value'reach)
+                and verification.read(key'reach, value'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)
@@ -108,7 +115,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(key'cell, .heap)
+                and verification.read(key'reach, .heap)
                 and verification.write(.heap)
                 and kill(self.buffer())
                 and kill(self.positions.buffer())
@@ -167,9 +174,10 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(key'cell, .heap)
+                and verification.read(key'reach, .heap)
                 and verification.write(.heap)
                 and kill(self.entries.buffer())
+                and kill(self.entries.positions.buffer())
                 and kill(.heap)
                 and system(),
     {
@@ -183,6 +191,7 @@ where
                 and verification.read(.heap)
                 and verification.write(.heap)
                 and kill(self.entries.buffer())
+                and kill(self.entries.positions.buffer())
                 and kill(.heap)
                 and system(),
     {
@@ -193,10 +202,11 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and verification.read(.heap)
+                and verification.read(key'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and kill(self.entries.buffer())
+                and kill(self.entries.positions.buffer())
                 and kill(.heap)
                 and system(),
     {
@@ -208,10 +218,11 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and verification.read(.heap)
+                and verification.read(key'reach, .heap)
                 and verification.write(.heap)
                 and connect(key'cell, self)
                 and kill(self.entries.buffer())
+                and kill(self.entries.positions.buffer())
                 and kill(.heap)
                 and system(),
     {

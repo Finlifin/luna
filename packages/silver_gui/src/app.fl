@@ -707,24 +707,8 @@ impl SilverApp {
     where
         T: Type,
         requires T :- Component,
-        outcomes
-            modify(self)
-                and modify(component)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.mounted.buffer())
-                and kill(self.feedback.buffer())
-                and kill(self.widths.buffer())
-                and kill(self.free_nodes.buffer())
-                and kill(self.bindings.buffer())
-                and kill(self.raster)
-                and kill(self.stream)
-                and kill(self.scene)
-                and kill(self.atlas)
-                and kill(self.shaper)
-                and kill(self.backend)
-                and kill(.heap)
-                and system(),
+        requires separated(self, component),
+        outcomes modify(self) and modify(component) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
     {
         component.present(self)
     }
@@ -834,12 +818,13 @@ impl SilverApp {
     pub fn render_if_dirty(*self, dirty_mask: *DirtyMask, build_ui: %c fn() -> UiNode, damage: ?Rect) -> !GuiErr FrameSubmission
     where
         c: Type.vars.Closure,
+        requires separated(self, dirty_mask),
         outcomes
             modify(self)
                 and modify(dirty_mask)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
                 and kill(self.mounted.buffer())
                 and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
@@ -904,8 +889,8 @@ impl SilverApp {
     where
         outcomes
             modify(self)
-                and read(.heap)
-                and write(.heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
                 and kill(self.mounted.buffer())
                 and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
@@ -917,7 +902,7 @@ impl SilverApp {
                 and kill(self.atlas)
                 and kill(self.shaper)
                 and kill(self.backend)
-                and kill(.heap)
+                and kill(.heap, .external)
                 and system(),
     {
         self.render_parts(root_ui, Tuple<>.default(), damage)
@@ -2181,9 +2166,14 @@ impl SilverApp {
     {
         let parent = self.flatten_ui_node(node)!;
         inline for child in children'tuple_enumerate {
-            let id = self.flatten_parts(child.node, child.parts)!;
-            self.scene.append_child(parent, id)! {
-                e => return error GuiErr.LayoutFailed(e),
+            const E = child'type;
+            inline if E :- fixed.FixedNode {
+                let id = child.as(fixed.FixedNode).flatten_fixed(self)!;
+                self.scene.append_child(parent, id)! {
+                    e => return error GuiErr.LayoutFailed(e),
+                }
+            } else {
+                meta.compilation.err("fixed children must be fixed.Child declarations")
             }
         }
         parent
@@ -2202,18 +2192,22 @@ impl SilverApp {
             var redraw = paint;
             var cursor = self.scene.first_child(parent);
             inline for declaration in children'tuple_enumerate {
-                let child = declaration.node;
-                if cursor is old? do {
-                    cursor = self.scene.next_sibling(old);
-                    let (l, p) = self.patch_parts(child, old, declaration.parts)!;
-                    resize = resize or l;
-                    redraw = redraw or p;
-                } else {
-                    let id = self.flatten_parts(child, declaration.parts)!;
-                    self.scene.append_child(parent, id)! {
-                        e => return error GuiErr.LayoutFailed(e),
+                const E = declaration'type;
+                inline if E :- fixed.FixedNode {
+                    if cursor is old? do {
+                        cursor = self.scene.next_sibling(old);
+                        let (l, p) = declaration.as(fixed.FixedNode).patch_fixed(self, old)!;
+                        resize = resize or l;
+                        redraw = redraw or p;
+                    } else {
+                        let id = declaration.as(fixed.FixedNode).flatten_fixed(self)!;
+                        self.scene.append_child(parent, id)! {
+                            e => return error GuiErr.LayoutFailed(e),
+                        }
+                        resize = true;
                     }
-                    resize = true;
+                } else {
+                    meta.compilation.err("fixed children must be fixed.Child declarations")
                 }
             }
             while cursor is old? do {
@@ -2746,23 +2740,28 @@ impl SilverApp {
             };
         }
 
+        var stroke_count = 0usize;
         if self.mounted[idx].strokes is paths? do {
-            let segments = paths.as_ptr();
+            stroke_count = paths.as_ptr().len();
+        }
+        if stroke_count > 0usize {
             let start = Vec2.new(rect.x, rect.y);
             self.stream.emit_push_clip(rect);
-            for i in 0usize..segments.len() {
-                let path = segments[i].*;
-                self
-                    .stream
-                    .emit_bezier(
-                        silver_draw.BezierPrimitive {
-                            a: start.add(path.a.scale(scale)),
-                            b: start.add(path.b.scale(scale)),
-                            c: start.add(path.c.scale(scale)),
-                            stroke_width: path.stroke_width * scale,
-                            color: path.color,
-                        },
-                    );
+            for i in 0usize..stroke_count {
+                if self.mounted[idx].strokes is paths? do {
+                    let path = paths.as_ptr()[i].*;
+                    self
+                        .stream
+                        .emit_bezier(
+                            silver_draw.BezierPrimitive {
+                                a: start.add(path.a.scale(scale)),
+                                b: start.add(path.b.scale(scale)),
+                                c: start.add(path.c.scale(scale)),
+                                stroke_width: path.stroke_width * scale,
+                                color: path.color,
+                            },
+                        );
+                }
             }
             self.stream.emit_pop_clip();
         }

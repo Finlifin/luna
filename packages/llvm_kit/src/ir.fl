@@ -1,5 +1,5 @@
 use bindings.{Handle, Llvm, MessagePtr}
-use std.ffi.with_cstr;
+use std.ffi.{c, with_cstr}
 use std.prelude.*;
 use text.Message;
 
@@ -94,7 +94,13 @@ impl Context {
             return error LlvmErr.ContextMismatch while fields[i].context.*.raw.* != self.raw.*;
             types.push(fields[i].raw.*);
         }
-        let raw = unsafe { self.api.*.LLVMStructTypeInContext.get()(self.raw.*, types.as_ptr(), fields.len().as(u32), packed.as(i32)) }
+        let raw = unsafe {
+            self
+                .api
+                .*
+                .LLVMStructTypeInContext
+                .get()(self.raw.*, c.ConstPtr<Handle>.from_raw_unchecked(types.as_ptr().addr()), fields.len().as(u32), packed.as(i32))
+        }
         LlvmType { context: self, raw: raw }
     }
 
@@ -105,8 +111,22 @@ impl Context {
 
         -- LLVMParseIRInContext consumes the copied buffer on either path.
         let status = unsafe {
-            let buffer = api.LLVMCreateMemoryBufferWithMemoryRangeCopy.get()(text.ptr(), text.len(), "flurry\0".ptr());
-            api.LLVMParseIRInContext.get()(self.raw.*, buffer, output.ref, diagnostic.ref)
+            let buffer =
+                api
+                    .LLVMCreateMemoryBufferWithMemoryRangeCopy
+                    .get()(
+                        c.ConstPtr<u8>.from_raw_unchecked(text.ptr().addr()),
+                        text.len(),
+                        c.ConstPtr<u8>.from_raw_unchecked("flurry\0".ptr().addr()),
+                    );
+            api
+                .LLVMParseIRInContext
+                .get()(
+                    self.raw.*,
+                    buffer,
+                    c.Ptr<?Handle>.from_raw_unchecked(output.ref.addr()),
+                    c.Ptr<?MessagePtr>.from_raw_unchecked(diagnostic.ref.addr()),
+                )
         }
         Message.dispose(api, diagnostic);
         return error LlvmErr.Malformed while status != 0i32;
@@ -118,7 +138,7 @@ impl Context {
         return error LlvmErr.InvalidName while name.is_empty();
 
         -- LLVM copies the temporary module name during construction.
-        let raw = with_cstr(name, |p| unsafe { self.api.*.LLVMModuleCreateWithNameInContext.get()(p, self.raw.*) })! {
+        let raw = with_cstr(name, |p| unsafe { self.api.*.LLVMModuleCreateWithNameInContext.get()(c.ConstPtr<u8>.from_flurry_ptr(p), self.raw.*) })! {
             _ => return error LlvmErr.InvalidName,
         }
         Module { raw: raw, context: self }
@@ -173,7 +193,9 @@ impl Module {
         var message: ?MessagePtr = null;
 
         -- LLVMReturnStatusAction avoids process termination on malformed IR.
-        let status = unsafe { self.context.*.api.*.LLVMVerifyModule.get()(self.raw.*, 2i32, message.ref) }
+        let status = unsafe {
+            self.context.*.api.*.LLVMVerifyModule.get()(self.raw.*, 2i32, c.Ptr<?MessagePtr>.from_raw_unchecked(message.ref.addr()))
+        }
         Message.dispose(self.context.*.api.*, message);
         return error LlvmErr.Malformed while status != 0i32;
     }
@@ -225,25 +247,34 @@ impl Module {
             return error LlvmErr.ContextMismatch while param.context.raw.* != self.context.*.raw.*;
             params.push(param.raw);
         }
-        let sig = unsafe { self.context.*.api.*.LLVMFunctionType.get()(ty.raw, params.as_ptr(), arity, variadic.as(i32)) }
+        let sig = unsafe {
+            self
+                .context
+                .*
+                .api
+                .*
+                .LLVMFunctionType
+                .get()(ty.raw, c.ConstPtr<Handle>.from_raw_unchecked(params.as_ptr().addr()), arity, variadic.as(i32))
+        }
         let raw = with_cstr(
             name,
             |p| {
                 -- The parameter array covers the checked arity. LLVM copies the list and name.
                 unsafe {
                     let api = self.context.*.api.*;
-                    let existing = api.LLVMGetNamedFunction.get()(self.raw.*, p);
+                    let name_ptr = c.ConstPtr<u8>.from_raw_unchecked(p.addr());
+                    let existing = api.LLVMGetNamedFunction.get()(self.raw.*, name_ptr);
                     if existing is f? do {
                         return existing while reuse
                             and api.LLVMGlobalGetValueType.get()(f) == sig
                             and api.LLVMGetFunctionCallConv.get()(f) == convention.code();
                     }
-                    if existing.is_some() or api.LLVMGetNamedGlobal.get()(self.raw.*, p).is_some() {
+                    if existing.is_some() or api.LLVMGetNamedGlobal.get()(self.raw.*, name_ptr).is_some() {
                         let duplicate: ?Handle = null;
                         return duplicate;
                     }
 
-                    let added: ?Handle = self.context.*.api.*.LLVMAddFunction.get()(self.raw.*, p, sig);
+                    let added: ?Handle = self.context.*.api.*.LLVMAddFunction.get()(self.raw.*, name_ptr, sig);
                     added
                 }
             },
@@ -291,7 +322,7 @@ impl Module {
         let raw = symbol match {
             null => {
                 let label = if readonly { "constant\0" } else { "variable\0" }
-                unsafe { api.LLVMAddGlobal.get()(self.raw.*, ty, label.ptr()) }
+                unsafe { api.LLVMAddGlobal.get()(self.raw.*, ty, c.ConstPtr<u8>.from_raw_unchecked(label.ptr().addr())) }
             },
             name? => {
                 return error LlvmErr.InvalidName while name.is_empty();
@@ -299,11 +330,15 @@ impl Module {
                     name,
                     |p| {
                         unsafe {
-                            if api.LLVMGetNamedGlobal.get()(self.raw.*, p).is_some() or api.LLVMGetNamedFunction.get()(self.raw.*, p).is_some() {
+                            let name_ptr = c.ConstPtr<u8>.from_raw_unchecked(p.addr());
+                            if
+                                api.LLVMGetNamedGlobal.get()(self.raw.*, name_ptr).is_some()
+                                    or api.LLVMGetNamedFunction.get()(self.raw.*, name_ptr).is_some()
+                            {
                                 let duplicate: ?Handle = null;
                                 return duplicate;
                             }
-                            let result: ?Handle = api.LLVMAddGlobal.get()(self.raw.*, ty, p);
+                            let result: ?Handle = api.LLVMAddGlobal.get()(self.raw.*, ty, name_ptr);
                             result
                         }
                     },
@@ -449,8 +484,9 @@ impl Function {
         let ctx = self.module.context.*;
         let api = ctx.api.*;
         let raw = unsafe {
-            let data = api.LLVMConstStringInContext2.get()(ctx.raw.*, text.ptr(), text.len(), 0i32);
-            let global = api.LLVMAddGlobal.get()(self.module.raw.*, api.LLVMTypeOf.get()(data), "bytes\0".ptr());
+            let data = api.LLVMConstStringInContext2.get()(ctx.raw.*, c.ConstPtr<u8>.from_flurry_ptr(text.ptr()), text.len(), 0i32);
+            let global =
+                api.LLVMAddGlobal.get()(self.module.raw.*, api.LLVMTypeOf.get()(data), c.ConstPtr<u8>.from_raw_unchecked("bytes\0".ptr().addr()));
             api.LLVMSetInitializer.get()(global, data);
             api.LLVMSetGlobalConstant.get()(global, 1i32);
             api.LLVMSetLinkage.get()(global, 9i32); -- LLVMPrivateLinkage
@@ -472,14 +508,25 @@ impl Function {
             return error LlvmErr.Parameter while constant == 0i32;
             values.push(field.raw);
         }
-        let raw = unsafe { api.LLVMConstStructInContext.get()(ctx.raw.*, values.as_ptr(), fields.len().as(u32), packed.as(i32)) }
+        let raw = unsafe {
+            api.LLVMConstStructInContext.get()(ctx.raw.*, c.ConstPtr<Handle>.from_flurry_ptr(values.as_ptr()), fields.len().as(u32), packed.as(i32))
+        }
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
     pub fn block(self) -> &self BasicBlock {
         -- A successor created before entry() must never become the entry block.
         let entry_block = self.entry();
-        let raw = unsafe { self.module.context.*.api.*.LLVMAppendBasicBlockInContext.get()(self.module.context.*.raw.*, self.raw, "\0".ptr()) }
+        let raw = unsafe {
+            self
+                .module
+                .context
+                .*
+                .api
+                .*
+                .LLVMAppendBasicBlockInContext
+                .get()(self.module.context.*.raw.*, self.raw, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
+        }
         BasicBlock { module: self.module, function: self.raw, result: self.ty, raw: raw }
     }
 
@@ -488,7 +535,15 @@ impl Function {
         let raw = unsafe {
             self.module.context.*.api.*.LLVMGetFirstBasicBlock.get()(self.raw) match {
                 existing? => existing,
-                null => self.module.context.*.api.*.LLVMAppendBasicBlockInContext.get()(self.module.context.*.raw.*, self.raw, "entry\0".ptr()),
+                null =>
+                    self
+                        .module
+                        .context
+                        .*
+                        .api
+                        .*
+                        .LLVMAppendBasicBlockInContext
+                        .get()(self.module.context.*.raw.*, self.raw, c.ConstPtr<u8>.from_raw_unchecked("entry\0".ptr().addr())),
             }
         }
         BasicBlock { module: self.module, function: self.raw, result: self.ty, raw: raw }
@@ -510,7 +565,8 @@ pub struct Builder {
 impl Drop for Builder {
     fn drop(*self) {
         -- Builder ownership is independent of the generated instructions.
-        unsafe { self.block.*.module.context.*.api.*.LLVMDisposeBuilder.get()(self.raw.*) }
+        let api = self.block.*.module.context.*.api.*;
+        unsafe { api.LLVMDisposeBuilder.get()(self.raw.*) }
     }
 }
 
@@ -537,7 +593,7 @@ impl BasicBlock {
             self.module.context.*.api.*.LLVMPositionBuilderAtEnd.get()(b, self.raw);
             b
         }
-        Builder { raw: raw, block: self }
+        Builder { raw: raw, block: BasicBlock { module: self.module, function: self.function, result: self.result, raw: self.raw } }
     }
 }
 
@@ -603,8 +659,21 @@ impl Builder {
         }
         let count = args.len().as(u32);
         return error LlvmErr.Parameter while fixed.unwrap_or(count) > count;
-        let sig = api.LLVMFunctionType.get()(result, types.as_ptr(), fixed.unwrap_or(count), fixed.is_some().as(i32));
-        let call = api.LLVMBuildCall2.get()(self.raw.*, sig, pointer.raw, values.as_ptr(), count, "\0".ptr());
+        let sig =
+            api
+                .LLVMFunctionType
+                .get()(result, c.ConstPtr<Handle>.from_raw_unchecked(types.as_ptr().addr()), fixed.unwrap_or(count), fixed.is_some().as(i32));
+        let call =
+            api
+                .LLVMBuildCall2
+                .get()(
+                    self.raw.*,
+                    sig,
+                    pointer.raw,
+                    c.ConstPtr<Handle>.from_raw_unchecked(values.as_ptr().addr()),
+                    count,
+                    c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()),
+                );
         api.LLVMSetInstructionCallConv.get()(call, convention.code());
         call
     }
@@ -640,7 +709,17 @@ impl Builder {
         }
         let raw = unsafe {
             let sig = api.LLVMGlobalGetValueType.get()(callee.raw);
-            let call = api.LLVMBuildCall2.get()(self.raw.*, sig, callee.raw, params.as_ptr(), args.len().as(u32), "\0".ptr());
+            let call =
+                api
+                    .LLVMBuildCall2
+                    .get()(
+                        self.raw.*,
+                        sig,
+                        callee.raw,
+                        c.ConstPtr<Handle>.from_raw_unchecked(params.as_ptr().addr()),
+                        args.len().as(u32),
+                        c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()),
+                    );
             api.LLVMSetInstructionCallConv.get()(call, callee.convention.code());
             call
         }
@@ -819,7 +898,9 @@ impl Builder {
         let head = self.block.*.head(true);
         let raw = unsafe {
             let phi = api.LLVMBuildPhi.get()(head.raw, api.LLVMTypeOf.get()(a.raw), "\0".ptr());
-            api.LLVMAddIncoming.get()(phi, values.as_mut_ptr(), blocks.as_mut_ptr(), 2u32);
+            api
+                .LLVMAddIncoming
+                .get()(phi, c.ConstPtr<Handle>.from_flurry_ptr(values.as_mut_ptr()), c.ConstPtr<Handle>.from_flurry_ptr(blocks.as_mut_ptr()), 2u32);
             phi
         }
         Value { module: a.module, function: a.function, raw: raw }

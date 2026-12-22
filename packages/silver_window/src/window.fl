@@ -117,27 +117,32 @@ impl ExtendedVariadicCollector for WindowConfig {
         inline for i in 0..names.len() {
             const key: Symbol = names[i];
             inline if Type.predicates.has_field(Ps, key) {
-                let value = meta.structs.field_ptr(properties.ref, key).*;
-                inline if Type.predicates.has_field(Self, key) and key != .flags {
-                    set_property(meta.structs.field_ptr(cfg.ref, key), value);
+                const F = meta.structs.FieldType(Ps, key);
+                inline if F :- Copy {
+                    let value = meta.structs.field_ptr(properties.ref, key).*;
+                    inline if Type.predicates.has_field(Self, key) and key != .flags {
+                        set_property(meta.structs.field_ptr(cfg.ref, key), value);
+                    } else {
+                        var bit = false;
+                        set_property(bit.ref, value);
+                        inline if key == .resizable {
+                            flags.resizable = bit;
+                        }
+                        inline if key == .decorated {
+                            flags.decorated = bit;
+                        }
+                        inline if key == .hdr_preferred {
+                            flags.hdr_preferred = bit;
+                        }
+                        inline if key == .transparent {
+                            flags.transparent = bit;
+                        }
+                        inline if key != .resizable and key != .decorated and key != .hdr_preferred and key != .transparent {
+                            meta.compilation.err("unknown window_config property")
+                        }
+                    }
                 } else {
-                    var bit = false;
-                    set_property(bit.ref, value);
-                    inline if key == .resizable {
-                        flags.resizable = bit;
-                    }
-                    inline if key == .decorated {
-                        flags.decorated = bit;
-                    }
-                    inline if key == .hdr_preferred {
-                        flags.hdr_preferred = bit;
-                    }
-                    inline if key == .transparent {
-                        flags.transparent = bit;
-                    }
-                    inline if key != .resizable and key != .decorated and key != .hdr_preferred and key != .transparent {
-                        meta.compilation.err("unknown window_config property")
-                    }
+                    meta.compilation.err("window_config property must be Copy")
                 }
             }
         }
@@ -146,7 +151,7 @@ impl ExtendedVariadicCollector for WindowConfig {
     }
 }
 
-pub fn window_config(...cfg: WindowConfig) -> &cfg WindowConfig {
+pub fn window_config(...cfg: WindowConfig) -> &cfg'reach WindowConfig {
     cfg
 }
 
@@ -455,7 +460,7 @@ impl WindowManager {
         };
     }
 
-    pub fn poll_event(*self, id: WindowId) -> ?WindowEvent
+    pub fn poll_event(*self, id: WindowId) -> &self.windows.buffer() ?WindowEvent
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.windows.buffer()) and kill(.heap) and system(),
     {

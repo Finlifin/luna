@@ -97,7 +97,11 @@ fn lookup(api: *Llvm, arch: str, triple: c.ConstPtr<u8>) -> !LlvmErr Handle {
     register(api, arch)!;
     var target: ?Handle = null;
     var diagnostic: ?MessagePtr = null;
-    let status = unsafe { api.LLVMGetTargetFromTriple.get()(triple, target.ref, diagnostic.ref) }
+    let status = unsafe {
+        api
+            .LLVMGetTargetFromTriple
+            .get()(triple, c.Ptr<?Handle>.from_raw_unchecked(target.ref.addr()), c.Ptr<?MessagePtr>.from_raw_unchecked(diagnostic.ref.addr()))
+    }
     Message.dispose(api, diagnostic);
     return error LlvmErr.Target while status != 0i32;
     target.ok_or(LlvmErr.Target)
@@ -133,7 +137,7 @@ impl:machine TargetMachine {
         let features = CString.new(options.features)! {
             _ => return error LlvmErr.InvalidName,
         }
-        let pointer = c.ConstPtr<u8>.from_flurry_ptr(unsafe { triple.as_ptr() });
+        let pointer = unsafe { c.ConstPtr<u8>.from_raw_unchecked(triple.as_ptr().addr()) }
         while registry.swap(1u32, .acquire) != 0u32 {}
         let result = lookup(api, arch, pointer);
         registry.store(0u32, .release);
@@ -141,7 +145,15 @@ impl:machine TargetMachine {
         let raw? = unsafe {
             api
                 .LLVMCreateTargetMachine
-                .get()(backend, pointer, cpu.as_ptr(), features.as_ptr(), options.opt_level.as(i32), options.relocation.code(), options.model.code())
+                .get()(
+                    backend,
+                    pointer,
+                    c.ConstPtr<u8>.from_raw_unchecked(cpu.as_ptr().addr()),
+                    c.ConstPtr<u8>.from_raw_unchecked(features.as_ptr().addr()),
+                    options.opt_level.as(i32),
+                    options.relocation.code(),
+                    options.model.code(),
+                )
         } else {
             return error LlvmErr.Target;
         }
