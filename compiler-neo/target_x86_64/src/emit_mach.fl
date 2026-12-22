@@ -819,6 +819,25 @@ where
     }
     var ipra_mach = compute_ipra_summary(func, layout, .target = config.target);
 
+    -- Record implicit scratch clobbers (`r11` / `xmm14..15`) for baseline bitop fallbacks and scalar SSE2 floats.
+    for ii in 0usize..func.inst_count() {
+        let iid? = MachInstId.from_index(ii) else { continue; }
+        let row? = func.inst_row(iid) else { continue; }
+        let mop? = X86MachOp.from_code(row.opcode) else { continue; }
+        mop match {
+            .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback => {
+                ipra_mach.gpr_clobber_mask =
+                    (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r11.bit_mask()).as(u16);
+            },
+            .float_binary or .float_unary or .float_cmp or .float_conv => {
+                ipra_mach.gpr_clobber_mask =
+                    (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r11.bit_mask()).as(u16);
+                ipra_mach.vec_clobber_mask = builtin.math.bit_or(ipra_mach.vec_clobber_mask, 0xC000u32);
+            },
+            _ => {},
+        }
+    }
+
     var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(128usize)!;
     var patch_points = Vec<PatchPointEntry, .A = A, .allocator = alloc>.new();
     let has_frame = layout.total_frame_bytes > 0u32;
@@ -879,7 +898,9 @@ where
         try_compute_block_phys_live_in<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
 
     let emit_vzeroupper =
-        ipra_mach.vec_clobber_mask != 0u32 and (func.call_conv.* == .sysv64 or func.call_conv.* == .c_abi);
+        config.features.avx2
+            and ipra_mach.vec_clobber_mask != 0u32
+            and (func.call_conv.* == .sysv64 or func.call_conv.* == .c_abi);
     var bb_layout = Vec<BbLayoutEntry, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     var bb_edges = Vec<BbEdgeSummary, .A = A, .allocator = alloc>.new();
     var pending_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();

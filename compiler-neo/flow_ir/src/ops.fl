@@ -1110,6 +1110,227 @@ impl FlowIntBinOp {
     }
 }
 
+-- 全仓统一 `FlowOpKind.float_binary` `aux[0]` 标量浮点二元子操作枚举（`aux[1]` = 32/64 位宽）
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum FlowFloatBinOp {
+    add = 0,
+    sub = 1,
+    mul = 2,
+    div = 3,
+    min = 4,
+    max = 5,
+    rem = 6,
+}
+
+impl Clone for FlowFloatBinOp {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowFloatBinOp {}
+
+impl Eq for FlowFloatBinOp {
+    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
+}
+
+impl Ord for FlowFloatBinOp {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code_u8();
+        let b = other.*.code_u8();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for FlowFloatBinOp {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code_u8());
+    }
+}
+
+impl Debug for FlowFloatBinOp {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+unsafe impl Send for FlowFloatBinOp {}
+
+unsafe impl Sync for FlowFloatBinOp {}
+
+impl FlowFloatBinOp {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn code_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u32) -> ?Self {
+        return null while raw > 255u32;
+        Self.try_from(raw.as(u8))
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .add => "fadd",
+            .sub => "fsub",
+            .mul => "fmul",
+            .div => "fdiv",
+            .min => "fmin",
+            .max => "fmax",
+            .rem => "frem",
+        }
+    }
+}
+
+-- 全仓统一 `FlowOpKind.float_unary` `aux[0]` 标量浮点一元子操作枚举（`aux[1]` = 32/64 位宽）
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum FlowFloatUnOp {
+    neg = 0,
+    sqrt = 1,
+    floor = 2,
+    ceil = 3,
+    trunc = 4,
+    round = 5,
+}
+
+impl Clone for FlowFloatUnOp {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowFloatUnOp {}
+
+impl Eq for FlowFloatUnOp {
+    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
+}
+
+impl Ord for FlowFloatUnOp {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code_u8();
+        let b = other.*.code_u8();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for FlowFloatUnOp {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code_u8());
+    }
+}
+
+impl Debug for FlowFloatUnOp {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+unsafe impl Send for FlowFloatUnOp {}
+
+unsafe impl Sync for FlowFloatUnOp {}
+
+impl FlowFloatUnOp {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn code_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u32) -> ?Self {
+        return null while raw > 255u32;
+        Self.try_from(raw.as(u8))
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .neg => "fneg",
+            .sqrt => "fsqrt",
+            .floor => "ffloor",
+            .ceil => "fceil",
+            .trunc => "ftrunc",
+            .round => "fround",
+        }
+    }
+}
+
+-- 全仓统一 `FlowOpKind.scalar_conv` `aux[0]` 转换类别枚举（向后兼容 0=identity / 1=sext32）
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum FlowScalarConvKind {
+    identity = 0,
+    sext32 = 1,
+    f32_to_f64 = 2,
+    f64_to_f32 = 3,
+    i64_to_f32 = 4,
+    i64_to_f64 = 5,
+    u64_to_f32 = 6,
+    u64_to_f64 = 7,
+    f32_to_i64 = 8,
+    f64_to_i64 = 9,
+    f32_to_u64 = 10,
+    f64_to_u64 = 11,
+}
+
+impl Clone for FlowScalarConvKind {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowScalarConvKind {}
+
+impl Eq for FlowScalarConvKind {
+    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
+}
+
+impl Ord for FlowScalarConvKind {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code_u8();
+        let b = other.*.code_u8();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for FlowScalarConvKind {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code_u8());
+    }
+}
+
+impl Debug for FlowScalarConvKind {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+unsafe impl Send for FlowScalarConvKind {}
+
+unsafe impl Sync for FlowScalarConvKind {}
+
+impl FlowScalarConvKind {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn code_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u32) -> ?Self {
+        return null while raw > 255u32;
+        Self.try_from(raw.as(u8))
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .identity => "identity",
+            .sext32 => "sext32",
+            .f32_to_f64 => "f32_to_f64",
+            .f64_to_f32 => "f64_to_f32",
+            .i64_to_f32 => "i64_to_f32",
+            .i64_to_f64 => "i64_to_f64",
+            .u64_to_f32 => "u64_to_f32",
+            .u64_to_f64 => "u64_to_f64",
+            .f32_to_i64 => "f32_to_i64",
+            .f64_to_i64 => "f64_to_i64",
+            .f32_to_u64 => "f32_to_u64",
+            .f64_to_u64 => "f64_to_u64",
+        }
+    }
+}
+
 -- 全仓统一 `FlowOpKind.scalar_cmp` `aux[0]` 比较条件码（0..=15，与 x86-64 Intel SDM CC 位编码 1-to-1 对齐）
 ^attrs.layout.base_type(u8)
 ^attrs.layout.width(8)

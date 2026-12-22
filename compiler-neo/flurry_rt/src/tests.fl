@@ -113,8 +113,12 @@ use soft_arith.{
     flurry_f16_mul,
     flurry_f16_sub,
     flurry_f16_to_f32,
+    flurry_f32_cos,
+    flurry_f32_sin,
     flurry_f32_to_bf16,
     flurry_f32_to_f16,
+    flurry_f64_cos,
+    flurry_f64_sin,
     flurry_muloti4,
     flurry_sdivti3,
     flurry_smodti3,
@@ -127,6 +131,12 @@ use soft_arith.{
     flurry_wide_popcnt,
     flurry_wide_shl,
     flurry_wide_shr,
+}
+use soft_math_x86_64.{
+    flurry_f32_cos_x86_64_bytes,
+    flurry_f32_sin_x86_64_bytes,
+    flurry_f64_cos_x86_64_bytes,
+    flurry_f64_sin_x86_64_bytes,
 }
 use start_linux_x86_64.{
     AT_BASE,
@@ -893,4 +903,47 @@ test wave8_osdc_unwind_and_certified_slab_fast_stubs_verified {
     std.panic.assert_eq(rel.len(), 38usize);
     std.panic.assert_eq(rel[0usize].*, 0x48u8); -- test rsi, rsi
     std.panic.assert_eq(rel[37usize].*, 0xC3u8); -- ret
+}
+
+test zero_libm_scalar_trig_accuracy_and_x86_64_stubs {
+    -- Pure-Flurry f64/f32 sin & cos accuracy across quadrants
+    let pi = 3.14159265358979323846f64;
+    let half_pi = pi * 0.5f64;
+    std.panic.assert_eq(flurry_f64_sin(0.0f64)'bitvec.as(u64), 0.0f64'bitvec.as(u64));
+    std.panic.assert_eq(flurry_f64_cos(0.0f64)'bitvec.as(u64), 1.0f64'bitvec.as(u64));
+    let s1 = flurry_f64_sin(half_pi) - 1.0f64;
+    std.panic.assert(s1 > -1.0e-12f64 and s1 < 1.0e-12f64);
+    let c1 = flurry_f64_cos(half_pi);
+    std.panic.assert(c1 > -1.0e-12f64 and c1 < 1.0e-12f64);
+    let c_pi = flurry_f64_cos(pi) + 1.0f64;
+    std.panic.assert(c_pi > -1.0e-12f64 and c_pi < 1.0e-12f64);
+    let s_neg = flurry_f64_sin(-half_pi) + 1.0f64;
+    std.panic.assert(s_neg > -1.0e-12f64 and s_neg < 1.0e-12f64);
+
+    let s32 = flurry_f32_sin(1.0f32) - 0.84147098f32;
+    std.panic.assert(s32 > -1.0e-5f32 and s32 < 1.0e-5f32);
+    let c32 = flurry_f32_cos(1.0f32) - 0.54030231f32;
+    std.panic.assert(c32 > -1.0e-5f32 and c32 < 1.0e-5f32);
+
+    -- Inf/NaN produce NaN
+    let inf_f64 = 0x7FF0_0000_0000_0000u64'bitvec.as(f64);
+    let s_inf = flurry_f64_sin(inf_f64)'bitvec.as(u64);
+    std.panic.assert(builtin.math.bit_and(s_inf, 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64);
+    std.panic.assert(builtin.math.bit_and(s_inf, 0x000F_FFFF_FFFF_FFFFu64) != 0u64);
+
+    -- Verify zero-libm x86-64 machine-code stubs
+    let f32s = flurry_f32_sin_x86_64_bytes();
+    let f32c = flurry_f32_cos_x86_64_bytes();
+    let f64s = flurry_f64_sin_x86_64_bytes();
+    let f64c = flurry_f64_cos_x86_64_bytes();
+    std.panic.assert_eq(f32s.len(), 45usize);
+    std.panic.assert_eq(f32c.len(), 45usize);
+    std.panic.assert_eq(f64s.len(), 47usize);
+    std.panic.assert_eq(f64c.len(), 47usize);
+    std.panic.assert_eq(f32s[9usize].*, 0xFEu8); -- fsin
+    std.panic.assert_eq(f32c[9usize].*, 0xFFu8); -- fcos
+    std.panic.assert_eq(f64s[10usize].*, 0xFEu8); -- fsin
+    std.panic.assert_eq(f64c[10usize].*, 0xFFu8); -- fcos
+    std.panic.assert_eq(f32s[44usize].*, 0xC3u8); -- ret
+    std.panic.assert_eq(f64c[46usize].*, 0xC3u8); -- ret
 }

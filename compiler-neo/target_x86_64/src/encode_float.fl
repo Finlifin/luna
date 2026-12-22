@@ -1,0 +1,1005 @@
+{-
+    Baseline SSE2 scalar IEEE-754 floating-point encoders and compound
+    GP-bit-slot scalar float lowering helpers attached to `CodeBuffer` via
+    `impl:float`.
+
+    Shared verbatim by BOTH Track 1 (TPDE) and Track 2 (`emit_mach`) so every
+    scalar `f32`/`f64` op, NaN-safe comparison, rounding op, and conversion
+    works on every baseline x86-64 CPU (zero SSE4.1 or `libm` dependency!).
+    Scratch registers used: `xmm14`, `xmm15`, and `Gpr64.r11`.
+-}
+use encode.CodeBuffer;
+use errors.X86EncodeErr;
+use isa.ModRmByte;
+use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowScalarConvKind}
+use regs.{CondCode, Gpr64, MemAddr, XmmReg}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:float CodeBuffer<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- =========================================================================
+    -- Primitive Baseline SSE2 Scalar Float Instruction Encoders
+    -- =========================================================================
+    fn try_sse_xx(*self, prefix: u8, opcode: u8, dst: XmmReg, src: XmmReg) -> !AllocErr void {
+        if prefix != 0u8 {
+            self.try_emit_u8(prefix)!;
+        }
+        self.try_emit_rex_opt(0, dst.bit3(), 0, src.bit3(), false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn try_movd_xr(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0x66u8)!;
+        self.try_emit_rex_opt(0, dst.bit3(), 0, src.hi1(), false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x6Eu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn try_movd_rx(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0x66u8)!;
+        self.try_emit_rex_opt(0, src.bit3(), 0, dst.hi1(), false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x7Eu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(src.low3(), dst.low3()).to_u8())!;
+    }
+
+    pub fn try_addss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF3u8, 0x58u8, dst, src)
+    }
+
+    pub fn try_addsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF2u8, 0x58u8, dst, src)
+    }
+
+    pub fn try_subss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF3u8, 0x5Cu8, dst, src)
+    }
+
+    pub fn try_subsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF2u8, 0x5Cu8, dst, src)
+    }
+
+    pub fn try_mulss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF3u8, 0x59u8, dst, src)
+    }
+
+    pub fn try_mulsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF2u8, 0x59u8, dst, src)
+    }
+
+    pub fn try_divss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF3u8, 0x5Eu8, dst, src)
+    }
+
+    pub fn try_divsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF2u8, 0x5Eu8, dst, src)
+    }
+
+    pub fn try_minss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF3u8, 0x5Du8, dst, src)
+    }
+
+    pub fn try_minsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF2u8, 0x5Du8, dst, src)
+    }
+
+    pub fn try_maxss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF3u8, 0x5Fu8, dst, src)
+    }
+
+    pub fn try_maxsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF2u8, 0x5Fu8, dst, src)
+    }
+
+    pub fn try_sqrtss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF3u8, 0x51u8, dst, src)
+    }
+
+    pub fn try_sqrtsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF2u8, 0x51u8, dst, src)
+    }
+
+    pub fn try_ucomiss(*self, lhs: XmmReg, rhs: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0x00u8, 0x2Eu8, lhs, rhs)
+    }
+
+    pub fn try_ucomisd(*self, lhs: XmmReg, rhs: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0x66u8, 0x2Eu8, lhs, rhs)
+    }
+
+    pub fn try_cvtss2sd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF3u8, 0x5Au8, dst, src)
+    }
+
+    pub fn try_cvtsd2ss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_sse_xx(0xF2u8, 0x5Au8, dst, src)
+    }
+
+    pub fn try_cvtsi2ss_xr64(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0xF3u8)!;
+        self.try_emit_rex_opt(1, dst.bit3(), 0, src.hi1(), true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x2Au8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn try_cvtsi2sd_xr64(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0xF2u8)!;
+        self.try_emit_rex_opt(1, dst.bit3(), 0, src.hi1(), true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x2Au8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn try_cvttss2si_r64x(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0xF3u8)!;
+        self.try_emit_rex_opt(1, dst.hi1(), 0, src.bit3(), true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x2Cu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn try_cvttsd2si_r64x(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0xF2u8)!;
+        self.try_emit_rex_opt(1, dst.hi1(), 0, src.bit3(), true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x2Cu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    -- =========================================================================
+    -- Baseline x86-64 Bitops Fallbacks (`cttz`/`ctlz`/`popcnt`, zero BMI/LZCNT)
+    -- =========================================================================
+    pub fn try_emit_baseline_tzcnt(*self, dst: Gpr64, src: Gpr64, width_bits: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        when {
+            width_bits == 8u32 => {
+                self.try_movzx_r64_r8(Gpr64.r11, src)!;
+                self.try_or_ri32(Gpr64.r11, 0x100i32)!;
+                self.try_bsf_rr32(dst, Gpr64.r11)!;
+            },
+            width_bits == 16u32 => {
+                self.try_movzx_r64_r16(Gpr64.r11, src)!;
+                self.try_or_ri32(Gpr64.r11, 0x1_0000i32)!;
+                self.try_bsf_rr32(dst, Gpr64.r11)!;
+            },
+            width_bits == 32u32 => {
+                self.try_mov_ri32(Gpr64.r11, 32u32)!;
+                self.try_bsf_rr32(dst, src)!;
+                self.try_cmovcc_rr64(CondCode.e, dst, Gpr64.r11)!;
+            },
+            else => {
+                self.try_mov_ri32(Gpr64.r11, 64u32)!;
+                self.try_bsf_rr64(dst, src)!;
+                self.try_cmovcc_rr64(CondCode.e, dst, Gpr64.r11)!;
+            },
+        }
+    }
+
+    pub fn try_emit_baseline_lzcnt(*self, dst: Gpr64, src: Gpr64, width_bits: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        when {
+            width_bits == 8u32 => {
+                self.try_movzx_r64_r8(Gpr64.r11, src)!;
+                self.try_shl_ri8(Gpr64.r11, 24u8)!;
+                self.try_or_ri32(Gpr64.r11, 0x0080_0000i32)!;
+                self.try_bsr_rr32(dst, Gpr64.r11)!;
+                self.try_xor_ri32(dst, 31i32)!;
+            },
+            width_bits == 16u32 => {
+                self.try_movzx_r64_r16(Gpr64.r11, src)!;
+                self.try_shl_ri8(Gpr64.r11, 16u8)!;
+                self.try_or_ri32(Gpr64.r11, 0x8000i32)!;
+                self.try_bsr_rr32(dst, Gpr64.r11)!;
+                self.try_xor_ri32(dst, 31i32)!;
+            },
+            width_bits == 32u32 => {
+                -- 63 ^ 31 == 32 for zero input; msb ^ 31 == 31 - msb for non-zero!
+                self.try_mov_ri32(Gpr64.r11, 63u32)!;
+                self.try_bsr_rr32(dst, src)!;
+                self.try_cmovcc_rr64(CondCode.e, dst, Gpr64.r11)!;
+                self.try_xor_ri32(dst, 31i32)!;
+            },
+            else => {
+                -- 127 ^ 63 == 64 for zero input; msb ^ 63 == 63 - msb for non-zero!
+                self.try_mov_ri32(Gpr64.r11, 127u32)!;
+                self.try_bsr_rr64(dst, src)!;
+                self.try_cmovcc_rr64(CondCode.e, dst, Gpr64.r11)!;
+                self.try_xor_ri32(dst, 63i32)!;
+            },
+        }
+    }
+
+    pub fn try_emit_baseline_popcnt(
+        *self,
+        dst: Gpr64,
+        src: Gpr64,
+        width_bits: u32,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        when {
+            width_bits == 8u32 => self.try_movzx_r64_r8(Gpr64.r11, src)!,
+            width_bits == 16u32 => self.try_movzx_r64_r16(Gpr64.r11, src)!,
+            width_bits == 32u32 => self.try_mov_rr32(Gpr64.r11, src)!,
+            else => self.try_mov_rr64(Gpr64.r11, src)!,
+        }
+        self.try_xor_rr32(dst, dst)!;
+        let loop_lbl = self.try_alloc_label()!;
+        let done_lbl = self.try_alloc_label()!;
+        self.bind_label(loop_lbl)!;
+        self.try_test_rr64(Gpr64.r11, Gpr64.r11)!;
+        self.try_jcc_label(CondCode.e, done_lbl)!;
+        self.try_shr_ri8(Gpr64.r11, 1u8)!;
+        self.try_jcc_label(CondCode.ae, loop_lbl)!; -- JNC: skip increment when shifted-out bit == 0
+        self.try_add_ri32(dst, 1i32)!;
+        self.try_jmp_label(loop_lbl)!;
+        self.bind_label(done_lbl)!;
+    }
+
+    -- =========================================================================
+    -- Compound GP-Bit-Slot Scalar Float Helpers (shared by TPDE & `emit_mach`)
+    -- =========================================================================
+    fn try_load_f_xmm(*self, x: XmmReg, r: Gpr64, is_f32: bool) -> !AllocErr void {
+        if is_f32 { self.try_movd_xr(x, r) } else { self.try_movq_xr(x, r) }
+    }
+
+    fn try_store_f_xmm(*self, r: Gpr64, x: XmmReg, is_f32: bool) -> !AllocErr void {
+        if is_f32 { self.try_movd_rx(r, x) } else { self.try_movq_rx(r, x) }
+    }
+
+    fn try_emit_float_round_kernel(
+        *self,
+        dst: Gpr64,
+        src: Gpr64,
+        op: FlowFloatUnOp,
+        is_f32: bool,
+    ) -> ![AllocErr, X86EncodeErr] void {
+        let x14 = XmmReg.from_u8(14u8).unwrap();
+        let x15 = XmmReg.from_u8(15u8).unwrap();
+        let done_lbl = self.try_alloc_label()!;
+
+        -- Preserve original bits in `dst` for fast-return on `|x| >= 2^23` (`f32`) / `2^52` (`f64`),
+        -- zero, NaN, and +/-Inf (all of which are exact fixed points of floor/ceil/trunc/round!).
+        if dst != src {
+            if is_f32 {
+                self.try_mov_rr32(dst, src)!;
+            } else {
+                self.try_mov_rr64(dst, src)!;
+            }
+        }
+        if is_f32 {
+            self.try_mov_rr32(Gpr64.r11, dst)!;
+            self.try_and_ri32_w32(Gpr64.r11, 0x7FFF_FFFFi32)!;
+            self.try_test_rr64(Gpr64.r11, Gpr64.r11)!;
+            self.try_jcc_label(CondCode.e, done_lbl)!;
+            self.try_cmp_ri32_w32(Gpr64.r11, 0x4B00_0000i32)!; -- 2^23
+            self.try_jcc_label(CondCode.ae, done_lbl)!;
+        } else {
+            self.try_mov_ri64(Gpr64.r11, 0x7FFF_FFFF_FFFF_FFFFu64)!;
+            self.try_and_rr64(Gpr64.r11, dst)!;
+            self.try_test_rr64(Gpr64.r11, Gpr64.r11)!;
+            self.try_jcc_label(CondCode.e, done_lbl)!;
+
+            -- `abs >= 2^52` <=> `(abs >> 52) >= 0x433` (includes Inf 0x7FF & NaN)
+            self.try_shr_ri8(Gpr64.r11, 52u8)!;
+            self.try_cmp_ri32(Gpr64.r11, 0x433i32)!;
+            self.try_jcc_label(CondCode.ae, done_lbl)!;
+        }
+
+        -- Finite `0 < |x| < 2^23` (`2^52`): `t = cvt(cvtt(x))` is exact in `xmm15`!
+        self.try_load_f_xmm(x14, dst, is_f32)!;
+        if is_f32 {
+            self.try_cvttss2si_r64x(Gpr64.r11, x14)!;
+            self.try_cvtsi2ss_xr64(x15, Gpr64.r11)!;
+        } else {
+            self.try_cvttsd2si_r64x(Gpr64.r11, x14)!;
+            self.try_cvtsi2sd_xr64(x15, Gpr64.r11)!;
+        }
+
+        op match {
+            .trunc => {},
+            .floor => {
+                let adj_done = self.try_alloc_label()!;
+                if is_f32 {
+                    self.try_ucomiss(x15, x14)!;
+                } else {
+                    self.try_ucomisd(x15, x14)!;
+                }
+                self.try_jcc_label(CondCode.be, adj_done)!; -- skip if t <= x
+                if is_f32 {
+                    self.try_mov_ri32(Gpr64.r11, 0x3F80_0000u32)!; -- 1.0f32
+                    self.try_movd_xr(x14, Gpr64.r11)!;
+                    self.try_subss(x15, x14)!;
+                } else {
+                    self.try_mov_ri64(Gpr64.r11, 0x3FF0_0000_0000_0000u64)!; -- 1.0f64
+                    self.try_movq_xr(x14, Gpr64.r11)!;
+                    self.try_subsd(x15, x14)!;
+                }
+                self.bind_label(adj_done)!;
+            },
+            .ceil => {
+                let adj_done = self.try_alloc_label()!;
+                if is_f32 {
+                    self.try_ucomiss(x15, x14)!;
+                } else {
+                    self.try_ucomisd(x15, x14)!;
+                }
+                self.try_jcc_label(CondCode.ae, adj_done)!; -- skip if t >= x
+                if is_f32 {
+                    self.try_mov_ri32(Gpr64.r11, 0x3F80_0000u32)!;
+                    self.try_movd_xr(x14, Gpr64.r11)!;
+                    self.try_addss(x15, x14)!;
+                } else {
+                    self.try_mov_ri64(Gpr64.r11, 0x3FF0_0000_0000_0000u64)!;
+                    self.try_movq_xr(x14, Gpr64.r11)!;
+                    self.try_addsd(x15, x14)!;
+                }
+                self.bind_label(adj_done)!;
+            },
+            .round => {
+                -- Ties away from zero: if `|x - t| >= 0.5`, adjust `t += copysign(1.0, x)`.
+                let adj_done = self.try_alloc_label()!;
+                if is_f32 {
+                    self.try_subss(x14, x15)!; -- x14 = x - t
+                    self.try_movd_rx(Gpr64.r11, x14)!;
+                    self.try_and_ri32_w32(Gpr64.r11, 0x7FFF_FFFFi32)!; -- |x - t|
+                    self.try_cmp_ri32_w32(Gpr64.r11, 0x3F00_0000i32)!; -- 0.5f32
+                    self.try_jcc_label(CondCode.b, adj_done)!;
+
+                    -- copysign(1.0f32, orig_dst): `(dst & 0x8000_0000) | 0x3F80_0000`
+                    self.try_mov_rr32(Gpr64.r11, dst)!;
+                    self.try_and_ri32_w32(Gpr64.r11, 0x8000_0000u32'bitvec.as(i32))!;
+                    self.try_or_ri32_w32(Gpr64.r11, 0x3F80_0000i32)!;
+                    self.try_movd_xr(x14, Gpr64.r11)!;
+                    self.try_addss(x15, x14)!;
+                } else {
+                    self.try_subsd(x14, x15)!; -- x14 = x - t
+                    self.try_movq_rx(Gpr64.r11, x14)!;
+
+                    -- Clear sign bit by shifting left 1 then right 1, then compare with 0.5f64
+                    self.try_shl_ri8(Gpr64.r11, 1u8)!;
+                    self.try_shr_ri8(Gpr64.r11, 1u8)!;
+
+                    -- `|x - t| >= 0.5` <=> `(abs >> 52) >= 0x3FE`
+                    self.try_shr_ri8(Gpr64.r11, 52u8)!;
+                    self.try_cmp_ri32(Gpr64.r11, 0x3FEi32)!;
+                    self.try_jcc_label(CondCode.b, adj_done)!;
+
+                    -- copysign(1.0f64, orig_dst): `(dst >> 63 << 63) | 0x3FF0_0000_0000_0000`
+                    self.try_mov_rr64(Gpr64.r11, dst)!;
+                    self.try_shr_ri8(Gpr64.r11, 63u8)!;
+                    self.try_shl_ri8(Gpr64.r11, 63u8)!;
+
+                    -- Store `1.0f64` via `or` with bit 52..61? Use `x14` scratch:
+                    let sign_pos = self.try_alloc_label()!;
+                    self.try_test_rr64(Gpr64.r11, Gpr64.r11)!;
+                    self.try_mov_ri64(Gpr64.r11, 0x3FF0_0000_0000_0000u64)!; -- +1.0
+                    self.try_jcc_label(CondCode.e, sign_pos)!;
+                    self.try_mov_ri64(Gpr64.r11, 0xBFF0_0000_0000_0000u64)!; -- -1.0
+                    self.bind_label(sign_pos)!;
+                    self.try_movq_xr(x14, Gpr64.r11)!;
+                    self.try_addsd(x15, x14)!;
+                }
+                self.bind_label(adj_done)!;
+            },
+            _ => {},
+        }
+
+        -- Preserve sign bit of original `dst` if rounded result is `0.0` (IEEE-754 `-0.0`).
+        if is_f32 {
+            self.try_mov_rr32(Gpr64.r11, dst)!;
+            self.try_and_ri32_w32(Gpr64.r11, 0x8000_0000u32'bitvec.as(i32))!;
+            self.try_movd_rx(dst, x15)!;
+            self.try_or_rr32(dst, Gpr64.r11)!;
+        } else {
+            self.try_mov_rr64(Gpr64.r11, dst)!;
+            self.try_shr_ri8(Gpr64.r11, 63u8)!;
+            self.try_shl_ri8(Gpr64.r11, 63u8)!;
+            self.try_movq_rx(dst, x15)!;
+            self.try_or_rr64(dst, Gpr64.r11)!;
+        }
+        self.bind_label(done_lbl)!;
+    }
+
+    pub fn try_emit_float_unary_gp(
+        *self,
+        dst: Gpr64,
+        src: Gpr64,
+        op: FlowFloatUnOp,
+        width_bits: u32,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        let is_f32 = width_bits == 32u32;
+        let x14 = XmmReg.from_u8(14u8).unwrap();
+        op match {
+            .neg => {
+                if dst != src {
+                    if is_f32 {
+                        self.try_mov_rr32(dst, src)!;
+                    } else {
+                        self.try_mov_rr64(dst, src)!;
+                    }
+                }
+                if is_f32 {
+                    self.try_xor_ri32_w32(dst, 0x8000_0000u32'bitvec.as(i32))!;
+                } else {
+                    self.try_mov_ri64(Gpr64.r11, 0x8000_0000_0000_0000u64)!;
+                    self.try_xor_rr64(dst, Gpr64.r11)!;
+                }
+            },
+            .sqrt => {
+                self.try_load_f_xmm(x14, src, is_f32)!;
+                if is_f32 {
+                    self.try_sqrtss(x14, x14)!;
+                } else {
+                    self.try_sqrtsd(x14, x14)!;
+                }
+                self.try_store_f_xmm(dst, x14, is_f32)!;
+            },
+            .floor or .ceil or .trunc or .round => self.try_emit_float_round_kernel(dst, src, op, is_f32)!,
+        }
+    }
+
+    pub fn try_emit_float_binary_gp(
+        *self,
+        dst: Gpr64,
+        lhs: Gpr64,
+        rhs: Gpr64,
+        op: FlowFloatBinOp,
+        width_bits: u32,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        let is_f32 = width_bits == 32u32;
+        let x14 = XmmReg.from_u8(14u8).unwrap();
+        let x15 = XmmReg.from_u8(15u8).unwrap();
+
+        if op == .rem {
+            -- `a % b = a - trunc(a / b) * b`.
+            -- Save `lhs` / `rhs` in SysV red-zone slots `[rsp - 8]` / `[rsp - 16]` so
+            -- `dst == lhs` / `dst == rhs` aliasing is safe and only reserved `xmm14`/`xmm15`/`r11` are clobbered.
+            let rz_lhs = MemAddr.disp(Gpr64.rsp, -8i32);
+            let rz_rhs = MemAddr.disp(Gpr64.rsp, -16i32);
+            self.try_mov_mr64(rz_lhs, lhs)!;
+            self.try_mov_mr64(rz_rhs, rhs)!;
+            self.try_load_f_xmm(x14, lhs, is_f32)!;
+            self.try_load_f_xmm(x15, rhs, is_f32)!;
+            if is_f32 {
+                self.try_divss(x14, x15)!;
+            } else {
+                self.try_divsd(x14, x15)!;
+            }
+            self.try_store_f_xmm(dst, x14, is_f32)!;
+            self.try_emit_float_round_kernel(dst, dst, .trunc, is_f32)!;
+            self.try_load_f_xmm(x14, dst, is_f32)!;
+            self.try_mov_rm64(Gpr64.r11, rz_rhs)!;
+            self.try_load_f_xmm(x15, Gpr64.r11, is_f32)!;
+            if is_f32 {
+                self.try_mulss(x14, x15)!;
+            } else {
+                self.try_mulsd(x14, x15)!;
+            }
+            self.try_mov_rm64(Gpr64.r11, rz_lhs)!;
+            self.try_load_f_xmm(x15, Gpr64.r11, is_f32)!;
+            if is_f32 {
+                self.try_subss(x15, x14)!;
+            } else {
+                self.try_subsd(x15, x14)!;
+            }
+            self.try_store_f_xmm(dst, x15, is_f32)!;
+            return;
+        }
+
+        self.try_load_f_xmm(x14, lhs, is_f32)!;
+        self.try_load_f_xmm(x15, rhs, is_f32)!;
+        op match {
+            .add => if is_f32 { self.try_addss(x14, x15)! } else { self.try_addsd(x14, x15)! },
+            .sub => if is_f32 { self.try_subss(x14, x15)! } else { self.try_subsd(x14, x15)! },
+            .mul => if is_f32 { self.try_mulss(x14, x15)! } else { self.try_mulsd(x14, x15)! },
+            .div => if is_f32 { self.try_divss(x14, x15)! } else { self.try_divsd(x14, x15)! },
+            .min => {
+                -- IEEE `minnum`: if `rhs` is NaN (`PF=1`), keep `lhs`; else SSE `minss`/`minsd` returns non-NaN.
+                let done_lbl = self.try_alloc_label()!;
+                if is_f32 {
+                    self.try_ucomiss(x15, x15)!;
+                    self.try_jcc_label(CondCode.p, done_lbl)!;
+                    self.try_minss(x14, x15)!;
+                } else {
+                    self.try_ucomisd(x15, x15)!;
+                    self.try_jcc_label(CondCode.p, done_lbl)!;
+                    self.try_minsd(x14, x15)!;
+                }
+                self.bind_label(done_lbl)!;
+            },
+            .max => {
+                let done_lbl = self.try_alloc_label()!;
+                if is_f32 {
+                    self.try_ucomiss(x15, x15)!;
+                    self.try_jcc_label(CondCode.p, done_lbl)!;
+                    self.try_maxss(x14, x15)!;
+                } else {
+                    self.try_ucomisd(x15, x15)!;
+                    self.try_jcc_label(CondCode.p, done_lbl)!;
+                    self.try_maxsd(x14, x15)!;
+                }
+                self.bind_label(done_lbl)!;
+            },
+            .rem => {},
+        }
+        self.try_store_f_xmm(dst, x14, is_f32)!;
+    }
+
+    pub fn try_emit_float_cmp_gp(
+        *self,
+        dst: Gpr64,
+        lhs: Gpr64,
+        rhs: Gpr64,
+        cc: FlowCmpKind,
+        width_bits: u32,
+    ) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let is_f32 = width_bits == 32u32;
+        let x14 = XmmReg.from_u8(14u8).unwrap();
+        let x15 = XmmReg.from_u8(15u8).unwrap();
+        self.try_load_f_xmm(x14, lhs, is_f32)!;
+        self.try_load_f_xmm(x15, rhs, is_f32)!;
+
+        cc match {
+            .slt or .ult => {
+                -- Ordered `<`: `ucomis*(rhs, lhs)` + `seta` (CF==0 && ZF==0; NaN sets CF=1,ZF=1 -> 0).
+                if is_f32 {
+                    self.try_ucomiss(x15, x14)!;
+                } else {
+                    self.try_ucomisd(x15, x14)!;
+                }
+                self.try_setcc_r8(CondCode.a, dst)!;
+                self.try_movzx_r64_r8(dst, dst)!;
+            },
+            .sle or .ule => {
+                -- Ordered `<=`: `ucomis*(rhs, lhs)` + `setae` (CF==0; NaN sets CF=1 -> 0).
+                if is_f32 {
+                    self.try_ucomiss(x15, x14)!;
+                } else {
+                    self.try_ucomisd(x15, x14)!;
+                }
+                self.try_setcc_r8(CondCode.ae, dst)!;
+                self.try_movzx_r64_r8(dst, dst)!;
+            },
+            .sgt or .ugt => {
+                if is_f32 {
+                    self.try_ucomiss(x14, x15)!;
+                } else {
+                    self.try_ucomisd(x14, x15)!;
+                }
+                self.try_setcc_r8(CondCode.a, dst)!;
+                self.try_movzx_r64_r8(dst, dst)!;
+            },
+            .sge or .uge => {
+                if is_f32 {
+                    self.try_ucomiss(x14, x15)!;
+                } else {
+                    self.try_ucomisd(x14, x15)!;
+                }
+                self.try_setcc_r8(CondCode.ae, dst)!;
+                self.try_movzx_r64_r8(dst, dst)!;
+            },
+            .eq => {
+                -- Ordered `==`: `ZF == 1 && PF == 0` (false on NaN).
+                if is_f32 {
+                    self.try_ucomiss(x14, x15)!;
+                } else {
+                    self.try_ucomisd(x14, x15)!;
+                }
+                self.try_setcc_r8(CondCode.e, dst)!;
+                self.try_setcc_r8(CondCode.np, Gpr64.r11)!;
+                self.try_movzx_r64_r8(dst, dst)!;
+                self.try_movzx_r64_r8(Gpr64.r11, Gpr64.r11)!;
+                self.try_and_rr64(dst, Gpr64.r11)!;
+            },
+            .ne => {
+                -- Unordered `!=`: `ZF == 0 || PF == 1` (true on NaN).
+                if is_f32 {
+                    self.try_ucomiss(x14, x15)!;
+                } else {
+                    self.try_ucomisd(x14, x15)!;
+                }
+                self.try_setcc_r8(CondCode.ne, dst)!;
+                self.try_setcc_r8(CondCode.p, Gpr64.r11)!;
+                self.try_movzx_r64_r8(dst, dst)!;
+                self.try_movzx_r64_r8(Gpr64.r11, Gpr64.r11)!;
+                self.try_or_rr64(dst, Gpr64.r11)!;
+            },
+            _ => {
+                if is_f32 {
+                    self.try_ucomiss(x14, x15)!;
+                } else {
+                    self.try_ucomisd(x14, x15)!;
+                }
+                self.try_setcc_r8(CondCode.from_u8(cc.code_u8()).unwrap_or(CondCode.e), dst)!;
+                self.try_movzx_r64_r8(dst, dst)!;
+            },
+        }
+    }
+
+    pub fn try_emit_float_conv_gp(
+        *self,
+        dst: Gpr64,
+        src: Gpr64,
+        kind: FlowScalarConvKind,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        let x14 = XmmReg.from_u8(14u8).unwrap();
+        let x15 = XmmReg.from_u8(15u8).unwrap();
+        kind match {
+            .identity => {
+                if dst != src {
+                    self.try_mov_rr64(dst, src)!;
+                }
+            },
+            .sext32 => self.try_movsxd_rr(dst, src)!,
+            .f32_to_f64 => {
+                self.try_movd_xr(x14, src)!;
+                self.try_cvtss2sd(x14, x14)!;
+                self.try_movq_rx(dst, x14)!;
+            },
+            .f64_to_f32 => {
+                self.try_movq_xr(x14, src)!;
+                self.try_cvtsd2ss(x14, x14)!;
+                self.try_movd_rx(dst, x14)!;
+            },
+            .i64_to_f32 => {
+                self.try_cvtsi2ss_xr64(x14, src)!;
+                self.try_movd_rx(dst, x14)!;
+            },
+            .i64_to_f64 => {
+                self.try_cvtsi2sd_xr64(x14, src)!;
+                self.try_movq_rx(dst, x14)!;
+            },
+            .u64_to_f32 or .u64_to_f64 => {
+                let is_f32 = kind == .u64_to_f32;
+                let hi_lbl = self.try_alloc_label()!;
+                let done_lbl = self.try_alloc_label()!;
+                self.try_test_rr64(src, src)!;
+                self.try_jcc_label(CondCode.s, hi_lbl)!;
+                if is_f32 {
+                    self.try_cvtsi2ss_xr64(x14, src)!;
+                } else {
+                    self.try_cvtsi2sd_xr64(x14, src)!;
+                }
+                self.try_jmp_label(done_lbl)!;
+                self.bind_label(hi_lbl)!;
+
+                -- Round-to-odd `(src >> 1) | (src & 1)` preserves exact IEEE-754 rounding!
+                self.try_mov_rr64(Gpr64.r11, src)!;
+                self.try_shr_ri8(Gpr64.r11, 1u8)!;
+                if dst != src {
+                    self.try_mov_rr64(dst, src)!;
+                }
+                self.try_and_ri32(dst, 1i32)!;
+                self.try_or_rr64(Gpr64.r11, dst)!;
+                if is_f32 {
+                    self.try_cvtsi2ss_xr64(x14, Gpr64.r11)!;
+                    self.try_addss(x14, x14)!;
+                } else {
+                    self.try_cvtsi2sd_xr64(x14, Gpr64.r11)!;
+                    self.try_addsd(x14, x14)!;
+                }
+                self.bind_label(done_lbl)!;
+                self.try_store_f_xmm(dst, x14, is_f32)!;
+            },
+            .f32_to_i64 => {
+                self.try_movd_xr(x14, src)!;
+                self.try_cvttss2si_r64x(dst, x14)!;
+            },
+            .f64_to_i64 => {
+                self.try_movq_xr(x14, src)!;
+                self.try_cvttsd2si_r64x(dst, x14)!;
+            },
+            .f32_to_u64 or .f64_to_u64 => {
+                let is_f32 = kind == .f32_to_u64;
+                let ge_lbl = self.try_alloc_label()!;
+                let done_lbl = self.try_alloc_label()!;
+                self.try_load_f_xmm(x14, src, is_f32)!;
+                if is_f32 {
+                    self.try_mov_ri32(Gpr64.r11, 0x5F00_0000u32)!; -- 2^63 as f32
+                    self.try_movd_xr(x15, Gpr64.r11)!;
+                    self.try_ucomiss(x14, x15)!;
+                } else {
+                    self.try_mov_ri64(Gpr64.r11, 0x43E0_0000_0000_0000u64)!; -- 2^63 as f64
+                    self.try_movq_xr(x15, Gpr64.r11)!;
+                    self.try_ucomisd(x14, x15)!;
+                }
+                self.try_jcc_label(CondCode.ae, ge_lbl)!;
+                if is_f32 {
+                    self.try_cvttss2si_r64x(dst, x14)!;
+                } else {
+                    self.try_cvttsd2si_r64x(dst, x14)!;
+                }
+                self.try_jmp_label(done_lbl)!;
+                self.bind_label(ge_lbl)!;
+                if is_f32 {
+                    self.try_subss(x14, x15)!;
+                    self.try_cvttss2si_r64x(dst, x14)!;
+                } else {
+                    self.try_subsd(x14, x15)!;
+                    self.try_cvttsd2si_r64x(dst, x14)!;
+                }
+                self.try_mov_ri64(Gpr64.r11, 0x8000_0000_0000_0000u64)!;
+                self.try_xor_rr64(dst, Gpr64.r11)!;
+                self.bind_label(done_lbl)!;
+            },
+        }
+    }
+}

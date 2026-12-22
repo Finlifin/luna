@@ -33,6 +33,68 @@ where
         self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
     }
 
+    fn try_0f_rr64(*self, opcode: u8, dst: Gpr64, src: Gpr64) -> !AllocErr void {
+        self.try_emit_rex_opt(1, dst.hi1(), 0, src.hi1(), true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    fn try_0f_rr32(*self, opcode: u8, dst: Gpr64, src: Gpr64) -> !AllocErr void {
+        self.try_emit_rex_opt(0, dst.hi1(), 0, src.hi1(), false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn try_bsf_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_0f_rr64(0xBCu8, dst, src)
+    }
+
+    pub fn try_bsf_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_0f_rr32(0xBCu8, dst, src)
+    }
+
+    pub fn try_bsr_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_0f_rr64(0xBDu8, dst, src)
+    }
+
+    pub fn try_bsr_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_0f_rr32(0xBDu8, dst, src)
+    }
+
     pub fn try_popcnt_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
         outcomes
