@@ -983,6 +983,19 @@ test wave8_stage_b_midend_sccp_tre_pre_avx2_unroll_e2e {
     assert_native_tpde_and_max_opt_exit("stage-b-midend", source, 42i32);
 }
 
+test frozen_builtin_callable_preserves_pointer_width_bits {
+    let source =
+        "fn check(x: isize, y: usize) -> i32 { "
+        "let bits = builtin.compiler.isize_representation(x); "
+        "let other = builtin.compiler.usize_representation(y); "
+        "return 1i32 while bits'bitvec[0..64].as(u64) != u64.MAX; "
+        "return 2i32 while bits'bitvec[64..128].as(u64) != 0u64; "
+        "return 3i32 while bits'bitvec[32..96].as(u64) != 4294967295u64; "
+        "other'bitvec[0..32].as(i32) } "
+        "pub fn main() -> i32 { check(-1isize, 42usize) }";
+    assert_native_tpde_and_max_opt_exit("pointer-bits", source, 42i32, .sysroot = "library");
+}
+
 test frozen_builtin_callable_uses_specialized_signature {
     let source =
         "pub fn main() -> i32 { "

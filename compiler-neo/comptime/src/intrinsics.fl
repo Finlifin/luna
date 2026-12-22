@@ -236,6 +236,15 @@ impl:target_ops Vm {
         }
 
         return error ComptimeErr.PhaseMismatch while op.family() == "Atomic" or op.family() == "Memory";
+        if op == .integer_representation {
+            let source = TermId.from_raw(i.y).ok_or(ComptimeErr.InvalidBody)!;
+            return error ComptimeErr.InvalidBody while tail.len() != 1usize or i.ty != TermId.ty_u128
+                or (source != TermId.ty_usize and source != TermId.ty_isize);
+            let repr = self.layout_integer(source)#!;
+            let shape = self.pool.*.integer_shape(repr).ok_or(ComptimeErr.InvalidValue)!;
+            let bits = self.fixed_integer(self.get(f, tail[0usize].*)!, shape.width.as(usize))!;
+            return self.fixed_result(bits.ref, i.ty, false);
+        }
         if op == .try_integer_convert {
             return error ComptimeErr.InvalidBody while tail.len() != 1usize;
 

@@ -349,6 +349,7 @@ pub enum IntrinsicOperation {
     sys_dealloc,
     sys_write_raw,
     sys_read_raw,
+    integer_representation,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -365,7 +366,7 @@ unsafe impl Send for Binding {}
 
 unsafe impl Sync for Binding {}
 
-static BINDINGS: Array<Binding, 341usize> =
+static BINDINGS: Array<Binding, 342usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -708,6 +709,7 @@ static BINDINGS: Array<Binding, 341usize> =
         Binding { family: "System", member: "dealloc", op: .sys_dealloc },
         Binding { family: "System", member: "write_raw", op: .sys_write_raw },
         Binding { family: "System", member: "read_raw", op: .sys_read_raw },
+        Binding { family: "builtin", member: "integer_representation", op: .integer_representation },
     ];
 
 impl IntrinsicOperation {

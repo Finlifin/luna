@@ -1086,7 +1086,13 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let ct = fc.pool.tag_of(unqualified) == RawTermTag.comptime_function;
         return error ElabErr.InvalidCall while self.phase() == .comptime_phase and not ct;
         let core = sigs.function_core(fc, declared).ok_or(ElabErr.InvalidCall)!;
-        let schema = if op == .try_integer_convert {
+        let schema = if op == .integer_representation {
+            return error ElabErr.TypeMismatch while fc.pool.extra_word(core, 1usize) != 1u32
+                or self.signature_term(core, 0usize)! != TermId.ty_u128;
+            let source = self.signature_term(core, 2usize)!;
+            return error ElabErr.TypeMismatch while source != TermId.ty_usize and source != TermId.ty_isize;
+            core
+        } else if op == .try_integer_convert {
             return error ElabErr.TypeMismatch while fc.pool.extra_word(core, 1usize) != 1u32;
 
             let out = self.signature_term(core, 0usize)!;

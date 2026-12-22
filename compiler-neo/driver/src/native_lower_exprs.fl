@@ -779,6 +779,14 @@ impl:exprs FlowLowerer {
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
         let src = self.lower_inst(rid, bs.source)!;
+        let source = self.unit.*.ty_of(bs.source).ok_or(DriverErr.CompilationFailed)!.term();
+        let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, source);
+        return error DriverErr.CompilationFailed while bs.end < bs.start;
+        let width = bs.end - bs.start;
+        if size > 8u32 and width <= 64u32 {
+            -- A multiword source is a slot address, not the low word.
+            return self.emit_extract_bits(rid, src, source, bs.start, width, ty, span, inst);
+        }
         let vin = [src];
         let aux = [bs.start, bs.end];
         self.emit_pure_packet(rid, .bit_slice, ty, vin.as_slice(), aux.as_slice(), span, inst)

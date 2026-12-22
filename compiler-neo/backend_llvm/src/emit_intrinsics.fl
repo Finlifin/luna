@@ -135,6 +135,7 @@ impl IntrinsicCall {
         let first = args[0usize].*;
 
         op match {
+            .integer_representation => self.writer.*.ir.convert(.zext, first, k),
             .try_integer_convert => self.convert(first),
             .wrapping_add or .wrapping_sub or .wrapping_mul => self.wrapping(first, args[1usize].*),
             .wrapping_shl or .wrapping_shr => self.wrapping_shift(first, args[1usize].*),

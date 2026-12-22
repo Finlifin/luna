@@ -744,6 +744,18 @@ impl:intrinsics FlowLowerer {
                     inst,
                 )!;
         }
+        if op == .integer_representation {
+            let source = self.intrinsic_arg_term(call, 0usize);
+            return error DriverErr.CompilationFailed while args.len() != 1usize or ty.term() != TermId.ty_u128
+                or (source != TermId.ty_usize and source != TermId.ty_isize);
+            -- Preserve the pointer-width bit pattern even for signed input.
+            -- Native multiword values are addressed through a frame slot.
+            let slot = self.alloc_root_stack_slot(16u32, span);
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            self.emit_mem_store(rid, slot, args[0usize].*, self.ty_u64.*, 0i32, false, span, inst);
+            self.emit_mem_store(rid, slot, zero, self.ty_u64.*, 8i32, false, span, inst);
+            return slot;
+        }
         if op == .try_integer_convert and not args.is_empty() {
             return self.try_lower_intrinsic_try_convert(rid, call, args[0usize].*, ty, span, inst)!;
         }
