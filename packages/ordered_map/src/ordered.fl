@@ -117,7 +117,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(key'reach, .heap)
                 and verification.write(.heap)
-                and kill(self.buffer())
+                and kill(self.rows.sub_view(0usize, self.rows.length()))
                 and kill(self.positions.buffer())
                 and kill(.heap)
                 and system(),
@@ -137,7 +137,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.buffer())
+                and kill(self.rows.sub_view(0usize, self.rows.length()))
                 and kill(self.positions.buffer())
                 and kill(.heap)
                 and system(),
@@ -176,7 +176,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(key'reach, .heap)
                 and verification.write(.heap)
-                and kill(self.entries.buffer())
+                and kill(self.entries.rows.sub_view(0usize, self.entries.rows.length()))
                 and kill(self.entries.positions.buffer())
                 and kill(.heap)
                 and system(),
@@ -190,7 +190,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.entries.buffer())
+                and kill(self.entries.rows.sub_view(0usize, self.entries.rows.length()))
                 and kill(self.entries.positions.buffer())
                 and kill(.heap)
                 and system(),
