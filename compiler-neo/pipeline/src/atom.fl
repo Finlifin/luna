@@ -196,7 +196,7 @@ where
 {
     pub spec fn atoms_view(*self) -> MemoryView = self.atoms.buffer();
 
-    pub spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+    pub spec fn buckets_view(*self) -> MemoryView = self.buckets.storage_view();
 
     pub fn new() -> Self {
         Self {

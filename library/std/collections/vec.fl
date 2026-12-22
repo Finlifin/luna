@@ -93,6 +93,11 @@ where
         ptr_from_addr<T>(self.raw_addr.*)'refcell
     }
 
+    -- For operations that may both reallocate and retire initialized slots.
+    pub spec fn storage_view(*self) -> MemoryView {
+        union_view(self.buffer(), self.sub_view(0usize, self.length()))
+    }
+
     pub spec fn at_view(*self, idx: usize) -> MemoryView {
         ptr_from_addr<T>(self.raw_addr.*)'refcell(idx)
     }

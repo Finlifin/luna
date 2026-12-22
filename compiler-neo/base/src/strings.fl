@@ -69,7 +69,7 @@ where
     }
 
     pub spec fn meta_view(*self) -> MemoryView {
-        union_view(self.entries.buffer(), self.buckets.buffer(), self.generated.buffer())
+        union_view(self.entries.buffer(), self.buckets.storage_view(), self.generated.buffer())
     }
 
     pub fn try_new() -> !AllocErr Self {
