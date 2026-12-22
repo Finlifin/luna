@@ -453,24 +453,24 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     pub spec fn state_view(*self) -> MemoryView {
         union_view(
             self.hot.buffer(),
-            self.operands.buffer(),
-            self.vreg_classes.buffer(),
-            self.vreg_def_inst.buffer(),
-            self.vreg_remat_const.buffer(),
-            self.vreg_orig_alias.buffer(),
-            self.vreg_assigned.buffer(),
-            self.blocks.buffer(),
-            self.block_insts.buffer(),
-            self.block_params.buffer(),
-            self.block_succs.buffer(),
-            self.block_preds.buffer(),
-            self.edge_args.buffer(),
-            self.spl_nodes.buffer(),
-            self.imm64_pool.buffer(),
-            self.spill_slots.buffer(),
-            self.edits.buffer(),
-            self.edge_copies.buffer(),
-            self.debug_spans.buffer(),
+            self.operands.storage_view(),
+            self.vreg_classes.storage_view(),
+            self.vreg_def_inst.storage_view(),
+            self.vreg_remat_const.storage_view(),
+            self.vreg_orig_alias.storage_view(),
+            self.vreg_assigned.storage_view(),
+            self.blocks.storage_view(),
+            self.block_insts.storage_view(),
+            self.block_params.storage_view(),
+            self.block_succs.storage_view(),
+            self.block_preds.storage_view(),
+            self.edge_args.storage_view(),
+            self.spl_nodes.storage_view(),
+            self.imm64_pool.storage_view(),
+            self.spill_slots.storage_view(),
+            self.edits.storage_view(),
+            self.edge_copies.storage_view(),
+            self.debug_spans.storage_view(),
         )
     }
 
@@ -591,7 +591,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
 
     pub fn set_vreg_orig_alias(*self, temp_v: VReg, orig_v: VReg)
     where
-        outcomes modify(self, .heap) and kill(self.vreg_orig_alias.buffer(), .heap) and system(),
+        outcomes modify(self, .heap) and kill(self.vreg_orig_alias.at_view(temp_v.index()), .heap) and system(),
     {
         let i = temp_v.index();
         if i < self.vreg_orig_alias.len() {

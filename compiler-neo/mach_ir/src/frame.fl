@@ -127,7 +127,7 @@ pub fn compute_frame_layout(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(func, .heap) and kill(func.spill_slots.buffer(), .heap) and system(),
+    outcomes modify(func, .heap) and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap) and system(),
 {
     let (gpr_used, vec_used, _, has_calls) = collect_used_regs(func, target);
     let saved_gpr = builtin.math.bit_and(gpr_used, target.gpr_callee_saved_mask).count_ones();

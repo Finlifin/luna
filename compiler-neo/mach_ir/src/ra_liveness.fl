@@ -713,7 +713,7 @@ pub fn fill_block_last_use_inst(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(func, live, out, .heap) and kill(out.buffer(), .heap) and system(),
+    outcomes modify(func, live, out, .heap) and kill(out.storage_view(), .heap) and system(),
 {
     let vc = func.vreg_count();
     let bi = bid.index();

@@ -93,7 +93,12 @@ where
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), active_vregs, bank_used, spilled, .heap)
             and read(live, protected_mask)
-            and kill(func.state_view(), active_vregs.buffer(), spilled.buffer(), .heap)
+            and kill(
+                func.state_view(),
+                active_vregs.sub_view(0usize, active_vregs.length()),
+                spilled.sub_view(0usize, spilled.length()),
+                .heap,
+            )
             and system(),
 {
     let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
@@ -151,7 +156,12 @@ where
                 vreg_next_dist,
                 input_mask,
             )
-            and kill(func.state_view(), active_vregs.buffer(), spilled.buffer(), .heap)
+            and kill(
+                func.state_view(),
+                active_vregs.sub_view(0usize, active_vregs.length()),
+                spilled.sub_view(0usize, spilled.length()),
+                .heap,
+            )
             and system(),
 {
     -- 1. Remat-first eviction: reclaim a physical reg held by a cheap rematerializable constant.
