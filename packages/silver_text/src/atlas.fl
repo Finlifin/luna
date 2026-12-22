@@ -355,7 +355,7 @@ where
     -- Each allocation rewrites its full bitmap. Sampling is bounded to the entry.
     pub fn reset(*self)
     where
-        outcomes modify(self) and read(.heap) and kill(self.entries.buffer()) and write(self.buckets.buffer()) and system(),
+        outcomes modify(self) and read(.heap) and kill(self.entries.sub_view(0usize, self.entries.length())) and write(self.buckets.buffer()) and system(),
     {
         self.generation.* = self.generation.*.wrapping_add(1u32);
         self.entries.clear();
