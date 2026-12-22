@@ -29,6 +29,7 @@ pub struct CleanupPlan {
     pub drop_glue_roots: Vec<TermId> = Vec<TermId>.new(),
     pub has_drop_across_unwind: bool = false,
     callback_evidence: callbacks.Evidence = callbacks.Evidence {},
+    copy_locals: Vec<bool> = Vec<bool>.new(),
 }
 
 enum State {
@@ -1266,6 +1267,7 @@ fn check_locals(
     }
     projected_calls(pt, body, graph, active, evidence.ref, m.plan.drop_calls.ref)!;
     m.plan.compact_paths();
+    m.plan.copy_locals = copy_locals;
     m.plan
 }
 

@@ -49,6 +49,7 @@ struct Analysis {
     isolated_exprs: Vec<bool> = Vec<bool>.new(),
     empty_views: ?*pipeline.EmptyViews = null,
     ptc: ?*luna_resolution.PtcSolver = null,
+    copy_locals: Slice<bool> = Slice<bool>.empty(),
 }
 
 fn borrowed(pool: *SemanticPool, ty: TermId) -> bool {
@@ -1116,6 +1117,15 @@ impl Analysis {
                                 );
                             return;
                         }
+
+                        -- A `Copy` local owns no storage freed at scope exit.
+                        -- When it carries no stack/param provenance (e.g.
+                        -- `Slice.from_raw_parts(addr, len)`), dereferencing
+                        -- through it (`indirect != 0`) refers to external
+                        -- memory rather than the local's stack frame.
+                        if meta.ty.env.is_empty() and self.copy_locals.get(local.index()).unwrap_or(false) {
+                            return;
+                        }
                     }
 
                     -- A parametric return transports dependencies already
@@ -1265,7 +1275,13 @@ impl Analysis {
                                 or (graph.is_isolated_direct(p) and isolated_direct_disjoint(t, p.ordinal))
                                 or (graph.is_isolated_direct(t) and isolated_direct_disjoint(p, t.ordinal))
                                 or alias_domain
-                                    .typed_buffer_disjoint_from_direct_local(self.fc.*, self.body.*, p, t));
+                                    .typed_buffer_disjoint_from_direct_local(
+                                        self.fc.*,
+                                        self.body.*,
+                                        p,
+                                        t,
+                                        .drop_trait = self.output.resources.drop_trait.*,
+                                    ));
                     if not isolated_sep {
                         self.output.resources.require_separation(p, t, id, .fc = self.fc.*)!;
                     }
@@ -1610,7 +1626,20 @@ impl Analysis {
             if d.renewed_results.len() > 1usize {
                 let input = site.argument(body, formal.ordinal.as(usize))!;
                 let (operand, _)? = self.projected_input(input, formal)! else { continue; }
-                if not graph.intact(.register(operand)) {
+                var root_op = operand;
+                for _ in 0usize..Place.MAX_DEPTH.as(usize) {
+                    let op_view = BodyExprView<.body = body> { id: root_op }
+                    op_view match {
+                        .memory(.field { op: _, pointer, index: _ }) => {
+                            root_op = pointer;
+                        },
+                        .reflection(.binary { op: .field_ptr, left, right: _ }) => {
+                            root_op = left;
+                        },
+                        _ => break,
+                    }
+                }
+                if not graph.intact(.register(root_op)) {
                     results.clear();
                     break;
                 }
@@ -1701,7 +1730,10 @@ impl Analysis {
                             or (fact.place.root == .param
                                 and d.renewed_results.get(0usize).unwrap().ordinal == fact.place.ordinal
                                 and (fact.place.indirect != 0u32
-                                    or d.renewed_results.get(0usize).unwrap().reached_through(fact.place))))
+                                    or d.renewed_results.get(0usize).unwrap().reached_through(fact.place)
+                                    or (d.renewed_results.get(0usize).unwrap().covers(fact.place)
+                                        and fact.place.depth
+                                            > d.renewed_results.get(0usize).unwrap().depth))))
                 {
                     self.relocate(graph, site, id, fact, previous.ref)!;
                     continue;
@@ -1726,15 +1758,27 @@ impl Analysis {
         -- Other formal kills, even if aliased at this call, still apply.
         for pass in 0usize..2usize {
             if pass == 1usize {
+                let cell_replace =
+                    not d.renewed_results.is_empty()
+                        and builtin.math.bit_and(d.renewed_results.get(0usize).unwrap().indirect, 1u32)
+                            != 0u32;
                 for i in 0usize..previous.len() {
+                    let prev_fact = previous.get(i).unwrap();
+                    let keep_cell_ptr =
+                        cell_replace
+                            and prev_fact.action == .kill
+                            and prev_fact.place.root == .param
+                            and prev_fact.place.depth == 0u32
+                            and prev_fact.place.indirect == 0u32;
                     graph
                         .apply(
-                            previous.get(i).unwrap(),
+                            prev_fact,
                             id,
                             self.output.resources,
                             .fc = fc,
                             .body = body,
                             .ptc = self.ptc.*,
+                            .preserve_structural_root = keep_cell_ptr,
                         )!;
                 }
                 if not empty_elements {
@@ -2074,6 +2118,7 @@ fn analyze(
     .ptc: ?*luna_resolution.PtcSolver = null,
     .clone_trait: ?DeclId = null,
     .drop_trait: ?DeclId = null,
+    .copy_locals: Slice<bool> = Slice<bool>.empty(),
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool)!;
@@ -2176,6 +2221,7 @@ fn analyze(
     for _ in 0usize..count {
         ctx.isolated_exprs.push(false);
     }
+    ctx.copy_locals = copy_locals;
     if body.flags.*.has_async_effect or body.ops_slice().contains(RawOp.effect_handle.ref) {
         for _ in 0usize..body.locals_slice().len() {
             ctx.local_arms.push(null);

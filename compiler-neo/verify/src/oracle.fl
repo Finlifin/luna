@@ -400,31 +400,51 @@ impl Draft {
         d
     }
 
-    -- An explicit indirect return bound names the live storage on
-    -- exit. Only a writable owner can replace the storage reached
-    -- through it. A bare address cannot acquire another generation.
+    -- An explicit return bound names the live storage on exit. Only a
+    -- writable owner can replace the storage reached through it (either
+    -- behind an indirection, or via strict sub-path kills on the same
+    -- formal such as `body_or_load` / `Condvar.wait_while`). A bare
+    -- depth-0 `kill(param)` (`free(p)`) never acquires a new generation.
     fn replaces(*self, path: Place) -> bool {
-        return false while path.root != .param
-            or path.projection.is_some()
-            or builtin.math.bit_and(path.indirect, 1u32) == 0u32;
+        return false while path.root != .param or path.projection.is_some();
+        let indirect_target = builtin.math.bit_and(path.indirect, 1u32) != 0u32;
 
         var write_owner = false;
         var kill_target = false;
         for i in 0usize..self.facts.len() {
             let fact = self.facts.get(i).unwrap();
-            if fact.action == .write and (fact.place == path or path.reached_through(fact.place)) {
-                write_owner = true;
-            }
             if
-                fact.action == .kill
+                fact.action == .write
                     and (fact.place == path
                         or path.reached_through(fact.place)
-                        or (fact.place.root == path.root
+                        or fact.place.covers(path)
+                        or (path.carried
+                            and fact.place.root == path.root
                             and fact.place.ordinal == path.ordinal
-                            and fact.place.indirect != 0u32
-                            and not fact.place.disjoint(path)))
+                            and fact.place.depth == 0u32))
             {
-                kill_target = true;
+                write_owner = true;
+            }
+            if fact.action == .kill {
+                if indirect_target {
+                    if
+                        fact.place == path
+                            or path.reached_through(fact.place)
+                            or (fact.place.root == path.root
+                                and fact.place.ordinal == path.ordinal
+                                and fact.place.indirect != 0u32
+                                and not fact.place.disjoint(path))
+                    {
+                        kill_target = true;
+                    }
+                } else if
+                    fact.place.root == path.root
+                        and fact.place.ordinal == path.ordinal
+                        and path.covers(fact.place)
+                        and fact.place.depth > path.depth
+                {
+                    kill_target = true;
+                }
             }
         }
         write_owner and kill_target

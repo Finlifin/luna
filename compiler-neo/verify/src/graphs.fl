@@ -822,6 +822,8 @@ impl DependencyGraph {
         p: Place,
         at: ExprId,
         .layout_only: bool = false,
+        .alloc_only: bool = false,
+        .preserve_structural_root: bool = false,
         .resources: ?*ResourceGraph = null,
         .fc: ?*luna_fcu.Fcu = null,
         .body: ?*luna_body_ir.BodyIr = null,
@@ -831,6 +833,11 @@ impl DependencyGraph {
         return while self.edges.is_empty();
         for i in 0usize..self.edges.len() {
             var link = self.edges[i].*;
+            continue while not layout_only and alloc_only and link.place.reached_through(p);
+            continue while not layout_only
+                and preserve_structural_root
+                and link.structural
+                and link.place == p;
             let indirect_dual =
                 not layout_only
                     and not link.structural
@@ -869,6 +876,7 @@ impl DependencyGraph {
                                 link,
                                 .ptc = ptc,
                                 .drop_trait = proof.drop_trait.*,
+                                .alloc_only = alloc_only,
                             );
                     }
                 }
@@ -894,10 +902,22 @@ impl DependencyGraph {
         .fc: ?*luna_fcu.Fcu = null,
         .body: ?*luna_body_ir.BodyIr = null,
         .ptc: ?*luna_resolution.PtcSolver = null,
+        .preserve_structural_root: bool = false,
     ) -> !VerifyErr void {
         fact.action match {
             .kill =>
-                self.invalidate(fact.place, at, .resources = resources, .fc = fc, .body = body, .ptc = ptc),
+                self
+                    .invalidate(
+                        fact.place,
+                        at,
+                        .alloc_only = fact.target == Place.ALLOC_ONLY_KILL,
+                        .preserve_structural_root = preserve_structural_root
+                            or fact.target == Place.SPEC_VIEW_KILL,
+                        .resources = resources,
+                        .fc = fc,
+                        .body = body,
+                        .ptc = ptc,
+                    ),
             .move => self.invalidate(fact.place, at),
             .write => self.invalidate(fact.place, at, .layout_only = true),
             .connect => {

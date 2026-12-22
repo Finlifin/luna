@@ -130,6 +130,8 @@ impl Place {
     }
 
     const EXTERNAL: Self = Self { root: .external, ordinal: 0u32 }
+    const ALLOC_ONLY_KILL: Self = Self { root: .external, ordinal: 1u32 }
+    const SPEC_VIEW_KILL: Self = Self { root: .external, ordinal: 2u32 }
 
     fn local(body: *BodyIr, idx: LocalIdx) -> !VerifyErr Self {
         let locals = body.locals_slice();
@@ -463,7 +465,14 @@ impl Fact {
         if self.place.projection.is_some() {
             return self == other;
         }
-        self.action == other.action and self.place.covers(other.place) and self.target.covers(other.target)
+        return false while self.action != other.action or not self.place.covers(other.place);
+        if self.action == .kill {
+            return true while self.target == other.target or self.target == Place.EXTERNAL;
+            return true while self.target == Place.SPEC_VIEW_KILL
+                and other.place.reached_through(self.place);
+            return false;
+        }
+        self.target.covers(other.target)
     }
 
     fn covers_bound(self, other: Self) -> bool {

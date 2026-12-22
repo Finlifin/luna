@@ -268,7 +268,7 @@ fn carries_element(fc: *Fcu, input: TermId, keys: Slice<TermId>, proof: ?*PtcSol
         let arg = term(pool, input, i)!;
         return true while keys.contains(arg.ref);
         continue while pool.sort(arg) != .ty;
-        let nested = parameters(fc, arg, .proof = proof)!;
+        let nested = parameters(fc, arg, .proof = proof, .include_rigid = true)!;
         for j in 0usize..nested.len() {
             let key = nested.get(j).unwrap();
             return true while keys.contains(key.ref);
@@ -284,7 +284,7 @@ fn transport(
     .proof: ?*PtcSolver = null,
 ) -> !VerifyErr Vec<Place> {
     var roots = Vec<Place>.new();
-    let keys = parameters(fc, result, .proof = proof)!;
+    let keys = parameters(fc, result, .proof = proof, .include_rigid = true)!;
     return roots while keys.is_empty();
     let pool = fc.pool;
     let count = pool.extra_word(function, 1usize).ok_or(VerifyErr.CfgMalformed)!;
@@ -320,7 +320,7 @@ fn transport(
             -- parameter's spelling. Dereferencing a proven pointer
             -- transports the pointee's contents, never its address.
             if proof is solver? do {
-                if open_parameter(pool, t) {
+                if open_parameter(pool, t) or pool.tag_of(t) == RawTermTag.rigid_type {
                     if solver.proven_constructor(pool, t) is concrete? do {
                         if pool.tag_of(concrete) == RawTermTag.pointer {
                             let child =
@@ -333,7 +333,11 @@ fn transport(
                                         indirect: current.indirect,
                                     },
                                 );
-                        } else if concrete != t and not open_parameter(pool, concrete) {
+                        } else if
+                            concrete != t
+                                and not open_parameter(pool, concrete)
+                                and pool.tag_of(concrete) != RawTermTag.rigid_type
+                        {
                             paths
                                 .push(
                                     Input { ty: concrete, path: current.path, indirect: current.indirect },
@@ -364,7 +368,7 @@ fn transport(
                 -- Reject paths wider than Place only when the omitted
                 -- branch would contribute a real source to the result.
                 if field and (current.path.depth >= Place.MAX_DEPTH or j > 255usize) {
-                    let nested = parameters(fc, child, .proof = proof)!;
+                    let nested = parameters(fc, child, .proof = proof, .include_rigid = true)!;
                     for k in 0usize..nested.len() {
                         let key = nested.get(k).unwrap();
                         return error VerifyErr

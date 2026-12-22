@@ -104,6 +104,7 @@ fn solve(
             .ptc = ptc,
             .clone_trait = proof.clone_trait.*,
             .drop_trait = proof.drop_trait.*,
+            .copy_locals = proof.cleanup.copy_locals.as_slice(),
             .runtime = runtime,
         )!;
     let required =

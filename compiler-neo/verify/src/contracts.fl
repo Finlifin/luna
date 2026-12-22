@@ -304,6 +304,14 @@ fn view_step(
     }
 }
 
+fn sync_kill_kinds(kill_kinds: ?*Vec<u8>, target_len: usize) {
+    if kill_kinds is kinds? do {
+        while kinds.len() < target_len {
+            kinds.push(0u8);
+        }
+    }
+}
+
 fn is_pointer_carrier(store: *SemanticPool, ty: TermId) -> !VerifyErr bool {
     var current = memory_flow.argument_carrier(store, ty)!;
     if store.tag_of(current) == luna_pool.RawTermTag.optional {
@@ -324,8 +332,10 @@ fn views(
     .connecting: bool = false,
     .allow_steps: bool = false,
     .symbolic: ?*Vec<TermId> = null,
+    .kill_kinds: ?*Vec<u8> = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32 or out.len() >= 65536usize;
+    let start_len = out.len();
     let v = BodyExprView<.body = body> { id: id }
     v match {
         .call_witness(
@@ -351,10 +361,32 @@ fn views(
                         or call.count() == 1usize
                 {
                     matched = true;
-                    views(pool, body, arg, out, depth + 1u32, .bindings = bindings, .symbolic = symbolic)!;
+                    views(
+                        pool,
+                        body,
+                        arg,
+                        out,
+                        depth + 1u32,
+                        .bindings = bindings,
+                        .symbolic = symbolic,
+                        .kill_kinds = kill_kinds,
+                    )!;
                 }
             }
             return error VerifyErr.CfgMalformed while not matched;
+            if out_ty == TermId.ty_memory_view {
+                if kill_kinds is kinds? do {
+                    while kinds.len() < out.len() {
+                        kinds.push(0u8);
+                    }
+                    for i in start_len..out.len() {
+                        let pl = out.get(i).unwrap();
+                        if (pl.root matches .param or .env_param) and pl.indirect == 0u32 {
+                            kinds.set(i, 2u8);
+                        }
+                    }
+                }
+            }
         },
         .control_flow(
             .scope { op: .unsafe_scope, child },
@@ -369,6 +401,7 @@ fn views(
                 .slot = slot,
                 .symbolic = symbolic,
                 .connecting = connecting,
+                .kill_kinds = kill_kinds,
             )!,
         .control_flow(.block { statements, result: operand?, ... }) => {
             -- Only a complete spec body can introduce an accumulator.
@@ -389,6 +422,7 @@ fn views(
                 .slot = slot,
                 .symbolic = symbolic,
                 .connecting = connecting,
+                .kill_kinds = kill_kinds,
             )!;
         },
         .control_flow(.select_arm { scrutinee, plan, ... }) => {
@@ -419,6 +453,7 @@ fn views(
                     .slot = slot,
                     .symbolic = symbolic,
                     .connecting = connecting,
+                    .kill_kinds = kill_kinds,
                 )!;
             }
         },
@@ -435,7 +470,10 @@ fn views(
                         out.push(path);
                     }
                 }
-                return while found;
+                if found {
+                    sync_kill_kinds(kill_kinds, out.len());
+                    return;
+                }
             }
 
             -- A parameter's own slot lives in the callee frame. Its
@@ -477,6 +515,7 @@ fn views(
                     .bindings = bindings,
                     .symbolic = symbolic,
                     .connecting = connecting,
+                    .kill_kinds = kill_kinds,
                 )!;
             }
         },
@@ -489,6 +528,7 @@ fn views(
             if connecting {
                 if operand is .local_read(local) do {
                     out.push(Place.local(body, local)!);
+                    sync_kill_kinds(kill_kinds, out.len());
                     return;
                 }
             }
@@ -500,7 +540,7 @@ fn views(
             -- any payload binding. A real pointer load adds an indirection.
             let pointer = BodyExprView<.body = body> { id: x }
             if pointer is .memory(.unary { op: .address_of, value }) do {
-                return views(
+                views(
                     pool,
                     body,
                     value,
@@ -510,7 +550,10 @@ fn views(
                     .slot = slot,
                     .symbolic = symbolic,
                     .connecting = connecting,
+                    .kill_kinds = kill_kinds,
                 )!;
+                sync_kill_kinds(kill_kinds, out.len());
+                return;
             }
             let first = out.len();
             views(pool, body, x, out, depth + 1u32, .bindings = bindings)!;
@@ -549,8 +592,24 @@ fn views(
             }
             views(pool, body, target, out, depth + 1u32, .bindings = bindings)!;
         },
+        .spec_op(.cell { target: x, range }) => {
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .kill_kinds = kill_kinds)!;
+            if kill_kinds is kinds? do {
+                while kinds.len() < out.len() {
+                    kinds.push(0u8);
+                }
+                for i in start_len..out.len() {
+                    if
+                        range.is_none() and builtin.math.bit_and(out.get(i).unwrap().indirect, 1u32) != 0u32
+                    {
+                        kinds.set(i, 1u8);
+                    } else {
+                        kinds.set(i, 0u8);
+                    }
+                }
+            }
+        },
         .spec_op(.unary { kind: _, operand: x })
-        or .spec_op(.cell { target: x, range: _ })
         or .memory(
             .unary { op: _, value: x },
         ) => views(pool, body, x, out, depth + 1u32, .bindings = bindings)!,
@@ -587,6 +646,7 @@ fn views(
 
         _ => return error VerifyErr.CfgMalformed,
     }
+    sync_kill_kinds(kill_kinds, out.len());
 }
 
 -- Return paths and effect bounds must agree on tag and payload ordinals.
@@ -649,9 +709,19 @@ fn action(
     .bindings: Slice<Binding> = Slice<Binding>.empty(),
 ) -> !VerifyErr void {
     var sources = Vec<Place>.new();
+    var kill_kinds = Vec<u8>.new();
     var targets = Vec<Place>.new();
     if a is value? do {
-        views(pool, body, value, sources.ref, 0u32, .bindings = bindings, .connecting = kind == .connect)!;
+        views(
+            pool,
+            body,
+            value,
+            sources.ref,
+            0u32,
+            .bindings = bindings,
+            .connecting = kind == .connect,
+            .kill_kinds = if kind == .kill and b.is_none() { kill_kinds.ref } else { null },
+        )!;
     } else {
         return error VerifyErr.CfgMalformed while not (kind matches .system_event or .empty);
         sources.push(Place.EXTERNAL);
@@ -671,11 +741,16 @@ fn action(
         for j in 0usize..targets.len() {
             return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
 
-            let fact = Fact {
-                action: kind,
-                place: sources.get(i).unwrap(),
-                target: targets.get(j).unwrap(),
+            let target = if kind == .kill and b.is_none() {
+                kill_kinds.get(i).unwrap_or(0u8) match {
+                    1u8 => Place.ALLOC_ONLY_KILL,
+                    2u8 => Place.SPEC_VIEW_KILL,
+                    _ => Place.EXTERNAL,
+                }
+            } else {
+                targets.get(j).unwrap()
             }
+            let fact = Fact { action: kind, place: sources.get(i).unwrap(), target: target }
 
             if kind == .separated and (fact.place.private_storage() or fact.target.private_storage()) {
                 return error VerifyErr
