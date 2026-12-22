@@ -807,7 +807,7 @@ where
         modify(func, FA.as(Allocator).alloc_state_view(fa), A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(func.spill_slots.buffer(), .heap)
+            and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
             and system(),
 {
     let layout = compute_frame_layout(func, config.target)! {
@@ -1013,7 +1013,7 @@ where
         modify(func, FA.as(Allocator).alloc_state_view(fa), A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(func.spill_slots.buffer(), .heap)
+            and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
             and system(),
 {
     deliver_domain_alloc<

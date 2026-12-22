@@ -156,6 +156,8 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn labels_storage_view(*self) -> MemoryView = self.labels.storage_view();
+
     pub spec fn labels_view(*self) -> MemoryView = self.labels.buffer();
 
     pub spec fn fixups_view(*self) -> MemoryView = self.fixups.buffer();
@@ -170,13 +172,23 @@ where
         }
     }
 
+    pub spec fn entries_view(*self) -> MemoryView {
+        union_view(
+            self.labels.sub_view(0usize, self.labels.length()),
+            self.fixups.sub_view(0usize, self.fixups.length()),
+            self.relocs.sub_view(0usize, self.relocs.length()),
+        )
+    }
+
+    pub spec fn label_view(*self, label: LabelId) -> MemoryView = self.labels.at_view(label.index());
+
     pub fn clear(*self)
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.labels_view(), self.fixups_view(), self.relocs_view(), .heap)
+                and kill(self.entries_view(), .heap)
                 and system(),
     {
         self.labels.clear();
@@ -237,7 +249,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.labels_view(), .heap)
+                and kill(self.label_view(label), .heap)
                 and system(),
     {
         let idx = label.index();

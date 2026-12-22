@@ -437,7 +437,7 @@ where
                 and write(.heap)
                 and kill(
                     self.buffer(),
-                    self.fixups_labels_view(),
+                    self.label_storage_view(),
                     self.fixups_fixups_view(),
                     self.fixups_relocs_view(),
                     .heap,
@@ -476,7 +476,7 @@ where
                 and write(.heap)
                 and kill(
                     self.buffer(),
-                    self.fixups_labels_view(),
+                    self.label_storage_view(),
                     self.fixups_fixups_view(),
                     self.fixups_relocs_view(),
                     .heap,
@@ -705,7 +705,7 @@ where
                 and write(.heap)
                 and kill(
                     self.buffer(),
-                    self.fixups_labels_view(),
+                    self.label_storage_view(),
                     self.fixups_fixups_view(),
                     self.fixups_relocs_view(),
                     .heap,
@@ -758,7 +758,7 @@ where
                 and write(.heap)
                 and kill(
                     self.buffer(),
-                    self.fixups_labels_view(),
+                    self.label_storage_view(),
                     self.fixups_fixups_view(),
                     self.fixups_relocs_view(),
                     .heap,
@@ -956,7 +956,7 @@ where
                 and write(.heap)
                 and kill(
                     self.buffer(),
-                    self.fixups_labels_view(),
+                    self.label_storage_view(),
                     self.fixups_fixups_view(),
                     self.fixups_relocs_view(),
                     .heap,
