@@ -14,7 +14,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(limbs, A.as(Allocator).alloc_state_view(alloc)) and kill(limbs.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        modify(limbs, A.as(Allocator).alloc_state_view(alloc))
+            and kill(limbs.buffer(), limbs.sub_view(0usize, limbs.length()))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     while limbs.len() > 0usize {
         let last = limbs.get(limbs.len().wrapping_sub(1usize)) match {
@@ -166,7 +171,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(limbs, A.as(Allocator).alloc_state_view(alloc)) and kill(limbs.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        modify(limbs, A.as(Allocator).alloc_state_view(alloc))
+            and kill(limbs.buffer(), limbs.sub_view(0usize, limbs.length()))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let n = limbs.len();
     var carry: u64 = addend.as(u64);
@@ -231,7 +241,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(limbs, A.as(Allocator).alloc_state_view(alloc)) and kill(limbs.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        modify(limbs, A.as(Allocator).alloc_state_view(alloc))
+            and kill(limbs.buffer(), limbs.sub_view(0usize, limbs.length()))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     var carry: u32 = bit;
     let n = limbs.len();
@@ -258,7 +273,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(limbs, A.as(Allocator).alloc_state_view(alloc)) and kill(limbs.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        modify(limbs, A.as(Allocator).alloc_state_view(alloc))
+            and kill(limbs.buffer(), limbs.sub_view(0usize, limbs.length()))
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let word_idx = bit_index.wrapping_shr(5u32);
     let bit_off: u32 = bit_index'bitvec[0..5].as(u32);
