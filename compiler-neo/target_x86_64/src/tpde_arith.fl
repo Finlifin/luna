@@ -726,6 +726,20 @@ where
                 self.release_use(l_guard);
                 an_res!;
             },
+            .bit_bextr => {
+                let bx_res: ![AllocErr, X86CodegenErr] void = if feats.bmi1 {
+                    widen_alloc_void(self.code.try_bextr_rrr64(dst_reg, l_reg, r_reg))
+                } else {
+                    map_tpde_enc(self.code.try_emit_baseline_bextr(dst_reg, l_reg, r_reg))
+                }
+                self.regs.unlock_reg(d_guard);
+                self.release_use(r_guard);
+                self.release_use(l_guard);
+                if not feats.bmi1 {
+                    self.regs.used.* = self.regs.used.* or Gpr64.r11.bit_mask();
+                }
+                bx_res!;
+            },
             .bit_pext or .bit_pdep => {
                 if not feats.bmi2 {
                     self.regs.unlock_reg(d_guard);

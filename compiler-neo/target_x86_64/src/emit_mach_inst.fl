@@ -854,14 +854,16 @@ where
             }
             true
         },
-        .andn_rrr64 or .pext_rrr64 or .pdep_rrr64 => {
+        .andn_rrr64 or .pext_rrr64 or .pdep_rrr64 or .bextr_rrr64 or .bit_bextr_fallback => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let s1 = resolve_operand_gpr(func, ops[1usize].*)!;
             let s2 = resolve_operand_gpr(func, ops[2usize].*)!;
             op match {
                 .andn_rrr64 => code.try_andn_rrr64(dst, s1, s2)!,
                 .pext_rrr64 => code.try_pext_rrr64(dst, s1, s2)!,
-                _ => code.try_pdep_rrr64(dst, s1, s2)!,
+                .pdep_rrr64 => code.try_pdep_rrr64(dst, s1, s2)!,
+                .bextr_rrr64 => code.try_bextr_rrr64(dst, s1, s2)!,
+                _ => map_enc(code.try_emit_baseline_bextr(dst, s1, s2))!,
             }
             true
         },

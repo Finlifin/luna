@@ -11,7 +11,7 @@ use errors.HydrateErr;
 use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
 use ids.{GlobalSecId, GlobalSymId, InputCguId}
 use ipra.{AppliedIpraPatch, CallGraphCsr, run_bottom_up_ipra}
-use luna_base.StringPool;
+use luna_base.{StringPool, SymId}
 use luna_pipeline.{
     CguProductHeader,
     FLPROD_FLAG_HAS_TLS_CFFI,
@@ -472,4 +472,185 @@ pub fn collect_link_graph(
         ipra_saved_bytes: ipra_saved_bytes,
         applied_ipra_patches: applied_ipra_patches,
     }
+}
+
+{-
+    Diagnostic helper matching `collect_link_graph` symbol resolution & GC reachability:
+    returns all live unresolved `SymId`s (including a missing `config.entry_symbol`,
+    excluding `is_extern_c` imports when `config.allow_dynamic_extern_c` is set) without
+    mutating `HydrateErr`'s 1-byte `Copy` contract.
+-}
+pub fn find_unresolved_symbols_in_headers(
+    headers: Slice<*CguProductHeader>,
+    strings: *StringPool,
+    config: LinkConfig,
+) -> !AllocErr Vec<SymId> {
+    var missing = Vec<SymId>.new();
+    let cgu_count = headers.len();
+    var cgu_sec_base = Vec<usize>.try_with_capacity(cgu_count)!;
+    var total_secs: usize = 0usize;
+    var total_syms_est: usize = 16usize;
+    for i in 0usize..cgu_count {
+        let h = headers[i].*;
+        cgu_sec_base.try_push(total_secs)!;
+        total_secs += h.section_tocs.len();
+        total_syms_est += h.exports.len() + h.imports.len();
+    }
+
+    var symtab = GlobalSymbolTable.try_with_capacity(total_syms_est)!;
+    var cgu_import_sym_ids = Vec<Vec<GlobalSymId>>.try_with_capacity(cgu_count)!;
+
+    for cgu_i in 0usize..cgu_count {
+        let h = headers[cgu_i].*;
+        let cgu_id = InputCguId.from_index(cgu_i).unwrap();
+        let wire = h.wire.*;
+        let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+
+        for ex_i in 0usize..h.exports.len() {
+            let ex = h.exports.get(ex_i).unwrap();
+            let text = strings.get(ex.name).unwrap_or("");
+            let reg_res =
+                symtab
+                    .try_register(
+                        SymbolDefRecord {
+                            name: ex.name,
+                            name_text_hash: hash_sym_name(text),
+                            rank: RANK_STRONG,
+                            cgu: cgu_id,
+                            local_idx: ex_i.as(u32),
+                            section_idx: ex.section_idx,
+                            offset: ex.offset,
+                            size: ex.size.as(u64),
+                            is_flurry_cgu: is_flurry,
+                            is_extern_c_import: false,
+                            interface_hash: wire.interface_hash,
+                        },
+                    );
+            reg_res match {
+                _! => {},
+                error AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                error AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                error _ => continue,
+            }
+        }
+
+        var imp_ids = Vec<GlobalSymId>.try_with_capacity(h.imports.len())!;
+        for im_i in 0usize..h.imports.len() {
+            let im = h.imports.get(im_i).unwrap();
+            let text = strings.get(im.symbol).unwrap_or("");
+            let rank = if im.is_weak_extern { RANK_WEAK } else { RANK_UNDEF }
+            let reg_res =
+                symtab
+                    .try_register(
+                        SymbolDefRecord {
+                            name: im.symbol,
+                            name_text_hash: hash_sym_name(text),
+                            rank: rank,
+                            cgu: cgu_id,
+                            local_idx: im_i.as(u32),
+                            section_idx: 0u16,
+                            offset: 0u32,
+                            size: 0u64,
+                            is_flurry_cgu: is_flurry,
+                            is_extern_c_import: im.is_extern_c,
+                            interface_hash: null,
+                        },
+                    );
+            let gid = reg_res match {
+                id! => id,
+                error AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                error AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                error _ => continue,
+            }
+            imp_ids.try_push(gid)!;
+        }
+        cgu_import_sym_ids.try_push(imp_ids)!;
+    }
+
+    let entry_sym = strings.lookup(config.entry_symbol);
+    let entry_gid = if entry_sym is es? do {
+        symtab.lookup(es, hash_sym_name(config.entry_symbol))
+    } else {
+        null
+    }
+    if not config.entry_symbol.is_empty() {
+        let entry_ok = if entry_gid is eg? do {
+            symtab.slot_ref(eg).unwrap().winner_rank() >= RANK_WEAK
+        } else {
+            false
+        }
+        if not entry_ok {
+            if entry_sym is es? do {
+                missing.try_push(es)!;
+            }
+            return missing;
+        }
+    }
+
+    let run_gc = config.enable_gc and not config.fast_debug_link;
+    var sec_alive = Vec<bool>.try_with_capacity(total_secs)!;
+    var gc_computed = false;
+    if run_gc {
+        if entry_gid is eg? do {
+            let (gc_nodes, gc_edges) =
+                build_gc_graph(
+                    headers,
+                    cgu_sec_base.as_slice(),
+                    total_secs,
+                    symtab.ref,
+                    cgu_import_sym_ids.ref,
+                )!;
+            var gc_roots = Vec<GlobalSecId>.new();
+            let slot = symtab.slot_ref(eg).unwrap();
+            if slot.winner_cgu() is wc? do {
+                let root_sec = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+                if root_sec < total_secs {
+                    gc_roots.try_push(GlobalSecId.from_index(root_sec).unwrap())!;
+                }
+            }
+            if not gc_roots.is_empty() {
+                sec_alive = run_gc_sections(gc_nodes.as_slice(), gc_edges.as_slice(), gc_roots.as_slice())!;
+                gc_computed = true;
+            }
+        }
+    }
+    if not gc_computed {
+        for _ in 0usize..total_secs {
+            sec_alive.try_push(true)!;
+        }
+    }
+
+    var live_sym_flags = Vec<bool>.try_with_capacity(symtab.len())!;
+    for _ in 0usize..symtab.len() {
+        live_sym_flags.try_push(false)!;
+    }
+    if entry_gid is eg? do {
+        live_sym_flags.set(eg.index(), true);
+    }
+    for cgu_i in 0usize..cgu_count {
+        let sec_base = cgu_sec_base.get(cgu_i).unwrap();
+        let h = headers[cgu_i].*;
+        var cgu_alive = false;
+        for s in 0usize..h.section_tocs.len() {
+            if sec_alive.get(sec_base + s).unwrap() {
+                cgu_alive = true;
+            }
+        }
+        continue while not cgu_alive;
+        let imp_ids = cgu_import_sym_ids.get_ref(cgu_i).unwrap();
+        for im_i in 0usize..imp_ids.len() {
+            live_sym_flags.set(imp_ids.get(im_i).unwrap().index(), true);
+        }
+    }
+
+    for i in 0usize..symtab.len() {
+        continue while not live_sym_flags.get(i).unwrap();
+        let gid = GlobalSymId.from_index(i).unwrap();
+        let slot = symtab.slot_ref(gid).unwrap();
+        if slot.winner_rank() <= RANK_UNDEF {
+            continue while config.allow_dynamic_extern_c and slot.is_extern_c_import.*;
+            missing.try_push(slot.name.*)!;
+        }
+    }
+    missing
 }

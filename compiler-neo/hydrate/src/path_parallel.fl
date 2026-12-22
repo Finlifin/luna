@@ -14,15 +14,15 @@ use elf64_emit.{
     write_elf64_skeleton,
 }
 use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
-use link_plan_collect.collect_link_graph;
+use link_plan_collect.{collect_link_graph, find_unresolved_symbols_in_headers}
 use link_plan_layout.layout_collected_link_graph;
-use luna_base.{Digest256, StringPool}
+use luna_base.{Digest256, StringPool, SymId}
 use luna_pipeline.{CguAtomKey, CguProduct, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI}
 use product_format.decode_flprod_full;
 use std.mem.AllocErr;
 use std.prelude.*;
 
-pub use link_plan_collect.LinkConfig;
+pub use link_plan_collect.{LinkConfig, find_unresolved_symbols_in_headers}
 pub use link_plan_layout.{GlobalLinkPlan, PlacedSection}
 pub use link_plan_reloc.{
     emit_cgu_sections_and_relocs,
@@ -66,6 +66,25 @@ pub fn compute_global_link_plan(
 ) -> ![AllocErr, HydrateErr] GlobalLinkPlan {
     let collected = collect_link_graph(headers, strings, config)!;
     layout_collected_link_graph(headers, strings, config, collected)!
+}
+
+pub fn find_unresolved_symbols_in_products(
+    products: Slice<*CguProduct>,
+    strings: *StringPool,
+    config: LinkConfig,
+) -> !AllocErr Vec<SymId> {
+    let n = products.len();
+    var keys = Vec<CguAtomKey>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        keys.try_push(products[i].*.header.key.*)!;
+    }
+    let order = sort_indices_by_cgu_key(keys.as_slice())!;
+    var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let idx = order.get(i).unwrap();
+        hdr_ptrs.try_push(products[idx].*.header)!;
+    }
+    find_unresolved_symbols_in_headers(hdr_ptrs.as_slice(), strings, config)
 }
 
 pub struct LinkedElfOutput {

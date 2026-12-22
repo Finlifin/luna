@@ -12769,3 +12769,195 @@ test scalar_float_f32_f64_ops_cmp_conv_round_tpde_and_max_opt {
         }
     }
 }
+
+test bmi1_and_baseline_bextr_lowering_and_encoding {
+    -- 1. Verify exact BMI1 5-byte VEX encoding for `bextr rax, rbx, rcx` (`VEX.LZ.0F38.W1 F7 /r`)
+    var cb = CodeBuffer.with_capacity(16usize);
+    cb.bextr_rrr64(Gpr64.rax, Gpr64.rbx, Gpr64.rcx);
+    std.panic.assert_eq(cb.as_bytes().len(), 5usize);
+    std.panic.assert_eq(cb.as_bytes()[0usize].*, 0xC4u8);
+    std.panic.assert_eq(cb.as_bytes()[1usize].*, 0xE2u8);
+    std.panic.assert_eq(cb.as_bytes()[2usize].*, 0xF0u8);
+    std.panic.assert_eq(cb.as_bytes()[3usize].*, 0xF7u8);
+    std.panic.assert_eq(cb.as_bytes()[4usize].*, 0xC3u8);
+
+    -- 2. Build a FlowGraph containing `FlowIntBinOp.bit_bextr(x, (start=1 | len=32<<8))`
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let key = make_test_cgu_key();
+    var g = FlowGraph.new(key.physical, SymId.empty);
+    let arg_x = g.alloc_region_arg_val().unwrap();
+    let root_rid =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p5,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([arg_x.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root_rid;
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let n_ctrl =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_rid,
+                    result_ty: ty_u64,
+                    data: 0x2001u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_ctrl = FlowValId.out_at(n_ctrl.raw_u32()).unwrap();
+    let n_bx =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [arg_x, v_ctrl].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.bit_bextr.code(), 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_bx = FlowValId.out_at(n_bx.raw_u32()).unwrap();
+    var rrow = g.region_row(root_rid).unwrap();
+    rrow.nodes = g.push_extra_words([n_ctrl.raw_u32(), n_bx.raw_u32()].as_slice());
+    rrow.results = g.push_extra_words([v_bx.raw_u32()].as_slice());
+    g.try_update_region_row(root_rid, rrow)! {
+        _ => std.panic.panic("update bit_bextr root failed"),
+    }
+
+    let target = RegTargetConfig.x86_64_sysv();
+
+    -- 3. `x86_64_v3()` (BMI1 enabled): Track 2 MUST emit `X86MachOp.bextr_rrr64`, zero fallback; TPDE succeeds!
+    var mfunc_v3 = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig { call_conv: CallingConv.sysv64, features: IsaFeatureMask.x86_64_v3() },
+    )! {
+        _ => std.panic.panic("ISel v3 bit_bextr failed"),
+    }
+    var seen_hw = false;
+    var seen_fb = false;
+    for ii in 0usize..mfunc_v3.inst_count() {
+        let row = mfunc_v3.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.bextr_rrr64.code() {
+            seen_hw = true;
+        }
+        if row.opcode == X86MachOp.bit_bextr_fallback.code() {
+            seen_fb = true;
+        }
+    }
+    std.panic.assert(seen_hw);
+    std.panic.assert(not seen_fb);
+    let _ = allocate_chordal(mfunc_v3.ref, target)! {
+        _ => std.panic.panic("RA v3 bit_bextr failed"),
+    }
+    let _ = materialize_spills_and_remats(mfunc_v3.ref, target)! {
+        _ => std.panic.panic("spill v3 bit_bextr failed"),
+    }
+    verify_allocation(mfunc_v3.ref, target)! {
+        _ => std.panic.panic("verify v3 bit_bextr failed"),
+    }
+    let out_v3 = emit_mach_func_x86(
+        mfunc_v3.ref,
+        EmitMachConfig {
+            key: key,
+            hydrate_group: HydrateGroupId.primary,
+            target: target,
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    )! {
+        _ => std.panic.panic("emit v3 bit_bextr failed"),
+    }
+    std.panic.assert(out_v3.code_bytes >= 8usize);
+    let tpde_v3 = compile_flow_tpde(
+        g.ref,
+        TpdeConfig {
+            key: key,
+            hydrate_group: HydrateGroupId.primary,
+            call_conv: CallingConv.sysv64,
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    )! {
+        _ => std.panic.panic("TPDE v3 bit_bextr failed"),
+    }
+    std.panic.assert(tpde_v3.code_bytes >= 8usize);
+
+    -- 4. `baseline_x86_64()` (zero BMI1): Track 2 MUST emit `bit_bextr_fallback` with ZERO `bextr_rrr64`; TPDE succeeds!
+    var mfunc_base = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig { call_conv: CallingConv.sysv64, features: IsaFeatureMask.baseline_x86_64() },
+    )! {
+        _ => std.panic.panic("ISel baseline bit_bextr failed"),
+    }
+    var base_hw = false;
+    var base_fb = false;
+    for ii in 0usize..mfunc_base.inst_count() {
+        let row = mfunc_base.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.bextr_rrr64.code() {
+            base_hw = true;
+        }
+        if row.opcode == X86MachOp.bit_bextr_fallback.code() {
+            base_fb = true;
+        }
+    }
+    std.panic.assert(not base_hw);
+    std.panic.assert(base_fb);
+    let _ = allocate_chordal(mfunc_base.ref, target)! {
+        _ => std.panic.panic("RA baseline bit_bextr failed"),
+    }
+    let _ = materialize_spills_and_remats(mfunc_base.ref, target)! {
+        _ => std.panic.panic("spill baseline bit_bextr failed"),
+    }
+    verify_allocation(mfunc_base.ref, target)! {
+        _ => std.panic.panic("verify baseline bit_bextr failed"),
+    }
+    let out_base = emit_mach_func_x86(
+        mfunc_base.ref,
+        EmitMachConfig {
+            key: key,
+            hydrate_group: HydrateGroupId.primary,
+            target: target,
+            features: IsaFeatureMask.baseline_x86_64(),
+        },
+    )! {
+        _ => std.panic.panic("emit baseline bit_bextr failed"),
+    }
+    std.panic.assert(out_base.code_bytes >= 32usize);
+    let tpde_base = compile_flow_tpde(
+        g.ref,
+        TpdeConfig {
+            key: key,
+            hydrate_group: HydrateGroupId.primary,
+            call_conv: CallingConv.sysv64,
+            features: IsaFeatureMask.baseline_x86_64(),
+        },
+    )! {
+        _ => std.panic.panic("TPDE baseline bit_bextr failed"),
+    }
+    std.panic.assert(tpde_base.code_bytes >= 32usize);
+}

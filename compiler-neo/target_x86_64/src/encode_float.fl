@@ -25,7 +25,7 @@ where
     -- =========================================================================
     -- Primitive Baseline SSE2 Scalar Float Instruction Encoders
     -- =========================================================================
-    fn try_sse_xx(*self, prefix: u8, opcode: u8, dst: XmmReg, src: XmmReg) -> !AllocErr void {
+    fn try_sse_scalar_xx(*self, prefix: u8, opcode: u8, dst: XmmReg, src: XmmReg) -> !AllocErr void {
         if prefix != 0u8 {
             self.try_emit_u8(prefix)!;
         }
@@ -76,7 +76,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF3u8, 0x58u8, dst, src)
+        self.try_sse_scalar_xx(0xF3u8, 0x58u8, dst, src)
     }
 
     pub fn try_addsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -88,7 +88,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF2u8, 0x58u8, dst, src)
+        self.try_sse_scalar_xx(0xF2u8, 0x58u8, dst, src)
     }
 
     pub fn try_subss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -100,7 +100,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF3u8, 0x5Cu8, dst, src)
+        self.try_sse_scalar_xx(0xF3u8, 0x5Cu8, dst, src)
     }
 
     pub fn try_subsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -112,7 +112,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF2u8, 0x5Cu8, dst, src)
+        self.try_sse_scalar_xx(0xF2u8, 0x5Cu8, dst, src)
     }
 
     pub fn try_mulss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -124,7 +124,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF3u8, 0x59u8, dst, src)
+        self.try_sse_scalar_xx(0xF3u8, 0x59u8, dst, src)
     }
 
     pub fn try_mulsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -136,7 +136,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF2u8, 0x59u8, dst, src)
+        self.try_sse_scalar_xx(0xF2u8, 0x59u8, dst, src)
     }
 
     pub fn try_divss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -148,7 +148,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF3u8, 0x5Eu8, dst, src)
+        self.try_sse_scalar_xx(0xF3u8, 0x5Eu8, dst, src)
     }
 
     pub fn try_divsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -160,7 +160,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF2u8, 0x5Eu8, dst, src)
+        self.try_sse_scalar_xx(0xF2u8, 0x5Eu8, dst, src)
     }
 
     pub fn try_minss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -172,7 +172,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF3u8, 0x5Du8, dst, src)
+        self.try_sse_scalar_xx(0xF3u8, 0x5Du8, dst, src)
     }
 
     pub fn try_minsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -184,7 +184,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF2u8, 0x5Du8, dst, src)
+        self.try_sse_scalar_xx(0xF2u8, 0x5Du8, dst, src)
     }
 
     pub fn try_maxss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -196,7 +196,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF3u8, 0x5Fu8, dst, src)
+        self.try_sse_scalar_xx(0xF3u8, 0x5Fu8, dst, src)
     }
 
     pub fn try_maxsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -208,7 +208,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF2u8, 0x5Fu8, dst, src)
+        self.try_sse_scalar_xx(0xF2u8, 0x5Fu8, dst, src)
     }
 
     pub fn try_sqrtss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -220,7 +220,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF3u8, 0x51u8, dst, src)
+        self.try_sse_scalar_xx(0xF3u8, 0x51u8, dst, src)
     }
 
     pub fn try_sqrtsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -232,7 +232,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF2u8, 0x51u8, dst, src)
+        self.try_sse_scalar_xx(0xF2u8, 0x51u8, dst, src)
     }
 
     pub fn try_ucomiss(*self, lhs: XmmReg, rhs: XmmReg) -> !AllocErr void
@@ -244,7 +244,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0x00u8, 0x2Eu8, lhs, rhs)
+        self.try_sse_scalar_xx(0x00u8, 0x2Eu8, lhs, rhs)
     }
 
     pub fn try_ucomisd(*self, lhs: XmmReg, rhs: XmmReg) -> !AllocErr void
@@ -256,7 +256,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0x66u8, 0x2Eu8, lhs, rhs)
+        self.try_sse_scalar_xx(0x66u8, 0x2Eu8, lhs, rhs)
     }
 
     pub fn try_cvtss2sd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -268,7 +268,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF3u8, 0x5Au8, dst, src)
+        self.try_sse_scalar_xx(0xF3u8, 0x5Au8, dst, src)
     }
 
     pub fn try_cvtsd2ss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -280,7 +280,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_xx(0xF2u8, 0x5Au8, dst, src)
+        self.try_sse_scalar_xx(0xF2u8, 0x5Au8, dst, src)
     }
 
     pub fn try_cvtsi2ss_xr64(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void
@@ -461,6 +461,69 @@ where
         self.try_add_ri32(dst, 1i32)!;
         self.try_jmp_label(loop_lbl)!;
         self.bind_label(done_lbl)!;
+    }
+
+    pub fn try_emit_baseline_bextr(
+        *self,
+        dst: Gpr64,
+        src: Gpr64,
+        ctrl: Gpr64,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        -- Baseline x86-64 `BEXTR dst, src, ctrl` (zero BMI1, alias-safe even when `dst`/`src`/`ctrl` == `rcx`):
+        -- `start = ctrl[7:0]`, `len = ctrl[15:8]`; returns `0` if `start >= 64` or `len == 0`,
+        -- else `(src >> start) & ((1 << len) - 1)` (or `src >> start` when `len >= 64`).
+        let rz_src = MemAddr.disp(Gpr64.rsp, -8i32);
+        let rz_ctrl = MemAddr.disp(Gpr64.rsp, -16i32);
+        let rz_rcx = MemAddr.disp(Gpr64.rsp, -24i32);
+        let zero_lbl = self.try_alloc_label()!;
+        let done_lbl = self.try_alloc_label()!;
+
+        self.try_mov_mr64(rz_src, src)!;
+        self.try_mov_mr64(rz_ctrl, ctrl)!;
+        if dst != Gpr64.rcx {
+            self.try_mov_mr64(rz_rcx, Gpr64.rcx)!;
+        }
+        self.try_mov_rm64(Gpr64.rcx, rz_ctrl)!;
+        self.try_and_ri32(Gpr64.rcx, 0xFFi32)!;
+        self.try_cmp_ri32(Gpr64.rcx, 64i32)!;
+        self.try_jcc_label(CondCode.ae, zero_lbl)!;
+        self.try_mov_rm64(Gpr64.r11, rz_src)!;
+        self.try_shr_cl(Gpr64.r11)!;
+        self.try_mov_mr64(rz_src, Gpr64.r11)!;
+        self.try_mov_rm64(Gpr64.rcx, rz_ctrl)!;
+        self.try_shr_ri8(Gpr64.rcx, 8u8)!;
+        self.try_and_ri32(Gpr64.rcx, 0xFFi32)!;
+        self.try_test_rr64(Gpr64.rcx, Gpr64.rcx)!;
+        self.try_jcc_label(CondCode.e, zero_lbl)!;
+        self.try_cmp_ri32(Gpr64.rcx, 64i32)!;
+        self.try_jcc_label(CondCode.ae, done_lbl)!;
+        self.try_mov_ri32(Gpr64.r11, 1u32)!;
+        self.try_shl_cl(Gpr64.r11)!;
+        self.try_sub_ri32(Gpr64.r11, 1i32)!;
+        self.try_mov_rm64(Gpr64.rcx, rz_src)!;
+        self.try_and_rr64(Gpr64.r11, Gpr64.rcx)!;
+        self.try_jmp_label(done_lbl)!;
+        self.bind_label(zero_lbl)!;
+        self.try_xor_rr32(Gpr64.r11, Gpr64.r11)!;
+        self.bind_label(done_lbl)!;
+        if dst != Gpr64.rcx {
+            self.try_mov_rm64(Gpr64.rcx, rz_rcx)!;
+        }
+        self.try_mov_rr64(dst, Gpr64.r11)!;
     }
 
     -- =========================================================================

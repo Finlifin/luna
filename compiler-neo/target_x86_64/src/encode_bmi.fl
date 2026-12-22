@@ -341,6 +341,31 @@ where
         deliver_alloc<alloc>(self.try_andn_rrr64(dst, src1, src2))
     }
 
+    {- BMI1 `BEXTR dst, src, ctrl`: extract `ctrl[15:8]` bits from `src` starting at `ctrl[7:0]` (VEX.LZ.0F38.W1 F7 /r). -}
+    pub fn try_bextr_rrr64(*self, dst: Gpr64, src: Gpr64, ctrl: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_bmi2_rrr64(VexPp.none, 0xF7u8, dst, ctrl, src)
+    }
+
+    pub fn bextr_rrr64(*self, dst: Gpr64, src: Gpr64, ctrl: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_bextr_rrr64(dst, src, ctrl))
+    }
+
     pub fn try_pext_rrr64(*self, dst: Gpr64, src: Gpr64, mask: Gpr64) -> !AllocErr void
     where
         outcomes

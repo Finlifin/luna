@@ -825,7 +825,7 @@ where
         let row? = func.inst_row(iid) else { continue; }
         let mop? = X86MachOp.from_code(row.opcode) else { continue; }
         mop match {
-            .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback => {
+            .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback or .bit_bextr_fallback => {
                 ipra_mach.gpr_clobber_mask =
                     (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r11.bit_mask()).as(u16);
             },

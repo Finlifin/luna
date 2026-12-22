@@ -221,6 +221,8 @@ pub use path_parallel.{
     compute_global_link_plan,
     emit_cgu_sections_and_relocs,
     fill_x86_64_canonical_nops,
+    find_unresolved_symbols_in_headers,
+    find_unresolved_symbols_in_products,
     link_path_parallel,
     link_path_parallel_products,
     relocate_section_slice_in_place,

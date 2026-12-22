@@ -166,8 +166,8 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     -- Reserve contiguous space. Oversize payloads own a whole page of
     -- their exact length and the next append starts a fresh page.
-    fn append_words(*self, tail: *usize, words: Slice<u32>) -> !AllocErr u32 {
-        var start = tail.*;
+    fn append_words(*self, tail: usize, words: Slice<u32>) -> !AllocErr Tuple<u32, usize> {
+        var start = tail;
         let rem = builtin.math.bit_and(start, WORD_MASK);
         let room = WORDS - rem;
         if room < words.len() and room != WORDS {
@@ -192,8 +192,8 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let end = start + words.len();
         let end_rem = builtin.math.bit_and(end, WORD_MASK);
         let padding = if width > WORDS and end_rem != 0usize { WORDS - end_rem } else { 0usize }
-        tail.* = end.checked_add(padding).unwrap_or(u32.MAX.as(usize));
-        start.as(u32)
+        let next_tail = end.checked_add(padding).unwrap_or(u32.MAX.as(usize));
+        (start.as(u32), next_tail)
     }
 
     fn append(
@@ -217,7 +217,13 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
         let page = slot.get_ref(0usize).unwrap();
         let i = builtin.math.bit_and(index, ROW_MASK);
-        let d = if words.is_empty() { data } else { self.append_words(guard.as_ptr(), words)! }
+        let d = if words.is_empty() {
+            data
+        } else {
+            let (word_start, next_tail) = self.append_words(guard.as_ptr().*, words)!;
+            guard.as_ptr().* = next_tail;
+            word_start
+        }
         page
             .entries[i]
             .* = RowEntry { hash: hash, data: d, len: words.len().as(u32), chain: prev, tag: tag }

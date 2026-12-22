@@ -254,6 +254,8 @@ pub enum X86MachOp {
     float_unary = 224,
     float_cmp = 225,
     float_conv = 226,
+    bextr_rrr64 = 227,
+    bit_bextr_fallback = 228,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -492,6 +494,8 @@ impl X86MachOp {
             .float_unary => "x86.float_unary",
             .float_cmp => "x86.float_cmp",
             .float_conv => "x86.float_conv",
+            .bextr_rrr64 => "x86.bextr_rrr64",
+            .bit_bextr_fallback => "x86.bit_bextr_fallback",
         }
     }
 }

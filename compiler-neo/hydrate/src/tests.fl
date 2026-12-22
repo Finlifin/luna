@@ -114,7 +114,12 @@ use path_hotpatch.{
     patch_elf_file_in_place,
     serialize_hotpatch_state,
 }
-use path_parallel.{LinkConfig, link_path_parallel, link_path_parallel_products}
+use path_parallel.{
+    LinkConfig,
+    find_unresolved_symbols_in_products,
+    link_path_parallel,
+    link_path_parallel_products,
+}
 use path_streaming.{
     StreamBudget,
     StreamingLinkConfig,
@@ -3562,4 +3567,7 @@ test on_demand_dynamic_elf64_extern_c_libc_live_execution_and_4way_identity {
     let bad_ptrs = [bad_prod.ref];
     let bad_res = link_path_parallel_products(bad_ptrs.as_slice(), strings.ref, cfg);
     std.panic.assert(bad_res matches error HydrateErr.UnresolvedSymbol);
+    let missing_syms = find_unresolved_symbols_in_products(bad_ptrs.as_slice(), strings.ref, cfg).unwrap();
+    std.panic.assert_eq(missing_syms.len(), 1usize);
+    std.panic.assert_eq(missing_syms.get(0usize).unwrap(), abs_sym);
 }

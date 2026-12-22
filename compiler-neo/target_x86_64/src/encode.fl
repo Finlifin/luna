@@ -45,6 +45,7 @@ where
     impl use encode_branch.branch;
     impl use encode_bmi.bmi;
     impl use encode_avx2.avx2;
+    impl use encode_float.float;
 }
 
 impl CodeBuffer<.A = A, .allocator = alloc>
