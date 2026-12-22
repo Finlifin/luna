@@ -294,6 +294,9 @@ fn builtin_value(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNod
         return binder.intrinsic(name);
     }
     return error ElabErr.InvalidType while sigs.function_core(fc, sig).is_none();
+    if luna_body_ir.IntrinsicOperation.from_names("builtin", symbol).is_some() {
+        return error ElabErr.InvalidDeclaration while not fc.decls.set_builtin_callable(decl, name);
+    }
     if builtin_kind(symbol) is k? do {
         return error ElabErr.InvalidDeclaration while ingest.builtin_binding(fc, input, symbol) != decl;
         var members = Vec<TermId>.new();

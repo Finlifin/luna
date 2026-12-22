@@ -304,6 +304,24 @@ impl:calls Lower {
         return error IirVerifyErr.MalformedTypeRef while skipped != omit.len();
     }
 
+    -- Specialization can turn a comptime callee into a frozen callable
+    -- constant. Its term identifies a declaration, never a code address.
+    fn bound_operation(*self, value: IirInstId) -> !IirVerifyErr ?Tuple<DeclId, luna_body_ir.IntrinsicOperation> {
+        let unit = self.out.*;
+        let view = views.IirInstView<.unit = unit> { id: value }
+        let .lit_term(t) = view else { return null; }
+        let pool = self.fc.*.pool;
+        return null while pool.tag_of(t) != RawTermTag.val_fn_nullary;
+        let decl = DeclId.new(pool.data_of(t)).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        let meta = self.fc.*.metadata(decl)! {
+            _ => return error IirVerifyErr.InvalidControlTarget,
+        }
+        let symbol? = meta.builtin_callable else { return null; }
+        let name = self.fc.*.strings.get(symbol).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        let op = luna_body_ir.IntrinsicOperation.from_names("builtin", name).ok_or(IirVerifyErr.UnverifiedSafety)!;
+        (decl, op)
+    }
+
     fn invoke(
         *self,
         f: Frame,
@@ -320,8 +338,24 @@ impl:calls Lower {
         reference match {
             .constant(.function(d)) or .call(.function { decl: d, arguments: _ }) => p.word(d.raw_u32()),
             _ => {
+                let value = self.visit(callee)!;
+                if self.bound_operation(value)! is (decl, operation)? do {
+                    let step = named.select(2usize, 1usize);
+                    return error IirVerifyErr.MalformedTypeRef while args.len_usize() != step * operation.arity()
+                        or env.len != 0u32 or bindings.len != 0u32;
+                    p.word(decl.raw_u32());
+                    p.word(0u32);
+                    p.word(operation.code());
+                    p.word(f.elided.select(1u32, 0u32));
+                    for i in 0usize..operation.arity() {
+                        let at = args.start_usize() + i * step;
+                        return error IirVerifyErr.MalformedTypeRef while named and self.read(at)! / 256u32 != i.as(u32);
+                        p.push(self.visit(self.edge(at + step - 1usize)!)!);
+                    }
+                    return self.emit(f, RawIirOp.intrinsic_op, p.ref);
+                }
                 op = RawIirOp.call_indirect;
-                p.push(self.visit(callee)!);
+                p.push(value);
             },
         }
 

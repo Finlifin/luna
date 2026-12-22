@@ -32,6 +32,7 @@ pub struct DeclMeta {
     pub abi: ?SymId = null,
     pub c_variadic: bool = false,
     pub intrinsic_enum: bool = false,
+    pub builtin_callable: ?SymId = null,
     pub encoding: ?luna_pool.EnumRepr = null,
     pub comptime_phase: bool = false,
     pub is_spec: bool = false,
@@ -299,6 +300,17 @@ impl DenseDeclTable {
         let cols = guard.as_ptr();
         let i? = cols.local_index(id) else { return false; }
         cols.meta[i].c_variadic.* = true;
+        true
+    }
+
+    pub fn set_builtin_callable(*self, id: DeclId, symbol: SymId) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        if cols.meta[i].builtin_callable.* is old? do {
+            return old == symbol;
+        }
+        cols.meta[i].builtin_callable.* = symbol;
         true
     }
 

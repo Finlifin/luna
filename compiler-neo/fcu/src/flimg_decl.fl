@@ -182,8 +182,8 @@ fn declarations(
         out.word(plan.symbol(row.name.raw_u32())!);
         out.word(row.module);
 
-        -- Retain the low flags and the v4 stride. The high bits carry
-        -- the optional ABI symbol as one plus its image-local index.
+        -- Tag seven uses the symbol payload for a trusted callable binding.
+        -- All other tags retain the ABI symbol and the same record stride.
         var flags =
             row.exported.select(1u32, 0u32)
                 + row.transparent.select(2u32, 0u32)
@@ -200,7 +200,13 @@ fn declarations(
             flags += (op.as(u32) + 1u32) * 8u32;
         }
 
-        if row.abi is sym? do {
+        var payload = row.abi;
+        if row.builtin_callable is binding? do {
+            return error FlimgErr.InvalidRecord while flags >= 8u32 or payload.is_some() or row.c_variadic;
+            flags += 7u32 * 8u32;
+            payload = binding;
+        }
+        if payload is sym? do {
             let ix = plan.symbol(sym.raw_u32())!;
             return error FlimgErr.ImageTooLarge while ix >= u32.MAX / 64u32;
             flags += (ix + 1u32) * 64u32;
@@ -754,7 +760,7 @@ impl:decl_access MappedFlimg {
         let flags = col(v, 2usize);
         var abi: ?SymId = null;
         let op = flags'bitvec[3..6].as(u8);
-        return error FlimgErr.InvalidRecord while op > 6u8;
+        return error FlimgErr.InvalidRecord while op == 7u8 and flags < 64u32;
 
         if flags >= 64u32 {
             abi = pool.mapped_symbol(self.lane.*, flags / 64u32 - 1u32).ok_or(FlimgErr.InvalidHandle)!;
@@ -798,7 +804,8 @@ impl:decl_access MappedFlimg {
             transparent: flags % 4u32 >= 2u32,
             public_member: public_member,
             is_spec: is_spec,
-            abi: abi,
+            abi: if op == 7u8 { null } else { abi },
+            builtin_callable: if op == 7u8 { abi } else { null },
             c_variadic: attrs % INTRINSIC_ENUM >= C_VARIADIC,
             intrinsic_enum: attrs % MODULE >= INTRINSIC_ENUM,
             is_module: attrs % STATIC_STORAGE >= MODULE,
@@ -972,12 +979,19 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
                 upstream.ref.decls.set_static_storage(mut_static, .mutable = true, .uninitialized = true),
             );
         std.panic.assert(upstream.ref.decls.set_call_attributes(mut_static, c, false));
+        let binding = upstream.ref.decls.add();
+        let symbol = upstream.ref.strings.intern("try_integer_convert").unwrap();
+        std.panic.assert(upstream.ref.decls.set_builtin_callable(binding, symbol));
+        std.panic.assert(not upstream.ref.decls.set_builtin_callable(binding, c));
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
     var fc = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let _ = fc.ref.strings.intern("different symbol sequence").unwrap();
     fc.mount_upstream_flimg(path.as_str(), key).unwrap();
     let row = fc.metadata(DeclId.new(0u32).unwrap()).unwrap();
+    let binding = fc.metadata(DeclId.new(9u32).unwrap()).unwrap();
+    std.panic.assert_eq(fc.ref.strings.get(binding.builtin_callable.unwrap()), "try_integer_convert");
+    std.panic.assert(binding.abi.is_none() and binding.operation_abi.is_none());
     std.panic.assert_eq(row.operation_abi, 1u8);
     std.panic.assert(fc.contract_words(DeclId.new(0u32).unwrap()).unwrap().is_none());
     std.panic.assert_eq(fc.contract_words(DeclId.new(1u32).unwrap()).unwrap().unwrap().get(1usize), 4u32);
