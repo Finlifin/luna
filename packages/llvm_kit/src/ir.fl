@@ -806,7 +806,9 @@ impl Builder {
         require_integer(api, unsafe { api.LLVMTypeOf.get()(value.raw) })!;
         require_integer(api, target.raw)!;
         let flag = if signed { 1i32 } else { 0i32 }
-        let raw = unsafe { api.LLVMBuildIntCast2.get()(self.raw.*, value.raw, target.raw, flag, "\0".ptr()) }
+        let raw = unsafe {
+            api.LLVMBuildIntCast2.get()(self.raw.*, value.raw, target.raw, flag, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
+        }
         Value { module: value.module, function: value.function, raw: raw }
     }
 
@@ -815,7 +817,16 @@ impl Builder {
         let api = lhs.module.context.*.api.*;
         let lane = arithmetic.Shape.read(api, unsafe { api.LLVMTypeOf.get()(lhs.raw) }).kind;
         return error LlvmErr.Width while lane != 8i32 and lane != 12i32;
-        let raw = unsafe { lhs.module.context.*.api.*.LLVMBuildICmp.get()(self.raw.*, pred.code(), lhs.raw, rhs.raw, "\0".ptr()) }
+        let raw = unsafe {
+            lhs
+                .module
+                .context
+                .*
+                .api
+                .*
+                .LLVMBuildICmp
+                .get()(self.raw.*, pred.code(), lhs.raw, rhs.raw, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
+        }
         Value { module: lhs.module, function: lhs.function, raw: raw }
     }
 
@@ -849,7 +860,9 @@ impl Builder {
         }
         var raw = unsafe { api.LLVMGetUndef.get()(ty.raw) }
         for i in 0usize..fields.len() {
-            raw = unsafe { api.LLVMBuildInsertValue.get()(self.raw.*, raw, fields[i].raw.*, i.as(u32), "\0".ptr()) }
+            raw = unsafe {
+                api.LLVMBuildInsertValue.get()(self.raw.*, raw, fields[i].raw.*, i.as(u32), c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
+            }
         }
         Value { module: owner.module, function: owner.raw, raw: raw }
     }
@@ -867,7 +880,7 @@ impl Builder {
             return error LlvmErr.Parameter;
         }
         return error LlvmErr.Parameter while index.as(u64) >= count;
-        let raw = unsafe { api.LLVMBuildExtractValue.get()(self.raw.*, value.raw, index, "\0".ptr()) }
+        let raw = unsafe { api.LLVMBuildExtractValue.get()(self.raw.*, value.raw, index, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr())) }
         Value { module: value.module, function: value.function, raw: raw }
     }
 
@@ -897,10 +910,15 @@ impl Builder {
         let blocks: Array<Handle, 2> = [left.raw, right.raw];
         let head = self.block.*.head(true);
         let raw = unsafe {
-            let phi = api.LLVMBuildPhi.get()(head.raw, api.LLVMTypeOf.get()(a.raw), "\0".ptr());
+            let phi = api.LLVMBuildPhi.get()(head.raw, api.LLVMTypeOf.get()(a.raw), c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()));
             api
                 .LLVMAddIncoming
-                .get()(phi, c.ConstPtr<Handle>.from_flurry_ptr(values.as_mut_ptr()), c.ConstPtr<Handle>.from_flurry_ptr(blocks.as_mut_ptr()), 2u32);
+                .get()(
+                    phi,
+                    c.ConstPtr<Handle>.from_raw_unchecked(values.as_mut_ptr().addr()),
+                    c.ConstPtr<Handle>.from_raw_unchecked(blocks.as_mut_ptr().addr()),
+                    2u32,
+                );
             phi
         }
         Value { module: a.module, function: a.function, raw: raw }
@@ -926,7 +944,9 @@ impl Function {
     pub fn stack_slot(self, ty: LlvmType) -> &self !LlvmErr StackSlot {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
         let builder = self.entry().head(false);
-        let raw = unsafe { self.module.context.*.api.*.LLVMBuildAlloca.get()(builder.raw, ty.raw, "\0".ptr()) }
+        let raw = unsafe {
+            self.module.context.*.api.*.LLVMBuildAlloca.get()(builder.raw, ty.raw, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
+        }
         StackSlot { module: self.module, function: self.raw, ty: ty.raw, raw: raw }
     }
 }
@@ -967,7 +987,9 @@ impl Builder {
         let count = unsafe { api.LLVMCountStructElementTypes.get()(base.ty) }
         return error LlvmErr.Parameter while index >= count;
         let field = unsafe { api.LLVMStructGetTypeAtIndex.get()(base.ty, index) }
-        let address = unsafe { api.LLVMBuildStructGEP2.get()(self.raw.*, base.ty, base.raw, index, "\0".ptr()) }
+        let address = unsafe {
+            api.LLVMBuildStructGEP2.get()(self.raw.*, base.ty, base.raw, index, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
+        }
         StackSlot { module: base.module, function: base.function, raw: address, ty: field }
     }
 }

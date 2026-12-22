@@ -135,7 +135,7 @@ impl:memory Builder {
         self.check_slot(slot)!;
         access.check(slot, false)!;
         let api = slot.module.context.*.api.*;
-        let raw = unsafe { api.LLVMBuildLoad2.get()(self.raw.*, slot.ty, slot.raw, "\0".ptr()) }
+        let raw = unsafe { api.LLVMBuildLoad2.get()(self.raw.*, slot.ty, slot.raw, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr())) }
         access.apply(api, raw);
         Value { module: slot.module, function: slot.function, raw: raw }
     }
@@ -227,7 +227,16 @@ impl:memory Builder {
         self.check_open()!;
         return error LlvmErr.Parameter while order.code() < 4i32;
         let _ = unsafe {
-            self.block.*.module.context.*.api.*.LLVMBuildFence.get()(self.raw.*, order.code(), single_thread.select(1i32, 0i32), "\0".ptr())
+            self
+                .block
+                .*
+                .module
+                .context
+                .*
+                .api
+                .*
+                .LLVMBuildFence
+                .get()(self.raw.*, order.code(), single_thread.select(1i32, 0i32), c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
         }
     }
 

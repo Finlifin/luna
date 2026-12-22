@@ -16,7 +16,9 @@ impl:instructions Builder {
         let ty = unsafe { api.LLVMTypeOf.get()(condition.raw) }
         require_integer(api, ty)!;
         return error LlvmErr.Width while unsafe { api.LLVMGetIntTypeWidth.get()(ty) } != 1u32;
-        let raw = unsafe { api.LLVMBuildSelect.get()(self.raw.*, condition.raw, yes.raw, no.raw, "\0".ptr()) }
+        let raw = unsafe {
+            api.LLVMBuildSelect.get()(self.raw.*, condition.raw, yes.raw, no.raw, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
+        }
         Value { module: yes.module, function: yes.function, raw: raw }
     }
 
@@ -59,13 +61,13 @@ impl:instructions Builder {
         let api = first.module.context.*.api.*;
         let head = self.block.*.head(true);
         let raw = unsafe {
-            let join = api.LLVMBuildPhi.get()(head.raw, api.LLVMTypeOf.get()(first.raw), "\0".ptr());
+            let join = api.LLVMBuildPhi.get()(head.raw, api.LLVMTypeOf.get()(first.raw), c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()));
             api
                 .LLVMAddIncoming
                 .get()(
                     join,
-                    c.ConstPtr<Handle>.from_flurry_ptr(mut_values.as_ptr()),
-                    c.ConstPtr<Handle>.from_flurry_ptr(blocks.as_ptr()),
+                    c.ConstPtr<Handle>.from_raw_unchecked(mut_values.as_ptr().addr()),
+                    c.ConstPtr<Handle>.from_raw_unchecked(blocks.as_ptr().addr()),
                     values.len().as(u32),
                 );
             join
@@ -91,7 +93,9 @@ impl:instructions Builder {
         self.check(index)!;
         let api = vector.module.context.*.api.*;
         require_integer(api, unsafe { api.LLVMTypeOf.get()(index.raw) })!;
-        let raw = unsafe { api.LLVMBuildExtractElement.get()(self.raw.*, vector.raw, index.raw, "\0".ptr()) }
+        let raw = unsafe {
+            api.LLVMBuildExtractElement.get()(self.raw.*, vector.raw, index.raw, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
+        }
         Value { module: vector.module, function: vector.function, raw: raw }
     }
 
@@ -103,7 +107,9 @@ impl:instructions Builder {
         require_integer(api, unsafe { api.LLVMTypeOf.get()(index.raw) })!;
         let valid = unsafe { api.LLVMGetElementType.get()(ty) == api.LLVMTypeOf.get()(element.raw) }
         return error LlvmErr.Width while not valid;
-        let raw = unsafe { api.LLVMBuildInsertElement.get()(self.raw.*, vector.raw, element.raw, index.raw, "\0".ptr()) }
+        let raw = unsafe {
+            api.LLVMBuildInsertElement.get()(self.raw.*, vector.raw, element.raw, index.raw, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
+        }
         Value { module: vector.module, function: vector.function, raw: raw }
     }
 
@@ -122,7 +128,7 @@ impl:instructions Builder {
         }
         let raw = unsafe {
             let mask = api.LLVMConstVector.get()(c.ConstPtr<Handle>.from_raw_unchecked(lanes.as_ptr().addr()), lanes.len().as(u32));
-            api.LLVMBuildShuffleVector.get()(self.raw.*, a.raw, b.raw, mask, "\0".ptr())
+            api.LLVMBuildShuffleVector.get()(self.raw.*, a.raw, b.raw, mask, c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr()))
         }
         Value { module: a.module, function: a.function, raw: raw }
     }
