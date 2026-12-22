@@ -42,21 +42,68 @@ fn target(file: *FileHir, id: HirNodeId) -> ?DeclId {
     DeclId.new(file.expr_raw_data(e)?.as(u32))
 }
 
+fn strategy_target(file: *FileHir, id: HirNodeId) -> ?DeclId {
+    if tag(file, id) == .call {
+        return target(file, file.child(id, 0usize)?);
+    }
+    target(file, id)
+}
+
+fn has_strategy_params(file: *FileHir, owner: HirOwnerRecord) -> bool {
+    let node? = file.node(owner.node) else { return false; }
+    for i in 0usize..node.children.len_usize() {
+        let child? = file.child(owner.node, i) else { continue; }
+        if file.element(child) matches .clause(.parameter)? {
+            return true;
+        }
+    }
+    false
+}
+
 fn interface_id(file: *FileHir, id: HirNodeId) -> ?DeclId {
     if tag(file, id) == .nf_call { target(file, file.child(id, 0usize)?) } else { target(file, id) }
 }
 
 fn same_head(a: *FileHir, x: HirNodeId, b: *FileHir, y: HirNodeId, depth: u32) -> bool {
     return false while depth > 128u32;
-    let k = tag(a, x);
-    return false while k != tag(b, y);
-    if k == .resolved_def {
-        return target(a, x) == target(b, y);
-    }
+    let ex_el? = a.element(x) else { return false; }
+    let ey_el? = b.element(y) else { return false; }
     let u = a.node(x).unwrap();
     let v = b.node(y).unwrap();
-    return false while u.name != v.name or u.token != v.token or u.children.len != v.children.len;
-    return false while u.children.len == 0u32 and k != .lit;
+    (ex_el, ey_el) match {
+        (.expr(ex), .expr(ey)) => {
+            let kx? = a.expr_tag(ex) else { return false; }
+            let ky? = b.expr_tag(ey) else { return false; }
+            return false while kx != ky;
+            if kx == .resolved_def {
+                let dx? = target(a, x) else { return false; }
+                let dy? = target(b, y) else { return false; }
+                return dx == dy;
+            }
+            if kx == .resolved_module {
+                let mx? = a.expr_raw_data(ex) else { return false; }
+                let my? = b.expr_raw_data(ey) else { return false; }
+                return mx == my;
+            }
+            return false while u.name != v.name or u.token != v.token or u.children.len != v.children.len;
+            if u.children.len == 0u32 {
+                let leaf = kx match {
+                    .lit or .symbol or .null_val or .unit_val or .ty_self or .wildcard => true,
+                    .path => u.name.is_some(),
+                    _ => false,
+                }
+                return leaf;
+            }
+        },
+        (.clause(cx), .clause(cy)) => {
+            return false while cx != cy
+                or u.name != v.name
+                or u.token != v.token
+                or u.children.len != v.children.len
+                or u.children.len == 0u32;
+        },
+        _ => return false,
+    }
     for i in 0usize..u.children.len_usize() {
         return false while not same_head(
             a,
@@ -115,8 +162,11 @@ fn select(
     let key = interface_id(file, head)?;
     let explicit = expr != head;
     var chosen: ?DeclId = null;
+    var called = false;
     if explicit {
-        chosen = target(file, file.child(expr, 1usize)?)?;
+        let arg = file.child(expr, 1usize)?;
+        called = tag(file, arg) == .call;
+        chosen = strategy_target(file, arg)?;
     }
     var found: ?Strategy = null;
     for i in 0usize..candidates.len() {
@@ -125,6 +175,7 @@ fn select(
         let source = files[entry.file];
         if explicit {
             continue while chosen != entry.owner.decl_id;
+            continue while called and not has_strategy_params(source, entry.owner);
         } else {
             continue while not entry.defaulted;
             continue while entry.owner.visibility == .private_vis and entry.owner.module != file.module.*;
@@ -223,4 +274,66 @@ fn expand(fc: *Fcu, files: Slice<FileHir>, diags: *Vec<CompilerDiag>) -> !Driver
         }
     }
     additions
+}
+
+test symbol_and_type_parameterized_trait_head_derivation_selection {
+    let path = std.fmt.format("/tmp/luna-derive-heads-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    var drv = engine.DriverEngine.new(requests.SessionOptions.default_options());
+
+    let explicit_sym =
+        "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
+        "derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
+        "struct Payload {} "
+        "derive Format<.json>.use(json_fmt) for Payload; "
+        "fn run(p: Payload) -> u32 { p.as(Format<.json>).tag() }";
+    drv.set_overlay(req.path, explicit_sym).unwrap();
+    std.panic.assert_eq(drv.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    let default_multi_sym =
+        "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
+        "const choose = { __flurry_derivation_default: true } "
+        "^choose derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
+        "^choose derive fn yaml_fmt for Format<.yaml> { fn tag(self) -> u32 { 2u32 } } "
+        "struct Payload {} "
+        "derive Format<.json>, Format<.yaml> for Payload; "
+        "fn run(a: Payload, b: Payload) -> u32 { a.as(Format<.json>).tag() + b.as(Format<.yaml>).tag() }";
+    drv.set_overlay(req.path, default_multi_sym).unwrap();
+    std.panic.assert_eq(drv.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    let named_and_prim =
+        "trait NamedFormat where .fmt: Symbol = .text { fn tag(self) -> u32; } "
+        "derive fn named_json for NamedFormat<.fmt = .json> { fn tag(self) -> u32 { 3u32 } } "
+        "trait Convert where T: Type { fn into_val(self) -> T; } "
+        "derive fn to_u32 for Convert<u32> { fn into_val(self) -> u32 { 7u32 } } "
+        "struct Payload {} "
+        "derive NamedFormat<.fmt = .json>.use(named_json) for Payload; "
+        "derive Convert<u32>.use(to_u32) for Payload; "
+        "fn run(a: Payload, b: Payload) -> u32 { a.as(NamedFormat<.fmt = .json>).tag() + b.as(Convert<u32>).into_val() }";
+    drv.set_overlay(req.path, named_and_prim).unwrap();
+    std.panic.assert_eq(drv.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    let invalid_cases =
+        [
+            "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
+            "const choose = { __flurry_derivation_default: true } "
+            "^choose derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
+            "struct Payload {} derive Format<.xml> for Payload;",
+            "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
+            "derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
+            "struct Payload {} derive Format<.yaml>.use(json_fmt) for Payload;",
+            "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
+            "derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
+            "struct Payload {} derive Format<.json>.use(json_fmt()) for Payload;",
+            "trait Convert where T: Type { fn into_val(self) -> T; } "
+            "derive fn to_u32 for Convert<u32> { fn into_val(self) -> u32 { 7u32 } } "
+            "struct Payload {} derive Convert<u64>.use(to_u32) for Payload;",
+        ];
+    for i in 0usize..invalid_cases.len() {
+        drv.set_overlay(req.path, invalid_cases[i].*).unwrap();
+        let bad = drv.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(bad.exit_code, 1i32);
+        std.panic.assert(not bad.diagnostics.is_empty());
+        std.panic.assert_eq(bad.diagnostics[0usize].code.number.*, 2902u16);
+    }
 }
