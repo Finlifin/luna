@@ -956,7 +956,13 @@ where
 
     pub fn env_clear(*self) -> &self *Self
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.envs.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.envs.buffer(), self.envs.sub_view(0usize, self.envs.length()))
+                and kill(.heap)
+                and system(),
     {
         self.envs.clear();
         self.env_cleared.* = true;

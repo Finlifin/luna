@@ -576,7 +576,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.free_slots.buffer(), .heap)
+                and kill(self.free_slots.buffer(), self.free_slots.sub_view(0usize, self.free_slots.length()), .heap)
                 and system(),
     {
         inline if is_default_allocator(alloc) and build.target.is_linux() and build.target.is_arch(.x86_64) {
@@ -694,7 +694,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.free_slots.buffer(), .heap)
+                and kill(self.free_slots.buffer(), self.free_slots.sub_view(0usize, self.free_slots.length()), .heap)
                 and system(),
     {
         if self.active_count.* != 0 {

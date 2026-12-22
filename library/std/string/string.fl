@@ -371,7 +371,8 @@ where
 
     pub fn pop_char(*self) -> ?char
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.buffer(), self.sub_view(0usize, self.length())) and kill(.heap) and system(),
     {
         let len = self.bytes.len();
         return null while len == 0usize;
@@ -391,7 +392,8 @@ where
 
     pub fn truncate(*self, new_len: usize) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.buffer(), self.sub_view(0usize, self.length())) and kill(.heap) and system(),
     {
         let len = self.bytes.len();
         return false while new_len > len or not self.is_char_boundary(new_len);

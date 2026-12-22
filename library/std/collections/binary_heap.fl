@@ -49,7 +49,13 @@ where
 
     pub fn clear(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.data.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.data.buffer(), self.data.sub_view(0usize, self.data.length()))
+                and kill(.heap)
+                and system(),
     {
         self.data.clear();
     }
@@ -179,7 +185,13 @@ where
 
     pub fn pop(*self) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.data.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.data.buffer(), self.data.sub_view(0usize, self.data.length()))
+                and kill(.heap)
+                and system(),
     {
         let len = self.data.len();
         if len == 0usize {
