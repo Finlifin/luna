@@ -279,20 +279,13 @@ where
         return error BaseErr.BufferOverflow while start_u64 + len_u64 > u32.MAX.as(u64);
 
         let prev_byte_len = self.bytes.len();
+        -- Reserve both columns before publishing any part of the symbol.
+        self.entries.try_reserve(1usize)!;
         self.bytes.try_reserve(raw.len())!;
-
         for i in 0usize..raw.len() {
-            self.bytes.try_push(raw[i].*)!;
+            self.bytes.try_push(raw[i].*).unwrap();
         }
-
-        self.entries.try_push(SymEntry { offset: prev_byte_len.as(u32), len: raw.len().as(u32) })! {
-            _ as e => {
-                self.bytes.truncate(prev_byte_len);
-
-                return error e;
-            },
-        }
-
+        self.entries.try_push(SymEntry { offset: prev_byte_len.as(u32), len: raw.len().as(u32) }).unwrap();
         self.add_slot(sym, text);
         sym
     }
