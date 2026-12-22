@@ -84,7 +84,8 @@ where
     fn find(*self, hash: u64, label: *T, children: Slice<Idx<Tag>>) -> ?Idx<Tag> {
         var probe = self.nodes.probe(hash);
         while self.nodes.next_candidate(probe.ref) is id? do {
-            return id while self.nodes.value_ptr(id).unwrap().same(label, children);
+            let node? = self.nodes.value_ptr(id) else { continue; }
+            return id while node.same(label, children);
         }
         null
     }

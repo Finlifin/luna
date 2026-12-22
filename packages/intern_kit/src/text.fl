@@ -97,7 +97,8 @@ impl FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Alloc
     {
         var probe = self.storage.probe(hash);
         while self.storage.next_candidate(probe.ref) is id? do {
-            return id while self.storage.value_ptr(id).unwrap().equals_str(text);
+            let val? = self.storage.value_ptr(id) else { continue; }
+            return id while val.equals_str(text);
         }
         null
     }

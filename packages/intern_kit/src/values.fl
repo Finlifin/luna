@@ -92,7 +92,8 @@ where
     fn find(*self, hash: u64, value: *T) -> ?Idx<Tag> {
         var probe = self.storage.probe(hash);
         while self.storage.next_candidate(probe.ref) is id? do {
-            return id while self.storage.value_ptr(id).unwrap().eq(value);
+            let val? = self.storage.value_ptr(id) else { continue; }
+            return id while val.eq(value);
         }
         null
     }

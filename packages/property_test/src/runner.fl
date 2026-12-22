@@ -44,6 +44,7 @@ where
     requires T :- Clone + Arbitrary<strategy> + Shrink,
     c: Type.vars.Closure,
     requires repeatable(property),
+    requires nonescaping_args(property),
 {
     return error TestErr.InvalidConfig while config.iterations == 0usize;
     let seed = config.seed.unwrap_or(0u64);

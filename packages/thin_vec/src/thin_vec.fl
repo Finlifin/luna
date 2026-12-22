@@ -101,7 +101,7 @@ where
         self.header.* == sentinel_header()
     }
 
-    pub spec fn buffer(*self) -> MemoryView = self.as_ptr()'refcell;
+    pub spec fn buffer(*self) -> MemoryView = ptr_from_addr<T>(self.header.*.addr())'refcell;
 
     pub fn as_ptr(*self) -> &self *T {
         let header = self.header.*;
@@ -419,7 +419,7 @@ where
     pub fn set(*self, index: usize, value: T) -> bool
     where
         outcomes
-            modify(self, value'cell)
+            modify(self, value'cell, value'reach)
                 and connect(value'cell, self)
                 and read(.heap)
                 and write(.heap)
@@ -482,6 +482,7 @@ where
     where
         R,
         c: Type.vars.Closure,
+        requires nonescaping_args(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let header = self.header.*;
@@ -496,6 +497,7 @@ where
     where
         c: Type.vars.Closure,
         requires repeatable(f),
+        requires nonescaping_args(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let len = read_header(self.header.*).len;
@@ -511,6 +513,7 @@ where
         E,
         c: Type.vars.Closure,
         requires repeatable(f),
+        requires nonescaping_args(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let len = read_header(self.header.*).len;

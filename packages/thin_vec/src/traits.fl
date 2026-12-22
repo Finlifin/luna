@@ -82,18 +82,16 @@ where
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(91u8)!;
-        var first = true;
-        self
-            .try_for_each_ref(
-                |elem| {
-                    if not first {
-                        output.write_byte(44u8)!;
-                        output.write_byte(32u8)!;
-                    }
-                    first = false;
-                    elem.write_debug(output)
-                },
-            )!;
+        let len = self.len();
+        var i: usize = 0usize;
+        while i < len {
+            if i > 0usize {
+                output.write_byte(44u8)!;
+                output.write_byte(32u8)!;
+            }
+            slot_ptr<T>(self.header.*, i).write_debug(output)!;
+            i = i + 1usize;
+        }
         output.write_byte(93u8)
     }
 }
