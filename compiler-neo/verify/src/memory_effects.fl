@@ -1703,23 +1703,8 @@ impl Analysis {
                     }
                     continue;
                 }
-                if fact.place.root == .param {
-                    let from = self.origins(graph, site, id, fact.place)!;
-                    if from.is_empty() {
-                        self.output.resources.record(fact, id, .fc = fc)!;
-                    } else {
-                        for k in 0usize..from.len() {
-                            let relocated = Fact {
-                                action: .trait_effect,
-                                place: from.get(k).unwrap(),
-                                target: fact.target,
-                            }
-                            self.output.resources.record(relocated, id, .fc = fc)!;
-                        }
-                    }
-                } else {
-                    self.output.resources.record(fact, id, .fc = fc)!;
-                }
+                let from = self.origins(graph, site, id, fact.place)!;
+                self.output.resources.record_trait_origins(fact.target, from.as_slice(), id, .fc = fc)!;
                 self.output.calls.purity.* = 0u8;
                 var f = self.output.calls.flags.*;
                 f.no_sync = false;

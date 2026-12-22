@@ -1525,6 +1525,31 @@ test continuation_intrinsics_enforce_effects_escape_and_read_only_metadata {
     std.panic.assert(not out3.summary.flags.terminates);
 }
 
+test delegated_effects_keep_member_without_leaking_receiver_ordinals {
+    let member = Place { root: .global, ordinal: 42u32 }
+    let local = Place { root: .stack, ordinal: 5u32 }
+    let caller = Place { root: .param, ordinal: 1u32 }
+    let site = ExprId.new(0u32).unwrap();
+    let residual = Fact { action: .trait_effect, place: Place.EXTERNAL, target: member }
+    var detached = ResourceGraph {}
+    detached.record_trait_origins(member, Slice<Place>.empty(), site).unwrap();
+    std.panic.assert_eq(detached.facts.get(0usize).unwrap(), residual);
+    var private_only = ResourceGraph {}
+    private_only.record_trait_origins(member, [local].as_slice(), site).unwrap();
+    std.panic.assert_eq(private_only.facts.get(0usize).unwrap(), residual);
+    var mapped = ResourceGraph {}
+    mapped.record_trait_origins(member, [local, caller].as_slice(), site).unwrap();
+    std.panic.assert_eq(mapped.facts.len(), 1usize);
+    std.panic.assert_eq(mapped.facts.get(0usize).unwrap().place, caller);
+    var bounded = ResourceGraph { explicit: true }
+    std
+        .panic
+        .assert(
+            bounded.record_trait_origins(member, Slice<Place>.empty(), site)
+                matches error VerifyErr.FootprintExceeded(_),
+        );
+}
+
 -- ── Wave 11 (Sysroot verifier parity: 4 library/ clusters + negative controls) ─
 test wave11_trait_effect_system_opens_bound_while_bounded_and_direct_stay_strict {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
