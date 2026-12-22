@@ -1605,6 +1605,24 @@ fn process(
 
     var batch = fc.take_diagnostics().sorted(sources.ref);
     diags.append(batch.ref);
+    if
+        code != 0i32
+            and (use_p13_stack or native)
+            and (cmd matches .build_cmd(_) or .dump_cmd(_))
+            and not has_errors(diags.ref)
+    {
+        let primary_file = project.packages[project.primary.index()].entry.*;
+        diags
+            .push(
+                CompilerDiag
+                    .new(
+                        diag_codes.E8200,
+                        .error_sev,
+                        DiagSpan.new(primary_file, 0u32, 0u32),
+                        "native compilation pipeline failed without emitting a specific diagnostic",
+                    ),
+            );
+    }
     code = finish_analysis(sources.ref, diags.ref, expansions.as_slice(), code, native);
 
     -- Resident worlds retain old interner entries. Publishing those would
@@ -1661,7 +1679,10 @@ fn cached_from(
     req: SemanticRequest,
     key: luna_base.Digest256,
     cmd: DriverCommand,
-) -> !DriverErr ?String {
+) -> !DriverErr ?String
+where
+    requires separated(req'reach, image.pool),
+{
     let hit = mount_cache_entry(image, req.cache_dir, key)! {
         .IoFailed => return error DriverErr.IoFailed,
         .LaneExhausted => return error DriverErr.CompilationFailed,

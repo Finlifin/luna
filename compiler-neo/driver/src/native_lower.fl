@@ -26,6 +26,7 @@ use luna_flow_ir.{
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
     FlowCmpKind,
+    FlowFloatBinOp,
     FlowGraph,
     FlowIntBinOp,
     FlowNodeId,
@@ -417,6 +418,25 @@ fn is_signed_int_term(term: TermId) -> bool {
         or term == TermId.ty_i64
         or term == TermId.ty_i128
         or term == TermId.ty_isize
+}
+
+fn float_bit_width(term: TermId) -> ?u32 {
+    when {
+        term == TermId.ty_f32 => 32u32,
+        term == TermId.ty_f64 => 64u32,
+        else => null,
+    }
+}
+
+pure fn map_float_binary_subop(raw_code: u32) -> ?FlowFloatBinOp {
+    when {
+        raw_code == RawOp.float_add.code().as(u32) => FlowFloatBinOp.add,
+        raw_code == RawOp.float_sub.code().as(u32) => FlowFloatBinOp.sub,
+        raw_code == RawOp.float_mul.code().as(u32) => FlowFloatBinOp.mul,
+        raw_code == RawOp.float_div.code().as(u32) => FlowFloatBinOp.div,
+        raw_code == RawOp.float_rem.code().as(u32) => FlowFloatBinOp.rem,
+        else => null,
+    }
 }
 
 fn is_signed_narrow_int(term: TermId) -> bool {
@@ -2005,7 +2025,53 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
     let c18 = push_test_intrinsic(ir.ref, target, .scalar_isfinite, [a_f64].as_slice(), ty_bool);
     let c19 = push_test_intrinsic(ir.ref, target, .scalar_isnormal, [a_f64].as_slice(), ty_bool);
     let c20 = push_test_intrinsic(ir.ref, target, .scalar_issubnormal, [a_f32].as_slice(), ty_bool);
-    let stmts = [c1, c2, c3, c4, c5, c6, c7, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c8];
+    let c21 = push_test_intrinsic(ir.ref, target, .float_sqrt, [b_f32].as_slice(), ty_f32);
+    let c22 = push_test_intrinsic(ir.ref, target, .float_floor, [a_f32].as_slice(), ty_f32);
+    let c23 = push_test_intrinsic(ir.ref, target, .float_ceil, [a_f32].as_slice(), ty_f32);
+    let c24 = push_test_intrinsic(ir.ref, target, .float_trunc, [a_f64].as_slice(), ty_f64);
+    let c25 = push_test_intrinsic(ir.ref, target, .float_round, [a_f64].as_slice(), ty_f64);
+    let c26 = push_test_intrinsic(ir.ref, target, .float_roundeven, [a_f32].as_slice(), ty_f32);
+    let c27 = push_test_intrinsic(ir.ref, target, .float_min, [a_f32, b_f32].as_slice(), ty_f32);
+    let c28 = push_test_intrinsic(ir.ref, target, .float_max, [a_f32, b_f32].as_slice(), ty_f32);
+    let c29 = push_test_intrinsic(ir.ref, target, .scalar_minimum, [a_f32, b_f32].as_slice(), ty_f32);
+    let c30 = push_test_intrinsic(ir.ref, target, .scalar_maximum, [a_f32, b_f32].as_slice(), ty_f32);
+    let c31 = push_test_intrinsic(ir.ref, target, .float_fma, [a_f32, b_f32, b_f32].as_slice(), ty_f32);
+    let c32 = push_test_intrinsic(ir.ref, target, .scalar_powi, [b_f32, a_u32].as_slice(), ty_f32);
+    let stmts =
+        [
+            c1,
+            c2,
+            c3,
+            c4,
+            c5,
+            c6,
+            c7,
+            c9,
+            c10,
+            c11,
+            c12,
+            c13,
+            c14,
+            c15,
+            c16,
+            c17,
+            c18,
+            c19,
+            c20,
+            c21,
+            c22,
+            c23,
+            c24,
+            c25,
+            c26,
+            c27,
+            c28,
+            c29,
+            c30,
+            c31,
+            c32,
+            c8,
+        ];
     let blk = ir.encode(stmts.as_slice(), [1u32].as_slice());
     ir.root = ir.append(luna_iir.RawIirOp.block, blk, ty_u64, env, ItemRelSpan.SYNTHETIC);
 

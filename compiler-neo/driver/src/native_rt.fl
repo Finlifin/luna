@@ -20,6 +20,10 @@ use flurry_rt.{
     flurry_ctx_seed_x86_64_bytes,
     flurry_ctx_switch_x86_64_bytes,
     flurry_ctx_trampoline_x86_64_bytes,
+    flurry_f32_cos_x86_64_bytes,
+    flurry_f32_sin_x86_64_bytes,
+    flurry_f64_cos_x86_64_bytes,
+    flurry_f64_sin_x86_64_bytes,
     flurry_memcmp_avx2_x86_64_bytes,
     flurry_memcmp_baseline_x86_64_bytes,
     flurry_memcpy_avx2_x86_64_bytes,
@@ -210,7 +214,9 @@ where
     -- Enforce `^attrs.codegen.naked`: naked functions must not materialize local spill frames.
     let ipra = product.header.ipra.*;
     if plan_is_naked and ipra.actual_frame_bytes > 16u32 {
-        return error DriverErr.CompilationFailed;
+        let decl = product.header.key.*.physical.decl;
+        return error codegen
+            .failure(fc, decl, "naked function", "local spill frame exceeded 16-byte naked limit");
     }
 
     -- Apply explicit `^attrs.pipeline.align_section` to SectionToc + ExportedSymbol + Safe ICF hash.
@@ -1147,11 +1153,92 @@ where
     }
 }
 
+fn pull_math_rt_cgus(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    pulled: *Vec<PulledRtSummary>,
+    rt_idx: *RtSymIndex,
+) -> !DriverErr void
+where
+    requires separated(fc, products),
+    requires separated(fc, pulled),
+    requires separated(fc, rt_idx),
+    requires separated(products, pulled),
+    requires separated(products, rt_idx),
+    requires separated(pulled, rt_idx),
+{
+    let f32_sin_sym = intern_rt_sym(fc, "flurry_f32_sin")!;
+    if rt_idx.needs(f32_sin_sym) {
+        let bytes = flurry_f32_sin_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            f32_sin_sym,
+            "flurry_f32_sin",
+            0x7FFF_FFE4u32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_f32_sin"),
+            bytes.as_slice(),
+        )!;
+    }
+    let f32_cos_sym = intern_rt_sym(fc, "flurry_f32_cos")!;
+    if rt_idx.needs(f32_cos_sym) {
+        let bytes = flurry_f32_cos_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            f32_cos_sym,
+            "flurry_f32_cos",
+            0x7FFF_FFE3u32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_f32_cos"),
+            bytes.as_slice(),
+        )!;
+    }
+    let f64_sin_sym = intern_rt_sym(fc, "flurry_f64_sin")!;
+    if rt_idx.needs(f64_sin_sym) {
+        let bytes = flurry_f64_sin_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            f64_sin_sym,
+            "flurry_f64_sin",
+            0x7FFF_FFE2u32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_f64_sin"),
+            bytes.as_slice(),
+        )!;
+    }
+    let f64_cos_sym = intern_rt_sym(fc, "flurry_f64_cos")!;
+    if rt_idx.needs(f64_cos_sym) {
+        let bytes = flurry_f64_cos_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            f64_cos_sym,
+            "flurry_f64_cos",
+            0x7FFF_FFE1u32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_f64_cos"),
+            bytes.as_slice(),
+        )!;
+    }
+}
+
 {-
     Demand-pull strictly the `flurry_rt` atomic CGUs required by the compiled user CGUs
     (plus `_start` when building an executable and OSDC switch primitives when capturing
     continuations are active). Uses canonical `flurry_rt` x86-64 stubs (`syscall0..6`,
-    `ctx_seed`, `osdc_drop_noop`, `runtime_abort`, and AVX2 vs baseline `mem_ops`).
+    `ctx_seed`, `osdc_drop_noop`, `runtime_abort`, AVX2 vs baseline `mem_ops`, and zero-libm
+    scalar trig helpers).
 -}
 fn pull_required_rt_cgus(
     fc: *Fcu,
@@ -1177,6 +1264,7 @@ where
     pull_osdc_and_core_rt_cgus(fc, products, pulled.ref, rt_idx.ref, uses_capturing_continuations)!;
     pull_syscall_rt_cgus(fc, products, pulled.ref, rt_idx.ref)!;
     pull_mem_ops_rt_cgus(fc, products, pulled.ref, rt_idx.ref, use_avx2)!;
+    pull_math_rt_cgus(fc, products, pulled.ref, rt_idx.ref)!;
     pulled
 }
 
