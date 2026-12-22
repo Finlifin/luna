@@ -226,9 +226,9 @@ impl ResourceGraph {
         checked_view_field
     }
 
-    -- A delegated effect survives even when the receiver carries no
-    -- storage out of this frame. Never publish a callee ordinal as a
-    -- caller parameter. Keep the member identity for later resolution.
+    -- An empty origin set supplies no receiver coordinate in the caller.
+    -- Preserve the member without exporting a callee ordinal. For known
+    -- origins, record applies the ordinary frame-local storage rules.
     fn record_trait_origins(
         *self,
         member: Place,
@@ -236,14 +236,11 @@ impl ResourceGraph {
         id: ExprId,
         .fc: ?*luna_fcu.Fcu = null,
     ) -> !VerifyErr void {
-        var exposed = false;
         for i in 0usize..origins.len() {
             let source = origins[i].*;
-            continue while source.private_storage();
             self.record(Fact { action: .trait_effect, place: source, target: member }, id, .fc = fc)!;
-            exposed = true;
         }
-        if not exposed {
+        if origins.is_empty() {
             self
                 .record(
                     Fact { action: .trait_effect, place: Place.EXTERNAL, target: member },

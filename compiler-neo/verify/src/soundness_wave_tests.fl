@@ -1536,7 +1536,12 @@ test delegated_effects_keep_member_without_leaking_receiver_ordinals {
     std.panic.assert_eq(detached.facts.get(0usize).unwrap(), residual);
     var private_only = ResourceGraph {}
     private_only.record_trait_origins(member, [local].as_slice(), site).unwrap();
-    std.panic.assert_eq(private_only.facts.get(0usize).unwrap(), residual);
+    -- A known local receiver follows the same boundary as a direct
+    -- access to that local. It cannot introduce an external dependency.
+    var direct = ResourceGraph {}
+    direct.record(Fact { action: .trait_effect, place: local, target: member }, site).unwrap();
+    std.panic.assert_eq(private_only.facts.len(), direct.facts.len());
+    std.panic.assert(private_only.facts.is_empty());
     var mapped = ResourceGraph {}
     mapped.record_trait_origins(member, [local, caller].as_slice(), site).unwrap();
     std.panic.assert_eq(mapped.facts.len(), 1usize);
