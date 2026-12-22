@@ -1558,19 +1558,36 @@ test wave37_global_static_drop_delivery_and_runtime_global_tpde_e2e {
             "    fn drop(*self);\n"
             "}\n"
             "pub trait Clone :- Once {\n"
-            "    fn clone(*self) -> Self;\n"
+            "    spec fn clone_view(*self) -> MemoryView {\n"
+            "        empty_view()\n"
+            "    }\n"
+            "    fn clone(*self) -> &Self.as(Clone).clone_view(self) Self;\n"
             "}\n"
             "pub trait Copy :- Clone {}\n"
             "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
             "impl Copy for i32 {}\n"
-            "impl Clone for *T where T { fn clone(*self) -> Self { self.* } }\n"
+            "impl Clone for *T where T {\n"
+            "    spec fn clone_view(*self) -> MemoryView {\n"
+            "        self.*'refcell\n"
+            "    }\n"
+            "    fn clone(*self) -> Self { self.* }\n"
+            "}\n"
             "impl Copy for *T where T {}\n",
         )
         .unwrap();
     std.fs.write_str(join_paths(build_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
     std.fs.write_str(join_paths(meta_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
     std.fs.write_str(join_paths(std_dir.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();
-    std.fs.write_str(join_paths(verif_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(verif_dir.as_str(), "lib.fl").as_str(),
+            "pub const mem_empty_view = .mem_empty_view'builtin;\n"
+            "pub mod prelude {\n"
+            "    pub spec fn empty_view() -> MemoryView { mem_empty_view() }\n"
+            "}\n",
+        )
+        .unwrap();
 
     let src_path = join_paths(scratch.path.as_str(), "global_drop_delivery_e2e.fl");
     let source =
