@@ -79,7 +79,18 @@ where
 
     -- Workers only take elements. The submitting thread owns and releases
     -- the group buffer, so it can use a separate, thread-local allocator.
-    pub fn run(*self, group: TaskGroup<T, .A = G, .allocator = ga>) -> !PoolErr GroupStats where G :- Allocator, quote ga: lift *G {
+    pub fn run(*self, group: TaskGroup<T, .A = G, .allocator = ga>) -> !PoolErr GroupStats
+    where
+        G :- Allocator,
+        quote ga: lift *G,
+        outcomes
+            modify(self, G.as(Allocator).alloc_state_view(ga), group'cell, group'reach)
+                and verification.read(.external)
+                and verification.write(.external)
+                and connect(self, self)
+                and kill(self.shared.pointee(), .external)
+                and system(),
+    {
         var jobs = group.jobs;
         let count = jobs.len();
 
@@ -102,6 +113,13 @@ where
     where
         c: Type.vars.Closure,
         requires repeatable(make),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), make'cell, make'reach)
+                and verification.read(.external)
+                and verification.write(.external)
+                and connect(self, self)
+                and kill(self.shared.pointee(), .external)
+                and system(),
     {
         let group = TaskGroup<T, .A = A, .allocator = alloc>.try_generate(start, end, make)!;
         self.run(group)
@@ -111,6 +129,13 @@ where
     where
         c: Type.vars.Closure,
         requires repeatable(make),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), make'cell, make'reach)
+                and verification.read(.external)
+                and verification.write(.external)
+                and connect(self, self)
+                and kill(self.shared.pointee(), .external)
+                and system(),
     {
         inline if is_default_allocator(alloc) {
             self.try_parallel_for(start, end, make)! {

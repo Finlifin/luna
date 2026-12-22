@@ -305,7 +305,16 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn emit_field(*self, key: str, value: FieldScalar) {
+    fn emit_field(*self, key: str, value: FieldScalar)
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and verification.read(key, value'cell, value'reach, .heap)
+                and verification.write(.heap)
+                and kill(self.fields.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let owned = OwnedField<.A = A, .allocator = alloc>.from_scalar(key, value) match {
             o! => o,
             error _ => {
