@@ -173,7 +173,10 @@ impl Context {
             if p.root == .global {
                 if DeclId.new(p.ordinal) is d? do {
                     if self.fc.metadata(d) is m! do {
-                        return String.from_str(self.fc.strings.get(m.name).unwrap_or(".global"));
+                        let sym = self.fc.strings.get(m.name).unwrap_or("");
+                        if not sym.is_empty() {
+                            return String.from_str(sym);
+                        }
                     }
                 }
             }

@@ -503,6 +503,28 @@ impl Draft {
         self.renewed_results.extend_from_slice(replaced.as_slice());
     }
 
+    -- A verified private helper that mutates and replaces a formal's
+    -- storage before returning a view into that formal renews the
+    -- returned view against its own kill.
+    fn collect_private_renewals(*self) {
+        var private_returns = Vec<Place>.new();
+        for i in 0usize..self.facts.len() {
+            let fact = self.facts.get(i).unwrap();
+            continue while fact.action != .returned;
+            private_returns.push(fact.place);
+        }
+        return while private_returns.is_empty();
+        let first = private_returns.get(0usize).unwrap();
+        for i in 0usize..private_returns.len() {
+            let ret = private_returns.get(i).unwrap();
+            return while ret.root != .param or ret.ordinal != first.ordinal or not self.replaces(ret);
+            for j in 0usize..i {
+                return while ret.overlaps(private_returns.get(j).unwrap());
+            }
+        }
+        self.renewed_results.extend_from_slice(private_returns.as_slice());
+    }
+
     fn add_returns(*self, sig: *Signature) {
         self.collect_renewals(sig);
         self.empty_result.* = sig.proved_empty.* and sig.views.is_empty() and sig.returns.is_empty();
@@ -569,6 +591,7 @@ impl Oracle {
             let item = self.table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
             var d = Draft { behavior: item.behavior.*, effects: item.effects.* }
             d.facts.extend_from_slice(item.facts.as_slice());
+            d.collect_private_renewals();
             return d;
         }
         let local_private = not boundary(fc, id);
@@ -616,40 +639,7 @@ impl Oracle {
                                 }
                             }
 
-                            -- A verified private helper that mutates and replaces
-                            -- a formal's storage before returning a view into that
-                            -- formal renews the returned view against its own kill.
-                            var private_returns = Vec<Place>.new();
-                            for i in 0usize..d.facts.len() {
-                                let fact = d.facts.get(i).unwrap();
-                                continue while fact.action != .returned;
-                                private_returns.push(fact.place);
-                            }
-                            if not private_returns.is_empty() {
-                                let first = private_returns.get(0usize).unwrap();
-                                var all_replaced = true;
-                                for i in 0usize..private_returns.len() {
-                                    let ret = private_returns.get(i).unwrap();
-                                    if
-                                        ret.root != .param
-                                            or ret.ordinal != first.ordinal
-                                            or not d.replaces(ret)
-                                    {
-                                        all_replaced = false;
-                                        break;
-                                    }
-                                    for j in 0usize..i {
-                                        if ret.overlaps(private_returns.get(j).unwrap()) {
-                                            all_replaced = false;
-                                            break;
-                                        }
-                                    }
-                                    break while not all_replaced;
-                                }
-                                if all_replaced {
-                                    d.renewed_results.extend_from_slice(private_returns.as_slice());
-                                }
-                            }
+                            d.collect_private_renewals();
                         }
                         return d;
                     }

@@ -466,6 +466,9 @@ impl Fact {
             return self == other;
         }
         return false while self.action != other.action or not self.place.covers(other.place);
+        if self.action == .returned {
+            return true;
+        }
         if self.action == .kill {
             return true while self.target == other.target or self.target == Place.EXTERNAL;
             return true while self.target == Place.SPEC_VIEW_KILL
