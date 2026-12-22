@@ -82,8 +82,8 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> FlowValId {
-        let ro_sym = self.rodata.*.lookup_str_sym(sym).unwrap_or(sym);
+    ) -> !DriverErr FlowValId {
+        let ro_sym = self.rodata.*.lookup_str_sym(sym).ok_or(DriverErr.CompilationFailed)!;
         let imp_idx = self.intern_import(ro_sym);
         let byte_len = self.fc.*.strings.get(sym).unwrap_or("").byte_length().as(u32);
         let aux = [imp_idx, byte_len];
@@ -979,7 +979,7 @@ impl:exprs FlowLowerer {
             or .lit_bf16(b)
             or .lit_f32(b)
             or .lit_f64(b) => self.emit_inline(rid, .const_float, ty, b, span, inst),
-            .lit_str(sym) => self.emit_const_str(rid, sym, ty, span, inst),
+            .lit_str(sym) => self.emit_const_str(rid, sym, ty, span, inst)!,
             .lit_sym(sym) => self.emit_inline(rid, .const_sym, ty, sym.raw_u32().as(u64), span, inst),
             .lit_term(term) => self.lower_lit_term(rid, term, ty, span, inst)!,
             .fn_ref(decl) => self.lower_fn_ref(rid, decl, ty, span, inst),

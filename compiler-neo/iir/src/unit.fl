@@ -671,6 +671,9 @@ where
     pub fn data_slice(*self) -> &self.hot_view() Slice<u64> = self.hot.col(.data);
 
     ^attrs.compilation.inline_always
+    pub fn pattern_count(*self) -> usize = self.patterns.hot.len();
+
+    ^attrs.compilation.inline_always
     pub fn pattern_op(*self, id: PatId) -> ?RawPatOp = self.patterns.hot.col_get(.op, id.index());
 
     ^attrs.compilation.inline_always

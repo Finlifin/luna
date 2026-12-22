@@ -17,6 +17,7 @@
     - Zero ELF TLS; directly consumed by `luna_hydrate` Path 1 / Path 2 / Path 3.
 -}
 use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, DiskHandle, SymId, str_as_bytes}
+use luna_body_ir.{PatId, RawPatOp}
 use luna_fcu.Fcu;
 use luna_hydrate.{R_X86_64_64, compute_canonical_section_hash}
 use luna_iir.{
@@ -838,6 +839,15 @@ impl RodataTable {
                         let _ = col.ref.intern_static_decl(gdecl, gty, null, true, null)!;
                     }
                 }
+            }
+            -- Match decisions consume pattern constants without a literal
+            -- instruction. Freeze them before workers lower comparisons.
+            for i in 0usize..u.pattern_count() {
+                let pat = PatId.from_index(i).ok_or(DriverErr.CompilationFailed)!;
+                continue while u.pattern_op(pat).ok_or(DriverErr.CompilationFailed)! != RawPatOp.lit_term;
+                let raw = u.pattern_data(pat).ok_or(DriverErr.CompilationFailed)!;
+                let term = TermId.from_raw(raw'bitvec[0..32].as(u32)).ok_or(DriverErr.CompilationFailed)!;
+                col.ref.intern_term_strings(term, 0u32)!;
             }
             for i in 0usize..u.inst_count() {
                 let iid = IirInstId.from_index(i).unwrap();

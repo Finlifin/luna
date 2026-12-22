@@ -982,6 +982,19 @@ test wave8_stage_b_midend_sccp_tre_pre_avx2_unroll_e2e {
     assert_native_tpde_and_max_opt_exit("stage-b-midend", source, 42i32);
 }
 
+test native_str_match_literals_without_expression_uses {
+    let source =
+        "fn score(s: str) -> i32 {\n"
+        "    s match {\n"
+        "        \"upper\" => 1i32,\n"
+        "        \"lower\" => 2i32,\n"
+        "        _ => 21i32,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 { score(\"other\") + score(\"Upper\") }\n";
+    assert_native_tpde_and_max_opt_exit("pattern-only-str", source, 42i32);
+}
+
 test wave8_stage_b_str_match_phf_e2e {
     let source =
         "fn score(s: str) -> i32 {\n"
