@@ -13052,7 +13052,9 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
             );
     std.panic.assert(fc.decls.set_fields(builder_slice_decl, [slice_u8].as_slice()));
     let builder_slice_ty = pool.alloc_term(RawTermTag.nominal_nullary, builder_slice_decl.raw_u32());
-    std.panic.assert(fc.decls.set_fields(per_thread_decl, [vec_u64].as_slice(), .has_quote_params = true));
+    let vec_fcu =
+        pool.intern(RawTermTag.nominal, 0u32, [vec_s_decl.raw_u32(), 1u32, fcu_ty.raw_u32()].as_slice());
+    std.panic.assert(fc.decls.set_fields(per_thread_decl, [vec_fcu].as_slice(), .has_quote_params = true));
     let pt_fc_ty =
         pool
             .intern(
@@ -13093,7 +13095,7 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
             .unwrap();
     let eg0 = bg.push_local(param_meta(ty(lift_ptr_fcu), .env = true)).unwrap();
     let eg1 = bg.push_local(param_meta(ty(lift_ptr_fcu), .env = true)).unwrap();
-    let derived_view = bg.push_local(local_meta(ty(ptr_u64))).unwrap();
+    let derived_view = bg.push_local(local_meta(ty(ptr_fcu))).unwrap();
     bg
         .push_env_param(
             RuntimeEnvParam { local: eg0, hole_index: 0u16, by_pointer: false, ty: lift_ptr_fcu },
