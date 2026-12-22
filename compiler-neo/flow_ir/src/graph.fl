@@ -114,13 +114,13 @@ where
 
     pub spec fn region_view(*self) -> MemoryView = self.regions.buffer();
 
-    pub spec fn extra_view(*self) -> MemoryView = self.extra.buffer();
+    pub spec fn extra_view(*self) -> MemoryView = self.extra.storage_view();
 
-    pub spec fn state_view(*self) -> MemoryView = self.state_chains.buffer();
+    pub spec fn state_view(*self) -> MemoryView = self.state_chains.storage_view();
 
-    pub spec fn undo_view(*self) -> MemoryView = self.undo_log.buffer();
+    pub spec fn undo_view(*self) -> MemoryView = self.undo_log.storage_view();
 
-    pub spec fn env_view(*self) -> MemoryView = self.envs.buffer();
+    pub spec fn env_view(*self) -> MemoryView = self.envs.storage_view();
 
     pub fn try_new(physical_key: PhysicalCodegenKey, symbol: SymId) -> !AllocErr Self {
         var chains = Vec<StateChainKind, .A = A, .allocator = alloc>.try_with_capacity(4usize)!;
@@ -157,7 +157,7 @@ where
 
     pub fn ops_slice(*self) -> &self.hot_view() Slice<FlowOpKind> = self.hot.col(.op);
 
-    pub fn extra_slice(*self) -> &self.extra_view() Slice<u32> = self.extra.as_slice();
+    pub fn extra_slice(*self) -> &self.extra.buffer() Slice<u32> = self.extra.as_slice();
 
     -- 精确按列步长求和统计活字节数（绝不乘以带对齐填充的行结构体 size_of）
     pub fn live_bytes(*self) -> usize {

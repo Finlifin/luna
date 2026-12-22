@@ -122,9 +122,9 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub spec fn tables_view(*self) -> MemoryView = self.tables.buffer();
+    pub spec fn tables_view(*self) -> MemoryView = self.tables.storage_view();
 
-    pub spec fn traces_view(*self) -> MemoryView = self.traces.buffer();
+    pub spec fn traces_view(*self) -> MemoryView = self.traces.storage_view();
 
     pub fn new() -> Self {
         Self {
@@ -615,7 +615,7 @@ where
         modify(pressure)
             and read(sol, .heap)
             and write(.heap)
-            and kill(pressure.buffer(), .heap)
+            and kill(pressure.sub_view(0usize, pressure.length()), .heap)
             and system(),
 {
     let n = if pressure.len() < sol.vertex_live.len() { pressure.len() } else { sol.vertex_live.len() }

@@ -186,7 +186,7 @@ where
 
     pub spec fn bounds_view(*self) -> MemoryView = self.bounds.buffer();
 
-    pub spec fn parent_view(*self) -> MemoryView = self.v_parent.buffer();
+    pub spec fn parent_view(*self) -> MemoryView = self.v_parent.storage_view();
 
     pub fn new() -> Self {
         Self {
@@ -1242,7 +1242,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub spec fn words_view(*self) -> MemoryView = self.words.buffer();
+    pub spec fn words_view(*self) -> MemoryView = self.words.sub_view(0usize, self.words.length());
 
     pub fn try_new(rows: usize, n_vars: usize) -> !AllocErr Self {
         let stride = if n_vars == 0usize { 1usize } else { (n_vars + 63usize) / 64usize }

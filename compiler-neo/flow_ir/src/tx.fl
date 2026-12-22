@@ -49,7 +49,11 @@ impl FlowTx {
         requires A :- Allocator,
         quote alloc: lift *A,
         outcomes
-            modify(graph) and kill(graph.undo_view(), .heap) and read(.heap) and write(.heap) and system(),
+            modify(graph)
+                and kill(graph.undo_log.sub_view(0usize, graph.undo_log.length()), .heap)
+                and read(.heap)
+                and write(.heap)
+                and system(),
     {
         -- 显式解构履行 Linear 线性消费义务（E7409）
         let FlowTx { mark } = self;
@@ -68,10 +72,10 @@ impl FlowTx {
                     graph.hot_view(),
                     graph.cold_view(),
                     graph.region_view(),
-                    graph.extra_view(),
-                    graph.state_view(),
-                    graph.undo_view(),
-                    graph.env_view(),
+                    graph.extra.sub_view(0usize, graph.extra.length()),
+                    graph.state_chains.sub_view(0usize, graph.state_chains.length()),
+                    graph.undo_log.sub_view(0usize, graph.undo_log.length()),
+                    graph.envs.storage_view(),
                     .heap,
                 )
                 and read(.heap)
