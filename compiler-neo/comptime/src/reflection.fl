@@ -145,7 +145,13 @@ impl:reflection Vm {
                 return error ComptimeErr.InvalidBody while domain != TermId.ty_type;
                 return ComptimeVal.from_term_id(proof.ty);
             }
-            return error ComptimeErr.InvalidQuote while domain != proof.ty and domain != TermId.ty_any;
+            let assignable =
+                domain == proof.ty
+                    or domain == TermId.ty_any
+                    or (pool.tag_of(proof.ty) == RawTermTag.contextual_code
+                        and pool.tag_of(domain) == RawTermTag.contextual_code
+                        and pool.code_expr_assignable(proof.ty, domain));
+            return error ComptimeErr.InvalidQuote while not assignable;
             return input;
         }
         let evidence = self.unpack(input, TermId.ty_any)!;

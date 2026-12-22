@@ -1019,3 +1019,39 @@ test p0_wave17_f16_bf16_exact_body_nodes_and_comptime_arithmetic {
     std.panic.assert_eq(fc.ref.pool.tag_of(f16_t), RawTermTag.val_f16);
     std.panic.assert_eq(fc.ref.pool.data_of(f16_t), 0x3955u32);
 }
+
+test same_named_exported_traits_across_packages_resolve_without_hiding_each_other {
+    let pkg_a =
+        "pub trait RngCore { fn next_u64(*self) -> u64; } "
+        "pub fn pull(rng: *R) -> u64 where R :- RngCore { rng.next_u64() } "
+        "trait Hidden { fn secret(*self) -> u32; } "
+        "impl Hidden for u32 { fn secret(*self) -> u32 { 7u32 } }";
+    let pkg_b =
+        "pub trait RngCore { fn next_u64(*self) -> u64; fn try_fill(*self) -> bool; } "
+        "pub struct Seeded { v: u64, } "
+        "impl RngCore for Seeded { "
+        "    fn next_u64(*self) -> u64 { self.v.* } "
+        "    fn try_fill(*self) -> bool { true } "
+        "} "
+        "pub fn generic_pull(rng: *R) -> u64 where R :- RngCore { rng.next_u64() } "
+        "pub fn concrete_pull(s: *Seeded) -> u64 { let _ = s.try_fill(); s.next_u64() }";
+    let ok = check_two_packages(pkg_a, pkg_b);
+    std.panic.assert_eq(ok.error_count, 0usize);
+
+    -- Negative 1: private trait in another package stays invisible (E2201).
+    let priv_bad = check_two_packages(pkg_a, "pub fn bad(x: u32) -> u32 { x.secret() }");
+    std.panic.assert(priv_bad.has_code(diag_codes.E2201.number));
+
+    -- Negative 2: receiver implementing BOTH same-named traits rejects as ambiguous (E2601).
+    let both_bad =
+        check_two_packages(
+            pkg_a,
+            "use vault.RngCore as VaultRng; "
+            "pub trait RngCore { fn next_u64(*self) -> u64; } "
+            "pub struct Dual {} "
+            "impl VaultRng for Dual { fn next_u64(*self) -> u64 { 1u64 } } "
+            "impl RngCore for Dual { fn next_u64(*self) -> u64 { 2u64 } } "
+            "pub fn bad(d: *Dual) -> u64 { d.next_u64() }",
+        );
+    std.panic.assert(both_bad.has_code(diag_codes.E2601.number));
+}

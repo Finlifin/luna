@@ -322,7 +322,11 @@ impl LanguageItems {
                     record(result.ref.records, result.ref.record_keys, owner.name, id);
                 }
                 continue while owner.item_tag != .trait_def;
-                if primary or (trusted(input, file.pkg.*) and fc.strings.get(owner.name) == "AsCell") {
+                if
+                    primary
+                        or (trusted(input, file.pkg.*)
+                            and (fc.strings.get(owner.name) matches "AsCell"? or "Send"? or "Sync"?))
+                {
                     record(result.ref.runtime, result.ref.runtime_keys, owner.name, id);
                     order.push(owner.name);
                 }

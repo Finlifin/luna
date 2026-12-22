@@ -6,8 +6,8 @@ use input.UnitInput;
 use luna_base.{DeclId, StagePhase}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
-use luna_pool.TypeRef;
-use requirements.Requirements;
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef, data_is_term}
+use requirements.{Requirements, TraitQuery}
 use sigs.Binder;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -126,6 +126,264 @@ fn check(fc: *Fcu, file: UnitInput, owner: DeclId, node: HirNodeId) -> !ElabErr 
     condition(fc, file, owner, node, walk.ref)
 }
 
+fn verify_marker_type(
+    tq: *TraitQuery<fc>,
+    target_trait: DeclId,
+    phase: StagePhase,
+    ty: TermId,
+    visited: *Vec<TermId>,
+    depth: u32,
+) -> !ElabErr void where quote fc: *Fcu {
+    return while visited.contains(ty);
+    return error ElabErr.BudgetExhausted while depth > 24u32;
+    visited.push(ty);
+
+    let pool = fc.pool;
+    return while pool.sort(ty) != .ty;
+    return error ElabErr.TypeMismatch while ty == TermId.ty_continuation;
+
+    let tag = pool.tag_of(ty);
+    tag match {
+        .pointer or .contextual_closure => return error ElabErr.TypeMismatch,
+        .primitive
+        or .primitive_bitvec
+        or .domain_marker
+        or .function
+        or .pure_function
+        or .unsafe_function
+        or .comptime_function
+        or .nf_function
+        or .nf_function_collected => return,
+        .optional or .lift_op => {
+            let inner = TermId.from_raw(pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
+            return verify_marker_type<fc>(tq, target_trait, phase, inner, visited, depth + 1u32);
+        },
+        .effect_qualified or .refinement => {
+            let inner =
+                TermId
+                    .from_raw(pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!)
+                    .ok_or(ElabErr.InvalidType)!;
+            return verify_marker_type<fc>(tq, target_trait, phase, inner, visited, depth + 1u32);
+        },
+        .deferred_error_result => {
+            let inner =
+                TermId
+                    .from_raw(pool.extra_word(ty, 1usize).ok_or(ElabErr.InvalidType)!)
+                    .ok_or(ElabErr.InvalidType)!;
+            return verify_marker_type<fc>(tq, target_trait, phase, inner, visited, depth + 1u32);
+        },
+        .error_qualified => {
+            let result =
+                TermId
+                    .from_raw(pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!)
+                    .ok_or(ElabErr.InvalidType)!;
+            verify_marker_type<fc>(tq, target_trait, phase, result, visited, depth + 1u32)!;
+            for i in 2usize..pool.extra_slice(ty).len_usize() {
+                let err_ty =
+                    TermId
+                        .from_raw(pool.extra_word(ty, i).ok_or(ElabErr.InvalidType)!)
+                        .ok_or(ElabErr.InvalidType)!;
+                verify_marker_type<fc>(tq, target_trait, phase, err_ty, visited, depth + 1u32)!;
+            }
+            return;
+        },
+        .record => {
+            let count = pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!.as(usize);
+            for i in 0usize..count {
+                let fty =
+                    TermId
+                        .from_raw(pool.extra_word(ty, 2usize * i + 2usize).ok_or(ElabErr.InvalidType)!)
+                        .ok_or(ElabErr.InvalidType)!;
+                verify_marker_type<fc>(tq, target_trait, phase, fty, visited, depth + 1u32)!;
+            }
+            return;
+        },
+        .closure_qualified or .closure_context_value => {
+            if ty != TermId.val_empty_closure_ctx {
+                let first = (tag == RawTermTag.closure_qualified).select(2usize, 1usize);
+                let n = pool.extra_slice(ty).len_usize();
+                let count = pool.extra_word(ty, first - 1usize).ok_or(ElabErr.InvalidType)!;
+                return error ElabErr.InvalidType while n != first + count.as(usize);
+                for i in first..n {
+                    let item =
+                        TermId
+                            .from_raw(pool.extra_word(ty, i).ok_or(ElabErr.InvalidType)!)
+                            .ok_or(ElabErr.InvalidType)!;
+                    verify_marker_type<fc>(tq, target_trait, phase, item, visited, depth + 1u32)!;
+                }
+            }
+            return;
+        },
+        .normal_form_type => {
+            let head =
+                DeclId
+                    .new(pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!)
+                    .ok_or(ElabErr.InvalidType)!;
+            let meta = fc.metadata(head)! {
+                _ => return error ElabErr.InvalidType,
+            }
+            if meta.kind == .array {
+                let elem =
+                    TermId
+                        .from_raw(pool.extra_word(ty, 2usize).ok_or(ElabErr.InvalidType)!)
+                        .ok_or(ElabErr.InvalidType)!;
+                return verify_marker_type<fc>(tq, target_trait, phase, elem, visited, depth + 1u32);
+            }
+            if meta.kind == .product {
+                let items_term =
+                    TermId
+                        .from_raw(pool.extra_word(ty, 2usize).ok_or(ElabErr.InvalidType)!)
+                        .ok_or(ElabErr.InvalidType)!;
+                let items = pool.product_items(items_term)! {
+                    _ => return error ElabErr.InvalidType,
+                }
+                for i in 0usize..items.len() {
+                    verify_marker_type<
+                        fc>(tq, target_trait, phase, items.get(i).unwrap(), visited, depth + 1u32)!;
+                }
+                return;
+            }
+            tq.check_trait(TypeRef.pure_core(ty), target_trait, Slice<TypeRef>.empty(), phase)
+        },
+        _ => tq.check_trait(TypeRef.pure_core(ty), target_trait, Slice<TypeRef>.empty(), phase),
+    }
+}
+
+fn subst_core_type(
+    pool: *SemanticPool,
+    id: TermId,
+    args: Slice<TermId>,
+    depth: u32,
+    .path: bool = false,
+) -> TermId {
+    return id while args.is_empty() or depth >= 64u32;
+    let tag = pool.tag_of(id);
+    if tag matches .bound or .bound_large {
+        let (level, index, sort) = pool.bound_parts(id);
+        return id while level < depth or (path and sort == 2u32);
+        if level == depth {
+            return id while index.as(usize) >= args.len();
+            let replacement = args[index.as(usize)].*;
+            return pool.try_lift_under_binders(replacement, depth).unwrap();
+        }
+        return pool.try_bound(level - 1u32, index, sort).unwrap();
+    }
+    if data_is_term(tag) {
+        let data = pool.data_of(id);
+        let inner = subst_core_type(pool, TermId.from_raw(data).unwrap(), args, depth, .path = path);
+        return id while inner.raw_u32() == data;
+        return pool.alloc_term(tag, inner.raw_u32());
+    }
+    let n = pool.extra_slice(id).len_usize();
+    return id while n == 0usize;
+    let inner_depth = if tag == RawTermTag.function { depth + 1u32 } else { depth }
+    var words = Vec<u32>.new();
+    var changed = false;
+    for i in 0usize..n {
+        let raw = pool.extra_word(id, i).unwrap();
+        var w = raw;
+        if pool.extra_is_term(id, i) {
+            let nested_path =
+                path
+                    or (i == 2usize
+                        and tag == RawTermTag.refinement
+                        and pool.extra_word(id, 1usize) == TermId.ty_reachability.raw_u32());
+            w =
+                subst_core_type(pool, TermId.from_raw(raw).unwrap(), args, inner_depth, .path = nested_path)
+                    .raw_u32();
+        }
+        changed = changed or w != raw;
+        words.push(w);
+    }
+    if
+        tag == RawTermTag.contextual_closure
+            and n == 2usize
+            and words.get(0usize) == TermId.val_empty_closure_ctx.raw_u32()
+    {
+        return TermId.from_raw(words.get(1usize).unwrap()).unwrap();
+    }
+    return id while not changed;
+    pool.intern(tag, 0u32, words.as_slice())
+}
+
+fn verify_structural_marker(
+    file: UnitInput,
+    owner: DeclId,
+    node: HirNodeId,
+    subject: TermId,
+    target_trait: DeclId,
+    unit: *UnitElab,
+    pt: *PerThread<fc>,
+    phase: StagePhase,
+    active: *Construction,
+) -> !ElabErr void where quote fc: *Fcu {
+    return error ElabErr.InvalidDeclaration while not infra_impls
+        .is_structural_marker_in_overlay<fc>(unit.overlay, target_trait);
+
+    let pool = fc.pool;
+    let tag = pool.tag_of(subject);
+    return error ElabErr.TypeMismatch while not (tag matches .nominal or .nominal_nullary);
+    let subj_raw = if tag == RawTermTag.nominal_nullary {
+        pool.data_of(subject)
+    } else {
+        pool.extra_word(subject, 0usize).ok_or(ElabErr.InvalidType)!
+    }
+    let subj_decl = DeclId.new(subj_raw).ok_or(ElabErr.InvalidDeclaration)!;
+    let meta = fc.metadata(subj_decl)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+    return error ElabErr.TypeMismatch while not (meta.kind
+        matches .structure
+        or .enumeration
+        or .transparent
+        or .packed_byte
+        or .packed_bit
+        or .shared_storage);
+
+    var inputs = Vec<TermId>.new();
+    let n = pool.extra_slice(subject).len_usize();
+    for i in 2usize..n.max(2usize) {
+        let core =
+            TermId
+                .from_raw(pool.extra_word(subject, i).ok_or(ElabErr.InvalidType)!)
+                .ok_or(ElabErr.InvalidType)!;
+        inputs.push(core);
+    }
+    var fields = Vec<TermId>.new();
+    for i in 0usize..meta.fields.len_usize() {
+        let field = fc.field_type(subj_decl, i).ok_or(ElabErr.InvalidType)!;
+        fields.push(subst_core_type(pool, field, inputs.as_slice(), 0u32));
+    }
+    var tq = TraitQuery<
+        fc> { construction: active, pt: pt, u: unit, input: file, caller: owner, site: node }
+    var visited = Vec<TermId>.new();
+    visited.push(subject);
+    for i in 0usize..fields.len() {
+        verify_marker_type<fc>(tq.ref, target_trait, phase, fields.get(i).unwrap(), visited.ref, 0u32)!;
+    }
+}
+
+fn check_structural_impl(
+    fc: *Fcu,
+    file: UnitInput,
+    owner: DeclId,
+    node: HirNodeId,
+    active: *Construction,
+) -> !ElabErr void {
+    var b = Binder.open(fc, file, owner)!;
+    var unit = UnitElab.new(owner);
+    ingest.register_protocols<fc>(file, unit.ref);
+    infra_contracts.bind<fc>(unit.ref, file, owner)!;
+    let subject = b.ref.subject()!;
+    let edge? = b.ref.expression(b.owner.node, 0usize) else { return error ElabErr.InvalidDeclaration; }
+    var trait_args = Vec<TermId>.new();
+    let target_trait = infra_impls.trait_head(b.ref, edge, trait_args.ref, .subject = subject)!;
+    return error ElabErr.InvalidDeclaration while not trait_args.is_empty();
+    let phase: StagePhase = if b.owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
+    var pt = PerThread<fc>.new(0u8);
+    verify_structural_marker<fc>(file, owner, node, subject, target_trait, unit.ref, pt.ref, phase, active)
+}
+
 fn condition(
     fc: *Fcu,
     file: UnitInput,
@@ -133,6 +391,10 @@ fn condition(
     node: HirNodeId,
     active: *Construction,
 ) -> !ElabErr void {
+    let guard_node = file.hir.node(node).unwrap();
+    if guard_node.flags == 1u16 {
+        return check_structural_impl(fc, file, owner, node, active);
+    }
     var b = Binder.open(fc, file, owner)!;
     var unit = UnitElab.new(owner);
     ingest.register_protocols<fc>(file, unit.ref);
@@ -148,7 +410,61 @@ fn condition(
         inputs: Slice<TypeRef>.empty(),
         phase: phase,
     }
-    for i in 0usize..file.hir.node(node).unwrap().children.len_usize() {
+    for i in 0usize..guard_node.children.len_usize() {
         prove<fc>(q.ref, b.ref.child(node, i)!, 0u32)!;
     }
+}
+
+test structural_marker_guard_verifies_send_sync_recursively_and_rejects_raw_pointers {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub unsafe trait Send {} "
+        "pub unsafe trait Spoof {} "
+        "pub struct Good { a: u32, b: ?bool, } "
+        "pub struct Bad { ptr: *u8, } "
+        "pub struct Wrap where T { val: T, } "
+        "pub struct Holder where T { item: T, } "
+        "pub newtype GoodNew = u32; "
+        "pub newtype BadNew = *u8; "
+        "unsafe impl Send for Good {} "
+        "unsafe impl Send for Bad {} "
+        "unsafe impl Send for Wrap<T> where T :- Send {} "
+        "unsafe impl Send for Wrap<T> where T {} "
+        "unsafe impl Send for GoodNew {} "
+        "unsafe impl Send for BadNew {} "
+        "unsafe impl Send for Holder<u32> {} "
+        "unsafe impl Send for Holder<*u8> {} "
+        "unsafe impl Spoof for Good {}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+        let built = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+            luna_base.emit_diag(_) => std.panic.panic("collect_impls"),
+        }
+        built.unwrap();
+    }
+    fc.ref.impl_index.* = builder.freeze();
+
+    var checked = 0usize;
+    for i in 0usize..file.owner_count() {
+        let owner = file.owners_slice()[i].*;
+        continue while owner.item_tag != .impl_trait_def;
+        let id = input.decl(i).unwrap();
+        var walk = Construction { file: input }
+        walk.active.push(id);
+        let res = check_structural_impl(fc.ref, input, id, owner.node, walk.ref);
+        if checked == 0usize or checked == 2usize or checked == 4usize or checked == 6usize {
+            res.unwrap();
+        } else if checked == 1usize or checked == 3usize or checked == 5usize or checked == 7usize {
+            std.panic.assert(res matches error ElabErr.TypeMismatch);
+        } else {
+            std.panic.assert(res matches error ElabErr.InvalidDeclaration);
+        }
+        checked += 1usize;
+    }
+    std.panic.assert_eq(checked, 9usize);
 }

@@ -378,15 +378,29 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return false while not self.checking_inline.*;
         var actual = raw_actual;
         var target = raw_target;
-        for _ in 0usize..16usize {
+        for depth in 0usize..16usize {
             let a? = self.value_operand(actual) else { return false; }
             let t? = self.value_operand(target) else { return false; }
             return false while a.env != t.env;
             let a_tag = fc.pool.tag_of(a.core);
             let t_tag = fc.pool.tag_of(t.core);
-            if a_tag == RawTermTag.comptime_call and t_tag == RawTermTag.comptime_call {
-                return not luna_pool.all_closed(fc.pool, [a.core].as_slice())
+            let a_open =
+                a_tag == RawTermTag.comptime_call
+                    and not luna_pool.all_closed(fc.pool, [a.core].as_slice());
+            let t_open =
+                t_tag == RawTermTag.comptime_call
                     and not luna_pool.all_closed(fc.pool, [t.core].as_slice());
+            if a_open and t_open {
+                return true;
+            }
+            if
+                (a_open or t_open)
+                    and depth == 0usize
+                    and self.checking_inline_loop.*
+                    and not self.unit.*.type_tests.is_empty()
+            {
+                return not (self.unit.*.ptc.prove(.ty_eq(a.core, t.core), .pool = fc.pool)
+                    matches .refuted(_));
             }
             if
                 (a_tag == RawTermTag.pointer and t_tag == RawTermTag.pointer)
@@ -439,6 +453,14 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                         );
                 return error self.reject(ElabErr.TypeMismatch, luna_base.diag_codes.E2202, msg.as_str());
             }
+        }
+        if
+            self.phase() == .comptime_phase
+                and actual == ty(TermId.ty_any)
+                and not target.has_runtime_env()
+                and (fc.pool.tag_of(target.core) matches .contextual_code or .code_pattern)
+        {
+            return self.emit(n, RawOp.reflect_unary, pack_sub(RawOp.VALUE_AS, e.raw_u32()), target);
         }
         if self.equal_operand(n, e, actual, target)! is equal? do {
             return equal;
@@ -533,6 +555,10 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         {
             return y while fc.pool.code_expr_assignable(x.core, y.core);
             return x while fc.pool.code_expr_assignable(y.core, x.core);
+        }
+        if self.phase() == .comptime_phase {
+            return x while x == ty(TermId.ty_any) and not y.has_runtime_env();
+            return y while y == ty(TermId.ty_any) and not x.has_runtime_env();
         }
         error ElabErr.TypeMismatch
     }
@@ -1150,4 +1176,58 @@ test spec_member_recognizes_mounted_abstract_spec_decl_without_source_or_summary
     std.panic.assert(fc.ref.summary(spec_id).unwrap().is_none());
     std.panic.assert(spec_member(fc.ref, spec_id).unwrap());
     std.panic.assert(not spec_member(fc.ref, plain_id).unwrap());
+}
+
+test open_comptime_call_in_deferred_inline_control_defers_unless_refuted {
+    var code = 0u16;
+    let defs =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "pub pure comptime fn TupleElemType(es: List<Type>, idx: usize) -> Type { str } "
+        "fn mk_elem_ptr(p: *S) -> &p *R where S, R; "
+        "impl Tuple<.Es = Es> where Es: List<Type> { "
+        "    pub pure comptime fn arity() -> usize { 1usize } "
+        "    pub pure comptime fn ElementType(index: usize) -> Type { TupleElemType(Es, index) } "
+        "    pub fn elem_ptr(*self, comptime index: usize) -> &self *TupleElemType(Es, index) { "
+        "        mk_elem_ptr<Self, TupleElemType(Es, index)>(self) "
+        "    } "
+        "} "
+        "fn write_slot(ptr: *T, value: T) where T; ";
+
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(p: *Tup, s: str, opt: ?str) where Tup: Type, requires Type.predicates.is_tuple(Tup) {{ "
+                "inline for i in 0usize..Tup.arity() {{ "
+                "    const F: Type = Tup.ElementType(i); "
+                "    let fp = p.elem_ptr(i); "
+                "    inline if F == str {{ write_slot(fp, s); }} else {{ write_slot(fp, opt); }} "
+                "}} }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("open TupleElemType inline_for write failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+
+    -- Negative: explicit PTC refutation (`inline if F != str`) still rejects writing `str` into `*F`.
+    let refuted =
+        std
+            .fmt
+            .format(
+                "{}fn bad(p: *Tup, s: str) where Tup: Type, requires Type.predicates.is_tuple(Tup) {{ "
+                "inline for i in 0usize..Tup.arity() {{ "
+                "    const F: Type = Tup.ElementType(i); "
+                "    let fp: *F = mk_elem_ptr<Tup, F>(p); "
+                "    inline if F != str {{ write_slot(fp, s); }} "
+                "}} }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(refuted.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

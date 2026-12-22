@@ -593,6 +593,34 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     no = self.coerce(n, e, x)!;
                 } else if fc.pool.tag_of(y.core) == RawTermTag.optional and self.operand_type(y) == x {
                     yes = self.coerce(n, yes, y)!;
+                } else if self.phase() == .comptime_phase {
+                    if
+                        x == ty(TermId.ty_any)
+                            and not y.has_runtime_env()
+                            and not (fc.pool.tag_of(y.core) matches .contextual_code or .code_pattern)
+                    {
+                        no =
+                            self
+                                .emit(
+                                    n,
+                                    RawOp.reflect_unary,
+                                    luna_body_ir.pack_sub(RawOp.ERASE_ANY, e.raw_u32()),
+                                    x,
+                                );
+                    } else if
+                        y == ty(TermId.ty_any)
+                            and not x.has_runtime_env()
+                            and not (fc.pool.tag_of(x.core) matches .contextual_code or .code_pattern)
+                    {
+                        yes =
+                            self
+                                .emit(
+                                    n,
+                                    RawOp.reflect_unary,
+                                    luna_body_ir.pack_sub(RawOp.ERASE_ANY, yes.raw_u32()),
+                                    y,
+                                );
+                    }
                 }
             }
         }
@@ -781,8 +809,11 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                                 .value_operand(self.value_type(widened))
                                 .unwrap_or(self.value_type(widened));
                         if
-                            fc.pool.tag_of(b_op.core) == RawTermTag.optional
-                                and self.operand_type(b_op) == a_op
+                            (fc.pool.tag_of(b_op.core) == RawTermTag.optional
+                                and self.operand_type(b_op) == a_op)
+                                or (self.phase() == .comptime_phase
+                                    and b_op == ty(TermId.ty_any)
+                                    and not a_op.has_runtime_env())
                         {
                             u.scheduler.commit(r_sched);
                             no = widened;
@@ -907,7 +938,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 .TypeMismatch,
                 "cannot propagate `?` into a non-optional return type",
             ) while fc.pool.tag_of(result.core) != RawTermTag.optional;
-        let value = self.check(self.child(n, 0usize)!, null)!;
+        let value = self.check(self.child(n, 0usize)!, null, .deliver_value = true)!;
         let subject = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
 
         return error self

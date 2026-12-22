@@ -91,6 +91,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     open_selector: bool = false,
     const_initializer: bool = false,
     checking_inline: bool = false,
+    checking_inline_loop: bool = false,
     observing_inline: bool = false,
     probe_receiver: ?TermId = null,
     inline_store: ?operators.InlineStore = null,
