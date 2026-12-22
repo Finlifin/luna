@@ -69,7 +69,7 @@ impl CharSet<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.ranges.buffer())
+                and kill(self.ranges.buffer(), self.ranges.sub_view(0usize, self.ranges.length()))
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
@@ -82,7 +82,7 @@ impl CharSet<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.ranges.buffer())
+                and kill(self.ranges.buffer(), self.ranges.sub_view(0usize, self.ranges.length()))
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
