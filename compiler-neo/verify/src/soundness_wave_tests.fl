@@ -5237,6 +5237,19 @@ test wave21a_rc4_as_cell_ptr_from_addr_field_normalization {
     let rd_v_addr = b.push_expr(RawOp.read_ptr, f_v_ptr.raw_u32().as(u64), ty(TermId.ty_usize));
     let pfa_v = b.push_expr(RawOp.mem_spec_unary, pack_sub(1u8, rd_v_addr.raw_u32()), ty(ptr_u8));
 
+    let folded =
+        b.push_expr(RawOp.mem_spec_unary, pack_sub(1u8, rd_v_addr.raw_u32()), ty(TermId.ty_memory_view));
+    let range = b.push_expr(RawOp.lit_u64, 1u64, ty(TermId.ty_usize));
+    let ranged =
+        b
+            .push_expr(
+                RawOp.mem_ref_cell_view,
+                pack2(pfa_v.raw_u32(), range.raw_u32()),
+                ty(TermId.ty_memory_view),
+            );
+    let whole =
+        b.push_expr(RawOp.mem_ref_cell_view, pack2(pfa_v.raw_u32(), u32.MAX), ty(TermId.ty_memory_view));
+
     -- 4. Adversarial B: `ptr_from_addr(pair.ptr)` (field type `*u8 != usize`) -> stays `param 1.1`.
     let r_p2 = b.local_read(l_pair).unwrap();
     let f_p_ptr = b.push_expr(RawOp.field, pack2(r_p2.raw_u32(), 1u32), ty(ptr_u8));
@@ -5245,6 +5258,21 @@ test wave21a_rc4_as_cell_ptr_from_addr_field_normalization {
     let root = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
     let body = b.finish(root).unwrap();
     let site = ExprId.new(0u32).unwrap();
+
+    -- Folded and explicit unranged views must publish the same kill
+    -- boundary, with a bare cast and a range as negative controls.
+    let nodes = [pfa_v, folded, ranged, whole];
+    var places = Vec<Place>.new();
+    var kinds = Vec<u8>.new();
+    for i in 0usize..nodes.as_slice().len() {
+        contracts.views(pool, body.ref, nodes[i].*, places.ref, 0u32, .kill_kinds = kinds.ref).unwrap();
+    }
+    std.panic.assert_eq(kinds.len(), 4usize);
+    std.panic.assert_eq(kinds.get(0usize).unwrap(), 0u8);
+    std.panic.assert_eq(kinds.get(1usize).unwrap(), 1u8);
+    std.panic.assert_eq(kinds.get(2usize).unwrap(), 0u8);
+    std.panic.assert_eq(kinds.get(3usize).unwrap(), 1u8);
+    std.panic.assert_eq(places.get(1usize), places.get(3usize));
 
     var out_s = Vec<Place>.new();
     contracts.views(pool, body.ref, pfa_s, out_s.ref, 0u32).unwrap();

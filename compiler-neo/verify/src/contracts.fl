@@ -314,6 +314,17 @@ fn view_step(
     }
 }
 
+-- Both explicit refcells and folded address-to-cell projections carry
+-- the same allocation boundary. Only an indirect terminal can denote
+-- backing storage. A range never inherits the whole allocation marker.
+fn mark_cell_roots(out: *Vec<Place>, first: usize, kinds: *Vec<u8>, unranged: bool) {
+    sync_kill_kinds(kinds, out.len());
+    for i in first..out.len() {
+        let indirect = builtin.math.bit_and(out.get(i).unwrap().indirect, 1u32) != 0u32;
+        kinds.set(i, (unranged and indirect).select(1u8, 0u8));
+    }
+}
+
 fn sync_kill_kinds(kill_kinds: ?*Vec<u8>, target_len: usize) {
     if kill_kinds is kinds? do {
         while kinds.len() < target_len {
@@ -775,6 +786,14 @@ fn views(
                 }
             }
             views(pool, body, target, out, depth + 1u32, .bindings = bindings, .fc = fc)!;
+
+            -- A pointer result is only a cast. A MemoryView result
+            -- includes the unranged refcell consumed by spec projection.
+            if kill_kinds is kinds? do {
+                if body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core == TermId.ty_memory_view {
+                    mark_cell_roots(out, start_len, kinds, true);
+                }
+            }
         },
         .spec_op(.cell { target: x, range }) => {
             views(
@@ -788,18 +807,7 @@ fn views(
                 .fc = fc,
             )!;
             if kill_kinds is kinds? do {
-                while kinds.len() < out.len() {
-                    kinds.push(0u8);
-                }
-                for i in start_len..out.len() {
-                    if
-                        range.is_none() and builtin.math.bit_and(out.get(i).unwrap().indirect, 1u32) != 0u32
-                    {
-                        kinds.set(i, 1u8);
-                    } else {
-                        kinds.set(i, 0u8);
-                    }
-                }
+                mark_cell_roots(out, start_len, kinds, range.is_none());
             }
         },
         .spec_op(.unary { kind: _, operand: x })
