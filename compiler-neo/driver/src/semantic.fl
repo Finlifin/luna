@@ -2006,3 +2006,194 @@ test upstream_cache_with_upstream_derives_builds_and_tests_natively {
     }
     cleanup_upstream_fixture(root.as_str());
 }
+
+test upstream_cache_mounted_specialization_of_private_methods_and_inline_if {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-up-spec-{}-{}", std.process.id(), stamp);
+    let dep_dir = std.fmt.format("{}/dep/src", root.as_str());
+    let app_dir = std.fmt.format("{}/app/src", root.as_str());
+    let cache_dir = std.fmt.format("{}/cache", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(dep_dir.as_str()).unwrap();
+    std.fs.create_dir_all(app_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/package.fl", root.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"specdep\", version: \"1.0.0\", entry: \"src/lib.fl\" }",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/src/core.fl", root.as_str()).as_str(),
+            "use extra;\n"
+            "pub struct Boxed where T {\n"
+            "    private secret: u32,\n"
+            "    pub value: T,\n"
+            "}\n"
+            "private fn local_priv_helper(x: u32) -> u32 {\n"
+            "    x + 2u32\n"
+            "}\n"
+            "impl Boxed<T> where T {\n"
+            "    pub fn make(seed: u32, v: T) -> Self {\n"
+            "        Self { secret: seed, value: v }\n"
+            "    }\n"
+            "    private fn push_reserved(*self, delta: u32) -> u32 {\n"
+            "        self.secret.* = self.secret.* + delta;\n"
+            "        self.secret.*\n"
+            "    }\n"
+            "    fn pkg_inner(*self) -> u32 {\n"
+            "        self.secret.* + 1u32\n"
+            "    }\n"
+            "    pub fn compute(*self, comptime FLAG: bool) -> u32 {\n"
+            "        inline if FLAG {\n"
+            "            local_priv_helper(self.push_reserved(4u32) + self.extra_bonus())\n"
+            "        } else {\n"
+            "            local_priv_helper(self.pkg_inner() + extra.pkg_helper(2u32))\n"
+            "        }\n"
+            "    }\n"
+            "}\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/src/extra.fl", root.as_str()).as_str(),
+            "use core.Boxed;\n"
+            "fn pkg_helper(x: u32) -> u32 {\n"
+            "    x + 3u32\n"
+            "}\n"
+            "impl Boxed<T> where T {\n"
+            "    fn extra_bonus(*self) -> u32 {\n"
+            "        5u32\n"
+            "    }\n"
+            "}\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/src/lib.fl", root.as_str()).as_str(),
+            "use core;\n"
+            "use extra;\n"
+            "pub use core.Boxed;\n",
+        )
+        .unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/package.fl", root.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"app\", version: \"1.0.0\", entry: \"src/lib.fl\", "
+            "dependencies: { specdep: { path: \"../dep\" } } }",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/src/lib.fl", root.as_str()).as_str(),
+            "use specdep.Boxed;\n"
+            "pub struct Cell { pub v: u32 }\n"
+            "pub fn main() -> i32 {\n"
+            "    var b = Boxed<Cell>.make(10u32, Cell { v: 1u32 });\n"
+            "    let a = b.ref.compute(true);\n"
+            "    let c = b.ref.compute(false);\n"
+            "    (a + c + b.value.v).as(i32)\n"
+            "}\n",
+        )
+        .unwrap();
+
+    let app = std.fmt.format("{}/app", root.as_str());
+    let out_bin = join_paths(out_dir.as_str(), "app_spec_bin");
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.backend = requests.BackendKind.tpde;
+    opts.opt_level = 0u8;
+
+    -- 1. Cold build publishes upstream `.up.flimg` + `.up.flres` and executes natively.
+    let build_req = SemanticRequest {
+        path: app.as_str(),
+        cache_dir: cache_dir.as_str(),
+        output: out_bin.as_str(),
+    }
+    let cold_build = process(.build_cmd(.native_object), build_req, opts).unwrap();
+    assert_ok_response(cold_build.ref, "cold-spec-build");
+    var cold_cmd = std.process.Command.new(out_bin.as_str());
+    std.panic.assert_eq(linker.exit_code(cold_cmd.status().unwrap()), 44i32);
+
+    -- 2. Edit downstream only so warm build mounts upstream `.up.flimg` and specializes
+    --    `Boxed.compute` across private/package inherent methods and private free helpers.
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/src/lib.fl", root.as_str()).as_str(),
+            "use specdep.Boxed;\n"
+            "pub struct Cell { pub v: u32 }\n"
+            "pub fn main() -> i32 {\n"
+            "    var b = Boxed<Cell>.make(12u32, Cell { v: 1u32 });\n"
+            "    let a = b.ref.compute(true);\n"
+            "    let c = b.ref.compute(false);\n"
+            "    (a + c + b.value.v).as(i32)\n"
+            "}\n",
+        )
+        .unwrap();
+
+    var sources = SourceMap.new();
+    var diags = Vec<CompilerDiag>.new();
+    var fc = Fcu.new(opts.target);
+    let proj = read_project(build_req, opts, sources.ref, fc.ref.strings).unwrap();
+    let tier = select_upstream_tier(proj.ref).unwrap();
+    var bindings = codegen.Bindings {}
+    var exps = Vec<luna_resolve.ExpansionRecord>.new();
+    let attempt =
+        compile_mounted(
+            fc.ref,
+            proj.ref,
+            sources.ref,
+            diags.ref,
+            opts.jobs,
+            build_req.fuel,
+            "",
+            false,
+            bindings.ref,
+            exps.ref,
+            tier,
+            cache_dir.as_str(),
+            opts.target,
+        )
+            .unwrap();
+    std.panic.assert(attempt matches .compiled(_));
+    std.panic.assert_eq(fc.ref.mounted_image_count(), 1usize);
+    std.panic.assert(diags.is_empty());
+
+    let warm_build = process(.build_cmd(.native_object), build_req, opts).unwrap();
+    assert_ok_response(warm_build.ref, "warm-spec-build");
+    var warm_cmd = std.process.Command.new(out_bin.as_str());
+    std.panic.assert_eq(linker.exit_code(warm_cmd.status().unwrap()), 48i32);
+
+    std.fs.read_dir(out_dir.as_str()) match {
+        entries! => {
+            for i in 0usize..entries.len() {
+                let p = join_paths(out_dir.as_str(), entries[i].file_name());
+                std.fs.remove_file(p.as_str())! {
+                    _ => {},
+                }
+            }
+        },
+        error _ => {},
+    }
+    std.fs.remove_dir(out_dir.as_str())! {
+        _ => {},
+    }
+    std.fs.remove_file(std.fmt.format("{}/dep/src/core.fl", root.as_str()).as_str())! {
+        _ => {},
+    }
+    std.fs.remove_file(std.fmt.format("{}/dep/src/extra.fl", root.as_str()).as_str())! {
+        _ => {},
+    }
+    cleanup_upstream_fixture(root.as_str());
+}
