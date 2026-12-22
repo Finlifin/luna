@@ -39,7 +39,7 @@ where
 
     pub fn clear_all(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.runs.sub_view(0usize, self.runs.length())) and kill(.heap) and system(),
     {
         self.runs.clear();
     }
@@ -144,7 +144,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buffer())
+                and kill(self.runs.storage_view())
                 and kill(.heap)
                 and system(),
     {
@@ -182,7 +182,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buffer())
+                and kill(self.runs.storage_view())
                 and kill(.heap)
                 and system(),
     {
@@ -203,7 +203,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buffer())
+                and kill(self.runs.storage_view())
                 and kill(.heap)
                 and system(),
     {
@@ -222,7 +222,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buffer())
+                and kill(self.runs.storage_view())
                 and kill(.heap)
                 and system(),
     {
