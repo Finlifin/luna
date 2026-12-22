@@ -155,7 +155,12 @@ pub fn schedule_pre_ra(
     target: RegTargetConfig,
     lat_of: fn(u16) -> u16,
     .pressure_margin: usize = 2usize,
-) -> !SchedErr PreRaSchedResult where A :- Allocator, quote alloc: lift *A {
+) -> !SchedErr PreRaSchedResult
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and kill(.heap) and system(),
+{
     let insts = func.block_inst_slice(block);
     let n = insts.len();
     var ddg = build_block_ddg(func, block, lat_of, .post_ra = false, .target = target)!;
@@ -392,7 +397,12 @@ pub fn schedule_post_ra(
     profile: MicroArchProfile,
     desc_of: fn(u16) -> SchedInstDesc,
     .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
-) -> !SchedErr PostRaSchedResult where A :- Allocator, quote alloc: lift *A {
+) -> !SchedErr PostRaSchedResult
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and kill(.heap) and system(),
+{
     let insts = func.block_inst_slice(block);
     let n = insts.len();
     let blk = func.blocks.get(block.index()).unwrap();

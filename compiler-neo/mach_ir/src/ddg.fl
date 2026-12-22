@@ -398,7 +398,12 @@ pub fn build_block_ddg_latencies(
     latencies: Slice<u16>,
     .post_ra: bool = false,
     .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
-) -> !SchedErr MachDdg where A :- Allocator, quote alloc: lift *A {
+) -> !SchedErr MachDdg
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and read(latencies) and kill(.heap) and system(),
+{
     let insts = func.block_inst_slice(block);
     let n = insts.len();
     return error SchedErr.BlockTooLarge while n > 65535usize;
@@ -838,7 +843,12 @@ pub fn build_block_ddg(
     lat_of: fn(u16) -> u16,
     .post_ra: bool = false,
     .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
-) -> !SchedErr MachDdg where A :- Allocator, quote alloc: lift *A {
+) -> !SchedErr MachDdg
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and kill(.heap) and system(),
+{
     let insts = func.block_inst_slice(block);
     var lats = Vec<u16>.new();
     for i in 0usize..insts.len() {

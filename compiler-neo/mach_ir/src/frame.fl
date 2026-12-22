@@ -284,7 +284,12 @@ pub fn compute_ipra_summary(
     func: *MachFunc<.A = A, .allocator = alloc>,
     layout: FrameLayout,
     .target: RegTargetConfig = RegTargetConfig.x86_64_flurry_fast(),
-) -> IpraSummary where A :- Allocator, quote alloc: lift *A {
+) -> IpraSummary
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and system(),
+{
     let (gpr_used, vec_used, kmask_used, _) = collect_used_regs(func, target);
     IpraSummary {
         gpr_clobber_mask: builtin.math.bit_and(gpr_used, 0xFFFFu32).as(u16),
