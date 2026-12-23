@@ -95,8 +95,9 @@ fn lookup_effect_decl(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
     } else {
         null
     }
-    for i in 0usize..boundary {
-        let id = DeclId.new(i.as(u32))?;
+    let mapped = fc.mounted_names(name);
+    for i in 0usize..mapped.len() {
+        let id = mapped[i].*;
         continue while input.for_decl(id).is_some();
         let meta = fc.metadata(id)! {
             _ => continue,

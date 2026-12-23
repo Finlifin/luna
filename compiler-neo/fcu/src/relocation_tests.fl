@@ -599,3 +599,32 @@ test certificate_effect_members_roundtrip_and_relocate_across_nonzero_decl_base 
     std.fs.remove_file(prefix_path.as_str()).unwrap();
     std.fs.remove_file(target_path.as_str()).unwrap();
 }
+
+test mounted_name_index_preserves_distinct_owners_and_dense_order {
+    let path = std.fmt.format("/tmp/luna-name-index-{}.flimg", std.process.id());
+    let key = do {
+        var source = Fcu.new(TargetSpec.host_x86_64_linux());
+        let name = source.ref.strings.intern("serve").unwrap();
+        let first = source.ref.decls.add();
+        let a = source.ref.decls.add(.name = name);
+        let b = source.ref.decls.add(.name = name);
+        let last = source.ref.decls.add();
+        std.panic.assert(source.ref.decls.set_associated(first, [a, b].as_slice()));
+        std.panic.assert(source.ref.decls.set_associated(last, [b].as_slice()));
+        source.export_flimg(PackageId.new(1u16).unwrap(), path.as_str()).unwrap()
+    }
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let missing = fc.ref.strings.intern("missing").unwrap();
+    fc.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let symbol = fc.ref.strings.lookup("serve").unwrap();
+    std.panic.assert(fc.mounted_names(missing).is_empty());
+    let owners = fc.mounted_names(symbol, .member = true);
+    std.panic.assert_eq(owners.len(), 2usize);
+    std.panic.assert_eq(owners[0usize].*.raw_u32(), 0u32);
+    std.panic.assert_eq(owners[1usize].*.raw_u32(), 3u32);
+    let members = fc.mounted_names(symbol);
+    std.panic.assert_eq(members.len(), 2usize);
+    std.panic.assert_eq(members[0usize].*.raw_u32(), 1u32);
+    std.panic.assert_eq(members[1usize].*.raw_u32(), 2u32);
+    std.fs.remove_file(path.as_str()).unwrap();
+}

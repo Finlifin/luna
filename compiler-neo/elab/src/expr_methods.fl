@@ -442,6 +442,24 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
     }
 
+    fn trait_candidates(*self, name: SymId) -> Vec<DeclId> {
+        var ids = fc.mounted_names(name, .member = true);
+        if self.input.source_names.* is names? do {
+            let local = names.traits_for(name);
+            var i = local.len();
+            while i > 0usize {
+                i -= 1usize;
+                ids.push(local[i].*);
+            }
+        } else {
+            let base = fc.decls.first_local();
+            for i in 0usize..fc.decls.len() {
+                ids.push(DeclId.new(base + i.as(u32)).unwrap());
+            }
+        }
+        ids
+    }
+
     fn trait_layer(
         *self,
         t: TypeRef,
@@ -451,23 +469,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     ) -> !ElabErr ?DeclId {
         var selected: ?DeclId = null;
         var concrete: ?DeclId = null;
-        let boundary = fc.decls.first_local().as(usize);
-
-        let index = self.input.source_names.*;
-        var local = Vec<DeclId>.new();
-        if index is names? do {
-            local.extend_from_slice(names.traits_for(name));
-        }
-        let end = if index.is_some() { boundary } else { boundary + fc.decls.len() }
-
-        -- Mounted declarations remain lazy. Local buckets were collected
-        -- in reverse declaration order, like the ordinary name chains.
-        for i in 0usize..end + local.len() {
-            let iface = if i < end {
-                DeclId.new(i.as(u32)).unwrap()
-            } else {
-                local[local.len() - 1usize - (i - end)].*
-            }
+        let candidates = self.trait_candidates(name);
+        for i in 0usize..candidates.len() {
+            let iface = candidates[i].*;
             continue while self.method_id(iface, name).is_none() or not self.visible_trait(iface);
 
             let comptime_source = sigs.is_comptime_decl(fc, iface);
@@ -534,20 +538,10 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn unique_dependent_trait(*self, t: TypeRef, name: SymId, chosen: *Vec<TypeRef>) -> !ElabErr ?DeclId {
         let staged = self.phase() == .comptime_phase;
-        let boundary = fc.decls.first_local().as(usize);
-        let index = self.input.source_names.*;
-        var local = Vec<DeclId>.new();
-        if index is names? do {
-            local.extend_from_slice(names.traits_for(name));
-        }
-        let end = if index.is_some() { boundary } else { boundary + fc.decls.len() }
+        let candidates = self.trait_candidates(name);
         var found: ?DeclId = null;
-        for i in 0usize..end + local.len() {
-            let iface = if i < end {
-                DeclId.new(i.as(u32)).unwrap()
-            } else {
-                local[local.len() - 1usize - (i - end)].*
-            }
+        for i in 0usize..candidates.len() {
+            let iface = candidates[i].*;
             let member? = self.method_id(iface, name) else { continue; }
             continue while not self.visible_trait(iface);
             continue while sigs.is_comptime_decl(fc, iface) != staged;

@@ -14,6 +14,7 @@ use impl_index.{Head, ImplEntry, ImplRequirement, NAMED}
 use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_body_ir.{BodyIr, BodyWordSource}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeLayout}
+use std.collections.HashMap;
 use std.mem.Allocator;
 use std.prelude.*;
 use verify_summary.FnVerificationSummary;
@@ -59,6 +60,45 @@ impl BodyWordSource for MappedBodySource<A, alloc> where A :- Allocator, quote a
     }
 }
 
+-- The lookup index contains only relocated identities. Visibility,
+-- caller module, signature kind and phase remain query-time decisions.
+struct NameRow {
+    owner: DeclId,
+    next: ?usize,
+}
+
+derive Clone, Copy for NameRow;
+
+struct NameTable {
+    heads: HashMap<SymId, usize> = HashMap<SymId, usize>.new(),
+    rows: Vec<NameRow> = Vec<NameRow>.new(),
+}
+
+impl NameTable {
+    fn prepend(*self, name: SymId, owner: DeclId) {
+        let head = self.heads.get(name);
+        if head is first? do {
+            return while self.rows[first].owner.* == owner;
+        }
+        let _ = self.heads.insert(name, self.rows.len());
+        self.rows.push(NameRow { owner: owner, next: head });
+    }
+
+    fn collect(*self, name: SymId, out: *Vec<DeclId>) {
+        var cursor = self.heads.get(name);
+        while cursor is at? do {
+            let row = self.rows.get(at).unwrap();
+            out.push(row.owner);
+            cursor = row.next;
+        }
+    }
+}
+
+struct MappedNames {
+    declarations: NameTable = NameTable {},
+    members: NameTable = NameTable {},
+}
+
 impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn image(*self, lane: u8) -> &self ?*MappedFlimg {
         return null while lane < 128u8 or lane == 255u8;
@@ -70,6 +110,46 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
         -- Image installation fixes both lane and pool identity. Concurrent
         -- readers may borrow the immutable index for the image lifetime.
         unsafe { img.candidates.get_or_try_init(|| img.build_candidates(self.pool)) }
+    }
+
+    fn index_names(*self, img: *MappedFlimg) -> !FlimgErr MappedNames {
+        var result = MappedNames {}
+        var raw = img.decl_end.*;
+        while raw > img.decl_base.* {
+            raw -= 1u32;
+            let id = DeclId.new(raw).ok_or(FlimgErr.InvalidHandle)!;
+            let row = img.metadata(self.pool, raw - img.decl_base.*)!;
+            result.declarations.prepend(row.name, id);
+            for j in 0usize..row.associated.len_usize() {
+                let member = img.associated(self.pool, raw - img.decl_base.*, j)!;
+                let meta = self.metadata(member)!;
+                result.members.prepend(meta.name, id);
+            }
+        }
+        result
+    }
+
+    pub fn mounted_names(*self, name: SymId, .member: bool = false) -> Vec<DeclId> {
+        var ids = Vec<DeclId>.new();
+        for i in 0usize..self.mounted_images.len() {
+            let img = self.mounted_images[i];
+            -- An unsuccessful scan publishes nothing. Retain the original
+            -- checked lookup path on that lane, including its error policy.
+            let index = unsafe { img.names.get_or_try_init(|| self.index_names(img)) }! {
+                _ => {
+                    for raw in img.decl_base.*..img.decl_end.* {
+                        ids.push(DeclId.new(raw).unwrap());
+                    }
+                    continue;
+                },
+            }
+            if member {
+                index.members.collect(name, ids.ref);
+            } else {
+                index.declarations.collect(name, ids.ref);
+            }
+        }
+        ids
     }
 
     pub fn impl_count(*self, lane: u8) -> !FlimgErr usize {
