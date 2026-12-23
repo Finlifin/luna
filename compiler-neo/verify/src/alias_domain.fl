@@ -1655,10 +1655,18 @@ fn any_target_aliased_by(
     .ptc: ?*luna_resolution.PtcSolver = null,
     .ty_env: RuntimeEnvId = RuntimeEnvId.empty,
     .drop_trait: ?DeclId = null,
+    .alloc_only: bool = false,
 ) -> bool {
     for i in 0usize..targets.len() {
         let target = peel_type(fc.pool, targets[i].*);
-        if is_type_var(fc.pool, target) and outer_env.is_empty() {
+        -- A nested buffer may retain its parent's substitution even
+        -- after its element has resolved to a closed type. Such a type
+        -- cannot depend on that substitution. Keep the original path
+        -- for a captured element with unresolved outer variables.
+        if
+            is_type_var(fc.pool, target)
+                and (outer_env.is_empty() or luna_pool.all_closed(fc.pool, [outer].as_slice()))
+        {
             if body is ir? do {
                 return true while typed_buffer_may_invalidate_open_env(
                     fc,
@@ -1668,6 +1676,7 @@ fn any_target_aliased_by(
                     target,
                     .ty_env = ty_env,
                     .drop_trait = drop_trait,
+                    .alloc_only = alloc_only,
                 );
                 continue;
             }
@@ -1687,6 +1696,7 @@ fn pointer_targets_aliased_by(
     .ptc: ?*luna_resolution.PtcSolver = null,
     .ty_env: RuntimeEnvId = RuntimeEnvId.empty,
     .drop_trait: ?DeclId = null,
+    .alloc_only: bool = false,
 ) -> bool {
     var ptrs = Vec<TermId>.new();
     return true while not collect_pointer_targets(fc, container, container_env, ptrs.ref, 0u32);
@@ -1699,6 +1709,7 @@ fn pointer_targets_aliased_by(
         .ptc = ptc,
         .ty_env = ty_env,
         .drop_trait = drop_trait,
+        .alloc_only = alloc_only,
     )
 }
 
@@ -2197,6 +2208,7 @@ fn buffer_elem_may_invalidate_view_slot(
     .ptc: ?*luna_resolution.PtcSolver = null,
     .p_ty_env: RuntimeEnvId = RuntimeEnvId.empty,
     .drop_trait: ?DeclId = null,
+    .alloc_only: bool = false,
 ) -> bool {
     let empty = Slice<TermId>.empty();
     let rp = resolve_in_env(fc.pool, e_p, e_p_env);
@@ -2229,6 +2241,7 @@ fn buffer_elem_may_invalidate_view_slot(
             .ptc = ptc,
             .ty_env = p_ty_env,
             .drop_trait = drop_trait,
+            .alloc_only = alloc_only,
         )
             or (memory_flow.read_only_view_type(fc, vp) and buffer_elem_may_back_str(fc, e_p, e_p_env))
             or container_owns_buffer_of_elem(
@@ -2253,6 +2266,7 @@ fn buffer_elem_may_invalidate_view_slot(
                 .ptc = ptc,
                 .ty_env = p_ty_env,
                 .drop_trait = drop_trait,
+                .alloc_only = alloc_only,
             );
     }
     type_contains_aliasing_subobject(fc, rp.core, view_ty, rp.env, 1u32)
@@ -2457,6 +2471,7 @@ fn regions_may_alias(
                         .ptc = ptc,
                         .ty_env = sp_ty_env,
                         .drop_trait = drop_trait,
+                        .alloc_only = alloc_only,
                     )
                     or (not q_is_ptr
                         and container_owns_buffer_of_elem(
@@ -2485,6 +2500,7 @@ fn regions_may_alias(
                             .ptc = ptc,
                             .p_ty_env = sp_ty_env,
                             .drop_trait = drop_trait,
+                            .alloc_only = alloc_only,
                         ));
             }
             false

@@ -12964,6 +12964,15 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
     let _ep1 = be.push_local(param_meta(ptr_of(fc, search_ty))).unwrap();
     let _ep2 = be.push_local(param_meta(ptr_of(fc, vec_norm))).unwrap();
     let _ep3 = be.push_local(param_meta(ptr_of(fc, vec_norm_holder))).unwrap();
+
+    -- Resolve an actual nested field so the closed element retains the
+    -- enclosing type's argument environment in PlaceStorage.elem_env.
+    let wrapped_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(wrapped_decl, [vec_s_subj].as_slice()));
+    let wrapped_u32 = pool.application(RawTermTag.nominal, wrapped_decl, [TermId.ty_u32].as_slice());
+    let wrapped_norm = pool.application(RawTermTag.nominal, wrapped_decl, [norm_impl_ty].as_slice());
+    let _ep4 = be.push_local(param_meta(ptr_of(fc, wrapped_u32))).unwrap();
+    let _ep5 = be.push_local(param_meta(ptr_of(fc, wrapped_norm))).unwrap();
     let ee = be.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_u64));
     let body_e = be.finish(ee).unwrap();
     let k_vu32 = Place { root: .param, ordinal: 0u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
@@ -13000,6 +13009,37 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
                     .drop_trait = drop_trait,
                 ),
         );
+    -- A pointer behind a struct field has the same ownership boundary
+    -- as a direct quote. Moving the outer storage keeps the inner
+    -- allocation alive, but moving a direct implementor still kills it.
+    std
+        .panic
+        .assert(
+            not alias_domain
+                .kill_may_invalidate_view(
+                    fc,
+                    body_e.ref,
+                    k_vhold,
+                    lnk_search,
+                    .ptc = ptc.ref,
+                    .drop_trait = drop_trait,
+                    .alloc_only = true,
+                ),
+        );
+    std
+        .panic
+        .assert(
+            alias_domain
+                .kill_may_invalidate_view(
+                    fc,
+                    body_e.ref,
+                    k_vnorm,
+                    lnk_search,
+                    .ptc = ptc.ref,
+                    .drop_trait = drop_trait,
+                    .alloc_only = true,
+                ),
+        );
     std
         .panic
         .assert(
@@ -13013,6 +13053,30 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
                     .drop_trait = drop_trait,
                 ),
         );
+
+    -- The outer type arguments must not hide either the disjoint
+    -- scalar case or the positive impl on the nested element.
+    for ordinal in 4u32..6u32 {
+        let nested_kill =
+            Place { root: .param, ordinal: ordinal }
+                .project(0u32, site)
+                .unwrap()
+                .project(0u32, site)
+                .unwrap()
+                .pointee(site)
+                .unwrap();
+        let overlaps =
+            alias_domain
+                .kill_may_invalidate_view(
+                    fc,
+                    body_e.ref,
+                    nested_kill,
+                    lnk_search,
+                    .ptc = ptc.ref,
+                    .drop_trait = drop_trait,
+                );
+        std.panic.assert_eq(overlaps, ordinal == 5u32);
+    }
 
     -- (f) `resolve_place_storage` resolves non-`transported_element` `Vec.*` (`self.log.entries.*`)
     -- against disjoint sibling `self.slots.raw_addr.*`, while same-element `BadTable` STILL aliases.
