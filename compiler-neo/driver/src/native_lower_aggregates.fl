@@ -56,7 +56,6 @@ use native_lower.{
     error_row_tag_for,
     flow_value_size_bytes,
     int_bit_width,
-    intern_driver_sym,
     is_signed_narrow_int,
     is_void_or_unit_term,
     layout_elem_stride_bytes,
@@ -992,7 +991,7 @@ impl:aggregates FlowLowerer {
 
         let lhs_ptr = self.emit_mem_load(cmp_rid, lhs_str, 0i32, self.ty_u64.*, false, span, origin);
         let rhs_ptr = self.emit_mem_load(cmp_rid, rhs_str, 0i32, self.ty_u64.*, false, span, origin);
-        let mc_sym = intern_driver_sym(self.fc.*, "flurry_memcmp")!;
+        let mc_sym = self.runtime_symbol("flurry_memcmp")!;
         let cmp_args = [lhs_ptr, rhs_ptr, lhs_len];
         let cmp_raw =
             self.emit_apply_direct(cmp_rid, mc_sym, self.ty_i32.*, cmp_args.as_slice(), span, origin);
@@ -2338,10 +2337,10 @@ impl:aggregates FlowLowerer {
 
         let serial = do {
             let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
-            synth.next_serial()
+            synth.next_serial()!
         }
         let name_str = std.fmt.format("flurry_lambda_{}", serial);
-        let thunk_sym = intern_driver_sym(self.fc.*, name_str.as_str())!;
+        let thunk_sym = self.runtime_symbol(name_str.as_str())!;
 
         let body_term = u.ty_of(cl.body).map(|t| t.term()).unwrap_or(TermId.ty_unit);
         let needs_ctx = pool.tag_of(body_term) == RawTermTag.effect_qualified;

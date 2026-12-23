@@ -76,7 +76,116 @@ use native_pipeline_hydrate.is_text_section_kind;
 use native_rodata.RodataTable;
 use native_rt.finalize_user_product_pre_seal;
 use requests.{BackendKind, DriverErr, SessionOptions}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use std.sync.Send;
 use std.prelude.*;
+
+struct ReadyUnit {
+    sym: SymId,
+    atom_id: CguAtomId,
+    atom_key: CguAtomKey,
+    plan: AugmentPlan,
+    inline_hint: InlineHint,
+    entry: bool,
+}
+
+struct LowerResult {
+    low: native_lower.StructuredLowerOutput,
+    uses_effect_rt: bool,
+    uses_capturing_rt: bool,
+}
+
+struct FlowBatch {
+    fc: *Fcu,
+    units: Slice<IirUnit>,
+    ready: Slice<ReadyUnit>,
+    syms: *UnitSymTable,
+    info: *luna_iir.CodegenInfo,
+    rodata: *RodataTable,
+    worlds: Vec<PoolLayoutWorld>,
+    results: *Vec<?LowerResult>,
+}
+
+struct FlowJob {
+    batch: *FlowBatch,
+    index: usize,
+}
+
+-- Each worker has its own mutable layout cache. Input tables are frozen
+-- during the batch. The pool publishes interned terms under its locks.
+unsafe impl Send for FlowJob {}
+
+fn lower_ready(
+    fc: *Fcu, u: *IirUnit, syms: *UnitSymTable, info: *luna_iir.CodegenInfo,
+    ready: *ReadyUnit, world: *PoolLayoutWorld, rodata: *RodataTable, synth: *EffectSynthContext,
+) -> !DriverErr native_lower.StructuredLowerOutput {
+    var summary: ?FnVerificationSummary = null;
+    var words = Vec<u32>.new();
+    if fc.certificate(u.key.decl.*) is saved! do {
+        if saved is cert? do {
+            summary = cert.summary;
+            words = cert.words;
+        }
+    }
+    lower_unit_structured(
+        fc, u, syms, info, ready.sym.*, summary, words.as_slice(), world, rodata, ready.entry.*,
+        .effect_synth = synth,
+    )
+}
+
+impl Task for FlowJob {
+    fn run(self, worker: usize) -> Control {
+        let batch = self.batch;
+        let i = self.index;
+        var synth = EffectSynthContext.new();
+        synth.frozen = true;
+        let output = lower_ready(
+            batch.fc.*, batch.units.*[i], batch.syms.*, batch.info.*, batch.ready.*[i],
+            batch.worlds[worker], batch.rodata.*, synth.ref,
+        )! { _ => return Control.proceed, }
+        return Control.proceed while synth.retry;
+        batch.results.*[i].* = LowerResult {
+            low: output,
+            uses_effect_rt: synth.uses_effect_rt,
+            uses_capturing_rt: synth.uses_capturing_rt,
+        }
+        Control.proceed
+    }
+}
+
+fn dispatch_flow(batch: *FlowBatch, workers: usize) -> !DriverErr void {
+    var pool = ThreadPool<FlowJob>.new(workers)! { _ => return, }
+    var tasks = TaskGroup<FlowJob>.new();
+    var weights = Vec<u32>.with_capacity(batch.units.*.len());
+    for i in 0usize..batch.units.*.len() {
+        weights.push(batch.units.*[i].inst_count().max(1usize).as(u32));
+        tasks.push(FlowJob { batch: batch, index: i });
+    }
+    let _ = pool.run_lpt(tasks, weights.as_slice())! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+}
+
+fn lower_batch(
+    fc: *Fcu, units: Slice<IirUnit>, plans: Slice<ReadyUnit>, syms: *UnitSymTable,
+    info: *luna_iir.CodegenInfo, rodata: *RodataTable, ptr_bytes: u32, workers: usize,
+    results: *Vec<?LowerResult>,
+) -> !DriverErr void {
+    for _ in 0usize..units.len() { results.push(null); }
+    if workers > 1usize {
+        var batch = FlowBatch {
+            fc: fc, units: units, ready: plans, syms: syms,
+            info: info, rodata: rodata, worlds: Vec<PoolLayoutWorld>.new(),
+            results: results,
+        }
+        for _ in 0usize..workers {
+            var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
+            populate_layout_world(world.ref, info);
+            batch.worlds.push(world);
+        }
+        dispatch_flow(batch.ref, workers)!;
+    }
+}
 
 struct LoweredFlowMeta {
     unit_idx: usize,
@@ -450,7 +559,7 @@ where
     var flows = Vec<?FlowGraph>.with_capacity(units.len());
     var unit_syms = Vec<SymId>.with_capacity(if run_inlining { units.len() } else { 0usize });
     var summaries = Vec<InlineSummary>.with_capacity(if run_inlining { units.len() } else { 0usize });
-    var extra_words = Vec<u32>.new();
+    var plans = Vec<ReadyUnit>.with_capacity(units.len());
     var effect_synth = EffectSynthContext.new();
 
     for i in 0usize..units.len() {
@@ -511,34 +620,41 @@ where
                     .uses_capturing_effect = uses_cap,
                 );
 
-        var maybe_summary: ?FnVerificationSummary = null;
-        extra_words.clear();
-        if fc.certificate(decl) is cert_opt! do {
-            if cert_opt is cert? do {
-                maybe_summary = cert.summary;
-                extra_words.extend_from_slice(cert.words.as_slice());
+        plans.push(ReadyUnit {
+            sym: sym, atom_id: atom_id, atom_key: atom_key,
+            plan: plan, inline_hint: resolved_attrs.inline_hint, entry: is_entry_or_test,
+        });
+    }
+
+    let workers = requests.effective_workers(opts.jobs)!.min(1usize + units.len() / 16usize);
+    var results = Vec<?LowerResult>.with_capacity(units.len());
+    lower_batch(
+        fc, units.as_slice(), plans.as_slice(), unit_syms_tbl.ref, info.ref, rodata.ref, ptr_bytes, workers, results.ref,
+    )!;
+    -- Consume in original order. Rerun symbol misses, synthesized helpers
+    -- and failures with the coordinator's interner and diagnostic sink.
+    plans.reverse();
+    for i in 0usize..units.len() {
+        let u = units[i];
+        let ready = plans.pop().unwrap();
+        var low = if results[i].take() is done? do {
+            effect_synth.uses_effect_rt = effect_synth.uses_effect_rt or done.uses_effect_rt;
+            effect_synth.uses_capturing_rt = effect_synth.uses_capturing_rt or done.uses_capturing_rt;
+            done.low
+        } else {
+            lower_ready(
+                fc, u, unit_syms_tbl.ref, info.ref, ready.ref, layout_world.ref, rodata.ref, effect_synth.ref,
+            )! {
+                e => {
+                    let dmsg = std.fmt.format("lower_unit_structured failed: {}", e'tag_name);
+                    return error codegen.failure(fc, u.key.decl.*, "FlowIR lowering", dmsg.as_str());
+                },
             }
         }
-
-        var low = lower_unit_structured(
-            fc,
-            u,
-            unit_syms_tbl.ref,
-            info.ref,
-            sym,
-            maybe_summary,
-            extra_words.as_slice(),
-            layout_world.ref,
-            rodata.ref,
-            is_entry_or_test,
-            .effect_synth = effect_synth.ref,
-        )! {
-            e => {
-                let dmsg = std.fmt.format("lower_unit_structured failed: {}", e'tag_name);
-                return error codegen.failure(fc, u.key.decl.*, "FlowIR lowering", dmsg.as_str());
-            },
-        }
-
+        let sym = ready.sym;
+        let atom_id = ready.atom_id;
+        let atom_key = ready.atom_key;
+        let plan = ready.plan;
         let profile = plan.profile.unwrap_or(.debug);
         pre_inline_clean_flow(low.graph.ref, profile, .fc = fc)!;
 
@@ -547,7 +663,7 @@ where
                 build_unit_summary(
                     u,
                     low.graph.ref,
-                    resolved_attrs.inline_hint,
+                    ready.inline_hint,
                     flow_features,
                     low.call_facts.local_frame_est_bytes,
                 );
@@ -564,7 +680,7 @@ where
                     atom_key: atom_key,
                     sym: sym,
                     plan: plan,
-                    inline_hint: resolved_attrs.inline_hint,
+                    inline_hint: ready.inline_hint,
                     import_syms: low.import_syms,
                     call_facts: low.call_facts,
                     dep_summary_hashes: Vec<Digest128>.new(),

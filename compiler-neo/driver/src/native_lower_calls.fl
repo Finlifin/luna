@@ -64,7 +64,6 @@ use native_lower.{
     error_row_tag_for,
     error_rows_same_tag_map,
     flow_value_size_bytes,
-    intern_driver_sym,
     is_void_or_unit_term,
     layout_field_byte_offset,
     layout_member_term,
@@ -1000,7 +999,7 @@ impl:calls FlowLowerer {
             self.emit_mem_store(rid, out_ptr, val, val_ty, 0i32, false, span, origin);
             return;
         }
-        let mc_sym = intern_driver_sym(self.fc.*, "flurry_memcpy")!;
+        let mc_sym = self.runtime_symbol("flurry_memcpy")!;
         let len_v = self.emit_const_int(rid, self.ty_u64.*, sz.as(u64), span);
         let cp_args = [out_ptr, val, len_v];
         let _ = self.emit_apply_direct(rid, mc_sym, self.ty_unit.*, cp_args.as_slice(), span, origin);
@@ -1240,10 +1239,10 @@ impl:calls FlowLowerer {
     ) -> !DriverErr SymId {
         let serial = do {
             let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
-            synth.next_serial()
+            synth.next_serial()!
         }
         let name_str = std.fmt.format("flurry_arm_{}", serial);
-        let thunk_sym = intern_driver_sym(self.fc.*, name_str.as_str())!;
+        let thunk_sym = self.runtime_symbol(name_str.as_str())!;
 
         let arm_ret_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, arm_ret_ty.term());
         let is_cap = slot.abi == .capturing or slot.abi == .async_request;
@@ -1419,10 +1418,10 @@ impl:calls FlowLowerer {
     ) -> !DriverErr SymId {
         let serial = do {
             let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
-            synth.next_serial()
+            synth.next_serial()!
         }
         let name_str = std.fmt.format("flurry_body_{}", serial);
-        let thunk_sym = intern_driver_sym(self.fc.*, name_str.as_str())!;
+        let thunk_sym = self.runtime_symbol(name_str.as_str())!;
 
         let out_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, out_ty.term());
 
@@ -1488,7 +1487,7 @@ impl:calls FlowLowerer {
         let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
         let out_len_v = self.emit_const_int(rid, self.ty_u64.*, out_bytes.as(u64), span);
 
-        let cap_start_sym = intern_driver_sym(self.fc.*, "flurry_cap_start")!;
+        let cap_start_sym = self.runtime_symbol("flurry_cap_start")!;
         let start_args = [body_addr, frame, slot, ctx, zero, out_len_v];
         let initial =
             self.emit_apply_direct(rid, cap_start_sym, self.ty_u64.*, start_args.as_slice(), span, origin);
@@ -1511,12 +1510,12 @@ impl:calls FlowLowerer {
         let loop_rid = self.alloc_child_region(enter_rid, .theta);
 
         let k_v = self.emit_mem_load(loop_rid, token_slot, 0i32, self.ty_u64.*, false, span, origin);
-        let op_sym = intern_driver_sym(self.fc.*, "flurry_cont_operation")!;
+        let op_sym = self.runtime_symbol("flurry_cont_operation")!;
         let op_args = [k_v];
         let op_tag =
             self.emit_apply_direct(loop_rid, op_sym, self.ty_u64.*, op_args.as_slice(), span, origin);
 
-        let find_sym = intern_driver_sym(self.fc.*, "flurry_find_operation")!;
+        let find_sym = self.runtime_symbol("flurry_find_operation")!;
         let find_args = [ctx, op_tag];
         let binding =
             self.emit_apply_direct(loop_rid, find_sym, self.ty_u64.*, find_args.as_slice(), span, origin);
@@ -1529,10 +1528,10 @@ impl:calls FlowLowerer {
         let fwd_rid = self.alloc_child_region(loop_rid, .gamma);
 
         -- Forward path: yield to outer handler owning `op_tag`, then continue inner `k`.
-        let fwd_sym = intern_driver_sym(self.fc.*, "flurry_cont_forward")!;
+        let fwd_sym = self.runtime_symbol("flurry_cont_forward")!;
         let fwd_args = [ctx, k_v];
         let _ = self.emit_apply_direct(fwd_rid, fwd_sym, self.ty_unit.*, fwd_args.as_slice(), span, origin);
-        let cont_sym = intern_driver_sym(self.fc.*, "flurry_cont_continue")!;
+        let cont_sym = self.runtime_symbol("flurry_cont_continue")!;
         let fwd_cont_args = [k_v, slot, ctx];
         let fwd_next =
             self
@@ -1553,7 +1552,7 @@ impl:calls FlowLowerer {
             self.emit_mem_load(loc_rid, binding, OSDC_EV_ENV_OFF, self.ty_u64.*, false, span, origin);
         let prev_ev =
             self.emit_mem_load(loc_rid, binding, OSDC_EV_PREV_OFF, self.ty_u64.*, false, span, origin);
-        let args_sym = intern_driver_sym(self.fc.*, "flurry_cont_args")!;
+        let args_sym = self.runtime_symbol("flurry_cont_args")!;
         let k_single = [k_v];
         let args_ptr =
             self.emit_apply_direct(loc_rid, args_sym, self.ty_u64.*, k_single.as_slice(), span, origin);
@@ -1599,7 +1598,7 @@ impl:calls FlowLowerer {
                 );
         let do_abort_rid = self.alloc_child_region(stop_rid, .gamma);
         let keep_k_rid = self.alloc_child_region(stop_rid, .gamma);
-        let abort_sym = intern_driver_sym(self.fc.*, "flurry_cont_abort")!;
+        let abort_sym = self.runtime_symbol("flurry_cont_abort")!;
         let abort_args = [k_v, ctx];
         let _ =
             self
@@ -2087,13 +2086,13 @@ impl:calls FlowLowerer {
             self.call_facts.osdc_suspend_count.* += 1u32;
             let ans_slot = self.alloc_root_stack_slot(val_bytes.max(8u32), span);
             let ans_len_v = self.emit_const_int(rid, self.ty_u64.*, val_bytes.as(u64), span);
-            let yield_sym = intern_driver_sym(self.fc.*, "flurry_cont_yield")!;
+            let yield_sym = self.runtime_symbol("flurry_cont_yield")!;
             let y_args = [ctx, args_ptr, ans_slot, ans_len_v, op_k_v];
             let _ = self.emit_apply_direct(rid, yield_sym, self.ty_unit.*, y_args.as_slice(), span, inst);
             return self.emit_load_from_out_ptr(rid, ans_slot, val_ty, span, inst);
         }
 
-        let find_sym = intern_driver_sym(self.fc.*, "flurry_find_operation")!;
+        let find_sym = self.runtime_symbol("flurry_find_operation")!;
         let find_args = [ctx, op_k_v];
         let binding =
             self.emit_apply_direct(rid, find_sym, self.ty_u64.*, find_args.as_slice(), span, inst);
@@ -2152,7 +2151,7 @@ impl:calls FlowLowerer {
                 y_val
             }
             let y_len_v = self.emit_const_int(rid, self.ty_u64.*, y_bytes.as(u64), span);
-            let prep_sym = intern_driver_sym(self.fc.*, "flurry_cont_prepare")!;
+            let prep_sym = self.runtime_symbol("flurry_cont_prepare")!;
             let prep_args = [k_v, y_ptr, y_len_v];
             let _ = self.emit_apply_direct(rid, prep_sym, self.ty_unit.*, prep_args.as_slice(), span, inst);
             let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
@@ -2703,7 +2702,7 @@ impl:calls FlowLowerer {
         let drop_sym = if witness is w? do {
             self.lookup_inst_callee_symbol(inst, w)
         } else {
-            intern_driver_sym(self.fc.*, "flurry_osdc_drop_noop")!
+            self.runtime_symbol("flurry_osdc_drop_noop")!
         }
         let drop_imp_idx = self.intern_import(drop_sym);
         let st = [self.state_plan.unwind_chain.*.unwrap_or(self.state_plan.io_chain.*)];
@@ -3118,7 +3117,7 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
-        let sym = intern_driver_sym(self.fc.*, "flurry_runtime_abort")!;
+        let sym = self.runtime_symbol("flurry_runtime_abort")!;
         self.emit_apply_direct(rid, sym, ty, Slice<FlowValId>.empty(), span, inst)
     }
 }

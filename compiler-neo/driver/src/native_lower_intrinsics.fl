@@ -34,7 +34,6 @@ use native_lower.{
     float_bit_width,
     flow_value_size_bytes,
     int_bit_width,
-    intern_driver_sym,
     is_signed_int_term,
     is_signed_narrow_int,
     is_void_or_unit_term,
@@ -742,7 +741,7 @@ impl:intrinsics FlowLowerer {
                 -- Request the checked leaf's predicate instead of trapping.
                 let mode = code + (term == TermId.ty_i128).select(8u64, 0u64) + 16u64 + 64u64;
                 let flags = self.emit_const_int(rid, self.ty_u64.*, mode, span);
-                let sym = intern_driver_sym(self.fc.*, "flurry_int128")!;
+                let sym = self.runtime_symbol("flurry_int128")!;
                 let inputs = [args[0usize].*, args[1usize].*, flags];
                 return self.emit_apply_direct(rid, sym, self.ty_bool.*, inputs.as_slice(), span, inst);
             }
@@ -996,7 +995,7 @@ impl:intrinsics FlowLowerer {
                 fb == 32u32 => "flurry_f32_cos",
                 else => "flurry_f64_cos",
             }
-            let sym = intern_driver_sym(self.fc.*, name)!;
+            let sym = self.runtime_symbol(name)!;
             return self.emit_apply_direct(rid, sym, ty, [args[0usize].*].as_slice(), span, inst);
         }
         if op == .scalar_powi and args.len() >= 2usize {
@@ -2336,7 +2335,7 @@ impl:intrinsics FlowLowerer {
         inst: IirInstId,
     ) -> !DriverErr ?FlowValId {
         if intrinsic_rt_mem_symbol(op) is rt_name? do {
-            let sym = intern_driver_sym(self.fc.*, rt_name)!;
+            let sym = self.runtime_symbol(rt_name)!;
             return self.emit_apply_direct(rid, sym, ty, args, span, inst);
         }
         op match {
@@ -2456,7 +2455,7 @@ impl:intrinsics FlowLowerer {
                                 off += 8u32;
                             }
                         } else {
-                            let memset_sym = intern_driver_sym(self.fc.*, "flurry_memset")!;
+                            let memset_sym = self.runtime_symbol("flurry_memset")!;
                             let zero_b = self.emit_const_int(rid, self.ty_u8.*, 0u64, span);
                             let len_v = self.emit_const_int(rid, self.ty_u64.*, sz.as(u64), span);
                             let _ =
@@ -2559,7 +2558,7 @@ impl:intrinsics FlowLowerer {
                 let _ = self.emit_gamma_branch(rid, bad_arg, bad_arg_rid, ok_arg_rid, true, span, inst)!;
 
                 -- Claim `k` and stage resume answer bytes before driving execution.
-                let prep_sym = intern_driver_sym(self.fc.*, "flurry_cont_prepare")!;
+                let prep_sym = self.runtime_symbol("flurry_cont_prepare")!;
                 let prep_args = [k_in, arg_addr, ans_len];
                 let _ =
                     self.emit_apply_direct(rid, prep_sym, self.ty_unit.*, prep_args.as_slice(), span, inst);
@@ -2620,7 +2619,7 @@ impl:intrinsics FlowLowerer {
                         inst,
                     );
 
-                let cont_sym = intern_driver_sym(self.fc.*, "flurry_cont_continue")!;
+                let cont_sym = self.runtime_symbol("flurry_cont_continue")!;
                 let cont_args = [ck, out_addr, ctx];
                 let next_k =
                     self
@@ -2666,7 +2665,7 @@ impl:intrinsics FlowLowerer {
 
                 let fwd_rid = self.alloc_child_region(loop_rid, .gamma);
                 let stop_rid = self.alloc_child_region(loop_rid, .gamma);
-                let fwd_sym = intern_driver_sym(self.fc.*, "flurry_cont_forward")!;
+                let fwd_sym = self.runtime_symbol("flurry_cont_forward")!;
                 let fwd_args = [ctx, next_k];
                 let _ =
                     self
@@ -2714,7 +2713,7 @@ impl:intrinsics FlowLowerer {
                 let abort_rid = self.alloc_child_region(rid, .gamma);
                 let skip_rid = self.alloc_child_region(rid, .gamma);
                 let ctx = self.emit_cont_or_fallback_ctx(abort_rid, span, inst)!;
-                let abort_sym = intern_driver_sym(self.fc.*, "flurry_cont_abort")!;
+                let abort_sym = self.runtime_symbol("flurry_cont_abort")!;
                 let abort_args = [k_in, ctx];
                 let _ =
                     self
@@ -3024,7 +3023,7 @@ impl:intrinsics FlowLowerer {
                 self.emit_const_int(rid, ty, 0u64, span)
             },
             .abort or .control_panic => {
-                let sym = intern_driver_sym(self.fc.*, "flurry_runtime_abort")!;
+                let sym = self.runtime_symbol("flurry_runtime_abort")!;
                 let _ =
                     self.emit_apply_direct(rid, sym, self.ty_unit.*, Slice<FlowValId>.empty(), span, inst);
                 self.emit_runtime_trap(rid, span, inst);
@@ -3069,7 +3068,7 @@ impl:intrinsics FlowLowerer {
                 _ => null,
             }
             if direct_sc is stub_name? do {
-                let sym = intern_driver_sym(self.fc.*, stub_name)!;
+                let sym = self.runtime_symbol(stub_name)!;
                 return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
             }
             if xop == .x86_pause {
@@ -3116,7 +3115,7 @@ impl:intrinsics FlowLowerer {
         if target_decl_name == "X86" and call.bindings.len >= 2u32 {
             let var_idx = extra[bstart + 1usize].*;
             if syscall_stub_name_for_arity(var_idx) is stub_name? do {
-                let sym = intern_driver_sym(self.fc.*, stub_name)!;
+                let sym = self.runtime_symbol(stub_name)!;
                 return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
             }
             if var_idx == 7u32 {
@@ -3163,7 +3162,7 @@ impl:intrinsics FlowLowerer {
             return self.emit_cpu_hint_packet(rid, .prefetch_t0, args[0usize].*, 0i32, span, inst);
         }
         if syscall_stub_name_for_decl_name(target_decl_name) is stub_name? do {
-            let sym = intern_driver_sym(self.fc.*, stub_name)!;
+            let sym = self.runtime_symbol(stub_name)!;
             return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
         }
 

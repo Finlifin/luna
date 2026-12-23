@@ -7,7 +7,7 @@ use luna_base.ItemRelSpan;
 use luna_flow_ir.{FlowCmpKind, FlowIntBinOp, FlowRegionId, FlowValId}
 use luna_iir.IirInstId;
 use luna_pool.{TermId, TypeId}
-use native_lower.{FlowLowerer, intern_driver_sym}
+use native_lower.FlowLowerer;
 use requests.DriverErr;
 use std.prelude.*;
 
@@ -90,7 +90,7 @@ impl:wide FlowLowerer {
         }
         let mode = code + (ty.term() == TermId.ty_i128).select(8u64, 0u64) + checked.select(16u64, 0u64);
         let flags = self.emit_const_int(rid, self.ty_u64.*, mode, span);
-        let sym = intern_driver_sym(self.fc.*, "flurry_int128")!;
+        let sym = self.runtime_symbol("flurry_int128")!;
         self.emit_apply_direct(rid, sym, ty, [lhs, rhs, flags].as_slice(), span, inst)
     }
 

@@ -376,6 +376,10 @@ struct SyntheticFlowUnit {
 }
 
 struct EffectSynthContext {
+    -- Workers use only published symbols. New symbols and synthesized
+    -- functions require deterministic numbering by the coordinator.
+    frozen: bool = false,
+    retry: bool = false,
     synth_units: Vec<SyntheticFlowUnit>,
     synth_serial: u32,
     uses_effect_rt: bool,
@@ -392,7 +396,8 @@ impl EffectSynthContext {
         }
     }
 
-    fn next_serial(*self) -> u32 {
+    fn next_serial(*self) -> !DriverErr u32 {
+        return error DriverErr.CompilationFailed while self.frozen.*;
         let s = self.synth_serial.*;
         self.synth_serial.* = s + 1u32;
         s
@@ -1016,16 +1021,42 @@ struct FlowLowerer {
 }
 
 impl FlowLowerer {
+    fn runtime_symbol(*self, name: str) -> !DriverErr SymId {
+        if self.effect_synth.* is ctx? do {
+            if ctx.frozen.* {
+                return self.fc.*.strings.lookup(name).ok_or(DriverErr.CompilationFailed);
+            }
+        }
+        intern_driver_sym(self.fc.*, name)
+    }
+
     fn lookup_decl_symbol(*self, decl: DeclId) -> SymId {
+        if self.effect_synth.* is ctx? do {
+            if ctx.frozen.* {
+                let sym = self.unit_syms.*.decl_syms.get(decl.index()).unwrap_or(SymId.empty);
+                return sym while sym != SymId.empty;
+                if self.fc.*.metadata(decl) is meta! do {
+                    return meta.name while meta.name != SymId.empty;
+                }
+                ctx.retry.* = true;
+                return SymId.empty;
+            }
+        }
         self.unit_syms.*.lookup_decl(self.fc.*, decl)
     }
 
     fn lookup_inst_callee_symbol(*self, inst: IirInstId, fallback_decl: DeclId) -> SymId {
-        self.unit_syms.*.lookup_callee(self.fc.*, self.unit.*.callee_for(inst), fallback_decl)
+        if self.unit.*.callee_for(inst) is key? do {
+            return self.lookup_key_symbol(key);
+        }
+        self.lookup_decl_symbol(fallback_decl)
     }
 
     fn lookup_key_symbol(*self, key: PhysicalCodegenKey) -> SymId {
-        self.unit_syms.*.lookup_callee(self.fc.*, key, key.decl)
+        if self.unit_syms.*.lookup_key(key) is sym? do {
+            return sym;
+        }
+        self.lookup_decl_symbol(key.decl)
     }
 
     -- Extract `(lane_bits, lanes, is_signed)` from a vector type or single-field `Simd<T, N>` wrapper.
