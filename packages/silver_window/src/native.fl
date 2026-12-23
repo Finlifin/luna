@@ -630,7 +630,7 @@ impl DesktopWindow {
 
     pub fn begin_frame(*self, bg: Rgb8)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frame.pixels.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frame.pixels.storage_view()) and kill(.heap) and system(),
     {
         let (w, h) = self.physical_size();
         self.frame.begin(w, h, bg);
@@ -656,7 +656,7 @@ impl DesktopWindow {
 
     pub fn clear_atlas_texture(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frame.atlas.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frame.atlas.sub_view(0usize, self.frame.atlas.length())) and kill(.heap) and system(),
     {
         self.frame.atlas.clear();
     }
