@@ -9616,7 +9616,6 @@ test wave32a_two_hop_as_cell_struct_fields_return_and_slice_negative {
                     },
                 ),
         );
-    fc.impl_index.* = idx_builder.freeze();
 
     -- `Value { module: *Module, raw: RawHandle }`
     let val_decl = fc.decls.add(.exported = true);
@@ -9632,6 +9631,92 @@ test wave32a_two_hop_as_cell_struct_fields_return_and_slice_negative {
     let sneaky_decl = fc.decls.add(.exported = true);
     std.panic.assert(fc.decls.set_fields(sneaky_decl, [ptr_mod, fake_slice_ty].as_slice()));
     let sneaky_ty = pool.alloc_term(RawTermTag.nominal_nullary, sneaky_decl.raw_u32());
+
+    -- Check the same external pointer against the reallocation of a
+    -- directory containing by-value copies. A second raw-address view
+    -- on the descriptor itself must also prevent the proof.
+    std.panic.assert(fc.decls.set_fields(mod_decl, [raw_handle_ty].as_slice()));
+    let raw_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(raw_decl, [ptr_mod, TermId.ty_usize].as_slice()));
+    let raw_ty = pool.alloc_term(RawTermTag.nominal_nullary, raw_decl.raw_u32());
+    -- A pair of closed opaque handles with a phantom type argument
+    -- and one inline integer each, plus an analogous borrowed string.
+    let opaque_decl = fc.decls.add(.exported = true);
+    let opaque_ty = pool.alloc_term(RawTermTag.nominal_nullary, opaque_decl.raw_u32());
+    let handle = pool.application(RawTermTag.nominal, raw_handle_decl, [opaque_ty].as_slice());
+    let descriptor = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(descriptor, [ptr_mod, handle, handle].as_slice()));
+    let descriptor_ty = pool.alloc_term(RawTermTag.nominal_nullary, descriptor.raw_u32());
+    let text = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(text, [TermId.ty_str].as_slice()));
+    let text_ty = pool.alloc_term(RawTermTag.nominal_nullary, text.raw_u32());
+    let borrowed = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(borrowed, [ptr_mod, handle, text_ty].as_slice()));
+    let borrowed_ty = pool.alloc_term(RawTermTag.nominal_nullary, borrowed.raw_u32());
+    let variants = [val_ty, two_ty, sneaky_ty, raw_ty, descriptor_ty, borrowed_ty];
+    let p = Place { root: .param, ordinal: 0u32 }
+    for i in 0usize..variants.len() {
+        let variant = variants[i].*;
+        let member = fc.decls.add(.exported = true);
+        let implementation = fc.decls.add(.exported = true);
+        let sig = make_fn_sig_exact(fc, [variant].as_slice(), TermId.ty_memory_view);
+        std.panic.assert(fc.decls.set_signature(member, TypeId.from_term(pool, sig).unwrap()));
+        std.panic.assert(fc.decls.mark_spec(member));
+        std.panic.assert(fc.decls.set_associated(implementation, [member].as_slice()));
+        var words = Vec<u32>.new();
+        Fact { action: .returned, place: p.project(0u32, site).unwrap() }.encode(words.ref);
+        if i == 3usize {
+            let addr = p.project(1u32, site).unwrap().pointee(site).unwrap();
+            Fact { action: .returned, place: addr }.encode(words.ref);
+        }
+        std.panic.assert(fc.decls.set_contract(member, words.as_slice()));
+        std.panic.assert(idx_builder.add_for(pool, ImplEntry {
+            impl_decl: implementation,
+            trait_decl: luna_resolution.nominal_head(fc, variant).unwrap(),
+            subject: variant,
+            phase: .runtime,
+            inherent: true,
+        }));
+    }
+    let vec_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(vec_decl, [TermId.ty_usize, TermId.ty_usize].as_slice()));
+    let elem = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let vec_open = pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 0u32, elem.raw_u32()].as_slice());
+    let dt = fc.decls.add(.exported = true);
+    std.panic.assert(idx_builder.add_for(pool, ImplEntry {
+        impl_decl: fc.decls.add(.exported = true),
+        trait_decl: dt,
+        subject: vec_open,
+        phase: .runtime,
+        inherent: false,
+    }));
+    fc.impl_index.* = idx_builder.freeze();
+    let kill = p.project(0u32, site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
+    let owner = p.project(1u32, site).unwrap().pointee(site).unwrap().project(0u32, site).unwrap();
+    for i in 0usize..variants.len() {
+        let variant = variants[i].*;
+        let directory = pool.intern(
+            RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 0u32, variant.raw_u32()].as_slice(),
+        );
+        let record = fc.decls.add(.exported = true);
+        std.panic.assert(fc.decls.set_fields(record, [directory, ptr_mod].as_slice()));
+        let record_ty = pool.alloc_term(RawTermTag.nominal_nullary, record.raw_u32());
+        var ir = BodyIrBuilder.new(fc.decls.add());
+        let _ = ir.push_local(param_meta(ptr_of(fc, record_ty))).unwrap();
+        let value = ir.push_local(local_meta(ty(variant))).unwrap();
+        let done = ir.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
+        let checked = ir.finish(done).unwrap();
+        var link = graphs.Link { slot: .local(value), place: owner }
+        let overlaps = alias_domain.kill_may_invalidate_view(
+            fc, checked.ref, kill, link, .drop_trait = dt, .alloc_only = true,
+        );
+        std.panic.assert_eq(overlaps, variant != val_ty and variant != descriptor_ty);
+        std.panic.assert(alias_domain.kill_may_invalidate_view(fc, checked.ref, kill, link, .drop_trait = dt));
+        link.place = kill;
+        std.panic.assert(alias_domain.kill_may_invalidate_view(
+            fc, checked.ref, kill, link, .drop_trait = dt, .alloc_only = true,
+        ));
+    }
 
     -- `CallSite { instruction: Value, pair: TwoPtrs, sneaky: Sneaky }`
     let cs_decl = fc.decls.add(.exported = true);

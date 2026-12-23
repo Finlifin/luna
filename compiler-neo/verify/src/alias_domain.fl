@@ -2238,6 +2238,76 @@ fn buffer_elem_may_back_str(fc: *luna_fcu.Fcu, e_p: TermId, e_p_env: Slice<TermI
         or container_owns_buffer_of_elem(fc, rp.core, TermId.ty_u8, rp.env, 1u32)
 }
 
+-- Read the frozen field types without interning substitutions into
+-- the pool whose own storage may be under analysis. Only closed
+-- records composed entirely of scalars with no view protocol qualify.
+-- A phantom type argument does not add a field to the storage.
+fn closed_scalar_storage(fc: *luna_fcu.Fcu, root: TermId) -> bool {
+    let pool = fc.pool;
+    var pending = Vec<TermId>.new();
+    pending.push(root);
+    var remaining = 128usize;
+    while pending.pop() is ty? do {
+        return false while remaining == 0usize;
+        remaining -= 1usize;
+        continue while element_origins.scalar(pool, ty);
+        return false while not (pool.tag_of(ty) matches .nominal or .nominal_nullary)
+            or not luna_pool.all_closed(pool, [ty].as_slice());
+        let decl? = luna_resolution.nominal_head(fc, ty) else { return false; }
+        let meta = fc.metadata(decl)! {
+            _ => return false,
+        }
+        return false while meta.kind != .structure or meta.has_quote_params or meta.fields.is_empty()
+            or meta.fields.len_usize() > remaining or decl_has_direct_memory_view_spec(fc, decl);
+        for i in 0usize..meta.fields.len_usize() {
+            let field? = fc.field_type(decl, i) else { return false; }
+            pending.push(field);
+        }
+    }
+    true
+}
+
+-- An owned copy of a descriptor may have the same type as an element in
+-- the directory. Prove that its only view-bearing field is a pointer to
+-- the actual owner reached by this link. A second pointer or a nested
+-- view would require independent provenance.
+fn only_owner_pointer(fc: *luna_fcu.Fcu, value: TermId, owner: TermId) -> bool {
+    let pool = fc.pool;
+    return false while not luna_pool.all_closed(pool, [value, owner].as_slice())
+        or not (pool.tag_of(value) matches .nominal or .nominal_nullary)
+        or not (pool.tag_of(owner) matches .nominal or .nominal_nullary);
+    let decl? = luna_resolution.nominal_head(fc, value) else { return false; }
+    let meta = fc.metadata(decl)! {
+        _ => return false,
+    }
+    return false while meta.kind != .structure or meta.has_quote_params;
+    let empty = Slice<TermId>.empty();
+    var args = Vec<TermId>.new();
+    return false while not resolve_nominal_args(pool, value, empty, args.ref, .reject_captured_bound = true);
+    var index: ?u32 = null;
+    for i in 0usize..meta.fields.len_usize() {
+        let field? = fc.field_type(decl, i) else { return false; }
+        let rt = resolve_in_env(pool, field, args.as_slice());
+        if pool.tag_of(rt.core) == RawTermTag.pointer {
+            let (target, _)? = resolve_unary_child(pool, rt.core, rt.env) else { return false; }
+            return false while index.is_some() or target != owner;
+            index = i.as(u32);
+            continue;
+        }
+        continue while element_origins.scalar(pool, rt.core);
+        return false while not closed_scalar_storage(fc, rt.core);
+    }
+    let field? = index else { return false; }
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let path = Place { root: .param, ordinal: 0u32 }.project(field, site)! {
+        _ => return false,
+    }
+    -- Even a scalar address can be reinterpreted by a spec. Require
+    -- positive evidence for the owner field and reject every other root.
+    decl_has_direct_memory_view_spec(fc, decl)
+        and not decl_has_direct_memory_view_spec(fc, decl, .except_owner = path)
+}
+
 fn buffer_elem_may_invalidate_view_slot(
     fc: *luna_fcu.Fcu,
     body: *luna_body_ir.BodyIr,
@@ -2250,6 +2320,7 @@ fn buffer_elem_may_invalidate_view_slot(
     .ptc: ?*luna_resolution.PtcSolver = null,
     .p_ty_env: RuntimeEnvId = RuntimeEnvId.empty,
     .drop_trait: ?DeclId = null,
+    .external_owner: ?TermId = null,
     .alloc_only: bool = false,
 ) -> bool {
     let empty = Slice<TermId>.empty();
@@ -2311,20 +2382,27 @@ fn buffer_elem_may_invalidate_view_slot(
                 .alloc_only = alloc_only,
             );
     }
-    type_contains_aliasing_subobject(fc, rp.core, view_ty, rp.env, 1u32)
-        or container_owns_buffer_of_elem(
-            fc,
-            view_ty,
-            rp.core,
-            empty,
-            0u32,
-            .body = body,
-            .ty_env = sq_ty_env,
-            .directional = true,
-            .drop_trait = drop_trait,
-            .non_owning_only = true,
-            .target_env = rp.env,
-        )
+    return true while container_owns_buffer_of_elem(
+        fc,
+        view_ty,
+        rp.core,
+        empty,
+        0u32,
+        .body = body,
+        .ty_env = sq_ty_env,
+        .directional = true,
+        .drop_trait = drop_trait,
+        .non_owning_only = true,
+        .target_env = rp.env,
+    );
+    -- Keep all pointee and non-owning buffer checks. Only the identity
+    -- of the by-value slot itself ceases to imply an interior borrow.
+    let copied = if external_owner is owner? do {
+        alloc_only and rp.core == view_ty and only_owner_pointer(fc, view_ty, owner)
+    } else {
+        false
+    };
+    (not copied and type_contains_aliasing_subobject(fc, rp.core, view_ty, rp.env, 1u32))
 }
 
 fn root_args_closed_ignoring_quote_handles(
@@ -2540,6 +2618,15 @@ fn regions_may_alias(
                             sq_ty_env,
                             link,
                             .ptc = ptc,
+                            .external_owner = if same_param
+                                and p_owning
+                                and sq.traversed_non_owning.*
+                                and link.place.projection.is_none()
+                            {
+                                sq_owner_ty
+                            } else {
+                                null
+                            },
                             .p_ty_env = sp_ty_env,
                             .drop_trait = drop_trait,
                             .alloc_only = alloc_only,
@@ -2676,7 +2763,11 @@ fn typed_buffer_disjoint_from_direct_local(
         or typed_buffer_disjoint_from_direct_local_ordered(fc, body, b, a, .drop_trait = drop_trait, .scope = scope)
 }
 
-fn impl_entry_has_memory_view_spec(fc: *luna_fcu.Fcu, impl_decl: DeclId) -> bool {
+fn impl_entry_has_memory_view_spec(
+    fc: *luna_fcu.Fcu,
+    impl_decl: DeclId,
+    .except_owner: ?Place = null,
+) -> bool {
     let meta = fc.metadata(impl_decl)! {
         _ => return true,
     }
@@ -2691,7 +2782,21 @@ fn impl_entry_has_memory_view_spec(fc: *luna_fcu.Fcu, impl_decl: DeclId) -> bool
         let sig_ty? = saved else { return true; }
         let core? = fc.pool.function_core(sig_ty.term()) else { return true; }
         let ret_raw? = fc.pool.extra_word(core, 0usize) else { return true; }
-        return true while ret_raw == TermId.ty_memory_view.raw_u32();
+        continue while ret_raw != TermId.ty_memory_view.raw_u32();
+        let expected? = except_owner else { return true; }
+        let saved_contract = fc.contract_words(member)! {
+            _ => return true,
+        }
+        let words? = saved_contract else { return true; }
+        return true while words.len() % places.Fact.WIDTH != 0usize;
+        var found = false;
+        for j in 0usize..words.len() / places.Fact.WIDTH {
+            let fact? = places.Fact.decode(words.as_slice(), j * places.Fact.WIDTH) else { return true; }
+            continue while fact.action != .returned;
+            return true while fact.place != expected;
+            found = true;
+        }
+        return true while not found;
     }
     false
 }
@@ -2752,7 +2857,11 @@ fn nominal_has_memory_view_spec(fc: *luna_fcu.Fcu, raw_ty: TermId, env: Slice<Te
     false
 }
 
-fn decl_has_direct_memory_view_spec(fc: *luna_fcu.Fcu, decl: DeclId) -> bool {
+fn decl_has_direct_memory_view_spec(
+    fc: *luna_fcu.Fcu,
+    decl: DeclId,
+    .except_owner: ?Place = null,
+) -> bool {
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
         let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
@@ -2764,7 +2873,7 @@ fn decl_has_direct_memory_view_spec(fc: *luna_fcu.Fcu, decl: DeclId) -> bool {
                 _ => return true,
             }
             continue while entry.negative or luna_resolution.nominal_head(fc, entry.subject) != decl;
-            return true while impl_entry_has_memory_view_spec(fc, entry.impl_decl);
+            return true while impl_entry_has_memory_view_spec(fc, entry.impl_decl, .except_owner = except_owner);
         }
     }
     false
