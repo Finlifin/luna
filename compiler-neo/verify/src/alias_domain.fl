@@ -340,19 +340,14 @@ fn collect_open_trait_bounds(
         let count = if lane == 0u8 {
             fc.impl_index.positive_trait_count()
         } else {
-            fc.impl_count(lane)! {
-                _ => continue,
-            }
+            let index = fc.mapped_candidates(lane)! { _ => continue, }
+            index.positive_count()
         }
         for i in 0usize..count {
             let tr = if lane == 0u8 {
                 fc.impl_index.positive_trait(i).unwrap()
             } else {
-                let entry = fc.impl_entry(lane, i)! {
-                    _ => break,
-                }
-                continue while entry.inherent or entry.negative;
-                entry.trait_decl
+                fc.mapped_candidates(lane).unwrap().positive_trait(i).unwrap()
             }
             continue while out.as_slice().contains(tr.ref);
             -- The local list is already unique. Mounted images can repeat
@@ -1086,8 +1081,8 @@ fn impl_member_projects_quote_via_trait(
     false
 }
 
--- These checks compare exact nominal heads. The frozen local index
--- can narrow the search, but mapped lanes still need full decoding.
+-- Both indexes preserve row order. Always recheck the exact nominal
+-- head because the index also contains other declaration-backed heads.
 struct SubjectRows {
     lane: u8,
     row: usize,
@@ -1096,14 +1091,22 @@ struct SubjectRows {
 
 impl SubjectRows {
     fn new(fc: *luna_fcu.Fcu, lane: u8, decl: DeclId) -> !luna_fcu.FlimgErr Self {
-        let row = if lane == 0u8 { fc.impl_index.first_subject_row(decl) } else { 0usize }
+        let row = if lane == 0u8 {
+            fc.impl_index.first_subject_row(decl)
+        } else {
+            fc.mapped_candidates(lane)!.first_subject(decl)
+        }
         Self { lane: lane, row: row, end: fc.impl_count(lane)! }
     }
 
     fn next(*self, fc: *luna_fcu.Fcu) -> ?usize {
         let i = self.row.*;
         return null while i >= self.end.*;
-        self.row.* = if self.lane.* == 0u8 { fc.impl_index.next_subject_row(i) } else { i + 1usize }
+        self.row.* = if self.lane.* == 0u8 {
+            fc.impl_index.next_subject_row(i)
+        } else {
+            fc.mapped_candidates(self.lane.*).unwrap().after_subject(i)
+        }
         i
     }
 }

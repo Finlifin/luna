@@ -269,6 +269,32 @@ test nominal_keys_and_environment_imports_survive_lane_changes {
     std.panic.assert_eq(fc.field_type(iface, 2usize), nf);
     std.panic.assert(fc.field_type(iface, 3usize).is_none());
     std.panic.assert(fc.associated(iface, 0usize) matches error FlimgErr.InvalidHandle);
+    let index = fc.mapped_candidates(130u8).unwrap();
+    std.panic.assert_eq(index.positive_count(), 1usize);
+    std.panic.assert_eq(index.positive_trait(0usize), iface);
+    var anon_count = 0usize;
+    var pos = index.first_anonymous(iface);
+    while pos < 6usize {
+        let row = fc.impl_entry(130u8, pos).unwrap();
+        std.panic.assert(not row.inherent and row.trait_decl == iface);
+        anon_count += 1usize;
+        let next = index.after_anonymous(pos);
+        std.panic.assert(next > pos);
+        pos = next;
+    }
+    std.panic.assert_eq(anon_count, 3usize);
+    let owner = DeclId.new(3u32).unwrap();
+    var count = 0usize;
+    var at = index.first_subject(owner);
+    while at < 6usize {
+        let entry = fc.impl_entry(130u8, at).unwrap();
+        std.panic.assert(entry.subject == second or entry.subject == nf);
+        count += 1usize;
+        let next = index.after_subject(at);
+        std.panic.assert(next > at);
+        at = next;
+    }
+    std.panic.assert_eq(count, 4usize);
     let body = fc.image(130u8).unwrap().body(2u32).unwrap().unwrap();
     std
         .panic
@@ -319,6 +345,7 @@ test negative_impl_flag_survives_flimg_and_rejects_opposite_polarity_overlap {
     reader.mount_upstream_flimg(path.as_str(), key).unwrap();
     let mounted = reader.impl_entry(128u8, 0usize).unwrap();
     std.panic.assert(mounted.negative);
+    std.panic.assert_eq(reader.mapped_candidates(128u8).unwrap().positive_count(), 0usize);
     std.panic.assert(not mounted.inherent);
     std.fs.remove_file(path.as_str()).unwrap();
 }

@@ -24,7 +24,7 @@ use std.fs.File;
 use std.prelude.*;
 use std.sync.{AtomicU64, OnceLock}
 use flimg_decl.DecodedHeader;
-use flimg_impl.Slabs;
+use flimg_impl.{MappedCandidates, Slabs}
 
 pub struct MappedFlimg {
     pub header: FlimgHeader,
@@ -42,6 +42,7 @@ pub struct MappedFlimg {
     header_owner: u64 = 0u64,
     checked_decl_tail: AtomicU64,
     checked_slabs: OnceLock<Slabs>,
+    candidates: OnceLock<MappedCandidates>,
 
     impl use flimg_impl.impl_access;
     impl use flimg_decl.decl_access;
@@ -215,6 +216,7 @@ impl MappedFlimg {
             header_pages: Vec<OnceLock<Vec<OnceLock<DecodedHeader>>>>.new(),
             checked_decl_tail: AtomicU64.new(0u64),
             checked_slabs: OnceLock<Slabs>.new(),
+            candidates: OnceLock<MappedCandidates>.new(),
         }
     }
 

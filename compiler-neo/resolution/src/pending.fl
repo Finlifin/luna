@@ -6,7 +6,7 @@
 -}
 use luna_base.{DeclId, ExtraSlice}
 use luna_pool.{InferTermId, MetaId, RawTermTag, TermId, TypeRef, data_is_term}
-use overlay.abstract_head;
+use overlay.{Candidate, abstract_head}
 use search.{Search, TrialErr}
 use solver.{SelectOutcome, TermNormalizer}
 use std.mem.Allocator;
@@ -142,43 +142,43 @@ where
             null => null,
         }
 
-        let choices = self.world.*.collect(self.unit.*, iface, head)! {
-            e => return error TrialErr.InvalidImage(e),
-        }
-
         var pending_depth = 0u32;
         var certain_depth = 0u32;
         var matched = false;
-        var layer = 0u8;
+        var choices = Vec<Candidate>.new();
+        let parallel = self.world.*.lookup(.comptime_trait(iface));
+        for layer in 0u8..4u8 {
+            break while matched;
+            choices.clear();
+            self.world.*.append_layer(self.unit.*, iface, parallel, head, layer, choices.ref)! {
+                e => return error TrialErr.InvalidImage(e),
+            }
+            for i in 0usize..choices.len() {
+                let candidate = choices.get(i).unwrap();
+                let entry = candidate.entry;
+                continue while entry.args.len_usize() != args.len();
+                let fit = self.fits(entry.subject, root, 0u32, 0u32)!;
+                continue while fit == .rejected;
 
-        for i in 0usize..choices.len() {
-            let candidate = choices.get(i).unwrap();
-            break while matched and candidate.layer != layer;
-            layer = candidate.layer;
+                var excluded = false;
+                for j in 0usize..args.len() {
+                    let param = self.unit.*.impl_term(entry.lane, entry.args.start_usize() + j)! {
+                        e => return error TrialErr.InvalidImage(e),
+                    }
 
-            let entry = candidate.entry;
-            continue while entry.args.len_usize() != args.len();
-            let fit = self.fits(entry.subject, root, 0u32, 0u32)!;
-            continue while fit == .rejected;
-
-            var excluded = false;
-            for j in 0usize..args.len() {
-                let param = self.unit.*.impl_term(entry.lane, entry.args.start_usize() + j)! {
-                    e => return error TrialErr.InvalidImage(e),
+                    let actual = Open { core: args[j].core.* }
+                    excluded = excluded or self.fits(param, actual, 0u32, 0u32)! == .rejected;
                 }
 
-                let actual = Open { core: args[j].core.* }
-                excluded = excluded or self.fits(param, actual, 0u32, 0u32)! == .rejected;
-            }
+                continue while excluded;
+                let shape = self.precision(entry)!;
+                matched = true;
 
-            continue while excluded;
-            let shape = self.precision(entry)!;
-            matched = true;
-
-            if fit == .requires_input {
-                pending_depth = pending_depth.max(shape.depth());
-            } else {
-                certain_depth = certain_depth.max(shape.depth());
+                if fit == .requires_input {
+                    pending_depth = pending_depth.max(shape.depth());
+                } else {
+                    certain_depth = certain_depth.max(shape.depth());
+                }
             }
         }
 

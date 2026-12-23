@@ -331,35 +331,36 @@ where
 
             head = resolved.unwrap_or(head);
         }
-        let choices = self.world.*.collect(self.unit.*, query.trait_decl, head)! {
-            e => return Choice.failure(.invalid_image(e)),
-        }
-
         -- After constructor lookup, a rigid head without a representative
         -- cannot match a concrete constructor. A suspended equality may
         -- still expose one, so retain the full pending-candidate protocol.
         let rigid = abstract_head(self.unit.*.pool.tag_of(head)) and not self.has_pending_fact();
 
         var rank = Ranking { inputs: Vec<TypeRef>.new() }
-        var layer = 0u8;
-        for i in 0usize..choices.len() {
-            let c = choices.get(i).unwrap();
+        var choices = Vec<Candidate>.new();
+        let parallel = self.world.*.lookup(.comptime_trait(query.trait_decl));
+        for layer in 0u8..4u8 {
             let has_real_best = if rank.best is b? do {
                 not (b.track.is_some() and query.phase == .runtime_phase)
             } else {
                 false
             }
-            break while layer != c.layer
-                and (has_real_best or rank.pending.is_some() or rank.issue.is_some());
-            layer = c.layer;
-            continue while rigid
-                and self.unit.*.pool.contains(c.entry.subject)
-                and congruence.constructor(self.unit.*.pool.tag_of(c.entry.subject));
-            let result = self.probe(query, c, depth);
-            self.publish(rank.ref, result)! {
-                .InvalidImage(e) => return Choice.failure(.invalid_image(e)),
-                .Allocation => return Choice.failure(.allocation_failed),
-                _ => return Choice.failure(.budget_exceeded),
+            break while has_real_best or rank.pending.is_some() or rank.issue.is_some();
+            choices.clear();
+            self.world.*.append_layer(self.unit.*, query.trait_decl, parallel, head, layer, choices.ref)! {
+                e => return Choice.failure(.invalid_image(e)),
+            }
+            for i in 0usize..choices.len() {
+                let c = choices.get(i).unwrap();
+                continue while rigid
+                    and self.unit.*.pool.contains(c.entry.subject)
+                    and congruence.constructor(self.unit.*.pool.tag_of(c.entry.subject));
+                let result = self.probe(query, c, depth);
+                self.publish(rank.ref, result)! {
+                    .InvalidImage(e) => return Choice.failure(.invalid_image(e)),
+                    .Allocation => return Choice.failure(.allocation_failed),
+                    _ => return Choice.failure(.budget_exceeded),
+                }
             }
         }
         let chosen = rank.finish(query);

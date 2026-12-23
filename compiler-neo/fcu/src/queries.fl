@@ -8,6 +8,7 @@ use fcu.Fcu;
 use flimg.FlimgErr;
 use flimg_body.MappedBody;
 use flimg_reader.MappedFlimg;
+use flimg_impl.MappedCandidates;
 use flimg_terms.decode_term;
 use impl_index.{Head, ImplEntry, ImplRequirement, NAMED}
 use luna_base.{DeclId, ExtraSlice, SymId}
@@ -62,6 +63,13 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
     pub fn image(*self, lane: u8) -> &self ?*MappedFlimg {
         return null while lane < 128u8 or lane == 255u8;
         self.mounted_images.get_ref((lane - 128u8).as(usize))
+    }
+
+    pub fn mapped_candidates(*self, lane: u8) -> &self !FlimgErr *MappedCandidates {
+        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+        -- Image installation fixes both lane and pool identity. Concurrent
+        -- readers may borrow the immutable index for the image lifetime.
+        unsafe { img.candidates.get_or_try_init(|| img.build_candidates(self.pool)) }
     }
 
     pub fn impl_count(*self, lane: u8) -> !FlimgErr usize {

@@ -11,6 +11,7 @@ use impl_index.{BLANKET, FrozenImplIndex, Head, ImplEntry, ImplPhase, ImplRequir
 use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_pool.{SemanticPool, TermId}
 use mmap_kit.ReadView;
+use std.collections.{HashMap, HashSet}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -129,7 +130,83 @@ fn bounds(view: ReadView, index: usize, max_len: usize) -> !FlimgErr ExtraSlice 
     range
 }
 
+-- Build only for broad queries. Exact buckets remain mapped and never
+-- require decoding unrelated rows. Keep row ordinals in the original
+-- order, including named and negative entries for subject queries.
+pub struct MappedCandidates {
+    positive: Vec<DeclId>,
+    subjects: HashMap<DeclId, usize>,
+    next_subject: Vec<usize>,
+    anonymous: HashMap<DeclId, usize>,
+    next_anonymous: Vec<usize>,
+}
+
+impl MappedCandidates {
+    pub fn positive_count(*self) -> usize = self.positive.len();
+
+    pub fn positive_trait(*self, index: usize) -> ?DeclId = self.positive.get(index);
+
+    pub fn first_subject(*self, id: DeclId) -> usize =
+        self.subjects.get(id).unwrap_or(self.next_subject.len());
+
+    pub fn after_subject(*self, index: usize) -> usize =
+        self.next_subject.get(index).unwrap_or(self.next_subject.len());
+
+    pub fn first_anonymous(*self, id: DeclId) -> usize =
+        self.anonymous.get(id).unwrap_or(self.next_anonymous.len());
+
+    pub fn after_anonymous(*self, index: usize) -> usize =
+        self.next_anonymous.get(index).unwrap_or(self.next_anonymous.len());
+}
+
 impl:impl_access MappedFlimg {
+    fn build_candidates(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+    ) -> !FlimgErr MappedCandidates where A :- Allocator, quote a: lift *A {
+        let n = self.slabs()!.entries;
+        var positive = Vec<DeclId>.new();
+        var seen = HashSet<DeclId>.new();
+        var subjects = HashMap<DeclId, usize>.new();
+        var tails = HashMap<DeclId, usize>.new();
+        var anonymous = HashMap<DeclId, usize>.new();
+        var anon_tails = HashMap<DeclId, usize>.new();
+        var next_subject = Vec<usize>.with_capacity(n);
+        var next_anonymous = Vec<usize>.with_capacity(n);
+        for i in 0usize..n {
+            let e = self.impl_entry(pool, i)!;
+            next_subject.push(n);
+            next_anonymous.push(n);
+            if not e.inherent and not e.negative {
+                if seen.insert(e.trait_decl) {
+                    positive.push(e.trait_decl);
+                }
+                if e.name.is_none() {
+                    if anon_tails.insert(e.trait_decl, i) is prev? do {
+                        next_anonymous.set(prev, i);
+                    } else {
+                        let _ = anonymous.insert(e.trait_decl, i);
+                    }
+                }
+            }
+            let head = Head.of(pool, e.subject).ok_or(FlimgErr.InvalidHandle)!;
+            let id? = head.decl else { continue; }
+            if tails.insert(id, i) is prev? do {
+                next_subject.set(prev, i);
+            } else {
+                let _ = subjects.insert(id, i);
+            }
+        }
+        MappedCandidates {
+            positive: positive,
+            subjects: subjects,
+            next_subject: next_subject,
+            anonymous: anonymous,
+            next_anonymous: next_anonymous,
+        }
+    }
+
+
     fn slabs(*self) -> !FlimgErr Slabs {
         if self.checked_slabs.get_copy() is cached? do {
             return cached;
