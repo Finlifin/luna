@@ -529,6 +529,23 @@ struct Link {
 derive Clone, Copy, Eq, Debug for Link;
 
 impl Link {
+    fn same_origin(self, other: Link) -> bool {
+        self.slot == other.slot and self.structural == other.structural
+            and self.place == other.place and self.layout_owner == other.layout_owner
+    }
+
+    -- A bucket is only a prefilter. Keep alias, layout and projection
+    -- comparisons in same_origin, including exact slot variants.
+    fn bucket(self, count: usize) -> usize {
+        let slot = self.slot match {
+            .register(id) => id.index() *% 3usize,
+            .local(id) => id.index() *% 3usize +% 1usize,
+            .payload(id) => id.index() *% 3usize +% 2usize,
+        }
+        let key = slot *% 16777619usize +% self.place.ordinal.as(usize);
+        (key *% 65599usize +% self.place.path.as(usize)) % count
+    }
+
     fn validate(self, at: ExprId) -> !VerifyErr void {
         let access = Fact { action: .read, place: self.place }
         if self.killed is k? do {
@@ -649,39 +666,37 @@ impl DependencyGraph {
         true
     }
 
+    fn merge_at(*self, i: usize, existing: Link, link: Link) -> bool {
+        var merged = existing;
+        merged.capture_entry = existing.capture_entry and link.capture_entry;
+        merged.projected_result = existing.projected_result and link.projected_result;
+        merged.transported_element = existing.transported_element and link.transported_element;
+        merged.whole_element = existing.whole_element and link.whole_element;
+        if
+            existing.killed.is_none()
+                and (link.killed.is_some()
+                    or (existing.invalidated.is_none() and link.invalidated.is_some()))
+        {
+            merged.created = link.created;
+        }
+        if existing.killed.is_none() {
+            merged.killed = link.killed;
+            merged.alias = link.alias;
+        }
+        if existing.invalidated.is_none() {
+            merged.invalidated = link.invalidated;
+        }
+        return false while merged == existing;
+        self.edges.set(i, merged);
+        return true;
+    }
+
     fn insert(*self, link: Link) -> bool {
-        let n = self.edges.len();
-        for i in 0usize..n {
+        for i in 0usize..self.edges.len() {
             let existing = self.edges[i].*;
-            continue while existing.slot != link.slot
-                or existing.structural != link.structural
-                or existing.place != link.place
-                or existing.layout_owner != link.layout_owner;
-            var merged = existing;
-            merged.capture_entry = existing.capture_entry and link.capture_entry;
-            merged.projected_result = existing.projected_result and link.projected_result;
-            merged.transported_element = existing.transported_element and link.transported_element;
-            merged.whole_element = existing.whole_element and link.whole_element;
-            if
-                existing.killed.is_none()
-                    and (link.killed.is_some()
-                        or (existing.invalidated.is_none() and link.invalidated.is_some()))
-            {
-                merged.created = link.created;
+            if existing.same_origin(link) {
+                return self.merge_at(i, existing, link);
             }
-
-            if existing.killed.is_none() {
-                merged.killed = link.killed;
-                merged.alias = link.alias;
-            }
-
-            if existing.invalidated.is_none() {
-                merged.invalidated = link.invalidated;
-            }
-
-            return false while merged == existing;
-            self.edges.set(i, merged);
-            return true;
         }
 
         self.edges.push(link);
@@ -700,8 +715,49 @@ impl DependencyGraph {
         self.isolated_mask.* = next_isolated;
         self.unescaped_addr_mask.* = next_unescaped;
         let n = incoming.edges.len();
-        for i in 0usize..n {
-            changed = self.insert(incoming.edges[i].*) or changed;
+        if n < 12usize {
+            for i in 0usize..n {
+                changed = self.insert(incoming.edges[i].*) or changed;
+            }
+            return changed;
+        }
+
+        -- Build chains only for a large join. Projections and swap removals
+        -- outside this call can mutate keys, so snapshots need no index.
+        let count = self.edges.len() + n;
+        var heads = Vec<usize>.with_capacity(count);
+        var next = Vec<usize>.with_capacity(count);
+        for _ in 0usize..count {
+            heads.push(usize.MAX);
+        }
+        for _ in 0usize..self.edges.len() {
+            next.push(usize.MAX);
+        }
+        var i = self.edges.len();
+        while i > 0usize {
+            i -= 1usize;
+            let key = self.edges[i].*.bucket(count);
+            next[i].* = heads[key].*;
+            heads[key].* = i;
+        }
+        for j in 0usize..n {
+            let link = incoming.edges[j].*;
+            let key = link.bucket(count);
+            var at = heads[key].*;
+            while at != usize.MAX {
+                let old = self.edges[at].*;
+                if old.same_origin(link) {
+                    changed = self.merge_at(at, old, link) or changed;
+                    break;
+                }
+                at = next[at].*;
+            }
+            if at == usize.MAX {
+                next.push(heads[key].*);
+                heads[key].* = self.edges.len();
+                self.edges.push(link);
+                changed = true;
+            }
         }
         changed
     }
@@ -1258,4 +1314,32 @@ test join_preserves_kill_and_layout_dependencies_without_invalidating_siblings {
     std.panic.assert_eq(flow.origins(b, id).unwrap().get(0usize).unwrap(), right);
     flow.invalidate(parent, id);
     std.panic.assert(flow.transfer(b, .register(id), id) matches error VerifyErr.UseAfterKill(_));
+}
+
+test indexed_join_agrees_with_ordered_insertion {
+    var left = DependencyGraph {}
+    var right = DependencyGraph {}
+    for i in 0usize..96usize {
+        let slot = Slot.local(LocalIdx.new((i % 3usize).as(u32)).unwrap());
+        let place = Place { root: .param, ordinal: i.as(u32) }
+        let mutator = ExprId.new(i.as(u32)).unwrap();
+        if i % 2usize == 0usize {
+            left.depend(slot, place);
+        }
+        right.depend(slot, place);
+        right.depend(slot, place, .layout_owner = place);
+        if i % 3usize == 0usize {
+            right.invalidate(place, mutator, .layout_only = true);
+        }
+    }
+    var expected = left.copy();
+    for i in 0usize..right.edges.len() {
+        let _ = expected.insert(right.edges[i].*);
+    }
+    std.panic.assert(left.join(right.ref));
+    std.panic.assert(not left.join(right.ref));
+    std.panic.assert_eq(expected.edges.len(), left.edges.len());
+    for i in 0usize..expected.edges.len() {
+        std.panic.assert(expected.edges[i].* == left.edges[i].*);
+    }
 }

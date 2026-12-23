@@ -2025,22 +2025,19 @@ impl FlowTable {
     }
 
     fn dispatch(*self, work: *Worklist, edges: Slice<cfg.Edge>, state: DependencyGraph) {
-        if edges.len() == 1usize {
-            let next = edges[0usize].to.*.index();
-            if self.degree.get(next).unwrap() == 1u8 {
-                self.incoming.set(next, state);
-                let _ = work.schedule(next).unwrap();
-                return;
-            }
-        }
         for j in 0usize..edges.len() {
             let next = edges[j].to.*.index();
             let old = self.incoming.get_ref(next).unwrap();
             if old is prior? do {
                 continue while not prior.join(state.ref);
+            } else if j + 1usize == edges.len() {
+                -- The final successor can take ownership, including the
+                -- first arrival at a join. Keep earlier states independent.
+                self.incoming.set(next, state);
+                let _ = work.schedule(next).unwrap();
+                return;
             } else {
-                let copy = state.copy();
-                self.incoming.set(next, copy);
+                self.incoming.set(next, state.copy());
             }
             let _ = work.schedule(next).unwrap();
         }
