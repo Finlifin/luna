@@ -2122,6 +2122,62 @@ test native_opt_byte_selection {
     assert_native_tpde_and_max_opt_exit("opt-byte_selection", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_void_control_return {
+    let source =
+        "enum WriteErr { Stopped }\n"
+        "fn step(n: *i32, stop: bool) -> !WriteErr void {\n"
+        "    n.* += 1i32;\n"
+        "    return error WriteErr.Stopped while stop;\n"
+        "    n.* += 10i32;\n"
+        "}\n"
+        "fn apply(n: *i32, stop: bool) -> void {\n"
+        "    if n.* != 0i32 {\n"
+        "        return step(n, stop) match {\n"
+        "            value! => value,\n"
+        "            error _ => { n.* += 20i32; },\n"
+        "        };\n"
+        "    }\n"
+        "    n.* = 9i32;\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var n = 0i32;\n"
+        "    apply(n.ref, false);\n"
+        "    return 1i32 while n != 9i32;\n"
+        "    apply(n.ref, false);\n"
+        "    return 2i32 while n != 20i32;\n"
+        "    apply(n.ref, true);\n"
+        "    n + 1i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-void-return", source, 42i32);
+
+    -- The return expression must run, but neither exit of the ordinary
+    -- void function may pass a non-value-producing node to the ABI.
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    let path = std.fmt.format("/tmp/luna-void-return-{}.fl", std.process.id());
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: path.as_str() }
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let (_, tail) = dump.payload.as_str().split_once("(flow-graph (symbol \"apply\")").unwrap();
+    var body = if tail.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        tail
+    }
+    std.panic.assert(body.contains("(op early_exit)"));
+    while body.split_once("(op early_exit)") is pair? do {
+        let (_, after) = pair;
+        let (line, rest) = after.split_once("\n").unwrap();
+        std.panic.assert(not line.contains("(in "));
+        body = rest;
+    }
+}
+
 test native_opt_void_pair {
     let source =
         "enum DecodeErr { Empty, Invalid(u16), Truncated }\n"

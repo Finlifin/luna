@@ -735,15 +735,21 @@ impl:state FlowLowerer {
         span: ItemRelSpan,
         origin: ?IirInstId,
     ) {
-        let effective_val: ?FlowValId = if val is v? do {
-            v
-        } else if kind == .ret_val and self.is_entry_or_test.* and is_void_or_unit_term(ret_ty.term()) {
-            -- Void `main()` / `test` must explicitly materialize 0 in `rax` for `_start`.
-            self.emit_const_int(rid, self.ty_i32.*, 0u64, span)
-        } else {
-            null
-        }
         let ret_abi = if kind == .ret_val { self.fn_ret_abi.* } else { FLOW_RET_ABI_SCALAR }
+        -- A void expression has already executed its effects. Its last
+        -- control node need not define a register. Only an entry point
+        -- needs a concrete exit code. Error rows still return their tag.
+        let effective_val: ?FlowValId = if kind == .ret_val and ret_abi == FLOW_RET_ABI_SCALAR
+            and is_void_or_unit_term(ret_ty.term())
+        {
+            if self.is_entry_or_test.* {
+                self.emit_const_int(rid, self.ty_i32.*, 0u64, span)
+            } else {
+                null
+            }
+        } else {
+            val
+        }
         let ret_bytes = if kind == .ret_val { self.fn_ret_bytes.* } else { 8u32 }
         if effective_val is ev? do {
             if ret_abi == FLOW_RET_ABI_SRET {
