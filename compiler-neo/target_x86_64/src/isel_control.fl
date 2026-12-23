@@ -1620,6 +1620,7 @@ where
         bb: *IselBlockBuilder<A, alloc>,
         nid: FlowNodeId,
         out_slot: usize,
+        .latch: ?Tuple<MachBlockId, *bool> = null,
         .in_tail_pos: bool = false,
     ) -> ![AllocErr, X86CodegenErr] void
     where
@@ -1848,11 +1849,25 @@ where
 
             var join_preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
             if not block_has_terminator(self.func, t_exit) {
+                var target = join_bb;
+                if latch is (header, threaded)? do {
+                    let params = self.func.block_param_slice(header);
+                    var compatible = params.len() == t_edge.len();
+                    for k in 0usize..params.len() {
+                        break while not compatible;
+                        compatible = self.func.vreg_class(params[k].*)
+                            == self.func.vreg_class(t_edge.get(k).unwrap());
+                    }
+                    if compatible {
+                        target = header;
+                        threaded.* = true;
+                    }
+                }
                 let tj = self
                     .func
                     .try_push_inst(
                         X86MachOp.jmp.code(),
-                        [MachOperand.branch_target(join_bb)].as_slice(),
+                        [MachOperand.branch_target(target)].as_slice(),
                         .flags = br_flags,
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -1862,10 +1877,14 @@ where
                     self.func,
                     t_exit,
                     t_tail_insts.as_slice(),
-                    [join_bb].as_slice(),
+                    [target].as_slice(),
                     t_edge.as_slice(),
                 )!;
-                join_preds.try_push(t_exit)!;
+                if target == join_bb {
+                    join_preds.try_push(t_exit)!;
+                } else {
+                    try_add_block_pred(self.func, target, t_exit)!;
+                }
             }
             if not block_has_terminator(self.func, e_exit) {
                 let ej = self
@@ -3448,8 +3467,10 @@ where
             loop_param_is_vec.try_push(is_vec)!;
         }
 
-        let (b_entry, b_exit, b_spl) =
-            self.try_lower_region_to_mach(graph, body_rid, loop_depth + 1u16, is_cold)!;
+        var threaded = false;
+        let (b_entry, b_exit, b_spl) = self.try_lower_region_to_mach(
+            graph, body_rid, loop_depth + 1u16, is_cold, .threaded_backedge = threaded.ref,
+        )!;
         let exit_bb = self
             .func
             .try_add_block(.exec_weight = exec_w, .loop_depth = loop_depth, .is_cold = is_cold)! {
@@ -3529,11 +3550,14 @@ where
 
         -- Backedge in `b_exit` ONLY when `b_exit` is not already terminated (`early_exit`/`trap`).
         if not block_has_terminator(self.func, b_exit) {
-            try_add_block_pred(self.func, b_entry, b_exit)!;
+            if not threaded {
+                try_add_block_pred(self.func, b_entry, b_exit)!;
+            }
             exit_preds.try_push(b_exit)!;
             var back_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
             var back_edge_args = Vec<VReg, .A = A, .allocator = alloc>.new();
             for ai in 0usize..n_loop_params {
+                break while threaded;
                 if 1usize + ai < res_len {
                     if graph.extra_word(res_base + 1usize + ai) is next_raw? do {
                         if FlowValId.new(next_raw) is next_fv? do {
@@ -3555,8 +3579,8 @@ where
             for ei in 0usize..exit_edge_vals.len() {
                 back_edge_args.try_push(exit_edge_vals.get(ei).unwrap())!;
             }
-            var emitted_back_br = false;
-            if res_len > 0usize {
+            var emitted_back_br = threaded;
+            if not threaded and res_len > 0usize {
                 if graph.extra_word(res_base) is pred_raw? do {
                     if FlowValId.new(pred_raw) is pred_fv? do {
                         self.try_emit_cond_branch(back_insts.ref, pred_fv, b_entry, true)!;
@@ -3590,11 +3614,13 @@ where
             }
             back_insts.try_push(exit_j)!;
 
+            let normal = [b_entry, exit_bb];
+            let exit_only = [exit_bb];
             try_patch_block_tail(
                 self.func,
                 b_exit,
                 back_insts.as_slice(),
-                [b_entry, exit_bb].as_slice(),
+                if threaded { exit_only.as_slice() } else { normal.as_slice() },
                 back_edge_args.as_slice(),
             )!;
         }

@@ -1384,6 +1384,31 @@ test native_opt_guards {
     assert_native_tpde_and_max_opt_exit("opt-guards", source, 42i32);
 }
 
+test native_opt_latch {
+    let source =
+        "fn advance(n: usize, out: *usize) -> usize {\n"
+        "    var a = 0usize;\n"
+        "    var b = 1usize;\n"
+        "    var i = 0usize;\n"
+        "    while i < n {\n"
+        "        let next = a +% b;\n"
+        "        a = b;\n"
+        "        b = next;\n"
+        "        out.* = b;\n"
+        "        i = i +% 1usize;\n"
+        "    }\n"
+        "    a\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var result = 19usize;\n"
+        "    return 1i32 while advance(0usize, result.ref) != 0usize or result != 19usize;\n"
+        "    return 2i32 while advance(1usize, result.ref) != 1usize or result != 1usize;\n"
+        "    return 3i32 while advance(8usize, result.ref) != 21usize or result != 34usize;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-latch", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

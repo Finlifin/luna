@@ -1116,12 +1116,57 @@ where
     }
 
     {- Flat region dispatcher: binds entry args and delegates each FlowOpKind to its submodule. -}
+    -- A tail gamma using the theta predicate has already selected the
+    -- continuation. Only bypass its merge when every loop-carried value
+    -- is the corresponding gamma output and nothing else runs after it.
+    fn is_latch_guard(
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        row: FlowRegionRow,
+        index: usize,
+        nid: FlowNodeId,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return false while row.kind != .theta or row.results.len_usize() != 1usize + row.args.len_usize();
+        let pkt? = graph.decode_packet(nid) else { return false; }
+        let pred? = graph.packet_val_in(pkt, 0usize) else { return false; }
+        let start = row.results.start_usize();
+        return false while graph.extra_word(start) != pred.raw_u32();
+        let output? = FlowValId.out_at(nid.raw_u32()) else { return false; }
+        for i in 0usize..row.args.len_usize() {
+            let raw? = graph.extra_word(start + 1usize + i) else { return false; }
+            if i == 0usize {
+                return false while raw != output.raw_u32();
+                continue;
+            }
+            let v? = FlowValId.new(raw) else { return false; }
+            return false while not v.is_node_out();
+            let id? = FlowNodeId.from_index(v.slot_index()) else { return false; }
+            let hot? = graph.hot_row(id) else { return false; }
+            return false while hot.flags.is_dead or hot.op != .region_out;
+            let proj? = graph.decode_packet(id) else { return false; }
+            return false while graph.packet_val_in(proj, 0usize) != output
+                or graph.packet_aux(proj, 0usize) != i.as(u32);
+        }
+        for i in (index + 1usize)..row.nodes.len_usize() {
+            let raw? = graph.extra_word(row.nodes.start_usize() + i) else { return false; }
+            let id? = FlowNodeId.new(raw) else { return false; }
+            let hot? = graph.hot_row(id) else { return false; }
+            return false while not hot.flags.is_dead and hot.op != .region_out;
+        }
+        true
+    }
+
     fn try_lower_region_to_mach(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         region_id: FlowRegionId,
         loop_depth: u16,
         is_cold: bool,
+        .threaded_backedge: ?*bool = null,
         .in_tail_pos: bool = false,
     ) -> ![AllocErr, X86CodegenErr] Tuple<MachBlockId, MachBlockId, SplNodeId>
     where
@@ -1353,7 +1398,15 @@ where
                 .gamma_branch => {
                     let arm_tail =
                         Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos) == FLOW_RET_ABI_SCALAR;
-                    self.try_lower_gamma_branch(graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail)!;
+                    var latch: ?Tuple<MachBlockId, *bool> = null;
+                    if threaded_backedge is flag? do {
+                        if Self.is_latch_guard(graph, row, ni, nid) {
+                            latch = (entry_bb, flag);
+                        }
+                    }
+                    self.try_lower_gamma_branch(
+                        graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail, .latch = latch,
+                    )!;
                     self.clear_block_ext32_cache();
                 },
                 .gamma_switch => {
