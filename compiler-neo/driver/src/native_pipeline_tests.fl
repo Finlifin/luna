@@ -894,6 +894,22 @@ test native_opt_float {
     assert_native_tpde_and_max_opt_exit("opt-float", source, 42i32);
 }
 
+test native_opt_features {
+    let source =
+        "use std.simd.native_lanes;\n"
+        "pub fn main() -> i32 {\n"
+        "    inline if build.target.has_feature(.sse2) {\n"
+        "        inline if build.target.has_feature(.avx2) {\n"
+        "            return 1i32 while native_lanes(u8) != 32usize;\n"
+        "        } else {\n"
+        "            return 2i32 while native_lanes(u8) != 16usize;\n"
+        "        }\n"
+        "        42i32\n"
+        "    } else { 3i32 }\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-features", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_dispatch {
     let source =
         "effect offset(v: i32) -> i32;\n"

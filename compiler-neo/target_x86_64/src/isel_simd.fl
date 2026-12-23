@@ -238,6 +238,7 @@ where
                         [
                             MachOperand.def_reg(dst, RegClass.gpr64),
                             MachOperand.use_reg(s_v, RegClass.vec256),
+                            MachOperand.imm_i32(if lane_bits == 8u32 and lanes_aux == 16u32 { 16i32 } else { 32i32 }),
                         ]
                             .as_slice(),
                     )! {

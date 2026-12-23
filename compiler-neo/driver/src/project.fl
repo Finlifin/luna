@@ -36,6 +36,7 @@ use vfs_kit.Vfs;
 
 struct Project {
     build_mode: luna_base.BuildMode,
+    target_features: ?luna_target_x86_64.IsaFeatureMask,
     primary: PackageId,
     roots: Vec<PackageId>,
     sysroot_count: usize,
@@ -576,7 +577,7 @@ fn read_project(
         reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str()),
     }
     var hash = Blake3Hasher.new();
-    hash.write_str("semantic-input/v3");
+    hash.write_str("semantic-input/v4");
 
     let abi = compiler_abi_hash(opts.target).bytes;
     hash.write_bytes(abi.as_slice());
@@ -588,18 +589,29 @@ fn read_project(
 
     -- Two-tier upstream keys are invariant under primary-package and eval edits.
     var sysroot_hash = Blake3Hasher.new();
-    sysroot_hash.write_str("semantic-sysroot/v1");
+    sysroot_hash.write_str("semantic-sysroot/v2");
     sysroot_hash.write_bytes(abi.as_slice());
     sysroot_hash.write_u64(graph.sysroot_count.as(u64));
     sysroot_hash.write_u64(req.fuel);
     feed(sysroot_hash.ref, opts.build_mode'tag_name);
 
     var upstream_hash = Blake3Hasher.new();
-    upstream_hash.write_str("semantic-upstream/v1");
+    upstream_hash.write_str("semantic-upstream/v2");
     upstream_hash.write_bytes(abi.as_slice());
     upstream_hash.write_u64(graph.sysroot_count.as(u64));
     upstream_hash.write_u64(req.fuel);
     feed(upstream_hash.ref, opts.build_mode'tag_name);
+
+    -- Compile-time feature queries can affect every tier, including the
+    -- sysroot itself. Hash the same ordered set passed to elaboration.
+    let mask = native_attrs.target_feature_mask(opts);
+    let target_features = native_attrs.target_feature_names(mask);
+    for i in 0usize..target_features.len() {
+        let feature = target_features[i].*;
+        feed(hash.ref, feature);
+        feed(sysroot_hash.ref, feature);
+        feed(upstream_hash.ref, feature);
+    }
 
     var roots = Vec<PackageId>.new();
     var inputs = Vec<PackageSources>.new();
@@ -700,6 +712,7 @@ fn read_project(
 
     Project {
         build_mode: opts.build_mode,
+        target_features: mask,
         configuration: configuration,
         sysroot_key: sysroot_key,
         upstream_key: upstream_key,

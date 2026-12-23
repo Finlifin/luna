@@ -897,7 +897,7 @@ where
                 let dst_reg = self.try_acquire_reg()!;
                 let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
                 let r1 = if sub == 13u32 {
-                    self.code.try_vpmovmskb_ry(dst_reg, y0)
+                    self.code.try_vpmovmskb_ry(dst_reg, y0, .narrow = lane_bits == 8u32 and lanes_aux == 16u32)
                 } else {
                     let lane = builtin.math.bit_and(imm_u32, 31u32).as(u8);
                     if lane >= 16u8 {

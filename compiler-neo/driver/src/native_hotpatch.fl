@@ -1605,6 +1605,7 @@ fn build_dirty_module_project(
     roots.push(pkg_id);
     let mini_proj = Project {
         build_mode: opts.build_mode,
+        target_features: native_attrs.target_feature_mask(opts),
         primary: pkg_id,
         roots: roots,
         sysroot_count: 0usize,
@@ -1640,6 +1641,7 @@ fn surgical_elaborate_leaf_subset(
     var files = Vec<luna_hir.FileHir>.new();
     files.append(lowered.ref);
     let build_mode = proj.build_mode.*;
+    let features = native_attrs.target_feature_names(proj.target_features.*);
 
     var names = Vec<SymId>.with_capacity(proj.packages.len());
     for i in 0usize..proj.packages.len() {
@@ -1663,7 +1665,9 @@ fn surgical_elaborate_leaf_subset(
         ranges.push(range);
     }
 
-    let snapshot = BuildInputs.capture(fc, build_mode)! {
+    let snapshot = BuildInputs.capture(
+        fc, build_mode, .enabled = features.as_slice(),
+    )! {
         _ => return null,
     }
     let source_names = SourceNames.collect(files.as_slice(), ranges.as_slice());

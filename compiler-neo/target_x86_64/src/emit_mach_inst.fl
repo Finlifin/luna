@@ -1196,6 +1196,7 @@ where
                 .try_vpmovmskb_ry(
                     resolve_operand_gpr(func, ops[0usize].*)!,
                     resolve_operand_ymm(func, ops[1usize].*)!,
+                    .narrow = ops.len() > 2usize and ops[2usize].*.payload == 16u32,
                 )!;
             true
         },

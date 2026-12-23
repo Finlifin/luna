@@ -975,7 +975,7 @@ where
         deliver_alloc<alloc>(self.try_avx2_yyy(VexMap.map_0f38, 0x04u8, dst, src1, src2))
     }
 
-    pub fn try_vpmovmskb_ry(*self, dst: Gpr64, src: YmmReg) -> !AllocErr void
+    pub fn try_vpmovmskb_ry(*self, dst: Gpr64, src: YmmReg, .narrow: bool = false) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -984,7 +984,8 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_vex(VexMap.map_0f, VexPp.p66, VecLen.l256, 0, dst.hi1(), 0, src.bit3(), 0)!;
+        let width = if narrow { VecLen.l128 } else { VecLen.l256 }
+        self.try_emit_vex(VexMap.map_0f, VexPp.p66, width, 0, dst.hi1(), 0, src.bit3(), 0)!;
         self.try_emit_u8(0xD7u8)!;
         self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
     }

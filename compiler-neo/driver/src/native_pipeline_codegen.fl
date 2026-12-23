@@ -403,6 +403,21 @@ fn build_compiled_user_meta(
     }
 }
 
+-- The register selector represents SIMD values in YMM registers. For
+-- baseline functions with vector packets, select the existing stack-based
+-- vector implementation, which does not require AVX2. Keep scalar units
+-- on the normal optimizing path and propagate all emission failures.
+fn needs_baseline_vector_emitter(flow: *FlowGraph, isa: luna_target_x86_64.IsaFeatureMask) -> bool {
+    return false while isa.avx2;
+    for i in 0usize..flow.node_count() {
+        let nid = luna_flow_ir.FlowNodeId.from_index(i).unwrap();
+        let hot? = flow.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        return true while hot.op == .simd_op or hot.op == .simd_mem;
+    }
+    false
+}
+
 fn emit_user(
     fc: ?*Fcu,
     u: *IirUnit,
@@ -412,7 +427,7 @@ fn emit_user(
     x86_feats: luna_target_x86_64.IsaFeatureMask,
 ) -> !DriverErr Emission {
     let decl = u.key.decl.*;
-    if backend == .tpde {
+    if backend == .tpde or needs_baseline_vector_emitter(item.flow, x86_feats) {
         let tcfg = TpdeConfig {
             key: item.atom_key.*,
             hydrate_group: item.plan.hydrate_group.*,
@@ -540,7 +555,7 @@ fn compile_x86_synth_unit(
     let raw_decl = su.graph.physical_key.*.decl;
     let decl = if fc.decls.source(raw_decl).is_some() { raw_decl } else { diag_decl }
     let sname = fc.strings.get(su.sym.*).unwrap_or("<synth>");
-    if backend == .tpde {
+    if backend == .tpde or needs_baseline_vector_emitter(su.graph, x86_feats) {
         let tcfg = TpdeConfig {
             key: key,
             hydrate_group: HydrateGroupId.primary,

@@ -264,7 +264,10 @@ fn publish_upstream_cache(
         }
     }
 
-    let snapshot = luna_elab.BuildInputs.capture(up_fc.ref, project.build_mode.*)! {
+    let features = native_attrs.target_feature_names(project.target_features.*);
+    let snapshot = luna_elab.BuildInputs.capture(
+        up_fc.ref, project.build_mode.*, .enabled = features.as_slice(),
+    )! {
         _ => return false,
     }
     let source_names = luna_elab.SourceNames.collect(up_files.as_slice(), ranges.as_slice());
@@ -739,7 +742,10 @@ where
         names.push(project.packages[i].name.*);
     }
     let paths = module_paths<scope.ref>(fc)!;
-    let snapshot = luna_elab.BuildInputs.capture(fc, project.build_mode.*)! {
+    let features = native_attrs.target_feature_names(project.target_features.*);
+    let snapshot = luna_elab.BuildInputs.capture(
+        fc, project.build_mode.*, .enabled = features.as_slice(),
+    )! {
         _ => return error DriverErr.CompilationFailed,
     }
 
@@ -1038,6 +1044,7 @@ fn compile_resolved(
     }
 
     let build_mode = project.build_mode.*;
+    let features = native_attrs.target_feature_names(project.target_features.*);
     let primary = project.primary.*;
     var names = Vec<SymId>.new();
 
@@ -1105,7 +1112,9 @@ fn compile_resolved(
         ranges.push(range);
     }
 
-    let snapshot = luna_elab.BuildInputs.capture(fc, build_mode)! {
+    let snapshot = luna_elab.BuildInputs.capture(
+        fc, build_mode, .enabled = features.as_slice(),
+    )! {
         _ => return error DriverErr.CompilationFailed,
     }
 
