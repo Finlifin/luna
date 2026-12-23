@@ -370,11 +370,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    spec fn color_view(*self) -> MemoryView = self.color.buffer();
+    spec fn color_view(*self) -> MemoryView = self.color.sub_view(0usize, self.color.length());
 
-    spec fn touched_view(*self) -> MemoryView = self.touched.buffer();
+    spec fn touched_view(*self) -> MemoryView = self.touched.storage_view();
 
-    spec fn stack_view(*self) -> MemoryView = self.stack.buffer();
+    spec fn stack_view(*self) -> MemoryView = self.stack.storage_view();
 
     fn try_with_classes(n: usize) -> !AllocErr Self {
         var color = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!;
@@ -431,8 +431,8 @@ where
                 scratch.color_view(),
                 scratch.touched_view(),
                 scratch.stack_view(),
-                use_counts_out.buffer(),
-                reachable_order_out.buffer(),
+                use_counts_out.storage_view(),
+                reachable_order_out.storage_view(),
                 .heap,
             )
             and system(),
