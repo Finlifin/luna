@@ -4,6 +4,7 @@
     symbolic token and checks all uses, fixed/early/tied constraints, clobbers,
     allocator edits, and CFG block-parameter edge transitions.
 -}
+use edit_index.{edit_range, index_edits}
 use errors.VerifyAllocErr;
 use ids.{MachBlockId, PReg, PhysLoc, VReg}
 use ir.{EditMove, MachFunc, OperandRole, RegTargetConfig}
@@ -88,14 +89,15 @@ fn apply_edit(state: *Vec<SymVal>, ed: EditMove, slot_count: usize) {
 fn apply_edits_at(
     func: *MachFunc<.A = A, .allocator = alloc>,
     state: *Vec<SymVal>,
-    block: MachBlockId,
-    pos: u32,
+    edits: Slice<usize>,
+    begin: usize,
+    end: usize,
     before_inst: bool,
     slot_count: usize,
 ) where A :- Allocator, quote alloc: lift *A {
-    for i in 0usize..func.edits.len() {
-        let ed = func.edits.get(i).unwrap();
-        if ed.block == block and ed.pos_in_block == pos and ed.before_inst == before_inst {
+    for i in begin..end {
+        let ed = func.edits.get(edits[i].*).unwrap();
+        if ed.before_inst == before_inst {
             apply_edit(state, ed, slot_count);
         }
     }
@@ -118,6 +120,7 @@ where
     return while n_blocks == 0usize;
 
     let slot_count = func.spill_slot_count();
+    let edit_index = index_edits(func);
     let total_locs = PReg.FLAT_COUNT + slot_count;
 
     var has_explicit_callee_save = false;
@@ -241,7 +244,8 @@ where
             let ops = func.inst_operands(iid);
 
             -- Step 1: apply pre-instruction allocator edits (reloads, split copies, parmovs).
-            apply_edits_at(func, cur_state.ref, bid, ii.as(u32), true, slot_count);
+            let (begin, end) = edit_range(edit_index.as_slice(), bid.index(), ii);
+            apply_edits_at(func, cur_state.ref, edit_index.as_slice(), begin, end, true, slot_count);
 
             -- Step 2: check all use operands, fixed constraints, tied constraints, and early-def non-overlap.
             for oi in 0usize..ops.len() {
@@ -405,7 +409,7 @@ where
             }
 
             -- Step 6: apply post-instruction allocator edits (spills).
-            apply_edits_at(func, cur_state.ref, bid, ii.as(u32), false, slot_count);
+            apply_edits_at(func, cur_state.ref, edit_index.as_slice(), begin, end, false, slot_count);
         }
 
         -- Step 7: transition across each outgoing CFG edge, executing EdgeCopy moves and phi bindings.

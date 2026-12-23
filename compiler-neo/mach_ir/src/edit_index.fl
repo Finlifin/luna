@@ -1,0 +1,74 @@
+use ids.MachBlockId;
+use ir.MachFunc;
+use std.mem.{AllocErr, Allocator, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+-- Group the allocator's edits by instruction once, preserving order
+-- within each group. The three consecutive ranges in this buffer hold
+-- block bases, per-instruction offsets and indices into the edit list.
+-- The empty case allocates nothing. Liveness walks each range backwards
+-- while emission visits it forwards.
+pub fn try_index_edits(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+) -> !AllocErr Vec<usize, .A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var index = Vec<usize, .A = A, .allocator = alloc>.new();
+    return index while func.edits.is_empty();
+    let n = func.block_count();
+    var end = n + 1usize;
+    for i in 0usize..n {
+        index.try_push(end)!;
+        end += func.block_inst_slice(MachBlockId.from_index(i).unwrap()).len();
+    }
+    index.try_push(end)!;
+    for _ in n + 1usize..end + 1usize { index.try_push(0usize)!; }
+    for i in 0usize..func.edits.len() {
+        let e = func.edits.get(i).unwrap();
+        let block = e.block.index();
+        continue while block >= n;
+        let key = index.get(block).unwrap() + e.pos_in_block.as(usize);
+        continue while key >= index.get(block + 1usize).unwrap();
+        index.set(key, index.get(key).unwrap() + 1usize);
+    }
+    var offset = end + 1usize;
+    for key in n + 1usize..end + 1usize {
+        offset += index.get(key).unwrap();
+        index.set(key, offset);
+    }
+    index.try_reserve(offset - index.len())!;
+    while index.len() < offset { index.try_push(0usize)!; }
+    var i = func.edits.len();
+    while i > 0usize {
+        i -= 1usize;
+        let e = func.edits.get(i).unwrap();
+        let block = e.block.index();
+        continue while block >= n;
+        let key = index.get(block).unwrap() + e.pos_in_block.as(usize);
+        continue while key >= index.get(block + 1usize).unwrap();
+        let at = index.get(key).unwrap() - 1usize;
+        index.set(key, at);
+        index.set(at, i);
+    }
+    index
+}
+
+pub fn edit_range(index: Slice<usize>, block: usize, pos: usize) -> Tuple<usize, usize> {
+    return (0usize, 0usize) while index.is_empty();
+    let key = index[block].* + pos;
+    (index[key].*, index[key + 1usize].*)
+}
+
+pub fn index_edits(func: *MachFunc<.A = FA, .allocator = fa>) -> Vec<usize>
+where FA :- Allocator, quote fa: lift *FA,
+{
+    deliver_alloc<DefaultAllocator.default>(
+        try_index_edits<.FA = FA, .fa = fa, .A = DefaultAllocator, .alloc = DefaultAllocator.default>(func),
+    )
+}

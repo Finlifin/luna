@@ -7,6 +7,7 @@
     Post-RA `EditMove` ordering (`pos_in_block` remapping + `vreg_orig_alias` consistency
     for `verify_allocation`).
 -}
+use edit_index.{edit_range, index_edits}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, VReg}
 use ir.{MachFunc, MachInstHotRow, MachOperand, OperandRole, RegTargetConfig}
 use luna_base.ExtraSlice;
@@ -418,11 +419,11 @@ where
     let n_blocks = func.block_count();
     return total_removed while n_blocks == 0usize;
 
+    let index = index_edits(func);
     let vreg_uses = count_vreg_uses(func);
     let rflags_live_out = compute_rflags_live_out(func);
     var insts = Vec<MachInstId>.new();
     var keep = Vec<bool>.new();
-    var has_edit = Vec<bool>.new();
     var old_to_new = Vec<?u32>.new();
 
     for bi in 0usize..n_blocks {
@@ -433,21 +434,9 @@ where
 
         insts.clear();
         keep.clear();
-        has_edit.clear();
         for i in 0usize..n {
             insts.push(raw_insts[i].*);
             keep.push(true);
-            has_edit.push(false);
-        }
-
-        for ei in 0usize..func.edits.len() {
-            let ed = func.edits.get(ei).unwrap();
-            if ed.block == bid {
-                let p = ed.pos_in_block.as(usize);
-                if p < n {
-                    has_edit.set(p, true);
-                }
-            }
         }
 
         var rflags_live = rflags_live_out.get(bi).unwrap();
@@ -462,11 +451,12 @@ where
             ii -= 1usize;
 
             -- Step 1 (backward): apply post-instruction edits at `ii` in reverse order.
-            var ei_post = func.edits.len();
-            while ei_post > 0usize {
+            let (begin, end) = edit_range(index.as_slice(), bi, ii);
+            var ei_post = end;
+            while ei_post > begin {
                 ei_post -= 1usize;
-                let ed = func.edits.get(ei_post).unwrap();
-                if ed.block == bid and ed.pos_in_block.as(usize) == ii and not ed.before_inst {
+                let ed = func.edits.get(index.get(ei_post).unwrap()).unwrap();
+                if not ed.before_inst {
                     if ed.dst.as_reg() is dp? do {
                         preg_live[dp.flat_index()].* = false;
                     }
@@ -486,7 +476,7 @@ where
             var deleted = false;
             var alias_dv: ?VReg = null;
             var alias_src: ?VReg = null;
-            if pure_inst and not has_edit.get(ii).unwrap() {
+            if pure_inst and begin == end {
                 -- Rule B (checked first so dead copies don't create unnecessary aliases):
                 -- Dead pure register overwrite (all def VRegs unused AND overwritten before
                 -- any same-block read/exit, OR pure dead flag-setter with 0 def VRegs).
@@ -661,11 +651,11 @@ where
             }
 
             -- Step 3 (backward): apply pre-instruction edits at `ii` in reverse order.
-            var ei_pre = func.edits.len();
-            while ei_pre > 0usize {
+            var ei_pre = end;
+            while ei_pre > begin {
                 ei_pre -= 1usize;
-                let ed = func.edits.get(ei_pre).unwrap();
-                if ed.block == bid and ed.pos_in_block.as(usize) == ii and ed.before_inst {
+                let ed = func.edits.get(index.get(ei_pre).unwrap()).unwrap();
+                if ed.before_inst {
                     if ed.dst.as_reg() is dp? do {
                         preg_live[dp.flat_index()].* = false;
                     }
@@ -688,19 +678,16 @@ where
                 }
             }
             compact_block_insts_in_place(func, bid, keep.as_slice());
-            for ei in 0usize..func.edits.len() {
-                let ed = func.edits.get(ei).unwrap();
-                if ed.block == bid {
-                    let old_p = ed.pos_in_block.as(usize);
-                    if old_p < n {
-                        if old_to_new.get(old_p).unwrap() is new_p? do {
-                            if new_p != ed.pos_in_block {
-                                var updated = ed;
-                                updated.pos_in_block = new_p;
-                                func.edits.set(ei, updated);
-                            }
-                        }
-                    }
+            for i in 0usize..n {
+                let (begin, end) = edit_range(index.as_slice(), bi, i);
+                continue while begin == end;
+                let new_pos = old_to_new.get(i).unwrap().unwrap();
+                continue while new_pos.as(usize) == i;
+                for k in begin..end {
+                    let ei = index.get(k).unwrap();
+                    var ed = func.edits.get(ei).unwrap();
+                    ed.pos_in_block = new_pos;
+                    func.edits.set(ei, ed);
                 }
             }
             total_removed += removed_in_block;

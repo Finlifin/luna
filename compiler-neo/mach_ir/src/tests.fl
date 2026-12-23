@@ -10,6 +10,7 @@ use copy_prop.{CopyPropReport, propagate_ssa_mach_copies, try_propagate_ssa_mach
 use dce.{elide_redundant_post_ra_moves, eliminate_dead_mach_insts}
 use ddg.{DepKind, build_block_ddg}
 use display.{DdgDisplay, MachFuncDisplay}
+use edit_index.{edit_range, index_edits}
 use errors.{MachErr, RegAllocErr, VerifyAllocErr}
 use frame.{compute_frame_layout, compute_ipra_summary}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, SpillSlotId, SplNodeId, VReg}
@@ -2734,6 +2735,45 @@ test wave4_pre_ra_dce_collapses_dead_cmp_setcc_movzx_and_xor_while_preserving_li
     let target = RegTargetConfig.x86_64_flurry_fast();
     let _ = allocate_hybrid_3tier(f.ref, target, .zen4_5, test_sched_desc).unwrap();
     verify_allocation(f.ref, target).unwrap();
+}
+
+test edit_ranges_preserve_input_order_across_empty_blocks_and_gaps {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let a = f.add_block().unwrap();
+    let b = f.add_block().unwrap();
+    let c = f.add_block().unwrap();
+    for block in [a, c] {
+        let i = f.push_inst(1u16, Slice<MachOperand>.empty()).unwrap();
+        let j = f.push_inst(2u16, Slice<MachOperand>.empty()).unwrap();
+        f.set_block_contents(
+            block, [i, j].as_slice(), Slice<VReg>.empty(), Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(), Slice<VReg>.empty(),
+        ).unwrap();
+    }
+    std.panic.assert(index_edits(f.ref).is_empty());
+    let rax = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
+    let rcx = PhysLoc.from_reg(PReg.gp(1u8).unwrap());
+    for k in 0usize..4usize {
+        f.try_record_edit(EditMove {
+            block: if k == 1usize { a } else { c },
+            pos_in_block: if k == 2usize { 0u32 } else { 1u32 },
+            before_inst: k != 0usize, src: rax, dst: rcx, reg_class: .gpr64,
+        }).unwrap();
+    }
+    let ids = index_edits(f.ref);
+    let (start, end) = edit_range(ids.as_slice(), a.index(), 0usize);
+    std.panic.assert_eq(start, end);
+    std.panic.assert_eq(ids.get(b.index()).unwrap(), ids.get(c.index()).unwrap());
+    let (first, last) = edit_range(ids.as_slice(), a.index(), 1usize);
+    std.panic.assert_eq(last - first, 1usize);
+    std.panic.assert_eq(ids.get(first).unwrap(), 1usize);
+    let (lo, hi) = edit_range(ids.as_slice(), c.index(), 0usize);
+    std.panic.assert_eq(hi - lo, 1usize);
+    std.panic.assert_eq(ids.get(lo).unwrap(), 2usize);
+    let (begin, stop) = edit_range(ids.as_slice(), c.index(), 1usize);
+    std.panic.assert_eq(stop - begin, 2usize);
+    std.panic.assert_eq(ids.get(begin).unwrap(), 0usize);
+    std.panic.assert_eq(ids.get(begin + 1usize).unwrap(), 3usize);
 }
 
 test wave4_post_ra_elides_self_moves_dead_overwrites_and_remaps_edits {
