@@ -7750,6 +7750,15 @@ test wave29b_env_param_alias_filtering_and_stateless_global_separation {
     let _p2 = b.push_local(param_meta(ty(ptr_vec_arena))).unwrap();
     let _p3 = b.push_local(param_meta(ty(ptr_vec_open_a))).unwrap();
     let _p4 = b.push_local(param_meta(ty(ptr_arena))).unwrap();
+    let nested = pool.application(RawTermTag.nominal, vec_decl, [vec_arena].as_slice());
+    let nested_ptr = pool.alloc_term(RawTermTag.pointer, nested.raw_u32());
+    let _p5 = b.push_local(param_meta(ty(nested_ptr))).unwrap();
+    let inline_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(inline_decl, [TermId.ty_usize, arena_ty].as_slice()));
+    let inline_ty = pool.alloc_term(RawTermTag.nominal_nullary, inline_decl.raw_u32());
+    let vec_inline = pool.application(RawTermTag.nominal, vec_decl, [inline_ty].as_slice());
+    let inline_ptr = pool.alloc_term(RawTermTag.pointer, vec_inline.raw_u32());
+    let _p6 = b.push_local(param_meta(ty(inline_ptr))).unwrap();
     let e0 = b.push_local(param_meta(ty(lift_ptr_a), .env = true)).unwrap();
     let e1 = b.push_local(param_meta(ty(lift_ptr_t), .env = true)).unwrap();
     let e2 = b.push_local(param_meta(ty(lift_ptr_arena), .env = true)).unwrap();
@@ -7794,6 +7803,28 @@ test wave29b_env_param_alias_filtering_and_stateless_global_separation {
     g2.depend(.local(e0), env0, .structural = true);
     g2.invalidate(kill_p1_buf, site, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref);
     std.panic.assert(g2.origins(.local(e0), site).is_ok());
+
+    -- Moving an outer array of Vec<Arena> cannot invalidate an Arena
+    -- inside an inner allocation. Retiring the elements can. An Arena
+    -- inline in the moved element itself must still be invalidated.
+    let nested_buf =
+        Place { root: .param, ordinal: 5u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    let inline_buf =
+        Place { root: .param, ordinal: 6u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    var moved = graphs.DependencyGraph {}
+    moved.depend(.local(e0), env0, .structural = true);
+    moved.invalidate(
+        nested_buf, site, .alloc_only = true, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref,
+    );
+    std.panic.assert(moved.origins(.local(e0), site).is_ok());
+    moved.invalidate(nested_buf, site, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref);
+    std.panic.assert(moved.origins(.local(e0), site) matches error VerifyErr.UseAfterKill(_));
+    var embedded = graphs.DependencyGraph {}
+    embedded.depend(.local(e0), env0, .structural = true);
+    embedded.invalidate(
+        inline_buf, site, .alloc_only = true, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref,
+    );
+    std.panic.assert(embedded.origins(.local(e0), site) matches error VerifyErr.UseAfterKill(_));
 
     -- Negative A: killing `p2.raw_addr.*` (`Vec<Arena>` where `Arena :- AllocTrait`) MUST invalidate `env_param(0)`.
     var g_neg_a = graphs.DependencyGraph {}

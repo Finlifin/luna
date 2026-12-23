@@ -379,9 +379,10 @@ fn closed_type_has_direct_impl(fc: *luna_fcu.Fcu, trait_decl: DeclId, core: Term
     false
 }
 
--- True iff a closed concrete type (or any by-value subobject within depth 8)
--- has a matching impl of `trait_decl`, or is opaque/non-closed/corrupt
--- (fail-closed). Never crosses pointer indirections for subobjects.
+-- Test the element and its inline subobjects against the trait bound.
+-- An allocation-only kill moves the directory without retiring the
+-- allocations owned by its elements. A full kill must check both.
+-- Unknown layouts and exhausted recursion remain possible aliases.
 fn closed_type_may_satisfy_trait_visited(
     fc: *luna_fcu.Fcu,
     body: *luna_body_ir.BodyIr,
@@ -392,6 +393,7 @@ fn closed_type_may_satisfy_trait_visited(
     visited: *Vec<TermId>,
     .ty_env: RuntimeEnvId = RuntimeEnvId.empty,
     .drop_trait: ?DeclId = null,
+    .alloc_only: bool = false,
 ) -> bool {
     return true while depth >= 24u32;
     let rt = resolve_in_env(fc.pool, raw_ty, env);
@@ -411,7 +413,7 @@ fn closed_type_may_satisfy_trait_visited(
         let meta = fc.metadata(decl)! {
             _ => return true,
         }
-        if nominal_has_direct_addr_field(fc, decl, meta) {
+        if (not alloc_only or meta.fields.is_empty()) and nominal_has_direct_addr_field(fc, decl, meta) {
             let is_owning_or_unknown =
                 meta.fields.is_empty()
                     or (if drop_trait is dt? do { nominal_has_drop_impl(fc, dt, rt.core) } else { true });
@@ -437,6 +439,7 @@ fn closed_type_may_satisfy_trait_visited(
                         visited,
                         .ty_env = ty_env,
                         .drop_trait = drop_trait,
+                        .alloc_only = alloc_only,
                     );
                 }
             }
@@ -458,6 +461,7 @@ fn closed_type_may_satisfy_trait_visited(
             visited,
             .ty_env = ty_env,
             .drop_trait = drop_trait,
+            .alloc_only = alloc_only,
         );
     }
     false
@@ -472,6 +476,7 @@ fn closed_type_may_satisfy_trait(
     depth: u32,
     .ty_env: RuntimeEnvId = RuntimeEnvId.empty,
     .drop_trait: ?DeclId = null,
+    .alloc_only: bool = false,
 ) -> bool {
     var visited = Vec<TermId>.new();
     closed_type_may_satisfy_trait_visited(
@@ -484,6 +489,7 @@ fn closed_type_may_satisfy_trait(
         visited.ref,
         .ty_env = ty_env,
         .drop_trait = drop_trait,
+        .alloc_only = alloc_only,
     )
 }
 
@@ -500,6 +506,7 @@ fn typed_buffer_may_invalidate_open_env(
     q_inner: TermId,
     .ty_env: RuntimeEnvId = RuntimeEnvId.empty,
     .drop_trait: ?DeclId = null,
+    .alloc_only: bool = false,
 ) -> bool {
     var traits = Vec<DeclId>.new();
     collect_open_trait_bounds(fc, body, ptc, q_inner, traits.ref);
@@ -520,6 +527,7 @@ fn typed_buffer_may_invalidate_open_env(
                         0u32,
                         .ty_env = ty_env,
                         .drop_trait = drop_trait,
+                        .alloc_only = alloc_only,
                     )
             {
                 all_excluded = false;
@@ -3012,6 +3020,7 @@ fn kill_may_invalidate_view(
                                 q_inner,
                                 .ty_env = sp.ty_env,
                                 .drop_trait = drop_trait,
+                                .alloc_only = alloc_only,
                             );
                         }
                     }
