@@ -62,25 +62,42 @@ fn unique(fc: *Fcu, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr void 
     -- every leaf of the enum, including leaves in sibling groups.
     var paths = infra_headers.VariantPaths { strings: fc.strings }
     let sites = fields(input, decl, .paths = paths.ref)!;
-    var encodings = Vec<?TermId>.new();
+    var names = std.collections.HashMap<SymId, usize>.new();
+    var encodings = std.collections.HashMap<TermId, usize>.new();
     var failed = false;
 
     for i in 0usize..sites.len() {
         let id = sites.get(i).unwrap();
         let name = input.hir.node(id).unwrap().name;
         let value = if variants { explicit_encoding(fc, input, decl, id) } else { null }
-        encodings.push(value);
-
-        for j in 0usize..i {
-            let previous = sites.get(j).unwrap();
-            let duplicate = if variants {
-                paths.names[i].as_str() == paths.names[j].as_str()
-            } else {
-                name.is_some() and input.hir.node(previous).unwrap().name == name
+        let key: ?SymId = if variants {
+            fc.strings.intern(paths.names[i].as_str())! {
+                _ => return error ElabErr.BudgetExhausted,
             }
+        } else {
+            name
+        }
+        var prior_name = usize.MAX;
+        var prior_value = usize.MAX;
+        if key is sym? do {
+            prior_name = names.get(sym).unwrap_or(usize.MAX);
+            if prior_name == usize.MAX {
+                let _ = names.insert(sym, i);
+            }
+        }
+        if value is term? do {
+            prior_value = encodings.get(term).unwrap_or(usize.MAX);
+            if prior_value == usize.MAX {
+                let _ = encodings.insert(term, i);
+            }
+        }
 
-            let same = value.is_some() and encodings.get(j).unwrap() == value;
-            continue while not duplicate and not same;
+        -- Match the first prior site in source order, preferring the name
+        -- when both conflicts refer to that same site.
+        let first = prior_name.min(prior_value);
+        if first != usize.MAX {
+            let previous = sites.get(first).unwrap();
+            let duplicate = first == prior_name;
             let (code, reason) = when {
                 not variants => (diag_codes.E2103, "duplicate field"),
                 duplicate => (diag_codes.E2104, "duplicate enum variant"),
@@ -107,7 +124,6 @@ fn unique(fc: *Fcu, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr void 
                 );
             emit_diag(d)#;
             failed = true;
-            break;
         }
     }
     return error ElabErr.InvalidDeclaration while failed;
@@ -216,6 +232,15 @@ fn unpublished_fields(
 }
 
 fn load_definition(fc: *Fcu, world: *PoolLayoutWorld, decl: DeclId, input: ?UnitInput) -> !ElabErr void {
+    load_one(fc, world, decl, input)!;
+    -- Only a demanded missing definition can determine the diagnostic.
+    -- A failed prefetch is retried normally if the layout reaches it.
+    while world.next_missing_sibling() is sibling? do {
+        load_one(fc, world, sibling, input)! { _ => continue, }
+    }
+}
+
+fn load_one(fc: *Fcu, world: *PoolLayoutWorld, decl: DeclId, input: ?UnitInput) -> !ElabErr void {
     let md = fc.metadata(decl)! {
         _ => return error ElabErr.InvalidDeclaration,
     }

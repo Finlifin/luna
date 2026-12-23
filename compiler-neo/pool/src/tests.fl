@@ -1397,3 +1397,31 @@ test discrete_tag_niche_layout_and_structural_propagation_boundaries {
     std.panic.assert_eq(world.layout_of(custom_outer_ty).unwrap().niche, NicheKind.none);
     std.panic.assert_eq(world.layout_of(opt_custom_outer).unwrap().size, 4u64);
 }
+
+test wide_layout_batches_missing_heads_without_following_pointers {
+    var pool = SemanticPool.new();
+    let root = DeclId.new(300u32).unwrap();
+    let value = pool.alloc_term(RawTermTag.nominal_nullary, root.raw_u32());
+    var fields = Vec<TermId>.new();
+    for i in 0usize..128usize {
+        let member = pool.alloc_term(RawTermTag.nominal_nullary, i.as(u32));
+        fields.push(member);
+        fields.push(member);
+    }
+    let unused = pool.alloc_term(RawTermTag.nominal_nullary, 299u32);
+    fields.push(pool.alloc_term(RawTermTag.pointer, unused.raw_u32()));
+    var world = PoolLayoutWorld.new(pool.ref);
+    world.register(root, .structure, fields.as_slice());
+    std.panic.assert(world.layout_of(value) matches error LayoutErr.UnsupportedIncompleteType);
+    let byte = [TermId.ty_u8];
+    let first = world.missing_definition().unwrap();
+    world.register(first, .structure, byte.as_slice());
+    var count = 1usize;
+    while world.next_missing_sibling() is decl? do {
+        std.panic.assert(decl.index() < 128usize);
+        world.register(decl, .structure, byte.as_slice());
+        count += 1usize;
+    }
+    std.panic.assert(count == 128usize);
+    std.panic.assert(world.layout_of(value).unwrap().size == 264u64);
+}
