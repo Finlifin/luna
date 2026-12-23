@@ -82,6 +82,7 @@ fn commit_set_contract(
     trait_bound: Slice<u32>,
     conditions: Slice<u32>,
     effect_views: Slice<u32>,
+    pending_spec: bool,
 ) -> bool
 where
     outcomes
@@ -139,6 +140,7 @@ where
         trait_bound: bound,
         conditions: guards,
         effect_views: views,
+        pending_spec: pending_spec,
         words: span,
         forwarding: recipes,
         direct_view: direct_view,
@@ -209,6 +211,7 @@ impl:verified_products DenseDeclTable {
         .trait_bound: Slice<u32> = Slice<u32>.empty(),
         .conditions: Slice<u32> = Slice<u32>.empty(),
         .effect_views: Slice<u32> = Slice<u32>.empty(),
+        .pending_spec: bool = false,
     ) -> bool
     where
         outcomes
@@ -229,7 +232,47 @@ impl:verified_products DenseDeclTable {
             trait_bound,
             conditions,
             effect_views,
+            pending_spec,
         )
+    }
+
+    -- Complete a spec exactly once. Clause projection indices are relative
+    -- to the start of the portable record. Keep the returned paths at the
+    -- end, unchanged, so concurrent view expansion sees the same roots.
+    pub fn complete_spec(*self, id: DeclId, clauses: Slice<u32>, projections: Slice<u32>) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(clauses, projections, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
+    {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        let current? = cols.contracts.get(i).unwrap() else { return false; }
+        return false while not current.pending_spec;
+        var row = current;
+        let start = cols.contract_extra.len();
+        let end = start + clauses.len() + current.words.len_usize();
+        return false while end + projections.len() > u32.MAX.as(usize);
+        if not clauses.is_empty() {
+            cols.contract_extra.extend_from_slice(clauses);
+            for j in current.words.start_usize()..current.words.end_usize() {
+                let word = cols.contract_extra.get(j).unwrap();
+                cols.contract_extra.push(word);
+            }
+            row.words = ExtraSlice.new(start.as(u32), (end - start).as(u32)).unwrap();
+        }
+        if not projections.is_empty() {
+            let base = cols.contract_extra.len();
+            row.effect_views = ExtraSlice.new(base.as(u32), projections.len().as(u32)).unwrap();
+            cols.contract_extra.extend_from_slice(projections);
+        }
+        row.pending_spec = false;
+        cols.contracts[i].* = row;
+        true
     }
 
     pub fn forwarded_views(*self, id: DeclId) -> ?Vec<TermId> {
@@ -521,4 +564,24 @@ test view_recipes_do_not_extend_portable_contract_slices {
     std.panic.assert_eq(table.contract_words(a).unwrap().len(), 1usize);
     std.panic.assert_eq(table.contract_words(a, .trait_bound = true).unwrap().len(), 2usize);
     std.panic.assert_eq(table.contract_words(b).unwrap().get(0usize), 5u32);
+}
+
+test spec_clauses_preserve_view_paths_and_projection_indices {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let table = fc.ref.decls;
+    let id = table.add();
+    let paths = [11u32, 12u32];
+    let clauses = [41u32];
+    let views = [0u32, 31u32, 32u32];
+    std.panic.assert(not table.complete_spec(id, clauses.as_slice(), views.as_slice()));
+    std.panic.assert(table.set_contract(id, paths.as_slice(), .pending_spec = true));
+    std.panic.assert_eq(table.contract_words(id).unwrap().get(0usize), 11u32);
+    std.panic.assert(table.complete_spec(id, clauses.as_slice(), views.as_slice()));
+    std.panic.assert(not table.complete_spec(id, clauses.as_slice(), views.as_slice()));
+    let words = table.contract_words(id).unwrap();
+    std.panic.assert_eq(words.len(), 3usize);
+    std.panic.assert_eq(words.get(0usize), 41u32);
+    std.panic.assert_eq(words.get(1usize), 11u32);
+    std.panic.assert_eq(words.get(2usize), 12u32);
+    std.panic.assert_eq(table.effect_views(id).unwrap().get(0usize), 0u32);
 }

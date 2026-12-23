@@ -67,7 +67,23 @@ fn applied_bound(
     Vec<u32>.new()
 }
 
-fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void where quote fc: *Fcu {
+fn has_spec_clauses(input: UnitInput, id: DeclId) -> bool {
+    let owner = input.owner(id).unwrap();
+    let h = input.hir;
+    for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
+        let child = h.child(owner.node, i).unwrap();
+        let clause = h.node(child).unwrap().element;
+        return true while clause matches .clause(.requires_clause) or .clause(.outcomes_clause);
+    }
+    false
+}
+
+fn register(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    id: DeclId,
+    .view_phase: bool = false,
+) -> !DriverErr void where quote fc: *Fcu {
     let owner = input.owner(id).unwrap();
     let h = input.hir;
     var words = Vec<u32>.new();
@@ -76,7 +92,9 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
     var views = Vec<u32>.new();
     var forwarding = Vec<luna_pool.TermId>.new();
     var proved_empty = false;
+    let pending_spec = view_phase and has_spec_clauses(input, id);
     for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
+        break while view_phase;
         let child = h.child(owner.node, i).unwrap();
         let clause = h.node(child).unwrap().element;
         if clause matches .clause(.ensures_clause) {
@@ -148,6 +166,12 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         break;
     }
 
+    if owner.modifiers.is_spec and not view_phase {
+        return error DriverErr.CompilationFailed while not declared
+            or not fc.decls.complete_spec(id, words.as_slice(), views.as_slice());
+        return;
+    }
+
     -- A method can depend on its enclosing impl's associated equations
     -- without writing any clauses of its own. Freeze these element paths
     -- from declaration evidence only, before assembling the call graph.
@@ -217,7 +241,8 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
     let direct = luna_elab.direct_view_root(pt, input, id);
     let bound = applied_bound(pt, input, id)!;
     if
-        not bound.is_empty()
+        pending_spec
+            or not bound.is_empty()
             or declared
             or not words.is_empty()
             or proved_empty
@@ -235,6 +260,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
                 .trait_bound = bound.as_slice(),
                 .conditions = conditions.as_slice(),
                 .effect_views = views.as_slice(),
+                .pending_spec = pending_spec,
             );
     }
 }

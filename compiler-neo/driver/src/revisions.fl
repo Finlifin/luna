@@ -105,6 +105,7 @@ impl Revision {
                 -- implicit lookups outside the direct file reference graph.
                 return false while new.item_tag != .fn_def
                     or new.lexical_parent.is_some()
+                    or new.modifiers.is_spec
                     or new.modifiers.is_transparent_body()
                     or new.modifiers.is_open
                     or new.is_transparent_body;

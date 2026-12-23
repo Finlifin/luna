@@ -335,6 +335,7 @@ fn declarations(
 
     for i in 0usize..table.len() {
         let r? = table.contracts.get(i).unwrap() else { continue; }
+        return error FlimgErr.InvalidRecord while r.pending_spec;
         size = size.checked_add(r.words.len).ok_or(FlimgErr.ImageTooLarge)!;
     }
 

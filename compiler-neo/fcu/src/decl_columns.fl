@@ -30,6 +30,8 @@ struct Contract {
     -- Revision-local. Only a checked definition can publish this relation.
     proven_exit: ?ExtraSlice = null,
     effect_views: ?ExtraSlice,
+    -- A spec's returned paths precede elaboration of its own clauses.
+    pending_spec: bool = false,
     words: ExtraSlice,
     forwarding: ?ExtraSlice,
 

@@ -285,6 +285,7 @@ struct MiniModuleBuild {
 fn is_plain_patchable_owner(owner: HirOwnerRecord) -> bool {
     owner.item_tag == .fn_def
         and owner.lexical_parent.is_none()
+        and not owner.modifiers.is_spec
         and not owner.modifiers.is_transparent_body()
         and not owner.modifiers.is_comptime
         and not owner.modifiers.is_inline

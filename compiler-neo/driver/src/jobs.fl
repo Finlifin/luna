@@ -32,6 +32,7 @@ impl Failures {
 
 enum Stage {
     signatures,
+    spec_views(Failures),
     contracts(Failures),
     bodies,
     verify_public { failed: Failures, discard: bool },
@@ -64,6 +65,12 @@ impl Task for Job {
                 var src = self.source;
                 src.synth_decls = fc.decls;
                 ensure_decl_sig(pt.ref, src, self.decl)
+            },
+            .spec_views(failed) => {
+                verify_units.register(pt.ref, self.source, self.decl, .view_phase = true)! {
+                    _ => failed.report(),
+                }
+                return Control.proceed;
             },
             .contracts(failed) => {
                 verify_units.register(pt.ref, self.source, self.decl)! {
@@ -123,19 +130,31 @@ fn signatures_inline(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
 
 fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>) -> !DriverErr void {
     var submitted = Vec<DeclId>.new();
-    var group = TaskGroup<Job>.new();
-    for i in 0usize..inputs.len() {
-        let source = inputs[i].*;
-        for j in 0usize..source.range.len_usize() {
-            let owner = source.hir.owners_slice()[j].*;
-            let tag = owner.item_tag;
-            continue while kind_for(tag).is_none() or tag == .const_def or tag == .static_def;
-            submitted.push(source.decl(j).unwrap());
-            group.push(Job { root: fc, source: source, decl: source.decl(j).unwrap(), stage: .signatures });
+    -- Package inputs arrive in dependency order. A signature can execute
+    -- a comptime body from a dependency, including its method lookups.
+    -- Join each package before letting consumers observe its declarations.
+    var start = 0usize;
+    while start < inputs.len() {
+        let pkg = inputs[start].hir.*.pkg.*;
+        var end = start + 1usize;
+        while end < inputs.len() and inputs[end].hir.*.pkg.* == pkg {
+            end += 1usize;
         }
-    }
-    let _ = threads.run(group)! {
-        _ => return error DriverErr.CompilationFailed,
+        var group = TaskGroup<Job>.new();
+        for i in start..end {
+            let source = inputs[i].*;
+            for j in 0usize..source.range.len_usize() {
+                let owner = source.hir.owners_slice()[j].*;
+                let tag = owner.item_tag;
+                continue while kind_for(tag).is_none() or tag == .const_def or tag == .static_def;
+                submitted.push(source.decl(j).unwrap());
+                group.push(Job { root: fc, source: source, decl: source.decl(j).unwrap(), stage: .signatures });
+            }
+        }
+        let _ = threads.run(group)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        start = end;
     }
     for i in 0usize..submitted.len() {
         let id = submitted.get(i).unwrap();
@@ -294,6 +313,7 @@ fn analyze_single_worker(
     var interfaces = Vec<Pending>.new();
     var exits = Vec<Pending>.new();
     var invalid_contract = false;
+    var consumers = Vec<Pending>.new();
 
     for i in 0usize..inputs.len() {
         continue while refreshing and not revision.unwrap().changed[i].*;
@@ -305,8 +325,15 @@ fn analyze_single_worker(
                 matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
             continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
-            verify_units.register(pt.ref, input, id)! {
-                _ => invalid_contract = true,
+            -- Resolve spec recipes before freezing any runtime footprint.
+            -- A forwarded view can refer to a later file or declaration.
+            if owner.modifiers.is_spec {
+                verify_units.register(pt.ref, input, id, .view_phase = true)! {
+                    _ => invalid_contract = true,
+                }
+            }
+            if not owner.modifiers.is_spec or verify_units.has_spec_clauses(input, id) {
+                consumers.push(Pending { source: i, module: input.hir.module.*.index(), decl: id });
             }
             continue while owner.body.is_none() or owner.item_tag == .fn_decl;
 
@@ -323,6 +350,12 @@ fn analyze_single_worker(
         }
     }
 
+    for i in 0usize..consumers.len() {
+        let item = consumers.get(i).unwrap();
+        verify_units.register(pt.ref, inputs[item.source].*, item.decl)! {
+            _ => invalid_contract = true,
+        }
+    }
     return error DriverErr.CompilationFailed while invalid_contract;
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
     verify_synthesized(fc, inputs)!;
@@ -496,6 +529,7 @@ fn analyze(
     var interfaces = Vec<Pending>.new();
     var exits = Vec<Pending>.new();
     let invalid_contract = Failures.new();
+    var specs = TaskGroup<Job>.new();
     var contracts = TaskGroup<Job>.new();
 
     for i in 0usize..inputs.len() {
@@ -508,10 +542,22 @@ fn analyze(
                 matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
             continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
-            contracts
-                .push(
-                    Job { root: fc, source: input, decl: id, stage: .contracts(invalid_contract.share()) },
-                );
+            if owner.modifiers.is_spec {
+                specs.push(Job {
+                    root: fc,
+                    source: input,
+                    decl: id,
+                    stage: .spec_views(invalid_contract.share()),
+                });
+            }
+            if not owner.modifiers.is_spec or verify_units.has_spec_clauses(input, id) {
+                contracts.push(Job {
+                    root: fc,
+                    source: input,
+                    decl: id,
+                    stage: .contracts(invalid_contract.share()),
+                });
+            }
             continue while owner.body.is_none() or owner.item_tag == .fn_decl;
 
             let pkg = if fc.decls.source(id) is src? do { src.pkg.index() } else { usize.MAX }
@@ -531,6 +577,11 @@ fn analyze(
     -- an incomplete set of public memory facts.
     -- Every worker reads the frozen signatures and publishes only its
     -- own declaration. The failure flag lives until the group joins.
+    -- Consumer contracts expand calls through the published spec paths.
+    -- Joining the first group makes that lookup independent of worker order.
+    let _ = threads.run(specs)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
     let _ = threads.run(contracts)! {
         _ => return error DriverErr.CompilationFailed,
     }
@@ -818,6 +869,77 @@ test package_private_cross_module_calls_share_one_scc_group {
     }
     std.fs.remove_file(peer.as_str()).unwrap();
     std.fs.remove_file(helper.as_str()).unwrap();
+    std.fs.remove_file(entry.as_str()).unwrap();
+    std.fs.remove_file(manifest.as_str()).unwrap();
+    std.fs.remove_dir(src.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}
+
+test registration_orders_dependency_headers_before_signature_consumers {
+    let path = std.fmt.format("/tmp/header-consumer-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str(), sysroot: "library" }
+    var opts = requests.SessionOptions.default_options();
+    opts.jobs = 8u16;
+    opts.no_cache = true;
+    var compiler = engine.DriverEngine.new(opts);
+    compiler.set_overlay(req.path, "use std.simd.native_lanes; pub const LANES: usize = native_lanes(f64);").unwrap();
+    let result = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(result.exit_code, 0i32);
+}
+
+test registration_resolves_forwarded_views_across_files_before_contracts {
+    let root = std.fmt.format("/tmp/luna-view-order-{}", std.process.id());
+    let src = std.fmt.format("{}/src", root.as_str());
+    let manifest = std.fmt.format("{}/package.fl", root.as_str());
+    let entry = std.fmt.format("{}/lib.fl", src.as_str());
+    let provider = std.fmt.format("{}/provider.fl", src.as_str());
+    std.fs.create_dir_all(src.as_str()).unwrap();
+    std.fs.write_str(
+        manifest.as_str(),
+        "pub const PACKAGE = {name:\"view_order\",version:\"1.0.0\",entry:\"src/lib.fl\"}",
+    ).unwrap();
+    let definitions =
+        "pub struct Row { pub pair: Pair, }\n"
+        "impl Row {\n"
+        "    pub spec fn storage(*self) -> MemoryView = self.pair.storage();\n"
+        "}\n"
+        "pub struct Pair { left: u32, right: u32, }\n"
+        "impl Pair {\n"
+        "    pub spec fn storage(*self) -> MemoryView = union_view(self.left'refcell, self.right'refcell);\n"
+        "}\n";
+    std.fs.write_str(provider.as_str(), definitions).unwrap();
+    let valid =
+        "mod provider; use provider.Row;\n"
+        "pub fn retire(q: *Store) where outcomes kill(q.storage()) {}\n"
+        "pub fn pass(q: *Store) where outcomes kill(q.storage()) { retire(q); }\n"
+        "pub struct Store { inner: Row, untouched: u32, }\n"
+        "impl Store {\n"
+        "    pub spec fn storage(*self) -> MemoryView = self.inner.storage();\n"
+        "}\n"
+        "pub fn later(q: *Store) where outcomes kill(q.storage()) { pass(q); }\n";
+    let invalid = std.fmt.format(
+        "{}{}",
+        valid,
+        "pub fn other(q: *Store) where outcomes kill(q.untouched'refcell) {}\n"
+        "pub fn wrong(q: *Store) where outcomes kill(q.storage()) { other(q); }\n",
+    );
+    let req = requests.SemanticRequest { path: root.as_str(), sysroot: "library" }
+    let counts = [1u16, 8u16];
+    for i in 0usize..counts.len() {
+        var opts = requests.SessionOptions.default_options();
+        opts.jobs = counts[i].*;
+        opts.no_cache = true;
+        var compiler = engine.DriverEngine.new(opts);
+        std.fs.write_str(entry.as_str(), valid).unwrap();
+        let result = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(result.exit_code, 0i32);
+        -- An unrelated sibling must remain outside the declared footprint.
+        std.fs.write_str(entry.as_str(), invalid.as_str()).unwrap();
+        let bad = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(bad.exit_code, 1i32);
+        std.panic.assert_eq(bad.diagnostics[0usize].code.number.*, 7301u16);
+    }
+    std.fs.remove_file(provider.as_str()).unwrap();
     std.fs.remove_file(entry.as_str()).unwrap();
     std.fs.remove_file(manifest.as_str()).unwrap();
     std.fs.remove_dir(src.as_str()).unwrap();
