@@ -21,8 +21,9 @@ use sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
       bump pointer inside fresh 64 KiB pages.
     - O(1) lock-free in-place `reallocate` when staying in the same size class,
       and `mremap(MREMAP_MAYMOVE)` for huge (> 32 KiB) allocations.
-    - Per-bin cache-line-padded TTAS atomic spinlocks with `X86.pause` backoff
-      and acyclic lock order (`bin_lock -> segment_pool_lock`).
+    - Cache-line-padded bin locks. Small classes have several process-wide
+      shards. A live page belongs to exactly one shard, including when the
+      allocating thread exits. Lock order is bin lock then segment pool lock.
 -}
 const SEGMENT_SIZE: usize = 2097152;       -- 2 MiB
 const SEGMENT_MASK: usize = 2097151;       -- 2 MiB - 1
@@ -35,12 +36,21 @@ const SEGMENT_MAGIC: u32 = 1296649521; -- "MIM1"
 const NUM_BINS: usize = 40;
 const MAX_SMALL_SIZE: usize = 32768;         -- 32 KiB (40 slab bins)
 const MAX_MEDIUM_SIZE: usize = 524288;       -- 512 KiB (1..=8 contiguous 64 KiB slices in 2 MiB segments)
-const BIN_STRIDE: usize = 64;                -- 1 cache line per bin
-const SEG_POOL_OFFSET: usize = 2560;         -- 40 * 64
-const LARGE_CACHE_OFFSET: usize = 2624;      -- 2560 + 64 (inside same 4 KiB GlobalHeap page)
-const LARGE_CACHE_ENTRIES_OFFSET: usize = 2656; -- 2624 + 32
+
+-- Preserve logical size classes for alignment and in-place reallocation.
+-- Physical slots 0..319 cover classes 0..19 (through 1 KiB), then each
+-- larger class has one slot. Every slot starts on a separate cache line.
+const SHARDED_BINS: usize = 20;
+const SHARDS_PER_BIN: usize = 16;
+const SHARDED_SLOTS: usize = SHARDED_BINS * SHARDS_PER_BIN;
+const BIN_SLOTS: usize = SHARDED_SLOTS + NUM_BINS - SHARDED_BINS;
+const BIN_STRIDE: usize = 64;
+const SEG_POOL_OFFSET: usize = BIN_SLOTS * BIN_STRIDE;
+const LARGE_CACHE_OFFSET: usize = SEG_POOL_OFFSET + 64usize;
+const LARGE_CACHE_ENTRIES_OFFSET: usize = LARGE_CACHE_OFFSET + 32usize;
 const LARGE_CACHE_ENTRY_STRIDE: usize = 24;
-const MAX_LARGE_CACHE_ENTRIES: usize = 32; -- 32 * 24 = 768 B (ends at 3424 <= 4096)
+const MAX_LARGE_CACHE_ENTRIES: usize = 32;
+const GLOBAL_HEAP_BYTES: usize = LARGE_CACHE_ENTRIES_OFFSET + MAX_LARGE_CACHE_ENTRIES * LARGE_CACHE_ENTRY_STRIDE;
 const MAX_LARGE_CACHE_BLOCK: usize = 4194304; -- 4 MiB max single cached jumbo block
 const MAX_LARGE_CACHE_BYTES: usize = 16777216; -- 16 MiB total cached jumbo-block RSS cap
 const PAGE_META_BASE_OFFSET: usize = 64;     -- after SegmentHeader
@@ -103,7 +113,7 @@ struct PageMeta {
     block_size: u32,
     used_count: u32,
     capacity: u32,
-    bin_idx: u16,
+    owner_slot: u16,
     in_bin_list: u16,
     page_idx: u32,
     _reserved: u32,
@@ -281,7 +291,7 @@ fn ensure_global_heap() -> !AllocErr usize {
         }
         return u64_to_usize_raw(rechecked);
     }
-    let mapped = unsafe { page.map_pages(page.OS_PAGE_SIZE) } match {
+    let mapped = unsafe { page.map_pages(GLOBAL_HEAP_BYTES) } match {
         addr! => addr,
         error err => {
             unsafe {
@@ -294,7 +304,7 @@ fn ensure_global_heap() -> !AllocErr usize {
     -- Kernel anonymous mmap returns zeroed bytes, so all locks and heads start at 0.
     inline if not (build.target.is_linux() and build.target.is_arch(.x86_64)) {
         unsafe {
-            builtin.mem.set_bytes(mapped, 0, page.OS_PAGE_SIZE);
+            builtin.mem.set_bytes(mapped, 0, GLOBAL_HEAP_BYTES);
         }
     }
     mim_heap_addr.store(usize_to_u64_raw(mapped), AtomicOrdering.release);
@@ -958,7 +968,19 @@ fn mim_layout_parts(layout: Layout) -> ?Tuple<usize, usize> {
     (size, align)
 }
 
-unsafe fn alloc_from_new_page(heap_addr: usize, bin_ptr: *BinState, bin: usize) -> !AllocErr usize {
+-- Fold adjacent groups of stack address bits so regularly spaced stacks
+-- need no TLS, thread-id syscall or allocation. The address is only a hint.
+-- Collisions and changes in stack depth never change a live page's owner.
+fn allocation_slot(bin: usize) -> usize {
+    return SHARDED_SLOTS + (bin - SHARDED_BINS) while bin >= SHARDED_BINS;
+    let anchor = 0u8;
+    let addr = unsafe { builtin.mem.ptr_addr(anchor.ref) }
+    let region = builtin.math.wrapping_shr(addr, 20u32);
+    let mixed = builtin.math.bit_xor(region, region / SHARDS_PER_BIN);
+    bin * SHARDS_PER_BIN + builtin.math.bit_and(mixed, SHARDS_PER_BIN - 1usize)
+}
+
+unsafe fn alloc_from_new_page(heap_addr: usize, bin_ptr: *BinState, bin: usize, slot: usize) -> !AllocErr usize {
     let (seg_addr, page_idx) = acquire_slab_page(heap_addr)!;
     let block_size = bin_to_size(bin);
     if block_size == 0 {
@@ -977,7 +999,7 @@ unsafe fn alloc_from_new_page(heap_addr: usize, bin_ptr: *BinState, bin: usize) 
     pm.block_size.* = usize_to_u32_raw(block_size);
     pm.used_count.* = 1;
     pm.capacity.* = usize_to_u32_raw(capacity);
-    pm.bin_idx.* = usize_to_u16_raw(bin);
+    pm.owner_slot.* = usize_to_u16_raw(slot);
     pm.in_bin_list.* = 0;
     pm.page_idx.* = usize_to_u32_raw(page_idx);
     pm._reserved.* = 0;
@@ -1015,7 +1037,8 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
         }
     }
     let heap_addr = ensure_global_heap()!;
-    let bin_addr = builtin.math.wrapping_add(heap_addr, bin * BIN_STRIDE);
+    let slot = allocation_slot(bin);
+    let bin_addr = builtin.math.wrapping_add(heap_addr, slot * BIN_STRIDE);
 
     unsafe {
         spin_lock_addr(bin_addr);
@@ -1070,7 +1093,7 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
         }
 
         -- Slow path: carve fresh 64 KiB page for this size class
-        let fresh_addr = alloc_from_new_page(heap_addr, bin_ptr, bin) match {
+        let fresh_addr = alloc_from_new_page(heap_addr, bin_ptr, bin, slot) match {
             addr! => addr,
             error err => {
                 spin_unlock_addr(bin_addr);
@@ -1130,63 +1153,27 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
     }
     let heap_addr = u64_to_usize_raw(heap_u64);
 
-    -- Fast path 0: push into per-bin L1-hot LIFO magazine without touching PageMeta!
-    let fast_bin: usize = if size <= 128 and align <= 16 {
-        builtin.math.wrapping_shr(size - 1, 4)
-    } else {
-        layout_to_bin(size, align) match {
-            b? => b,
-            null => {
-                mim_large_deallocate(block, size);
-                return;
-            },
-        }
-    }
-    let fast_bin_addr = builtin.math.wrapping_add(heap_addr, fast_bin * BIN_STRIDE);
-    spin_lock_addr(fast_bin_addr);
-    let fast_bin_ptr = builtin.mem.raw_ptr(BinState, fast_bin_addr);
-    let mcount = fast_bin_ptr.mag_count.*;
-    if mcount < BIN_MAGAZINE_CAP {
-        builtin.mem.raw_write(addr, fast_bin_ptr.mag_head.*);
-        fast_bin_ptr.mag_head.* = addr;
-        fast_bin_ptr.mag_count.* = mcount + 1;
-        spin_unlock_addr(fast_bin_addr);
-        return;
-    }
-
-    -- Magazine full: return directly to owning PageMeta free-list (allows empty-page reclaim)
+    -- The block keeps its page live. The owner slot was set before
+    -- publication and cannot change until the last block is returned.
+    -- All mutable page fields are accessed under that owner's lock.
     let seg_addr = segment_of(addr);
     let page_idx = page_index_of(addr, seg_addr);
     let meta_addr = page_meta_addr_of(seg_addr, page_idx);
     let pm = builtin.mem.raw_ptr(PageMeta, meta_addr);
-    let page_bin = u16_to_usize_raw(pm.bin_idx.*);
-    if page_bin != fast_bin {
-        spin_unlock_addr(fast_bin_addr);
-        let real_bin_addr = builtin.math.wrapping_add(heap_addr, page_bin * BIN_STRIDE);
-        spin_lock_addr(real_bin_addr);
-        let real_bin_ptr = builtin.mem.raw_ptr(BinState, real_bin_addr);
-        let old_free = pm.free_list.*;
-        builtin.mem.raw_write(addr, old_free);
-        pm.free_list.* = addr;
-        let new_used = if pm.used_count.* > 0 { pm.used_count.* - 1 } else { 0 }
-        pm.used_count.* = new_used;
-        if new_used == 0 {
-            if pm.in_bin_list.* != 0 and (pm.prev_page.* != 0 or pm.next_page.* != 0) {
-                bin_unlink_page(real_bin_ptr, meta_addr);
-                spin_unlock_addr(real_bin_addr);
-                release_slab_page(heap_addr, seg_addr, page_idx);
-                return;
-            }
-            let page_start = page_data_addr_of(seg_addr, page_idx);
-            pm.free_list.* = 0;
-            pm.bump_ptr.* = page_start;
-            if pm.in_bin_list.* == 0 {
-                bin_link_page(real_bin_ptr, meta_addr);
-            }
-        } else if pm.in_bin_list.* == 0 {
-            bin_link_page(real_bin_ptr, meta_addr);
-        }
-        spin_unlock_addr(real_bin_addr);
+    let slot = u16_to_usize_raw(pm.owner_slot.*);
+    let bin_addr = builtin.math.wrapping_add(heap_addr, slot * BIN_STRIDE);
+
+    -- Keep the aggregate magazine budget per size class unchanged.
+    -- Cached blocks still count as used, preventing page reclamation.
+    let limit = if slot < SHARDED_SLOTS { BIN_MAGAZINE_CAP / SHARDS_PER_BIN } else { BIN_MAGAZINE_CAP }
+    spin_lock_addr(bin_addr);
+    let bin_ptr = builtin.mem.raw_ptr(BinState, bin_addr);
+    let mcount = bin_ptr.mag_count.*;
+    if mcount < limit {
+        builtin.mem.raw_write(addr, bin_ptr.mag_head.*);
+        bin_ptr.mag_head.* = addr;
+        bin_ptr.mag_count.* = mcount + 1;
+        spin_unlock_addr(bin_addr);
         return;
     }
 
@@ -1198,8 +1185,8 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
 
     if new_used == 0 {
         if pm.in_bin_list.* != 0 and (pm.prev_page.* != 0 or pm.next_page.* != 0) {
-            bin_unlink_page(fast_bin_ptr, meta_addr);
-            spin_unlock_addr(fast_bin_addr);
+            bin_unlink_page(bin_ptr, meta_addr);
+            spin_unlock_addr(bin_addr);
             release_slab_page(heap_addr, seg_addr, page_idx);
             return;
         }
@@ -1207,13 +1194,13 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
         pm.free_list.* = 0;
         pm.bump_ptr.* = page_start;
         if pm.in_bin_list.* == 0 {
-            bin_link_page(fast_bin_ptr, meta_addr);
+            bin_link_page(bin_ptr, meta_addr);
         }
     } else if pm.in_bin_list.* == 0 {
-        bin_link_page(fast_bin_ptr, meta_addr);
+        bin_link_page(bin_ptr, meta_addr);
     }
 
-    spin_unlock_addr(fast_bin_addr);
+    spin_unlock_addr(bin_addr);
 }
 
 pub unsafe fn mim_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {

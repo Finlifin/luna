@@ -1083,6 +1083,91 @@ pub fn main() -> i32 {
 "#;
 
 #[test]
+fn slab_cross_thread_free_after_owner_exit() {
+    let tmp = TempCaseDir::new("slab_remote");
+    let src = r#"
+use std.collections.Vec;
+use std.mem.{Allocator, Layout, MimAllocator, RawBlock};
+use std.sync.thread;
+
+fn produce(count: usize) -> Vec<RawBlock> {
+    var heap = MimAllocator {}
+    let layout? = Layout.new(960u64, 64u64) else { builtin.control.runtime_abort(); };
+    var blocks = Vec<RawBlock>.new();
+    for i in 0usize..count {
+        let block = heap.ref.as(Allocator).allocate_zeroed(layout)! {
+            _ => builtin.control.runtime_abort(),
+        };
+        let addr = block.address();
+        unsafe {
+            if builtin.mem.raw_read(usize, addr) != 0usize or builtin.mem.raw_read(u8, addr + 959usize) != 0u8 {
+                builtin.control.runtime_abort();
+            }
+            builtin.mem.raw_write(addr, i);
+            builtin.mem.raw_write(addr + 959usize, 91u8);
+        }
+        blocks.push(block);
+    }
+    blocks
+}
+
+fn release(blocks: Vec<RawBlock>, parity: usize) -> i32 {
+    var heap = MimAllocator {}
+    let same? = Layout.new(1024u64, 64u64) else { return 1; };
+    let larger? = Layout.new(1280u64, 64u64) else { return 2; };
+    for i in 0usize..blocks.len() {
+        let block? = blocks.get(i) else { return 3; };
+        let addr = block.address();
+        if builtin.math.bit_and(addr, 63usize) != 0usize { return 4; }
+        unsafe {
+            let resized = heap.ref.as(Allocator).reallocate(block, same)! {
+                _ => builtin.control.runtime_abort(),
+            };
+            if resized.address() != addr { return 5; }
+            let grown = heap.ref.as(Allocator).reallocate(resized, larger)! {
+                _ => builtin.control.runtime_abort(),
+            };
+            if builtin.mem.raw_read(usize, grown.address()) != 2usize * i + parity { return 6; }
+            if builtin.mem.raw_read(u8, grown.address() + 959usize) != 91u8 { return 7; }
+            heap.ref.as(Allocator).deallocate(grown);
+        }
+    }
+    0
+}
+
+fn release_odd(blocks: Vec<RawBlock>) -> i32 {
+    release(blocks, 1usize)
+}
+
+pub fn main() -> i32 {
+    for round in 0usize..4usize {
+        -- Join the producer before splitting neighboring blocks across two consumers.
+        let producer = thread.spawn_with(256usize + 2usize * round, produce)! {
+            _ => builtin.control.runtime_abort(),
+        };
+        let blocks = producer.join()! { _ => builtin.control.runtime_abort() };
+        var evens = Vec<RawBlock>.new();
+        var odds = Vec<RawBlock>.new();
+        for i in 0usize..blocks.len() {
+            let block? = blocks.get(i) else { return 8; };
+            if builtin.math.bit_and(i, 1usize) == 0usize { evens.push(block); } else { odds.push(block); }
+        }
+        let consumer = thread.spawn_with(odds, release_odd)! { _ => builtin.control.runtime_abort() };
+        let even = release(evens, 0usize);
+        let odd = consumer.join()! { _ => builtin.control.runtime_abort() };
+        if even != 0 { return even; }
+        if odd != 0 { return odd + 10; }
+    }
+    0
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run_output(tmp.path(), "slab_remote", src, opt);
+        assert_exit_zero(&out, &format!("slab remote free at {opt:?}"));
+    }
+}
+
+#[test]
 fn page_regions_preserve_alignment_and_data_during_resize() {
     let tmp = TempCaseDir::new("page_regions");
     for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
