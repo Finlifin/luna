@@ -91,7 +91,7 @@ impl MacroRegistry {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.entries.buffer(), .heap)
+                and kill(self.entries.at_view(user), .heap)
                 and system(),
     {
         return error MacroErr.InvalidMacroImport while user >= self.entries.len()
