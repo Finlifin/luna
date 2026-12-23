@@ -950,58 +950,84 @@ where
         false
     }
 
-    -- Redirect the last contiguous run of scalar stores into the ABI
-    -- result buffer. All inputs are SSA values already computed before
-    -- the stores. A copy reading through a pointer could alias the result,
-    -- so wider stores and any intervening operation keep the original path.
-    fn try_forward_sret(
+    -- Prove a private result slot can use the caller's buffer. Count
+    -- all uses, including nested regions, before redirecting any stores.
+    -- Between writes allow only total arithmetic and register splats.
+    -- In particular a later read could alias the caller's destination.
+    fn direct_result(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
-        bb: *IselBlockBuilder<A, alloc>,
         row: FlowRegionRow,
-        ni: usize,
-    ) -> ![AllocErr, X86CodegenErr] bool
+    ) -> ?Tuple<FlowNodeId, FlowValId, FlowNodeId>
     where
         FA: Type,
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
-        let last = row.nodes.len_usize() - 1usize;
-        return false while ni >= last;
         let start = row.nodes.start_usize();
-        let exit = FlowNodeId.new(graph.extra_word(start + last).unwrap()).unwrap();
-        let end? = graph.hot_row(exit) else { return false; }
-        return false while end.flags.is_dead or end.op != .early_exit;
-        let ret? = graph.decode_packet(exit) else { return false; }
-        return false while graph.packet_aux(ret, 0usize) != FLOW_RET_ABI_SRET;
-        let slot? = graph.packet_val_in(ret, 0usize) else { return false; }
-        let out? = graph.packet_val_in(ret, 1usize) else { return false; }
-        return false while slot.is_region_arg() or not out.is_region_arg();
-        let len? = graph.packet_aux(ret, 1usize) else { return false; }
-        let base? = graph.hot_row(FlowNodeId.from_index(slot.slot_index()).unwrap()) else { return false; }
-        return false while base.op != .stack_slot or base.data < len.as(u64);
+        var i = row.nodes.len_usize();
+        while i > 0usize {
+            let n = FlowNodeId.new(graph.extra_word(start + i - 1usize)?)?;
+            break while not graph.hot_row(n)?.flags.is_dead;
+            i -= 1usize;
+        }
+        return null while i < 2usize;
+        i -= 1usize;
+        let exit = FlowNodeId.new(graph.extra_word(start + i)?)?;
+        let end = graph.hot_row(exit)?;
+        return null while end.op != .early_exit;
+        let ret = graph.decode_packet(exit)?;
+        return null while graph.packet_aux(ret, 0usize) != FLOW_RET_ABI_SRET;
+        let slot = graph.packet_val_in(ret, 0usize)?;
+        let out = graph.packet_val_in(ret, 1usize)?;
+        return null while not slot.is_node_out() or not out.is_region_arg();
+        let len = graph.packet_aux(ret, 1usize)?;
+        let node = FlowNodeId.from_index(slot.slot_index())?;
+        let base = graph.hot_row(node)?;
+        return null while base.op != .stack_slot or base.data < len.as(u64);
         let mirrored = row.parent.is_none() and row.results.len_usize() == 1usize
             and graph.extra_word(row.results.start_usize()) == slot.raw_u32();
-        let uses = (last - ni).as(u32) + if mirrored { 2u32 } else { 1u32 }
-        return false while self.node_use_count.get(slot.slot_index()) != uses;
-        for i in ni..last {
-            let id = FlowNodeId.new(graph.extra_word(start + i).unwrap()).unwrap();
-            let hot? = graph.hot_row(id) else { return false; }
-            return false while hot.flags.is_dead or hot.flags.is_volatile or hot.op != .mem_store;
-            let pkt? = graph.decode_packet(id) else { return false; }
-            return false while graph.packet_val_in(pkt, 0usize) != slot;
-            let offset? = graph.packet_aux(pkt, 0usize) else { return false; }
-            let width? = graph.packet_aux(pkt, 1usize) else { return false; }
-            return false while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
-            return false while offset > len or width > len - offset;
+        let uses = self.node_use_count.get(node.index())?;
+        var seen = if mirrored { 2u32 } else { 1u32 }
+        while i > 0usize and seen < uses {
+            i -= 1usize;
+            let id = FlowNodeId.new(graph.extra_word(start + i)?)?;
+            let hot = graph.hot_row(id)?;
+            continue while hot.flags.is_dead;
+            return null while hot.flags.is_volatile;
+            if hot.op != .mem_store and hot.op != .simd_mem {
+                return null while hot.flags.has_state_edge or not hot.flags.no_trap;
+                if hot.op == .simd_op {
+                    return null while graph.packet_aux(graph.decode_packet(id)?, 0usize) != 0u32;
+                } else {
+                    return null while not (hot.op matches .const_int or .const_float
+                        or .int_binary or .int_unary or .scalar_cmp);
+                }
+                continue;
+            }
+            let pkt = graph.decode_packet(id)?;
+            return null while graph.packet_val_in(pkt, 0usize) != slot;
+            let width = graph.packet_aux(pkt, 1usize)?;
+            let offset = if hot.op == .mem_store {
+                return null while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
+                graph.packet_aux(pkt, 0usize)?
+            } else {
+                -- Only unaligned vector stores from a register splat. A
+                -- general vector value might require an implicit load.
+                return null while graph.packet_aux(pkt, 0usize) != 2u32
+                    or (width != 16u32 and width != 32u32);
+                let vec = graph.packet_val_in(pkt, 1usize)?;
+                return null while not vec.is_node_out();
+                let producer = FlowNodeId.from_index(vec.slot_index())?;
+                return null while graph.hot_row(producer)?.op != .simd_op
+                    or graph.packet_aux(graph.decode_packet(producer)?, 0usize) != 0u32;
+                graph.packet_aux(pkt, 2usize)?
+            }
+            return null while offset > len or width > len - offset;
+            seen += 1u32;
+            if seen == uses { return (node, out, exit); }
         }
-        for i in ni..last {
-            let id = FlowNodeId.new(graph.extra_word(start + i).unwrap()).unwrap();
-            self.try_lower_mem_store(graph, bb.insts, id, graph.hot_row(id).unwrap(), .destination = out)!;
-        }
-        let addr = self.try_get_val_vreg(out, RegClass.gpr64)!;
-        self.try_emit_sret_ret(bb, addr)!;
-        true
+        null
     }
 
     -- Forward a fully initialized private pair directly to the ABI. The
@@ -1290,6 +1316,12 @@ where
             }
         }
 
+        let result = self.direct_result(graph, row);
+        if result is (node, out, _)? do {
+            let addr = self.try_get_val_vreg(out, RegClass.gpr64)!;
+            self.try_ensure_node(node.index())!;
+            self.node_to_vreg.set(node.index(), addr);
+        }
         for ni in 0usize..row.nodes.len_usize() {
             let raw_nid? = graph.extra_word(row.nodes.start_usize() + ni) else { continue; }
             let nid? = FlowNodeId.new(raw_nid) else { continue; }
@@ -1308,7 +1340,10 @@ where
                 .fn_addr
                 or .static_addr
                 or .const_addr => self.try_lower_sym_addr(graph, bb.insts.ref, nid, hot, out_slot)!,
-                .stack_slot => self.try_lower_stack_slot(bb.insts.ref, hot, out_slot)!,
+                .stack_slot => {
+                    if result is (node, _, _)? do { continue while node == nid; }
+                    self.try_lower_stack_slot(bb.insts.ref, hot, out_slot)!;
+                },
                 .osdc_drop_node => self.try_lower_osdc_drop(bb.insts.ref, out_slot)!,
                 .ptr_field => self.try_lower_ptr_field(graph, bb.insts.ref, nid, out_slot)!,
                 .ptr_elem => self.try_lower_ptr_elem(graph, bb.insts.ref, nid, out_slot)!,
@@ -1339,8 +1374,7 @@ where
                 },
                 .mem_store or .bit_mem_write => {
                     let forwarded = self.try_forward_pair(graph, bb.ref, row, ni)!;
-                    let direct = not forwarded and self.try_forward_sret(graph, bb.ref, row, ni)!;
-                    if not forwarded and not direct {
+                    if not forwarded {
                         self.try_lower_mem_store(graph, bb.insts.ref, nid, hot)!;
                     }
                 },
@@ -1419,7 +1453,18 @@ where
                     self.try_lower_theta_loop(graph, bb.ref, nid, out_slot)!;
                     self.clear_block_ext32_cache();
                 },
-                .early_exit => self.try_lower_early_exit(graph, bb.ref, nid)!,
+                .early_exit => {
+                    if result is (_, out, exit)? do {
+                        if exit != nid {
+                            self.try_lower_early_exit(graph, bb.ref, nid)!;
+                            break;
+                        }
+                        let addr = self.try_get_val_vreg(out, RegClass.gpr64)!;
+                        self.try_emit_sret_ret(bb.ref, addr)!;
+                    } else {
+                        self.try_lower_early_exit(graph, bb.ref, nid)!;
+                    }
+                },
                 .runtime_trap => self.try_lower_runtime_trap(bb.ref)!,
                 _ => return error X86CodegenErr.UnsupportedFlowOp,
             }

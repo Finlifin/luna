@@ -23,8 +23,8 @@ use ops.{FlowIntBinOp, FlowOpKind, OverflowMode, SimdMemMode, SimdSubOp, StateCh
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
-use unroll.{flow_const_int_of, try_collect_region_node_ids, try_emit_const_int}
-use vectorize.{try_emit_ptr_elem, try_emit_simd_mem, try_emit_simd_op}
+use unroll.{flow_const_int_of, try_collect_region_node_ids}
+use vectorize.{try_emit_simd_mem, try_emit_simd_op}
 
 pub const DEFAULT_SLP_MAX_TREE_DEPTH: u32 = 8u32;
 pub const DEFAULT_SLP_WIDTH_BYTES: u32 = 32u32;
@@ -1027,39 +1027,11 @@ where
     true
 }
 
--- 为 `base_val + byte_off` 发射地址计算（偏移为 0 时直接复用 `base_val`）
-fn try_emit_base_plus_off(
-    graph: *FlowGraph<.A = A, .allocator = alloc>,
-    region: FlowRegionId,
-    ptr_ty: TypeId,
-    base_val: FlowValId,
-    byte_off: i64,
-    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
-) -> ![AllocErr, FlowErr] FlowValId
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    requires separated(out_nodes, graph.hot_view()),
-    requires separated(out_nodes, graph.cold_view()),
-    requires separated(out_nodes, graph.extra_view()),
-    requires separated(out_nodes, graph.env_view()),
-{
-    return base_val while byte_off == 0i64;
-    if byte_off >= -2147483648i64 and byte_off <= 2147483647i64 {
-        let zero_c = try_emit_const_int(graph, region, ptr_ty, 0u64, out_nodes)!;
-        return try_emit_ptr_elem(
-            graph,
-            region,
-            ptr_ty,
-            base_val,
-            zero_c,
-            1u32,
-            byte_off.as(i32),
-            out_nodes,
-        );
-    }
-    return error FlowErr.MalformedPacket;
+-- SIMD memory packets already carry a signed byte displacement.
+-- Keep the original base visible to alias analysis and instruction selection.
+fn checked_displacement(offset: i64) -> !FlowErr i32 {
+    return error FlowErr.MalformedPacket while offset < -2147483648i64 or offset > 2147483647i64;
+    offset.as(i32)
 }
 
 -- 在给定区域内运行一轮自底向上 SLP 扫描与打包（每次成功提交一束并继续尝试下一束）
@@ -1274,15 +1246,6 @@ where
                     },
                     .load_bundle { base_val, byte_off, elem_bytes, state_chain } => {
                         let _ = elem_bytes;
-                        let ptr_v =
-                            try_emit_base_plus_off(
-                                graph,
-                                region,
-                                tn.ty,
-                                base_val,
-                                byte_off,
-                                emitted_nodes.ref,
-                            )!;
                         var lsin = Vec<StateChainId, .A = A, .allocator = alloc>.new();
                         if state_chain is lch? do {
                             lsin.try_push(lch)!;
@@ -1293,8 +1256,8 @@ where
                             tn.ty,
                             SimdMemMode.loadu,
                             target_w,
-                            0i32,
-                            [ptr_v].as_slice(),
+                            checked_displacement(byte_off)!,
+                            [base_val].as_slice(),
                             lsin.as_slice(),
                             Slice<StateChainId>.empty(),
                             emitted_nodes.ref,
@@ -1348,15 +1311,6 @@ where
             }
 
             let root_vec = tree_vals[root_idx].*;
-            let dst_ptr =
-                try_emit_base_plus_off(
-                    graph,
-                    region,
-                    s0.ty,
-                    s0.addr.base_val,
-                    s0.addr.byte_off,
-                    emitted_nodes.ref,
-                )!;
             var s_st = Vec<StateChainId, .A = A, .allocator = alloc>.new();
             if s0.state_chain is sch? do {
                 s_st.try_push(sch)!;
@@ -1368,8 +1322,8 @@ where
                     s0.ty,
                     SimdMemMode.storeu,
                     target_w,
-                    0i32,
-                    [dst_ptr, root_vec].as_slice(),
+                    checked_displacement(s0.addr.byte_off)!,
+                    [s0.addr.base_val, root_vec].as_slice(),
                     s_st.as_slice(),
                     s_st.as_slice(),
                     emitted_nodes.ref,

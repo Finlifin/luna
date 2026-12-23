@@ -1552,6 +1552,20 @@ test native_opt_ranges {
     assert_native_tpde_and_max_opt_exit("opt-ranges", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_sret_test {
+    let source =
+        "struct Values { tag: u64, x: u64, y: u64, lo: u64, hi: u64, kind: u8, }\n"
+        "fn make(a: u64, b: u64) -> Values {\n"
+        "    Values { tag: 9u64, x: a, y: b, lo: 0u64, hi: 0u64, kind: 6u8 }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let value = make(10u64, 17u64);\n"
+        "    return 1i32 while value.lo != 0u64 or value.hi != 0u64;\n"
+        "    (value.tag + value.x + value.y + value.kind.as(u64)).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-sret_test", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

@@ -7285,7 +7285,7 @@ test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {
 
     var nodes = Vec<u32>.new();
     for lane in 0u32..4u32 {
-        let disp = lane * 8u32;
+        let disp = 16u32 + lane * 8u32;
         let la =
             g
                 .append_node(
@@ -7409,6 +7409,14 @@ test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {
     std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.mem_load), 0usize);
     std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.mem_store), 0usize);
     std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.simd_mem), 3usize);
+    std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.ptr_elem), 0usize);
+    for i in 0usize..g.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot = g.hot_row(id).unwrap();
+        continue while hot.flags.is_dead or hot.op != .simd_mem;
+        let pkt = g.decode_packet(id).unwrap();
+        std.panic.assert_eq(g.packet_aux(pkt, 2usize).unwrap(), 16u32);
+    }
     std.panic.assert_eq(w8_count_live_simd_sub(g.ref, SimdSubOp.add.code()), 1usize);
     std.panic.assert_eq(w8_count_live_simd_sub(g.ref, SimdSubOp.bit_xor.code()), 1usize);
     verify_flow_graph(g.ref).unwrap();
