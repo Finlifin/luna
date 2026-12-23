@@ -345,14 +345,24 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
         self.join(self.join(left, added)!, right)
     }
 
+    -- Growth can move either allocation. A failed edit retires only the
+    -- speculative suffix in the original pools, never the checkpoint prefix.
+    pub spec fn edit_view(*self) -> MemoryView {
+        union_view(
+            self.nodes.buffer(),
+            self.nodes.sub_view(self.nodes.length(), self.nodes.cap()),
+            self.sources.buffer(),
+            self.sources.sub_view(self.sources.length(), self.sources.cap()),
+        )
+    }
+
     pub fn try_replace(*self, lo: usize, hi: usize, text: str) -> ![AllocErr, EditErr] void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(text, .heap)
                 and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.sources.buffer())
+                and kill(self.edit_view())
                 and kill(.heap)
                 and system(),
     {
@@ -376,8 +386,7 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(text, .heap)
                 and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.sources.buffer())
+                and kill(self.edit_view())
                 and kill(.heap)
                 and system(),
     {
@@ -390,8 +399,7 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(text, .heap)
                 and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.sources.buffer())
+                and kill(self.edit_view())
                 and kill(.heap)
                 and system(),
     {
@@ -404,8 +412,7 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.sources.buffer())
+                and kill(self.edit_view())
                 and kill(.heap)
                 and system(),
     {
@@ -418,8 +425,7 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(text, .heap)
                 and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.sources.buffer())
+                and kill(self.edit_view())
                 and kill(.heap)
                 and system(),
     {

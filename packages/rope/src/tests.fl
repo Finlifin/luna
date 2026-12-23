@@ -63,12 +63,18 @@ test rollback {
         var rope = Rope<.A = FixedBufferAllocator, .allocator = fba.ref>.from_str("abc")! {
             _ => fail(),
         }
+        let origin = rope.checkpoint();
         var failed = false;
         for i in 0usize..200usize {
             let before = rope.byte_len();
             rope.insert(1usize, "😀")! {
                 AllocErr.OutOfMemory => {
                     std.panic.assert(rope.byte_len() == before and rope.char_len() == i + 3usize);
+                    let last = rope.checkpoint();
+                    std.panic.assert(rope.restore(origin));
+                    std.panic.assert(rope.char_to_byte(2usize).contains(2usize));
+                    std.panic.assert(rope.restore(last));
+                    std.panic.assert(rope.char_to_byte(i + 2usize).contains(before - 1usize));
                     failed = true;
                     break;
                 },
