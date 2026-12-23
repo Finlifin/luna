@@ -1136,6 +1136,29 @@ test native_opt_fp_load {
     assert_native_tpde_and_max_opt_exit("opt-fp_load", source, 42i32);
 }
 
+test native_opt_project {
+    let source =
+        "struct Triple { a: u64, b: u64, c: u64 }\n"
+        "derive Clone, Copy for Triple;\n"
+        "fn pair(v: *Triple) -> u64 {\n"
+        "    let p = v.*;\n"
+        "    p.a + p.b\n"
+        "}\n"
+        "fn snapshot(v: *Triple) -> u64 {\n"
+        "    let p = v.*;\n"
+        "    v.b.* = 1u64;\n"
+        "    p.c + p.b\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var v = Triple { a: 3u64, b: 10u64, c: 19u64 }\n"
+        "    let a = pair(v.ref);\n"
+        "    let b = snapshot(v.ref);\n"
+        "    return 1i32 while v.b != 1u64;\n"
+        "    (a + b).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-project", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
