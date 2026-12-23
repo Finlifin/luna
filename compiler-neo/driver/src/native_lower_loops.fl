@@ -26,10 +26,20 @@ use native_lower.{
     is_void_or_unit_term,
     layout_field_byte_offset,
     layout_member_term,
+    nominal_decl_for_term,
 }
 use native_lower_aggregates.compute_str_match_hash32;
 use requests.{BackendKind, DriverErr, SemanticRequest, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
+
+struct PrefixBranch {
+    parent: FlowRegionId,
+    condition: FlowValId,
+    arm: FlowRegionId,
+    rest: FlowRegionId,
+}
+
+derive Clone, Copy for PrefixBranch;
 
 struct StrSwitchEntry {
     lit_term: TermId,
@@ -550,6 +560,23 @@ impl:loops FlowLowerer {
         FlowValId.out_at(id.raw_u32()).unwrap()
     }
 
+    -- For a small exhaustive prefix code the common first arm covers
+    -- half the input space. Compare the raw bits at each partition instead
+    -- of computing a leading-zero count and dispatching indirectly.
+    fn direct_prefix_switch(*self, term: TermId, targets: ExtraSlice) -> ?Tuple<u32, u64> {
+        let count = targets.len_usize() / 2usize;
+        return null while count < 4usize or count > 8usize;
+        let decl? = nominal_decl_for_term(self.fc.*, self.info.*, term) else { return null; }
+        return null while decl.kind != .enumeration or decl.fields.len.as(usize) != count;
+        let repr? = decl.encoding else { return null; }
+        let code? = self.prefix_chain(repr, decl.fields.len) else { return null; }
+        for i in 0usize..count {
+            let edge? = self.unit.*.tag_target(targets, i) else { return null; }
+            return null while edge.tag != i.as(u32);
+        }
+        (repr.width, code)
+    }
+
     fn lower_decision_switch_tag(
         *self,
         rid: FlowRegionId,
@@ -570,6 +597,48 @@ impl:loops FlowLowerer {
         origin: IirInstId,
     ) -> !DriverErr void {
         let pool = self.fc.*.pool;
+        if implementation.is_none() {
+            if self.direct_prefix_switch(proj_term, targets) is (width, code)? do {
+                let count = targets.len_usize() / 2usize;
+                let ty = self.ty_u64.*;
+                let raw = self.emit_mask_bits(rid, proj_val, width, ty, span, origin);
+                var path = Vec<PrefixBranch>.with_capacity(count - 1usize);
+                var parent = rid;
+                for i in 0usize..count {
+                    let edge = self.unit.*.tag_target(targets, i).ok_or(DriverErr.CompilationFailed)!;
+                    var arm = parent;
+                    if i + 1usize < count {
+                        -- Earlier tests established all higher bits. Split
+                        -- the remaining interval at its midpoint, taking the
+                        -- half whose next bit differs from the final code.
+                        let shift = width - 1u32 - i.as(u32);
+                        let high = builtin.math.bit_or(code.wrapping_shr(shift), 1u64);
+                        let pivot = self.emit_const_int(parent, ty, high.wrapping_shl(shift), span);
+                        let op = if builtin.math.bit_and(code, 1u64.wrapping_shl(shift)) == 0u64 {
+                            FlowCmpKind.uge
+                        } else {
+                            FlowCmpKind.ult
+                        }
+                        let cond = self.emit_scalar_cmp(parent, op, self.ty_bool.*, raw, pivot, span, origin);
+                        arm = self.alloc_child_region(parent, .gamma);
+                        let rest = self.alloc_child_region(parent, .gamma);
+                        path.push(PrefixBranch { parent: parent, condition: cond, arm: arm, rest: rest });
+                        parent = rest;
+                    }
+                    self.lower_decision_rec(
+                        arm, sw, edge.target, subject_val, subject_term, merge_slot, handled_slot,
+                        subj_base, span, origin,
+                    )!;
+                }
+                -- Children must be complete before we merge their state.
+                while path.pop() is branch? do {
+                    let _ = self.emit_gamma_branch(
+                        branch.parent, branch.condition, branch.arm, branch.rest, true, span, origin,
+                    )!;
+                }
+                return;
+            }
+        }
         let tag_v = if implementation.is_some() {
             let tag_call =
                 self
