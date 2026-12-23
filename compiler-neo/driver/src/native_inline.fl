@@ -329,12 +329,21 @@ fn is_spliceable_leaf_summary(callee: *InlineSummary) -> bool {
     true
 }
 
+pure fn has_inline_import(op: FlowOpKind) -> bool =
+    op matches .const_addr or .static_addr or .fn_addr;
+
 -- Check whether a full callee `FlowGraph` (1-region leaf OR multi-region structured
 -- `gamma_branch`/`gamma_switch`/`theta_loop`/`seq_node`/`handle_scope`) is safe to splice
 -- directly into a caller region without invalidating early-return control flow.
 -- A terminating guard can stay out of line even when its enclosing
--- accessor is spliced. Only its direct target needs a new import index.
-fn is_spliceable_callee_graph(callee: *FlowGraph, used: *Vec<u32>, sret: bool) -> bool {
+-- accessor is spliced. Calls and constant addresses both use local
+-- import indices. Frozen slices have no import map and remain excluded.
+fn is_spliceable_callee_graph(
+    callee: *FlowGraph,
+    used: *Vec<u32>,
+    sret: bool,
+    allow_guard: bool,
+) -> bool {
     let root_rid? = callee.root_region.* else { return false; }
     let root_row? = callee.region_row(root_rid) else { return false; }
     var last_live_root_nid: ?FlowNodeId = null;
@@ -375,9 +384,16 @@ fn is_spliceable_callee_graph(callee: *FlowGraph, used: *Vec<u32>, sret: bool) -
                 }
             }
         }
-        if hot.op == .apply_direct and hot.result_ty.term() == TermId.ty_noreturn {
-            let call? = callee.decode_packet(nid) else { return false; }
-            let idx? = callee.packet_aux(call, 0usize) else { return false; }
+        if has_inline_import(hot.op) {
+            return false while hot.flags.is_packet or hot.data >= u32.MAX.as(u64);
+            used.push(hot.data.as(u32));
+            continue;
+        }
+        if hot.op == .const_str
+            or (allow_guard and hot.op == .apply_direct and hot.result_ty.term() == TermId.ty_noreturn)
+        {
+            let packet? = callee.decode_packet(nid) else { return false; }
+            let idx? = callee.packet_aux(packet, 0usize) else { return false; }
             used.push(idx);
             continue;
         }
@@ -839,7 +855,7 @@ where
     }
     for ai in 0usize..pkt.aux.len_usize() {
         let word = callee.packet_aux(pkt, ai).unwrap();
-        if op == .apply_direct and ai == 0usize {
+        if (op == .apply_direct or op == .const_str) and ai == 0usize {
             return null while word.as(usize) >= imports.len();
             let mapped = imports[word.as(usize)].*;
             return null while mapped == u32.MAX;
@@ -927,7 +943,11 @@ where
 
         scratch.owned_children.clear();
         var mapped_data = hot.data;
-        if hot.flags.is_packet {
+        if has_inline_import(hot.op) {
+            let src = hot.data.as(usize);
+            return CloneRegionResult.failed() while src >= imports.len() or imports[src].* == u32.MAX;
+            mapped_data = imports[src].*.as(u64);
+        } else if hot.flags.is_packet {
             let md? = clone_packet_node_data(
                 pool,
                 caller,
@@ -1163,10 +1183,10 @@ where
         return false while row.flags.is_dead or row.op != .stack_slot;
     }
     var used = Vec<u32>.new();
-    return false while not is_spliceable_callee_graph(callee_graph, used.ref, sret);
     -- Duplicating a cold exit still adds control flow and a call clobber.
     -- Reserve that cost for hot loops and explicit inline requests.
-    return false while not used.is_empty() and not call_in_loop and callee_summary.hint.* != .always;
+    let allow_guard = call_in_loop or callee_summary.hint.* == .always;
+    return false while not is_spliceable_callee_graph(callee_graph, used.ref, sret, allow_guard);
 
     var call_args = Vec<FlowValId>.new();
     for ai in 0usize..apply_pkt.val_in.len_usize() {
@@ -1178,7 +1198,7 @@ where
     let target_region = apply_hot.region;
     let caller_has_drop = graph_has_drop_node(caller);
     -- Retain the caller prefix exactly, including its address and data
-    -- imports. Only append symbols referenced by successfully cloned calls.
+    -- imports. Append only the symbols used by successfully cloned nodes.
     var imports = Vec<u32>.new();
     let base = pending.len();
     for i in 0usize..used.len() {

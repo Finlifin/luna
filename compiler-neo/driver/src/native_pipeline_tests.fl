@@ -1323,6 +1323,34 @@ test native_opt_tag_word {
     assert_native_tpde_and_max_opt_exit("opt-tag_word", source, 42i32);
 }
 
+test native_opt_import_rebase {
+    let source =
+        "^attrs.compilation.inline_always\n"
+        "fn pick(left: bool) -> str {\n"
+        "    if left { \"blue\" } else { \"orange\" }\n"
+        "}\n"
+        "^attrs.compilation.inline_always\n"
+        "fn other(left: bool) -> str {\n"
+        "    if left { \"violet\" } else { \"blue\" }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var i = 0u32;\n"
+        "    while i < 2u32 {\n"
+        "        let first = i == 0u32;\n"
+        "        let a = pick(first);\n"
+        "        let b = other(first);\n"
+        "        if first {\n"
+        "            return 1i32 while a != \"blue\" or b != \"violet\";\n"
+        "        } else {\n"
+        "            return 2i32 while a != \"orange\" or b != \"blue\";\n"
+        "        }\n"
+        "        i += 1u32;\n"
+        "    }\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-import_rebase", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
