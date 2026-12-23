@@ -7,14 +7,15 @@
 
     Addition and subtraction use the high word's carry or overflow flag.
     For product and division, normalize magnitudes first. Accumulate both
-    cross products and detect overflow above the second word. Restoring
-    division shifts one dividend bit into the remainder on each iteration,
-    accumulating the quotient in the vacated low bits. Signed remainder
-    follows the dividend. Division by zero and checked overflow trap.
+    cross products only when a high limb is nonzero. For a one-word
+    divisor, divide the high limb first only if it would overflow the
+    hardware quotient. For a two-word divisor, align the leading bits
+    and subtract at most 64 times. The remainder follows the dividend's
+    sign. Division by zero and checked overflow trap.
 -}
 use std.prelude.*;
 
-pub fn flurry_int128_x86_64_bytes() -> Array<u8, 348usize> {
+pub fn flurry_int128_x86_64_bytes() -> Array<u8, 439usize> {
     [
         -- flurry_int128
         0x89u8, 0xD1u8, -- mov ecx,edx
@@ -41,10 +42,10 @@ pub fn flurry_int128_x86_64_bytes() -> Array<u8, 348usize> {
         0xF6u8, 0xC1u8, 0x08u8, -- test cl,0x8
         0x45u8, 0x0Fu8, 0x45u8, 0xC1u8, -- cmovne r8d,r9d
         0x45u8, 0x84u8, 0xC0u8, -- test r8b,r8b
-        0x0Fu8, 0x85u8, 0x08u8, 0x01u8, 0x00u8, 0x00u8, -- jne 14f <trap>
+        0x0Fu8, 0x85u8, 0x63u8, 0x01u8, 0x00u8, 0x00u8, -- jne 1aa <trap>
         -- done
         0xF6u8, 0xC1u8, 0x40u8, -- test cl,0x40
-        0x0Fu8, 0x85u8, 0xFCu8, 0x00u8, 0x00u8, 0x00u8, -- jne 14c <no_overflow>
+        0x0Fu8, 0x85u8, 0x57u8, 0x01u8, 0x00u8, 0x00u8, -- jne 1a7 <no_overflow>
         0xC3u8, -- ret
         -- magnitude
         0xF6u8, 0xC1u8, 0x08u8, -- test cl,0x8
@@ -66,36 +67,71 @@ pub fn flurry_int128_x86_64_bytes() -> Array<u8, 348usize> {
         0x83u8, 0xF1u8, 0x20u8, -- xor ecx,0x20
         -- unsigned
         0x83u8, 0xFFu8, 0x02u8, -- cmp edi,0x2
-        0x74u8, 0x49u8, -- je cd <product>
-        0x4Du8, 0x89u8, 0xC2u8, -- mov r10,r8
-        0x4Du8, 0x09u8, 0xCAu8, -- or r10,r9
-        0x0Fu8, 0x84u8, 0xBFu8, 0x00u8, 0x00u8, 0x00u8, -- je 14f <trap>
+        0x0Fu8, 0x84u8, 0x93u8, 0x00u8, 0x00u8, 0x00u8, -- je 11b <product>
+        0x4Du8, 0x85u8, 0xC9u8, -- test r9,r9
+        0x75u8, 0x3Cu8, -- jne c9 <wide_divisor>
+        0x4Du8, 0x85u8, 0xC0u8, -- test r8,r8
+        0x0Fu8, 0x84u8, 0x14u8, 0x01u8, 0x00u8, 0x00u8, -- je 1aa <trap>
         0x45u8, 0x31u8, 0xD2u8, -- xor r10d,r10d
-        0x45u8, 0x31u8, 0xDBu8, -- xor r11d,r11d
-        0xBEu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, -- mov esi,0x80
-        -- divide_bit
-        0x48u8, 0x01u8, 0xC0u8, -- add rax,rax
-        0x48u8, 0x11u8, 0xD2u8, -- adc rdx,rdx
-        0x4Du8, 0x11u8, 0xD2u8, -- adc r10,r10
-        0x4Du8, 0x11u8, 0xDBu8, -- adc r11,r11
-        0x4Du8, 0x39u8, 0xCBu8, -- cmp r11,r9
-        0x72u8, 0x10u8, -- jb bc <skip>
-        0x77u8, 0x05u8, -- ja b3 <subtract>
-        0x4Du8, 0x39u8, 0xC2u8, -- cmp r10,r8
-        0x72u8, 0x09u8, -- jb bc <skip>
-        -- subtract
-        0x4Du8, 0x29u8, 0xC2u8, -- sub r10,r8
-        0x4Du8, 0x19u8, 0xCBu8, -- sbb r11,r9
-        0x48u8, 0xFFu8, 0xC0u8, -- inc rax
-        -- skip
-        0xFFu8, 0xCEu8, -- dec esi
-        0x75u8, 0xDBu8, -- jne 9b <divide_bit>
+        0x4Cu8, 0x39u8, 0xC2u8, -- cmp rdx,r8
+        0x72u8, 0x11u8, -- jb af <low_division>
+        0x48u8, 0x89u8, 0xC6u8, -- mov rsi,rax
+        0x48u8, 0x89u8, 0xD0u8, -- mov rax,rdx
+        0x31u8, 0xD2u8, -- xor edx,edx
+        0x49u8, 0xF7u8, 0xF0u8, -- div r8
+        0x49u8, 0x89u8, 0xC2u8, -- mov r10,rax
+        0x48u8, 0x89u8, 0xF0u8, -- mov rax,rsi
+        -- low_division
+        0x49u8, 0xF7u8, 0xF0u8, -- div r8
         0x83u8, 0xFFu8, 0x04u8, -- cmp edi,0x4
-        0x75u8, 0x53u8, -- jne 118 <sign>
+        0x74u8, 0x08u8, -- je bf <remainder_word>
+        0x4Cu8, 0x89u8, 0xD2u8, -- mov rdx,r10
+        0xE9u8, 0xB4u8, 0x00u8, 0x00u8, 0x00u8, -- jmp 173 <sign>
+        -- remainder_word
+        0x48u8, 0x89u8, 0xD0u8, -- mov rax,rdx
+        0x31u8, 0xD2u8, -- xor edx,edx
+        0xE9u8, 0xAAu8, 0x00u8, 0x00u8, 0x00u8, -- jmp 173 <sign>
+        -- wide_divisor
+        0x45u8, 0x31u8, 0xD2u8, -- xor r10d,r10d
+        0x4Cu8, 0x39u8, 0xCAu8, -- cmp rdx,r9
+        0x72u8, 0x3Eu8, -- jb 10f <wide_done>
+        0x89u8, 0xCEu8, -- mov esi,ecx
+        0x48u8, 0x0Fu8, 0xBDu8, 0xCAu8, -- bsr rcx,rdx
+        0x4Du8, 0x0Fu8, 0xBDu8, 0xD9u8, -- bsr r11,r9
+        0x44u8, 0x29u8, 0xD9u8, -- sub ecx,r11d
+        0x4Du8, 0x0Fu8, 0xA5u8, 0xC1u8, -- shld r9,r8,cl
+        0x49u8, 0xD3u8, 0xE0u8, -- shl r8,cl
+        0x41u8, 0x89u8, 0xCBu8, -- mov r11d,ecx
+        0x89u8, 0xF1u8, -- mov ecx,esi
+        -- divide_bit
+        0x4Du8, 0x01u8, 0xD2u8, -- add r10,r10
+        0x4Cu8, 0x39u8, 0xCAu8, -- cmp rdx,r9
+        0x72u8, 0x10u8, -- jb 102 <skip>
+        0x77u8, 0x05u8, -- ja f9 <subtract>
+        0x4Cu8, 0x39u8, 0xC0u8, -- cmp rax,r8
+        0x72u8, 0x09u8, -- jb 102 <skip>
+        -- subtract
+        0x4Cu8, 0x29u8, 0xC0u8, -- sub rax,r8
+        0x4Cu8, 0x19u8, 0xCAu8, -- sbb rdx,r9
+        0x49u8, 0xFFu8, 0xC2u8, -- inc r10
+        -- skip
+        0x4Du8, 0x0Fu8, 0xACu8, 0xC8u8, 0x01u8, -- shrd r8,r9,0x1
+        0x49u8, 0xD1u8, 0xE9u8, -- shr r9,1
+        0x41u8, 0xFFu8, 0xCBu8, -- dec r11d
+        0x79u8, 0xDBu8, -- jns ea <divide_bit>
+        -- wide_done
+        0x83u8, 0xFFu8, 0x04u8, -- cmp edi,0x4
+        0x74u8, 0x5Fu8, -- je 173 <sign>
         0x4Cu8, 0x89u8, 0xD0u8, -- mov rax,r10
-        0x4Cu8, 0x89u8, 0xDAu8, -- mov rdx,r11
-        0xEBu8, 0x4Bu8, -- jmp 118 <sign>
+        0x31u8, 0xD2u8, -- xor edx,edx
+        0xEBu8, 0x58u8, -- jmp 173 <sign>
         -- product
+        0x49u8, 0x89u8, 0xD2u8, -- mov r10,rdx
+        0x4Du8, 0x09u8, 0xCAu8, -- or r10,r9
+        0x75u8, 0x05u8, -- jne 128 <cross_products>
+        0x49u8, 0xF7u8, 0xE0u8, -- mul r8
+        0xEBu8, 0x4Bu8, -- jmp 173 <sign>
+        -- cross_products
         0x48u8, 0x89u8, 0xC7u8, -- mov rdi,rax
         0x48u8, 0x89u8, 0xD6u8, -- mov rsi,rdx
         0x49u8, 0xF7u8, 0xE0u8, -- mul r8
@@ -118,38 +154,38 @@ pub fn flurry_int128_x86_64_bytes() -> Array<u8, 348usize> {
         0x4Cu8, 0x89u8, 0xD0u8, -- mov rax,r10
         0x4Cu8, 0x89u8, 0xDAu8, -- mov rdx,r11
         0xF6u8, 0xC1u8, 0x10u8, -- test cl,0x10
-        0x74u8, 0x05u8, -- je 118 <sign>
+        0x74u8, 0x05u8, -- je 173 <sign>
         0x48u8, 0x85u8, 0xFFu8, -- test rdi,rdi
-        0x75u8, 0x37u8, -- jne 14f <trap>
+        0x75u8, 0x37u8, -- jne 1aa <trap>
         -- sign
         0xF6u8, 0xC1u8, 0x08u8, -- test cl,0x8
-        0x74u8, 0x29u8, -- je 146 <done_signed>
+        0x74u8, 0x29u8, -- je 1a1 <done_signed>
         0xF6u8, 0xC1u8, 0x10u8, -- test cl,0x10
-        0x74u8, 0x15u8, -- je 137 <apply_sign>
+        0x74u8, 0x15u8, -- je 192 <apply_sign>
         0x48u8, 0x85u8, 0xD2u8, -- test rdx,rdx
-        0x79u8, 0x10u8, -- jns 137 <apply_sign>
+        0x79u8, 0x10u8, -- jns 192 <apply_sign>
         0xF6u8, 0xC1u8, 0x20u8, -- test cl,0x20
-        0x74u8, 0x23u8, -- je 14f <trap>
+        0x74u8, 0x23u8, -- je 1aa <trap>
         0x49u8, 0x89u8, 0xD0u8, -- mov r8,rdx
         0x4Du8, 0x01u8, 0xC0u8, -- add r8,r8
         0x49u8, 0x09u8, 0xC0u8, -- or r8,rax
-        0x75u8, 0x18u8, -- jne 14f <trap>
+        0x75u8, 0x18u8, -- jne 1aa <trap>
         -- apply_sign
         0xF6u8, 0xC1u8, 0x20u8, -- test cl,0x20
-        0x74u8, 0x0Au8, -- je 146 <done_signed>
+        0x74u8, 0x0Au8, -- je 1a1 <done_signed>
         0x48u8, 0xF7u8, 0xDAu8, -- neg rdx
         0x48u8, 0xF7u8, 0xD8u8, -- neg rax
         0x48u8, 0x83u8, 0xDAu8, 0x00u8, -- sbb rdx,0x0
         -- done_signed
         0xF6u8, 0xC1u8, 0x40u8, -- test cl,0x40
-        0x75u8, 0x01u8, -- jne 14c <no_overflow>
+        0x75u8, 0x01u8, -- jne 1a7 <no_overflow>
         0xC3u8, -- ret
         -- no_overflow
         0x31u8, 0xC0u8, -- xor eax,eax
         0xC3u8, -- ret
         -- trap
         0xF6u8, 0xC1u8, 0x40u8, -- test cl,0x40
-        0x74u8, 0x06u8, -- je 15a <abort>
+        0x74u8, 0x06u8, -- je 1b5 <abort>
         0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, -- mov eax,0x1
         0xC3u8, -- ret
         -- abort

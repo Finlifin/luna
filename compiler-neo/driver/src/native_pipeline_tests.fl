@@ -1816,6 +1816,33 @@ test native_opt_project_branch {
     assert_native_tpde_and_max_opt_exit("opt-project_branch", source, 42i32, .sysroot = "library");
 }
 
+test native_two_word_division {
+    let source =
+        "fn divide(n: u128, d: u128, q: u128, r: u128) -> bool {\n"
+        "    n / d == q and n % d == r\n"
+        "}\n"
+        "fn signed(n: i128, d: i128, q: i128, r: i128) -> bool {\n"
+        "    n / d == q and n % d == r\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let base = 18446744073709551616u128;\n"
+        "    let max = u128.MAX;\n"
+        "    return 1i32 while not divide(max, 1u128, max, 0u128);\n"
+        "    return 2i32 while not divide(max, base - 1u128, base + 1u128, 0u128);\n"
+        "    return 3i32 while not divide(max, base + 1u128, base - 1u128, 0u128);\n"
+        "    return 4i32 while not divide(max, base, base - 1u128, base - 1u128);\n"
+        "    return 5i32 while not divide(base, max, 0u128, base);\n"
+        "    return 6i32 while not divide(max - 1u128, max, 0u128, max - 1u128);\n"
+        "    return 7i32 while not divide(max, max - 2u128, 1u128, 2u128);\n"
+        "    return 8i32 while not signed(-55340232221128654855i128, 18446744073709551617i128, -3i128, -4i128);\n"
+        "    return 9i32 while not signed(55340232221128654855i128, -18446744073709551617i128, -3i128, 4i128);\n"
+        "    return 10i32 while not signed(-27i128, -5i128, 5i128, -2i128);\n"
+        "    return 11i32 while not signed(i128.MIN, 1i128, i128.MIN, 0i128);\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("two-word-division", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
