@@ -121,7 +121,12 @@ impl Candidate {
     }
 }
 
+fn header_key(e: ImplEntry) -> u64 {
+    e.trait_decl.raw_u32().as(u64).wrapping_shl(32u32) + e.subject.raw_u32().as(u64)
+}
+
 pub struct ImplIndexBuilder {
+    headers: HashMap<u64, Vec<usize>> = HashMap<u64, Vec<usize>>.new(),
     candidates: Vec<Candidate>,
     has_raw_heads: bool = false,
     terms: Vec<TermId>,
@@ -177,8 +182,10 @@ impl ImplIndexBuilder {
     -- queried. Different conditions still require the solver at use sites.
     pub fn duplicate_header(*self, e: ImplEntry) -> ?DeclId {
         return null while e.inherent or e.name.is_some();
-        for i in 0usize..self.candidates.len() {
-            let prior = self.candidates.get(i).unwrap().entry;
+        let key = header_key(e);
+        let rows? = self.headers.get_ptr(key.ref) else { return null; }
+        for i in 0usize..rows.len() {
+            let prior = self.candidates.get(rows[i].*).unwrap().entry;
             continue while prior.inherent
                 or prior.name.is_some()
                 or prior.trait_decl != e.trait_decl
@@ -219,7 +226,7 @@ impl ImplIndexBuilder {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.candidates.buffer(), .heap)
+                and kill(self.candidates.buffer(), self.headers.buffer(), .heap)
                 and system(),
     {
         return false while head > 255u32 and head != BLANKET;
@@ -241,7 +248,7 @@ impl ImplIndexBuilder {
             modify(self, pool)
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.candidates.buffer(), .heap, .external)
+                and kill(self.candidates.buffer(), self.headers.buffer(), .heap, .external)
                 and system(),
     {
         let head? = Head.of(pool, e.subject) else { return false; }
@@ -254,19 +261,29 @@ impl ImplIndexBuilder {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.candidates.buffer(), .heap)
+                and kill(self.candidates.buffer(), self.headers.buffer(), .heap)
                 and system(),
     {
         return false while e.lane != 0u8 or (e.inherent and head.tag == BLANKET);
         return false while e.args.end_usize() > self.terms.len()
             or e.assoc_types.end_usize() > self.terms.len()
             or e.constraints.end_usize() > self.obligations.len();
+        if not e.inherent and e.name.is_none() {
+            let key = header_key(e);
+            if self.headers.get_mut(key.ref) is rows? do {
+                rows.push(self.candidates.len());
+            } else {
+                var rows = Vec<usize>.new();
+                rows.push(self.candidates.len());
+                let _ = self.headers.insert(key, rows);
+            }
+        }
         self.candidates.push(Candidate { head: head, entry: e });
         true
     }
 
     pub fn freeze(self) -> FrozenImplIndex {
-        let ImplIndexBuilder { candidates, terms, obligations, has_raw_heads } = self;
+        let ImplIndexBuilder { candidates, terms, obligations, has_raw_heads, ... } = self;
         var rows = candidates;
         rows
             .as_slice()

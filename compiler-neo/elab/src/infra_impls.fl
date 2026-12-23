@@ -1327,17 +1327,27 @@ fn head_subsumes(pool: *SemanticPool, general: *CoherenceHead, specific: *Cohere
 
 fn overlapping_impl(
     pool: *SemanticPool,
-    accepted: *Vec<CoherenceHead>,
+    groups: *std.collections.HashMap<DeclId, Vec<CoherenceHead>>,
     e: ImplEntry,
     args: Slice<TermId>,
 ) -> ?DeclId {
     return null while e.inherent or e.name.is_some();
+    let accepted? = groups.get_ptr(e.trait_decl.ref) else { return null; }
+    let tag = pool.tag_of(e.subject);
+    let rigid = free_impl_var(pool, e.subject, e.params).is_none();
     for i in 0usize..accepted.len() {
         let prior = accepted.get_ref(i).unwrap();
         let pe = prior.entry.*;
         continue while pe.trait_decl != e.trait_decl or prior.args.len() != args.len();
         continue while pe.phase != e.phase and pe.phase != .two_phase and e.phase != .two_phase;
 
+        -- Reject only heads that unify() itself would reject before
+        -- descending. A free variable on either side remains a candidate.
+        if rigid and free_impl_var(pool, pe.subject, pe.params).is_none() {
+            continue while tag != pool.tag_of(pe.subject);
+            continue while not data_is_term(tag) and pool.extra_slice(e.subject).is_empty()
+                and pool.data_of(pe.subject) != pool.data_of(e.subject);
+        }
         var u = HeadUnifier.new(pool, pe.params, e.params);
         var unified =
             u
@@ -1391,7 +1401,7 @@ where
             and system(),
 {
     var first: ?ElabErr = null;
-    var accepted = Vec<CoherenceHead>.new();
+    var accepted = std.collections.HashMap<DeclId, Vec<CoherenceHead>>.new();
     for i in 0usize..input.range.len_usize() {
         let owner = input.hir.owners_slice()[i].*;
         continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
@@ -1517,7 +1527,14 @@ where
                 first = ElabErr.InvalidDeclaration;
             }
         } else if not candidate.inherent and candidate.name.is_none() {
-            accepted.push(CoherenceHead { entry: candidate, args: candidate_args });
+            let head = CoherenceHead { entry: candidate, args: candidate_args }
+            if accepted.get_mut(candidate.trait_decl.ref) is rows? do {
+                rows.push(head);
+            } else {
+                var rows = Vec<CoherenceHead>.new();
+                rows.push(head);
+                let _ = accepted.insert(candidate.trait_decl, rows);
+            }
         }
     }
 
