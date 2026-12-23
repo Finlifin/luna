@@ -760,6 +760,32 @@ fn main() -> i32 { read_only_closure_preserves_view().as(i32) }
 }
 
 #[test]
+fn nested_loop_probes_preserve_break_exits_and_diagnostics() {
+    let dir = fresh_temp_dir("nested-loop-probes");
+    let nested = |body: &str| {
+        format!(
+            "{}{}{}",
+            "while cond {\n".repeat(20),
+            body,
+            "break;\n}\n".repeat(20)
+        )
+    };
+    let good = format!("pub fn run(cond: bool) {{ {} }}", nested(""));
+    let (errs, diags) = check_case(&dir, "stable", &good);
+    assert_eq!(errs, 0, "{diags}");
+
+    let invalid = format!(
+        "use std.collections.Vec;\npub fn run(cond: bool) -> u64 {{\n\
+         var v = Vec<u64>.new(); v.push(11u64);\n\
+         let p? = v.get_ref(0usize) else {{ return 0u64; }};\n\
+         {} return p.*; }}",
+        nested("v.clear();\n")
+    );
+    let (errs, diags) = check_case(&dir, "nested_kill", &invalid);
+    assert!(errs > 0 && diags.contains("E7302"), "{diags}");
+}
+
+#[test]
 fn issue_0265_and_0266_loop_break_continue_and_let_pattern_guard_invalidations() {
     let dir = fresh_temp_dir("issue-0265-0266");
 

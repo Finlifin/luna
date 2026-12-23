@@ -632,7 +632,7 @@ pub(crate) fn append_parametric_reachability(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ResourceNode {
     origin: ResourceOrigin,
     alive: AliveState,
@@ -1036,7 +1036,7 @@ struct MemLoopFrame {
     continue_states: Vec<TwoGraphState>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TwoGraphState {
     env_param_nodes: Vec<ResourceNodeId>,
     nodes: Vec<ResourceNode>,
@@ -5705,6 +5705,29 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    fn loop_transfer(
+        &mut self,
+        entry: &TwoGraphState,
+        identity: LocalIdx,
+        entry_scope_depth: usize,
+        body: ExprId,
+    ) -> (TwoGraphState, MemLoopFrame) {
+        let mut iter = entry.clone();
+        self.loop_stack.push(MemLoopFrame {
+            identity,
+            entry_scope_depth,
+            break_states: Vec::new(),
+            continue_states: Vec::new(),
+        });
+        iter.push_scope();
+        self.eval_expr(&mut iter, body);
+        if !iter.diverged {
+            self.exit_top_scope_with_dropck(&mut iter, body);
+        }
+        let frame = self.loop_stack.pop().expect("balanced loop transfer");
+        (iter, frame)
+    }
+
     fn eval_expr(&mut self, state: &mut TwoGraphState, expr: ExprId) -> DepSet {
         if expr.is_none() || expr.index() >= self.body.node_count() || state.diverged {
             return DepSet::new();
@@ -6500,32 +6523,42 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
                 let mut loop_state = state.clone();
                 let mut converged = false;
+                let mut stable_transfer = None;
                 for _ in 0..max_rounds {
-                    let prev_fp = LoopFixpointSnapshot::capture(&loop_state);
-                    let mut iter_state = loop_state.clone();
-                    self.loop_stack.push(MemLoopFrame {
-                        identity,
-                        entry_scope_depth,
-                        break_states: Vec::new(),
-                        continue_states: Vec::new(),
-                    });
-                    iter_state.push_scope();
-                    self.eval_expr(&mut iter_state, body);
-                    if !iter_state.diverged {
-                        self.exit_top_scope_with_dropck(&mut iter_state, body);
-                    }
-                    let frame = self.loop_stack.pop();
-                    if let Some(f) = frame {
-                        for cs in &f.continue_states {
-                            loop_state.join_from(cs);
+                    let (iter_state, frame) =
+                        self.loop_transfer(&loop_state, identity, entry_scope_depth, body);
+                    // Without a back edge the incoming state is already final. Otherwise
+                    // compare the full state before using the coarser convergence lattice.
+                    let unchanged = if iter_state.diverged && frame.continue_states.is_empty() {
+                        true
+                    } else {
+                        let mut joined = loop_state.clone();
+                        for cs in &frame.continue_states {
+                            joined.join_from(cs);
                         }
-                    }
-                    if !iter_state.diverged {
-                        loop_state.join_from(&iter_state);
-                    }
-                    let next_fp = LoopFixpointSnapshot::capture(&loop_state);
-                    if next_fp == prev_fp {
+                        if !iter_state.diverged {
+                            joined.join_from(&iter_state);
+                        }
+                        if joined == loop_state {
+                            true
+                        } else {
+                            converged = LoopFixpointSnapshot::capture(&loop_state)
+                                == LoopFixpointSnapshot::capture(&joined);
+                            loop_state = joined;
+                            false
+                        }
+                    };
+                    if unchanged {
                         converged = true;
+                        // A nested probe already ran this exact transfer in the same
+                        // diagnostic mode. Its exits (including labeled exits to an
+                        // enclosing frame) and cleanup effects have been recorded.
+                        if prev_suppress {
+                            stable_transfer = Some((iter_state, frame));
+                        }
+                        break;
+                    }
+                    if converged {
                         break;
                     }
                 }
@@ -6556,24 +6589,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.reported_diags = saved_reported;
                 self.reported_diag_spans = saved_reported_spans;
 
-                // Single final diagnostic pass over the stabilized (or conservatively widened) loop state.
-                let mut final_iter = loop_state.clone();
-                self.loop_stack.push(MemLoopFrame {
-                    identity,
-                    entry_scope_depth,
-                    break_states: Vec::new(),
-                    continue_states: Vec::new(),
+                // Always visit the stabilized entry with diagnostics enabled on
+                // the reporting path. Widened and changed states also need a new transfer.
+                let (final_iter, f) = stable_transfer.unwrap_or_else(|| {
+                    self.loop_transfer(&loop_state, identity, entry_scope_depth, body)
                 });
-                final_iter.push_scope();
-                self.eval_expr(&mut final_iter, body);
-                if !final_iter.diverged {
-                    self.exit_top_scope_with_dropck(&mut final_iter, body);
-                }
-                let final_frame = self.loop_stack.pop();
-
-                if let Some(f) = final_frame
-                    && !f.break_states.is_empty()
-                {
+                if !f.break_states.is_empty() {
                     let mut post_state = f.break_states[0].clone();
                     for bs in &f.break_states[1..] {
                         post_state.join_from(bs);
