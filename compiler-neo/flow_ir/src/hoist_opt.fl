@@ -20,7 +20,7 @@ use lospre.LospreConfig;
 use lower_iir.verify_flow_graph;
 use luna_base.deliver_domain_alloc;
 use nesting.{NestingTree, try_build_nesting_tree}
-use ops.{FlowIntBinOp, FlowOpKind, RegionKind, StateChainKind, purity_rank}
+use ops.{FlowIntBinOp, FlowOpKind, OverflowMode, RegionKind, StateChainKind, purity_rank}
 use spl_liveness.try_analyze_flow_liveness;
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
@@ -231,11 +231,14 @@ where
 }
 
 -- 收集循环区域（含其所有嵌套子区域）内的全部可能写状态节点
-fn collect_subtree_writers(
+fn collect_loop_nodes(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nesting: *NestingTree<.A = A, .allocator = alloc>,
     loop_nest: NestNodeId,
+    loop_rid: FlowRegionId,
+    collect_nested: bool,
     out_writers: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
+    candidates: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
     A: Type,
@@ -252,11 +255,47 @@ where
             let nid? = FlowNodeId.new(nw) else { continue; }
             let hot? = graph.hot_row(nid) else { continue; }
             continue while hot.flags.is_dead;
+            if rid == loop_rid or (collect_nested and nested_loop_arithmetic(graph, nid, loop_rid)) {
+                candidates.try_push(nid)!;
+            }
             if op_may_mutate_state(hot.op) {
                 out_writers.try_push(nid)!;
             }
         }
     }
+}
+
+-- Branches can be skipped even on a taken iteration. Only speculate
+-- total integer operations. Never cross another loop, an effect scope,
+-- or a function boundary. Memory and floating-point stay on their paths.
+fn nested_loop_arithmetic(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    loop_rid: FlowRegionId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let hot? = graph.hot_row(nid) else { return false; }
+    return false while hot.op != .int_binary or hot.flags.is_cold or hot.flags.is_volatile;
+    let pkt? = graph.decode_packet(nid) else { return false; }
+    let code? = graph.packet_aux(pkt, 0usize) else { return false; }
+    let op? = FlowIntBinOp.from_code(code) else { return false; }
+    if op matches .int_mul or .int_add or .int_sub {
+        return false while graph.packet_aux(pkt, 1usize) != OverflowMode.wrapping.code();
+    } else {
+        return false while not (op matches .bit_and or .bit_or or .bit_xor);
+    }
+    var current = hot.region;
+    while current != loop_rid {
+        let row? = graph.region_row(current) else { return false; }
+        return false while not (row.kind matches .seq or .gamma);
+        let parent? = row.parent else { return false; }
+        current = parent;
+    }
+    true
 }
 
 -- 在事务内将 `nid` 从 `loop_rid` 迁出并插入 `parent_rid` 中 `owner_theta` 之前
@@ -322,6 +361,7 @@ fn try_hoist_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: LospreConfig,
     base_loop_gpr_pressure: u16,
+    .includes_free_vars: bool = false,
 ) -> ![AllocErr, FlowErr] HoistReport
 where
     A: Type,
@@ -336,7 +376,7 @@ where
         0u16
     }
 
-    let auto_spl_peak_gpr: u16 = if base_loop_gpr_pressure == 0u16 {
+    let auto_spl_peak_gpr: u16 = if base_loop_gpr_pressure == 0u16 and not includes_free_vars {
         try_analyze_flow_liveness(graph) match {
             lv! => lv.peak_gpr,
             error _ => 0u16,
@@ -356,11 +396,13 @@ where
         let const_pressure_cap: u16 = if pressure_cap < 9u16 { pressure_cap } else { 9u16 }
 
         var writers = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
-        collect_subtree_writers(graph, nesting.ref, loop_nest, writers.ref)!;
 
-        -- 估算循环入口当前活跃寄存器压力：显式基准非零时叠加自由变量数，否则采用真实 SPL 活跃峰值
+        -- Measured SPL pressure already counts live free variables. Only
+        -- an external reserve (the original API) needs them added.
         let fv_live = nesting.free_var_count(loop_nest).as(u16);
-        var cur_pressure = if base_loop_gpr_pressure == 0u16 {
+        var cur_pressure = if includes_free_vars {
+            base_loop_gpr_pressure.max(fv_live)
+        } else if base_loop_gpr_pressure == 0u16 {
             if auto_spl_peak_gpr > fv_live { auto_spl_peak_gpr } else { fv_live }
         } else {
             base_loop_gpr_pressure.saturating_add(fv_live)
@@ -368,13 +410,9 @@ where
 
         -- 快照循环内候选节点，避免边迭代边修改 region.nodes
         var cands = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
-        for k in 0usize..lrow.nodes.len_usize() {
-            if graph.extra_word(lrow.nodes.start_usize() + k) is w? do {
-                if FlowNodeId.new(w) is nid? do {
-                    cands.try_push(nid)!;
-                }
-            }
-        }
+        collect_loop_nodes(
+            graph, nesting.ref, loop_nest, loop_rid, cur_pressure < pressure_cap, writers.ref, cands.ref,
+        )!;
 
         var hoisted_in_loop = Vec<u32, .A = A, .allocator = alloc>.new();
         for ci in 0usize..cands.len() {
@@ -448,7 +486,7 @@ where
             }
 
             -- 4. 执行安全外提（重定位至父区域 owner_theta 之前，保持区域节点顺序与 NestingTree 合法）
-            try_relocate_node_before_theta(graph, nid, loop_rid, parent_rid, lrow.owner_node)!;
+            try_relocate_node_before_theta(graph, nid, hot.region, parent_rid, lrow.owner_node)!;
             hoisted_in_loop.try_push(nid.raw_u32())!;
             cur_pressure = cur_pressure.saturating_add(1u16);
             if is_load_cand {
@@ -468,6 +506,7 @@ pub fn try_hoist_loop_invariants_with_lospre(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: LospreConfig,
     base_loop_gpr_pressure: u16,
+    .includes_free_vars: bool = false,
 ) -> ![AllocErr, FlowErr] HoistReport
 where
     A: Type,
@@ -490,7 +529,7 @@ where
             and system(),
 {
     let tx = graph.begin_tx();
-    let res = try_hoist_body(graph, cfg, base_loop_gpr_pressure);
+    let res = try_hoist_body(graph, cfg, base_loop_gpr_pressure, .includes_free_vars = includes_free_vars);
     res match {
         rep! => {
             tx.commit(graph);
@@ -507,6 +546,7 @@ pub fn hoist_loop_invariants_with_lospre(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: LospreConfig,
     base_loop_gpr_pressure: u16,
+    .includes_free_vars: bool = false,
 ) -> !DecideAllocErr(alloc) !FlowErr HoistReport
 where
     A: Type,
@@ -529,5 +569,7 @@ where
             and system(),
 {
     deliver_domain_alloc<
-        alloc>(FlowErr, try_hoist_loop_invariants_with_lospre(graph, cfg, base_loop_gpr_pressure))
+        alloc>(FlowErr, try_hoist_loop_invariants_with_lospre(
+            graph, cfg, base_loop_gpr_pressure, .includes_free_vars = includes_free_vars,
+        ))
 }

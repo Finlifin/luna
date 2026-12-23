@@ -519,6 +519,49 @@ test p13_wave4_loop_helper_inlines_zero_calls_and_eliminates_loop_slots {
     std.panic.assert(not kl_body.contains("x86.call_sym"));
 }
 
+test native_opt_nested_loop_invariant {
+    let path = std.fmt.format("/tmp/luna-hoist-{}.fl", std.process.id());
+    let source =
+        "fn accumulate(a: u32, b: u32, n: u32, last: *u32) -> u32 {\n"
+        "    var i = 0u32;\n"
+        "    var acc = 0u32;\n"
+        "    while i < n {\n"
+        "        if i > 0u32 {\n"
+        "            let next = a *% b +% i;\n"
+        "            last.* = next;\n"
+        "            acc = acc +% next;\n"
+        "        }\n"
+        "        i = i +% 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var last = 7u32;\n"
+        "    return 1i32 while accumulate(5u32, 7u32, 0u32, last.ref) != 0u32;\n"
+        "    return 2i32 while last != 7u32;\n"
+        "    let sum = accumulate(3u32, 4u32, 4u32, last.ref);\n"
+        "    return 3i32 while last != 15u32;\n"
+        "    sum.as(i32)\n"
+        "}\n";
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    opts.target_cpu = TargetCpuProfile.x86_64_v3;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let request = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    let run = engine.execute_semantic(.run_cmd, request).unwrap();
+    std.panic.assert(run.diagnostics.is_empty());
+    std.panic.assert_eq(run.exit_code, 42i32);
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), request).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let (_, tail) = dump.payload.as_str().split_once("(flow-graph (symbol \"accumulate\")").unwrap();
+    let (preheader, _) = tail.split_once("(op theta_loop)").unwrap();
+    std.panic.assert(preheader.contains("(in a0 a1)"));
+    std.panic.assert(not preheader.contains("(op mem_store)"));
+}
+
 test max_opt_revisits_callers_after_deep_leaf_specialization {
     let path = std.fmt.format("/tmp/luna-inline-chain-{}.fl", std.process.id());
     let source =

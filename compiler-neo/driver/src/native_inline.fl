@@ -1709,6 +1709,7 @@ fn optimize_flow_midend(
             graph,
             LospreConfig.X86_64_DEFAULT,
             post_live.peak_gpr,
+            .includes_free_vars = true,
         )! {
             e => {
                 let dmsg = std.fmt.format("hoist_loop_invariants_with_lospre failed: {}", e'tag_name);
