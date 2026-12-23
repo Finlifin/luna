@@ -1270,6 +1270,7 @@ where
         let node = FlowNodeId.from_index(slot.slot_index())?;
         let uses = self.node_use_count.get(node.index())?;
         var seen = consumed;
+        var nested: ?ResultPart = null;
         var i = before;
         let start = row.nodes.start_usize();
         while i > 0usize and seen < uses {
@@ -1293,22 +1294,21 @@ where
             let width = graph.packet_aux(pkt, 1usize)?;
             let offset = if hot.op == .mem_store {
                 if width > 8u32 {
-                    -- The first initialization of a fresh parent may itself
-                    -- copy a private aggregate. No earlier writes to the
-                    -- parent can observe or overwrite its redirected stores.
-                    let link? = child else { return false; }
+                    -- An earlier header store is harmless only when it
+                    -- cannot clobber the redirected payload. Keep scanning
+                    -- to account for all references before committing.
+                    return false while child.is_none() or nested.is_some();
                     let off = graph.packet_aux(pkt, 0usize)?;
-                    return false while seen + 1u32 != uses or i == 0usize or off > len or width > len - off
-                        or graph.extra_word(start + i - 1usize) != node.raw_u32();
+                    return false while off > len or width > len - off;
                     let source = graph.packet_val_in(pkt, 1usize)?;
                     return false while not source.is_node_out() or source == slot;
-                    link.* = ResultPart {
-                        slot: source, transfer: id, before: i - 1usize,
+                    nested = ResultPart {
+                        slot: source, transfer: id, before: i,
                         size: width, offset: disp + off, uses: 1u32,
                     }
-                    return true;
+                } else {
+                    return false while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
                 }
-                return false while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
                 graph.packet_aux(pkt, 0usize)?
             } else {
                 return false while disp != 0u32;
@@ -1324,10 +1324,32 @@ where
                 graph.packet_aux(pkt, 2usize)?
             }
             return false while offset > len or width > len - offset;
+            if nested is part? do {
+                let start_off = part.offset - disp;
+                return false while id != part.transfer and offset < start_off + part.size
+                    and start_off < offset + width;
+            }
             seen += 1u32;
-            if seen == uses { return true; }
         }
-        false
+        return false while seen != uses or seen == consumed;
+        if nested is part? do {
+            -- The parent may be allocated in an enclosing region. Skip
+            -- only its own declaration and literal header values. The
+            -- child's proof must still reach the preceding writes without
+            -- crossing any observation of the caller's destination.
+            while i > 0usize {
+                let prev = FlowNodeId.new(graph.extra_word(start + i - 1usize)?)?;
+                let h = graph.hot_row(prev)?;
+                break while prev != node and not h.flags.is_dead
+                    and (h.op != .const_int or h.flags.is_volatile or h.flags.has_state_edge or not h.flags.no_trap);
+                i -= 1usize;
+            }
+            var next = part;
+            next.before = i;
+            let link = child?;
+            link.* = next;
+        }
+        true
     }
 
     -- A branch can carry the ABI tag and payload on separate edges if

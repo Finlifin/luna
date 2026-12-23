@@ -31,6 +31,7 @@ use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PurityTier, SymId}
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
     FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SRET,
     FlowAtomicOp,
     FlowAtomicOrdering,
     FlowCmpKind,
@@ -10664,6 +10665,93 @@ test wave10_switch_dense_jt_sparse_phf_and_branchless_lut_e2e {
         _ => std.panic.panic("dense lut emit failed"),
     }
     std.panic.assert(out_dlut.code_bytes >= 64usize);
+}
+
+test direct_result_requires_disjoint_private_field_initialization {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    let st = [StateChainId.root_io];
+    -- Disjoint header, overlapping header, volatile header, retained
+    -- address of the child, and disjoint trailer before the payload.
+    for mode in 0usize..5usize {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let out = g.alloc_region_arg_val().unwrap();
+        let x = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([out.raw_u32(), x.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        var nodes = Vec<u32>.new();
+        var child = x;
+        var parent = x;
+        for i in 0usize..4usize {
+            if i == 0usize or i == 2usize {
+                let size = if i == 0usize { 16u64 } else { 24u64 }
+                let slot = g.append_node(FlowNodeHotRow {
+                    op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: size,
+                }, cold, RuntimeEnvId.empty);
+                nodes.push(slot.raw_u32());
+                let ptr = FlowValId.out_at(slot.raw_u32()).unwrap();
+                if i == 0usize { child = ptr; } else { parent = ptr; }
+            }
+            let dest = if i < 2usize { child } else { parent }
+            let value = if i == 3usize or (i == 2usize and mode == 3usize) { child } else { x }
+            let off = when {
+                i == 2usize and mode == 1usize => 4u32,
+                i == 2usize and mode == 4usize => 16u32,
+                i == 1usize or (i == 3usize and mode != 4usize) => 8u32,
+                else => 0u32,
+            }
+            let width = if i == 3usize { 16u32 } else { 8u32 }
+            var flags = FlowNodeFlags.STATEFUL_PACKET;
+            flags.is_volatile = i == 2usize and mode == 2usize;
+            let store = g.append_node(FlowNodeHotRow {
+                op: .mem_store, flags: flags, region: root, result_ty: ty,
+                data: g.encode_packet([dest, value].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                    st.as_slice(), [off, width].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(store.raw_u32());
+        }
+        let exit = g.append_node(FlowNodeHotRow {
+            op: .early_exit, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([parent, out].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                st.as_slice(), [FLOW_RET_ABI_SRET, 24u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(exit.raw_u32());
+        row.nodes = g.push_extra_words(nodes.as_slice());
+        row.results = g.push_extra_words([parent.raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        var mf = lower_flow_to_mach_x86(g.ref, IselConfig { certified_max_frame: 128u32 })! {
+            _ => std.panic.panic("nested result ISel failed"),
+        }
+        let direct = mode == 0usize or mode == 4usize;
+        var stores = 0usize;
+        var base = 0u32;
+        for i in 0usize..mf.inst_count() {
+            let id = MachInstId.from_index(i).unwrap();
+            let inst = mf.inst_row(id).unwrap();
+            continue while inst.opcode != X86MachOp.mov_mr64.code();
+            if direct {
+                let ops = mf.inst_operands(id);
+                if stores == 0usize { base = ops[0usize].*.payload; }
+                std.panic.assert_eq(ops[0usize].*.payload, base);
+                let word = if mode == 0usize { (stores + 1usize) % 3usize } else { stores }
+                std.panic.assert_eq(ops[2usize].*.payload, word.as(u32) * 8u32);
+            }
+            stores += 1usize;
+        }
+        std.panic.assert_eq(stores, if direct { 3usize } else { 8usize });
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(mf.ref, target)! { _ => std.panic.panic("nested result RA failed"), }
+        verify_allocation(mf.ref, target)! { _ => std.panic.panic("nested result verification failed"), }
+    }
 }
 
 test private_word_projection_requires_complete_nonvolatile_initialization {
