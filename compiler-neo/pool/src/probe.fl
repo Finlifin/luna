@@ -152,6 +152,18 @@ impl:probe ReadonlyLane {
         }
     }
 
+    -- A row can occur in more than one slot in a malformed image. Cache
+    -- the probe-chain proof by physical slot, independently of row readiness.
+    -- As with valid_rows, only publish successful checks of immutable bytes.
+    fn ensure_slot(*self, slot: usize) -> !PoolErr void {
+        return while self.valid_slots.is_empty();
+        let flags = self.valid_slots[slot / 64usize];
+        let mask = 1u64.wrapping_shl((slot % 64usize).as(u32));
+        return while builtin.math.bit_and(flags.load(.acquire), mask) != 0u64;
+        self.checked_slot(slot)!;
+        let _ = flags.fetch_or(mask, .release);
+    }
+
     fn check_index(*self) -> !PoolErr void {
         var filled = 0usize;
         for i in 0usize..self.capacity.* {
@@ -183,18 +195,17 @@ impl:probe ReadonlyLane {
             var bytes = Array<u8, 16usize>.from_repeat(0u8);
             let view = self.bytes.checked(first + pos, 16usize)!;
 
-            for i in 0usize..16usize {
-                let observed = view.get(i).unwrap();
-                return error PoolErr.InvalidMapping while observed > EMPTY;
-
-                if pos + i >= cap {
-                    return error PoolErr.InvalidMapping while (self.byte(first + (pos + i - cap))!)
-                        != observed;
-                }
-
-                bytes[i].* = observed;
-            }
+            return error PoolErr.InvalidMapping while not view.copy_to(0usize, bytes.as_slice());
             let group = Group.from_slice(bytes.as_slice()).unwrap();
+            return error PoolErr.InvalidMapping while group.gt(Group.splat(EMPTY)).any();
+            -- The mirrored suffix must still match the start of the table,
+            -- even if a probe stops at an earlier empty lane.
+            if cap - pos < 16usize {
+                for i in (cap - pos)..16usize {
+                    return error PoolErr.InvalidMapping while (self.byte(first + (pos + i - cap))!)
+                        != bytes[i].*;
+                }
+            }
             let end = group.eq(Group.splat(EMPTY)).first_set().unwrap_or(16usize);
             let start = group.eq(Group.splat(ctrl)).first_set().unwrap_or(16usize);
 
@@ -204,9 +215,7 @@ impl:probe ReadonlyLane {
                 let i = self.occupant(slot)!;
                 self.ensure_row(i)!;
 
-                if not self.valid_rows.is_empty() {
-                    self.checked_slot(slot)!;
-                }
+                self.ensure_slot(slot)!;
 
                 if self.candidate(lane, i.as(u32), tag, data, words) is id? do {
                     return id;

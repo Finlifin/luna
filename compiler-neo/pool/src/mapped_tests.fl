@@ -36,7 +36,12 @@ fn seal(data: Slice<u8>) {
     }
 }
 
-fn mapped(.corrupt: bool = false, .child: u32 = 64u32, .record: u32 = 65u32) -> MappedBytes {
+fn mapped(
+    .corrupt: bool = false,
+    .child: u32 = 64u32,
+    .record: u32 = 65u32,
+    .bad_control: bool = false,
+) -> MappedBytes {
     let source = indexed_image();
     let mapping = Mapping.anonymous(FIRST + SIZE).unwrap();
     let data = mapping.writable().unwrap();
@@ -62,6 +67,14 @@ fn mapped(.corrupt: bool = false, .child: u32 = 64u32, .record: u32 = 65u32) -> 
         }
     }
 
+    if bad_control {
+        for i in 0usize..16usize {
+            continue while section[TAIL + i].* != 0x80u8;
+            section[TAIL + i].* = 0x81u8;
+            section[TAIL + 16usize + i].* = 0x81u8;
+            break;
+        }
+    }
     seal(data);
     if corrupt {
         section[PAYLOAD].* = 12u8;
@@ -110,6 +123,23 @@ test mapped_windows_share_verification_and_validate_anchor_payloads_on_demand {
                 pool.intern_checked(RawTermTag.normal_form_type, 0u32, payload.as_slice()).unwrap(),
                 term,
             );
+        std.panic.assert_eq(pool.local_term_count(), 64usize);
+    }
+}
+
+test invalid_control_lane_is_not_a_cached_miss {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var pool = SemanticPool.new();
+        var owner = mapped(.bad_control = true);
+        mount(pool.ref, owner.ref);
+        let child = pool.try_mapped_term(128u8, 64u32).unwrap();
+        let payload = [3u32, 1u32, child.raw_u32()];
+        for _ in 0usize..2usize {
+            std.panic.assert(
+                pool.intern_checked(RawTermTag.normal_form_type, 0u32, payload.as_slice())
+                    matches error PoolErr.InvalidMapping,
+            );
+        }
         std.panic.assert_eq(pool.local_term_count(), 64usize);
     }
 }

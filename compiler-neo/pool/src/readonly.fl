@@ -17,6 +17,7 @@ use term_ids.{RawTermTag, TermId}
 pub struct ReadonlyLane {
     bytes: MappedBytes,
     valid_rows: Vec<AtomicU64>,
+    valid_slots: Vec<AtomicU64>,
     count: usize,
     data: usize,
     len: usize,
@@ -144,7 +145,11 @@ impl ReadonlyLane {
         }
 
         var valid_rows = Vec<AtomicU64>.new();
+        var valid_slots = Vec<AtomicU64>.new();
         if deferred {
+            for _ in 0usize..(cap + 63usize) / 64usize {
+                valid_slots.push(AtomicU64.new(0u64));
+            }
             for _ in 0usize..(count + 63usize) / 64usize {
                 valid_rows.push(AtomicU64.new(0u64));
             }
@@ -152,6 +157,7 @@ impl ReadonlyLane {
 
         var lane = Self {
             valid_rows: valid_rows,
+            valid_slots: valid_slots,
             controls: controls,
             capacity: cap,
             structural_end: indexed_prefix.unwrap_or(64u32),
