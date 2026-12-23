@@ -2379,6 +2379,75 @@ test local_cse_keeps_aliasing_and_volatile_reads {
     }
 }
 
+test sccp_stack_field_constants_require_a_covering_write {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let byte = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let cold = w8_cold();
+    let io = [StateChainId.root_io];
+    -- Disjoint, overlapping, unknown address, volatile load, volatile
+    -- store, signed low byte, and a full-width read partially overwritten.
+    for mode in 0usize..7usize {
+        var g = FlowGraph.new(test_phys_key(175u32), SymId.empty);
+        let arg = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p3, owner_node: null, parent: null,
+            args: g.push_extra_words([arg.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        let slot = g.append_node(FlowNodeHotRow {
+            op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: 16u64,
+        }, cold, RuntimeEnvId.empty);
+        let ptr = FlowValId.out_at(slot.raw_u32()).unwrap();
+        let num = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: 0x12FFu64,
+        }, cold, RuntimeEnvId.empty);
+        let val = FlowValId.out_at(num.raw_u32()).unwrap();
+        var wf = FlowNodeFlags.STATEFUL_PACKET;
+        wf.is_volatile = mode == 4usize;
+        let init = g.append_node(FlowNodeHotRow {
+            op: .mem_store, flags: wf, region: root, result_ty: ty,
+            data: g.encode_packet([ptr, val].as_slice(), io.as_slice(), Slice<TypeId>.empty(),
+                io.as_slice(), [0u32, 8u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let dest = if mode == 2usize { arg } else { ptr }
+        let off = if mode == 1usize { 0u32 } else if mode == 6usize { 4u32 } else { 8u32 }
+        let write = g.append_node(FlowNodeHotRow {
+            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([dest, arg].as_slice(), io.as_slice(), Slice<TypeId>.empty(),
+                io.as_slice(), [off, 4u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let field_ty = if mode == 5usize { TypeId.from_term(pool.ref, TermId.ty_i8).unwrap() }
+            else if mode == 6usize { ty } else { byte }
+        let size = if mode == 6usize { 8u32 } else { 1u32 }
+        var rf = FlowNodeFlags.STATEFUL_PACKET;
+        rf.is_volatile = mode == 3usize;
+        let read = g.append_node(FlowNodeHotRow {
+            op: .field_get, flags: rf, region: root, result_ty: field_ty,
+            data: g.encode_packet([ptr].as_slice(), io.as_slice(), [field_ty].as_slice(),
+                io.as_slice(), [0u32, 0u32, size, 1u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let result = FlowValId.out_at(read.raw_u32()).unwrap();
+        var row = g.region_row(root).unwrap();
+        row.nodes = g.push_extra_words(
+            [slot.raw_u32(), num.raw_u32(), init.raw_u32(), write.raw_u32(), read.raw_u32()].as_slice(),
+        );
+        row.results = g.push_extra_words([result.raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(root, row));
+        let _ = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        let got = g.hot_row(read).unwrap();
+        if mode == 0usize or mode == 5usize {
+            std.panic.assert(got.op == .const_int);
+            std.panic.assert_eq(got.data, if mode == 0usize { 255u64 } else { u64.MAX });
+        } else {
+            std.panic.assert(got.op == .field_get);
+        }
+    }
+}
+
 test mem2reg_private_snapshot_keeps_copy_time_and_rejects_aliases {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();

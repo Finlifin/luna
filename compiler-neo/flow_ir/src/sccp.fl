@@ -19,7 +19,7 @@
     - 全程包裹 `Linear FlowTx` 事务并校验 `verify_flow_graph`，失败零污染回滚。
 -}
 use builtin.math.{bit_and, bit_or, bit_xor}
-use dce.{integer_test, same_guard_value}
+use dce.{flow_const_int_of, integer_test, is_pure_memory_transparent, same_guard_value, single_state_chain_exact}
 use local_cse.same_expression;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
@@ -2656,6 +2656,80 @@ where
     any_rewrote
 }
 
+-- Read constant bits last written to a direct stack slot. The slot
+-- bounds prove the read cannot trap. Only walk past disjoint writes
+-- to that same object, even if the load and store have different
+-- state chain IDs after inlining. Both native and Wasm use little endian.
+fn stored_integer(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, start: usize, pos: usize,
+    nid: FlowNodeId, hot: FlowNodeHotRow,
+) -> ?u64
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let (bits, signed) = scalar_int_info(hot.result_ty)?;
+    let read = graph.decode_packet(nid)?;
+    let address = graph.packet_val_in(read, 0usize)?;
+    return null while not address.is_node_out() or read.val_in.len_usize() != 1usize;
+    let slot = graph.hot_row(FlowNodeId.from_index(address.slot_index())?)?;
+    return null while slot.op != .stack_slot or slot.flags.is_dead or slot.flags.is_packet;
+    let first = if hot.op == .field_get { 1usize } else { 0usize }
+    return null while hot.op != .mem_load and graph.packet_aux(read, first + 2usize) != 1u32;
+    let off = graph.packet_aux(read, first)?;
+    let width = graph.packet_aux(read, first + 1usize)?;
+    return null while width != (bits + 7u32) / 8u32 or off.as(u64) + width.as(u64) > slot.data;
+    let (exact, _) = single_state_chain_exact(graph, nid);
+    return null while not exact;
+    var i = pos;
+    while i > start and pos - i < 16usize {
+        i -= 1usize;
+        let prev = FlowNodeId.new(graph.extra_word(i)?)?;
+        let row = graph.hot_row(prev)?;
+        continue while row.flags.is_dead;
+        return null while row.flags.is_volatile;
+        if row.op != .mem_store {
+            return null while not is_pure_memory_transparent(graph, prev, row);
+            continue;
+        }
+        let write = graph.decode_packet(prev)?;
+        return null while graph.packet_val_in(write, 0usize) != address;
+        let base = graph.packet_aux(write, 0usize)?;
+        let size = graph.packet_aux(write, 1usize)?;
+        let end = base.as(u64) + size.as(u64);
+        return null while end > slot.data or size == 0u32;
+        continue while end <= off.as(u64) or base.as(u64) >= off.as(u64) + width.as(u64);
+        return null while base != off or size < width or size > 8u32;
+        let value = flow_const_int_of(graph, graph.packet_val_in(write, 1usize)?)?;
+        return null while bits == 1u32 and mask_to_width(value, 8u32) > 1u64;
+        return canonicalize_int(value, bits, signed);
+    }
+    null
+}
+
+fn try_fold_stack_constants(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, report: *SccpReport,
+) -> ![AllocErr, FlowErr] void
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    for i in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(i).unwrap();
+        let row? = graph.region_row(rid) else { continue; }
+        let start = row.nodes.start_usize();
+        for pos in start..row.nodes.end_usize() {
+            let nid = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead or hot.flags.is_volatile or not hot.flags.is_packet
+                or not (hot.op matches .mem_load or .field_get or .enum_tag_get);
+            let value? = stored_integer(graph, start, pos, nid, hot) else { continue; }
+            var next = hot;
+            next.op = .const_int;
+            next.data = value;
+            next.flags = FlowNodeFlags.PURE_INLINE;
+            graph.try_update_hot_row(nid, next)!;
+            report.constants_folded.* += 1u32;
+        }
+    }
+}
+
 fn try_sccp_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: SccpConfig,
@@ -2666,6 +2740,7 @@ where
     quote alloc: lift *A,
 {
     var report = SccpReport.EMPTY;
+    try_fold_stack_constants(graph, report.ref)!;
     let outer_rounds = if cfg.max_rounds > 8u32 {
         8u32
     } else if cfg.max_rounds == 0u32 {
