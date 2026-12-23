@@ -6,10 +6,11 @@
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId}
+use if_convert.DEFAULT_IF_CONVERT_MAX_ARM_NODES;
 use luna_base.deliver_domain_alloc;
 use mem2reg_promote.try_remap_packet_inputs;
 use mem2reg_scan.resolve_val;
-use ops.FlowOpKind;
+use ops.{FlowOpKind, FlowPacket}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use verify.verify_flow_graph;
@@ -59,6 +60,102 @@ where
     true
 }
 
+fn packet_key(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    op: FlowOpKind,
+    pkt: FlowPacket,
+    values: Slice<?FlowValId>,
+) -> !FlowErr u32
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    var key = op.code().as(u32);
+    for k in 0usize..pkt.val_in.len_usize() {
+        let arg = graph.packet_val_in(pkt, k).ok_or(FlowErr.MalformedPacket)!;
+        let val = resolve_val(values, arg);
+        key = key.wrapping_mul(31u32).wrapping_add(val.raw_u32());
+    }
+    for k in 0usize..pkt.aux.len_usize() {
+        key = key.wrapping_mul(31u32).wrapping_add(graph.packet_aux(pkt, k).unwrap());
+    }
+    key
+}
+
+-- A dominating read is already executed on every path. A conditional
+-- can reuse it in either arm until that arm first clobbers memory, and
+-- after the join only when both arms preserve it. Never speculate a load
+-- or export an arm-local definition into its sibling or parent.
+fn try_number_conditional(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    owner: FlowNodeId,
+    region: FlowRegionId,
+    table: Slice<?Entry>,
+    values: *Vec<?FlowValId, .A = A, .allocator = alloc>,
+    start: usize,
+    pos: usize,
+) -> ![AllocErr, FlowErr] Tuple<bool, usize>
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let branch = graph.decode_packet(owner).ok_or(FlowErr.MalformedPacket)!;
+    var clean = true;
+    var removed = 0usize;
+    for arm in 0usize..2usize {
+        let rid = FlowRegionId.new(graph.packet_aux(branch, arm).ok_or(FlowErr.MalformedPacket)!)
+            .ok_or(FlowErr.MalformedPacket)!;
+        let row = graph.region_row(rid).ok_or(FlowErr.MalformedPacket)!;
+        if row.parent != region or row.owner_node != owner {
+            clean = false;
+            continue;
+        }
+        for i in 0usize..row.nodes.len_usize() {
+            let raw = graph.extra_word(row.nodes.start_usize() + i).ok_or(FlowErr.MalformedPacket)!;
+            let id = FlowNodeId.new(raw).ok_or(FlowErr.InvalidNodeId)!;
+            var hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
+            continue while hot.flags.is_dead;
+            if hot.flags.is_volatile or hot.flags.has_dialect_ext or hot.op.is_structural()
+                or (hot.op != .mem_load and not (hot.op matches .int_binary or .int_unary
+                    or .scalar_cmp or .scalar_conv or .ptr_field or .const_int))
+                or (hot.op != .mem_load and hot.flags.has_state_edge)
+            {
+                clean = false;
+                break;
+            }
+            -- The arm can recompute a field address before dereferencing
+            -- it. Number the projection first so its load sees the same
+            -- resolved pointer as the parent, never just a matching offset.
+            continue while hot.op != .mem_load and hot.op != .ptr_field;
+            continue while not hot.flags.is_packet;
+            if hot.op == .ptr_field {
+                -- Restrict cross-arm address reuse to short projections
+                -- feeding a load. Extending address live ranges through
+                -- a long arm can cost more spills than a folded address.
+                continue while not hot.flags.no_trap or row.nodes.len > DEFAULT_IF_CONVERT_MAX_ARM_NODES
+                    or i + 1usize >= row.nodes.len_usize();
+                let next_raw = graph.extra_word(row.nodes.start_usize() + i + 1usize).ok_or(FlowErr.MalformedPacket)!;
+                let next = FlowNodeId.new(next_raw).ok_or(FlowErr.InvalidNodeId)!;
+                continue while graph.op_of(next) != .mem_load;
+                let use_pkt = graph.decode_packet(next).ok_or(FlowErr.MalformedPacket)!;
+                continue while graph.packet_val_in(use_pkt, 0usize) != FlowValId.out_at(raw);
+            }
+            let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+            continue while pkt.val_in.len != 1u32;
+            let ptr = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+            let address = resolve_val(values.as_slice(), ptr);
+            continue while not address.is_node_out();
+            let key = packet_key(graph, hot.op, pkt, values.as_slice())!;
+            let prior? = table[key.as(usize) % table.len()].* else { continue; }
+            continue while prior.position < start or prior.position >= pos or pos - prior.position > 32usize
+                or graph.hot_row(prior.node).unwrap().region != region
+                or not same_expression(graph, prior.node, id, hot, values.as_slice(), .cross_region = true);
+            let leader = FlowValId.out_at(prior.node.raw_u32()).ok_or(FlowErr.InvalidNodeId)!;
+            values.set(id.index(), leader);
+            hot.flags.is_dead = true;
+            graph.try_update_hot_row(id, hot)!;
+            removed += 1usize;
+        }
+    }
+    (clean, removed)
+}
+
 fn try_number_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] usize
@@ -85,6 +182,16 @@ where
             let hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
             continue while hot.flags.is_dead;
             let load = hot.op == .mem_load;
+            if hot.op == .gamma_branch and hot.flags.is_packet
+                and not hot.flags.is_volatile and not hot.flags.has_dialect_ext and pos > first
+            {
+                let start = if first_load > first { first_load } else { first }
+                let (clean, count) = try_number_conditional(
+                    graph, id, rid, table.as_slice(), values.ref, start, pos,
+                )!;
+                removed += count;
+                continue while clean;
+            }
             if hot.flags.is_volatile or hot.flags.has_dialect_ext or hot.op.is_structural() {
                 first = pos + 1usize;
                 continue;
@@ -120,14 +227,7 @@ where
                     let ptr = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
                     if not ptr.is_region_arg() and start < first_load { start = first_load; }
                 }
-                for k in 0usize..pkt.val_in.len_usize() {
-                    let arg = graph.packet_val_in(pkt, k).ok_or(FlowErr.MalformedPacket)!;
-                    let val = resolve_val(values.as_slice(), arg);
-                    key = key.wrapping_mul(31u32).wrapping_add(val.raw_u32());
-                }
-                for k in 0usize..pkt.aux.len_usize() {
-                    key = key.wrapping_mul(31u32).wrapping_add(graph.packet_aux(pkt, k).unwrap());
-                }
+                key = packet_key(graph, hot.op, pkt, values.as_slice())!;
             } else {
                 key = key.wrapping_add(hot.data'bitvec[0..32].as(u32));
             }
