@@ -1353,7 +1353,8 @@ fn process(
 
     if cache {
         var image = Fcu.new(opts.target);
-        if cached_from(image.ref, req, project.key, cmd)! is hot? do {
+        let tier = if vfs.is_none() { select_upstream_tier(project.ref) } else { null }
+        if cached_from(image.ref, req, project.key, cmd, .tier = tier)! is hot? do {
             if state is shared? do {
                 shared.stats.mounts.* += 1usize;
 
@@ -1406,7 +1407,9 @@ fn process(
     var compiled_via_mount = false;
     let upstream_cache_dir = effective_cache_dir(req, opts);
 
-    if not cache and vfs.is_none() and not edit.incremental {
+    -- A whole-project miss can still use the upstream image. An overlay or
+    -- live revision has its own source identities and must not take this path.
+    if vfs.is_none() and not edit.incremental {
         if upstream_cache_dir is udir? do {
             if select_upstream_tier(project.ref) is tier? do {
                 let first_try = compile_mounted(
@@ -1671,9 +1674,21 @@ fn cached(
     req: SemanticRequest,
     key: luna_base.Digest256,
     cmd: DriverCommand,
+    .tier: ?UpstreamTier = null,
 ) -> !DriverErr ?String {
     var image = Fcu.new(opts.target);
-    cached_from(image.ref, req, key, cmd)
+    let first = cached_from(image.ref, req, key, cmd, .tier = tier)!;
+    if first is payload? do { return payload; }
+    return null while tier.is_some();
+    -- Standalone readers have no prepared project. Recover its upstream
+    -- identity only on a miss, and never use keys from different sources.
+    var map = SourceMap.new();
+    var strings = luna_base.StringPool.new();
+    let project = read_project(req, opts, map.ref, strings.ref)! { _ => return null, }
+    return null while project.key != key;
+    let up? = select_upstream_tier(project.ref) else { return null; }
+    var fresh = Fcu.new(opts.target);
+    cached_from(fresh.ref, req, key, cmd, .tier = up)
 }
 
 fn cached_from(
@@ -1681,11 +1696,34 @@ fn cached_from(
     req: SemanticRequest,
     key: luna_base.Digest256,
     cmd: DriverCommand,
+    .tier: ?UpstreamTier = null,
 ) -> !DriverErr ?String
 where
     requires separated(req'reach, image.pool),
 {
     let hit = mount_cache_entry(image, req.cache_dir, key)! {
+        .MissingImport => {
+            -- A layered exact hit requires the same checked upstream image,
+            -- never an arbitrary image with a matching declaration count.
+            let up? = tier else { return null; }
+            let path = upstream_flres_path(req.cache_dir, up.key);
+            let file = upstream_flimg_path(req.cache_dir, up.key);
+            var scratch = SourceMap.new();
+            let bundle = luna_resolve.read_flres_file(
+                path.as_str(), scratch.ref, image.strings,
+                .expected_abi = compiler_abi_hash(image.target.*),
+                .expected_key = up.key,
+            )! { _ => return null, }
+            image.mount_upstream_flimg(file.as_str(), bundle.meta.flimg_merkle)! {
+                _ => return null,
+            }
+            return null while image.decls.first_local() != bundle.meta.upstream_decl_end;
+            mount_cache_entry(image, req.cache_dir, key)! {
+                .IoFailed => return error DriverErr.IoFailed,
+                .LaneExhausted => return error DriverErr.CompilationFailed,
+                _ => return null,
+            }
+        },
         .IoFailed => return error DriverErr.IoFailed,
         .LaneExhausted => return error DriverErr.CompilationFailed,
         -- Mount has discarded the corrupt reference or target. Compile
@@ -1714,7 +1752,10 @@ fn mapped_summary(image: *Fcu, entry: str) -> !DriverErr ?String {
     -- Mirror compile's source selection even when the image contains
     -- dependency declarations or compiler-generated owners.
     var found: ?DeclId = null;
-    for i in 0usize..image.decls.first_local().as(usize) {
+    let last = image.mounted_image_count();
+    return null while last == 0usize;
+    let local = image.image((127usize + last).as(u8)).ok_or(DriverErr.CacheCorrupted)!;
+    for i in local.decl_base.*.as(usize)..image.decls.first_local().as(usize) {
         let id = DeclId.new(i.as(u32)).unwrap();
         let meta = image.metadata(id)! {
             _ => return error DriverErr.CacheCorrupted,
@@ -2655,5 +2696,30 @@ test upstream_cache_mounted_stateless_allocator_with_capacity_reserve_slow_and_d
     std.fs.remove_dir(sysroot_dir.as_str())! {
         _ => {},
     }
+    cleanup_upstream_fixture(root.as_str());
+}
+
+test explicit_check_cache_reuses_upstream_and_remounts_primary {
+    let root = upstream_cache_fixture("explicit");
+    let app = std.fmt.format("{}/app", root.as_str());
+    let cache = std.fmt.format("{}/cache", root.as_str());
+    let req = SemanticRequest { path: app.as_str(), cache_dir: cache.as_str(), entry: "main" }
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    let cold = process(.check_cmd, req, opts).unwrap();
+    assert_ok_response(cold.ref, "cold explicit check");
+    var map = SourceMap.new();
+    var strings = luna_base.StringPool.new();
+    let project = read_project(req, opts, map.ref, strings.ref).unwrap();
+    let tier = select_upstream_tier(project.ref).unwrap();
+    std.panic.assert(std.fs.path_exists(upstream_flimg_path(cache.as_str(), tier.key).as_str()));
+    let hit = cached(opts, req, project.key, .inspect_cmd(.verify_insp), .tier = tier).unwrap();
+    std.panic.assert(hit.is_some());
+    let edited = std.fmt.format("{}/src/lib.fl", app.as_str());
+    std.fs.write_str(edited.as_str(), "use mathdep.helper; pub fn main() -> u32 { helper(3u32) }").unwrap();
+    let warm = process(.check_cmd, req, opts).unwrap();
+    assert_ok_response(warm.ref, "edited explicit check");
+    std.fs.write_str(edited.as_str(), "pub fn main() -> u32 { false }").unwrap();
+    std.panic.assert(process(.check_cmd, req, opts).unwrap().exit_code == 1i32);
     cleanup_upstream_fixture(root.as_str());
 }

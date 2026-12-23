@@ -136,10 +136,13 @@ fn evict(dir: str, inputs: Digest256, target: Digest256) -> !FlimgErr void {
 }
 
 -- A summary query may be the first reader of a failing chunk. Only
--- evict a target from the checked single-image cache, never an import.
+-- evict the exact primary cache target, never an import.
 pub fn evict_mounted_entry(fc: *Fcu, dir: str, inputs: Digest256) -> !FlimgErr void {
-    return error FlimgErr.InvalidRecord while fc.mounted_images.len() != 1usize;
-    let target = fc.mounted_images[0usize].header.package_merkle.*;
+    let count = fc.mounted_images.len();
+    return error FlimgErr.InvalidRecord while count == 0usize;
+    let target = fc.mounted_images[count - 1usize].header.package_merkle.*;
+    -- Do not evict an import or a replacement published by another writer.
+    return while read_reference(reference(dir, inputs).as_str(), inputs)! != target;
     evict(dir, inputs, target)
 }
 
