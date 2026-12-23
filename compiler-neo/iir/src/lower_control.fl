@@ -608,9 +608,9 @@ impl:control Lower {
         .scrut_inst: ?IirInstId = null,
         .frame: ?Frame = null,
     ) -> !IirVerifyErr void {
-        let body = self.body.*;
-        let plan = body.plan_of(id).ok_or(IirVerifyErr.InvalidControlTarget)!;
-        return error IirVerifyErr.InvalidControlTarget while not body.validate_plan(plan);
+        let source = self.body.*;
+        let plan = source.plan_of(id).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        return error IirVerifyErr.InvalidControlTarget while not source.validate_plan(plan);
 
         let first = plan.nodes.start_usize();
         p.word(plan.root_decision - plan.nodes.start);
@@ -623,7 +623,7 @@ impl:control Lower {
         }
 
         for i in first..plan.nodes.end_usize() {
-            let n = body.decisions_slice()[i].*;
+            let n = self.body.*.decisions_slice()[i].*;
             p.aux.set(offsets + i - first, (p.aux.len() - offsets + 3usize).as(u32));
             p
                 .word(
@@ -643,7 +643,7 @@ impl:control Lower {
 
             var at = 0usize;
             while at < n.path.len_usize() {
-                let part = body.projection(n.path, at).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                let part = self.body.*.projection(n.path, at).ok_or(IirVerifyErr.InvalidControlTarget)!;
 
                 for k in 0usize..part.width() {
                     let word = self.read(n.path.start_usize() + at + k)!;
@@ -663,6 +663,7 @@ impl:control Lower {
 
                 at += part.width();
             }
+            let body = self.body.*;
             n.kind match {
                 .bind_and_jump => {
                     let pat = n.pattern.ok_or(IirVerifyErr.InvalidControlTarget)!;
@@ -700,6 +701,8 @@ impl:control Lower {
                     let count = n.value'bitvec[32..64].as(usize) / 2usize;
                     var implementation = u32.MAX;
                     let pat = n.pattern.ok_or(IirVerifyErr.InvalidControlTarget)!;
+                    let pattern_op = body.pat_op(pat);
+                    let errors = pattern_op == RawPatOp.error_result;
 
                     if n.witness is w? do {
                         let evidence = body.witness_of(w).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
@@ -823,7 +826,7 @@ impl:control Lower {
                                         self.fc.*,
                                         method,
                                         type_args_vec.as_slice(),
-                                        body.pat_op(pat),
+                                        pattern_op,
                                         body.pat_data(pat).unwrap_or(0u64),
                                     )!;
                                 self
@@ -847,7 +850,6 @@ impl:control Lower {
                     }
 
                     let domain = self.read(start - 1usize)!;
-                    let errors = body.pat_op(pat) == RawPatOp.error_result;
                     var row: ?TermId = null;
                     if errors and domain != 0u32 {
                         row = self.projected_error_row(plan.scrutinee_ty, n.path, domain)!;
