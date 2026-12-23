@@ -427,7 +427,6 @@ test transitive_cutoff_and_edge_replacement {
 }
 
 use decl_table.DenseDeclTable;
-use ready.ReadyRoot;
 use slot.InFlightGuard;
 
 fn leaf_job(table: *DenseDeclTable, unit: AnalUnit) -> !QueryErr UnitResult {
@@ -451,7 +450,7 @@ impl Task for Rendezvous {
             modify(self.target, self.gate)
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.target.scheduler, .heap, .external)
+                and kill(.heap, .external)
                 and system(),
     {
         let fc = self.target;
@@ -464,21 +463,22 @@ impl Task for Rendezvous {
             }
 
             let _ = self.gate.wait();
-            var inputs = Vec<Observation>.new();
-            inputs.push(Observation.new(.src_body_hash, 0u64, Digest128.ZERO));
-            fc
-                .schedule_root(tid, ReadyRoot { unit: key(0u32), inputs: inputs, compute: leaf_job })
-                .unwrap();
             var complete = false;
-
             for _ in 0usize..200000usize {
-                if fc.units.status(key(0u32)) == .done {
-                    complete = true;
-                    break;
+                do {
+                    let lock = fc.wait_graph.lock.lock();
+                    complete = fc.wait_graph.blocked.len() == 1usize;
                 }
-
+                break while complete;
                 std.sync.thread.yield_now();
             }
+            -- Independent work runs on the owner, never on the parked
+            -- stack. The waiter must later reuse the completed slot.
+            var pt = PerThread<fc>.new(tid);
+            let _ = pt.ensure_unit(key(0u32), |p, u| {
+                p.observe(Observation.new(.src_body_hash, 0u64, Digest128.ZERO));
+                leaf_job(fc.decls, u)
+            }).unwrap();
             let _ = guard.publish_done(7u32);
             std.panic.assert(complete);
 
@@ -504,7 +504,7 @@ impl Task for Rendezvous {
     }
 }
 
-test parked_worker_steals_without_leaking_observations {
+test parked_worker_resumes_without_leaking_observations {
     let gate = Barrier.new(2usize);
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let id = fc.ref.decls.add();
@@ -534,25 +534,17 @@ test parked_worker_steals_without_leaking_observations {
     std.panic.assert_eq(inner.get(0usize).unwrap().dependee.kind, DependeeKind.src_body_hash);
 }
 
-test serial_root_drain_rejects_non_roots_and_reuses_completed_slots {
+test serial_root_reuses_completed_slots {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.ref.decls.add();
     let mut_ty = luna_pool.TermId.ty_u8;
     std
         .panic
         .assert(fc.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, mut_ty).unwrap()));
-    let header = ReadyRoot {
-        unit: AnalUnit.of(.decl_sig, 0u32),
-        inputs: Vec<Observation>.new(),
-        compute: leaf_job,
-    }
-    std.panic.assert(fc.schedule_root(0u8, header) matches error QueryErr.InvalidUnit);
     var pt = PerThread<fc.ref>.new(0u8);
-    for _ in 0usize..2usize {
-        let job = ReadyRoot { unit: key(0u32), inputs: Vec<Observation>.new(), compute: leaf_job }
-        fc.schedule_root(0u8, job).unwrap();
-    }
-    std.panic.assert(pt.run_ready());
+    let table = fc.ref.decls;
+    let first = pt.ensure_unit(key(0u32), |_p, u| leaf_job(table, u)).unwrap();
+    std.panic.assert_eq(first, value(mut_ty.raw_u32()));
     std
         .panic
         .assert(
@@ -564,7 +556,5 @@ test serial_root_drain_rejects_non_roots_and_reuses_completed_slots {
                     luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.ty_u64).unwrap(),
                 ),
         );
-    std.panic.assert(pt.run_ready());
-    std.panic.assert(not pt.run_ready());
     std.panic.assert_eq(pt.ensure_unit(key(0u32), |_p, _u| value(99u32)).unwrap(), value(mut_ty.raw_u32()));
 }

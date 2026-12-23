@@ -8,7 +8,6 @@ use anal_unit.{AnalUnit, AnalUnitKind}
 use decl_table.{DeclSource, DenseDeclTable}
 use luna_base.{CompilerDiag, DiagSpan}
 use luna_base.{DeclId, StringPool, diag_codes}
-use ready.Scheduler;
 use slot.{QueryErr, UnitSlot, UnitTable, decode, epoch, owner, state}
 use source_map.FileId;
 use std.mem.{DefaultAllocator, deliver_alloc}
@@ -96,17 +95,6 @@ impl WaitGraph {
         self.cycles.push(path);
     }
 
-    fn prompt(*self, units: *UnitTable) {
-        let guard = self.lock.lock();
-        for i in 0usize..self.blocked.len() {
-            let slot? = units.lookup(self.blocked[i].wanted.*) else { continue; }
-            if slot.status() == .in_progress {
-                slot.ready.notify_one();
-                return;
-            }
-        }
-    }
-
     fn wait(
         *self,
         units: *UnitTable,
@@ -115,19 +103,17 @@ impl WaitGraph {
         target: AnalUnit,
         slot: *UnitSlot,
         word: u64,
-        scheduler: *Scheduler,
-    ) -> !QueryErr bool {
+    ) -> !QueryErr void {
         let waiting = self.subscribe(units, tid, stack, target, slot, word)!;
-        return false while not waiting;
+        return while not waiting;
         let held =
             slot
                 .ready
                 .wait_while(
                     self.lock.lock(),
-                    |_lock| slot.status() == .in_progress and not scheduler.has_work(),
+                    |_lock| slot.status() == .in_progress,
                 );
         let _ = self.blocked.swap_remove(self.locate(tid).unwrap());
-        slot.status() == .in_progress
     }
 
     fn subscribe(

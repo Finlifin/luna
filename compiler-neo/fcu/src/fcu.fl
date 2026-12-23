@@ -21,7 +21,6 @@ use std.prelude.*;
 use std.sync.Mutex;
 
 use dep_graph.DepGraph;
-use ready.Scheduler;
 use slot.UnitTable;
 use wait_graph.WaitGraph;
 
@@ -35,9 +34,6 @@ where
     pub units: UnitTable,
     pub deps: DepGraph,
     pub wait_graph: WaitGraph,
-    scheduler: Scheduler,
-
-    impl use ready.enqueue;
 
     pub strings: StringPool,
     pub decls: DenseDeclTable,
@@ -69,7 +65,6 @@ where
             units: UnitTable.new(),
             deps: DepGraph.new(),
             wait_graph: WaitGraph.new(),
-            scheduler: Scheduler.new(),
             strings: StringPool.new(),
             decls: DenseDeclTable.new(),
             impl_index: FrozenImplIndex.new(),
@@ -139,7 +134,6 @@ pub struct PerThread where quote fcu: *Fcu {
     observed: Vec<Observation>,
 
     impl use engine.queries;
-    impl use ready.stealing;
 }
 
 impl PerThread<fcu> where quote fcu: *Fcu {

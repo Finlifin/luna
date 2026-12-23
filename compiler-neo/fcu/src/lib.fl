@@ -39,7 +39,6 @@ pub use impl_index.{
 }
 use concurrency_tests;
 use relocation_tests;
-pub use ready.ReadyRoot;
 
 pub use cache.{evict_mounted_entry, mount_cache_entry, publish_cache_entry}
 pub use flimg_writer.{publish_image as publish_artifact}

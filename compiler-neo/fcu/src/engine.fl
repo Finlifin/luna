@@ -174,7 +174,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
         }
     }
 
-    fn acquire(*self, unit: AnalUnit, .claim_only: bool = false) -> !QueryErr Acquisition {
+    fn acquire(*self, unit: AnalUnit) -> !QueryErr Acquisition {
         return error QueryErr.InvalidUnit while unit.kind >= 24u16 or self.tid.* >= 128u8;
         let slot = fcu.units.at(unit);
 
@@ -192,24 +192,19 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                     let _ = slot.reset_if(observed);
                 },
 
-                .in_progress if claim_only => return error QueryErr.Busy,
-                .in_progress => {
-                    if
-                        (fcu
-                            .wait_graph
-                            .wait(
-                                fcu.units,
-                                self.tid.*,
-                                self.stack.as_ptr().snapshot(self.depth.*),
-                                unit,
-                                slot,
-                                observed,
-                                fcu.scheduler,
-                            )!)
-                    {
-                        let _ = self.run_ready();
-                    }
-                },
+                -- Only idle workers steal roots. A parked query keeps
+                -- exactly one stack and one wait edge until publication.
+                .in_progress =>
+                    fcu
+                        .wait_graph
+                        .wait(
+                            fcu.units,
+                            self.tid.*,
+                            self.stack.as_ptr().snapshot(self.depth.*),
+                            unit,
+                            slot,
+                            observed,
+                        )!,
 
                 _ => return .cached(slot.result(observed)!),
             }
