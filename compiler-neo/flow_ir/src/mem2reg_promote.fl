@@ -729,6 +729,11 @@ where
                 var carried_post_live = Vec<bool, .A = A, .allocator = alloc>.new();
                 for s in 0usize..ctx.slots.len() {
                     let sinfo = ctx.slots[s].*;
+                    if sinfo.promotable and not sinfo.spans_regions and slot_env[s].*.is_none()
+                        and not read_after[s].*
+                    {
+                        body_outer_read.set(s, false);
+                    }
                     if
                         sinfo.promotable
                             and sinfo.has_any_load

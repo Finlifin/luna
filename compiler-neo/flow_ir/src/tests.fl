@@ -2265,6 +2265,79 @@ test wave3_simd_ops_and_canonical_gamma_switch_verify_and_display {
     }
 }
 
+test mem2reg_loop_local_store_must_dominate_each_read {
+    var pool = SemanticPool.new();
+    let ty = test_type_i32(pool.ref);
+    let boolean = test_type_bool(pool.ref);
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    for order in 0usize..2usize {
+        let read_first = order == 1usize;
+        var g = FlowGraph.new(test_phys_key(159u32), SymId.empty);
+        let repeat = g.alloc_region_arg_val().unwrap();
+        let value = g.alloc_region_arg_val().unwrap();
+        let io = [StateChainId.root_io];
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p3, owner_node: null, parent: null,
+            args: g.push_extra_words([repeat.raw_u32(), value.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        let body = g.append_region(FlowRegionRow {
+            kind: .theta, purity_bound: .p3, owner_node: null, parent: root,
+            args: ExtraSlice.EMPTY, results: g.push_extra_words([repeat.raw_u32()].as_slice()),
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        });
+        let slot = g.append_node(FlowNodeHotRow {
+            op: .stack_slot, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet(
+                Slice<FlowValId>.empty(), Slice<StateChainId>.empty(), [ty].as_slice(),
+                Slice<StateChainId>.empty(), [4u32, 4u32].as_slice(),
+            ),
+        }, cold, RuntimeEnvId.empty);
+        let ptr = FlowValId.out_at(slot.raw_u32()).unwrap();
+        let store = g.append_node(FlowNodeHotRow {
+            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: body, result_ty: ty,
+            data: g.encode_packet(
+                [ptr, value].as_slice(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
+                [0u32, 4u32].as_slice(),
+            ),
+        }, cold, RuntimeEnvId.empty);
+        let load = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: body, result_ty: ty,
+            data: g.encode_packet(
+                [ptr].as_slice(), io.as_slice(), [ty].as_slice(), io.as_slice(), [0u32, 4u32].as_slice(),
+            ),
+        }, cold, RuntimeEnvId.empty);
+        let theta = g.append_node(FlowNodeHotRow {
+            op: .theta_loop, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: boolean,
+            data: g.encode_packet(
+                Slice<FlowValId>.empty(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
+                [body.raw_u32()].as_slice(),
+            ),
+        }, cold, RuntimeEnvId.empty);
+        var parent = g.region_row(root).unwrap();
+        parent.nodes = g.push_extra_words([slot.raw_u32(), theta.raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(root, parent));
+        var loop_row = g.region_row(body).unwrap();
+        loop_row.owner_node = theta;
+        loop_row.nodes = if read_first {
+            g.push_extra_words([load.raw_u32(), store.raw_u32()].as_slice())
+        } else {
+            g.push_extra_words([store.raw_u32(), load.raw_u32()].as_slice())
+        }
+        expect_flow_void(g.try_update_region_row(body, loop_row));
+        let report = promote_stack_slots_to_ssa(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(report.loop_carried_promoted, 0u32);
+        std.panic.assert_eq(g.flags_of(slot).unwrap().is_dead, not read_first);
+        std.panic.assert_eq(g.flags_of(load).unwrap().is_dead, not read_first);
+        std.panic.assert_eq(g.flags_of(store).unwrap().is_dead, not read_first);
+    }
+}
+
 test wave3_mem2reg_promotes_nonescaping_gamma_and_theta_preserves_escaped {
     var pool = SemanticPool.new();
     let ty_i32 = test_type_i32(pool.ref);

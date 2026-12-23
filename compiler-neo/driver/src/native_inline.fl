@@ -1441,6 +1441,7 @@ where
     let summary = build_inline_summary(
         arm.graph, .normal, features, delta, false, MAX_INLINE_SLICE_NODES,
     );
+    var changed = false;
     var pending = Vec<SymId>.new();
     for i in 0usize..caller.graph.node_count() {
         let nid = FlowNodeId.from_index(i).unwrap();
@@ -1461,10 +1462,18 @@ where
             arm.import_syms.as_slice(), caller.import_syms.as_slice(), pending.ref,
         )!;
         if spliced {
+            changed = true;
             caller.call_facts.local_frame_est_bytes.* = frame.saturating_add(delta);
         }
     }
     caller.import_syms.append(pending.ref);
+    -- Promote argument vectors exposed by the splice first. The regular
+    -- mid-end pass can then see through their former pointer cells.
+    if changed {
+        let _ = promote_stack_slots_to_ssa(caller.graph)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
 }
 
 struct InlineRoundResult {
