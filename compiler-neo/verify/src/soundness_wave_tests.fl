@@ -9703,6 +9703,7 @@ test wave32a_two_hop_as_cell_struct_fields_return_and_slice_negative {
         let record_ty = pool.alloc_term(RawTermTag.nominal_nullary, record.raw_u32());
         var ir = BodyIrBuilder.new(fc.decls.add());
         let _ = ir.push_local(param_meta(ptr_of(fc, record_ty))).unwrap();
+        let _ = ir.push_local(param_meta(ty(variant))).unwrap();
         let value = ir.push_local(local_meta(ty(variant))).unwrap();
         let done = ir.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
         let checked = ir.finish(done).unwrap();
@@ -9712,6 +9713,19 @@ test wave32a_two_hop_as_cell_struct_fields_return_and_slice_negative {
         );
         std.panic.assert_eq(overlaps, variant != val_ty and variant != descriptor_ty);
         std.panic.assert(alias_domain.kill_may_invalidate_view(fc, checked.ref, kill, link, .drop_trait = dt));
+        -- The caller passes the descriptor itself by value. Returning
+        -- a copy whose sole owner is its pointer field keeps that owner.
+        let param = Place { root: .param, ordinal: 1u32 }
+        link.place = param.project(0u32, site).unwrap();
+        let retained = alias_domain.kill_may_invalidate_view(
+            fc, checked.ref, kill, link, .drop_trait = dt, .alloc_only = true,
+        );
+        std.panic.assert_eq(retained, variant != val_ty and variant != descriptor_ty);
+        std.panic.assert(alias_domain.kill_may_invalidate_view(fc, checked.ref, kill, link, .drop_trait = dt));
+        link.place = param.project(1u32, site).unwrap();
+        std.panic.assert(alias_domain.kill_may_invalidate_view(
+            fc, checked.ref, kill, link, .drop_trait = dt, .alloc_only = true,
+        ));
         link.place = kill;
         std.panic.assert(alias_domain.kill_may_invalidate_view(
             fc, checked.ref, kill, link, .drop_trait = dt, .alloc_only = true,
@@ -9908,6 +9922,22 @@ test wave33a_drop_owning_buffers_void_map_and_optional_ptr_disjointness_with_neg
     let _p10 = b.push_local(param_meta(ty(ptr_u8))).unwrap();
     let _p11 = b.push_local(param_meta(ty(TermId.ty_str))).unwrap();
     let _p12 = b.push_local(param_meta(ty(raw_view_ty))).unwrap();
+    let source_decl = fc.decls.add();
+    let destination_decl = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(source_decl, [vec_draw].as_slice()));
+    std.panic.assert(fc.decls.set_fields(destination_decl, [vec_draw].as_slice()));
+    let source = pool.alloc_term(.nominal_nullary, source_decl.raw_u32());
+    let destination = pool.alloc_term(.nominal_nullary, destination_decl.raw_u32());
+    let src_ptr = ptr_of(fc, source);
+    let dst_ptr = ptr_of(fc, destination);
+    let wrapper_decl = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(wrapper_decl, [dst_ptr.core].as_slice()));
+    let wrapper = pool.alloc_term(.nominal_nullary, wrapper_decl.raw_u32());
+    let wrapper_ptr = ptr_of(fc, wrapper);
+    let _p13 = b.push_local(param_meta(ty(pool.alloc_term(.optional, src_ptr.core.raw_u32())))).unwrap();
+    let _p14 = b.push_local(param_meta(dst_ptr)).unwrap();
+    let _p15 = b.push_local(param_meta(src_ptr)).unwrap();
+    let _p16 = b.push_local(param_meta(ty(pool.alloc_term(.optional, wrapper_ptr.core.raw_u32())))).unwrap();
     let l_buf = b.push_local(local_meta(ty(vec_u8), .mutable = true)).unwrap();
     let l_buf32 = b.push_local(local_meta(ty(vec_u32), .mutable = true)).unwrap();
     let root = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
@@ -10017,6 +10047,36 @@ test wave33a_drop_owning_buffers_void_map_and_optional_ptr_disjointness_with_neg
         .assert(
             alias_domain.kill_may_invalidate_view(fc, body.ref, p7_gen, lnk_p12, .drop_trait = drop_trait),
         );
+
+    -- The payload tag and ordinal of a ?*Source formal do not introduce
+    -- a second allocation. Distinct closed roots can use the same proof
+    -- as *Source. Another *Source or a loaded field still may alias.
+    let payload = Place { root: .param, ordinal: 13u32 }.payload(1u32, 0u32, site).unwrap();
+    let dst = Place { root: .param, ordinal: 14u32 }
+    let src = Place { root: .param, ordinal: 15u32 }
+    let child = Place { root: .param, ordinal: 16u32 }
+        .payload(1u32, 0u32, site)
+        .unwrap()
+        .project(0u32, site)
+        .unwrap()
+        .pointee(site)
+        .unwrap();
+    let storage = |p: Place| p.project(0u32, site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
+    let to_dst = graphs.Link { slot: .register(root), place: storage(dst) }
+    let to_src = graphs.Link { slot: .register(root), place: storage(src) }
+    let to_payload = graphs.Link { slot: .register(root), place: storage(payload) }
+    std.panic.assert(not alias_domain.kill_may_invalidate_view(
+        fc, body.ref, storage(payload), to_dst, .drop_trait = drop_trait,
+    ));
+    std.panic.assert(not alias_domain.kill_may_invalidate_view(
+        fc, body.ref, storage(dst), to_payload, .drop_trait = drop_trait,
+    ));
+    std.panic.assert(alias_domain.kill_may_invalidate_view(
+        fc, body.ref, storage(payload), to_src, .drop_trait = drop_trait,
+    ));
+    std.panic.assert(alias_domain.kill_may_invalidate_view(
+        fc, body.ref, storage(child), to_dst, .drop_trait = drop_trait,
+    ));
 }
 
 test wave33a_optional_take_cell_kill_renewal_and_negative_without_write {
@@ -12131,14 +12191,14 @@ test wave36a_quote_impl_proof_disjoint_roots_direct_slot_and_immutable_array {
 
     std.panic.assert(fc.decls.set_fields(arr_decl, Slice<TermId>.empty(), .kind = .array));
     std.panic.assert(fc.decls.set_fields(tup_decl, Slice<TermId>.empty(), .kind = .product));
+    -- An optional raw handle exercises the path through a column store.
+    let addr_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(addr_decl, [TermId.ty_usize].as_slice()));
+    let addr_ty = pool.application(RawTermTag.nominal, addr_decl, [TermId.ty_u8].as_slice());
+    let optional_addr = pool.alloc_term(RawTermTag.optional, addr_ty.raw_u32());
+    let fields = [TermId.ty_usize, TermId.ty_usize, optional_addr];
     for d in [vec_q_decl, evil_q_decl, dual_q_decl] {
-        std
-            .panic
-            .assert(
-                fc
-                    .decls
-                    .set_fields(d, [TermId.ty_usize, TermId.ty_usize].as_slice(), .has_quote_params = true),
-            );
+        std.panic.assert(fc.decls.set_fields(d, fields.as_slice(), .has_quote_params = true));
     }
 
     -- Register `impl VecQ<T, A, alloc> where A :- Allocator` with verified `effect_views`
@@ -12297,6 +12357,15 @@ test wave36a_quote_impl_proof_disjoint_roots_direct_slot_and_immutable_array {
         var bi = BodyIrBuilder.new(owner);
         let _p0 = bi.push_local(param_meta(pv32)).unwrap();
         let _p1 = bi.push_local(param_meta(pv64)).unwrap();
+        let other_alloc = pool.alloc_term(RawTermTag.rigid_type, 304u32);
+        let other = pool.application(
+            RawTermTag.nominal, d_cur, [TermId.ty_u64, other_alloc, q_hole].as_slice(),
+        );
+        let other_env =
+            pool.intern_env([RuntimeAtom { kind: .bound_var, payload_a: 2u32, payload_b: 2u32 }].as_slice());
+        let other_ptr = TypeRef.with_env(pool.alloc_term(RawTermTag.pointer, other.raw_u32()), other_env);
+        let graph = bi.push_local(param_meta(other_ptr)).unwrap();
+        let row = bi.push_local(param_meta(ptr_of(fc, TermId.ty_u32))).unwrap();
         let ue = bi.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_u64));
         let b_empty = bi.finish(ue).unwrap();
         let kp = Place { root: .param, ordinal: 0u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
@@ -12309,6 +12378,29 @@ test wave36a_quote_impl_proof_disjoint_roots_direct_slot_and_immutable_array {
         } else {
             std.panic.assert(aliases);
         }
+
+        -- The column allocation contains u32, not the allocator. Require
+        -- its verified quote witness when the second input uses a
+        -- different allocator and keep rejecting pointers to the row.
+        let columns = Place { root: .param, ordinal: 0u32 }
+            .project(2u32, site).unwrap().pointee(site).unwrap()
+            .project(1u32, site).unwrap().project(0u32, site).unwrap();
+        let remote = graphs.Link {
+            slot: .local(graph),
+            place: Place { root: .param, ordinal: 2u32 },
+            structural: true,
+        }
+        let inline_row = graphs.Link {
+            slot: .local(row),
+            place: Place { root: .param, ordinal: 3u32 },
+            structural: true,
+        }
+        let overlaps =
+            alias_domain.kill_may_invalidate_view(fc, b_empty.ref, columns, remote, .drop_trait = drop_trait);
+        std.panic.assert_eq(overlaps, case_id != 0u32);
+        std.panic.assert(
+            alias_domain.kill_may_invalidate_view(fc, b_empty.ref, columns, inline_row, .drop_trait = drop_trait),
+        );
     }
 
     -- (b) Ownership-disjoint roots (`*StringPool` vs `*PackageSources`) are disjoint,
@@ -13089,6 +13181,22 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
             .alloc_only = true,
         );
         std.panic.assert_eq(overlaps, element == evil_tree_a);
+    }
+    -- Full retirement of a nested directory must inspect its owned
+    -- elements after substitution. A matching implementor and an
+    -- unresolved parameter must both remain possible aliases.
+    for argument in [TermId.ty_u32, norm_impl_ty, n_rigid] {
+        let outer_args = [argument];
+        let overlaps = alias_domain.typed_buffer_may_invalidate_open_env(
+            fc,
+            body_q.ref,
+            ptc.ref,
+            [vec_s_subj].as_slice(),
+            n_rigid,
+            .drop_trait = drop_trait,
+            .elem_env = outer_args.as_slice(),
+        );
+        std.panic.assert_eq(overlaps, argument != TermId.ty_u32);
     }
     let owner_e = fc.decls.add(.exported = true);
     var be = BodyIrBuilder.new(owner_e);

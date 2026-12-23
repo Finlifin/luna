@@ -532,6 +532,41 @@ fn closed_type_may_satisfy_trait(
     )
 }
 
+-- A projected directory can contain e.g. Row<T> under Table<u32>.
+-- Resolve only direct arguments of the immediately enclosing binder.
+-- Nested open terms, unknown runtime identities, and a different binder
+-- do not establish a fixed layout or a closed set of trait candidates.
+fn closed_element_in_env(
+    pool: *SemanticPool,
+    element: TermId,
+    args: Slice<TermId>,
+    ty_env: RuntimeEnvId,
+) -> bool {
+    return false while args.is_empty() or pool.tag_of(element) != RawTermTag.nominal;
+    let n = pool.extra_slice(element).len_usize();
+    return false while n < 2usize or pool.extra_word(element, 1usize) != (n - 2usize).as(u32);
+    var bound = false;
+    for i in 2usize..n {
+        let word? = pool.extra_word(element, i) else { return false; }
+        let raw? = TermId.from_raw(word) else { return false; }
+        var actual = raw;
+        if pool.tag_of(raw) matches .bound or .bound_large {
+            let (level, index, _) = pool.bound_parts(raw);
+            return false while level != 0u32;
+            let value? = args.get(index.as(usize)) else { return false; }
+            return false while pool.sort(raw) != pool.sort(value);
+            actual = value;
+            bound = true;
+        }
+        if pool.sort(actual) == .runtime_val {
+            return false while not is_global_singleton_quote_arg(pool, ty_env, actual);
+        } else {
+            return false while not luna_pool.all_closed(pool, [actual].as_slice());
+        }
+    }
+    bound
+}
+
 -- Orphan-rule closed-world disjointness for a structural `quote` env handle
 -- whose pointee is a trait-bounded open type parameter (`requires A :- Tr`):
 -- if `Tr` has no blanket impl and every buffer element type is closed and
@@ -546,6 +581,7 @@ fn typed_buffer_may_invalidate_open_env(
     .ty_env: RuntimeEnvId = RuntimeEnvId.empty,
     .drop_trait: ?DeclId = null,
     .alloc_only: bool = false,
+    .elem_env: Slice<TermId> = Slice<TermId>.empty(),
 ) -> bool {
     var traits = Vec<DeclId>.new();
     collect_open_trait_bounds(fc, body, ptc, q_inner, traits.ref);
@@ -563,14 +599,15 @@ fn typed_buffer_may_invalidate_open_env(
             } else {
                 luna_pool.all_closed(fc.pool, [e_p].as_slice())
             }
+            let env = if fixed { Slice<TermId>.empty() } else { elem_env }
             if
-                not fixed
+                (not fixed and not closed_element_in_env(fc.pool, e_p, env, ty_env))
                     or closed_type_may_satisfy_trait(
                         fc,
                         body,
                         tr,
                         e_p,
-                        Slice<TermId>.empty(),
+                        env,
                         0u32,
                         .ty_env = ty_env,
                         .drop_trait = drop_trait,
@@ -1852,6 +1889,7 @@ fn resolve_place_storage(
     place: Place,
     out: *PlaceStorage,
     .allow_stack: bool = false,
+    .formal_pointer_root: bool = false,
     .drop_trait: ?DeclId = null,
     .transported_element: bool = false,
     .scope: ?graphs.ClosureScope = null,
@@ -2108,7 +2146,11 @@ fn resolve_place_storage(
                 if rep_p {
                     cur_env.clear();
                 }
-                traversed_non_owning = true;
+                -- A present ?*T parameter is the incoming pointer to T.
+                -- Only crossing a field or a second pointer changes owners.
+                if not formal_pointer_root or step != 0u32 {
+                    traversed_non_owning = true;
+                }
                 cur = p_in;
                 owner_ty = cur;
                 owner_env.clear();
@@ -2471,8 +2513,6 @@ fn regions_may_alias(
     .p_root: TermId = TermId.ty_void,
     .q_root: TermId = TermId.ty_void,
 ) -> bool {
-    let p_elems = sp.elems.as_slice();
-    let p_elem_env = sp.elem_env.as_slice();
     let sp_ty_env = sp.ty_env.*;
     let sq_ty_env = sq.ty_env.*;
     let p_owning = if drop_trait is dt? do {
@@ -2487,6 +2527,8 @@ fn regions_may_alias(
     sq.region.* match {
         .opaque_buffer => true,
         .typed_buffer { owner: q_owner } => {
+            let p_elems = sp.elems.as_slice();
+            let p_elem_env = sp.elem_env.as_slice();
             let empty = Slice<TermId>.empty();
             let both_owning =
                 p_owning
@@ -2588,7 +2630,7 @@ fn regions_may_alias(
             -- repacked and carried dependencies on the general path.
             if
                 same_param
-                    and not p_elems.is_empty()
+                    and not sp.elems.is_empty()
                     and sq.traversed_non_owning.*
                     and sq_ty == sq_owner_ty
                     and is_type_var(fc.pool, sq_ty)
@@ -2610,12 +2652,38 @@ fn regions_may_alias(
                             fc,
                             body,
                             ptc,
-                            p_elems,
+                            sp.elems.as_slice(),
                             sq_ty,
                             .ty_env = sp_ty_env,
                             .drop_trait = drop_trait,
                             .alloc_only = alloc_only,
                         );
+                    }
+                }
+            }
+            -- A direct owner field on a by-value descriptor still has the
+            -- descriptor as its layout owner. A returned descriptor copy
+            -- depends on the designated pointee, not the caller's stack slot.
+            -- Keep checking the pointee and all nested borrowed storage.
+            var copy_owner: ?TermId = null;
+            if
+                alloc_only
+                    and p_owning
+                    and not same_param
+                    and not q_is_ptr
+                    and link.place.root == .param
+                    and link.place.depth == 1u32
+                    and link.place.indirect == 0u32
+                    and link.place.projection.is_none()
+                    and not link.place.carried
+                    and not link.transported_element
+                    and not link.structural
+                    and slot_type(body, link.slot) == sq_owner_ty
+                    and fc.pool.tag_of(sq_ty) == RawTermTag.pointer
+            {
+                if TermId.from_raw(fc.pool.data_of(sq_ty)) is target? do {
+                    if only_owner_pointer(fc, sq_owner_ty, target) {
+                        copy_owner = target;
                     }
                 }
             }
@@ -2627,13 +2695,15 @@ fn regions_may_alias(
                 leaf_ptrs.ref,
                 0u32,
             );
-            for i in 0usize..p_elems.len() {
-                let e_p = p_elems[i].*;
+            -- Proving a trait bound can rebuild the solver's term buffers.
+            -- Copy the element and borrow each environment only for its use.
+            for i in 0usize..sp.elems.len() {
+                let e_p = sp.elems.get(i).unwrap();
                 return true while buffer_elem_may_invalidate_target(
                     fc,
                     e_p,
-                    p_elem_env,
-                    sq_owner_ty,
+                    sp.elem_env.as_slice(),
+                    copy_owner.unwrap_or(sq_owner_ty),
                     sq.owner_env.as_slice(),
                     .target_is_raw_ptr = q_is_ptr,
                 )
@@ -2641,7 +2711,7 @@ fn regions_may_alias(
                         fc,
                         e_p,
                         leaf_ptrs.as_slice(),
-                        .outer_env = p_elem_env,
+                        .outer_env = sp.elem_env.as_slice(),
                         .body = body,
                         .ptc = ptc,
                         .ty_env = sp_ty_env,
@@ -2660,14 +2730,14 @@ fn regions_may_alias(
                             .directional = true,
                             .drop_trait = drop_trait,
                             .non_owning_only = true,
-                            .target_env = p_elem_env,
+                            .target_env = sp.elem_env.as_slice(),
                         ))
                     or (not link.structural
                         and buffer_elem_may_invalidate_view_slot(
                             fc,
                             body,
                             e_p,
-                            p_elem_env,
+                            sp.elem_env.as_slice(),
                             sq_ty,
                             sq.env.as_slice(),
                             sq_ty_env,
@@ -2680,7 +2750,7 @@ fn regions_may_alias(
                             {
                                 sq_owner_ty
                             } else {
-                                null
+                                copy_owner
                             },
                             .p_ty_env = sp_ty_env,
                             .drop_trait = drop_trait,
@@ -3230,7 +3300,15 @@ fn kill_may_invalidate_view(
     }
 
     var sp = PlaceStorage {}
-    let has_sp = resolve_place_storage(fc, body, p, sp.ref, .drop_trait = drop_trait, .scope = scope);
+    let has_sp = resolve_place_storage(
+        fc,
+        body,
+        p,
+        sp.ref,
+        .formal_pointer_root = not same_param and p.root == .param and p_is_opt_ptr and not p_is_ptr,
+        .drop_trait = drop_trait,
+        .scope = scope,
+    );
     if has_sp {
         sp.region match {
             .opaque_buffer => return true,
@@ -3255,6 +3333,7 @@ fn kill_may_invalidate_view(
                                 .ty_env = sp.ty_env,
                                 .drop_trait = drop_trait,
                                 .alloc_only = alloc_only,
+                                .elem_env = sp.elem_env.as_slice(),
                             );
                         }
                     }
@@ -3266,6 +3345,7 @@ fn kill_may_invalidate_view(
                         body,
                         q,
                         sq.ref,
+                        .formal_pointer_root = not same_param and q.root == .param and q_is_opt_ptr and not q_is_ptr,
                         .drop_trait = drop_trait,
                         .transported_element = link.transported_element,
                         .scope = scope,
