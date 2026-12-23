@@ -2776,6 +2776,69 @@ test edit_ranges_preserve_input_order_across_empty_blocks_and_gaps {
     std.panic.assert_eq(ids.get(begin + 1usize).unwrap(), 3usize);
 }
 
+test post_ra_spill_forwarding_respects_other_readers_and_clobbers {
+    let target = RegTargetConfig.x86_64_sysv();
+    let rax = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
+    let rcx = PhysLoc.from_reg(PReg.gp(1u8).unwrap());
+    -- Sole use, later reload, clobber, edge reader, explicit address,
+    -- transfer to another GPR, and a non-allocator local slot.
+    for mode in 0usize..7usize {
+        var f = MachFunc.new(luna_base.SymId.empty);
+        let b = f.add_block().unwrap();
+        let slot = f.add_spill_slot(SpillSlotDesc {
+            size_bytes: 8u32, align_bytes: 8u32,
+            kind: if mode == 6usize { .local_var } else { .spill },
+        }).unwrap();
+        let stack = PhysLoc.from_stack(slot.raw_u32()).unwrap();
+        let i = f.push_inst(1u16, Slice<MachOperand>.empty()).unwrap();
+        let j = f.push_inst(2u16, Slice<MachOperand>.empty()).unwrap();
+        let k = if mode == 4usize {
+            f.push_inst(3u16, [MachOperand.slot_ref(slot, .gpr64)].as_slice()).unwrap()
+        } else {
+            f.push_inst(3u16, Slice<MachOperand>.empty()).unwrap()
+        }
+        f.set_block_contents(
+            b, [i, j, k].as_slice(), Slice<VReg>.empty(), Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(), Slice<VReg>.empty(),
+        ).unwrap();
+        if mode == 1usize {
+            f.try_record_edit(EditMove {
+                block: b, pos_in_block: 2u32, before_inst: true, src: stack, dst: rcx, reg_class: .gpr64,
+            }).unwrap();
+        }
+        if mode == 2usize {
+            f.try_record_edit(EditMove {
+                block: b, pos_in_block: 1u32, before_inst: true, src: rcx, dst: rax, reg_class: .gpr64,
+            }).unwrap();
+        }
+        if mode == 3usize {
+            f.try_record_edge_copy(EdgeCopy {
+                from_block: b, to_block: b, src: stack, dst: rcx, reg_class: .gpr64,
+            }).unwrap();
+        }
+        f.try_record_edit(EditMove {
+            block: b, pos_in_block: 1u32, before_inst: true,
+            src: stack, dst: if mode == 5usize { rcx } else { rax }, reg_class: .gpr64,
+        }).unwrap();
+        f.try_record_edit(EditMove {
+            block: b, pos_in_block: 0u32, before_inst: false, src: rax, dst: stack, reg_class: .gpr64,
+        }).unwrap();
+        let _ = elide_redundant_post_ra_moves(f.ref, .target = target);
+        var saved = false;
+        var reloaded = false;
+        var copied = false;
+        for n in 0usize..f.edits.len() {
+            let ed = f.edits.get(n).unwrap();
+            if ed.dst == stack { saved = true; }
+            if ed.src == stack and ed.pos_in_block == 1u32 { reloaded = true; }
+            if ed.src == rax and ed.dst == rcx { copied = true; }
+        }
+        std.panic.assert_eq(saved, mode != 0usize and mode != 5usize);
+        std.panic.assert_eq(reloaded, mode == 2usize or mode == 6usize);
+        std.panic.assert_eq(copied, mode == 5usize);
+    }
+}
+
 test wave4_post_ra_elides_self_moves_dead_overwrites_and_remaps_edits {
     var strings = StringPool.new();
     let sym = strings.intern("demo.wave4_post_ra_cleanup").unwrap();
