@@ -234,7 +234,7 @@ where
                 and verification.read(name, .heap)
                 and verification.write(.heap)
                 and kill(self.names.buffer())
-                and kill(self.values.buffer())
+                and kill(self.values.storage_view())
                 and kill(.heap)
                 and system(),
     {
@@ -248,7 +248,7 @@ where
                 and verification.read(name, .heap)
                 and verification.write(.heap)
                 and kill(self.names.buffer())
-                and kill(self.values.buffer())
+                and kill(self.values.storage_view())
                 and kill(.heap)
                 and system(),
     {
@@ -262,7 +262,7 @@ where
                 and verification.read(name, .heap)
                 and verification.write(.heap)
                 and kill(self.names.buffer())
-                and kill(self.values.buffer())
+                and kill(self.values.storage_view())
                 and kill(.heap)
                 and system(),
     {
@@ -276,7 +276,7 @@ where
                 and verification.read(name, .heap)
                 and verification.write(.heap)
                 and kill(self.names.buffer())
-                and kill(self.values.buffer())
+                and kill(self.values.storage_view())
                 and kill(.heap)
                 and system(),
     {
@@ -328,7 +328,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.nodes.buffer())
+                and kill(self.nodes.at_view(id))
                 and kill(.heap)
                 and system(),
     {
@@ -371,7 +371,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.nodes.buffer())
+                and kill(self.nodes.sub_view(0usize, self.nodes.length()))
                 and kill(.heap)
                 and system(),
     {

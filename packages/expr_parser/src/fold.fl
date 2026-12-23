@@ -65,7 +65,7 @@ where
         modify(tree, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(tree.nodes.buffer())
+            and kill(tree.nodes.sub_view(0usize, tree.nodes.length()))
             and kill(.heap)
             and system(),
 {
