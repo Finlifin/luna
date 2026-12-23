@@ -1023,6 +1023,23 @@ test native_opt_bound {
     assert_native_tpde_and_max_opt_exit("opt-bound", source, 42i32);
 }
 
+test native_opt_arms {
+    let source =
+        "effect pick(v: i32) -> i32;\n"
+        "fn query(v: i32) -> #pick i32 {\n"
+        "    pick(v)# + pick(v + 1i32)#\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = query(2i32)# {\n"
+        "        pick(2i32) => 6i32,\n"
+        "        pick(v) => v * 2i32,\n"
+        "    };\n"
+        "    let b = query(7i32)# { pick(v) => v * 2i32, };\n"
+        "    a + b\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-arms", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

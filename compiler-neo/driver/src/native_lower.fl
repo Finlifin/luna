@@ -368,6 +368,7 @@ struct StructuredLowerOutput {
 }
 
 struct SyntheticFlowUnit {
+    bound_arm: ?SymId = null,
     sym: SymId,
     graph: FlowGraph,
     import_syms: Vec<SymId>,

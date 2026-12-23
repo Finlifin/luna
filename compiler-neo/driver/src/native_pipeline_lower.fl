@@ -746,7 +746,7 @@ where
             layout_world.ref, rodata.ref, false, .effect_synth = effect_synth.ref, .bound_call = bound,
         )!;
         effect_synth.synth_units.push(SyntheticFlowUnit {
-            sym: bound.symbol, graph: lowered.graph, import_syms: lowered.import_syms,
+            bound_arm: bound.arm, sym: bound.symbol, graph: lowered.graph, import_syms: lowered.import_syms,
             call_facts: lowered.call_facts, is_rt_helper: false,
         });
     }
@@ -771,13 +771,14 @@ where
             flow_features,
         )!;
         var positions = index;
-        -- Handler thunks are terminal consumers. Visit their calls once while
+        -- Visit calls in handler thunks and bound versions once while
         -- every ordinary callee graph and its final summary are still available.
         -- Runtime helpers are synthesized later and never enter this pass.
         var pending = Vec<SyntheticFlowUnit>.with_capacity(effect_synth.synth_units.len());
         while effect_synth.synth_units.pop() is item? do {
             pending.push(item);
         }
+        var arm_positions = std.collections.HashMap<SymId, usize>.new();
         while pending.pop() is item? do {
             var helper = item;
             var dependencies = Vec<Digest128>.new();
@@ -801,6 +802,19 @@ where
             )!;
             helper.import_syms.append(extra.ref);
             helper.call_facts.local_frame_est_bytes = result.frame_est;
+            -- Bound versions follow all original arms in emission order.
+            if helper.bound_arm is symbol? do {
+                let ai = arm_positions.get(symbol).ok_or(DriverErr.CompilationFailed)!;
+                let last = effect_synth.synth_units.len() - 1usize;
+                let _ = effect_synth.synth_units.swap(ai, last);
+                var arm = effect_synth.synth_units.pop().unwrap();
+                pre_inline_clean_flow(arm.graph.ref, .max_opt, .fc = fc)!;
+                native_inline.inline_bound_arm(fc.pool, helper.ref, arm.ref, flow_features)!;
+                effect_synth.synth_units.push(arm);
+                let _ = effect_synth.synth_units.swap(ai, last);
+            } else {
+                let _ = arm_positions.insert(helper.sym, effect_synth.synth_units.len());
+            }
             effect_synth.synth_units.push(helper);
         }
     }

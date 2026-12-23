@@ -140,6 +140,22 @@ fn pattern_binds_local(u: *IirUnit, pat: PatId, depth: u32) -> bool {
     false
 }
 
+-- A binding may itself wrap a refutable pattern. Only follow
+-- well-founded binding chains that end in an unconditional match.
+fn unconditional_argument(u: *IirUnit, pat: PatId) -> bool {
+    var current = pat;
+    while true {
+        let op? = u.pattern_op(current) else { return false; }
+        return true while op == RawPatOp.wild or op == RawPatOp.unit;
+        return false while op != RawPatOp.binding and op != RawPatOp.observe;
+        let raw? = u.pattern_data(current) else { return false; }
+        let child? = PatId.new(raw'bitvec[32..64].as(u32)) else { return false; }
+        return false while child.index() >= current.index();
+        current = child;
+    }
+    false
+}
+
 -- Valid only while lowering the lexical computation in the same graph.
 -- Arm thunks and suspended computations have their own evidence chains.
 struct LocalBinding {
@@ -1321,6 +1337,7 @@ impl:calls FlowLowerer {
         }
 
         let n_arms = slot.arms.len_usize() / 3usize;
+        var exhaustive = false;
         let arm_ok_slot = child.ref.alloc_root_stack_slot(8u32, span);
 
         for j in 0usize..n_arms {
@@ -1336,10 +1353,12 @@ impl:calls FlowLowerer {
             let p_start = pat_raw'bitvec[32..64].as(usize);
             var ordinary = 0u32;
             var binds_cont = false;
+            var straight = not is_cap and n_arms == 1usize and row.guard.is_none();
 
             for pi in 0usize..p_count {
                 let fraw = self.unit.*.pattern_word(p_start + pi).ok_or(DriverErr.CompilationFailed)!;
                 let arg_pat = PatId.new(fraw).ok_or(DriverErr.CompilationFailed)!;
+                straight = straight and unconditional_argument(u, arg_pat);
                 let term_raw =
                     self
                         .fc
@@ -1396,10 +1415,7 @@ impl:calls FlowLowerer {
                 let _ = child.ref.emit_gamma_branch(crid, still_ok, g_rid, g_skip, true, span, g_inst)!;
             }
 
-            let matched =
-                child.ref.emit_mem_load(crid, arm_ok_slot, 0i32, child.ty_u64, false, span, origin);
-            let hit_rid = child.ref.alloc_child_region(crid, .gamma);
-            let miss_rid = child.ref.alloc_child_region(crid, .gamma);
+            let hit_rid = if straight { crid } else { child.ref.alloc_child_region(crid, .gamma) }
 
             -- Only the selected arm takes ownership of operation arguments.
             var path = Vec<u32>.new();
@@ -1433,10 +1449,17 @@ impl:calls FlowLowerer {
                 child.ref.emit_store_to_out_ptr(hit_rid, out_arg, body_val, arm_ret_ty, span, row.body)!;
                 child.ref.emit_early_exit(hit_rid, .ret_val, null, child.ty_unit, span, row.body);
             }
-            let _ = child.ref.emit_gamma_branch(crid, matched, hit_rid, miss_rid, true, span, origin)!;
+            if straight {
+                exhaustive = true;
+            } else {
+                let matched =
+                    child.ref.emit_mem_load(crid, arm_ok_slot, 0i32, child.ty_u64, false, span, origin);
+                let miss_rid = child.ref.alloc_child_region(crid, .gamma);
+                let _ = child.ref.emit_gamma_branch(crid, matched, hit_rid, miss_rid, true, span, origin)!;
+            }
         }
 
-        child.ref.emit_runtime_trap(crid, span, origin);
+        if not exhaustive { child.ref.emit_runtime_trap(crid, span, origin); }
         child.ref.flush_all_regions()!;
         verify_flow_graph(child.graph.ref)! {
             _ => return error DriverErr.CompilationFailed,

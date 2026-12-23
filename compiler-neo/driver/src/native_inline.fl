@@ -1423,6 +1423,50 @@ fn splice_body_inside_tx(
     true
 }
 
+-- Only clone the arm that was proven at this specialized entry.
+-- Keep the same import, exit, profitability and frame checks as for
+-- ordinary calls. The caller may have more than one request site.
+fn inline_bound_arm(
+    pool: *SemanticPool,
+    caller: *native_lower.SyntheticFlowUnit,
+    arm: *native_lower.SyntheticFlowUnit,
+    features: FlowIsaMask,
+) -> !DriverErr void
+where
+    requires separated(caller, arm),
+    requires separated(pool, caller),
+    requires separated(pool, arm),
+{
+    let delta = arm.call_facts.local_frame_est_bytes.*;
+    let summary = build_inline_summary(
+        arm.graph, .normal, features, delta, false, MAX_INLINE_SLICE_NODES,
+    );
+    var pending = Vec<SymId>.new();
+    for i in 0usize..caller.graph.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot? = caller.graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or hot.op != .apply_direct;
+        let pkt? = caller.graph.decode_packet(nid) else { continue; }
+        let idx? = caller.graph.packet_aux(pkt, 0usize) else { continue; }
+        continue while caller.import_syms.get(idx.as(usize)) != arm.sym.*;
+        let in_loop = region_is_inside_loop(caller.graph, hot.region);
+        let frame = caller.call_facts.local_frame_est_bytes.*;
+        let cfg = InlineGateConfig {
+            caller_features: features,
+            caller_budget: FrameBudget { current_est_bytes: frame, certified_max_bytes: null },
+            caller_is_cold: false, current_depth: 1u32, cost_budget: DEFAULT_INLINE_COST_BUDGET,
+        }
+        let spliced = try_splice_callee_graph(
+            pool, caller.graph, nid, arm.graph, summary.ref, cfg, in_loop,
+            arm.import_syms.as_slice(), caller.import_syms.as_slice(), pending.ref,
+        )!;
+        if spliced {
+            caller.call_facts.local_frame_est_bytes.* = frame.saturating_add(delta);
+        }
+    }
+    caller.import_syms.append(pending.ref);
+}
+
 struct InlineRoundResult {
     inlined: u32,
     frame_est: u32,
