@@ -408,6 +408,47 @@ test repeated_observation_retains_noncopy_captures_for_reverse_cleanup {
     }
 }
 
+test direct_handler_cannot_reissue_an_affine_parameter {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let token = typed(unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay.new();
+    let nothing = typed(TermId.ty_void);
+    for abi in 0u32..2u32 {
+        var b = BodyIrBuilder.new(id(1u32));
+        let slot = b.push_local(param(token)).unwrap();
+        let comp = b.push_expr(RawOp.unit, 0u64, nothing);
+        let wild = b.push_pattern(luna_body_ir.RawPatOp.wild, 0u64);
+        let read = b.local_read(slot).unwrap();
+        let arm = b.block([read].as_slice(), null, nothing).unwrap();
+        let packet =
+            [
+                BodyOperand.word(1u32),
+                .word(0u32),
+                .decl(id(2u32)),
+                .word(0u32),
+                .word(abi),
+                .absent,
+                .ty(nothing),
+                .word(1u32),
+                .pat(wild),
+                .absent,
+                .expr(arm),
+            ];
+        let root = b.packet_expr(RawOp.effect_handle, .expr(comp), packet.as_slice(), nothing).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        -- A direct-passing initializer runs once. An ordinary direct
+        -- operation can be requested again after returning to its caller.
+        let ok = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
+            error VerifyErr.UseAfterMove(at) => abi == 0u32 and at.id == read,
+            error _ => false,
+            _ => abi == 1u32,
+        }
+        std.panic.assert(ok);
+    }
+}
+
 test loop_backedge_cannot_reissue_an_affine_parameter {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let token = typed(unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());

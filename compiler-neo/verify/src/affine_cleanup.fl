@@ -97,7 +97,7 @@ impl Slot {
     fn incoming(self, id: ExprId, outgoing: State, edge: cfg.EdgeKind) -> State {
         edge match {
             .arm(index) or .guard_miss(index) if self.life.arm == index => .live,
-            .handler(offset) if self.life.handler == offset => .live,
+            .handler(offset) or .handler_back(offset) if self.life.handler == offset => .live,
             _ => if self.life.guard == id and edge != .yes { State.absent } else { outgoing },
         }
     }
@@ -453,7 +453,7 @@ impl Machine {
                 if newly_moved {
                     self.moved_at[k].* = eff_moved;
                     self.backedge[k].* =
-                        edge.kind == .back or (not moving and not edge_moving and self.backedge[i].*);
+                        edge.kind.is_back() or (not moving and not edge_moving and self.backedge[i].*);
                 }
 
                 let merged = join_state(previous, incoming);

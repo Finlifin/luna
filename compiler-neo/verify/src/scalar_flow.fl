@@ -511,7 +511,7 @@ pub fn verify_scalar_flow(
         for j in 0usize..edges.len() {
             let edge = edges[j].*;
 
-            if edge.kind == EdgeKind.back {
+            if edge.kind.is_back() {
                 loop_header[edge.to.index()].* = true;
             } else {
                 degree[edge.to.index()].* += 1usize;
@@ -543,7 +543,7 @@ pub fn verify_scalar_flow(
         let edges = graph.outgoing(id);
         for j in 0usize..edges.len() {
             let edge = edges[j].*;
-            continue while edge.kind == EdgeKind.back;
+            continue while edge.kind.is_back();
 
             let k = edge.to.index();
             if live {

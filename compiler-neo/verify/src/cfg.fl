@@ -30,10 +30,15 @@ pub enum EdgeKind {
     arm(u32),
     guard_miss(u32),
     handler(u32),
+    handler_back(u32),
     back,
 }
 
 derive Clone, Copy, Eq, Debug for EdgeKind;
+
+impl EdgeKind {
+    pub fn is_back(self) -> bool = self matches .back or .handler_back(_);
+}
 
 pub struct Edge {
     pub to: ExprId,
@@ -387,9 +392,12 @@ impl Builder {
     -- when the enclosing expression also has a normal continuation.
     fn handlers(*self, body: *BodyIr, source: ExprId, packet: ExtraSlice) -> !VerifyErr void {
         let words = body.extra_slice();
+        var requests = Vec<Edge>.new();
+        var returns = Vec<ExprId>.new();
         var p = packet.start_usize();
         while p < packet.end_usize() {
             return error VerifyErr.CfgMalformed while packet.end_usize() - p < 7usize;
+            let abi = words[p + 2usize].*;
             let count = words[p + 6usize].*.as(usize);
             p += 7usize;
             return error VerifyErr.CfgMalformed while count > (packet.end_usize() - p) / 3usize;
@@ -405,7 +413,25 @@ impl Builder {
                 }
                 self.link(source, first, .handler(p.as(u32)));
                 self.link(arm, self.current.*, .normal);
+                if abi != 1u32 {
+                    requests.push(Edge { to: first, kind: .handler_back(p.as(u32)) });
+                }
+                if abi == 0u32 {
+                    returns.push(arm);
+                }
                 p += 3usize;
+            }
+        }
+
+        -- A direct arm returns to the suspended computation. Its next
+        -- request can select any installed operation, including the same
+        -- arm. Carry the outer state forward, but bind fresh arguments on
+        -- each edge. Never replay the call or a direct-passing initializer.
+        for i in 0usize..returns.len() {
+            let arm = returns.get(i).unwrap();
+            for j in 0usize..requests.len() {
+                let next = requests.get(j).unwrap();
+                self.link(arm, next.to, next.kind);
             }
         }
     }
