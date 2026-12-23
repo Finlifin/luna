@@ -3325,7 +3325,7 @@ fn hash_inst_view_structural(fcu: &Fcu, view: &IirInstView, h: &mut Sha256) {
             inputs,
         } => {
             h.update_u32(family.0);
-            let sym_variant = *family == DeclId(0x4249_4C54) || *family == DeclId(0x494E_5452);
+            let sym_variant = matches!(family.0, 0x4249_4C54 | 0x494E_5452 | 0xFFFF_FFFE);
             if sym_variant {
                 h.update_str(pool.sym_str(fcu::SymId(*variant)));
             } else {

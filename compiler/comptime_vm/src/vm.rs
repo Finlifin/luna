@@ -2073,7 +2073,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 inputs,
                 ..
             } => {
-                if family == DeclId(0x4249_4C54) {
+                if matches!(family.0, 0x4249_4C54 | 0xFFFF_FFFE) {
                     let bname = self.pool().sym_str(SymId(variant)).to_string();
                     let mut arg_vals: SmallVec<[ComptimeVal; 4]> =
                         SmallVec::with_capacity(inputs.len());
@@ -2102,11 +2102,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     let res = self.eval_target_intrinsic_val(&iname, &arg_vals, arg0_ty, ty)?;
                     return Ok(EvalFlow::Value(res));
                 }
-                let op_id = if family == DeclId(0xFFFF_FFFE) {
-                    0x2000_0000 | (variant & 0x0FFF_FFFF)
-                } else {
-                    binding.map_or(variant, |b| b.operation_id)
-                };
+                let op_id = binding.map_or(variant, |b| b.operation_id);
                 self.eval_intrinsic_op(body, op_id, inputs, ty)
             }
             ExprView::DynCast { .. } | ExprView::DynCall { .. } => Err(VmError::PhaseMismatch {
@@ -4576,22 +4572,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .map(|e| body.ty(e).core)
                     .unwrap_or(TermId::ANY_TYPE);
                 Ok(EvalFlow::Value(VmVal::term(arg_ty)))
-            }
-            op if op >= 0x2000_0000 => {
-                let bsym = SymId(op & 0x0FFF_FFFF);
-                let bname = self.pool().sym_str(bsym).to_string();
-                let mut arg_terms: SmallVec<[TermId; 4]> = SmallVec::with_capacity(inputs.len());
-                for a in inputs.iter() {
-                    let v = match self.eval_expr_tier0(body, a)? {
-                        EvalFlow::Value(v) => {
-                            self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                        }
-                        flow => return Ok(flow),
-                    };
-                    arg_terms.push(v);
-                }
-                let res = self.eval_named_builtin_intrinsic(&bname, &arg_terms, result_ty)?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
             }
             _ => Err(VmError::InvalidOperation(format!(
                 "unknown comptime intrinsic op_id {op_id}"

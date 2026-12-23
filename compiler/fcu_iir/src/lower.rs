@@ -6241,8 +6241,8 @@ impl<'a> UnitLowerer<'a> {
             } => {
                 // Constant-fold deferred `Type.predicates.*` (`family == DeclId(0xFFFF_FFFE)`)
                 // after generic monomorphization!
-                if family == DeclId(u32::MAX - 1) && (variant & 0x2000_0000) != 0 {
-                    let sym = fcu::SymId(variant & !0x2000_0000);
+                if family == DeclId(u32::MAX - 1) {
+                    let sym = fcu::SymId(variant);
                     if let Some(pname) = self.fcu.pool.try_sym_str(sym) {
                         if let Some(method_name) = pname.strip_prefix("type_predicate_") {
                             let target_ty = inputs.iter().next().and_then(|inp| {

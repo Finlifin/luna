@@ -1815,3 +1815,46 @@ fn issue_0215_checked_bit_windows_in_both_tiers() {
         }
     }
 }
+
+#[test]
+fn deferred_predicates_preserve_the_entire_symbol_lane_in_both_tiers() {
+    for lane in [16, 31, 32, 127] {
+        let fcu = Fcu::new(usize::from(lane) + 1);
+        let exec = BodyMapExec::default();
+        let decl = alloc_fn_decl(&fcu, "predicate", true);
+        let sym = fcu
+            .pool
+            .intern_sym(ThreadId(u16::from(lane)), "type_predicate_is_optional");
+        assert_eq!(sym.lane(), lane);
+        let optional = fcu
+            .pool
+            .intern_term(ThreadId::MAIN, &TermKey::Optional(TermId::U32));
+        for (subject, expected) in [
+            (optional, TermId::VAL_TRUE),
+            (TermId::U32, TermId::VAL_FALSE),
+        ] {
+            let mut b = BodyIrBuilder::new(
+                body_ir::AnalUnitId(0),
+                decl,
+                FunctionPhase::Comptime,
+                SafetyLevel::Safe,
+                ContractBoundary::Public,
+                SPAN,
+            );
+            let input = b.emit_type_value(
+                TypeRef::from_closed(subject),
+                TypeRef::from_closed(TermId::TYPE),
+                SPAN,
+            );
+            let root = b.emit_intrinsic(
+                DeclId(u32::MAX - 1),
+                sym.0,
+                None,
+                &[input],
+                TypeRef::from_closed(TermId::BOOL),
+                SPAN,
+            );
+            assert_tier_parity(&fcu, &exec, &Arc::new(b.finish(root)), &[], expected);
+        }
+    }
+}

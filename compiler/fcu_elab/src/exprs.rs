@@ -12358,7 +12358,9 @@ fn elaborate_call_expr(
                 let pred_sym = elab.intern_sym(&format!("type_predicate_{method_name}"));
                 let e = elab.body.emit_intrinsic(
                     DeclId(u32::MAX - 1),
-                    0x2000_0000 | pred_sym.0,
+                    // The family identifies predicates. All 32 bits belong to SymId,
+                    // including the worker lane in its high byte.
+                    pred_sym.0,
                     None,
                     &ir_args,
                     bool_ty,
