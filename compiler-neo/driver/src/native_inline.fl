@@ -380,6 +380,7 @@ fn is_spliceable_callee_graph(
 ) -> bool {
     let root_rid? = callee.root_region.* else { return false; }
     let root_row? = callee.region_row(root_rid) else { return false; }
+    var prev_live_root_nid: ?FlowNodeId = null;
     var last_live_root_nid: ?FlowNodeId = null;
     var root_exit_count = 0u32;
 
@@ -388,6 +389,7 @@ fn is_spliceable_callee_graph(
         let nid? = FlowNodeId.new(raw_n) else { continue; }
         let hot? = callee.hot_row(nid) else { continue; }
         continue while hot.flags.is_dead;
+        prev_live_root_nid = last_live_root_nid;
         last_live_root_nid = nid;
         if hot.op == .early_exit {
             root_exit_count += 1u32;
@@ -395,8 +397,8 @@ fn is_spliceable_callee_graph(
     }
     return false while root_exit_count > 1u32;
     -- Direct calls allocate a private result slot at argument zero. Eliminate
-    -- the ABI copy only when the callee builds a fresh record at its exit.
-    -- A borrowed aggregate would still need the snapshot at the call site.
+    -- the ABI copy for fresh storage or an explicit value snapshot.
+    -- A borrowed address must still be copied at the call site.
     var destination: ?FlowValId = null;
     if sret {
         return false while root_exit_count != 1u32 or root_row.args.len_usize() == 0usize;
@@ -447,6 +449,15 @@ fn is_spliceable_callee_graph(
                     let size? = callee.packet_aux(pkt, 1usize) else { return false; }
                     return false while row.data != size.as(u64)
                         or not private_result_slot(callee, root_rid, value, nid, size);
+                } else if row.op == .mem_load {
+                    -- A multiword load owns a snapshot even when its source
+                    -- aliases a subsequent write. Clone the load at the call,
+                    -- never substitute the pointer that produced it.
+                    let size? = callee.packet_aux(pkt, 1usize) else { return false; }
+                    let load? = callee.decode_packet(producer) else { return false; }
+                    return false while size <= 8u32 or row.flags.is_volatile
+                        or prev_live_root_nid != producer or row.result_ty != hot.result_ty
+                        or callee.packet_aux(load, 1usize) != size;
                 } else {
                     return false while row.op != .record_make or row.result_ty != hot.result_ty;
                 }
@@ -1395,8 +1406,9 @@ where
     }
     var used = Vec<u32>.new();
     -- Duplicating a cold exit still adds control flow and a call clobber.
-    -- Reserve that cost for hot loops and explicit inline requests.
-    let allow_guard = call_in_loop or callee_summary.hint.* == .always;
+    -- Tiny indirect-return accessors also shed an entire result copy.
+    let allow_guard = call_in_loop or callee_summary.hint.* == .always
+        or (sret and callee_graph.node_count() <= 16usize);
     return false while not is_spliceable_callee_graph(callee_graph, used.ref, sret, allow_guard);
 
     var call_args = Vec<FlowValId>.new();

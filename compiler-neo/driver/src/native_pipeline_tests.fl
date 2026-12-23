@@ -2224,6 +2224,23 @@ test native_opt_aggregate_return {
     assert_native_tpde_and_max_opt_exit("opt-aggregate_return", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_guarded_load {
+    let source =
+        "struct Item { first: u64, second: u64, third: u64 }\n"
+        "derive Clone, Copy for Item;\n"
+        "fn read(input: *Item) -> Item { input.* }\n"
+        "fn choose(value: ?Item) -> Item { value.unwrap() }\n"
+        "pub fn main() -> i32 {\n"
+        "    var input = Item { first: 7u64, second: 14u64, third: 21u64 }\n"
+        "    let original = read(input.ref);\n"
+        "    input.second = 23u64;\n"
+        "    let out = choose(original);\n"
+        "    return 1i32 while read(input.ref).second != 23u64;\n"
+        "    (out.first + out.second + out.third).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-guarded_load", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
