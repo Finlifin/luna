@@ -1256,15 +1256,16 @@ impl Analysis {
         let actual = site.argument(body, path.ordinal.as(usize))!;
         let view = BodyExprView<.body = body> { id: actual }
         if view is .closure(c) do {
-            let words = body.extra_slice();
-            var pos = c.captures.start_usize();
-            while pos < c.captures.end_usize() {
-                return false while c.captures.end_usize() - pos < 4usize;
-                let core? = luna_pool.TermId.from_raw(words[pos + 1usize].*) else { return false; }
-                let env? = luna_pool.RuntimeEnvId.new(words[pos + 2usize].*) else { return false; }
-                return false while not element_origins
-                    .dependency_free(self.fc.*, luna_pool.TypeRef.with_env(core, env));
-                pos += 4usize;
+            let scope = graphs.ClosureScope { parameters: c.parameters, captures: c.captures }
+            return false while c.captures.len_usize() % 4usize != 0usize
+                or c.captures.end_usize() > body.extra_slice().len();
+            -- Resolve each capture against its local before asking the solver.
+            -- Only the checked TypeRef is needed across type interning.
+            for i in 0usize..c.captures.len_usize() / 4usize {
+                let local? = body.extra_slice().get(c.captures.start_usize() + 4usize * i) else { return false; }
+                let ty? = alias_domain.scoped_formal(body, .env_param, i.as(u32), scope, .capture_local = local)
+                else { return false; }
+                return false while not element_origins.dependency_free(self.fc.*, ty);
             }
             return true;
         }
