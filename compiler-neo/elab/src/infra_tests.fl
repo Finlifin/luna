@@ -22,7 +22,7 @@ fn register(input: UnitInput, pt: *PerThread<fc>) where quote fc: *Fcu {
 }
 
 fn find(fc: *Fcu, input: UnitInput, name: str) -> DeclId {
-    let sym = fc.strings.intern(name).unwrap();
+    let sym = fc.strings.lookup(name).unwrap();
     sigs.lookup(fc, input, sym).unwrap()
 }
 
