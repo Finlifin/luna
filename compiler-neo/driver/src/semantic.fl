@@ -782,7 +782,12 @@ where
             user_inputs.push(input);
         }
 
-        analyze(fc, user_inputs.as_slice(), jobs, fuel, discard)!;
+        analyze(fc, user_inputs.as_slice(), jobs, fuel, discard)! {
+            err => {
+                timings.add_elab_us(prof, t_elab);
+                return error err;
+            },
+        }
         let projections = pipeline_session.discover(fc, user_inputs.as_slice())!;
         if bindings is output? do {
             if not user_inputs.is_empty() {
@@ -997,7 +1002,7 @@ fn compile(
             files,
             .revision = revision,
             .keep_sources = keep_sources,
-        )!;
+        );
     timings.add_elab_us(prof, t_elab);
     sel
 }

@@ -38,7 +38,7 @@ enum Stage {
     verify_public { failed: Failures, discard: bool },
 }
 
-struct Job {
+struct UnitJob {
     root: *Fcu,
     source: UnitInput,
     decl: DeclId,
@@ -54,9 +54,53 @@ struct Pending {
 
 derive Clone, Copy for Pending;
 
+enum Job {
+    unit(UnitJob),
+    member { task: *luna_verify.VerificationTask, trace: bool },
+}
+
+-- SAFETY: run joins before any input or slot is released. Every member
+-- job has a distinct proof, PTC scope, result slot and timing cell.
 unsafe impl Send for Job {}
 
 impl Task for Job {
+    fn run(self, worker: usize) -> Control {
+        self match {
+            .unit(job) => job.run(worker),
+            .member { task, trace } => {
+                task.run(worker, .trace = trace);
+                Control.proceed
+            },
+        }
+    }
+}
+
+fn verify_wave(
+    pool: ?*ThreadPool<Job>,
+    tasks: Slice<luna_verify.VerificationTask>,
+) -> !luna_verify.VerifyErr void {
+    let trace = timings.verify_enabled();
+    let started = if trace { std.time.Instant.now() } else { null }
+    if pool is threads? do {
+        var group = TaskGroup<Job>.new();
+        for i in 0usize..tasks.len() {
+            group.push(Job.member { task: tasks[i], trace: trace });
+        }
+        let stat = threads.run(group)! {
+            _ => return error luna_verify.VerifyErr.CfgMalformed,
+        }
+        return error luna_verify.VerifyErr.CfgMalformed while stat.completed() != tasks.len();
+    } else {
+        for i in 0usize..tasks.len() {
+            tasks[i].run(0usize, .trace = trace);
+        }
+    }
+    if trace {
+        timings.verify_wave(tasks, started);
+    }
+}
+
+impl UnitJob {
     fn run(self, worker: usize) -> Control {
         let fc = self.root;
         var pt = PerThread<fc>.new(worker.as(u8));
@@ -130,6 +174,7 @@ fn signatures_inline(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
 
 fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>) -> !DriverErr void {
     var submitted = Vec<DeclId>.new();
+
     -- Package inputs arrive in dependency order. A signature can execute
     -- a comptime body from a dependency, including its method lookups.
     -- Join each package before letting consumers observe its declarations.
@@ -148,7 +193,18 @@ fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>) -> 
                 let tag = owner.item_tag;
                 continue while kind_for(tag).is_none() or tag == .const_def or tag == .static_def;
                 submitted.push(source.decl(j).unwrap());
-                group.push(Job { root: fc, source: source, decl: source.decl(j).unwrap(), stage: .signatures });
+                group
+                    .push(
+                        Job
+                            .unit(
+                                UnitJob {
+                                    root: fc,
+                                    source: source,
+                                    decl: source.decl(j).unwrap(),
+                                    stage: .signatures,
+                                },
+                            ),
+                    );
             }
         }
         let _ = threads.run(group)! {
@@ -546,20 +602,32 @@ fn analyze(
             continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
             if owner.modifiers.is_spec {
-                specs.push(Job {
-                    root: fc,
-                    source: input,
-                    decl: id,
-                    stage: .spec_views(invalid_contract.share()),
-                });
+                specs
+                    .push(
+                        Job
+                            .unit(
+                                UnitJob {
+                                    root: fc,
+                                    source: input,
+                                    decl: id,
+                                    stage: .spec_views(invalid_contract.share()),
+                                },
+                            ),
+                    );
             }
             if not owner.modifiers.is_spec or verify_units.has_spec_clauses(input, id) {
-                contracts.push(Job {
-                    root: fc,
-                    source: input,
-                    decl: id,
-                    stage: .contracts(invalid_contract.share()),
-                });
+                contracts
+                    .push(
+                        Job
+                            .unit(
+                                UnitJob {
+                                    root: fc,
+                                    source: input,
+                                    decl: id,
+                                    stage: .contracts(invalid_contract.share()),
+                                },
+                            ),
+                    );
             }
             continue while owner.body.is_none() or owner.item_tag == .fn_decl;
 
@@ -640,7 +708,8 @@ fn analyze(
             }
         }
         if complete {
-            verify_units.publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref)! {
+            verify_units
+                .publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref, .pool = threads.ref)! {
                 .CompilationFailed => complete = false,
                 err => return error err,
             }
@@ -699,12 +768,15 @@ fn analyze(
             let job = public_jobs[i].*;
             verification_jobs
                 .push(
-                    Job {
-                        root: fc,
-                        source: inputs[job.source].*,
-                        decl: job.decl,
-                        stage: .verify_public { failed: failed.share(), discard: discard },
-                    },
+                    Job
+                        .unit(
+                            UnitJob {
+                                root: fc,
+                                source: inputs[job.source].*,
+                                decl: job.decl,
+                                stage: .verify_public { failed: failed.share(), discard: discard },
+                            },
+                        ),
                 );
         }
 
@@ -727,7 +799,18 @@ fn elaborate(
     var group = TaskGroup<Job>.new();
     for i in 0usize..batch.len() {
         let item = batch[i].*;
-        group.push(Job { root: fc, source: inputs[item.source].*, decl: item.decl, stage: .bodies });
+        group
+            .push(
+                Job
+                    .unit(
+                        UnitJob {
+                            root: fc,
+                            source: inputs[item.source].*,
+                            decl: item.decl,
+                            stage: .bodies,
+                        },
+                    ),
+            );
     }
     let _ = threads.run(group)! {
         _ => return error DriverErr.CompilationFailed,

@@ -180,6 +180,10 @@ pub struct CallbackChecks {
 impl CallbackChecks {
     pub fn new() -> Self = Self {}
 
+    fn append(*self, other: *Self) {
+        self.waiting.extend_from_slice(other.waiting.as_slice());
+    }
+
     pub fn finish(*self, fc: *Fcu) -> #emit_diag !VerifyErr void {
         var failed = false;
         for i in 0usize..self.waiting.len() {

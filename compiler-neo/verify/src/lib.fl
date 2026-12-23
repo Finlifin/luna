@@ -37,7 +37,8 @@ pub use scc.uses_local_summary;
 use flow_tests;
 pub use memory_effects.{MemoryEffects, verify_memory_effects}
 use memory_tests;
-pub use pipeline.{verify_fn_unit, verify_group}
+pub use group.{VerificationTask, run_verification, verify_group, verify_scheduled}
+pub use pipeline.verify_fn_unit;
 pub use purity_stack.{Certification, StackBoundKind, safe_intrinsic_binding, verify_purity_and_stack}
 pub use text_regions.{TextFlow, verify_text_regions}
 use pipeline_tests;

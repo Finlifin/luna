@@ -7,6 +7,7 @@ use affine_cleanup.verify_affine_cleanup;
 use cfg.build_cfg;
 use conformance.check_method;
 use graphs.ResourceGraph;
+use group.verify_group;
 use luna_base.{DeclId, ExtraSlice, SymId, TargetSpec, emit_diag}
 use luna_body_ir.{
     BodyContracts,
@@ -32,7 +33,7 @@ use luna_pool.{RawTermTag, RuntimeAtom, SemanticPool, TermId, TypeId, TypeRef}
 use luna_resolution.{ImplOverlay, LocalImplEntry}
 use memory_effects.verify_memory_effects;
 use passes.{CleanupSite, VerifyErr, VerifyOutput}
-use pipeline.{verify_fn_unit, verify_group}
+use pipeline.verify_fn_unit;
 use places.{Fact, Place}
 use scalar_flow.verify_scalar_flow;
 use std.prelude.*;

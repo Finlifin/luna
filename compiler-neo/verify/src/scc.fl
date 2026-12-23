@@ -233,6 +233,83 @@ fn private_group(fc: *Fcu, bodies: Slice<*BodyIr>, graphs: Slice<*Cfg>) -> !Veri
     PrivateGroup { indices: indices, order: order, calls: frozen }
 }
 
+{-
+    The call graph defines recursion and failure propagation. The schedule
+    additionally preserves Tarjan order for reads of function values (e.g.
+    callback proofs) and unreachable expressions inspected by the summary
+    builder. Such reads must neither create a recursive call nor block an
+    independent diagnostic. Every ordering edge increases the component
+    number, including duplicate edges, which are counted on both ends.
+-}
+struct Schedule {
+    remaining: Vec<usize> = Vec<usize>.new(),
+    consumers: Vec<Vec<usize>> = Vec<Vec<usize>>.new(),
+    ready: Vec<usize> = Vec<usize>.new(),
+}
+
+impl Schedule {
+    fn before(*self, a: usize, b: usize) {
+        return while a == b;
+        let first = a.min(b);
+        let last = a.max(b);
+        self.consumers[first].push(last);
+        self.remaining[last].* += 1usize;
+    }
+
+    fn start(*self) {
+        for i in 0usize..self.remaining.len() {
+            if self.remaining[i].* == 0usize {
+                self.ready.push(i);
+            }
+        }
+    }
+
+    fn finish(*self, index: usize) {
+        let outgoing = self.consumers[index];
+        for i in 0usize..outgoing.len() {
+            let next = outgoing[i].*;
+            self.remaining[next].* -= 1usize;
+            if self.remaining[next].* == 0usize {
+                self.ready.push(next);
+            }
+        }
+    }
+}
+
+impl PrivateGroup {
+    fn schedule(*self, bodies: Slice<*BodyIr>) -> !VerifyErr Schedule {
+        var plan = Schedule {}
+        var owner = Vec<usize>.new();
+        for _ in 0usize..bodies.len() {
+            owner.push(0usize);
+        }
+        for i in 0usize..self.order.len() {
+            plan.remaining.push(0usize);
+            plan.consumers.push(Vec<usize>.new());
+            let members = self.order[i].members;
+            for j in 0usize..members.len() {
+                owner.set(members[j].*, i);
+            }
+        }
+        for i in 0usize..bodies.len() {
+            let body = bodies[i].*;
+            for j in 0usize..body.expr_count() {
+                let id = ExprId.new(j.as(u32)).unwrap();
+                let target = if (Call.read(body, id)!) is call? do {
+                    call.callee
+                } else {
+                    calls.target(body, id)
+                }
+                let decl? = target else { continue; }
+                let callee? = self.indices.get(decl) else { continue; }
+                plan.before(owner[i].*, owner[callee].*);
+            }
+        }
+        plan.start();
+        plan
+    }
+}
+
 test tarjan_orders_private_cycles_and_self_edges {
     var graph = Graph<usize, u8>.new();
     var owners = Vec<DeclId>.new();

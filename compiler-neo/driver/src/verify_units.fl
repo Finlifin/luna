@@ -9,6 +9,8 @@ use luna_body_ir.BodyIr;
 use luna_elab.{UnitElab, UnitInput}
 use luna_fcu.{AnalUnit, BodyRead, Fcu, PerThread, QueryErr, UnitResult, VerificationRecord}
 use luna_verify.VerifyOutput;
+use luna_verify.run_verification;
+use parallel_kit.ThreadPool;
 use requests.DriverErr;
 use std.prelude.*;
 
@@ -383,6 +385,7 @@ fn certify(
     batch: Slice<Pending>,
     private_group: bool,
     checks: ?*luna_verify.CallbackChecks,
+    pool: ?*ThreadPool<jobs.Job>,
 ) -> #emit_diag !QueryErr Vec<VerifyOutput> where quote fc: *Fcu {
     var guards = Vec<BodyRead>.new();
     for i in 0usize..batch.len() {
@@ -413,17 +416,18 @@ fn certify(
     var overlay = luna_elab.protocol_overlay<fc>(inputs[batch[0usize].source.*].*);
     let hir = inputs[batch[0usize].source.*].*.hir;
     if private_group {
-        let checked =
-            luna_verify
-                .verify_group(
-                    pt,
-                    bodies.as_slice(),
-                    overlay.ref,
-                    .hir = hir,
-                    .hirs = hirs.as_slice(),
-                    .checks = checks,
-                    .assumptions = scopes.as_slice(),
-                )#;
+        let checked = luna_verify
+            .verify_scheduled(
+                pt,
+                bodies.as_slice(),
+                overlay.ref,
+                .hir = hir,
+                .hirs = hirs.as_slice(),
+                .checks = checks,
+                .assumptions = scopes.as_slice(),
+            )# {
+            run_verification(tasks) => jobs.verify_wave(pool, tasks),
+        }
 
         return checked! {
             _ => return error QueryErr.Failed,
@@ -456,8 +460,9 @@ fn provide(
     batch: Slice<Pending>,
     private_group: bool,
     checks: ?*luna_verify.CallbackChecks,
+    pool: ?*ThreadPool<jobs.Job>,
 ) -> !QueryErr UnitResult where quote fc: *Fcu {
-    let candidate = certify(pt, inputs, batch, private_group, checks)# {
+    let candidate = certify(pt, inputs, batch, private_group, checks, pool)# {
         emit_diag(d) => fc.report(d),
     }
     let results = candidate!;
@@ -485,10 +490,12 @@ fn publish(
     private_group: bool,
     discard: bool,
     .checks: ?*luna_verify.CallbackChecks = null,
+    .pool: ?*ThreadPool<jobs.Job> = null,
 ) -> !DriverErr void where quote fc: *Fcu {
     let first = batch[0usize].decl.*;
     let leader = AnalUnit.of(.fn_verify, first.raw_u32());
-    let _ = pt.ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group, checks))! {
+    let _ = pt
+        .ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group, checks, pool))! {
         _ => return error DriverErr.CompilationFailed,
     }
 

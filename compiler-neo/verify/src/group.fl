@@ -1,0 +1,391 @@
+{-
+    One slot per body, stable until the whole group returns. Each wave
+    grants one task exclusive access to a member's proof and PTC scope.
+    Inputs, including the entire Oracle, are immutable until the join.
+    Only the submitter merges drafts, reports errors and returns outputs.
+-}
+use luna_base.emit_diag;
+use luna_body_ir.BodyIr;
+use luna_fcu.{Fcu, PerThread}
+use luna_hir.FileHir;
+use luna_resolution.{BodyAssumptions, ImplOverlay}
+use oracle.{Behavior, Draft, Oracle}
+use passes.{MAX_SCC_FIXPOINT_ROUNDS, VerifyErr, VerifyOutput}
+use pipeline.{
+    LocalEvidence,
+    body_has_effect_or_ptr_capture,
+    body_hir,
+    params,
+    prepare,
+    publish,
+    refresh_empty_views,
+    solve,
+}
+use std.prelude.*;
+use verify_diagnostics.diagnostic;
+
+enum Step {
+    prepare_body,
+    infer,
+    seal,
+}
+
+derive Clone, Copy, Eq for Step;
+
+struct Member {
+    body: *BodyIr,
+    facts: ?*BodyAssumptions,
+    proof: ?LocalEvidence = null,
+    draft: ?Draft = null,
+    output: ?VerifyOutput = null,
+    deferred: callbacks.CallbackChecks = callbacks.CallbackChecks.new(),
+    failure: ?VerifyErr = null,
+    cyclic: bool = false,
+}
+
+impl Member {
+    fn graph(*self) -> &self !VerifyErr *cfg.Cfg {
+        let proof? = self.proof else { return error VerifyErr.CfgMalformed; }
+        proof.cfg
+    }
+
+    fn evaluate(
+        *self,
+        pt: *PerThread<fc>,
+        overlay: *ImplOverlay,
+        oracle: *Oracle,
+        step: Step,
+        defer_checks: bool,
+    ) -> !VerifyErr void where quote fc: *Fcu {
+        let body = self.body.*;
+        if step == .prepare_body {
+            self.proof.* = prepare(pt, body, overlay, .private_group = true, .assumptions = self.facts.*)!;
+            return;
+        }
+        let proof? = self.proof else { return error VerifyErr.CfgMalformed; }
+        refresh_empty_views(pt, body, overlay, oracle, proof.empty_views)!;
+        let ptc: ?*luna_resolution.PtcSolver = if self.facts.* is scope? do { scope.ptc } else { null }
+        let checks = if step == .seal and defer_checks { self.deferred } else { null }
+        let result = solve(fc, body, proof, oracle, self.cyclic.*, .checks = checks, .ptc = ptc)!;
+        if step == .seal {
+            self.output.* = publish(fc, body, proof, result.ref, .oracle = oracle)!;
+            return;
+        }
+        let c = result.certification;
+        let behavior = Behavior { purity: c.purity_tag(), flags: c.flags, stack: c.bounded_stack_bytes }
+        let memory = result.memory;
+        let resources = memory.resources;
+        let (has_eff, has_addr) = body_has_effect_or_ptr_capture(body);
+        let eff =
+            has_eff
+                or c.flags.has_non_direct_effect
+                or body.flags.*.has_capturing_effect
+                or body.flags.*.has_async_effect;
+        let unknown_esc = c.flags.has_dynamic_call or c.flags.conservative_fallback or eff or has_addr;
+        let cap_words = params(body, resources.facts.as_slice(), unknown_esc, .fc = fc, .oracle = oracle);
+        self.draft.* = Draft {
+            behavior: behavior,
+            facts: resources.facts,
+            required_callbacks: result.required_callbacks,
+            captured_params: cap_words,
+        }
+    }
+}
+
+pub struct VerificationTask {
+    root: *Fcu,
+    overlay: *ImplOverlay,
+    oracle: *Oracle,
+    member: *Member,
+    step: Step,
+    defer_checks: bool,
+    elapsed_us: u64 = 0u64,
+}
+
+impl VerificationTask {
+    pub fn run(*self, worker: usize, .trace: bool = false)
+    where
+        outcomes
+            modify(self)
+                and kill(self.member.*.proof'cell, self.member.*.draft'cell, self.member.*.output'cell)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
+                and system(),
+    {
+        let start = if trace { std.time.Instant.now() } else { null }
+        let fc = self.root.*;
+        var pt = PerThread<fc>.new(worker.as(u8));
+        let slot = self.member.*;
+        slot.evaluate(pt.ref, self.overlay.*, self.oracle.*, self.step.*, self.defer_checks.*)! {
+            err => slot.failure.* = err,
+        }
+        if start is timer? do {
+            self.elapsed_us.* = timer.elapsed().as_micros().as(u64);
+        }
+    }
+
+    pub fn duration_us(*self) -> u64 = self.elapsed_us.*;
+
+    pub fn owner(*self) -> luna_base.DeclId = self.member.*.body.*.owner.*;
+
+    pub fn phase(*self) -> str =
+        self.step.* match {
+            .prepare_body => "prepare",
+            .infer => "infer",
+            .seal => "seal",
+        }
+}
+
+-- Synchronous dispatch. The handler must join all work before returning,
+-- even on failure. It may not retain tasks across a wave boundary.
+pub effect run_verification(tasks: Slice<VerificationTask>) -> !VerifyErr void;
+
+struct Wave {
+    root: *Fcu,
+    overlay: *ImplOverlay,
+    oracle: *Oracle,
+    members: Slice<Member>,
+    tasks: Vec<VerificationTask> = Vec<VerificationTask>.new(),
+    defer_checks: bool,
+}
+
+impl Wave {
+    fn enqueue(*self, index: usize, step: Step) {
+        self
+            .tasks
+            .push(
+                VerificationTask {
+                    root: self.root.*,
+                    overlay: self.overlay.*,
+                    oracle: self.oracle.*,
+                    member: self.members[index],
+                    step: step,
+                    defer_checks: self.defer_checks.*,
+                },
+            );
+    }
+
+    fn dispatch(*self) -> #run_verification !VerifyErr void {
+        return while self.tasks.is_empty();
+        run_verification(self.tasks.as_slice())#!;
+        self.tasks.clear();
+    }
+
+    fn all(*self, step: Step) -> #run_verification !VerifyErr void {
+        for i in 0usize..self.members.len() {
+            self.enqueue(i, step);
+        }
+        self.dispatch()#
+    }
+
+    fn stabilize(
+        *self,
+        order: *Vec<scc.Component>,
+        calls: *graph_kit.Csr,
+        plan: *scc.Schedule,
+    ) -> #run_verification !VerifyErr void {
+        var failed = Vec<bool>.new();
+        var rounds = Vec<u32>.new();
+        for _ in 0usize..self.members.len() {
+            failed.push(false);
+        }
+        for _ in 0usize..order.len() {
+            rounds.push(0u32);
+        }
+        var completed = 0usize;
+        while not plan.ready.is_empty() {
+            var active = Vec<usize>.new();
+            active.append(plan.ready);
+            for i in 0usize..active.len() {
+                let index = active[i].*;
+                let component = order[index];
+                if component.blocked(calls, failed.ref) {
+                    component.mark(failed.ref);
+                    continue;
+                }
+                for j in 0usize..component.members.len() {
+                    let k = component.members[j].*;
+                    self.members[k].cyclic.* = component.cyclic.*;
+                    self.enqueue(k, .infer);
+                }
+            }
+            self.dispatch()#!;
+
+            for i in 0usize..active.len() {
+                let index = active[i].*;
+                let component = order[index];
+                let first = component.members[0usize].*;
+                if not failed[first].* {
+                    for j in 0usize..component.members.len() {
+                        if self.members[component.members[j].*].failure.*.is_some() {
+                            component.mark(failed.ref);
+                            break;
+                        }
+                    }
+                }
+                if not failed[first].* {
+                    var changed = false;
+                    for j in 0usize..component.members.len() {
+                        let k = component.members[j].*;
+                        let draft = self.members[k].draft.take().ok_or(VerifyErr.CfgMalformed)!;
+                        changed = self.oracle.*.table[k].join(draft.ref) or changed;
+                    }
+                    rounds[index].* += 1u32;
+                    if component.cyclic.* and changed {
+                        if rounds[index].* < MAX_SCC_FIXPOINT_ROUNDS {
+                            plan.ready.push(index);
+                            continue;
+                        }
+                        self.members[first].failure.* = VerifyErr.SccBudgetExceeded;
+                        component.mark(failed.ref);
+                    }
+                }
+                plan.finish(index);
+                completed += 1usize;
+            }
+        }
+        return error VerifyErr.CfgMalformed while completed != order.len();
+    }
+}
+
+pub fn verify_scheduled(
+    pt: *PerThread<fc>,
+    bodies: Slice<*BodyIr>,
+    overlay: *ImplOverlay,
+    .hir: ?*FileHir = null,
+    .hirs: ?Slice<*FileHir> = null,
+    .checks: ?*callbacks.CallbackChecks = null,
+    .assumptions: ?Slice<BodyAssumptions> = null,
+) -> #[emit_diag, run_verification] !VerifyErr Vec<VerifyOutput> where quote fc: *Fcu {
+    if assumptions is scopes? do {
+        return error VerifyErr.CfgMalformed while scopes.len() != bodies.len();
+    }
+    if hirs is files? do {
+        return error VerifyErr.CfgMalformed while files.len() != bodies.len();
+    }
+    return Vec<VerifyOutput>.new() while bodies.is_empty();
+    var slots = Vec<Member>.new();
+    for i in 0usize..bodies.len() {
+        let scope = if assumptions is scopes? do { scopes[i] } else { null }
+        slots.push(Member { body: bodies[i].*, facts: scope });
+    }
+    verify_members(fc, bodies, overlay, slots.as_slice(), hir, hirs, checks)#!;
+    var outputs = Vec<VerifyOutput>.new();
+    while slots.pop() is slot? do {
+        outputs.push(slot.output.ok_or(VerifyErr.CfgMalformed)!);
+    }
+    outputs.as_slice().reverse();
+    outputs
+}
+
+fn build_groups(fc: *Fcu, bodies: Slice<*BodyIr>, slots: Slice<Member>) -> !VerifyErr scc.PrivateGroup {
+    var graphs = Vec<*cfg.Cfg>.new();
+    for i in 0usize..slots.len() {
+        graphs.push(slots[i].graph()!);
+    }
+    scc.private_group(fc, bodies, graphs.as_slice())
+}
+
+fn verify_members(
+    fc: *Fcu,
+    bodies: Slice<*BodyIr>,
+    overlay: *ImplOverlay,
+    slots: Slice<Member>,
+    hir: ?*FileHir,
+    hirs: ?Slice<*FileHir>,
+    checks: ?*callbacks.CallbackChecks,
+) -> #[emit_diag, run_verification] !VerifyErr void {
+    do {
+        var empty = Oracle { final_round: false }
+        var preparation = Wave {
+            root: fc,
+            overlay: overlay,
+            oracle: empty.ref,
+            members: slots,
+            defer_checks: false,
+        }
+        preparation.all(.prepare_body)#!;
+    }
+    for i in 0usize..slots.len() {
+        if slots[i].failure.* is err? do {
+            return error diagnostic(fc, bodies[i].*, err, body_hir(hir, hirs, i))#;
+        }
+    }
+    let groups = build_groups(fc, bodies, slots)! {
+        e => return error diagnostic(fc, bodies[0usize].*, e, body_hir(hir, hirs, 0usize))#,
+    }
+    var plan = groups.schedule(bodies)!;
+    var table = Oracle { indices: groups.indices, final_round: false }
+    for _ in 0usize..bodies.len() {
+        table.table.push(Draft.seed());
+    }
+    var wave = Wave {
+        root: fc,
+        overlay: overlay,
+        oracle: table.ref,
+        members: slots,
+        defer_checks: checks.is_some(),
+    }
+    wave.stabilize(groups.order.ref, groups.calls.ref, plan.ref)#!;
+
+    -- Emit the first failure of each independent component in the original
+    -- Tarjan order, irrespective of completion order or worker count.
+    var failure: ?VerifyErr = null;
+    for i in 0usize..groups.order.len() {
+        let component = groups.order[i];
+        for j in 0usize..component.members.len() {
+            let k = component.members[j].*;
+            let err? = slots[k].failure.* else { continue; }
+            let proof? = slots[k].proof else { return error VerifyErr.CfgMalformed; }
+            let rejected = diagnostic(fc, bodies[k].*, err, body_hir(hir, hirs, k), .sig = proof.sig)#;
+            if failure.is_none() {
+                failure = rejected;
+            }
+            break;
+        }
+    }
+    if failure is err? do {
+        return error err;
+    }
+
+    wave.oracle.final_round.* = true;
+    wave.all(.seal)#!;
+    for i in 0usize..slots.len() {
+        if slots[i].failure.* is err? do {
+            let proof? = slots[i].proof else { return error VerifyErr.CfgMalformed; }
+            return error diagnostic(fc, bodies[i].*, err, body_hir(hir, hirs, i), .sig = proof.sig)#;
+        }
+    }
+    if checks is sink? do {
+        for i in 0usize..slots.len() {
+            sink.append(slots[i].deferred);
+        }
+    }
+}
+
+pub fn verify_group(
+    pt: *PerThread<fc>,
+    bodies: Slice<*BodyIr>,
+    overlay: *ImplOverlay,
+    .hir: ?*FileHir = null,
+    .hirs: ?Slice<*FileHir> = null,
+    .checks: ?*callbacks.CallbackChecks = null,
+    .assumptions: ?Slice<BodyAssumptions> = null,
+) -> #emit_diag !VerifyErr Vec<VerifyOutput> where quote fc: *Fcu {
+    verify_scheduled(
+        pt,
+        bodies,
+        overlay,
+        .hir = hir,
+        .hirs = hirs,
+        .checks = checks,
+        .assumptions = assumptions,
+    )# {
+        run_verification(tasks) => {
+            for i in 0usize..tasks.len() {
+                tasks[i].run(pt.tid.*.as(usize));
+            }
+        },
+    }
+}

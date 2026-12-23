@@ -17,16 +17,23 @@ static TIMINGS_ENV_CACHE: AtomicU32 = static_atomic_u32(0u32);
 
 fn parse_env_flag(val: str) -> bool = not val.is_empty() and val != "0" and val != "false";
 
-fn is_enabled() -> bool {
-    let cached = TIMINGS_ENV_CACHE.load(AtomicOrdering.relaxed);
+static VERIFY_ENV_CACHE: AtomicU32 = static_atomic_u32(0u32);
+
+fn enabled_flag(state: *AtomicU32, key: str) -> bool {
+    let cached = state.load(AtomicOrdering.relaxed);
     return cached == 2u32 while cached != 0u32;
-    let enabled = env_var("LUNA_TIMINGS") match {
+    let enabled = env_var(key) match {
         val! => parse_env_flag(val.as_str()),
         error _ => false,
     }
-    TIMINGS_ENV_CACHE.store(if enabled { 2u32 } else { 1u32 }, AtomicOrdering.relaxed);
+    state.store(enabled.select(2u32, 1u32), AtomicOrdering.relaxed);
     enabled
 }
+
+fn is_enabled() -> bool = enabled_flag(TIMINGS_ENV_CACHE.ref, "LUNA_TIMINGS");
+
+-- Opt in separately: a clock read per member affects small functions.
+fn verify_enabled() -> bool = enabled_flag(VERIFY_ENV_CACHE.ref, "LUNA_VERIFY_TIMINGS");
 
 struct PhaseTimings {
     enabled: bool,
@@ -289,4 +296,27 @@ test timings_env_flag_and_report_formatting {
     std.panic.assert(txt.contains("flow-lower"));
     std.panic.assert(txt.contains("codegen"));
     std.panic.assert(txt.contains("hydrate"));
+}
+
+fn verify_wave(tasks: Slice<luna_verify.VerificationTask>, start: ?Instant) {
+    let wall = PhaseTimings.elapsed_us(start);
+    var total = 0u64;
+    var slow = 0usize;
+    for i in 0usize..tasks.len() {
+        total += tasks[i].duration_us();
+        if tasks[i].duration_us() > tasks[slow].duration_us() {
+            slow = i;
+        }
+    }
+    eprintln(
+        "verify-wave {} tasks={} wall_us={} task_us={} longest_us={} decl={}",
+        tasks[slow].phase(),
+        tasks.len(),
+        wall,
+        total,
+        tasks[slow].duration_us(),
+        tasks[slow].owner().raw_u32(),
+    )! {
+        _ => {},
+    }
 }

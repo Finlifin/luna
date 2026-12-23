@@ -2,13 +2,14 @@
     Drive the actual effectful API with isolated FCUs. No member in
     these groups has a published verification result before solving.
 -}
+use group.{run_verification, verify_group, verify_scheduled}
 use luna_base.{DeclId, Digest128, SymId, TargetSpec, emit_diag}
 use luna_body_ir.{BodyIr, BodyIrBuilder, ExprId, LocalMeta, RawOp, pack2}
 use luna_fcu.{Fcu, FnVerificationSummary, PerThread}
 use luna_pool.{RawTermTag, TermId, TypeId, TypeRef}
 use luna_resolution.ImplOverlay;
 use passes.VerifyErr;
-use pipeline.{verify_fn_unit, verify_group}
+use pipeline.verify_fn_unit;
 use std.prelude.*;
 
 fn u32_ty() -> TypeRef = TypeRef.pure_core(TermId.ty_u32);
@@ -368,5 +369,66 @@ test mounted_upstream_image_supports_verify_fn_unit_spec_and_trait_conformance {
 
     std.fs.remove_file(path.as_str())! {
         _ => {},
+    }
+}
+
+test private_waves_separate_dependencies_and_preserve_certificate_order {
+    -- Two independent chains in caller-first order and a recursive pair.
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u8);
+    var overlay = ImplOverlay.new();
+    let targets: Array<?usize, 6usize> = [1usize, null, 3usize, null, 5usize, 4usize];
+    var ids = Vec<DeclId>.new();
+    var bodies = Vec<BodyIr>.new();
+    var views = Vec<*BodyIr>.new();
+    for _ in 0usize..targets.len() {
+        ids.push(fc.ref.decls.add());
+    }
+    let ty = TypeRef.pure_core(TermId.ty_unit);
+    for i in 0usize..targets.len() {
+        var builder = BodyIrBuilder.new(ids[i].*);
+        let root = if targets[i].* is next? do {
+            let callee = builder.push_expr(RawOp.function, ids[next].*.raw_u32().as(u64), ty);
+            builder.call(callee, Slice<ExprId>.empty(), ty).unwrap()
+        } else {
+            builder.push_expr(RawOp.unit, 0u64, ty)
+        }
+        bodies.push(builder.finish(root).unwrap());
+    }
+    for i in 0usize..bodies.len() {
+        views.push(bodies[i]);
+    }
+    let serial = verify_group(pt.ref, views.as_slice(), overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected serial diagnostic"),
+    }
+    let expected = serial.unwrap();
+    var rounds = 0usize;
+    let reversed = verify_scheduled(pt.ref, views.as_slice(), overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected scheduled diagnostic"),
+        run_verification(tasks) => {
+            if tasks[0usize].phase() == "infer" {
+                if rounds == 0usize {
+                    std.panic.assert_eq(tasks.len(), 4usize);
+                    for i in 0usize..tasks.len() {
+                        let owner = tasks[i].owner();
+                        std.panic.assert(owner != ids[0usize].* and owner != ids[2usize].*);
+                    }
+                }
+                rounds += 1usize;
+            } else {
+                std.panic.assert_eq(tasks.len(), 6usize);
+            }
+            for i in 0usize..tasks.len() {
+                tasks[tasks.len() - i - 1usize].run(i);
+            }
+        },
+    }
+    let actual = reversed.unwrap();
+    std.panic.assert(rounds >= 2usize);
+    std.panic.assert_eq(actual.len(), expected.len());
+    for i in 0usize..actual.len() {
+        std.panic.assert_eq(actual[i].summary.summary_hash.*, expected[i].summary.summary_hash.*);
+        let flags = actual[i].summary.flags.*;
+        std.panic.assert_eq(flags.terminates, i < 4usize);
     }
 }
