@@ -533,11 +533,11 @@ test storage_builtins_register_shared_storage_with_element_field_and_layout {
     }
 
     -- Layout of `ManuallyDropStorage<u64>` and `MaybeUninitStorage<u64>` matches `u64` (8 bytes, align 8, no niche).
+    let mu_u64 = fc.ref.pool.application(RawTermTag.normal_form_type, mu_decl, [TermId.ty_u64].as_slice());
+    let md_u64 = fc.ref.pool.application(RawTermTag.normal_form_type, md_decl, [TermId.ty_u64].as_slice());
     var world = luna_pool.PoolLayoutWorld.new(fc.ref.pool, .pointer_bytes = 8u32);
     world.register(mu_decl, .shared_storage, [bound_t].as_slice());
     world.register(md_decl, .shared_storage, [bound_t].as_slice());
-    let mu_u64 = fc.ref.pool.application(RawTermTag.normal_form_type, mu_decl, [TermId.ty_u64].as_slice());
-    let md_u64 = fc.ref.pool.application(RawTermTag.normal_form_type, md_decl, [TermId.ty_u64].as_slice());
     let mu_layout = world.ref.layout_of(mu_u64).unwrap();
     let md_layout = world.ref.layout_of(md_u64).unwrap();
     std.panic.assert_eq(mu_layout.size, 8u64);

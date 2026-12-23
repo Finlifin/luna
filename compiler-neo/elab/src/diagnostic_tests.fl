@@ -395,6 +395,27 @@ test nominal_layout_rejects_only_recursive_value_edges_and_invalid_bit_fields {
     std.panic.assert_eq(errors[0usize].code.*, diag_codes.E2211);
 }
 
+test packed_layout_labels_later_unvisited_nominal_fields {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let source =
+        "pub const small = { __flurry_packed_mode: .bit } "
+        "^attrs.packed.small struct Mask { first: *u8, second: Later, } "
+        "struct Later { count: u32, }";
+    let hir = expr_tests.frontend(source, fc.ref.strings);
+    var input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+    input.attrs_root = hir.module;
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    var diagnostics = Vec<CompilerDiag>.new();
+    let result = layouts.validate_layouts(pt.ref, input)# {
+        emit_diag(d) => record(diagnostics.ref, d),
+    }
+    std.panic.assert(result matches error _);
+    std.panic.assert_eq(diagnostics.len(), 1usize);
+    std.panic.assert_eq(diagnostics[0usize].code.*, diag_codes.E2101);
+    std.panic.assert_eq(diagnostics[0usize].labels.len(), 2usize);
+}
+
 test storage_effects_and_spec_calls_check_the_current_context {
     expect("fn invalid(p:u32) where outcomes read(p'refcell) {}", diag_codes.E2251);
     expect("fn invalid() where outcomes read((1u32 + 2u32)'cell) {}", diag_codes.E2250);

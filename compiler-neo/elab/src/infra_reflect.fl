@@ -54,49 +54,7 @@ fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = nu
 
     let target = fc.target.*;
     var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
-    if (tag matches .primitive or .primitive_bitvec or .pointer) {
-        let simple = world.try_layout_of(id)! {
-            _ => return null,
-        }
-
-        return measure(fc, id, selector, simple);
-    }
-    for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
-        let decl = DeclId.new(i.as(u32))?;
-        let md = fc.metadata(decl)! {
-            _ => return null,
-        }
-
-        var kind = md.kind;
-        var encoding = md.encoding;
-        var fields = Vec<TermId>.new();
-        for j in 0usize..md.fields.len_usize() {
-            fields.push(fc.field_type(decl, j)?);
-        }
-
-        if
-            fields.is_empty()
-                and fc.decls.local_index(decl).is_some()
-                and fc.decls.signature(decl).is_none()
-        {
-            if input is source? do {
-                if source.for_decl(decl) is file? do {
-                    if file.owner(decl) is owner? do {
-                        if owner.item_tag matches .struct_def or .enum_def or .newtype_def or .union_def {
-                            if infra_headers.source_fields(fc, file, decl) is result! do {
-                                let (terms, source_kind, source_encoding) = result;
-                                fields = terms;
-                                kind = source_kind;
-                                encoding = source_encoding;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        world.register(decl, kind, fields.as_slice(), .encoding = encoding);
-    }
+    let answer = resolve_layout(fc, world.ref, id, input)?;
     if selector == 3u32 {
         if head(fc, id) is d? do {
             let info = fc.metadata(d)! {
@@ -111,10 +69,6 @@ fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = nu
                 return bits.as(u64);
             }
         }
-    }
-
-    let answer = world.try_layout_of(id)! {
-        _ => return null,
     }
 
     return world.field_offset(answer, key.as(usize)) while selector == 4u32;
@@ -396,28 +350,19 @@ fn align_up(n: u64, a: u32) -> ?u64 {
     n.checked_add((width - n % width) % width)
 }
 
-fn populated_layout_world(fc: *Fcu) -> ?PoolLayoutWorld {
-    let target = fc.target.*;
-    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
-    for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
-        let decl = DeclId.new(i.as(u32))?;
-        let md = fc.metadata(decl)! {
-            _ => continue,
+-- Let the layout engine discover dependencies after substitution. Pointer
+-- targets and unused type arguments never require a declaration query.
+fn resolve_layout(fc: *Fcu, world: *PoolLayoutWorld, id: TermId, input: ?UnitInput) -> ?TypeLayout {
+    while true {
+        if world.try_layout_of(id) is answer! do {
+            return answer;
         }
-        var fields = Vec<TermId>.new();
-        var valid = true;
-        for j in 0usize..md.fields.len_usize() {
-            if fc.field_type(decl, j) is field_ty? do {
-                fields.push(field_ty);
-            } else {
-                valid = false;
-                break;
-            }
+        let decl = world.missing_definition()?;
+        layouts.load_definition(fc, world, decl, input)! {
+            _ => return null,
         }
-        continue while not valid;
-        world.register(decl, md.kind, fields.as_slice(), .encoding = md.encoding);
     }
-    world
+    null
 }
 
 fn slot_layout(fc: *Fcu, world: *PoolLayoutWorld, t: TermId) -> ?TypeLayout {
@@ -430,9 +375,7 @@ fn slot_layout(fc: *Fcu, world: *PoolLayoutWorld, t: TermId) -> ?TypeLayout {
             return cached;
         }
     }
-    world.try_layout_of(t)! {
-        _ => return null,
-    }
+    resolve_layout(fc, world, t, null)
 }
 
 fn frame_bytes(fc: *Fcu, body: *BodyIr, subst: Slice<TypeRef>) -> ?u64 {
@@ -457,7 +400,7 @@ fn frame_bytes(fc: *Fcu, body: *BodyIr, subst: Slice<TypeRef>) -> ?u64 {
         }
         slots.push(concrete);
     }
-    var world = populated_layout_world(fc)?;
+    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = word);
     var total = 0u64;
     var max_align = word;
     for i in 0usize..slots.len() {
@@ -1262,4 +1205,39 @@ test multilevel_enum_reflection_and_header_names_use_full_dotted_paths {
         luna_base.emit_diag(d) => std.panic.panic("ok {} {}", d.code.number, d.message.as_str()),
     }
     std.panic.assert_eq(val.unwrap(), TermId.val_true);
+}
+
+test layout_queries_unpublished_hir_then_uses_published_fields {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend("struct Header { flag: bool, count: u32, }", fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    let decl = infra_tests.find(fc.ref, input, "Header");
+    let t = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, decl.raw_u32());
+    std.panic.assert(fc.ref.decls.signature(decl).is_none());
+    std.panic.assert_eq(layout(fc.ref, t, 0u32, 0u32, .input = input).unwrap(), 8u64);
+    std.panic.assert_eq(layout(fc.ref, t, 4u32, 1u32, .input = input).unwrap(), 4u64);
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    std.panic.assert_eq(layout(fc.ref, t, 0u32, 0u32).unwrap(), 8u64);
+}
+
+test reflected_layout_drives_nested_packed_widths_and_rejects_missing_values {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let inner = fc.ref.decls.add();
+    let outer = fc.ref.decls.add();
+    let payload = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
+    let row = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32());
+    let fields = [TermId.ty_bool, TermId.ty_bool];
+    std.panic.assert(fc.ref.decls.set_fields(inner, fields.as_slice(), .kind = .packed_bit));
+    let record = [payload, TermId.ty_bool];
+    std.panic.assert(fc.ref.decls.set_fields(outer, record.as_slice(), .kind = .packed_bit));
+    std.panic.assert_eq(layout(fc.ref, row, 3u32, 0u32).unwrap(), 3u64);
+    std.panic.assert_eq(layout(fc.ref, row, 4u32, 1u32).unwrap(), 2u64);
+
+    let absent = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, 9999u32);
+    let ptr = fc.ref.pool.alloc_term(RawTermTag.pointer, absent.raw_u32());
+    std.panic.assert_eq(layout(fc.ref, ptr, 0u32, 0u32).unwrap(), 8u64);
+    std.panic.assert(layout(fc.ref, absent, 0u32, 0u32).is_none());
 }

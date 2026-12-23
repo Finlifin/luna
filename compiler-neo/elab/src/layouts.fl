@@ -199,6 +199,55 @@ impl Chain {
     }
 }
 
+-- Reflection can run before the header barrier. Use HIR only when
+-- there is no published local signature yet.
+fn unpublished_fields(
+    fc: *Fcu,
+    decl: DeclId,
+    source: UnitInput,
+) -> ?Tuple<Vec<TermId>, luna_pool.NominalKind, ?luna_pool.EnumRepr> {
+    return null while fc.decls.local_index(decl).is_none() or fc.decls.signature(decl).is_some();
+    let file = source.for_decl(decl)?;
+    let owner = file.owner(decl)?;
+    if owner.item_tag matches .struct_def or .enum_def or .newtype_def or .union_def {
+        return infra_headers.source_fields(fc, file, decl)! { _ => return null, }
+    }
+    null
+}
+
+fn load_definition(fc: *Fcu, world: *PoolLayoutWorld, decl: DeclId, input: ?UnitInput) -> !ElabErr void {
+    let md = fc.metadata(decl)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+
+    if md.fields.len_usize() == 0usize {
+        if input is source? do {
+            if unpublished_fields(fc, decl, source) is result? do {
+                let (terms, kind, encoding) = result;
+                world.register(decl, kind, terms.as_slice(), .encoding = encoding);
+                return;
+            }
+        }
+    }
+    var fields = Vec<TermId>.with_capacity(md.fields.len_usize());
+    for j in 0usize..md.fields.len_usize() {
+        fields.push(fc.field_type(decl, j).ok_or(ElabErr.InvalidType)!);
+    }
+    world.register(decl, md.kind, fields.as_slice(), .encoding = md.encoding);
+}
+
+fn layout_failure(fc: *Fcu, world: *PoolLayoutWorld, core: TermId) -> !ElabErr ?LayoutErr {
+    while true {
+        if world.layout_of(core) is error reason do {
+            let decl? = world.missing_definition() else { return reason; }
+            load_definition(fc, world, decl, null)!;
+        } else {
+            return null;
+        }
+    }
+    null
+}
+
 pub fn validate_layouts(
     pt: *PerThread<fc>,
     input: UnitInput,
@@ -214,19 +263,6 @@ pub fn validate_layouts(
 
     return while entries.is_empty();
     var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = fc.target.*.pointer_bytes().as(u32));
-    for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
-        let decl = DeclId.new(i.as(u32)).unwrap();
-        let meta = fc.metadata(decl)! {
-            _ => return error ElabErr.InvalidDeclaration,
-        }
-
-        var terms = Vec<TermId>.new();
-        for j in 0usize..meta.fields.len_usize() {
-            terms.push(fc.field_type(decl, j).ok_or(ElabErr.InvalidType)!);
-        }
-
-        world.register(decl, meta.kind, terms.as_slice(), .encoding = meta.encoding);
-    }
     var failed = false;
 
     for i in 0usize..entries.len() {
@@ -238,7 +274,8 @@ pub fn validate_layouts(
         }
         let direct = input.span(item.node);
 
-        if world.layout_of(core) is error reason do {
+        let failure = layout_failure(fc, world.ref, core)!;
+        if failure is reason? do {
             if reason == LayoutErr.RecursiveByValueCycle {
                 var path = Chain { fc: fc, input: input, root: id }
                 continue while not path.visit(core, 0usize);
@@ -256,13 +293,20 @@ pub fn validate_layouts(
 
                 for j in 0usize..sites.len() {
                     let t = fc.field_type(id, j).unwrap();
-                    if world.try_bit_width(t) matches error LayoutErr.UnsizedType {
-                        diagnostics
-                            .label(
-                                d.ref,
-                                input.span(sites.get(j).unwrap()),
-                                "this field has no fixed bit width",
-                            );
+                    -- The first invalid field stops the aggregate walk. A later
+                    -- label can require definitions the walk never encountered.
+                    while true {
+                        if world.try_bit_width(t) matches error LayoutErr.UnsizedType {
+                            diagnostics
+                                .label(
+                                    d.ref,
+                                    input.span(sites.get(j).unwrap()),
+                                    "this field has no fixed bit width",
+                                );
+                            break;
+                        }
+                        let decl? = world.missing_definition() else { break; }
+                        load_definition(fc, world.ref, decl, null)!;
                     }
                 }
 
