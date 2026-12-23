@@ -160,23 +160,23 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub spec fn bit_ranges_view(*self) -> MemoryView = self.bit_ranges.buffer();
+    pub spec fn bit_ranges_view(*self) -> MemoryView = self.bit_ranges.storage_view();
 
-    pub spec fn bit_range_slot_view(*self) -> MemoryView = self.bit_range_slot.buffer();
+    pub spec fn bit_range_slot_view(*self) -> MemoryView = self.bit_range_slot.storage_view();
 
-    pub spec fn pattern_domains_view(*self) -> MemoryView = self.pattern_domains.buffer();
+    pub spec fn pattern_domains_view(*self) -> MemoryView = self.pattern_domains.storage_view();
 
-    pub spec fn pattern_domain_slot_view(*self) -> MemoryView = self.pattern_domain_slot.buffer();
+    pub spec fn pattern_domain_slot_view(*self) -> MemoryView = self.pattern_domain_slot.storage_view();
 
     pub spec fn separated_view(*self) -> MemoryView = self.separated.buffer();
 
-    pub spec fn sep_buckets_view(*self) -> MemoryView = self.sep_buckets.buffer();
+    pub spec fn sep_buckets_view(*self) -> MemoryView = self.sep_buckets.storage_view();
 
-    pub spec fn sep_next_view(*self) -> MemoryView = self.sep_next.buffer();
+    pub spec fn sep_next_view(*self) -> MemoryView = self.sep_next.storage_view();
 
-    pub spec fn purities_view(*self) -> MemoryView = self.purities.buffer();
+    pub spec fn purities_view(*self) -> MemoryView = self.purities.storage_view();
 
-    pub spec fn purity_slot_view(*self) -> MemoryView = self.purity_slot.buffer();
+    pub spec fn purity_slot_view(*self) -> MemoryView = self.purity_slot.storage_view();
 
     pub fn new() -> Self {
         Self {

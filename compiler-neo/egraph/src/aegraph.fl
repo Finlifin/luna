@@ -376,11 +376,11 @@ where
 {
     pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
 
-    pub spec fn gvn_view(*self) -> MemoryView = self.gvn_entries.buffer();
+    pub spec fn gvn_view(*self) -> MemoryView = self.gvn_entries.storage_view();
 
-    pub spec fn gvn_buckets_view(*self) -> MemoryView = self.gvn_buckets.buffer();
+    pub spec fn gvn_buckets_view(*self) -> MemoryView = self.gvn_buckets.storage_view();
 
-    pub spec fn scope_view(*self) -> MemoryView = self.scope_marks.buffer();
+    pub spec fn scope_view(*self) -> MemoryView = self.scope_marks.storage_view();
 
     pub fn new(
         .max_nodes: u32 = DEFAULT_AE_MAX_NODES,

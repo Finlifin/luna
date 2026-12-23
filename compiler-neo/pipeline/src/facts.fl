@@ -171,7 +171,7 @@ where
 {
     pub spec fn slots_view(*self) -> MemoryView = self.slots.buffer();
 
-    pub spec fn active_view(*self) -> MemoryView = self.active_stack.buffer();
+    pub spec fn active_view(*self) -> MemoryView = self.active_stack.storage_view();
 
     pub fn new() -> Self {
         Self {

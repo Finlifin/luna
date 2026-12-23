@@ -440,19 +440,19 @@ where
 
     pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
 
-    pub spec fn uf_view(*self) -> MemoryView = self.uf_parent.buffer();
+    pub spec fn uf_view(*self) -> MemoryView = self.uf_parent.storage_view();
 
-    pub spec fn uf_undo_view(*self) -> MemoryView = self.uf_undo.buffer();
+    pub spec fn uf_undo_view(*self) -> MemoryView = self.uf_undo.storage_view();
 
-    pub spec fn class_undo_view(*self) -> MemoryView = self.class_undo.buffer();
+    pub spec fn class_undo_view(*self) -> MemoryView = self.class_undo.storage_view();
 
-    pub spec fn node_undo_view(*self) -> MemoryView = self.node_undo.buffer();
+    pub spec fn node_undo_view(*self) -> MemoryView = self.node_undo.storage_view();
 
-    pub spec fn pending_view(*self) -> MemoryView = self.pending_unions.buffer();
+    pub spec fn pending_view(*self) -> MemoryView = self.pending_unions.storage_view();
 
-    pub spec fn hashcons_view(*self) -> MemoryView = self.hashcons_buckets.buffer();
+    pub spec fn hashcons_view(*self) -> MemoryView = self.hashcons_buckets.storage_view();
 
-    pub spec fn hashcons_next_view(*self) -> MemoryView = self.hashcons_next.buffer();
+    pub spec fn hashcons_next_view(*self) -> MemoryView = self.hashcons_next.storage_view();
 
     pub fn new() -> Self {
         Self {
