@@ -1,0 +1,246 @@
+{-
+    Before scheduling and register allocation, thread a comparison through
+    a boolean join. For "a or b" / "a and b", one incoming edge carries a
+    constant while the other has just materialized a comparison. Keep both
+    arms (including all effects) in place, branch on the comparison flags
+    and leave the join as a forwarding block for the constant path.
+-}
+use errors.X86CodegenErr;
+use isel.X86MachOp;
+use isel_state.try_add_block_pred;
+use luna_base.{ExtraSlice, SymId}
+use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand, VReg}
+use regs.CondCode;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+pub fn try_thread_boolean_joins(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    var changed = false;
+    return false while func.block_count() < 5usize or not func.ssa_valid.*
+        or not func.edits.is_empty() or not func.edge_copies.is_empty() or not func.vreg_assigned.is_empty();
+    var uses = Vec<u32, .A = A, .allocator = alloc>.new();
+    for bi in 0usize..func.block_count() {
+        let join = MachBlockId.from_index(bi).unwrap();
+        var b = func.blocks.get(bi).unwrap();
+        continue while b.is_loop_header or b.params.len != 1u32 or b.preds.len != 2u32
+            or b.succs.len != 2u32 or b.insts.len != 3u32 or not b.edge_args.is_empty();
+        let arg = func.block_param_slice(join)[0usize].*;
+        let insts = func.block_inst_slice(join);
+        let test_id = insts[0usize].*;
+        let branch = insts[1usize].*;
+        let jump = insts[2usize].*;
+        let test_op = func.inst_row(test_id).unwrap().opcode;
+        let op = func.inst_row(branch).unwrap().opcode;
+        continue while (test_op != X86MachOp.test_rr64.code() and test_op != X86MachOp.test_rr32.code())
+            or (op != X86MachOp.jcc_z.code() and op != X86MachOp.jcc_nz.code())
+            or func.inst_row(jump).unwrap().opcode != X86MachOp.jmp.code();
+        let operands = func.inst_operands(test_id);
+        continue while operands.len() != 2usize or operands[0usize].*.as_vreg() != arg
+            or operands[1usize].*.as_vreg() != arg;
+        let taken = func.block_succ_slice(join)[0usize].*;
+        let fall = func.block_succ_slice(join)[1usize].*;
+        continue while taken == fall or taken == join or fall == join
+            or func.inst_operands(branch)[0usize].*.as_block() != taken
+            or func.inst_operands(jump)[0usize].*.as_block() != fall
+            or not func.block_param_slice(taken).is_empty() or not func.block_param_slice(fall).is_empty();
+
+        -- Count only reachable instruction and edge operands. The backing
+        -- stores can also contain older versions of patched blocks.
+        if uses.is_empty() {
+            uses.try_reserve(func.vreg_count())!;
+            for _ in 0usize..func.vreg_count() { uses.try_push(0u32)!; }
+            for k in 0usize..func.block_count() {
+                let id = MachBlockId.from_index(k).unwrap();
+                let ids = func.block_inst_slice(id);
+                for j in 0usize..ids.len() {
+                    let ops = func.inst_operands(ids[j].*);
+                    for i in 0usize..ops.len() {
+                        let operand = ops[i].*;
+                        continue while not operand.is_use();
+                        let reg? = operand.as_vreg() else { continue; }
+                        uses.set(reg.index(), uses.get(reg.index()).unwrap() + 1u32);
+                    }
+                }
+                let edges = func.blocks.get(k).unwrap().edge_args;
+                for j in edges.start_usize()..edges.end_usize() {
+                    let v = func.edge_args.get(j).unwrap();
+                    uses.set(v.index(), uses.get(v.index()).unwrap() + 1u32);
+                }
+            }
+        }
+        continue while uses.get(arg.index()).unwrap() != 2u32;
+        for direction in 0usize..2usize {
+            let constant = func.block_pred_slice(join)[direction].*;
+            let dynamic = func.block_pred_slice(join)[1usize - direction].*;
+            continue while constant == dynamic or constant == join or dynamic == join
+                or constant == taken or constant == fall or dynamic == taken or dynamic == fall;
+            var c = func.blocks.get(constant.index()).unwrap();
+            var d = func.blocks.get(dynamic.index()).unwrap();
+            continue while c.succs.len != 1u32 or d.succs.len != 1u32
+                or c.edge_args.len != 1u32 or d.edge_args.len != 1u32
+                or func.block_succ_slice(constant)[0usize].* != join
+                or func.block_succ_slice(dynamic)[0usize].* != join
+                or d.insts.len < 3u32 or c.insts.is_empty();
+            let value = func.block_edge_args_for_succ(constant, 0usize)[0usize].*;
+            let id? = func.vreg_def_inst.get(value.index()).unwrap() else { continue; }
+            continue while func.inst_row(id).unwrap().opcode != X86MachOp.mov_ri32.code();
+            let imm = func.inst_operands(id)[1usize].*.payload;
+            continue while imm > 1u32;
+            let result = func.block_edge_args_for_succ(dynamic, 0usize)[0usize].*;
+            let end = d.insts.end_usize();
+            let cmp = func.block_insts.get(end - 3usize).unwrap();
+            let set = func.block_insts.get(end - 2usize).unwrap();
+            let old = func.block_insts.get(end - 1usize).unwrap();
+            continue while uses.get(result.index()).unwrap() != 1u32
+                or not func.inst_row(cmp).unwrap().flags.defs_flags
+                or func.inst_row(set).unwrap().opcode != X86MachOp.setcc_r8.code()
+                or func.inst_row(old).unwrap().opcode != X86MachOp.jmp.code()
+                or func.inst_operands(old)[0usize].*.as_block() != join
+                or func.inst_operands(set)[0usize].*.as_vreg() != result;
+            let condition? = CondCode.from_u8(func.inst_operands(set)[1usize].*.payload.as(u8)) else {
+                continue;
+            }
+            let zero = op == X86MachOp.jcc_z.code();
+            let cc = if zero { condition.invert() } else { condition }
+            let keep_taken = zero == (imm == 0u32);
+            let keep = if keep_taken { taken } else { fall }
+            let other = if keep_taken { fall } else { taken }
+            let preds = func.blocks.get(other.index()).unwrap().preds;
+            var replace: ?usize = null;
+            for k in preds.start_usize()..preds.end_usize() {
+                if func.block_preds.get(k).unwrap() == join {
+                    replace = k;
+                }
+            }
+            let pred_idx? = replace else { continue; }
+
+            -- Transfer the join's two outgoing edges to the comparison.
+            -- Reuse the comparison's old single-successor slot for the
+            -- residual jump. Each edge slice still has exactly one owner.
+            var flags = MachInstFlags.empty();
+            flags.is_terminator = true;
+            flags.uses_flags = true;
+            let fused = func.try_push_inst(
+                X86MachOp.jcc_cc.code(),
+                [MachOperand.branch_target(taken), MachOperand.imm_i32(cc.raw_u8().as(i32))].as_slice(),
+                .flags = flags,
+            )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            flags.uses_flags = false;
+            let forward = func.try_push_inst(
+                X86MachOp.jmp.code(), [MachOperand.branch_target(keep)].as_slice(), .flags = flags,
+            )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            func.block_insts.set(end - 2usize, fused);
+            func.block_insts.set(end - 1usize, jump);
+            func.vreg_def_inst.set(result.index(), null);
+            func.block_insts.set(b.insts.start_usize(), forward);
+            func.block_succs.set(d.succs.start_usize(), keep);
+            func.block_preds.set(b.preds.start_usize(), constant);
+            func.block_preds.set(pred_idx, dynamic);
+            let single = d.succs;
+            d.succs = b.succs;
+            d.edge_args = ExtraSlice.EMPTY;
+            c.edge_args = ExtraSlice.EMPTY;
+            b.preds.len = 1u32;
+            b.succs = single;
+            b.params = ExtraSlice.EMPTY;
+            b.insts.len = 1u32;
+            func.blocks.set(dynamic.index(), d);
+            func.blocks.set(constant.index(), c);
+            func.blocks.set(bi, b);
+            try_add_block_pred(func, keep, dynamic)!;
+            -- The new cross-edge leaves the original series-parallel
+            -- decomposition. Use CFG-based allocation for this function.
+            func.spl_root.* = null;
+            changed = true;
+            break;
+        }
+    }
+    changed
+}
+
+test short_circuit_joins_preserve_extra_uses_and_branch_polarity {
+    for mode in 0usize..3usize {
+        var f = MachFunc.new(SymId.empty);
+        let constant = f.add_block().unwrap();
+        let dynamic = f.add_block().unwrap();
+        let join = f.add_block().unwrap();
+        let yes = f.add_block().unwrap();
+        let no = f.add_block().unwrap();
+        let x = f.new_vreg(.gpr64).unwrap();
+        let value = f.new_vreg(.gpr64).unwrap();
+        let result = f.new_vreg(.gpr64).unwrap();
+        let param = f.new_vreg(.gpr64).unwrap();
+        var end = MachInstFlags.empty();
+        end.is_terminator = true;
+        var cmp_flags = MachInstFlags.empty();
+        cmp_flags.defs_flags = true;
+        var read_flags = MachInstFlags.empty();
+        read_flags.uses_flags = true;
+        let literal = f.push_inst(X86MachOp.mov_ri32.code(),
+            [MachOperand.def_reg(value, .gpr64), MachOperand.imm_i32(1i32)].as_slice()).unwrap();
+        let cjump = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(join)].as_slice(), .flags = end).unwrap();
+        let cmp = f.push_inst(X86MachOp.cmp_ri32.code(),
+            [MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(10i32)].as_slice(), .flags = cmp_flags).unwrap();
+        let set = f.push_inst(X86MachOp.setcc_r8.code(),
+            [MachOperand.def_reg(result, .gpr64), MachOperand.imm_i32(CondCode.b.raw_u8().as(i32))].as_slice(),
+            .flags = read_flags).unwrap();
+        let djump = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(join)].as_slice(), .flags = end).unwrap();
+        let check = f.push_inst(X86MachOp.test_rr64.code(),
+            [MachOperand.use_reg(param, .gpr64), MachOperand.use_reg(param, .gpr64)].as_slice(),
+            .flags = cmp_flags).unwrap();
+        let opcode = if mode == 1usize { X86MachOp.jcc_z } else { X86MachOp.jcc_nz }
+        let jump = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(no)].as_slice(), .flags = end).unwrap();
+        end.uses_flags = true;
+        let branch = f.push_inst(opcode.code(), [MachOperand.branch_target(yes)].as_slice(), .flags = end).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(constant, [literal, cjump].as_slice(), regs,
+            [join].as_slice(), blocks, [value].as_slice()).unwrap();
+        f.set_block_contents(dynamic, [cmp, set, djump].as_slice(), [x].as_slice(),
+            [join].as_slice(), blocks, [result].as_slice()).unwrap();
+        f.set_block_contents(join, [check, branch, jump].as_slice(), [param].as_slice(),
+            [yes, no].as_slice(), [constant, dynamic].as_slice(), regs).unwrap();
+        var tail = Vec<MachInstId>.new();
+        if mode >= 2usize {
+            let extra = param;
+            tail.push(f.push_inst(X86MachOp.test_rr64.code(),
+                [MachOperand.use_reg(extra, .gpr64), MachOperand.use_reg(extra, .gpr64)].as_slice(),
+                .flags = cmp_flags).unwrap());
+        }
+        f.set_block_contents(yes, tail.as_slice(), regs, blocks, [join].as_slice(), regs).unwrap();
+        f.set_block_contents(no, Slice<MachInstId>.empty(), regs, blocks, [join].as_slice(), regs).unwrap();
+        let changed = try_thread_boolean_joins(f.ref)! { _ => std.panic.panic("threading failed"), }
+        std.panic.assert_eq(changed, mode != 2usize);
+        if mode >= 2usize {
+            std.panic.assert_eq(f.block_inst_slice(dynamic)[1usize].*, set);
+            std.panic.assert_eq(f.block_param_slice(join).len(), 1usize);
+            continue;
+        }
+        let fused = f.block_inst_slice(dynamic)[1usize].*;
+        let cc = if mode == 1usize { CondCode.ae } else { CondCode.b }
+        std.panic.assert_eq(f.inst_row(fused).unwrap().opcode, X86MachOp.jcc_cc.code());
+        std.panic.assert_eq(f.inst_operands(fused)[1usize].*.payload, cc.raw_u8().as(u32));
+        std.panic.assert(f.block_param_slice(join).is_empty());
+        let target = if mode == 1usize { no } else { yes }
+        std.panic.assert_eq(f.block_succ_slice(join)[0usize].*, target);
+        std.panic.assert_eq(f.block_pred_slice(target).len(), 2usize);
+    }
+}
