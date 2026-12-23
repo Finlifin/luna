@@ -834,10 +834,21 @@ pub fn main() -> i32 {
     if builtin.mem.checked_stride_of(Padded) != 32usize { return 6i32; }
     if builtin.mem.align_up_usize(top, 2usize).is_some() { return 7i32; }
     if builtin.mem.checked_mul_usize(top, 2usize).is_some() { return 8i32; }
+    if builtin.mem.checked_mul_usize(top, 0usize) != 0usize { return 9i32; }
+    if builtin.mem.checked_mul_usize(0usize, top) != 0usize { return 10i32; }
+    if builtin.mem.checked_mul_usize(top, 1usize) != top { return 11i32; }
+    let limit = top / 3usize;
+    if builtin.mem.checked_mul_usize(limit, 3usize) != top { return 12i32; }
+    if builtin.mem.checked_mul_usize(limit + 1usize, 3usize).is_some() { return 13i32; }
+    if builtin.mem.checked_mul_usize(2usize, top).is_some() { return 14i32; }
     42i32
 }
 "#;
-    for opt in [OptimizationLevel::O0, OptimizationLevel::O1] {
+    for opt in [
+        OptimizationLevel::O0,
+        OptimizationLevel::O1,
+        OptimizationLevel::O2,
+    ] {
         let out = build_and_run("target_stride", src, opt);
         assert_eq!(out.status.code(), Some(42), "{opt:?}: {out:?}");
     }

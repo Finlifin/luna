@@ -39,6 +39,7 @@ pub struct Slice where T {
     raw_len: usize,
 }
 
+^attrs.compilation.inline_always
 fn slot_address(comptime T: Type, base: usize, index: usize) -> usize {
     -- The layout query resolves at specialization. The dynamic index
     -- and base still require checked arithmetic.
@@ -385,6 +386,7 @@ impl Slice<T> where T {
         self.raw_len.* == 0
     }
 
+    ^attrs.compilation.inline_always
     pub fn as_addr(*self) -> usize {
         if Type.size_of(T) == 0 or self.raw_len.* == 0 {
             return Type.align_of(T);
@@ -392,6 +394,7 @@ impl Slice<T> where T {
         self.raw_addr.*
     }
 
+    ^attrs.compilation.inline_always
     pub fn get_ref(*self, index: usize) -> &self.* ?*T {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;

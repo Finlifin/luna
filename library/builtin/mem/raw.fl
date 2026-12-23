@@ -1,4 +1,4 @@
-use bindings.{compile_error, try_u128_to_usize, usize_representation}
+use bindings.{compile_error, usize_representation}
 use mem.manually_drop.ManuallyDropStorage;
 use mem.maybe_uninit.MaybeUninitStorage;
 use numeric.math_ext;
@@ -153,43 +153,13 @@ pub pure fn checked_sub_usize(a: usize, b: usize) -> ?usize {
     a - b
 }
 
+-- Put the usual constant stride in the divisor. The nonzero guard
+-- makes the quotient valid at every target width, including 128 bits.
+^attrs.compilation.inline_always
 pub pure fn checked_mul_usize(a: usize, b: usize) -> ?usize {
-    let raw_a = usize_representation(a);
-    let raw_b = usize_representation(b);
-    let zero: usize = 0;
-    if raw_a == 0 {
-        return zero;
-    }
-    if raw_b == 0 {
-        return zero;
-    }
-    let max64: u128 = 18446744073709551615;
-    if raw_a <= max64 {
-        if raw_b <= max64 {
-            return try_u128_to_usize(raw_a * raw_b);
-        }
-    }
-    let half: u128 = 18446744073709551616;
-    let a_hi = raw_a / half;
-    let a_lo = raw_a % half;
-    let b_hi = raw_b / half;
-    let b_lo = raw_b % half;
-    if a_hi != 0 {
-        if b_hi != 0 {
-            return null;
-        }
-    }
-    let low_prod = a_lo * b_lo;
-    let cross = if a_hi != 0 { a_hi * b_lo } else { a_lo * b_hi }
-    if cross > max64 {
-        return null;
-    }
-    let high_shifted = cross * half;
-    let u128_max: u128 = 340282366920938463463374607431768211455;
-    if low_prod > u128_max - high_shifted {
-        return null;
-    }
-    try_u128_to_usize(high_shifted + low_prod)
+    return 0usize while b == 0usize;
+    return null while a > usize_max() / b;
+    a *% b
 }
 
 pub pure fn align_up_usize(value: usize, align: usize) -> ?usize {
@@ -253,6 +223,7 @@ pub unsafe fn zeroed(comptime T: Type) -> T {
     raw_read(T, ptr_addr(storage.ref))
 }
 
+^attrs.compilation.inline_always
 pub unsafe fn ptr_add(ptr: *T, count: usize) -> &ptr *T
 where
     T,

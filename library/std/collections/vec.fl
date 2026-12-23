@@ -25,6 +25,7 @@ where
     raw_cap: usize,
 }
 
+^attrs.compilation.inline_always
 pure fn slot_address(comptime T: Type, base: usize, index: usize) -> usize {
     let size = Type.size_of(T);
     return Type.align_of(T) while size == 0usize;
@@ -165,6 +166,7 @@ where
         self.raw_len.* == 0usize
     }
 
+    ^attrs.compilation.inline_always
     pub fn as_addr(*self) -> usize
     where
         outcomes read(self),
@@ -187,6 +189,7 @@ where
         unsafe { Slice<T>.from_raw_parts(self.as_addr(), self.raw_len.*) }
     }
 
+    ^attrs.compilation.inline_always
     pub fn get_ref(*self, index: usize) -> &self.buffer() ?*T
     where
         outcomes read(self),
