@@ -950,15 +950,18 @@ fn check_locals(
     -- outlives one call; its owner performs the final cleanup.
     var ownership = Captures {}
     let sequence = Captures.order(body, graph)!;
+    var program = Program.new(body, graph);
     for position in 0usize..sequence.len() {
-        let region = graph.regions[sequence.get(position).unwrap()].*;
-        let program = Program.new(fc, body, graph, region, copy_locals.as_slice())!;
+        let rid = sequence.get(position).unwrap();
+        let region = graph.regions[rid].*;
+        program.prepare(fc, body, graph, rid, copy_locals.as_slice())!;
 
         -- Spec bodies observe values without acquiring runtime ownership.
         -- Still check initialization on every path. Calls, memory effects
         -- and purity remain obligations of the other verification passes.
         if is_spec and region.closure.is_none() {
-            for i in 0usize..locals.len() {
+            for j in 0usize..program.active.len() {
+                let i = program.active[j].*;
                 let meta = locals[i].*;
                 let life = program.locals.get(i).unwrap();
                 continue while meta.is_comptime or meta.is_env_param or life.observed or not life.active;
@@ -978,12 +981,11 @@ fn check_locals(
         }
 
         let context = ownership.begin(program.ref);
-        var cursor = n;
+        var cursor = program.members[rid].len();
 
         while cursor > 0usize {
             cursor -= 1usize;
-            let id = ExprId.new(cursor.as(u32)).unwrap();
-            continue while not graph.active(id, region);
+            let id = ExprId.new(program.members[rid][cursor].*.as(u32)).unwrap();
             let consumer? = graph.parent(id) else { continue; }
 
             -- A borrowed local read does not transfer ownership into a temporary;
@@ -1045,9 +1047,10 @@ fn check_locals(
             }
         }
 
-        var i = locals.len();
-        while i > 0usize {
-            i -= 1usize;
+        var remaining = program.active.len();
+        while remaining > 0usize {
+            remaining -= 1usize;
+            let i = program.active[remaining].*;
 
             let meta = locals[i].*;
             var life = program.locals.get(i).unwrap();
@@ -1277,7 +1280,9 @@ fn check_locals(
 -- storage. Captures use the same transfer as explicit move expressions.
 impl Machine {
     fn check_borrows(*self, slot: Slot, body: *BodyIr, graph: *Cfg, program: *Program) -> !VerifyErr void {
-        for i in 0usize..program.events.len() {
+        let uses = program.by_local[slot.local.index()];
+        for pos in 0usize..uses.len() {
+            let i = uses[pos].*;
             let event = self.event(program, i, slot);
             continue while event.action != .borrow
                 or event.local != slot.local
