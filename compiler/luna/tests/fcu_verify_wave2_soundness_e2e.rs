@@ -500,6 +500,95 @@ fn main() -> i32 {
 }
 
 #[test]
+fn loop_back_edges_distinguish_fresh_drop_owners_from_carried_bindings() {
+    let dir = fresh_temp_dir("loop-drop-owners");
+    let src = r#"
+use std.prelude.*;
+
+struct Mark { trace: *i32, tag: i32 }
+
+impl Drop for Mark {
+    fn drop(*self) {
+        let trace = self.trace.*;
+        trace.* = trace.* * 10i32 + self.tag.*;
+    }
+}
+
+fn fallthrough() -> i32 {
+    var trace = 0i32;
+    do {
+        var best = Mark { trace: trace.ref, tag: 1i32 };
+        for i in 1i32..5i32 {
+            let candidate = Mark { trace: trace.ref, tag: i + 1i32 }
+            if i % 2i32 == 1i32 {
+                best = candidate;
+            }
+        }
+    }
+    trace
+}
+
+fn explicit_continue() -> i32 {
+    var trace = 0i32;
+    do {
+        var best = Mark { trace: trace.ref, tag: 1i32 };
+        -- Start moved out. The second installation must clean up the first.
+        do { let _initial = best; }
+        var i = 0i32;
+        while i < 4i32 {
+            i += 1i32;
+            let candidate = Mark { trace: trace.ref, tag: i + 1i32 }
+            if i % 2i32 == 1i32 {
+                best = candidate;
+            }
+            continue;
+        }
+    }
+    trace
+}
+
+pub fn main() -> i32 {
+    -- Initial best, unused 3, overwritten 2, unused 5, final 4.
+    return 1i32 while fallthrough() != 13254i32;
+    return 2i32 while explicit_continue() != 13254i32;
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O3] {
+        let rc = build_and_run_case(&dir, "fresh_loop_drop", src, opt);
+        assert_eq!(
+            rc, 0,
+            "wrong drop sequence at {opt:?} (1 fallthrough, 2 continue)"
+        );
+    }
+}
+
+#[test]
+fn loop_back_edges_reject_unreinitialized_outer_move_on_continue() {
+    let dir = fresh_temp_dir("loop-outer-move");
+    let src = r#"
+struct Mark { tag: i32 }
+impl Drop for Mark { fn drop(*self) {} }
+
+pub fn main() -> i32 {
+    let outer = Mark { tag: 1i32 }
+    var i = 0i32;
+    while i < 4i32 {
+        i += 1i32;
+        let _taken = outer;
+        continue;
+    }
+    0i32
+}
+"#;
+    let (errs, diags) = check_case(&dir, "outer_move_on_continue", src);
+    assert!(
+        errs > 0 && diags.contains("E7406"),
+        "expected E7406, got {diags}"
+    );
+}
+
+#[test]
 fn issue_0192_match_guard_cannot_overwrite_scrutinee_directly_or_via_ptr() {
     let dir = fresh_temp_dir("issue-0192");
 

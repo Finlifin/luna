@@ -2094,12 +2094,19 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                     }
                     if !back_edges.is_empty() {
-                        let local_count = header_state.locals.len();
-                        for i in 0..local_count {
-                            if self.local_is_copy[i] && !header_state.locals[i].is_oneshot_closure {
+                        // Only owners already in scope at loop entry carry cleanup obligations
+                        // across iterations. The probe's locals vector also contains slots for
+                        // bindings that ended on fallthrough or continue. Widening those slots
+                        // would suppress SetDropFlag at their next successful initialization.
+                        let owners = state.scopes.iter().flat_map(|scope| &scope.locals);
+                        for &local in owners {
+                            let i = local.index();
+                            if i >= header_state.locals.len()
+                                || (self.local_is_copy[i]
+                                    && !header_state.locals[i].is_oneshot_closure)
+                            {
                                 continue;
                             }
-                            let local = LocalIdx::new(i as u32);
                             let needs_drop = self.local_needs_drop[i];
                             let local_ty = self.body.locals[i].ty.core;
                             match header_state.locals[i].state.clone() {
