@@ -699,32 +699,9 @@ where
                 cur = tmp;
             }
             if width_bytes == 1u32 or width_bytes == 2u32 or width_bytes == 4u32 {
-                let mask64: u64 = width_bytes match {
-                    1u32 => 0xFFu64,
-                    2u32 => 0xFFFFu64,
-                    _ => 0xFFFF_FFFFu64,
-                }
-                let mv = self.try_emit_load_imm64(insts, mask64)!;
-                let a_in = self.try_copy_gpr(insts, cur)!;
-                var af = MachInstFlags.empty();
-                af.is_two_addr = true;
-                af.is_commutable = true;
-                af.defs_flags = true;
-                let aid = self
-                    .func
-                    .try_push_inst(
-                        X86MachOp.and_rr64.code(),
-                        [
-                            MachOperand.def_reg(dst, RegClass.gpr64),
-                            MachOperand.tied_use(a_in, RegClass.gpr64, 0u8),
-                            MachOperand.use_reg(mv, RegClass.gpr64),
-                        ]
-                            .as_slice(),
-                        .flags = af,
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(aid)!;
+                let width = width_bytes * 8u32;
+                let fits = self.unsigned_register_width(graph, src_v) <= sh_bits + width;
+                self.try_emit_unsigned_copy(insts, cur, dst, out_slot, width, fits)!;
             } else {
                 var cf = MachInstFlags.empty();
                 cf.is_copy = true;

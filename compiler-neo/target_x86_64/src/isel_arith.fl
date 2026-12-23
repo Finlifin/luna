@@ -880,26 +880,54 @@ where
     fn unsigned_register_width(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
-        value: FlowValId,
+        source: FlowValId,
     ) -> u32
     where
         FA: Type,
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
-        let fallback = if self.is_zext32_val(value) { 32u32 } else { 64u32 }
-        return fallback while not value.is_node_out();
-        let id? = FlowNodeId.from_index(value.slot_index()) else { return fallback; }
-        let op? = graph.op_of(id) else { return fallback; }
-        let packet? = graph.decode_packet(id) else { return fallback; }
-        if op == .bit_slice and packet.val_in.len_usize() == 1usize {
-            let start? = graph.packet_aux(packet, 0usize) else { return fallback; }
-            let end? = graph.packet_aux(packet, 1usize) else { return fallback; }
-            if start < end and end <= 64u32 { return end - start; }
-        }
-        if op == .mem_load and fallback == 32u32 {
-            let bytes = graph.packet_aux(packet, 1usize).unwrap_or(0u32);
-            if bytes == 1u32 or bytes == 2u32 { return bytes * 8u32; }
+        var value = source;
+        var fallback = 64u32;
+        -- Bound work on deep chains. Only follow wrappers lowered as
+        -- register copies. A zero high concat does not truncate the low word.
+        for _ in 0usize..6usize {
+            if self.is_zext32_val(value) { fallback = 32u32; }
+            return fallback while not value.is_node_out();
+            let id? = FlowNodeId.from_index(value.slot_index()) else { return fallback; }
+            let op? = graph.op_of(id) else { return fallback; }
+            let packet? = graph.decode_packet(id) else { return fallback; }
+            if op == .record_make and packet.val_in.len_usize() == 1usize {
+                value = graph.packet_val_in(packet, 0usize).unwrap();
+                continue;
+            }
+            if op == .bit_concat and packet.val_in.len_usize() == 2usize {
+                let hi = graph.packet_val_in(packet, 0usize).unwrap();
+                return fallback while self.node_const_u64_of(hi) != 0u64;
+                value = graph.packet_val_in(packet, 1usize).unwrap();
+                continue;
+            }
+            if op == .bit_slice and packet.val_in.len_usize() == 1usize {
+                let start? = graph.packet_aux(packet, 0usize) else { return fallback; }
+                let end? = graph.packet_aux(packet, 1usize) else { return fallback; }
+                if start < end and end <= 64u32 { return end - start; }
+            }
+            if op == .field_get or op == .enum_tag_get or (op == .mem_load and fallback == 32u32) {
+                let index = if op == .field_get { 2usize } else { 1usize }
+                let bytes = graph.packet_aux(packet, index).unwrap_or(0u32);
+                if bytes == 1u32 or bytes == 2u32 or bytes == 4u32 { return bytes * 8u32; }
+            }
+            if op == .int_binary and FlowIntBinOp.from_code(graph.packet_aux(packet, 0usize).unwrap_or(0u32)) == FlowIntBinOp.bit_and {
+                for i in 0usize..2usize {
+                    let input? = graph.packet_val_in(packet, i) else { return fallback; }
+                    if self.node_const_u64_of(input) is mask? do {
+                        return 8u32 while mask <= 0xFFu64;
+                        return 16u32 while mask <= 0xFFFFu64;
+                        return 32u32 while mask <= 0xFFFF_FFFFu64;
+                    }
+                }
+            }
+            break;
         }
         fallback
     }

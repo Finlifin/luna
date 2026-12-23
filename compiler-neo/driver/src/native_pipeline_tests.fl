@@ -2055,6 +2055,25 @@ test native_opt_multitype {
     assert_native_tpde_and_max_opt_exit("opt-multitype", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_packed_width {
+    let source =
+        "struct Packed { a: u8, b: u8, c: u16, d: u32 }\n"
+        "struct Byte { value: u8 }\n"
+        "fn check(p: Packed) -> i32 {\n"
+        "    return 1i32 while p.a.as(u64) != 0xA5u64;\n"
+        "    return 2i32 while p.b.as(u64) != 0xF1u64;\n"
+        "    return 3i32 while p.c.as(u64) != 0xDCEFu64;\n"
+        "    return 4i32 while p.d.as(u64) != 0xFEDCBA98u64;\n"
+        "    let b = Byte { value: (p.b'bitvec and 0x7Fu8'bitvec).as(u8) }\n"
+        "    return 5i32 while b.value.as(u64) != 0x71u64;\n"
+        "    42i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    check(Packed { a: 0xA5u8, b: 0xF1u8, c: 0xDCEFu16, d: 0xFEDCBA98u32 })\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-packed_width", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
