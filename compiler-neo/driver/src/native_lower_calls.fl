@@ -189,6 +189,46 @@ impl:calls FlowLowerer {
         values
     }
 
+    -- Only the innermost installed binding is necessarily the head. A
+    -- request for any other operation must keep normal dynamic lookup.
+    fn specialize_direct_call(*self, symbol: SymId) -> !DriverErr SymId {
+        return symbol while self.bindings_in_scope.is_empty() or self.bound_call.*.is_some();
+        let binding = self.bindings_in_scope.get(self.bindings_in_scope.len() - 1usize).unwrap();
+        return symbol while self.active_ctx.* != binding.ctx;
+        let synth? = self.effect_synth.* else { return symbol; }
+        return symbol while synth.frozen.*;
+        for i in 0usize..synth.candidates.len() {
+            let item = synth.candidates.get(i).unwrap();
+            continue while item.symbol != symbol or item.key != binding.key;
+            for j in 0usize..synth.bound_calls.len() {
+                let prior = synth.bound_calls.get(j).unwrap();
+                return prior.symbol while prior.source.index == item.index and prior.arm == binding.arm;
+            }
+            let serial = synth.next_serial()!;
+            let name = std.fmt.format("flurry_bound_{}", serial);
+            let entry = self.runtime_symbol(name.as_str())!;
+            synth.bound_calls.push(native_lower.BoundCall {
+                source: item, arm: binding.arm, symbol: entry,
+                dispatch: luna_base.Digest128.hash_str(name.as_str()),
+            });
+            return entry;
+        }
+        symbol
+    }
+
+    -- The specialized entry is called only under this lexical head. Its
+    -- environment is dynamic per invocation, never embedded in the clone.
+    fn bind_direct_head(*self, rid: FlowRegionId, ctx: FlowValId, bound: native_lower.BoundCall) {
+        let span = ItemRelSpan.SYNTHETIC;
+        let word = self.ty_u64.*;
+        let head = self.emit_mem_load(rid, ctx, OSDC_CTX_EVIDENCE_HEAD_OFF, word, false, span, null);
+        let frame = self.emit_mem_load(rid, head, OSDC_EV_ENV_OFF, word, false, span, null);
+        let outer = self.emit_mem_load(rid, head, OSDC_EV_PREV_OFF, word, false, span, null);
+        self.bindings_in_scope.push(LocalBinding {
+            ctx: ctx, key: bound.source.key, arm: bound.arm, entry: head, frame: frame, outer: outer,
+        });
+    }
+
     fn lower_call_direct(
         *self,
         rid: FlowRegionId,
@@ -222,7 +262,8 @@ impl:calls FlowLowerer {
             args.push(ctx);
         }
         let val_ty = TypeId.from_term(pool, unwrap_effect_term(pool, ty.term())).unwrap_or(ty);
-        let callee_sym = self.lookup_inst_callee_symbol(inst, c.target);
+        let original = self.lookup_inst_callee_symbol(inst, c.target);
+        let callee_sym = self.specialize_direct_call(original)!;
         self.emit_apply_direct(rid, callee_sym, val_ty, args.as_slice(), span, inst)
     }
 
@@ -1195,18 +1236,13 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         origin: ?IirInstId,
         .known_arm: ?SymId = null,
+        .known_head: ?FlowValId = null,
     ) {
-        let saved =
-            self
-                .emit_mem_load(
-                    rid,
-                    ctx_ptr,
-                    OSDC_CTX_EVIDENCE_HEAD_OFF,
-                    self.ty_u64.*,
-                    false,
-                    span,
-                    origin,
-                );
+        let saved = if known_head is head? do {
+            head
+        } else {
+            self.emit_mem_load(rid, ctx_ptr, OSDC_CTX_EVIDENCE_HEAD_OFF, self.ty_u64.*, false, span, origin)
+        }
         self
             .emit_mem_store(
                 rid,
@@ -2176,6 +2212,7 @@ impl:calls FlowLowerer {
                 span,
                 inst,
                 .known_arm = known_arm,
+                .known_head = if self.bound_call.*.is_some() { entry_ptr } else { null },
             );
         self.check_direct_return(rid, ctx, span, inst)!;
         self.emit_load_from_out_ptr(rid, res_slot, val_ty, span, inst)

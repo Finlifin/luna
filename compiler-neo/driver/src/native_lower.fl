@@ -375,9 +375,48 @@ struct SyntheticFlowUnit {
     is_rt_helper: bool,
 }
 
+-- Specializations stay private to this emission session. The original
+-- entry and its unknown-evidence ABI remain available to other callers.
+struct DirectCandidate {
+    index: usize,
+    symbol: SymId,
+    key: u64,
+}
+
+derive Clone, Copy for DirectCandidate;
+
+struct BoundCall {
+    source: DirectCandidate,
+    arm: SymId,
+    symbol: SymId,
+    dispatch: Digest128,
+}
+
+derive Clone, Copy for BoundCall;
+
+fn direct_operation(u: *IirUnit) -> ?u64 {
+    return null while u.effect_row.*.term() == TermId.val_empty_effect_row
+        or u.behavior.has_capturing_effect.* or u.inst_count() > 128usize or unit_uses_ctx_intrinsics(u);
+    var key: ?u64 = null;
+    for i in 0usize..u.inst_count() {
+        let id? = IirInstId.from_index(i) else { continue; }
+        let view = IirInstView<.unit = u> { id: id }
+        if view is .effect_request(er) do {
+            return null while er.abi != .direct;
+            let k = native_lower_calls.effect_op_key(er.operation.raw_u32(), er.operation_arguments);
+            if key is prior? do { return null while prior != k; }
+            key = k;
+        }
+        return null while view matches .effect_handle(_) or .effect_run(_) or .effect_resume(_);
+    }
+    key
+}
+
 struct EffectSynthContext {
     -- Workers use only published symbols. New symbols and synthesized
     -- functions require deterministic numbering by the coordinator.
+    candidates: Vec<DirectCandidate> = Vec<DirectCandidate>.new(),
+    bound_calls: Vec<BoundCall> = Vec<BoundCall>.new(),
     frozen: bool = false,
     retry: bool = false,
     synth_units: Vec<SyntheticFlowUnit>,
@@ -1017,6 +1056,7 @@ struct FlowLowerer {
     arm_ret_bytes: u32,
     arm_terminated: bool,
     effect_scopes: Vec<ActiveEffectScope>,
+    bound_call: ?BoundCall = null,
     bindings_in_scope: Vec<native_lower_calls.LocalBinding> = Vec<native_lower_calls.LocalBinding>.new(),
     effect_synth: ?*EffectSynthContext,
 }
@@ -1480,6 +1520,11 @@ impl FlowLowerer {
         -- Seed single root `const_unit` value so child regions never emit redundant dead `const_unit` nodes.
         let _ = self.emit_const_unit(root_rid, ItemRelSpan.SYNTHETIC);
 
+        if self.bound_call.* is bound? do {
+            let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+            self.bind_direct_head(root_rid, ctx, bound);
+        }
+
         -- Pre-allocate zero-overhead-when-unused runtime drop flags & temp drop slots.
         self.prepare_drop_cells(root_rid)!;
 
@@ -1539,8 +1584,11 @@ fn lower_unit_structured(
     rodata: *RodataTable,
     is_entry_or_test: bool,
     .effect_synth: ?*EffectSynthContext = null,
+    .bound_call: ?BoundCall = null,
 ) -> !DriverErr StructuredLowerOutput {
-    var graph = FlowGraph.new(unit.physical_key.*, sym);
+    var physical = unit.physical_key.*;
+    if bound_call is bound? do { physical.dispatch_hash = bound.dispatch; }
+    var graph = FlowGraph.new(physical, sym);
     let state_plan = build_state_partition(graph.ref, unit, summary, summary_words);
 
     var state_words = Vec<u32>.with_capacity(graph.state_chain_count());
@@ -1626,6 +1674,7 @@ fn lower_unit_structured(
         arm_terminated: false,
         effect_scopes: Vec<ActiveEffectScope>.new(),
         effect_synth: effect_synth,
+        bound_call: bound_call,
     }
 
     lowerer.ref.lower_unit_body()!;

@@ -998,6 +998,31 @@ test native_opt_fp_chain {
     assert_native_tpde_and_max_opt_exit("opt-fp_chain", source, 42i32);
 }
 
+test native_opt_bound {
+    let source =
+        "effect offset(v: i32) -> i32;\n"
+        "fn twice(v: i32) -> #offset i32 {\n"
+        "    offset(v)# + offset(v + 1i32)#\n"
+        "}\n"
+        "fn run(delta: i32) -> i32 {\n"
+        "    var calls = 0i32;\n"
+        "    let value = twice(1i32)# {\n"
+        "        offset(v) => {\n"
+        "            calls += 1i32;\n"
+        "            v + delta\n"
+        "        },\n"
+        "    };\n"
+        "    value + calls\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = run(2i32);\n"
+        "    let b = run(5i32);\n"
+        "    let c = twice(4i32)# { offset(v) => v * 2i32, };\n"
+        "    a + b + c\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-bound", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
