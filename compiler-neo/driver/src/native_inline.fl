@@ -415,6 +415,8 @@ fn is_spliceable_callee_graph(
     caller: *FlowGraph,
     call: FlowNodeId,
     callee: *FlowGraph,
+    callee_imports: Slice<SymId>,
+    allow_wrapper: bool,
     used: *Vec<u32>,
     sret: bool,
     allow_guard: bool,
@@ -450,6 +452,7 @@ fn is_spliceable_callee_graph(
     }
 
     var checked_forwarding = false;
+    var nested_call = false;
     for i in 0usize..callee.node_count() {
         let nid = FlowNodeId.from_index(i).unwrap();
         let hot? = callee.hot_row(nid) else { continue; }
@@ -467,11 +470,22 @@ fn is_spliceable_callee_graph(
             used.push(hot.data.as(u32));
             continue;
         }
-        if hot.op == .const_str
-            or (allow_guard and hot.op == .apply_direct and hot.result_ty.term() == TermId.ty_noreturn)
-        {
+        if hot.op == .const_str or hot.op == .apply_direct {
             let packet? = callee.decode_packet(nid) else { return false; }
             let idx? = callee.packet_aux(packet, 0usize) else { return false; }
+            if hot.op == .apply_direct {
+                if hot.result_ty.term() == TermId.ty_noreturn {
+                    return false while not allow_guard;
+                } else {
+                    -- Replacing the wrapper must not multiply call sites.
+                    -- A real call stays in the graph with its original ABI,
+                    -- after remapping its symbol into the caller's imports.
+                    return false while not allow_wrapper or nested_call or idx.as(usize) >= callee_imports.len();
+                    let target = callee_imports[idx.as(usize)].*;
+                    return false while target == caller.symbol.* or target == callee.symbol.*;
+                    nested_call = true;
+                }
+            }
             used.push(idx);
             continue;
         }
@@ -1393,6 +1407,7 @@ fn try_splice_callee_graph(
     callee_imports: Slice<SymId>,
     caller_imports: Slice<SymId>,
     pending: *Vec<SymId>,
+    .allow_wrapper: bool = true,
 ) -> !DriverErr bool
 where
     requires separated(caller, callee_graph),
@@ -1406,14 +1421,14 @@ where
         let tx = callee_graph.begin_tx();
         let attempt = splice_single_exit(
             pool, caller, apply_nid, callee_graph, callee_summary, call_in_loop,
-            callee_imports, caller_imports, pending, .guarded = true,
+            callee_imports, caller_imports, pending, .allow_wrapper = allow_wrapper, .guarded = true,
         );
         tx.rollback(callee_graph);
         return attempt;
     }
     splice_single_exit(
         pool, caller, apply_nid, callee_graph, callee_summary, call_in_loop,
-        callee_imports, caller_imports, pending,
+        callee_imports, caller_imports, pending, .allow_wrapper = allow_wrapper,
     )
 }
 
@@ -1427,6 +1442,7 @@ fn splice_single_exit(
     callee_imports: Slice<SymId>,
     caller_imports: Slice<SymId>,
     pending: *Vec<SymId>,
+    .allow_wrapper: bool = true,
     .guarded: bool = false,
 ) -> !DriverErr bool
 where
@@ -1459,7 +1475,10 @@ where
     -- Tiny indirect-return accessors also shed an entire result copy.
     let allow_guard = call_in_loop or callee_summary.hint.* == .always
         or (sret and callee_graph.node_count() <= 16usize);
-    return false while not is_spliceable_callee_graph(caller, apply_nid, callee_graph, used.ref, sret, allow_guard);
+    return false while not is_spliceable_callee_graph(
+        caller, apply_nid, callee_graph, callee_imports, allow_wrapper and not callee_summary.is_recursive.*,
+        used.ref, sret, allow_guard,
+    );
 
     var call_args = Vec<FlowValId>.new();
     for ai in 0usize..apply_pkt.val_in.len_usize() {
@@ -1824,6 +1843,8 @@ fn run_cross_cgu_inlining_round(
     summaries: *Vec<InlineSummary>,
     dep_hashes: *Vec<Digest128>,
     round: u32,
+    .previous_end: usize = 0usize,
+    .allow_wrapper: bool = true,
 ) -> !DriverErr InlineRoundResult
 where
     requires separated(caller, callee_graphs),
@@ -1845,8 +1866,8 @@ where
         continue while imp_idx >= caller_imports.len();
         let callee_sym = caller_imports[imp_idx].*;
         let si? = positions.get(callee_sym) else { continue; }
-        -- A rejected leaf cannot become spliceable until its summary changes.
-        continue while changed_at[si].* < round;
+        -- Only old sites can reuse a rejection from an earlier round.
+        continue while i < previous_end and changed_at[si].* < round;
         let in_loop = region_is_inside_loop(caller, hot.region);
         let callee_sum = summaries.get_ref(si).unwrap();
         continue while callee_sum.callee_key.* == caller.physical_key.*;
@@ -1879,6 +1900,7 @@ where
                             metas[si].import_syms.as_slice(),
                             caller_imports,
                             pending,
+                            .allow_wrapper = allow_wrapper,
                         );
                     callee_graphs.push(callee_flow);
                     let _ = callee_graphs.swap(si, callee_graphs.len() - 1usize);

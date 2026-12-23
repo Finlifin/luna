@@ -585,6 +585,57 @@ fn assert_inline_result(path: str, source: str) {
     std.panic.assert(not body.contains("(op apply_direct)"));
 }
 
+test native_opt_nested_direct_import {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn seed(hits: *i32) -> i32 {\n"
+        "    hits.* = hits.* * 10i32 + 1i32;\n"
+        "    18i32\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn twice(x: i32, hits: *i32) -> i32 {\n"
+        "    hits.* = hits.* * 10i32 + 2i32;\n"
+        "    x * 2i32\n"
+        "}\n"
+        "fn adjusted(x: i32, hits: *i32) -> i32 {\n"
+        "    let y = twice(x, hits);\n"
+        "    y + 6i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var hits = 0i32;\n"
+        "    let x = seed(hits.ref);\n"
+        "    let value = adjusted(x, hits.ref);\n"
+        "    return 1i32 while hits != 12i32;\n"
+        "    value\n"
+        "}\n";
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    let path = std.fmt.format("/tmp/luna-nested-direct-{}.fl", std.process.id());
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    let run = engine.execute_semantic(.run_cmd, req).unwrap();
+    std.panic.assert(run.diagnostics.is_empty());
+    std.panic.assert_eq(run.exit_code, 42i32);
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let (_, tail) = dump.payload.as_str().split_once("(flow-graph (symbol \"main\")").unwrap();
+    let body = if tail.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        tail
+    }
+    -- Both non-inlineable calls survive in order. The addition from
+    -- adjusted is in main, with twice imported after seed.
+    std.panic.assert(body.contains("(val 6)"));
+    let (_, after_seed) = body.split_once("(op apply_direct)").unwrap();
+    let (_, after_twice) = after_seed.split_once("(op apply_direct)").unwrap();
+    std.panic.assert(not after_twice.contains("(op apply_direct)"));
+}
+
 test native_opt_prune_returned_root {
     let path = std.fmt.format("/tmp/luna-prune-returned-root-{}.fl", std.process.id());
     let source =

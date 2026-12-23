@@ -470,17 +470,24 @@ where
     -- Only revisit callers whose imports changed in the preceding round.
     var positions = std.collections.HashMap<SymId, usize>.with_capacity(unit_syms.len());
     var changed_at = Vec<u32>.with_capacity(unit_syms.len());
+    -- Node IDs are append-only. Newly cloned calls have never been
+    -- evaluated against the imported callee, even if it did not change.
+    var scanned = Vec<usize>.with_capacity(unit_syms.len());
     for i in 0usize..unit_syms.len() {
         let sym = unit_syms[i].*;
         if not positions.contains_key(sym) {
             let _ = positions.insert(sym, i);
         }
         changed_at.push(0u32);
+        scanned.push(0usize);
     }
+    -- Prefer optimized leaves before exposing nested calls in the caller.
+    -- Switching eligibility invalidates every cached rejection once.
+    var wrapper_start = MAX_INLINE_ROUNDS;
     for round in 0u32..MAX_INLINE_ROUNDS {
         var any_inlined = false;
         for i in 0usize..metas.len() {
-            if round > 0u32 {
+            if round > 0u32 and round != wrapper_start and changed_at.get(i).unwrap() < round {
                 let imports = metas[i].import_syms;
                 var dirty = false;
                 for j in 0usize..imports.len() {
@@ -501,6 +508,8 @@ where
             let u = units[m.unit_idx.*];
             var pending = Vec<SymId>.new();
             var deps = Vec<Digest128>.new();
+            let previous_end = if round == wrapper_start { 0usize } else { scanned.get(i).unwrap() };
+            scanned.set(i, caller_flow.node_count());
             let round_res = run_cross_cgu_inlining_round(
                 fc.pool,
                 caller_flow.ref,
@@ -517,6 +526,8 @@ where
                 summaries,
                 deps.ref,
                 round,
+                .previous_end = previous_end,
+                .allow_wrapper = round >= wrapper_start,
             )! {
                 e => {
                     let dmsg = std.fmt.format("cross-CGU inlining round {} failed: {}", round, e'tag_name);
@@ -550,7 +561,10 @@ where
             let _ = flows.swap(i, flows.len() - 1usize);
             let _ = flows.pop();
         }
-        break while not any_inlined;
+        if not any_inlined {
+            break while round >= wrapper_start;
+            wrapper_start = round + 1u32;
+        }
     }
     (positions, changed_at)
 }
