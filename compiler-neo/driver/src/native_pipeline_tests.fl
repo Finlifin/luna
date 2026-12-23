@@ -943,6 +943,21 @@ test native_opt_pairs {
     assert_native_tpde_and_max_opt_exit("opt-pairs", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_guard {
+    let source =
+        "fn guarded(v: usize) -> usize {\n"
+        "    if v == 3usize { builtin.control.runtime_abort(); }\n"
+        "    v + 1usize\n"
+        "}\n"
+        "fn visit(n: usize) -> usize {\n"
+        "    var i = 0usize;\n"
+        "    while i < n { i = guarded(i); }\n"
+        "    i\n"
+        "}\n"
+        "pub fn main() -> i32 { visit(5usize).as(i32) }\n";
+    assert_native_tpde_and_max_opt_exit("opt-guard", source, 134i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

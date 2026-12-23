@@ -465,10 +465,14 @@ where
             var caller_flow = caller_val;
             let m = metas[i];
             let u = units[m.unit_idx.*];
+            var pending = Vec<SymId>.new();
+            var deps = Vec<Digest128>.new();
             let round_res = run_cross_cgu_inlining_round(
                 fc.pool,
                 caller_flow.ref,
                 m.import_syms.as_slice(),
+                metas,
+                pending.ref,
                 m.plan,
                 flow_features,
                 u.link_attrs.is_cold.*,
@@ -477,7 +481,7 @@ where
                 changed_at.as_slice(),
                 flows,
                 summaries,
-                m.dep_summary_hashes,
+                deps.ref,
                 round,
             )! {
                 e => {
@@ -485,6 +489,8 @@ where
                     return error codegen.failure(fc, u.key.decl.*, "max-opt inline", dmsg.as_str());
                 },
             }
+            m.import_syms.append(pending.ref);
+            m.dep_summary_hashes.append(deps.ref);
             m.frame_est_bytes.* = round_res.frame_est;
             if round_res.inlined > 0u32 {
                 any_inlined = true;
@@ -753,10 +759,13 @@ where
         while pending.pop() is item? do {
             var helper = item;
             var dependencies = Vec<Digest128>.new();
+            var extra = Vec<SymId>.new();
             let result = run_cross_cgu_inlining_round(
                 fc.pool,
                 helper.graph.ref,
                 helper.import_syms.as_slice(),
+                metas.ref,
+                extra.ref,
                 default_plan.ref,
                 flow_features,
                 false,
@@ -768,6 +777,7 @@ where
                 dependencies.ref,
                 0u32,
             )!;
+            helper.import_syms.append(extra.ref);
             helper.call_facts.local_frame_est_bytes = result.frame_est;
             effect_synth.synth_units.push(helper);
         }
