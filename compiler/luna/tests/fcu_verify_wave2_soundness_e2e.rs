@@ -500,6 +500,41 @@ fn main() -> i32 {
 }
 
 #[test]
+fn closure_parameter_flags_are_live_at_each_invocation() {
+    let dir = fresh_temp_dir("closure-drop-owners");
+    let src = r#"
+use std.prelude.*;
+
+struct Probe { count: *usize }
+impl Drop for Probe {
+    fn drop(*self) { self.count.*.* += 1usize; }
+}
+
+pub fn main() -> i32 {
+    var held_drops = 0usize;
+    var moved = 0usize;
+    var retained = 0usize;
+    let count = held_drops.ref;
+    let accept = |incoming: Probe, enabled: bool| -> void {
+        var held = Probe { count: count }
+        if enabled {
+            held = incoming;
+        }
+    }
+    accept(Probe { count: moved.ref }, true);
+    return 1i32 while held_drops != 1usize or moved != 1usize;
+    accept(Probe { count: retained.ref }, false);
+    return 2i32 while held_drops != 2usize or retained != 1usize;
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O3] {
+        let rc = build_and_run_case(&dir, "closure_parameter_drop", src, opt);
+        assert_eq!(rc, 0, "wrong closure argument lifetime at {opt:?}");
+    }
+}
+
+#[test]
 fn loop_back_edges_distinguish_fresh_drop_owners_from_carried_bindings() {
     let dir = fresh_temp_dir("loop-drop-owners");
     let src = r#"

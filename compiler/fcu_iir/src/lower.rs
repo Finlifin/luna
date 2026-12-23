@@ -4147,38 +4147,49 @@ impl<'a> UnitLowerer<'a> {
         direct_scrut_local: Option<LocalIdx>,
         span: SourceRange,
     ) -> SmallVec<[IirId; 4]> {
-        let mut arm_entry_stmts: SmallVec<[IirId; 4]> = SmallVec::new();
-        if !arm_body.is_some() {
-            return arm_entry_stmts;
+        let mut bindings = SmallVec::<[LocalIdx; 4]>::new();
+        self.collect_pat_binding_locals(pat, &mut bindings);
+        self.hoist_entry_drop_flags(arm_body, &bindings, direct_scrut_local, span)
+    }
+
+    /// Entry flags belong to the activation that receives the bindings.
+    /// Leave unrelated cleanup (including capture moves) at its original site.
+    fn hoist_entry_drop_flags(
+        &mut self,
+        expr: ExprId,
+        bindings: &[LocalIdx],
+        direct_scrut_local: Option<LocalIdx>,
+        span: SourceRange,
+    ) -> SmallVec<[IirId; 4]> {
+        let mut entry_stmts = SmallVec::new();
+        if !expr.is_some() || bindings.is_empty() {
+            return entry_stmts;
         }
-        let mut arm_bound_locals: SmallVec<[LocalIdx; 4]> = SmallVec::new();
-        self.collect_pat_binding_locals(pat, &mut arm_bound_locals);
-        let mut arm_entry_sites: SmallVec<[SummaryCleanupSite; 4]> = SmallVec::new();
-        if let Some(sites) = self.cleanup_by_expr.get_mut(&arm_body.0) {
+        let mut entry_sites: SmallVec<[SummaryCleanupSite; 4]> = SmallVec::new();
+        if let Some(sites) = self.cleanup_by_expr.get_mut(&expr.0) {
             let mut kept: SmallVec<[SummaryCleanupSite; 2]> = SmallVec::with_capacity(sites.len());
             for site in sites.drain(..) {
                 let is_scrut_clear = site.action == CleanupActionKind::ClearDropFlag
-                    && Some(site.local) == direct_scrut_local
-                    && !arm_bound_locals.is_empty();
-                let is_pat_bind_set = site.action == CleanupActionKind::SetDropFlag
-                    && arm_bound_locals.contains(&site.local);
-                if is_scrut_clear || is_pat_bind_set {
-                    arm_entry_sites.push(site);
+                    && Some(site.local) == direct_scrut_local;
+                let is_binding_set =
+                    site.action == CleanupActionKind::SetDropFlag && bindings.contains(&site.local);
+                if is_scrut_clear || is_binding_set {
+                    entry_sites.push(site);
                 } else {
                     kept.push(site);
                 }
             }
             if kept.is_empty() {
-                self.cleanup_by_expr.remove(&arm_body.0);
+                self.cleanup_by_expr.remove(&expr.0);
             } else {
                 *sites = kept;
             }
         }
-        for site in arm_entry_sites {
+        for site in entry_sites {
             let (inst_id, _, _) = self.lower_cleanup_site_inst(site, span);
-            arm_entry_stmts.push(inst_id);
+            entry_stmts.push(inst_id);
         }
-        arm_entry_stmts
+        entry_stmts
     }
 
     fn pat_moves_non_copy(&self, pat: body_ir::PatId) -> bool {
@@ -7162,10 +7173,16 @@ impl<'a> UnitLowerer<'a> {
                         ty.env = merged_env;
                     }
                 }
+                // The verifier records initial ownership at the literal.
+                // Each invocation gets fresh flag storage in the lifted body.
+                let mut bindings: SmallVec<[LocalIdx; 4]> = parameters.iter().collect();
+                bindings.extend(captures.iter().map(|cap| cap.binding));
+                let entry = self.hoist_entry_drop_flags(expr_id, &bindings, None, span);
                 self.closure_depth += 1;
                 let b_res = self.lower_isolated_temp_scope(body, span);
                 self.closure_depth -= 1;
                 let b = b_res?;
+                let b = self.wrap_with_hoisted_stmts(entry, b, self.unit.tys[b.index()], span);
                 let extra_idx = self.unit.extra.len() as u32;
                 let is_oneshot = self.oneshot_closure_exprs.contains(&expr_id.0);
                 let clen_word = (lowered_caps.len() as u32)
