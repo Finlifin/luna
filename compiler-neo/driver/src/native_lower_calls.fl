@@ -1046,37 +1046,84 @@ impl:calls FlowLowerer {
         ctx_slot
     }
 
-    -- Pack pointers to every enclosing local stack slot into a contiguous `frame` pointer table
-    -- so synthetic `flurry_arm_N` and `flurry_body_N` thunks read and mutate parent locals directly.
-    fn emit_capture_frame(*self, rid: FlowRegionId, span: ItemRelSpan, origin: ?IirInstId) -> FlowValId {
+    -- A handler splits one lexical activation across several graphs. Every
+    -- graph needs its own value IDs for the same local and cleanup storage.
+    -- Frame words: local addresses, return channel, then one flag address
+    -- and, for temporary cells only, one saved-value address per cell.
+    fn emit_capture_frame(
+        *self,
+        rid: FlowRegionId,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr FlowValId {
         let n_locals = self.local_slots.len();
-        let frame_bytes = ((n_locals + 1usize) * 8usize).as(u32);
-        let frame_slot = self.alloc_root_stack_slot(frame_bytes, span);
+        var words = n_locals + 1usize + self.drop_cells.len();
+        for i in 0usize..self.drop_cells.len() {
+            if self.drop_cells.get(i).unwrap().temporary {
+                words += 1usize;
+            }
+        }
+        return error DriverErr.CompilationFailed while words > i32.MAX.as(usize) / 8usize;
+        let frame = self.alloc_root_stack_slot((words * 8usize).as(u32), span);
         let pool = self.fc.*.pool;
         let u = self.unit.*;
         for i in 0usize..n_locals {
             let lcore = u.locals.get(i).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
             let lty = TypeId.from_term(pool, lcore).unwrap_or(self.ty_u64.*);
-            let lslot = self.ensure_local_slot(i, lty, span);
-            self
-                .emit_mem_store(
-                    rid,
-                    frame_slot,
-                    lslot,
-                    self.ty_u64.*,
-                    (i * 8usize).as(i32),
-                    false,
-                    span,
-                    origin,
-                );
+            let slot = self.ensure_local_slot(i, lty, span);
+            self.emit_mem_store(rid, frame, slot, self.ty_u64.*, (i * 8usize).as(i32), false, span, origin);
         }
-        -- Keep the lexical return channel outside the operation result.
-        -- Nested direct arms inherit this pointer from their enclosing arm.
         let dest = self.direct_return.*.unwrap();
-        self.emit_mem_store(
-            rid, frame_slot, dest, self.ty_u64.*, (n_locals * 8usize).as(i32), false, span, origin,
-        );
-        frame_slot
+        self
+            .emit_mem_store(
+                rid,
+                frame,
+                dest,
+                self.ty_u64.*,
+                (n_locals * 8usize).as(i32),
+                false,
+                span,
+                origin,
+            );
+
+        var offset = ((n_locals + 1usize) * 8usize).as(i32);
+        for i in 0usize..self.drop_cells.len() {
+            let cell = self.drop_cells.get(i).unwrap();
+            self.emit_mem_store(rid, frame, cell.flag_slot, self.ty_u64.*, offset, false, span, origin);
+            offset += 8i32;
+            if cell.temporary {
+                let saved = cell.temp_slot.ok_or(DriverErr.CompilationFailed)!;
+                self.emit_mem_store(rid, frame, saved, self.ty_u64.*, offset, false, span, origin);
+                offset += 8i32;
+            }
+        }
+        frame
+    }
+
+    fn import_capture_frame(
+        *self,
+        frame: FlowValId,
+        n_locals: usize,
+        cells: Slice<FlowDropCell>,
+        span: ItemRelSpan,
+    ) {
+        let rid = self.root_rid.*;
+        for i in 0usize..n_locals {
+            let ptr =
+                self.emit_mem_load(rid, frame, (i * 8usize).as(i32), self.ty_u64.*, false, span, null);
+            self.local_slots.set(i, ptr);
+        }
+        var offset = ((n_locals + 1usize) * 8usize).as(i32);
+        for i in 0usize..cells.len() {
+            var cell = cells[i].*;
+            cell.flag_slot = self.emit_mem_load(rid, frame, offset, self.ty_u64.*, false, span, null);
+            offset += 8i32;
+            if cell.temporary {
+                cell.temp_slot = self.emit_mem_load(rid, frame, offset, self.ty_u64.*, false, span, null);
+                offset += 8i32;
+            }
+            self.drop_cells.push(cell);
+        }
     }
 
     fn emit_pack_effect_args(
@@ -1213,14 +1260,7 @@ impl:calls FlowLowerer {
         child.ref.set_region_args(crid, rargs.as_slice())!;
         let _ = child.ref.emit_const_unit(crid, span);
 
-        -- Recover parent local stack-slot pointers from `frame`.
-        for li in 0usize..parent_n_locals {
-            let lptr =
-                child
-                    .ref
-                    .emit_mem_load(crid, frame_arg, (li * 8usize).as(i32), child.ty_u64, false, span, null);
-            child.local_slots.set(li, lptr);
-        }
+        child.ref.import_capture_frame(frame_arg, parent_n_locals, self.drop_cells.as_slice(), span);
         child.active_ctx = ctx_arg;
         child.arm_out_ptr = out_arg;
         if is_cap {
@@ -1312,6 +1352,11 @@ impl:calls FlowLowerer {
             let hit_rid = child.ref.alloc_child_region(crid, .gamma);
             let miss_rid = child.ref.alloc_child_region(crid, .gamma);
 
+            -- Only the selected arm takes ownership of operation arguments.
+            var path = Vec<u32>.new();
+            child
+                .ref
+                .commit_pattern_bindings(hit_rid, row.pattern, null, path.ref, false, span, origin, 0u32);
             let body_val = child.ref.lower_inst(hit_rid, row.body)!;
             if not region_ends_with_exit(child.ref, hit_rid) {
                 -- 3-state `cont_cell` protocol: if the arm returned normally (did NOT call `resume`)
@@ -1390,13 +1435,7 @@ impl:calls FlowLowerer {
         child.ref.set_region_args(crid, rargs.as_slice())!;
         let _ = child.ref.emit_const_unit(crid, span);
 
-        for li in 0usize..parent_n_locals {
-            let lptr =
-                child
-                    .ref
-                    .emit_mem_load(crid, frame_arg, (li * 8usize).as(i32), child.ty_u64, false, span, null);
-            child.local_slots.set(li, lptr);
-        }
+        child.ref.import_capture_frame(frame_arg, parent_n_locals, self.drop_cells.as_slice(), span);
         child.active_ctx = ctx_arg;
         child.arm_out_ptr = out_arg;
 
@@ -1759,7 +1798,7 @@ impl:calls FlowLowerer {
             self.emit_mem_store(rid, dest, zero, self.ty_u64.*, 0i32, false, span, inst);
             self.direct_return.* = dest;
         }
-        let frame = self.emit_capture_frame(rid, span, inst);
+        let frame = self.emit_capture_frame(rid, span, inst)!;
         let parent_n_locals = self.local_slots.len();
 
         let outer_ev =
@@ -2173,7 +2212,7 @@ impl:calls FlowLowerer {
         false
     }
 
-    fn prepare_drop_cells(*self, root_rid: FlowRegionId) -> !DriverErr void {
+    fn prepare_drop_cells(*self, root_rid: FlowRegionId, .unit_params: bool = true) -> !DriverErr void {
         let u = self.unit.*;
         let span = ItemRelSpan.SYNTHETIC;
         for i in 0usize..u.inst_count() {
@@ -2208,7 +2247,7 @@ impl:calls FlowLowerer {
                     let t_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, t_term).max(8u32);
                     temp_slot = self.alloc_root_stack_slot(t_sz, span);
                 }
-            } else {
+            } else if unit_params {
                 let at = subject.as(usize);
                 for j in 0usize..u.params.len() {
                     let param = u.params[j].*;

@@ -144,7 +144,7 @@ impl:drops Writer {
         false
     }
 
-    fn prepare_drops(*self) -> !LlvmBackendErr void {
+    fn prepare_drops(*self, .unit_params: bool = true) -> !LlvmBackendErr void {
         let u = self.frame.unit.*;
         for i in 0usize..u.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
@@ -171,10 +171,12 @@ impl:drops Writer {
                 let at = subject.as(usize);
                 ty = u.locals.get(at).ok_or(LlvmBackendErr.VerificationFailed)!.core;
                 address = self.frame.slot(at)!.ptr;
-                for j in 0usize..u.params.len() {
-                    let param = u.params.get(j).unwrap();
-                    let local = if param.local is v? do { v.index() } else { j }
-                    active = active or at == local;
+                if unit_params {
+                    for j in 0usize..u.params.len() {
+                        let param = u.params.get(j).unwrap();
+                        let local = if param.local is v? do { v.index() } else { j }
+                        active = active or at == local;
+                    }
                 }
             }
             let alive = self.ir.result_slot(.integer(1u32));

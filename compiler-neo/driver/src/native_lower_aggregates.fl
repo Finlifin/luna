@@ -1632,11 +1632,11 @@ impl:aggregates FlowLowerer {
         }
     }
 
-    fn clear_let_pattern_moves_rec(
+    fn commit_pattern_bindings(
         *self,
         rid: FlowRegionId,
         pat: PatId,
-        source: IirInstId,
+        source: ?IirInstId,
         field_path: *Vec<u32>,
         in_sum: bool,
         span: ItemRelSpan,
@@ -1653,11 +1653,13 @@ impl:aggregates FlowLowerer {
             op == RawPatOp.binding => {
                 let is_copy = u.is_local_copy(lo.as(usize));
                 let is_whole = not in_sum and field_path.is_empty();
-                if is_whole or not is_copy {
-                    if is_whole or in_sum {
-                        self.clear_move_source_flag(rid, source, span, origin);
-                    } else {
-                        self.clear_move_source_flag_at(rid, source, field_path.as_slice(), span, origin);
+                if source is owner? do {
+                    if is_whole or not is_copy {
+                        if is_whole or in_sum {
+                            self.clear_move_source_flag(rid, owner, span, origin);
+                        } else {
+                            self.clear_move_source_flag_at(rid, owner, field_path.as_slice(), span, origin);
+                        }
                     }
                 }
                 if not is_copy {
@@ -1666,7 +1668,7 @@ impl:aggregates FlowLowerer {
                 if PatId.new(hi) is child? do {
                     if child.index() < pat.index() {
                         self
-                            .clear_let_pattern_moves_rec(
+                            .commit_pattern_bindings(
                                 rid,
                                 child,
                                 source,
@@ -1683,7 +1685,7 @@ impl:aggregates FlowLowerer {
                 if PatId.new(hi) is child? do {
                     if child.index() < pat.index() {
                         self
-                            .clear_let_pattern_moves_rec(
+                            .commit_pattern_bindings(
                                 rid,
                                 child,
                                 source,
@@ -1700,7 +1702,7 @@ impl:aggregates FlowLowerer {
                 if PatId.new(lo) is child? do {
                     if child.index() < pat.index() {
                         self
-                            .clear_let_pattern_moves_rec(
+                            .commit_pattern_bindings(
                                 rid,
                                 child,
                                 source,
@@ -1717,7 +1719,7 @@ impl:aggregates FlowLowerer {
                 if PatId.new(lo) is first? do {
                     if first.index() < pat.index() {
                         self
-                            .clear_let_pattern_moves_rec(
+                            .commit_pattern_bindings(
                                 rid,
                                 first,
                                 source,
@@ -1736,7 +1738,7 @@ impl:aggregates FlowLowerer {
                                 if second.index() < pat.index() {
                                     var next_path = Vec<u32>.new();
                                     self
-                                        .clear_let_pattern_moves_rec(
+                                        .commit_pattern_bindings(
                                             rid,
                                             second,
                                             next_src,
@@ -1756,7 +1758,7 @@ impl:aggregates FlowLowerer {
                 if PatId.new(lo) is child? do {
                     if child.index() < pat.index() {
                         self
-                            .clear_let_pattern_moves_rec(
+                            .commit_pattern_bindings(
                                 rid,
                                 child,
                                 source,
@@ -1778,7 +1780,7 @@ impl:aggregates FlowLowerer {
                     if PatId.new(raw) is child? do {
                         if child.index() < pat.index() {
                             self
-                                .clear_let_pattern_moves_rec(
+                                .commit_pattern_bindings(
                                     rid,
                                     child,
                                     source,
@@ -1798,7 +1800,7 @@ impl:aggregates FlowLowerer {
                     if PatId.new(raw) is child? do {
                         if child.index() < pat.index() {
                             self
-                                .clear_let_pattern_moves_rec(
+                                .commit_pattern_bindings(
                                     rid,
                                     child,
                                     source,
@@ -1834,7 +1836,7 @@ impl:aggregates FlowLowerer {
                                 field_path.push(fidx);
                             }
                             self
-                                .clear_let_pattern_moves_rec(
+                                .commit_pattern_bindings(
                                     rid,
                                     child,
                                     source,
@@ -1953,7 +1955,7 @@ impl:aggregates FlowLowerer {
         if not guarded and else_opt.is_none() and not pattern_is_refutable(u, pb.pat, 0u32) {
             self.match_pattern_rec(rid, pb.pat, src_val, src_term, null, span, inst, 0u32)!;
             var fpath = Vec<u32>.new();
-            self.clear_let_pattern_moves_rec(rid, pb.pat, source, fpath.ref, false, span, inst, 0u32);
+            self.commit_pattern_bindings(rid, pb.pat, source, fpath.ref, false, span, inst, 0u32);
             return self.emit_const_unit(rid, span);
         }
 
@@ -1976,7 +1978,7 @@ impl:aggregates FlowLowerer {
         let ok_rid = self.alloc_child_region(rid, .gamma);
         let fail_rid = self.alloc_child_region(rid, .gamma);
         var fpath = Vec<u32>.new();
-        self.clear_let_pattern_moves_rec(ok_rid, pb.pat, source, fpath.ref, false, span, inst, 0u32);
+        self.commit_pattern_bindings(ok_rid, pb.pat, source, fpath.ref, false, span, inst, 0u32);
         if else_opt is alt_inst? do {
             let _ = self.lower_inst(fail_rid, alt_inst)!;
         } else {
@@ -2386,6 +2388,10 @@ impl:aggregates FlowLowerer {
         child.ref.set_region_args(crid, child_args.as_slice())!;
         let _ = child.ref.emit_const_unit(crid, span);
 
+        -- A closure call has a fresh activation. Its parameters and captures
+        -- are bound below, independently of the enclosing function's params.
+        child.ref.prepare_drop_cells(crid, .unit_params = false)!;
+
         -- Bind lifted parameter locals.
         for i in 0usize..n_params {
             let lraw = u.extra_slice()[base + 1usize + i].*;
@@ -2403,6 +2409,7 @@ impl:aggregates FlowLowerer {
                 arg_fv = child.ref.emit_canonicalize_int(crid, arg_fv, pty, span, null);
             }
             child.ref.bind_local_val(crid, li, arg_fv, pty, span, null);
+            child.ref.set_local_drop_flags(crid, li, 1u64, span, null);
         }
 
         -- Materialize closure image in parent and bind capture pointers in child.
@@ -2450,6 +2457,7 @@ impl:aggregates FlowLowerer {
                 }
                 child.needs_slot.set(li, true);
                 child.local_slots.set(li, cap_ptr);
+                child.ref.set_local_drop_flags(crid, li, 1u64, span, null);
             }
             slot
         } else {
@@ -2468,6 +2476,7 @@ impl:aggregates FlowLowerer {
                     }
                     child.needs_slot.set(li, true);
                     child.local_slots.set(li, env_arg);
+                    child.ref.set_local_drop_flags(crid, li, 1u64, span, null);
                 }
             }
             code_ptr

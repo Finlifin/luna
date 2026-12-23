@@ -109,7 +109,10 @@ impl:closures Writer {
             }
         }
 
-        child.prepare_drops()!;
+        child.prepare_drops(.unit_params = false)!;
+        for i in 0usize..n {
+            child.set_live(u.extra_slice()[base + 1usize + i].*.as(usize), true);
+        }
         for j in 0usize..captures {
             child.set_live(u.capture_slot(c, j).unwrap().local.index(), true);
         }

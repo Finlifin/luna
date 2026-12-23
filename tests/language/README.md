@@ -1,12 +1,14 @@
 # Standalone Flurry language tests
 
-Run the 28 source tests (22 ordinary tests and 6 template instances) against the repository sysroot:
+Run the standalone tests and template instances against the repository sysroot:
 
 ```sh
 ./target/release/luna test tests/language/main.fl --sysroot library
 ```
 
 Add `--filter generic` to run the two generic-call tests only.
+Use `--filter conditional_move_` to check per-owner destruction across loops,
+repeated operation requests and closure calls.
 The suite covers generic calls, tuples and records, enum payloads, alternatives,
 negation and guards, let-else, closures, defaults, trait dispatch, comptime
 branch selection, quote calls, short-circuiting, pointer writes, loops, extended

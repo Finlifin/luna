@@ -242,6 +242,142 @@ test cleanup {
     assumes closed;
 }
 
+-- A fresh counter for each object catches both missed and duplicate drops.
+struct DropProbe {
+    count: *usize,
+}
+
+impl Drop for DropProbe {
+    fn drop(*self) {
+        self.count.*.* += 1usize;
+    }
+}
+
+test conditional_move_loop_items {
+    var drops = [0usize, 0usize, 0usize, 0usize, 0usize];
+    do {
+        var held = DropProbe { count: drops[0usize] }
+        for i in 1usize..5usize {
+            let candidate = DropProbe { count: drops[i] }
+            if i % 2usize == 1usize {
+                held = candidate;
+            }
+        }
+
+        -- Only the last accepted candidate survives the loop.
+        assumes drops[0usize].* == 1usize and drops[1usize].* == 1usize;
+        assumes drops[2usize].* == 1usize and drops[3usize].* == 0usize;
+        assumes drops[4usize].* == 1usize;
+    }
+    assumes drops[0usize].* == 1usize and drops[1usize].* == 1usize;
+    assumes drops[2usize].* == 1usize and drops[3usize].* == 1usize;
+    assumes drops[4usize].* == 1usize;
+}
+
+test conditional_move_parent_backedge {
+    var drops = [0usize, 0usize, 0usize, 0usize];
+    do {
+        var held = DropProbe { count: drops[0usize] }
+        let original = held;
+
+        -- The first assignment initializes an empty slot. Later ones replace a live value.
+        for i in 1usize..4usize {
+            held = DropProbe { count: drops[i] }
+        }
+        assumes drops[0usize].* == 0usize and drops[1usize].* == 1usize;
+        assumes drops[2usize].* == 1usize and drops[3usize].* == 0usize;
+    }
+    assumes drops[0usize].* == 1usize and drops[3usize].* == 1usize;
+    assumes drops[1usize].* == 1usize and drops[2usize].* == 1usize;
+}
+
+test conditional_move_nested_continue {
+    var drops = [0usize, 0usize, 0usize, 0usize, 0usize, 0usize];
+    var visits = 0usize;
+    for row in 0usize..2usize {
+        let base = row * 3usize;
+        var held = DropProbe { count: drops[base] }
+        for i in 1usize..3usize {
+            let candidate = DropProbe { count: drops[base + i] }
+            if i == 1usize {
+                held = candidate;
+            }
+            continue while row == 0usize;
+            visits += 1usize;
+        }
+        assumes drops[base].* == 1usize;
+        assumes drops[base + 1usize].* == 0usize;
+        assumes drops[base + 2usize].* == 1usize;
+    }
+    assumes visits == 2usize;
+    assumes drops[0usize].* == 1usize and drops[1usize].* == 1usize;
+    assumes drops[2usize].* == 1usize and drops[3usize].* == 1usize;
+    assumes drops[4usize].* == 1usize and drops[5usize].* == 1usize;
+}
+
+test conditional_move_control {
+    var drops = [0usize, 0usize, 0usize, 0usize];
+    do {
+        var held = DropProbe { count: drops[0usize] }
+        let replacement = DropProbe { count: drops[1usize] }
+        held = replacement;
+        for i in 2usize..4usize {
+            let local = DropProbe { count: drops[i] }
+        }
+        assumes drops[0usize].* == 1usize and drops[1usize].* == 0usize;
+        assumes drops[2usize].* == 1usize and drops[3usize].* == 1usize;
+    }
+    assumes drops[0usize].* == 1usize and drops[1usize].* == 1usize;
+    assumes drops[2usize].* == 1usize and drops[3usize].* == 1usize;
+}
+
+fn apply_probe(count: *usize, item: DropProbe, take: bool) {
+    let accept = |incoming: DropProbe, enabled: bool| -> void {
+        var held = DropProbe { count: count }
+        if enabled {
+            held = incoming;
+        }
+    }
+    accept(item, take);
+}
+
+test conditional_move_closure {
+    var initial = 0usize;
+    var candidate = 0usize;
+    apply_probe(initial.ref, DropProbe { count: candidate.ref }, true);
+    assumes initial == 1usize and candidate == 1usize;
+    apply_probe(initial.ref, DropProbe { count: candidate.ref }, false);
+    assumes initial == 2usize and candidate == 2usize;
+}
+
+effect replace_first() -> void;
+effect replace_second() -> void;
+
+fn request_replacements() -> #[replace_first, replace_second] void {
+    replace_first()#;
+    replace_second()#;
+}
+
+test conditional_move_distinct_requests {
+    var original = 0usize;
+    var first = 0usize;
+    var second = 0usize;
+    do {
+        var held = DropProbe { count: original.ref }
+        let saved = held;
+        request_replacements()# {
+            replace_first() => do {
+                held = DropProbe { count: first.ref }
+            },
+            replace_second() => do {
+                held = DropProbe { count: second.ref }
+            },
+        }
+        assumes original == 0usize and first == 1usize and second == 0usize;
+    }
+    assumes original == 1usize and first == 1usize and second == 1usize;
+}
+
 -- Imported templates use the public CLI's ordinary test discovery and runner.
 use fixtures.flag_case;
 use fixtures.typed_case;
