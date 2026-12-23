@@ -55,9 +55,9 @@ impl VtParser {
             modify(self, grid)
                 and read(data, .heap)
                 and write(.heap)
-                and kill(self.params.buffer())
-                and kill(self.osc_buf.buffer())
-                and kill(grid.title.buffer())
+                and kill(self.params.storage_view())
+                and kill(self.osc_buf.storage_view())
+                and kill(grid.title.buffer(), grid.title.sub_view(0usize, grid.title.length()))
                 and kill(grid.pending_reply.buffer())
                 and kill(.heap)
                 and system(),

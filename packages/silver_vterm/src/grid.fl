@@ -402,7 +402,7 @@ impl TermGrid {
                 and read(.heap)
                 and write(.heap)
                 and kill(out.buffer())
-                and kill(self.pending_reply.buffer())
+                and kill(self.pending_reply.sub_view(0usize, self.pending_reply.length()))
                 and kill(.heap)
                 and system(),
     {
