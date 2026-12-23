@@ -112,8 +112,13 @@ fn tie_order(a: *CompilerDiag, b: *CompilerDiag) -> Order {
     n.cmp(m.ref)
 }
 
+enum Acquisition {
+    claimed(u64),
+    cached(UnitResult),
+}
+
 impl:queries PerThread<fcu> where quote fcu: *Fcu {
-    pub spec fn scratch(*self) -> MemoryView = union_view(self.stack.buffer(), self.observed.buffer());
+    pub spec fn scratch(*self) -> MemoryView = self.observed.buffer();
 
     pub fn observe(*self, input: Observation)
     where
@@ -132,32 +137,25 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
     fn finish(
         *self,
         unit: AnalUnit,
-        mark: usize,
+        inputs: Slice<Observation>,
         guard: InFlightGuard<fcu>,
         answer: !QueryErr UnitResult,
     ) -> !QueryErr UnitResult {
-        let _ = self.stack.pop();
-        self.active_unit.* = self.stack.get(self.stack.len().wrapping_sub(1usize));
         answer match {
             value! => {
                 -- A provider cannot swallow a detected cycle and commit
                 -- speculative edges after the slot was failed globally.
                 if fcu.units.status(unit) != .in_progress {
                     let _ = guard.publish_failed();
-                    self.observed.truncate(mark);
 
                     return error QueryErr.Cycle;
                 }
-                let all = self.observed.as_slice();
-                let inputs = all.subslice_from(mark).unwrap();
 
                 if not fcu.deps.publish(unit, inputs, value.digest) {
                     let _ = guard.publish_failed();
-                    self.observed.truncate(mark);
 
                     return error QueryErr.Failed;
                 }
-                self.observed.truncate(mark);
 
                 let ok = guard.publish_done(value.handle, .digest = value.digest);
                 return error QueryErr.Cycle while not ok;
@@ -165,7 +163,6 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
             },
 
             error e => {
-                self.observed.truncate(mark);
                 let _ = e match {
                     .Failed or .InvalidUnit => guard.publish_failed(),
                     .Poisoned => guard.poison(),
@@ -177,12 +174,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
         }
     }
 
-    fn dispatch(
-        *self,
-        unit: AnalUnit,
-        compute: %c fn(*PerThread<fcu>, AnalUnit) -> !QueryErr UnitResult,
-        .claim_only: bool = false,
-    ) -> !QueryErr UnitResult where c: Type.vars.Closure {
+    fn acquire(*self, unit: AnalUnit, .claim_only: bool = false) -> !QueryErr Acquisition {
         return error QueryErr.InvalidUnit while unit.kind >= 24u16 or self.tid.* >= 128u8;
         let slot = fcu.units.at(unit);
 
@@ -208,7 +200,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                             .wait(
                                 fcu.units,
                                 self.tid.*,
-                                self.stack.as_slice(),
+                                self.stack.as_ptr().snapshot(self.depth.*),
                                 unit,
                                 slot,
                                 observed,
@@ -219,17 +211,37 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                     }
                 },
 
-                _ => return slot.result(observed),
+                _ => return .cached(slot.result(observed)!),
             }
         }
 
-        let guard = InFlightGuard<fcu>.claimed(unit, slot, claimed.unwrap());
+        .claimed(claimed.unwrap())
+    }
+
+    fn dispatch(
+        *self,
+        unit: AnalUnit,
+        compute: %c fn(*PerThread<fcu>, AnalUnit) -> !QueryErr UnitResult,
+    ) -> !QueryErr UnitResult where c: Type.vars.Closure {
+        let word = self.acquire(unit)! match {
+            .claimed(w) => w,
+            .cached(hit) => return hit,
+        }
+        let guard = InFlightGuard<fcu>.claimed(unit, fcu.units.at(unit), word);
         let mark = self.observed.len();
-        self.stack.push(unit);
+        let parent = self.active_unit.*;
+        self.stack.as_ptr().enter(self.depth.*, unit);
+        self.depth.* += 1usize;
         self.active_unit.* = unit;
 
         let result = compute(self, unit);
-        self.finish(unit, mark, guard, result)
+        self.active_unit.* = parent;
+        self.depth.* -= 1usize;
+        let all = self.observed.as_slice();
+        let inputs = all.subslice_from(mark).unwrap();
+        let published = self.finish(unit, inputs, guard, result);
+        self.observed.truncate(mark);
+        published
     }
 
     pub fn ensure_unit(

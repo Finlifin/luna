@@ -16,7 +16,7 @@ use impl_index.FrozenImplIndex;
 use luna_base.StringPool;
 use luna_base.{CompilerDiag, TargetSpec}
 use luna_pool.SemanticPool;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, Box, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use std.sync.Mutex;
 
@@ -83,11 +83,59 @@ where
     pub fn mounted_image_count(*self) -> usize = self.mounted_images.len();
 }
 
+-- Path blocks never move or retire live entries during a query. The
+-- common case uses one block. A deeper query extends the chain once
+-- and later queries reuse it. Only the wait graph needs a flat path.
+struct PathBlock {
+    units: Array<AnalUnit, 16usize>,
+    next: ?Box<PathBlock>,
+}
+
+impl PathBlock {
+    fn new() -> Self {
+        Self {
+            units: Array<AnalUnit, 16usize>.from_repeat(AnalUnit.of(.fn_body, 0u32)),
+            next: null,
+        }
+    }
+
+    fn enter(*self, index: usize, unit: AnalUnit) {
+        if index < 16usize {
+            self.units[index].* = unit;
+            return;
+        }
+        if self.next is child? do {
+            child.as_ptr().enter(index - 16usize, unit);
+            return;
+        }
+        var child = Self.new();
+        child.enter(index - 16usize, unit);
+        self.next.* = Box<PathBlock>.new(child);
+    }
+
+    fn append_path(*self, count: usize, out: *Vec<AnalUnit>) {
+        let here = if count > 16usize { 16usize } else { count }
+        for i in 0usize..here {
+            out.push(self.units[i].*);
+        }
+        return while count <= here;
+        let child? = self.next else { builtin.control.runtime_abort(); }
+        child.as_ptr().append_path(count - here, out);
+    }
+
+    fn snapshot(*self, count: usize) -> Vec<AnalUnit> {
+        var path = Vec<AnalUnit>.with_capacity(count);
+        self.append_path(count, path.ref);
+        path
+    }
+}
+
 -- Each worker owns one stack. Nested calls push independent edge marks.
 pub struct PerThread where quote fcu: *Fcu {
     pub tid: u8,
     pub active_unit: ?AnalUnit,
-    stack: Vec<AnalUnit>,
+    stack: Box<PathBlock>,
+    depth: usize,
     observed: Vec<Observation>,
 
     impl use engine.queries;
@@ -96,6 +144,12 @@ pub struct PerThread where quote fcu: *Fcu {
 
 impl PerThread<fcu> where quote fcu: *Fcu {
     pub fn new(tid: u8) -> Self {
-        Self { tid: tid, active_unit: null, stack: Vec<AnalUnit>.new(), observed: Vec<Observation>.new() }
+        Self {
+            tid: tid,
+            active_unit: null,
+            stack: Box<PathBlock>.new(PathBlock.new()),
+            depth: 0usize,
+            observed: Vec<Observation>.new(),
+        }
     }
 }

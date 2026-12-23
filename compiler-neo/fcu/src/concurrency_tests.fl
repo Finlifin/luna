@@ -132,6 +132,30 @@ fn cycle_test(n: usize) {
     std.panic.assert_eq(empty.len(), 0usize);
 }
 
+fn nested_cycle(pt: *PerThread<fc>, unit: AnalUnit) -> !QueryErr UnitResult where quote fc: *Fcu {
+    let next = key((unit.id + 1u32) % 37u32);
+    pt.ensure_unit(next, |p, u| nested_cycle(p, u))
+}
+
+test nested_cycle_keeps_root_to_leaf_order {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u8);
+    let failed = pt.ensure_unit(key(0u32), |p, u| nested_cycle(p, u));
+    std.panic.assert(failed matches error _);
+    std.panic.assert(pt.active_unit.is_none());
+    let graph = fc.ref.wait_graph;
+    std.panic.assert_eq(graph.cycle_count(), 1usize);
+    let path = graph.cycle(0usize).unwrap();
+    std.panic.assert_eq(path.len(), 37usize);
+    for i in 0usize..path.len() {
+        let expected = key(i.as(u32));
+        std.panic.assert_eq(path.get(i).unwrap(), expected);
+        std.panic.assert_eq(fc.ref.units.status(expected), UnitState.failed);
+    }
+    let fresh = pt.ensure_unit(key(40u32), |_p, u| value(u.id)).unwrap();
+    std.panic.assert_eq(fresh, value(40u32));
+}
+
 test contention_cycles {
     cycle_test(1usize);
     cycle_test(2usize);
@@ -266,6 +290,47 @@ test all_kinds_share_state_machine {
 }
 
 use dep_graph.Dependee;
+
+-- A failed child must lose its private observations without discarding
+-- or contaminating the caller's earlier observations. Publishing both
+-- digests for the same input would fail the parent as inconsistent.
+test failed_query_preserves_parent_observations {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u8);
+    let outer = key(0u32);
+    let child = key(1u32);
+    let keep = Observation.new(.src_header_hash, 7u64, Digest128.hash_str("outer"));
+    let discard = Observation.new(.src_header_hash, 7u64, Digest128.hash_str("child"));
+    let result =
+        pt
+            .ensure_unit(
+                outer,
+                |p, _unit|
+                    do {
+                        p.observe(keep);
+                        let failed =
+                            p
+                                .ensure_unit(
+                                    child,
+                                    |q, _inner|
+                                        do {
+                                            q.observe(discard);
+                                            error QueryErr.Failed
+                                        },
+                                );
+                        std.panic.assert(failed matches error _);
+                        std.panic.assert_eq(p.active_unit.*.unwrap(), outer);
+                        value(7u32)
+                    },
+            )
+            .unwrap();
+    std.panic.assert_eq(result, value(7u32));
+    std.panic.assert(pt.active_unit.is_none());
+    let published = fc.ref.deps.dependencies(outer);
+    std.panic.assert_eq(published.len(), 1usize);
+    std.panic.assert_eq(published.get(0usize).unwrap(), keep);
+    std.panic.assert(fc.ref.deps.dependencies(child).is_empty());
+}
 
 test transitive_cutoff_and_edge_replacement {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());

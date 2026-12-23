@@ -111,7 +111,7 @@ impl WaitGraph {
         *self,
         units: *UnitTable,
         tid: u8,
-        stack: Slice<AnalUnit>,
+        stack: Vec<AnalUnit>,
         target: AnalUnit,
         slot: *UnitSlot,
         word: u64,
@@ -134,7 +134,7 @@ impl WaitGraph {
         *self,
         units: *UnitTable,
         tid: u8,
-        stack: Slice<AnalUnit>,
+        stack: Vec<AnalUnit>,
         target: AnalUnit,
         slot: *UnitSlot,
         word: u64,
@@ -153,9 +153,7 @@ impl WaitGraph {
             return error QueryErr.Busy while not found;
         }
         return false while not slot.subscribe(word);
-        var frames = Vec<AnalUnit>.new();
-        frames.extend_from_slice(stack);
-        self.blocked.push(Blocked { tid: tid, wanted: target, stack: frames });
+        self.blocked.push(Blocked { tid: tid, wanted: target, stack: stack });
         if self.trace(units, tid, target) is path? do {
             self.fail_cycle(units, path);
             let _ = self.blocked.pop();

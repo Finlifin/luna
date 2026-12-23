@@ -8,7 +8,7 @@ use anal_unit.{AnalUnit, AnalUnitKind}
 use decl_table.DenseDeclTable;
 use dep_graph.Observation;
 use fcu.{Fcu, PerThread}
-use slot.{QueryErr, UnitResult}
+use slot.{InFlightGuard, QueryErr, UnitResult}
 use std.collections.VecDeque;
 use std.mem.Allocator;
 use std.prelude.*;
@@ -79,31 +79,28 @@ impl:enqueue Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A 
 
 impl:stealing PerThread<fcu> where quote fcu: *Fcu {
     -- Never wait on a stolen root. The winner owns the same single-flight
-    -- guard as an ordinary request. Finish restores the paused stack
-    -- without recording the root as a dependency of its host.
+    -- guard as an ordinary request. It publishes its owned inputs directly
+    -- without mutating the paused stack or its observation log.
     pub fn run_ready(*self) -> bool
     where
         outcomes
             modify(self)
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.scratch(), .heap, .external)
+                and kill(.heap, .external)
                 and system(),
     {
         return false while self.tid.* >= 128u8;
         let job? = fcu.scheduler.take(self.tid.*) else { return false; }
         let ReadyRoot { unit, inputs, compute } = job;
-        let _ =
-            self
-                .dispatch(
-                    unit,
-                    |worker, item|
-                        do {
-                            worker.observed.extend_from_slice(inputs.as_slice());
-                            compute(fcu.decls, item)
-                        },
-                    .claim_only = true,
-                );
+        let claim = self.acquire(unit, .claim_only = true)! {
+            _ => return true,
+        }
+        if claim is .claimed(word) do {
+            let result = compute(fcu.decls, unit);
+            let guard = InFlightGuard<fcu>.claimed(unit, fcu.units.at(unit), word);
+            let _ = self.finish(unit, inputs.as_slice(), guard, result);
+        }
         true
     }
 }
