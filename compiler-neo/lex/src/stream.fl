@@ -176,7 +176,7 @@ where
         )
             and read(map.buffer(), .external)
             and write(.external)
-            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and kill(strings.insertion_view(), .heap)
             and system(),
 {
     let text? = map.text(file) else { return error LexErr.UnknownFile; }

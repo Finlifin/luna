@@ -68,6 +68,12 @@ where
         union_view(self.bytes.buffer(), self.generated)
     }
 
+    -- Appending packed bytes may move the prefix. Once the generated tail
+    -- is live, insertion only grows its directory, never an existing string.
+    pub spec fn insertion_view(*self) -> MemoryView {
+        union_view(self.bytes.buffer(), self.meta_view())
+    }
+
     pub spec fn meta_view(*self) -> MemoryView {
         union_view(self.entries.buffer(), self.buckets.storage_view(), self.generated.buffer())
     }
@@ -259,7 +265,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(text, .heap)
                 and write(.heap)
-                and kill(self.buffer(), self.meta_view(), .heap)
+                and kill(self.insertion_view(), .heap)
                 and system(),
     {
         return self.try_generated(text) while not self.generated.is_empty();
@@ -296,7 +302,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(text, .heap)
                 and write(.heap)
-                and kill(self.buffer(), self.meta_view(), .heap)
+                and kill(self.insertion_view(), .heap)
                 and system(),
     {
         deliver_domain_alloc<alloc>(BaseErr, self.try_intern(text))
@@ -307,6 +313,8 @@ test published_text_preserves_existing_views_and_dense_identity {
     var strings = StringPool.new();
     let first = strings.intern("source").unwrap();
     let made = strings.intern_generated("generated").unwrap();
+    -- Compare the allocation addresses without dereferencing a saved pointer.
+    let published = unsafe { strings.get(made).unwrap().ptr().addr() }
     for i in 0u32..256u32 {
         var name = String.from_str("symbol");
         name.push_char(char.from_u32(128u32 + i).unwrap());
@@ -319,5 +327,6 @@ test published_text_preserves_existing_views_and_dense_identity {
     std.panic.assert_eq(strings.intern("generated").unwrap(), made);
     let after = strings.intern("after").unwrap();
     std.panic.assert_eq(strings.get(after).unwrap(), "after");
+    std.panic.assert_eq(unsafe { strings.get(made).unwrap().ptr().addr() }, published);
     std.panic.assert_eq(strings.len(), 260usize);
 }
