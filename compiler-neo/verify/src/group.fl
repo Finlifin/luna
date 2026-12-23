@@ -131,6 +131,11 @@ impl VerificationTask {
 
     pub fn owner(*self) -> luna_base.DeclId = self.member.*.body.*.owner.*;
 
+    pub fn owner_name(*self) -> &self str {
+        let meta = self.root.*.metadata(self.owner())! { _ => return "", }
+        self.root.*.strings.get(meta.name).unwrap_or("")
+    }
+
     pub fn phase(*self) -> str =
         self.step.* match {
             .prepare_body => "prepare",

@@ -309,13 +309,15 @@ fn verify_wave(tasks: Slice<luna_verify.VerificationTask>, start: ?Instant) {
         }
     }
     eprintln(
-        "verify-wave {} tasks={} wall_us={} task_us={} longest_us={} decl={}",
+        "verify-wave {} tasks={} wall_us={} task_us={} longest_us={} decl={} exprs={} name={}",
         tasks[slow].phase(),
         tasks.len(),
         wall,
         total,
         tasks[slow].duration_us(),
         tasks[slow].owner().raw_u32(),
+        tasks[slow].weight(),
+        tasks[slow].owner_name(),
     )! {
         _ => {},
     }
