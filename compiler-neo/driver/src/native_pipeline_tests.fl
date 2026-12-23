@@ -1887,7 +1887,15 @@ test native_two_word_overflow {
         "return 5i32 while b.wrapping_mul(2u128) != b - 1u128; "
         "return 6i32 while b.checked_mul(2u128).is_some(); "
         "return 7i32 while (b - b).checked_sub(1u128).is_some(); "
-        "return 8i32 while a.checked_mul(-1i128).unwrap() != -a; 42i32 } "
+        "return 8i32 while a.checked_mul(-1i128).unwrap() != -a; "
+        "let min = a.wrapping_add(1i128); "
+        "return 9i32 while min.checked_sub(1i128).is_some(); "
+        "return 10i32 while min.wrapping_sub(1i128) != a; "
+        "return 11i32 while min.checked_sub(-1i128).unwrap() != min + 1i128; "
+        "return 12i32 while 1u128.checked_add(b).is_some(); "
+        "let limb = b.checked_sub(18446744073709551615u128).unwrap(); "
+        "return 13i32 while limb.wrapping_sub(1u128).wrapping_add(1u128) != limb; "
+        "return 14i32 while min.checked_add(-1i128).is_some(); 42i32 } "
         "pub fn main() -> i32 { check(i128.MAX, u128.MAX) }";
     assert_native_tpde_and_max_opt_exit("two-word-overflow", source, 42i32, .sysroot = "library");
 }

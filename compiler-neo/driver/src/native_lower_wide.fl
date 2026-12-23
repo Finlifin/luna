@@ -59,6 +59,57 @@ impl:wide FlowLowerer {
         self.wide_pair(rid, low, high, span, inst)
     }
 
+    -- The low limb is unsigned for both representations. Extend its
+    -- carry or borrow into the high limb before testing the final sign.
+    fn wide_add_sub(
+        *self,
+        rid: FlowRegionId,
+        op: FlowIntBinOp,
+        lhs: FlowValId,
+        rhs: FlowValId,
+        signed: bool,
+        check: bool,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> Tuple<FlowValId, FlowValId, ?FlowValId> {
+        let word = self.ty_u64.*;
+        let flag = self.ty_bool.*;
+        let sub = op == .int_sub;
+        let al = self.emit_mem_load(rid, lhs, 0i32, word, false, span, inst);
+        let ah = self.emit_mem_load(rid, lhs, 8i32, word, false, span, inst);
+        let bl = self.emit_mem_load(rid, rhs, 0i32, word, false, span, inst);
+        let bh = self.emit_mem_load(rid, rhs, 8i32, word, false, span, inst);
+        let low = self.emit_int_binop(rid, op, .wrapping, word, al, bl, span, inst);
+        let carry = if sub {
+            self.emit_scalar_cmp(rid, .ult, flag, al, bl, span, inst)
+        } else {
+            self.emit_scalar_cmp(rid, .ult, flag, low, al, span, inst)
+        }
+        let extra = self.emit_scalar_conv(rid, .identity, word, carry, span, inst);
+        let partial = self.emit_int_binop(rid, op, .wrapping, word, ah, bh, span, inst);
+        let high = self.emit_int_binop(rid, op, .wrapping, word, partial, extra, span, inst);
+        return (low, high, null) while not check;
+        let overflow = if signed {
+            -- For addition both signs must differ from the result. For
+            -- subtraction the operands must also differ from each other.
+            let changed = self.emit_int_binop(rid, .bit_xor, .wrapping, word, ah, high, span, inst);
+            let other = if sub { ah } else { high }
+            let diff = self.emit_int_binop(rid, .bit_xor, .wrapping, word, bh, other, span, inst);
+            let bits = self.emit_int_binop(rid, .bit_and, .wrapping, word, changed, diff, span, inst);
+            let zero = self.emit_const_int(rid, word, 0u64, span);
+            self.emit_scalar_cmp(rid, .slt, flag, bits, zero, span, inst)
+        } else {
+            -- Equal high limbs leave the low-limb carry as the tie breaker.
+            let left = if sub { ah } else { high }
+            let right = if sub { bh } else { ah }
+            let less = self.emit_scalar_cmp(rid, .ult, flag, left, right, span, inst);
+            let equal = self.emit_scalar_cmp(rid, .eq, flag, left, right, span, inst);
+            let tie = self.emit_int_binop(rid, .bit_and, .wrapping, flag, equal, carry, span, inst);
+            self.emit_int_binop(rid, .bit_or, .wrapping, flag, less, tie, span, inst)
+        };
+        (low, high, overflow)
+    }
+
     fn wide_binary(
         *self,
         rid: FlowRegionId,
@@ -70,6 +121,18 @@ impl:wide FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
+        if op == .int_add or op == .int_sub {
+            let (low, high, overflow) = self.wide_add_sub(
+                rid, op, lhs, rhs, ty.term() == TermId.ty_i128, checked, span, inst,
+            );
+            if overflow is failed? do {
+                let trap = self.alloc_child_region(rid, .gamma);
+                let valid = self.alloc_child_region(rid, .gamma);
+                self.emit_runtime_trap(trap, span, inst);
+                let _ = self.emit_gamma_branch(rid, failed, trap, valid, true, span, inst)!;
+            }
+            return self.wide_pair(rid, low, high, span, inst);
+        }
         if op == .bit_and or op == .bit_or or op == .bit_xor {
             let word = self.ty_u64.*;
             let al = self.emit_mem_load(rid, lhs, 0i32, word, false, span, inst);
@@ -81,8 +144,6 @@ impl:wide FlowLowerer {
             return self.wide_pair(rid, low, high, span, inst);
         }
         let code = op match {
-            .int_add => 0u64,
-            .int_sub => 1u64,
             .int_mul => 2u64,
             .int_udiv or .int_sdiv => 3u64,
             .int_urem or .int_srem => 4u64,
