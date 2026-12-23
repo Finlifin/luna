@@ -1299,6 +1299,30 @@ test native_opt_tag_table {
     assert_native_tpde_and_max_opt_exit("opt-tag_table", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_tag_word {
+    let source =
+        "struct Bytes { a: u32, b: u32, c: u32, d: u32 }\n"
+        "enum Packet { some(Bytes), empty }\n"
+        "fn build(x: u32) -> ?Bytes {\n"
+        "    return null while x == 0u32;\n"
+        "    Bytes { a: x, b: 9u32, c: 10u32, d: 11u32 }\n"
+        "}\n"
+        "fn packet(x: u32) -> Packet {\n"
+        "    let value? = build(x) else { return Packet.empty; }\n"
+        "    Packet.some(value)\n"
+        "}\n"
+        "fn score(p: Packet) -> u32 {\n"
+        "    p match {\n"
+        "        .empty => 1u32,\n"
+        "        .some(v) => v.a + v.b + v.c + v.d,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    (score(packet(0u32)) + score(packet(11u32))).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-tag_word", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

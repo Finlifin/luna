@@ -348,45 +348,7 @@ impl:exprs FlowLowerer {
                 let child = TermId.from_raw(p.data_of(opt_core)).ok_or(DriverErr.CompilationFailed)!;
                 let child_ty = TypeId.from_term(p, child).unwrap_or(self.ty_u64.*);
                 let v = self.lower_lit_term(rid, inner_term, child_ty, span, origin)!;
-                let inner = self.layouts.*.layout_of(child)! {
-                    _ => return error DriverErr.CompilationFailed,
-                }
-                if inner.niche != .none {
-                    return v;
-                }
-                let opt_sz = flow_value_size_bytes(p, self.layouts.*, opt_core);
-                let child_sz = flow_value_size_bytes(p, self.layouts.*, child);
-                let pay_off = inner.align.max(1u32);
-                let tag_v = self.emit_const_int(rid, self.ty_u8.*, 1u64, span);
-                if opt_sz > 8u32 {
-                    let slot = self.alloc_root_stack_slot(opt_sz, span);
-                    self.emit_mem_store(rid, slot, tag_v, self.ty_u8.*, 0i32, false, span, origin);
-                    if child_sz > 0u32 {
-                        self.emit_mem_store(rid, slot, v, child_ty, pay_off.as(i32), false, span, origin);
-                    }
-                    return slot;
-                }
-                if child_sz == 0u32 {
-                    return tag_v;
-                }
-                let pack_in = [tag_v, v];
-                let d0 = pack_agg_field_desc(0u8, 8u8);
-                let d1 =
-                    pack_agg_field_desc(
-                        (pay_off * 8u32).min(63u32).as(u8),
-                        (child_sz * 8u32).min(64u32).as(u8),
-                    );
-                let pack_aux = [FLOW_AGG_PACK_MAGIC, 2u32, d0, d1];
-                self
-                    .emit_pure_packet(
-                        rid,
-                        .record_make,
-                        ty,
-                        pack_in.as_slice(),
-                        pack_aux.as_slice(),
-                        span,
-                        origin,
-                    )
+                self.lower_optional_present_val(rid, v, ty, span, origin)!
             },
             .val_err_success or .val_err_label => {
                 let is_ok = tag == RawTermTag.val_err_success;

@@ -42,7 +42,6 @@ use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeId}
 use native_lower.{
     FlowLowerer,
     StateChainsPair,
-    discriminant_bytes,
     flow_value_size_bytes,
     is_signed_narrow_int,
     is_void_or_unit_term,
@@ -601,6 +600,22 @@ impl:state FlowLowerer {
         if is_store { self.emit_const_unit(rid, span) } else { fv }
     }
 
+    -- Initialize the first word of a fresh multiword value before its
+    -- payload. This defines tag padding and avoids a partial-store stall
+    -- when the ABI immediately reads the result in whole words. Payloads
+    -- sharing this word overwrite their bytes at the original ABI offset.
+    fn initialize_tag_word(
+        *self,
+        rid: FlowRegionId,
+        slot: FlowValId,
+        tag: u32,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        let word = self.emit_const_int(rid, self.ty_u64.*, tag.as(u64), span);
+        self.emit_mem_store(rid, slot, word, self.ty_u64.*, 0i32, false, span, origin);
+    }
+
     fn emit_multiword_aggregate(
         *self,
         rid: FlowRegionId,
@@ -618,18 +633,7 @@ impl:state FlowLowerer {
         var payload_term = agg_term;
         var payload_is_record = false;
         if tag_opt is tag_val? do {
-            let domain = if nominal_decl_for_term(self.fc.*, self.info.*, agg_term) is d? do {
-                d.fields.len
-            } else {
-                256u32
-            }
-            let tag_ty = discriminant_bytes(domain) match {
-                1u32 => self.ty_u8.*,
-                2u32 => TypeId.from_term(self.fc.*.pool, TermId.ty_u16).unwrap_or(self.ty_u32.*),
-                _ => self.ty_u32.*,
-            }
-            let tag_v = self.emit_const_int(rid, tag_ty, tag_val.as(u64), span);
-            self.emit_mem_store(rid, slot, tag_v, tag_ty, 0i32, false, span, origin);
+            self.initialize_tag_word(rid, slot, tag_val, span, origin);
             base_payload_off = layout_type_align_bytes(self.layouts.*, agg_term).as(i32);
             payload_term = layout_member_term(self.fc.*, self.info.*, agg_term, tag_val.as(usize));
             payload_is_record = self.fc.*.pool.tag_of(payload_term) == RawTermTag.record;

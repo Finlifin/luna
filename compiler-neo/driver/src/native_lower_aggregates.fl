@@ -426,8 +426,7 @@ impl:aggregates FlowLowerer {
                     return self.wide_pair(rid, word, word, span, origin);
                 }
                 let slot = self.alloc_root_stack_slot(opt_sz, span);
-                let zero = self.emit_const_int(rid, self.ty_u8.*, 0u64, span);
-                self.emit_mem_store(rid, slot, zero, self.ty_u8.*, 0i32, false, span, origin);
+                self.initialize_tag_word(rid, slot, 0u32, span, origin);
                 return slot;
             }
             return self.emit_const_int(rid, ty, 0u64, span);
@@ -446,7 +445,7 @@ impl:aggregates FlowLowerer {
         v: FlowValId,
         ty: TypeId,
         span: ItemRelSpan,
-        inst: IirInstId,
+        inst: ?IirInstId,
     ) -> !DriverErr FlowValId {
         let pool = self.fc.*.pool;
         let opt_core = ty.term();
@@ -472,15 +471,15 @@ impl:aggregates FlowLowerer {
             let word = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
             return self.wide_pair(rid, word, v, span, inst);
         }
-        let tag_v = self.emit_const_int(rid, self.ty_u8.*, 1u64, span);
         if opt_sz > 8u32 {
             let slot = self.alloc_root_stack_slot(opt_sz, span);
-            self.emit_mem_store(rid, slot, tag_v, self.ty_u8.*, 0i32, false, span, inst);
+            self.initialize_tag_word(rid, slot, 1u32, span, inst);
             if child_sz > 0u32 {
                 self.emit_mem_store(rid, slot, v, child_ty, pay_off.as(i32), false, span, inst);
             }
             return slot;
         }
+        let tag_v = self.emit_const_int(rid, self.ty_u8.*, 1u64, span);
         if child_sz == 0u32 {
             return tag_v;
         }
