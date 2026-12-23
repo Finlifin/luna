@@ -2272,8 +2272,11 @@ test mem2reg_loop_local_store_must_dominate_each_read {
     let cold = FlowNodeColdRow {
         span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
     }
-    for order in 0usize..2usize {
+    for order in 0usize..4usize {
         let read_first = order == 1usize;
+        let conditional = order >= 2usize;
+        let missing_arm = order == 3usize;
+        let promotable = not read_first and not missing_arm;
         var g = FlowGraph.new(test_phys_key(159u32), SymId.empty);
         let repeat = g.alloc_region_arg_val().unwrap();
         let value = g.alloc_region_arg_val().unwrap();
@@ -2298,8 +2301,14 @@ test mem2reg_loop_local_store_must_dominate_each_read {
             ),
         }, cold, RuntimeEnvId.empty);
         let ptr = FlowValId.out_at(slot.raw_u32()).unwrap();
+        let arm = FlowRegionRow {
+            kind: .gamma, purity_bound: .p3, owner_node: null, parent: body,
+            args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY, state_in: state, state_out: state,
+            nodes: ExtraSlice.EMPTY,
+        }
+        let yes = if conditional { g.append_region(arm) } else { body }
         let store = g.append_node(FlowNodeHotRow {
-            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: body, result_ty: ty,
+            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: yes, result_ty: ty,
             data: g.encode_packet(
                 [ptr, value].as_slice(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
                 [0u32, 4u32].as_slice(),
@@ -2323,7 +2332,33 @@ test mem2reg_loop_local_store_must_dominate_each_read {
         expect_flow_void(g.try_update_region_row(root, parent));
         var loop_row = g.region_row(body).unwrap();
         loop_row.owner_node = theta;
-        loop_row.nodes = if read_first {
+        loop_row.nodes = if conditional {
+            let no = g.append_region(arm);
+            let gamma = g.append_node(FlowNodeHotRow {
+                op: .gamma_branch, flags: FlowNodeFlags.STATEFUL_PACKET, region: body, result_ty: ty,
+                data: g.encode_packet(
+                    [repeat].as_slice(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
+                    [yes.raw_u32(), no.raw_u32()].as_slice(),
+                ),
+            }, cold, RuntimeEnvId.empty);
+            var branch = arm;
+            branch.owner_node = gamma;
+            branch.nodes = g.push_extra_words([store.raw_u32()].as_slice());
+            expect_flow_void(g.try_update_region_row(yes, branch));
+            branch.nodes = ExtraSlice.EMPTY;
+            if not missing_arm {
+                let other = g.append_node(FlowNodeHotRow {
+                    op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: no, result_ty: ty,
+                    data: g.encode_packet(
+                        [ptr, value].as_slice(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
+                        [0u32, 4u32].as_slice(),
+                    ),
+                }, cold, RuntimeEnvId.empty);
+                branch.nodes = g.push_extra_words([other.raw_u32()].as_slice());
+            }
+            expect_flow_void(g.try_update_region_row(no, branch));
+            g.push_extra_words([gamma.raw_u32(), load.raw_u32()].as_slice())
+        } else if read_first {
             g.push_extra_words([load.raw_u32(), store.raw_u32()].as_slice())
         } else {
             g.push_extra_words([store.raw_u32(), load.raw_u32()].as_slice())
@@ -2332,9 +2367,9 @@ test mem2reg_loop_local_store_must_dominate_each_read {
         let report = promote_stack_slots_to_ssa(g.ref).unwrap();
         verify_flow_graph(g.ref).unwrap();
         std.panic.assert_eq(report.loop_carried_promoted, 0u32);
-        std.panic.assert_eq(g.flags_of(slot).unwrap().is_dead, not read_first);
-        std.panic.assert_eq(g.flags_of(load).unwrap().is_dead, not read_first);
-        std.panic.assert_eq(g.flags_of(store).unwrap().is_dead, not read_first);
+        std.panic.assert_eq(g.flags_of(slot).unwrap().is_dead, promotable);
+        std.panic.assert_eq(g.flags_of(load).unwrap().is_dead, promotable);
+        std.panic.assert_eq(g.flags_of(store).unwrap().is_dead, promotable);
     }
 }
 

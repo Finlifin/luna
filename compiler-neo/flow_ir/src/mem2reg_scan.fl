@@ -48,8 +48,6 @@ struct SlotInfo {
     width_hint: u32,
     promotable: bool,
     has_any_load: bool,
-    access_region: ?FlowRegionId = null,
-    spans_regions: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for SlotInfo;
@@ -468,11 +466,6 @@ where
                     and disp == 0u32;
 
             if is_valid_load or is_valid_store {
-                if info.access_region is previous? do {
-                    if previous != hot.region { info.spans_regions = true; }
-                } else {
-                    info.access_region = hot.region;
-                }
                 if is_valid_load {
                     info.has_any_load = true;
                 }
@@ -751,7 +744,7 @@ where
                             -- or carried port. The recursive walk starts with
                             -- defined=false and rejects any load not dominated
                             -- by a store on every path in this iteration.
-                            if not slots[s].*.spans_regions and not defined[s].* and not read_after[s].* {
+                            if not defined[s].* and not read_after[s].* {
                                 body_outer_read.set(s, false);
                                 continue;
                             }

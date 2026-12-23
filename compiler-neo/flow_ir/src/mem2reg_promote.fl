@@ -475,7 +475,24 @@ where
                         let rtv = resolve_val(ctx.node_remap.as_slice(), t_env[s].*.unwrap());
                         let rev = resolve_val(ctx.node_remap.as_slice(), e_env[s].*.unwrap());
                         let mty = slot_tys[s].*;
-                        let out_idx = base_res_len + mi;
+                        -- Identical pairs represent one SSA value. Sharing the
+                        -- projection also avoids duplicate parallel edge copies.
+                        var shared: ?FlowValId = null;
+                        for prev in 0usize..mi {
+                            let other = merged_slots[prev].*;
+                            continue while slot_tys[other].* != mty;
+                            if resolve_val(ctx.node_remap.as_slice(), t_env[other].*.unwrap()) == rtv
+                                and resolve_val(ctx.node_remap.as_slice(), e_env[other].*.unwrap()) == rev
+                            {
+                                shared = slot_env[other].*;
+                                break;
+                            }
+                        }
+                        if shared is value? do {
+                            slot_env.set(s, value);
+                            continue;
+                        }
+                        let out_idx = t_res.len();
                         t_res.try_push(rtv.raw_u32())!;
                         e_res.try_push(rev.raw_u32())!;
                         g_vout.try_push(mty.term().raw_u32())!;
@@ -729,7 +746,7 @@ where
                 var carried_post_live = Vec<bool, .A = A, .allocator = alloc>.new();
                 for s in 0usize..ctx.slots.len() {
                     let sinfo = ctx.slots[s].*;
-                    if sinfo.promotable and not sinfo.spans_regions and slot_env[s].*.is_none()
+                    if sinfo.promotable and slot_env[s].*.is_none()
                         and not read_after[s].*
                     {
                         body_outer_read.set(s, false);
