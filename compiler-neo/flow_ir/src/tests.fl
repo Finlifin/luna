@@ -1662,6 +1662,53 @@ test ho_dosl_separated_and_lospre_loop_invariant_hoisting {
     std.panic.assert_eq(g.region_of(trap_load).unwrap().raw_u32(), r_loop.raw_u32());
     std.panic.assert_eq(g.region_of(alias_load).unwrap().raw_u32(), r_loop.raw_u32());
 
+    -- A conditional arm may be skipped even on a taken iteration.
+    -- Only a no-trap immutable read with an outer address can move.
+    let branch = g.append_node(
+        FlowNodeHotRow {
+            op: .gamma_branch, flags: FlowNodeFlags.STATEFUL_PACKET, region: r_loop,
+            result_ty: ty_i32, data: 0u64,
+        }, w8_cold(), RuntimeEnvId.empty,
+    );
+    var arm = FlowRegionRow {
+        kind: .gamma, purity_bound: .p1, owner_node: branch, parent: r_loop,
+        args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY,
+        state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+    }
+    let yes = g.append_region(arm);
+    let no = g.append_region(arm);
+    var branch_hot = g.hot_row(branch).unwrap();
+    branch_hot.data = g.encode_packet(
+        [arg1].as_slice(), [ch_rw].as_slice(), Slice<TypeId>.empty(), [ch_rw].as_slice(),
+        [yes.raw_u32(), no.raw_u32()].as_slice(),
+    );
+    expect_flow_void(g.try_update_hot_row(branch, branch_hot));
+    var read = FlowNodeHotRow {
+        op: .mem_load, flags: FlowNodeFlags.PURE_PACKET, region: yes, result_ty: ty_i32,
+        data: g.encode_packet(
+            [arg0].as_slice(), Slice<StateChainId>.empty(), [ty_i32].as_slice(),
+            Slice<StateChainId>.empty(), [0u32, 4u32].as_slice(),
+        ),
+    }
+    let stable = g.append_node(read, w8_cold(), RuntimeEnvId.empty);
+    read.flags.no_trap = false;
+    let may_fault = g.append_node(read, w8_cold(), RuntimeEnvId.empty);
+    var ordered = g.hot_row(alias_load).unwrap();
+    ordered.region = yes;
+    let mutable_read = g.append_node(ordered, w8_cold(), RuntimeEnvId.empty);
+    arm.nodes = g.push_extra_words([stable.raw_u32(), may_fault.raw_u32(), mutable_read.raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(yes, arm));
+    var body = g.region_row(r_loop).unwrap();
+    body.nodes = g.push_extra_words(
+        [trap_load.raw_u32(), alias_load.raw_u32(), loop_store.raw_u32(), branch.raw_u32()].as_slice(),
+    );
+    expect_flow_void(g.try_update_region_row(r_loop, body));
+    let _ = hoist_loop_invariants_with_lospre(g.ref, LospreConfig.X86_64_DEFAULT, 4u16).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert_eq(g.region_of(stable).unwrap(), r_root);
+    std.panic.assert_eq(g.region_of(may_fault).unwrap(), yes);
+    std.panic.assert_eq(g.region_of(mutable_read).unwrap(), yes);
+
     -- 场景 C：不透明 apply_direct 调用（挂载 system_io 链）必阻塞带状态 mem_load 外提！
     var g_call = FlowGraph.new(test_phys_key(74u32), SymId.empty);
     let c_ro = g_call.push_state_chain(StateChainKind.mem_disjoint(1u32));

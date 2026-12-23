@@ -255,7 +255,7 @@ where
             let nid? = FlowNodeId.new(nw) else { continue; }
             let hot? = graph.hot_row(nid) else { continue; }
             continue while hot.flags.is_dead;
-            if rid == loop_rid or (collect_nested and nested_loop_arithmetic(graph, nid, loop_rid)) {
+            if rid == loop_rid or (collect_nested and nested_loop_candidate(graph, nid, loop_rid)) {
                 candidates.try_push(nid)!;
             }
             if op_may_mutate_state(hot.op) {
@@ -266,9 +266,9 @@ where
 }
 
 -- Branches can be skipped even on a taken iteration. Only speculate
--- total integer operations. Never cross another loop, an effect scope,
--- or a function boundary. Memory and floating-point stay on their paths.
-fn nested_loop_arithmetic(
+-- total integer operations and proven immutable, non-trapping reads.
+-- Never cross another loop, an effect scope or a function boundary.
+fn nested_loop_candidate(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
     loop_rid: FlowRegionId,
@@ -279,14 +279,21 @@ where
     quote alloc: lift *A,
 {
     let hot? = graph.hot_row(nid) else { return false; }
-    return false while hot.op != .int_binary or hot.flags.is_cold or hot.flags.is_volatile;
+    return false while hot.flags.is_cold or hot.flags.is_volatile
+        or hot.flags.has_state_edge or not hot.flags.no_trap;
     let pkt? = graph.decode_packet(nid) else { return false; }
-    let code? = graph.packet_aux(pkt, 0usize) else { return false; }
-    let op? = FlowIntBinOp.from_code(code) else { return false; }
-    if op matches .int_mul or .int_add or .int_sub {
-        return false while graph.packet_aux(pkt, 1usize) != OverflowMode.wrapping.code();
+    if hot.op == .mem_load {
+        return false while not pkt.state_in.is_empty() or not pkt.state_out.is_empty()
+            or purity_rank(hot.flags.purity()) < 4u8;
     } else {
-        return false while not (op matches .bit_and or .bit_or or .bit_xor);
+        return false while hot.op != .int_binary;
+        let code? = graph.packet_aux(pkt, 0usize) else { return false; }
+        let op? = FlowIntBinOp.from_code(code) else { return false; }
+        if op matches .int_mul or .int_add or .int_sub {
+            return false while graph.packet_aux(pkt, 1usize) != OverflowMode.wrapping.code();
+        } else {
+            return false while not (op matches .bit_and or .bit_or or .bit_xor);
+        }
     }
     var current = hot.region;
     while current != loop_rid {
@@ -418,7 +425,7 @@ where
         for ci in 0usize..cands.len() {
             let nid = cands[ci].*;
             let hot? = graph.hot_row(nid) else { continue; }
-            continue while hot.flags.is_dead;
+            continue while hot.flags.is_dead or hot.flags.is_volatile;
             continue while hot.op.is_structural();
             continue while hot.op.code() == FlowOpKind.early_exit.code();
             continue while hot.op.code() == FlowOpKind.region_out.code();
