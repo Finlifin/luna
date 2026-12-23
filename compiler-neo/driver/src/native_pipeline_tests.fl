@@ -1743,6 +1743,27 @@ test native_opt_ordinal_tag {
     assert_native_tpde_and_max_opt_exit("opt-ordinal_tag", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_narrow_copy {
+    let source =
+        "fn low(p: *u8, h: *u16, x: u64, w: u32) -> i32 {\n"
+        "    return 1i32 while p.*.as(u64) != 254u64;\n"
+        "    return 2i32 while h.*.as(u32) != 65535u32;\n"
+        "    let a = x'bitvec[8..16].as(u8).as(u64);\n"
+        "    let b = x'bitvec[16..32].as(u16).as(u64);\n"
+        "    let c = w'bitvec[30..32].as(u8).as(u64);\n"
+        "    return 3i32 while a != 171u64 or b != 43981u64 or c != 3u64;\n"
+        "    return 4i32 while builtin.math.bit_and(x, 255u64) != 42u64;\n"
+        "    return 5i32 while builtin.math.bit_and(x, 65535u64) != 43818u64;\n"
+        "    42i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var small = 254u8;\n"
+        "    var medium = 65535u16;\n"
+        "    low(small.ref, medium.ref, 0xDEADBEEF_ABCDAB2Au64, 0xC0000000u32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-narrow_copy", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

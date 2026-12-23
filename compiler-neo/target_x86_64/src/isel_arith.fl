@@ -875,6 +875,61 @@ where
         }
     }
 
+    -- An integer type alone says nothing about unused register bits.
+    -- Use only producers whose selected machine operation clears them.
+    fn unsigned_register_width(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        value: FlowValId,
+    ) -> u32
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let fallback = if self.is_zext32_val(value) { 32u32 } else { 64u32 }
+        return fallback while not value.is_node_out();
+        let id? = FlowNodeId.from_index(value.slot_index()) else { return fallback; }
+        let op? = graph.op_of(id) else { return fallback; }
+        let packet? = graph.decode_packet(id) else { return fallback; }
+        if op == .bit_slice and packet.val_in.len_usize() == 1usize {
+            let start? = graph.packet_aux(packet, 0usize) else { return fallback; }
+            let end? = graph.packet_aux(packet, 1usize) else { return fallback; }
+            if start < end and end <= 64u32 { return end - start; }
+        }
+        if op == .mem_load and fallback == 32u32 {
+            let bytes = graph.packet_aux(packet, 1usize).unwrap_or(0u32);
+            if bytes == 1u32 or bytes == 2u32 { return bytes * 8u32; }
+        }
+        fallback
+    }
+
+    fn try_emit_unsigned_copy(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        src: VReg,
+        dst: VReg,
+        slot: usize,
+        width: u32,
+        fits: bool,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let op = when {
+            fits => X86MachOp.mov_rr64,
+            width == 8u32 => X86MachOp.movzx_r64_r8,
+            width == 16u32 => X86MachOp.movzx_r64_r16,
+            else => X86MachOp.mov_rr32,
+        }
+        var flags = MachInstFlags.empty();
+        flags.is_copy = fits;
+        let operands = [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(src, RegClass.gpr64)];
+        let id = self.func.try_push_inst(op.code(), operands.as_slice(), .flags = flags)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+        self.node_is_zext32.set(slot, true);
+        self.node_is_sext32.set(slot, width < 32u32);
+    }
+
     fn try_lower_int_binary(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -994,6 +1049,19 @@ where
             }
         }
         if bin_op == .bit_and {
+            let l = self.node_const_u64_of(lhs_v);
+            let r = self.node_const_u64_of(rhs_v);
+            if l.is_some() != r.is_some() {
+                let mask = r.unwrap_or(l.unwrap_or(0u64));
+                if mask == 255u64 or mask == 65535u64 {
+                    let src = if l.is_some() { rhs_v } else { lhs_v }
+                    let width = if mask == 255u64 { 8u32 } else { 16u32 }
+                    let input = self.try_get_val_vreg(src, RegClass.gpr64)!;
+                    let fits = self.unsigned_register_width(graph, src) <= width;
+                    self.try_emit_unsigned_copy(insts, input, dst, out_slot, width, fits)!;
+                    return;
+                }
+            }
             let fused = self.try_lower_mask32_fusion(insts, lhs_v, rhs_v, dst, out_slot)!;
             if fused {
                 return;
@@ -2345,6 +2413,14 @@ where
                 insts.try_push(sid)!;
                 shifted_r = tmp;
             }
+            if width_bits > 0u32 and width_bits <= 32u32 {
+                let fits = shift_bits < 64u32
+                    and self.unsigned_register_width(graph, src_v) <= shift_bits + width_bits;
+                if fits or width_bits == 8u32 or width_bits == 16u32 or width_bits == 32u32 {
+                    self.try_emit_unsigned_copy(insts, shifted_r, dst, out_slot, width_bits, fits)!;
+                    return;
+                }
+            }
             if width_bits == 0u32 {
                 let z_ops = [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(0i32)];
                 let zid = self.func.try_push_inst(X86MachOp.mov_ri32.code(), z_ops.as_slice())! {
@@ -2371,21 +2447,6 @@ where
                 insts.try_push(aid)!;
                 self.node_is_zext32.set(out_slot, true);
                 self.node_is_sext32.set(out_slot, true);
-            } else if width_bits == 32u32 {
-                let mid = self
-                    .func
-                    .try_push_inst(
-                        X86MachOp.mov_rr32.code(),
-                        [
-                            MachOperand.def_reg(dst, RegClass.gpr64),
-                            MachOperand.use_reg(shifted_r, RegClass.gpr64),
-                        ]
-                            .as_slice(),
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(mid)!;
-                self.node_is_zext32.set(out_slot, true);
             } else if width_bits >= 33u32 and width_bits <= 63u32 {
                 -- 31..63-bit mask via 64-bit immediate pool so upper bits are strictly zeroed.
                 let mask64 = 1u64.wrapping_shl(width_bits) - 1u64;
@@ -2838,7 +2899,9 @@ where
         let is_signed_cmp = cmp_kind == .slt or cmp_kind == .sge or cmp_kind == .sle or cmp_kind == .sgt;
 
         let l_raw = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
-        let l_r = if is_sub32 {
+        let l_r = if is_sub32 and (is_signed_cmp
+            or self.unsigned_register_width(graph, lhs_v) > cmp_bits)
+        {
             self.try_norm_sub32_cmp_reg(insts, l_raw, cmp_bits, is_signed_cmp)!
         } else {
             l_raw
@@ -2908,7 +2971,9 @@ where
             }
         } else {
             let r_raw = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
-            let r_r = if is_sub32 {
+            let r_r = if is_sub32 and (is_signed_cmp
+                or self.unsigned_register_width(graph, rhs_v) > cmp_bits)
+            {
                 self.try_norm_sub32_cmp_reg(insts, r_raw, cmp_bits, is_signed_cmp)!
             } else {
                 r_raw
