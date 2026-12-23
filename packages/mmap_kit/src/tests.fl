@@ -45,6 +45,13 @@ test unaligned_words_obey_view_bounds {
         expect(view.read_u32_le(5usize).unwrap() == 0x0807_0605u32);
         expect(view.read_u32_le(usize.MAX) matches null);
         expect(view.read_u64_le(2usize) matches null);
+        var dst = Array<u8, 8usize>.from_repeat(0u8);
+        expect(not view.copy_to(2usize, dst.as_slice()));
+        expect(not view.copy_to(usize.MAX, dst.as_slice()));
+        expect(dst[0usize].* == 0u8);
+        expect(view.copy_to(1usize, dst.as_slice()));
+        expect(dst[0usize].* == 1u8 and dst[7usize].* == 8u8);
+        expect(view.copy_to(9usize, Slice<u8>.empty()));
         expect(view.slice(1usize, 4usize).unwrap().read_u32_le(0usize) matches null);
     }
 }

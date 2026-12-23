@@ -103,16 +103,27 @@ impl Mapping {
 
     -- These loads may straddle a page boundary. Check the entire width
     -- before forming a pointer and never require natural alignment.
+    ^attrs.compilation.inline_always
     fn load_u32_le(*self, offset: usize) -> ?u32 {
         return null while offset > self.count.* or 4usize > self.count.* - offset;
         let word = unsafe { builtin.mem.raw_read_unaligned(u32, self.base.*.addr() + offset) }
         inline if build.target.is_little_endian() { word } else { word.swap_bytes() }
     }
 
+    ^attrs.compilation.inline_always
     fn load_u64_le(*self, offset: usize) -> ?u64 {
         return null while offset > self.count.* or 8usize > self.count.* - offset;
         let word = unsafe { builtin.mem.raw_read_unaligned(u64, self.base.*.addr() + offset) }
         inline if build.target.is_little_endian() { word } else { word.swap_bytes() }
+    }
+
+    fn copy_out(*self, offset: usize, dest: Slice<u8>) -> bool {
+        return false while offset > self.count.* or dest.len() > self.count.* - offset;
+        if not dest.is_empty() {
+            -- A writable view into this same mapping may overlap the source.
+            unsafe { builtin.mem.copy_bytes(dest.as_addr(), self.base.*.addr() + offset, dest.len()); }
+        }
+        true
     }
 
     pub fn writable(*self) -> &self.buffer() !MapErr Slice<u8> {

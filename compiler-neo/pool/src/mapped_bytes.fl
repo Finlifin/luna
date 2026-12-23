@@ -15,6 +15,7 @@ struct Image {
     table: usize,
     first: usize,
     width: usize,
+    shift: ?u32,
     count: usize,
     checked: Vec<AtomicU64>,
 }
@@ -31,10 +32,10 @@ fn digest(view: ReadView) -> Digest128 {
     var pos = 0usize;
     while pos < view.len() {
         let n = 1024usize.min(view.len() - pos);
-        for i in 0usize..n {
-            buf[i].* = view.get(pos + i).unwrap();
-        }
-        hash.write_bytes(buf.as_slice().slice(0usize, n).unwrap());
+        let buffer = buf.as_slice();
+        let block = buffer.slice(0usize, n).unwrap();
+        std.panic.assert(view.copy_to(pos, block));
+        hash.write_bytes(block);
         pos += n;
     }
     hash.finish_128()
@@ -43,6 +44,15 @@ fn digest(view: ReadView) -> Digest128 {
 fn mask(chunk: usize) -> u64 = 1u64.wrapping_shl((chunk % 64usize).as(u32));
 
 impl Image {
+    ^attrs.compilation.inline_always
+    fn chunk_at(*self, offset: usize) -> usize {
+        if self.shift.* is bits? do {
+            return builtin.math.wrapping_shr(offset, bits);
+        }
+        offset / self.width.*
+    }
+
+    ^attrs.compilation.inline_always
     fn is_verified(*self, chunk: usize) -> bool {
         return false while chunk >= self.count.*;
         let bits = self.checked[chunk / 64usize].load(.acquire);
@@ -82,11 +92,18 @@ impl MappedBytes {
         for _ in 0usize..(chunks + 63usize) / 64usize {
             checked.push(AtomicU64.new(0u64));
         }
+        var reduced = chunk_size;
+        var bits = 0u32;
+        while reduced % 2usize == 0usize {
+            reduced = reduced / 2usize;
+            bits += 1u32;
+        }
         let image = Image {
             bytes: mapping,
             table: table_offset,
             first: first,
             width: chunk_size,
+            shift: if reduced == 1usize { bits } else { null },
             count: chunks,
             checked: checked,
         }
@@ -129,12 +146,23 @@ impl MappedBytes {
         let begin = self.start.* + start;
         let end = begin + length;
         if length != 0usize and end > owner.first.* {
-            let low = (begin.max(owner.first.*) - owner.first.*) / owner.width.*;
-            let high = (end - 1usize - owner.first.*) / owner.width.*;
-            for chunk in low..=high {
-                owner.verify(chunk)!;
+            let low = owner.chunk_at(begin.max(owner.first.*) - owner.first.*);
+            let high = owner.chunk_at(end - 1usize - owner.first.*);
+            if low != high or not owner.is_verified(low) {
+                for chunk in low..=high {
+                    owner.verify(chunk)!;
+                }
             }
         }
         owner.bytes.view().slice(begin, end).ok_or(PoolErr.InvalidMapping)
+    }
+}
+
+test checksum_chunk_index_supports_non_power_of_two_widths {
+    for width in [1usize, 7usize, 16usize, 33usize] {
+        let mapped = MappedBytes.new(Mapping.anonymous(192usize).unwrap(), 0usize, 192usize, width).unwrap();
+        for i in 0usize..192usize {
+            std.panic.assert_eq(mapped.owner().chunk_at(i), i / width);
+        }
     }
 }

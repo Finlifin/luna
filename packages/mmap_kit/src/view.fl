@@ -22,16 +22,26 @@ impl ReadView {
         self.owner.get(self.start + index)
     }
 
+    ^attrs.compilation.inline_always
     pub fn read_u32_le(self, offset: usize) -> ?u32 {
         return null while offset > self.count or 4usize > self.count - offset;
         self.owner.load_u32_le(self.start + offset)
     }
 
+    ^attrs.compilation.inline_always
     pub fn read_u64_le(self, offset: usize) -> ?u64 {
         return null while offset > self.count or 8usize > self.count - offset;
         self.owner.load_u64_le(self.start + offset)
     }
 
+    -- Copy exactly the requested window without exposing a writable
+    -- pointer to mapped read-only storage. Invalid ranges copy nothing.
+    pub fn copy_to(self, offset: usize, dest: Slice<u8>) -> bool {
+        return false while offset > self.count or dest.len() > self.count - offset;
+        self.owner.copy_out(self.start + offset, dest)
+    }
+
+    ^attrs.compilation.inline_always
     pub fn slice(self, start: usize, end: usize) -> &self ?Self {
         return null while start > end or end > self.count;
         ReadView { owner: self.owner, start: self.start + start, count: end - start }
