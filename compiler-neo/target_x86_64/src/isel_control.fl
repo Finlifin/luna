@@ -645,6 +645,7 @@ where
         hot: FlowNodeHotRow,
         out_slot: usize,
         tail_ret_abi: ?u32,
+        capture: ?*?Tuple<VReg, VReg>,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -701,7 +702,6 @@ where
             return;
         }
 
-        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         let gp_cap = self.abi.gp_arg_count.*.as(usize);
         let reg_args = total_args.min(gp_cap);
         var stack_bytes: u32 = 0u32;
@@ -790,6 +790,13 @@ where
             insts.try_push(add_id)!;
         }
         if ret1_opt is ret1? do {
+            if capture is dest? do {
+                let lo = self.try_copy_gpr(insts, ret0)!;
+                let hi = self.try_copy_gpr(insts, ret1)!;
+                dest.* = (lo, hi);
+                return;
+            }
+            let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
             let slot_id = self
                 .func
                 .try_add_spill_slot(
@@ -843,6 +850,7 @@ where
             insts.try_push(s0)!;
             insts.try_push(s1)!;
         } else {
+            let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
             var cf = MachInstFlags.empty();
             cf.is_copy = true;
             let cid = self
@@ -1076,6 +1084,7 @@ where
         nid: FlowNodeId,
         hot: FlowNodeHotRow,
         out_slot: usize,
+        pair: ?Tuple<VReg, VReg>,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -1090,30 +1099,38 @@ where
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         if graph.packet_val_in(pkt, 0usize) is ev? do {
-            let slot_r = self.try_get_val_vreg(ev, RegClass.gpr64)!;
             let propagates = graph.packet_aux(pkt, 0usize).unwrap_or(0u32) != 0u32;
             let catch_rid_opt = graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r));
             let payload_w = graph.packet_aux(pkt, 2usize).unwrap_or(8u32);
             let ret_abi = graph.packet_aux(pkt, 3usize).unwrap_or(FLOW_RET_ABI_PAIR16);
 
-            let tag_r = self.func.try_new_vreg(RegClass.gpr64)! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
             var rf = MachInstFlags.empty();
             rf.has_mem_read = true;
-            let ld_tag = self
-                .func
-                .try_push_inst(
-                    X86MachOp.mov_rm64.code(),
-                    [
-                        MachOperand.def_reg(tag_r, RegClass.gpr64),
-                        MachOperand.use_reg(slot_r, RegClass.gpr64),
-                        MachOperand.imm_i32(0i32),
-                    ]
-                        .as_slice(),
-                    .flags = rf,
-                )! {
-                _ => return error X86CodegenErr.MachIrFailure,
+            var slot: ?VReg = null;
+            let tag_r = if pair is (tag, _)? do {
+                tag
+            } else {
+                let address = self.try_get_val_vreg(ev, RegClass.gpr64)!;
+                slot = address;
+                let loaded = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let ld_tag = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rm64.code(),
+                        [
+                            MachOperand.def_reg(loaded, RegClass.gpr64),
+                            MachOperand.use_reg(address, RegClass.gpr64),
+                            MachOperand.imm_i32(0i32),
+                        ]
+                            .as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                bb.insts.try_push(ld_tag)!;
+                loaded
             }
             var tf = MachInstFlags.empty();
             tf.is_macro_fusible = true;
@@ -1170,7 +1187,7 @@ where
                             einst.ref,
                             sret_r,
                             0i32,
-                            slot_r,
+                            slot.unwrap(),
                             0i32,
                             8u32 + payload_w,
                             0u16,
@@ -1188,7 +1205,7 @@ where
                     }
                     einst.try_push(ret_id)!;
                 } else if ret_abi == FLOW_RET_ABI_SCALAR {
-                    let sc = self.try_copy_gpr(einst.ref, slot_r)!;
+                    let sc = self.try_copy_gpr(einst.ref, slot.unwrap())!;
                     let ret_id = self
                         .func
                         .try_push_inst(
@@ -1201,28 +1218,21 @@ where
                     }
                     einst.try_push(ret_id)!;
                 } else {
-                    let epay = self.func.try_new_vreg(RegClass.gpr64)! {
-                        _ => return error X86CodegenErr.MachIrFailure,
-                    }
-                    if payload_w == 0u32 {
-                        let zid = self
-                            .func
-                            .try_push_inst(
-                                X86MachOp.mov_ri32.code(),
-                                [MachOperand.def_reg(epay, RegClass.gpr64), MachOperand.imm_i32(0i32)]
-                                    .as_slice(),
-                            )! {
+                    let epay = if payload_w == 0u32 {
+                        self.try_emit_load_imm64(einst.ref, 0u64)!
+                    } else if pair is (_, word)? do {
+                        word
+                    } else {
+                        let loaded = self.func.try_new_vreg(RegClass.gpr64)! {
                             _ => return error X86CodegenErr.MachIrFailure,
                         }
-                        einst.try_push(zid)!;
-                    } else {
                         let ldp = self
                             .func
                             .try_push_inst(
                                 X86MachOp.mov_rm64.code(),
                                 [
-                                    MachOperand.def_reg(epay, RegClass.gpr64),
-                                    MachOperand.use_reg(slot_r, RegClass.gpr64),
+                                    MachOperand.def_reg(loaded, RegClass.gpr64),
+                                    MachOperand.use_reg(slot.unwrap(), RegClass.gpr64),
                                     MachOperand.imm_i32(8i32),
                                 ]
                                     .as_slice(),
@@ -1231,6 +1241,7 @@ where
                             _ => return error X86CodegenErr.MachIrFailure,
                         }
                         einst.try_push(ldp)!;
+                        loaded
                     }
                     let tag_c = self.try_copy_gpr(einst.ref, tag_r)!;
                     let pay_c = self.try_copy_gpr(einst.ref, epay)!;
@@ -1356,6 +1367,18 @@ where
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
                 ok_insts.try_push(zid)!;
+            } else if pair is (_, word)? do {
+                let op = payload_w match {
+                    1u32 => X86MachOp.movzx_r64_r8,
+                    2u32 => X86MachOp.movzx_r64_r16,
+                    4u32 => X86MachOp.mov_rr32,
+                    _ => X86MachOp.mov_rr64,
+                }
+                let copy = self.func.try_push_inst(
+                    op.code(),
+                    [MachOperand.def_reg(ok_val, RegClass.gpr64), MachOperand.use_reg(word, RegClass.gpr64)].as_slice(),
+                )! { _ => return error X86CodegenErr.MachIrFailure, }
+                ok_insts.try_push(copy)!;
             } else if payload_w > 8u32 {
                 let lid = self
                     .func
@@ -1363,7 +1386,7 @@ where
                         X86MachOp.lea_disp.code(),
                         [
                             MachOperand.def_reg(ok_val, RegClass.gpr64),
-                            MachOperand.use_reg(slot_r, RegClass.gpr64),
+                            MachOperand.use_reg(slot.unwrap(), RegClass.gpr64),
                             MachOperand.imm_i32(8i32),
                         ]
                             .as_slice(),
@@ -1384,7 +1407,7 @@ where
                         ld_op.code(),
                         [
                             MachOperand.def_reg(ok_val, RegClass.gpr64),
-                            MachOperand.use_reg(slot_r, RegClass.gpr64),
+                            MachOperand.use_reg(slot.unwrap(), RegClass.gpr64),
                             MachOperand.imm_i32(8i32),
                         ]
                             .as_slice(),
@@ -1437,14 +1460,13 @@ where
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
-            bb.insts.try_push(ld_tag)!;
             bb.insts.try_push(tst)!;
             bb.insts.try_push(jnz)!;
             bb.insts.try_push(jok)!;
             bb.succs.try_push(err_entry)!;
             bb.succs.try_push(ok_bb)!;
             if pass_slot_to_catch {
-                bb.edge_args.try_push(slot_r)!;
+                bb.edge_args.try_push(slot.unwrap())!;
             }
             self
                 .func

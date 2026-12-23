@@ -1566,6 +1566,34 @@ test native_opt_sret_test {
     assert_native_tpde_and_max_opt_exit("opt-sret_test", source, 42i32);
 }
 
+test native_opt_propagate {
+    let source =
+        "enum LoadErr { Missing, Broken(u32) }\n"
+        "fn byte(b: u8) -> !LoadErr u8 {\n"
+        "    return error LoadErr.Broken(123456u32) while b == 0u8;\n"
+        "    return error LoadErr.Missing while b == 1u8;\n"
+        "    b\n"
+        "}\n"
+        "fn chain(b: u8) -> !LoadErr u64 {\n"
+        "    let x = byte(b)!;\n"
+        "    let y = byte(9u8)!;\n"
+        "    x.as(u64) + y.as(u64)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let n = chain(33u8)! { _ => return 2i32, }\n"
+        "    let m = chain(0u8) match {\n"
+        "        error LoadErr.Broken(code) => code,\n"
+        "        _ => return 3i32,\n"
+        "    }\n"
+        "    return 4i32 while m != 123456u32;\n"
+        "    chain(1u8) match {\n"
+        "        error LoadErr.Missing => n.as(i32),\n"
+        "        _ => 5i32,\n"
+        "    }\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-propagate", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

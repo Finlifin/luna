@@ -1030,6 +1030,44 @@ where
         null
     }
 
+    -- A register pair needs no address when its only consumer is the
+    -- immediately following return or propagating error check. Region
+    -- outputs count as uses, except a root mirror of the explicit return.
+    fn consumes_pair(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        row: FlowRegionRow,
+        ni: usize,
+        nid: FlowNodeId,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let v = FlowValId.out_at(nid.raw_u32()).unwrap();
+        for i in ni + 1usize..row.nodes.len_usize() {
+            let raw? = graph.extra_word(row.nodes.start_usize() + i) else { return false; }
+            let next? = FlowNodeId.new(raw) else { return false; }
+            let hot? = graph.hot_row(next) else { return false; }
+            continue while hot.flags.is_dead;
+            return false while hot.flags.is_volatile or not (hot.op matches .early_exit or .err_elim);
+            let packet? = graph.decode_packet(next) else { return false; }
+            return false while packet.val_in.len_usize() != 1usize or graph.packet_val_in(packet, 0usize) != v;
+            let uses = self.node_use_count.get(nid.index()).unwrap_or(0u32);
+            if hot.op == .early_exit {
+                let mirrored = row.parent.is_none() and row.results.len_usize() == 1usize
+                    and graph.extra_word(row.results.start_usize()) == v.raw_u32();
+                return graph.packet_aux(packet, 0usize) == FLOW_RET_ABI_PAIR16
+                    and uses == mirrored.select(2u32, 1u32);
+            }
+            return uses == 1u32 and graph.packet_aux(packet, 0usize) == 1u32
+                and graph.packet_aux(packet, 2usize).unwrap_or(u32.MAX) <= 8u32
+                and graph.packet_aux(packet, 3usize) == FLOW_RET_ABI_PAIR16;
+        }
+        false
+    }
+
     -- Forward a fully initialized private pair directly to the ABI. The
     -- slot may have no uses other than both stores and this return. Any
     -- intervening operation, alias, partial store or volatile access keeps
@@ -1316,6 +1354,7 @@ where
             }
         }
 
+        var pair: ?Tuple<VReg, VReg> = null;
         let result = self.direct_result(graph, row);
         if result is (node, out, _)? do {
             let addr = self.try_get_val_vreg(out, RegClass.gpr64)!;
@@ -1392,7 +1431,11 @@ where
                     } else {
                         null
                     }
-                    self.try_lower_apply_direct(graph, bb.ref, nid, hot, out_slot, tail_abi)!;
+                    var capture: ?*?Tuple<VReg, VReg> = null;
+                    if hot.op == .apply_direct and self.consumes_pair(graph, row, ni, nid) {
+                        capture = pair.ref;
+                    }
+                    self.try_lower_apply_direct(graph, bb.ref, nid, hot, out_slot, tail_abi, capture)!;
                 },
                 .apply_indirect or .apply_dyn => {
                     let tail_abi = if hot.op == .apply_indirect {
@@ -1402,9 +1445,27 @@ where
                     }
                     self.try_lower_apply_indirect(graph, bb.ref, nid, hot, out_slot, tail_abi)!;
                 },
-                .err_wrap => self.try_lower_err_wrap(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .err_wrap => {
+                    if self.consumes_pair(graph, row, ni, nid) {
+                        let pkt = graph.decode_packet(nid).unwrap();
+                        let width = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+                        if width <= 8u32 and (width == 0u32 or pkt.val_in.len_usize() == 1usize) {
+                            let code = graph.packet_aux(pkt, 0usize).unwrap_or(1u32);
+                            let tag = self.try_emit_load_imm64(bb.insts.ref, code.as(u64))!;
+                            let payload = if width == 0u32 {
+                                self.try_emit_load_imm64(bb.insts.ref, 0u64)!
+                            } else {
+                                self.try_get_val_vreg(graph.packet_val_in(pkt, 0usize).unwrap(), RegClass.gpr64)!
+                            }
+                            pair = (tag, payload);
+                            continue;
+                        }
+                    }
+                    self.try_lower_err_wrap(graph, bb.insts.ref, nid, hot, out_slot)!;
+                },
                 .err_elim => {
-                    self.try_lower_err_elim(graph, bb.ref, nid, hot, out_slot)!;
+                    self.try_lower_err_elim(graph, bb.ref, nid, hot, out_slot, pair)!;
+                    pair = null;
                     self.clear_block_ext32_cache();
                 },
                 .tuple_make
@@ -1454,7 +1515,9 @@ where
                     self.clear_block_ext32_cache();
                 },
                 .early_exit => {
-                    if result is (_, out, exit)? do {
+                    if pair is (lo, hi)? do {
+                        self.try_emit_pair_ret(bb.ref, lo, hi)!;
+                    } else if result is (_, out, exit)? do {
                         if exit != nid {
                             self.try_lower_early_exit(graph, bb.ref, nid)!;
                             break;
