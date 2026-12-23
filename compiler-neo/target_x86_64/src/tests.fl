@@ -9964,6 +9964,14 @@ test switch_phf_solver_and_lea_rip_label_movsxd_sdm_encodings {
     }
     std.panic.assert(p_djt matches SwitchDispatchKind.dense_jump_table { min_tag: 10u32, span: 5u32 });
 
+    -- Nine targets require at least sixteen hash slots plus verifier
+    -- tags with an explicit default. Even with holes this table is smaller.
+    let grouped = [1u32, 4u32, 7u32, 10u32, 13u32, 16u32, 19u32, 22u32, 25u32];
+    let direct = try_plan_gamma_switch(grouped.as_slice(), false, false, false)! {
+        _ => std.panic.panic("sparse direct plan failed"),
+    }
+    std.panic.assert(direct matches SwitchDispatchKind.dense_jump_table { min_tag: 1u32, span: 24u32 });
+
     let p_plut = try_plan_gamma_switch(sparse8.as_slice(), true, false, true)! {
         _ => std.panic.panic("plan phf_lut failed"),
     }

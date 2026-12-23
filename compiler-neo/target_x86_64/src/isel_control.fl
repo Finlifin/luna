@@ -3185,7 +3185,7 @@ where
                 }
             },
             .dense_jump_table { min_tag, span } => {
-                -- Tier 3A: Dense Inline PC-Relative 32-bit Jump Table (`span <= 2*num_cases && span <= 256`).
+                -- Tier 3A: Direct inline PC-relative table, with default entries for holes.
                 let table_len = span.as(usize) + 1usize;
                 var tbl_targets =
                     Vec<MachBlockId, .A = A, .allocator = alloc>.try_with_capacity(table_len)!;

@@ -7,7 +7,7 @@
     - Tier 2 (Pure Constant LUT): all case arms are side-effect-free single
       `const_int` values and either dense (`span <= 256`) or PHF-solvable ->
       branchless inline PC-relative 64-bit constant LUT load (`lut_load64`).
-    - Tier 3A (Dense `>= 5` cases, `span <= 2 * num_cases` & `span <= 256`):
+    - Tier 3A (Dense or smaller than verified PHF, `span <= 256`):
       inline PC-relative 32-bit jump table (`jmp_tbl`), zero external relocs.
     - Tier 3B (Sparse `>= 6` cases): deterministic bounded Multiply-Shift PHF
       `((tag ^ seed) * mul) >> shift` with `table_size` in `{next_pow2, 2*next_pow2}`
@@ -263,7 +263,8 @@ where
         - otherwise `.dense_jump_table`.
       * Sparse (`num_cases >= 6`, PHF solvable):
         - `.phf_lut` when `all_cases_pure_const`;
-        - otherwise `.phf_jump_table`.
+        - prefer a bounded direct table if it costs no more than the
+          hash slots plus their tag checks, otherwise `.phf_jump_table`.
       * Otherwise -> `.bst` (sorted binary-search decision tree).
 -}
 pub fn try_plan_gamma_switch(
@@ -306,6 +307,14 @@ where
         if try_solve_switch_phf<.A = A, .alloc = alloc>(tags)! is params? do {
             if all_cases_pure_const {
                 return .phf_lut { params: params }
+            }
+            -- With an explicit default every hash slot needs both a
+            -- relative target and a verifier tag. A direct table needs
+            -- only one 32-bit target per code, including holes.
+            if not def_is_exhaustive and span_u64 <= SWITCH_DENSE_MAX_SPAN
+                and span_u64 + 1u64 <= 2u64 * params.table_size.as(u64)
+            {
+                return .dense_jump_table { min_tag: min_t, span: span_u64.as(u32) }
             }
             return .phf_jump_table { params: params }
         }
