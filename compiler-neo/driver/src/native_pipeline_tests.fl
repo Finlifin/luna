@@ -1501,6 +1501,29 @@ test native_opt_typed_env {
     assert_native_tpde_and_max_opt_exit("opt-typed_env", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_bit_logic {
+    let source =
+        "fn put(bits: u64) -> u64 {\n"
+        "    (bits'bitvec or 32u64'bitvec).as(u64)\n"
+        "}\n"
+        "fn wide(x: u128, y: u128) -> u128 {\n"
+        "    let both = x'bitvec or y'bitvec;\n"
+        "    (both and 0xFF00_0000_0000_0000_0000_0000_0000_00FFu128'bitvec).as(u128)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var mask = 0u64;\n"
+        "    for i in 0usize..4usize {\n"
+        "        mask = (mask'bitvec or 2u64.wrapping_shl(i.as(u32))'bitvec).as(u64);\n"
+        "    }\n"
+        "    return 1i32 while put(mask) != 62u64;\n"
+        "    return 2i32 while (0xA6u8'bitvec and 0x3Eu8'bitvec).as(u8) != 38u8;\n"
+        "    let high = 0x8200_0000_0000_0000_0000_0000_0000_0102u128;\n"
+        "    return 3i32 while wide(high, 69u128) != 0x8200_0000_0000_0000_0000_0000_0000_0047u128;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-bit_logic", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

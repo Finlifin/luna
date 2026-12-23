@@ -614,9 +614,15 @@ impl:exprs FlowLowerer {
         }
         let lhs = self.lower_inst(rid, b.left)!;
         let rhs = self.lower_inst(rid, b.right)!;
-        let vin = [lhs, rhs];
-        let aux = [op_code];
-        self.emit_pure_packet(rid, .bool_logic, ty, vin.as_slice(), aux.as_slice(), span, inst)
+        -- Boolean identities (such as x or true) are unsound for bit
+        -- vectors. Keep eager evaluation and operate on every stored bit.
+        let width = bitvec_width_of_term(self.fc.*.pool, ty.term()).ok_or(DriverErr.CompilationFailed)!;
+        return error DriverErr.CompilationFailed while width > 128u32;
+        let op = if op_code == 1u32 { FlowIntBinOp.bit_and } else { FlowIntBinOp.bit_or }
+        if width > 64u32 {
+            return self.wide_binary(rid, op, ty, lhs, rhs, false, span, inst)!;
+        }
+        self.emit_int_binop(rid, op, .wrapping, ty, lhs, rhs, span, inst)
     }
 
     fn emit_sign_extend_shift(
