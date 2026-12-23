@@ -12,6 +12,7 @@
 -}
 use emit_mach_inst.{
     PendingInlineTable,
+    ScalarScratch,
     map_enc,
     try_emit_mach_inst,
     try_emit_pending_inline_tables,
@@ -595,16 +596,19 @@ where
     }
 
     let hoist_plan = plan_taken_edge_hoist(func, b_id, inst_slice, live_in_gpr, live_in_vec);
+    var scratch = ScalarScratch {}
     for pos in 0usize..n_inst {
         for ei in 0usize..func.edits.len() {
             let ed = func.edits.get(ei).unwrap();
             if ed.block == b_id and ed.pos_in_block == pos.as(u32) and ed.before_inst {
+                scratch = ScalarScratch {}
                 try_emit_phys_move(func, code, ed.src, ed.dst, ed.reg_class)!;
             }
         }
         var skip_split_for_hoisted_jcc = false;
         if hoist_plan is (hoist_pos, hoisted_taken_bb)? do {
             if pos == hoist_pos {
+                scratch = ScalarScratch {}
                 try_emit_edge_copies_for(func, b_id, hoisted_taken_bb, code)!;
             }
             if pos + 2usize == n_inst {
@@ -628,13 +632,17 @@ where
                 emit_vzeroupper,
                 use_vex,
                 preserve_flags,
+                scratch.ref,
                 pending_tables,
                 code,
             )!;
+        } else {
+            scratch = ScalarScratch {}
         }
         for ei in 0usize..func.edits.len() {
             let ed = func.edits.get(ei).unwrap();
             if ed.block == b_id and ed.pos_in_block == pos.as(u32) and not ed.before_inst {
+                scratch = ScalarScratch {}
                 try_emit_phys_move(func, code, ed.src, ed.dst, ed.reg_class)!;
             }
         }

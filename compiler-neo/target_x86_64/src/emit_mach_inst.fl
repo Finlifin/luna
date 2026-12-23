@@ -738,17 +738,6 @@ where
             map_enc(code.try_emit_float_unary_gp(dst, src, un_op, width_bits))!;
             true
         },
-        .float_binary => {
-            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
-            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
-            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
-            let bin_op? = FlowFloatBinOp.from_code(ops[3usize].*.payload) else {
-                return error X86CodegenErr.InvalidMachOperand;
-            }
-            let width_bits = if ops.len() > 4usize { ops[4usize].*.payload } else { 64u32 }
-            map_enc(code.try_emit_float_binary_gp(dst, lhs, rhs, bin_op, width_bits))!;
-            true
-        },
         .float_cmp => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
@@ -1404,6 +1393,16 @@ where
     }
 }
 
+-- Mirrors only the two reserved scalar scratch registers. GPR results
+-- remain authoritative at all control, call, spill and edit boundaries.
+struct ScalarScratch {
+    width: u32 = 0u32,
+    x14: ?Gpr64 = null,
+    x15: ?Gpr64 = null,
+}
+
+derive Clone, Copy for ScalarScratch;
+
 fn try_emit_mach_inst(
     func: *MachFunc<.A = FA, .allocator = fa>,
     inst_id: MachInstId,
@@ -1413,6 +1412,7 @@ fn try_emit_mach_inst(
     emit_vzeroupper: bool,
     use_vex: bool,
     preserve_flags: bool,
+    scratch: *ScalarScratch,
     pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
@@ -1426,8 +1426,43 @@ where
 {
     let row? = func.inst_row(inst_id) else { return error X86CodegenErr.InvalidMachOperand; }
     let op? = X86MachOp.from_code(row.opcode) else { return error X86CodegenErr.UnsupportedMachOpcode; }
+    let previous = scratch.*;
+    scratch.* = ScalarScratch {}
     return while op == .nop or op == .osdc_drop_anchor;
     let ops = func.inst_operands(inst_id);
+
+    if op == .float_binary {
+        let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+        let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+        let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
+        let bin_op? = FlowFloatBinOp.from_code(ops[3usize].*.payload) else {
+            return error X86CodegenErr.InvalidMachOperand;
+        }
+        let width = if ops.len() > 4usize { ops[4usize].*.payload } else { 64u32 }
+        if bin_op == .rem {
+            map_enc(code.try_emit_float_binary_gp(dst, lhs, rhs, bin_op, width))!;
+            return;
+        }
+        -- Swap scratch locations, never the operands. This keeps subtraction,
+        -- division, signed zero and NaN selection in their original order.
+        let valid = width == previous.width;
+        let swap = valid and (previous.x15 == lhs or previous.x14 == rhs);
+        let left = if swap { previous.x15 } else { previous.x14 }
+        let right = if swap { previous.x14 } else { previous.x15 }
+        map_enc(code.try_emit_float_binary_gp(
+            dst, lhs, rhs, bin_op, width,
+            .swap_scratch = swap,
+            .reuse_lhs = valid and left == lhs,
+            .reuse_rhs = valid and right == rhs,
+        ))!;
+        let kept: ?Gpr64 = if dst == rhs { null } else { rhs }
+        scratch.* = ScalarScratch {
+            width: width,
+            x14: if swap { kept } else { dst },
+            x15: if swap { dst } else { kept },
+        }
+        return;
+    }
 
     return while try_emit_mov_lea_inst(func, op, ops, preserve_flags, code)!;
     return while try_emit_alu_bit_inst(func, op, ops, code)!;

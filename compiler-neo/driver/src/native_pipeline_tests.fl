@@ -876,6 +876,24 @@ test native_opt_arithmetic {
     assert_native_tpde_and_max_opt_exit("opt-arithmetic", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_float {
+    let source =
+        "fn edge(a: f32, b: f32, c: f32, d: f32) -> f32 {\n"
+        "    (a - b) * (c - d) - (b - d) * (c - a)\n"
+        "}\n"
+        "fn both(a: f64, b: f64, c: f64) -> f64 {\n"
+        "    let first = a - b;\n"
+        "    let second = c / first;\n"
+        "    (second - first) / (b + c)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while edge(5.0f32, 2.0f32, 9.0f32, 1.0f32) != 20.0f32;\n"
+        "    return 2i32 while both(4.0f64, 2.0f64, 6.0f64) != 0.125f64;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-float", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

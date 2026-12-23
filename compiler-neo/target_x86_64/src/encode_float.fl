@@ -750,6 +750,9 @@ where
         rhs: Gpr64,
         op: FlowFloatBinOp,
         width_bits: u32,
+        .swap_scratch: bool = false,
+        .reuse_lhs: bool = false,
+        .reuse_rhs: bool = false,
     ) -> ![AllocErr, X86EncodeErr] void
     where
         outcomes
@@ -766,8 +769,8 @@ where
                 and system(),
     {
         let is_f32 = width_bits == 32u32;
-        let x14 = XmmReg.from_u8(14u8).unwrap();
-        let x15 = XmmReg.from_u8(15u8).unwrap();
+        let x14 = XmmReg.from_u8(if swap_scratch { 15u8 } else { 14u8 }).unwrap();
+        let x15 = XmmReg.from_u8(if swap_scratch { 14u8 } else { 15u8 }).unwrap();
 
         if op == .rem {
             -- `a % b = a - trunc(a / b) * b`.
@@ -805,8 +808,12 @@ where
             return;
         }
 
-        self.try_load_f_xmm(x14, lhs, is_f32)!;
-        self.try_load_f_xmm(x15, rhs, is_f32)!;
+        if not reuse_lhs {
+            self.try_load_f_xmm(x14, lhs, is_f32)!;
+        }
+        if not reuse_rhs {
+            self.try_load_f_xmm(x15, rhs, is_f32)!;
+        }
         op match {
             .add => if is_f32 { self.try_addss(x14, x15)! } else { self.try_addsd(x14, x15)! },
             .sub => if is_f32 { self.try_subss(x14, x15)! } else { self.try_subsd(x14, x15)! },
