@@ -935,11 +935,11 @@ where
                     axis < 33u32
                 }
                 if open_term {
-                    return while self.ptc.*.proven_type_pred(pool, raw, code);
+                    return while self.ptc.*.proven_type_pred(self.unit.*.pool, raw, code);
                     return error TrialErr.Rejected while self
                         .ptc
                         .*
-                        .proven_type_pred(pool, raw, code +% 0x80000000u32);
+                        .proven_type_pred(self.unit.*.pool, raw, code +% 0x80000000u32);
                     if known_axis {
                         self.open_qualifier.* = ImplRequirement.test_type(raw, axis);
                     }
