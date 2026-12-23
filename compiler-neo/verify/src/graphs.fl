@@ -499,6 +499,18 @@ enum Slot {
 
 derive Clone, Copy, Eq, Debug for Slot;
 
+impl Slot {
+    ^attrs.compilation.inline_always
+    fn bucket(self, count: usize) -> usize {
+        let ordinal = self match {
+            .register(id) => id.index() *% 3usize,
+            .local(id) => id.index() *% 3usize +% 1usize,
+            .payload(id) => id.index() *% 3usize +% 2usize,
+        }
+        ordinal % count
+    }
+}
+
 struct Link {
     -- Only the edge from a closure's capture packet has both the
     -- environment index and the captured local as origin evidence.
@@ -586,6 +598,10 @@ struct DependencyGraph {
     -- connecting its address preserves `unescaped_addr_mask`.
     unescaped_addr_mask: u64 = u64.MAX,
     edges: Vec<Link> = Vec<Link>.new(),
+    -- Links are ordered by row, even after swap removal. Place projection
+    -- and invalidation never change a slot. Copies build this lazily.
+    heads: Vec<usize> = Vec<usize>.new(),
+    next: Vec<usize> = Vec<usize>.new(),
 }
 
 impl DependencyGraph {
@@ -691,15 +707,104 @@ impl DependencyGraph {
         return true;
     }
 
+    fn ensure_slots(*self) {
+        let n = self.edges.len();
+        return while n < 24usize or (self.next.len() == n and n <= self.heads.len());
+        let size = n + n / 2usize;
+        self.heads.clear();
+        self.next.clear();
+        self.heads.reserve(size);
+        self.next.reserve(size);
+        for _ in 0usize..size {
+            self.heads.push(usize.MAX);
+        }
+        for _ in 0usize..n {
+            self.next.push(usize.MAX);
+        }
+        var i = n;
+        while i > 0usize {
+            i -= 1usize;
+            let key = self.edges[i].slot.*.bucket(size);
+            self.next[i].* = self.heads[key].*;
+            self.heads[key].* = i;
+        }
+    }
+
+    -- Return only exact matches. A transfer may append enough edges to
+    -- grow the directory between iterations. Its saved row stays valid.
+    ^attrs.compilation.inline_always
+    fn find_slot(*self, slot: Slot, prev: usize) -> usize {
+        if self.heads.is_empty() {
+            var pos = prev +% 1usize;
+            while pos < self.edges.len() {
+                return pos while self.edges[pos].slot.* == slot;
+                pos += 1usize;
+            }
+            return usize.MAX;
+        }
+        var at = if prev == usize.MAX {
+            self.heads[slot.bucket(self.heads.len())].*
+        } else {
+            self.next[prev].*
+        }
+        while at != usize.MAX {
+            return at while self.edges[at].slot.* == slot;
+            at = self.next[at].*;
+        }
+        usize.MAX
+    }
+
+    fn splice_row(*self, row: usize, adding: bool) {
+        let key = self.edges[row].slot.*.bucket(self.heads.len());
+        var prev = usize.MAX;
+        var at = self.heads[key].*;
+        while at < row {
+            prev = at;
+            at = self.next[at].*;
+        }
+        let dest = if adding { row } else { self.next[row].* }
+        if prev == usize.MAX {
+            self.heads[key].* = dest;
+        } else {
+            self.next[prev].* = dest;
+        }
+        if adding {
+            self.next[row].* = at;
+        }
+    }
+
+    fn push_row(*self, link: Link) {
+        let row = self.edges.len();
+        self.edges.push(link);
+        return while self.heads.is_empty();
+        self.next.push(usize.MAX);
+        self.splice_row(row, true);
+    }
+
+    fn remove_row(*self, row: usize) {
+        let last = self.edges.len() - 1usize;
+        self.splice_row(row, false);
+        if row != last {
+            self.splice_row(last, false);
+        }
+        let _ = self.edges.swap_remove(row);
+        let _ = self.next.pop();
+        if row != last {
+            self.splice_row(row, true);
+        }
+    }
+
     fn insert(*self, link: Link) -> bool {
-        for i in 0usize..self.edges.len() {
+        self.ensure_slots();
+        var i = self.find_slot(link.slot, usize.MAX);
+        while i != usize.MAX {
             let existing = self.edges[i].*;
             if existing.same_origin(link) {
                 return self.merge_at(i, existing, link);
             }
+            i = self.find_slot(link.slot, i);
         }
-
-        self.edges.push(link);
+        self.push_row(link);
         true
     }
 
@@ -724,7 +829,8 @@ impl DependencyGraph {
 
         -- Build chains only for a large join. Projections and swap removals
         -- outside this call can mutate keys, so snapshots need no index.
-        let count = self.edges.len() + n;
+        let prior_count = self.edges.len();
+        let count = prior_count + n;
         var heads = Vec<usize>.with_capacity(count);
         var next = Vec<usize>.with_capacity(count);
         for _ in 0usize..count {
@@ -759,19 +865,41 @@ impl DependencyGraph {
                 changed = true;
             }
         }
+        if self.edges.len() != prior_count {
+            self.heads.clear();
+            self.next.clear();
+        }
         changed
     }
 
-    ^attrs.compilation.inline_always
     fn reset(*self, slot: Slot) {
         return while self.edges.is_empty();
-        var i = self.edges.len();
-        while i != 0usize {
-            i -= 1usize;
-            if self.edges[i].slot.* == slot {
-                let _ = self.edges.swap_remove(i);
+        self.ensure_slots();
+        if self.heads.is_empty() {
+            var i = self.edges.len();
+            while i != 0usize {
+                i -= 1usize;
+                if self.edges[i].slot.* == slot {
+                    let _ = self.edges.swap_remove(i);
+                }
+            }
+            return;
+        }
+
+        let first = self.find_slot(slot, usize.MAX);
+        return while first == usize.MAX;
+        var at = self.find_slot(slot, first);
+        if at != usize.MAX {
+            var rest = Vec<usize>.new();
+            while at != usize.MAX {
+                rest.push(at);
+                at = self.find_slot(slot, at);
+            }
+            while rest.pop() is row? do {
+                self.remove_row(row);
             }
         }
+        self.remove_row(first);
     }
 
     fn depend(
@@ -809,9 +937,14 @@ impl DependencyGraph {
 
     fn projected_result(*self, slot: Slot, place: Place) -> bool {
         var found = false;
-        for i in 0usize..self.edges.len() {
+        self.ensure_slots();
+        let limit = self.edges.len();
+        var row = self.find_slot(slot, usize.MAX);
+        while row < limit {
+            let i = row;
+            row = self.find_slot(slot, i);
             let edge = self.edges.get(i).unwrap();
-            continue while edge.slot != slot or edge.place != place;
+            continue while edge.place != place;
             return false while not edge.projected_result;
             found = true;
         }
@@ -819,9 +952,14 @@ impl DependencyGraph {
     }
 
     fn origin(*self, slot: Slot, place: Place) -> ?ExprId {
-        for i in 0usize..self.edges.len() {
+        self.ensure_slots();
+        let limit = self.edges.len();
+        var row = self.find_slot(slot, usize.MAX);
+        while row < limit {
+            let i = row;
+            row = self.find_slot(slot, i);
             let link = self.edges.get(i).unwrap();
-            return link.created while link.slot == slot and link.place == place;
+            return link.created while link.place == place;
         }
         null
     }
@@ -838,9 +976,13 @@ impl DependencyGraph {
         .layout: bool = false,
     ) -> !VerifyErr void {
         return while self.edges.is_empty();
-        for i in 0usize..self.edges.len() {
+        self.ensure_slots();
+        let limit = self.edges.len();
+        var row = self.find_slot(source, usize.MAX);
+        while row < limit {
+            let i = row;
+            row = self.find_slot(source, i);
             let link = self.edges[i].*;
-            continue while link.slot != source;
             link.validate(id)!;
             var p = link.place;
             if project is idx? do {
@@ -884,9 +1026,13 @@ impl DependencyGraph {
     fn intact(*self, source: Slot) -> bool {
         return false while self.edges.is_empty();
         var found = false;
-        for i in 0usize..self.edges.len() {
+        self.ensure_slots();
+        let limit = self.edges.len();
+        var row = self.find_slot(source, usize.MAX);
+        while row < limit {
+            let i = row;
+            row = self.find_slot(source, i);
             let link = self.edges[i].*;
-            continue while link.slot != source;
             return false while found or not link.structural;
             found = true;
         }
@@ -896,9 +1042,13 @@ impl DependencyGraph {
     fn origins(*self, source: Slot, id: ExprId, .component: ?Place = null) -> !VerifyErr Vec<Place> {
         var list = Vec<Place>.new();
         return list while self.edges.is_empty();
-        for i in 0usize..self.edges.len() {
+        self.ensure_slots();
+        let limit = self.edges.len();
+        var row = self.find_slot(source, usize.MAX);
+        while row < limit {
+            let i = row;
+            row = self.find_slot(source, i);
             let link = self.edges[i].*;
-            continue while link.slot != source;
             link.validate(id)!;
 
             -- A field path selects a component of an intact input.
@@ -922,20 +1072,21 @@ impl DependencyGraph {
 
     ^attrs.compilation.inline_always
     fn has_origin(*self, slot: Slot) -> bool {
-        return false while self.edges.is_empty();
-        for i in 0usize..self.edges.len() {
-            return true while self.edges[i].slot.* == slot;
-        }
-        false
+        self.ensure_slots();
+        self.find_slot(slot, usize.MAX) != usize.MAX
     }
 
     -- Writes through a payload pointer leave its enclosing discriminant
     -- intact. Replacing the enclosing place invalidates the pointer.
     fn payload_view(*self, slot: Slot, index: u32, at: ExprId) -> !VerifyErr void {
         return while self.edges.is_empty();
-        for i in 0usize..self.edges.len() {
+        self.ensure_slots();
+        let limit = self.edges.len();
+        var row = self.find_slot(slot, usize.MAX);
+        while row < limit {
+            let i = row;
+            row = self.find_slot(slot, i);
             let link = self.edges[i].*;
-            continue while link.slot != slot;
             self.edges[i].layout_owner.* = link.place;
             self.edges[i].place.* = link.place.project(index, at)! {
                 .MemoryBudgetExceeded(_) => link.place,
@@ -946,9 +1097,13 @@ impl DependencyGraph {
 
     fn project(*self, slot: Slot, index: u32, at: ExprId) -> !VerifyErr void {
         return while self.edges.is_empty();
-        for i in 0usize..self.edges.len() {
+        self.ensure_slots();
+        let limit = self.edges.len();
+        var row = self.find_slot(slot, usize.MAX);
+        while row < limit {
+            let i = row;
+            row = self.find_slot(slot, i);
             let link = self.edges[i].*;
-            continue while link.slot != slot;
             self.edges[i].place.* = link.place.project(index, at)! {
                 .MemoryBudgetExceeded(_) => link.place,
                 err => return error err,
@@ -1342,4 +1497,34 @@ test indexed_join_agrees_with_ordered_insertion {
     for i in 0usize..expected.edges.len() {
         std.panic.assert(expected.edges[i].* == left.edges[i].*);
     }
+}
+
+
+test slot_chains_follow_order_through_growth_projection_and_swap_removal {
+    var graph = DependencyGraph {}
+    let site = ExprId.new(12u32).unwrap();
+    for i in 0usize..78usize {
+        let source = Slot.register(ExprId.new((i % 37usize).as(u32)).unwrap());
+        graph.depend(source, Place { root: .param, ordinal: i.as(u32) });
+    }
+    let sink = Slot.payload(LocalIdx.new(1u32).unwrap());
+    for i in 0usize..37usize {
+        let slot = Slot.register(ExprId.new(i.as(u32)).unwrap());
+        graph.transfer(slot, sink, site).unwrap();
+        graph.project(slot, 2u32, site).unwrap();
+        graph.reset(slot);
+        std.panic.assert(not graph.has_origin(slot));
+        let actual = graph.origins(sink, site).unwrap();
+        var pos = 0usize;
+        for j in 0usize..graph.edges.len() {
+            let link = graph.edges[j].*;
+            continue while link.slot != sink;
+            std.panic.assert_eq(actual[pos].*, link.place);
+            pos += 1usize;
+        }
+        std.panic.assert_eq(pos, actual.len());
+    }
+    std.panic.assert_eq(graph.origins(sink, site).unwrap().len(), 78usize);
+    graph.reset(sink);
+    std.panic.assert(graph.edges.is_empty());
 }
