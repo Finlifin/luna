@@ -674,6 +674,16 @@ impl:aggregates FlowLowerer {
             let pad = self.emit_const_int(rid, tag, (64u32 - repr.width).as(u64), span);
             return self.emit_int_binop(rid, .int_sub, .wrapping, tag, zeros, pad, span, origin);
         }
+        if self.rodata.*.lookup_tag_table(repr) is sym? do {
+            let index = self.intern_import(sym);
+            let word = self.ty_u64.*;
+            let addr = self.emit_inline(rid, .const_addr, word, index.as(u64), span, origin);
+            let shift = self.emit_const_int(rid, word, 2u64, span);
+            let offset = self.emit_int_binop(rid, .bit_shl, .wrapping, word, raw, shift, span, origin);
+            let ptr = self.emit_int_binop(rid, .int_add, .wrapping, word, addr, offset, span, origin);
+            -- raw is masked to repr.width, so the complete word is in bounds.
+            return self.emit_mem_load(rid, ptr, 0i32, self.ty_u32.*, false, span, origin, .proven_readable = true);
+        }
         var tag_v = self.emit_const_int(rid, self.ty_u32.*, u32.MAX.as(u64), span);
         for i in 0usize..count.as(usize) {
             let leaf = repr.leaf(pool, i).ok_or(DriverErr.CompilationFailed)!;

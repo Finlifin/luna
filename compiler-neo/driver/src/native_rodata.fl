@@ -51,7 +51,7 @@ use luna_pipeline.{
     SectionToc,
     SymbolVisibility,
 }
-use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId}
+use luna_pool.{EnumRepr, LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId}
 use native_lower.{layout_member_term, nominal_decl_for_term, sequence_stride}
 use requests.DriverErr;
 use std.prelude.*;
@@ -74,6 +74,7 @@ struct RodataEntry {
 
 struct RodataTable {
     entries: Vec<RodataEntry>,
+    tag_tables: Vec<Tuple<EnumRepr, SymId>>,
     str_syms: Vec<Tuple<SymId, SymId>>,
     static_syms: Vec<Tuple<DeclId, SymId>>,
 }
@@ -278,6 +279,39 @@ impl FrozenCollector {
                 },
             );
         sym
+    }
+
+    -- Build the bounded truth table before parallel lowering. Use the
+    -- checked encoding itself, including non-contiguous masks and ranges.
+    -- Missing codes retain the full u32 invalid discriminant.
+    fn collect_tag_tables(*self) -> !DriverErr void {
+        for i in 0usize..self.info.*.declarations.len() {
+            let decl = self.info.*.declarations.get(i).unwrap();
+            let repr? = decl.encoding else { continue; }
+            continue while repr.width == 0u32 or repr.width > 8u32 or decl.fields.len < 7u32;
+            continue while self.table.lookup_tag_table(repr).is_some();
+            let count = decl.fields.len_usize();
+            continue while repr.leaf_count(self.fc.*.pool) != count;
+            let size = 1usize.wrapping_shl(repr.width);
+            var words = Vec<u32>.with_capacity(size);
+            for _ in 0usize..size { words.push(u32.MAX); }
+            for k in 0usize..count {
+                let leaf = repr.leaf(self.fc.*.pool, k).ok_or(DriverErr.CompilationFailed)!;
+                for raw in 0usize..size {
+                    if leaf.accepts(raw.as(u128)) { words.set(raw, k.as(u32)); }
+                }
+            }
+            var bytes = Vec<u8>.with_capacity(size * 4usize);
+            for k in 0usize..size {
+                let word = words.get(k).unwrap();
+                bytes.push(word'bitvec[0..8].as(u8));
+                bytes.push(word'bitvec[8..16].as(u8));
+                bytes.push(word'bitvec[16..24].as(u8));
+                bytes.push(word'bitvec[24..32].as(u8));
+            }
+            let symbol = self.intern_ro_blob("__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 4u32)!;
+            self.table.tag_tables.push((repr, symbol));
+        }
     }
 
     fn intern_string_literal(*self, lit_sym: SymId) -> !DriverErr SymId {
@@ -710,12 +744,21 @@ impl RodataTable {
     fn new() -> Self {
         Self {
             entries: Vec<RodataEntry>.new(),
+            tag_tables: Vec<Tuple<EnumRepr, SymId>>.new(),
             str_syms: Vec<Tuple<SymId, SymId>>.new(),
             static_syms: Vec<Tuple<DeclId, SymId>>.new(),
         }
     }
 
     fn entry_count(*self) -> usize = self.entries.len();
+
+    fn lookup_tag_table(*self, repr: EnumRepr) -> ?SymId {
+        for i in 0usize..self.tag_tables.len() {
+            let (key, sym) = self.tag_tables.get(i).unwrap();
+            return sym while key == repr;
+        }
+        null
+    }
 
     fn lookup_str_sym(*self, lit_sym: SymId) -> ?SymId {
         for i in 0usize..self.str_syms.len() {
@@ -738,6 +781,7 @@ impl RodataTable {
         units: Slice<IirUnit>,
         info: *CodegenInfo,
         layouts: *PoolLayoutWorld,
+        .tag_tables: bool = false,
     ) -> !DriverErr Self
     where
         requires separated(fc, info),
@@ -745,6 +789,7 @@ impl RodataTable {
         requires separated(info, layouts),
     {
         var col = FrozenCollector { table: Self.new(), fc: fc, info: info, layouts: layouts }
+        if tag_tables { col.ref.collect_tag_tables()!; }
         for ui in 0usize..units.len() {
             let u = units[ui];
             for si in 0usize..u.statics.len() {

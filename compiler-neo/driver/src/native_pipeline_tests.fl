@@ -1254,6 +1254,51 @@ test native_opt_array_layout {
     assert_native_tpde_and_max_opt_exit("opt-array_layout", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_tag_table {
+    let source =
+        "^attrs.layout.base_type(u8)\n"
+        "^attrs.layout.width(8)\n"
+        "^attrs.layout.discrete_tag\n"
+        "enum Class {\n"
+        "    group.{\n"
+        "        low = 2,\n"
+        "        mid = 31,\n"
+        "        high = 57,\n"
+        "    },\n"
+        "    other = 11,\n"
+        "    slash = 47,\n"
+        "    extra = 65,\n"
+        "    prefix: 0b1 (payload: BitVec<7>),\n"
+        "}\n"
+        "fn classify(b: u8) -> u32 {\n"
+        "    Class.try_from(b) match {\n"
+        "        .group? => 1u32,\n"
+        "        .other? => 2u32,\n"
+        "        .slash? => 3u32,\n"
+        "        .extra? => 4u32,\n"
+        "        .prefix { payload }? => 5u32 + payload.as(u8).as(u32),\n"
+        "        _ => 0u32,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var i = 0u32;\n"
+        "    while i < 256u32 {\n"
+        "        let expected = when {\n"
+        "            i == 2u32 or i == 31u32 or i == 57u32 => 1u32,\n"
+        "            i == 11u32 => 2u32,\n"
+        "            i == 47u32 => 3u32,\n"
+        "            i == 65u32 => 4u32,\n"
+        "            i >= 128u32 => i - 123u32,\n"
+        "            else => 0u32,\n"
+        "        }\n"
+        "        return 1i32 while classify(i.as(u8)) != expected;\n"
+        "        i += 1u32;\n"
+        "    }\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-tag_table", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

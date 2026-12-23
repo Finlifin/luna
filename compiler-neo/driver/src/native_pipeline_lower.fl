@@ -563,7 +563,9 @@ where
     var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);
 
-    let rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref, layout_world.ref)!;
+    let rodata = RodataTable.collect_from_units(
+        fc, units.as_slice(), info.ref, layout_world.ref, .tag_tables = backend == .max_opt,
+    )!;
     timings.add_iir_us(prof, t_iir);
     timings.set_units(prof, units.len());
 
