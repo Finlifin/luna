@@ -25,6 +25,7 @@ struct Contract {
     -- Local conformance evidence is not part of the exported method's
     -- own effect summary. The two bounds must never be unioned.
     trait_bound: ?ExtraSlice,
+    trait_bound_views: ?ExtraSlice,
     conditions: ?ExtraSlice,
 
     -- Revision-local. Only a checked definition can publish this relation.

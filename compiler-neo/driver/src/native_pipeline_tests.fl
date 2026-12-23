@@ -1351,6 +1351,22 @@ test native_opt_import_rebase {
     assert_native_tpde_and_max_opt_exit("opt-import_rebase", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_quote_arena {
+    let source =
+        "use std.mem.ArenaAllocator;\n"
+        "use std.string.CowStr;\n"
+        "fn inspect(arena: *ArenaAllocator) -> i32 {\n"
+        "    let value = CowStr<.A = ArenaAllocator, .allocator = arena>.empty();\n"
+        "    return 1i32 while not value.is_empty();\n"
+        "    42i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var arena = ArenaAllocator.new();\n"
+        "    inspect(arena.ref)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-quote_arena", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

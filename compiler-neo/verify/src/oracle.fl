@@ -267,9 +267,11 @@ impl Draft {
         var contract = fc.contract_words(id)! {
             _ => return error VerifyErr.CfgMalformed,
         }
+        var bound_views: ?Vec<u32> = null;
         if implementation is member? do {
             if fc.decls.contract_words(member, .trait_bound = true) is bound? do {
                 contract = bound;
+                bound_views = fc.decls.effect_views(member, .trait_bound = true);
             }
         }
         var published = false;
@@ -279,7 +281,7 @@ impl Draft {
             -- Projection templates belong to signature resolution.
             -- Never widen an explicit implementation return constraint.
             let views: ?Vec<u32> = if method_bound {
-                null
+                bound_views
             } else {
                 fc.effect_views(id)! {
                     _ => return error VerifyErr.CfgMalformed,
@@ -301,7 +303,11 @@ impl Draft {
         if not method_bound and not sig.pure_call and not d.has_outcomes() {
             if fc.decls.contract_words(id, .trait_bound = true) is bound? do {
                 var applied = Self { behavior: d.behavior }
-                applied.decode(bound.as_slice(), .spec_projection = true)!;
+                if fc.decls.effect_views(id, .trait_bound = true) is views? do {
+                    applied.decode(bound.as_slice(), .spec_projection = true, .views = views.ref)!;
+                } else {
+                    applied.decode(bound.as_slice(), .spec_projection = true)!;
+                }
                 for i in 0usize..applied.facts.len() {
                     let fact = applied.facts.get(i).unwrap();
                     continue while fact.action matches .separated or .sub_view or .capability;

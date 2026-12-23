@@ -495,7 +495,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let key = row.name.ok_or(ElabErr.InvalidCall)!;
             let value = scope.ref.binding(key)!.ok_or(ElabErr.InvalidCall)!;
             continue while self.runtime_origin(TypeRef.pure_core(value)) != atom;
-            let domain = scope.ref.clause_domain(key)!;
+            -- Match the formal slot before substituting the carrier.
+            current.evidence = self.unit.*;
+            let domain = current.ref.clause_domain(key)!;
             return self.emit(n, RawOp.lit_term, value.raw_u32().as(u64), ty(domain));
         }
         error ElabErr.InvalidCall

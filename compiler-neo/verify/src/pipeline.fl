@@ -1368,45 +1368,14 @@ fn select_empty_views(
         }
 
         if not handled_private {
-            var source_decl = callee;
-            let views_opt = fc.effect_views(callee)! {
-                _ => return error VerifyErr.CfgMalformed,
-            }
-            let views = views_opt match {
-                list? => list,
-                null => {
-                    continue while fc.decls.contract_words(callee, .trait_bound = true).is_some();
-                    let own_words = fc.contract_words(callee)! {
-                        _ => return error VerifyErr.CfgMalformed,
-                    }
-                    var own_has_outcomes = false;
-                    if own_words is list? do {
-                        var tmp = oracle.Draft.seed();
-                        tmp.decode(list.as_slice(), .spec_projection = true)!;
-                        own_has_outcomes = tmp.has_outcomes();
-                    }
-                    continue while own_has_outcomes;
-                    let required? = conformance.requirement(fc, callee)! else { continue; }
-                    let req_views_opt = fc.effect_views(required)! {
-                        _ => return error VerifyErr.CfgMalformed,
-                    }
-                    let req_views? = req_views_opt else { continue; }
-                    source_decl = required;
-                    req_views
-                },
-            }
-            return error VerifyErr.CfgMalformed while views.len() % 3usize != 0usize;
-            let words_opt = fc.contract_words(source_decl)! {
-                _ => return error VerifyErr.CfgMalformed,
-            }
-            let words = words_opt.ok_or(VerifyErr.CfgMalformed)!;
-            for j in 0usize..views.len() / 3usize {
-                let index = views.get(3usize * j).unwrap().as(usize);
-                let fact = Fact.decode(words.as_slice(), index * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
-                let member =
-                    DeclId.new(views.get(3usize * j + 1usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
-                let iface =
-                    DeclId.new(views.get(3usize * j + 2usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
+            -- Use the same effective facts as the call oracle. An
+            -- implementation may inherit a specialized trait bound with
+            -- its own projection indices, distinct from its preconditions.
+            let draft = oracle.Draft.from_declaration(fc, callee)!;
+            for j in 0usize..draft.facts.len() {
+                let fact = draft.facts.get(j).unwrap();
+                let member? = fact.place.projection else { continue; }
+                let iface? = owning_trait(fc, member) else { continue; }
                 check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, result.ref)!;
             }
         }

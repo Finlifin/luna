@@ -21,6 +21,7 @@ fn applied_bound(
     pt: *PerThread<fc>,
     input: UnitInput,
     id: DeclId,
+    bound_views: *Vec<u32>,
 ) -> !DriverErr Vec<u32> where quote fc: *Fcu {
     let item = input.owner(id).unwrap();
     return Vec<u32>.new() while item.modifiers.is_spec;
@@ -59,12 +60,14 @@ fn applied_bound(
             _ => return error DriverErr.CompilationFailed,
         }
         return Vec<u32>.new() while not unit.used_spec_override;
-        let bound = luna_verify.checked_public_contract<fc>(unit.ref.body.body)# {
+        let bound = luna_verify.checked_contract_data<fc>(unit.ref.body.body)# {
             emit_diag(d) => fc.report(d),
         }
-        return bound! {
+        let (facts, projections) = bound! {
             _ => return error DriverErr.CompilationFailed,
         }
+        bound_views.* = projections;
+        return facts;
     }
     Vec<u32>.new()
 }
@@ -241,7 +244,8 @@ fn register(
     }
 
     let direct = luna_elab.direct_view_root(pt, input, id);
-    let bound = applied_bound(pt, input, id)!;
+    var bound_views = Vec<u32>.new();
+    let bound = applied_bound(pt, input, id, bound_views.ref)!;
     if
         pending_spec
             or not bound.is_empty()
@@ -260,6 +264,7 @@ fn register(
                 .proved_empty = proved_empty,
                 .direct_view = direct,
                 .trait_bound = bound.as_slice(),
+                .trait_bound_views = bound_views.as_slice(),
                 .conditions = conditions.as_slice(),
                 .effect_views = views.as_slice(),
                 .pending_spec = pending_spec,

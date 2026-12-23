@@ -80,6 +80,7 @@ fn commit_set_contract(
     proved_empty: bool,
     direct_view: ?TermId,
     trait_bound: Slice<u32>,
+    trait_bound_views: Slice<u32>,
     conditions: Slice<u32>,
     effect_views: Slice<u32>,
     pending_spec: bool,
@@ -87,7 +88,7 @@ fn commit_set_contract(
 where
     outcomes
         modify(cols)
-            and read(words, forwarding, trait_bound, conditions, effect_views, .heap, .external)
+            and read(words, forwarding, trait_bound, trait_bound_views, conditions, effect_views, .heap, .external)
             and write(.heap, .external)
             and kill(cols.contract_extra.buffer(), .heap, .external)
             and system(),
@@ -129,6 +130,15 @@ where
         views = ExtraSlice.new(last.as(u32), effect_views.len().as(u32));
         return false while views.is_none();
     }
+    -- Applied and declared contracts have independent fact indices.
+    let views_end = last + effect_views.len();
+    var bound_views: ?ExtraSlice = null;
+    if not trait_bound_views.is_empty() {
+        return false while bound.is_none() or trait_bound_views.len() % 3usize != 0usize
+            or trait_bound_views.len() > u32.MAX.as(usize) - views_end;
+        bound_views = ExtraSlice.new(views_end.as(u32), trait_bound_views.len().as(u32));
+        return false while bound_views.is_none();
+    }
     cols.contract_extra.extend_from_slice(words);
     cols.contract_extra.extend_from_slice(trait_bound);
     for i in 0usize..forwarding.len() {
@@ -136,8 +146,10 @@ where
     }
     cols.contract_extra.extend_from_slice(conditions);
     cols.contract_extra.extend_from_slice(effect_views);
+    cols.contract_extra.extend_from_slice(trait_bound_views);
     cols.contracts[i].* = decl_columns.Contract {
         trait_bound: bound,
+        trait_bound_views: bound_views,
         conditions: guards,
         effect_views: views,
         pending_spec: pending_spec,
@@ -225,6 +237,7 @@ impl:verified_products DenseDeclTable {
         .proved_empty: bool = false,
         .direct_view: ?TermId = null,
         .trait_bound: Slice<u32> = Slice<u32>.empty(),
+        .trait_bound_views: Slice<u32> = Slice<u32>.empty(),
         .conditions: Slice<u32> = Slice<u32>.empty(),
         .effect_views: Slice<u32> = Slice<u32>.empty(),
         .pending_spec: bool = false,
@@ -232,7 +245,7 @@ impl:verified_products DenseDeclTable {
     where
         outcomes
             modify(self)
-                and read(words, forwarding, trait_bound, conditions, effect_views, .heap, .external)
+                and read(words, forwarding, trait_bound, trait_bound_views, conditions, effect_views, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.storage, .heap, .external)
                 and system(),
@@ -246,6 +259,7 @@ impl:verified_products DenseDeclTable {
             proved_empty,
             direct_view,
             trait_bound,
+            trait_bound_views,
             conditions,
             effect_views,
             pending_spec,
@@ -361,12 +375,12 @@ impl:verified_products DenseDeclTable {
         result
     }
 
-    pub fn effect_views(*self, id: DeclId) -> ?Vec<u32> {
+    pub fn effect_views(*self, id: DeclId, .trait_bound: bool = false) -> ?Vec<u32> {
         let guard = self.storage.read();
         let cols = unsafe { guard.as_ptr() }
         let i = cols.local_index(id)?;
         let contract = cols.contracts.get(i).unwrap()?;
-        let span = contract.effect_views?;
+        let span = if trait_bound { contract.trait_bound_views? } else { contract.effect_views? }
         var result = Vec<u32>.new();
         result
             .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
@@ -601,4 +615,29 @@ test spec_clauses_preserve_view_paths_and_projection_indices {
     std.panic.assert_eq(words.get(1usize), 11u32);
     std.panic.assert_eq(words.get(2usize), 12u32);
     std.panic.assert_eq(table.effect_views(id).unwrap().get(0usize), 0u32);
+}
+
+test applied_trait_views_keep_their_own_fact_indices {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let table = fc.ref.decls;
+    let id = table.add();
+    let own = [31u32];
+    let bound = [13u32, 21u32];
+    let member = [0u32, 41u32, 51u32];
+    let applied = [1u32, 42u32, 52u32];
+    std.panic.assert(not table.set_contract(
+        id, own.as_slice(), .trait_bound_views = applied.as_slice(),
+    ));
+    std.panic.assert(table.set_contract(
+        id, own.as_slice(), .trait_bound = bound.as_slice(),
+        .effect_views = member.as_slice(), .trait_bound_views = applied.as_slice(),
+    ));
+    let direct = table.effect_views(id).unwrap();
+    let inherited = table.effect_views(id, .trait_bound = true).unwrap();
+    for i in 0usize..3usize {
+        std.panic.assert_eq(direct.get(i).unwrap(), member[i].*);
+        std.panic.assert_eq(inherited.get(i).unwrap(), applied[i].*);
+    }
+    std.panic.assert_eq(table.contract_words(id).unwrap().len(), 1usize);
+    std.panic.assert_eq(table.contract_words(id, .trait_bound = true).unwrap().len(), 2usize);
 }

@@ -83,11 +83,11 @@ impl BodyWordSink for Audit {
 fn bound_carrier(
     fc: *Fcu,
     file: UnitInput,
-    owner: DeclId,
+    unit: *UnitElab,
     term: TermId,
     contract: bool,
 ) -> !ElabErr TypeRef {
-    var scope = sigs.Binder.open(fc, file, owner)!;
+    var scope = sigs.Binder.open(fc, file, unit.owner.*)!;
     let parent = scope.ref.parent().ok_or(ElabErr.FreezeFailed)!;
     let outer = file.owner(parent).ok_or(ElabErr.FreezeFailed)!;
     return error ElabErr.FreezeFailed while not (outer.item_tag matches .impl_def or .impl_trait_def);
@@ -100,15 +100,17 @@ fn bound_carrier(
         let binding? = scope.ref.binding(name)! else { continue; }
         let origin = if contract { spec_views.contract_origin(scope.ref, binding)! } else { binding }
         continue while origin != term;
+        -- Keep the binder identity lexical. Resolve its unlifted domain
+        -- with the same enclosing impl substitution as the expression.
+        scope.evidence = unit;
         return TypeRef.pure_core(scope.ref.clause_domain(name)!);
     }
     error ElabErr.FreezeFailed
 }
 
-fn validate(fc: *Fcu, body: *BodyIr, source: ?UnitInput, contract_end: usize) -> !ElabErr void {
-    let root? = body.root.* else { return error ElabErr.FreezeFailed; }
-    return error ElabErr.FreezeFailed while root.index() >= body.expr_count();
-
+fn validate_operands(fc: *Fcu, unit: *UnitElab, source: ?UnitInput) -> !ElabErr void {
+    let body = unit.body.body;
+    let contract_end = unit.contract_end.*;
     -- Check operand roles before the wire walk loses their static domains.
     -- This also rejects malformed local indices and truncated extra packets.
     for i in 0usize..body.locals_slice().len() {
@@ -138,7 +140,7 @@ fn validate(fc: *Fcu, body: *BodyIr, source: ?UnitInput, contract_end: usize) ->
                         if fc.pool.sort(term) == .runtime_val
                             and (fc.pool.tag_of(term) matches .bound or .bound_large) => {
                         let file = source.ok_or(ElabErr.FreezeFailed)!;
-                        let expected = bound_carrier(fc, file, body.owner.*, term, i < contract_end)!;
+                        let expected = bound_carrier(fc, file, unit, term, i < contract_end)!;
                         return error ElabErr.FreezeFailed while t != expected;
                     },
                     .comptime_value(_) or .staged_value(_) or .term(_) => {
@@ -159,7 +161,11 @@ fn validate(fc: *Fcu, body: *BodyIr, source: ?UnitInput, contract_end: usize) ->
         let plan = body.match_plans_slice()[i].*;
         return error ElabErr.InvalidPattern while not body.validate_plan(plan);
     }
+}
 
+fn validate_wire(fc: *Fcu, body: *BodyIr) -> !ElabErr void {
+    let root? = body.root.* else { return error ElabErr.FreezeFailed; }
+    return error ElabErr.FreezeFailed while root.index() >= body.expr_count();
     var audit = Audit { fc: fc, scope: body.locals_slice().len(), seen: HashSet<TermId>.new() }
     body.write_words(audit.ref)! {
         _ => return error ElabErr.FreezeFailed,
@@ -205,12 +211,12 @@ fn freeze(
 ) -> !ElabErr Frozen where quote fc: *Fcu {
     return error ElabErr.FreezeFailed while not unit.deferred_diags.is_empty();
     close_region<fc>(unit.ref)!;
+    validate_operands(fc, unit.ref, source)!;
     let keys = snapshot(unit.ref.staged);
-    let contract_end = unit.contract_end;
     let body = unit.body.finish(root)! {
         _ => return error ElabErr.FreezeFailed,
     }
-    validate(fc, body.ref, source, contract_end)!;
+    validate_wire(fc, body.ref)!;
     Frozen { body: body, keys: keys }
 }
 
