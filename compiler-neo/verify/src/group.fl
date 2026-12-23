@@ -196,8 +196,9 @@ impl Wave {
             rounds.push(0u32);
         }
         var completed = 0usize;
+        var active = Vec<usize>.new();
         while not plan.ready.is_empty() {
-            var active = Vec<usize>.new();
+            active.clear();
             active.append(plan.ready);
             for i in 0usize..active.len() {
                 let index = active[i].*;
