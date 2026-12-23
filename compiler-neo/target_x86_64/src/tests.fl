@@ -7234,15 +7234,92 @@ test perf_cmp32_narrow_and_sext32_cse_e2e {
     std.panic.assert(out1.code_bytes >= 32usize);
 }
 
+test forward_labels_share_offsets_without_skipping_edge_copies {
+    -- Entry branches over two forwarding blocks. The second label may
+    -- alias its destination only when it performs no register transfer.
+    for mode in 0usize..2usize {
+        let copy = mode == 1usize;
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let first = f.add_block().unwrap();
+        let second = f.add_block().unwrap();
+        let yes = f.add_block().unwrap();
+        let no = f.add_block().unwrap();
+        let x = f.new_vreg(.gpr64).unwrap();
+        f.assign_vreg(x, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        var cond = term;
+        cond.uses_flags = true;
+        var flags = MachInstFlags.empty();
+        flags.defs_flags = true;
+        let check = f.push_inst(X86MachOp.test_rr64.code(),
+            [MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64)].as_slice(),
+            .flags = flags).unwrap();
+        let branch = f.push_inst(X86MachOp.jcc_z.code(),
+            [MachOperand.branch_target(yes)].as_slice(), .flags = cond).unwrap();
+        let start = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(first)].as_slice(), .flags = term).unwrap();
+        let middle = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(second)].as_slice(), .flags = term).unwrap();
+        let finish = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(no)].as_slice(), .flags = term).unwrap();
+        let ret1 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        let ret2 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(entry, [check, branch, start].as_slice(), regs,
+            [yes, first].as_slice(), blocks, regs).unwrap();
+        f.set_block_contents(first, [middle].as_slice(), regs,
+            [second].as_slice(), [entry].as_slice(), regs).unwrap();
+        f.set_block_contents(second, [finish].as_slice(), regs,
+            [no].as_slice(), [first].as_slice(), regs).unwrap();
+        f.set_block_contents(yes, [ret1].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+        f.set_block_contents(no, [ret2].as_slice(), regs, blocks, [second].as_slice(), regs).unwrap();
+        if copy {
+            f.record_edge_copy(EdgeCopy {
+                from_block: second,
+                to_block: no,
+                src: PhysLoc.from_reg(PReg.gp(1u8).unwrap()),
+                dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
+                reg_class: RegClass.gpr64,
+            });
+        }
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: RegTargetConfig.x86_64_flurry_fast(),
+            features: IsaFeatureMask.x86_64_v3(),
+        }).unwrap();
+        let a = out.product.header.bb_layout.get(first.index()).unwrap();
+        let b = out.product.header.bb_layout.get(second.index()).unwrap();
+        let dest = out.product.header.bb_layout.get(no.index()).unwrap();
+        std.panic.assert_eq(a.byte_len, 0u32);
+        std.panic.assert_eq(a.rel_offset, b.rel_offset);
+        std.panic.assert_eq(b.byte_len != 0u32, copy);
+        std.panic.assert_eq(b.rel_offset == dest.rel_offset, not copy);
+        std.panic.assert_eq(out.product.header.bb_edges.len(), 4usize);
+        if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+            let sec = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            let root = out.product.header.bb_layout.get(entry.index()).unwrap();
+            let jcc = (root.rel_offset + root.byte_len).as(usize) - 6usize;
+            std.panic.assert_eq(sec[jcc].*, 0x0Fu8);
+            std.panic.assert_eq(sec[jcc + 1usize].*, if copy { 0x84u8 } else { 0x85u8 });
+        } else {
+            std.panic.panic("expected native_sections");
+        }
+    }
+}
+
 test perf_single_branch_macro_fused_loop_latch_hoist {
     let key = make_test_cgu_key();
     let target = RegTargetConfig.x86_64_flurry_fast();
 
-    -- Helper closure-free builder for two identical loops differing ONLY in whether `rax` is live on `exit_bb`:
-    -- Case A (`rax` dead on `exit_bb`): MUST hoist `mov %rdx, %rax` before `cmp $100, %ecx` and emit single `jl` (0 `jge`, 0 `jmp`)!
-    -- Case B (`rax` live on `exit_bb`): MUST NOT hoist; emits safe `jge` + trampoline `jmp`!
-    for case_idx in 0usize..2usize {
-        let rax_live_on_exit = case_idx == 1usize;
+    -- Exercise both successor orders. Backedge copies may only be
+    -- hoisted if dead on exit. Exit copies may follow an inverted Jcc.
+    for case_idx in 0usize..4usize {
+        let exit_first = case_idx >= 2usize;
+        let rax_live_on_exit = case_idx != 0usize;
         var mf = MachFunc.new(SymId.empty);
         let bb_hdr = mf.add_block(.exec_weight = 100u32, .loop_depth = 1u16, .is_loop_header = false)! {
             _ => std.panic.panic("add_block bb_hdr failed"),
@@ -7284,10 +7361,12 @@ test perf_single_branch_macro_fused_loop_latch_hoist {
         var jflags = MachInstFlags.empty();
         jflags.is_terminator = true;
         jflags.uses_flags = true;
+        let taken = if exit_first { bb_exit } else { bb_hdr }
+        let other = if exit_first { bb_hdr } else { bb_exit }
         let i_jl = mf
             .try_push_inst(
                 X86MachOp.jcc_cc.code(),
-                [MachOperand.branch_target(bb_hdr), MachOperand.imm_i32(CondCode.l.raw_u8().as(i32))]
+                [MachOperand.branch_target(taken), MachOperand.imm_i32(CondCode.l.raw_u8().as(i32))]
                     .as_slice(),
                 .flags = jflags,
             )! {
@@ -7298,7 +7377,7 @@ test perf_single_branch_macro_fused_loop_latch_hoist {
         let i_jmp = mf
             .try_push_inst(
                 X86MachOp.jmp.code(),
-                [MachOperand.branch_target(bb_exit)].as_slice(),
+                [MachOperand.branch_target(other)].as_slice(),
                 .flags = brflags,
             )! {
             _ => std.panic.panic("push jmp failed"),
@@ -7308,19 +7387,19 @@ test perf_single_branch_macro_fused_loop_latch_hoist {
                 bb_hdr,
                 [i_cmp, i_jl, i_jmp].as_slice(),
                 Slice<VReg>.empty(),
-                [bb_hdr, bb_exit].as_slice(),
+                [taken, other].as_slice(),
                 [bb_hdr].as_slice(),
                 Slice<VReg>.empty(),
             )! {
             _ => std.panic.panic("set_block_contents hdr failed"),
         }
 
-        -- Backedge copy `(bb_hdr -> bb_hdr)`: `mov %rdx, %rax`.
+        -- Copy on the exit edge only in the invertible case.
         mf
             .record_edge_copy(
                 EdgeCopy {
                     from_block: bb_hdr,
-                    to_block: bb_hdr,
+                    to_block: if case_idx == 2usize { bb_exit } else { bb_hdr },
                     src: PhysLoc.from_reg(PReg.gp(2u8).unwrap()),
                     dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
                     reg_class: RegClass.gpr64,
@@ -7377,6 +7456,13 @@ test perf_single_branch_macro_fused_loop_latch_hoist {
             for bi in 0usize..sec.len() {
                 if bi + 1usize < sec.len() and sec[bi].* == 0x0Fu8 and sec[bi + 1usize].* == 0x8Du8 {
                     saw_jge = true;
+                    if case_idx == 2usize {
+                        -- JGE rel32 is followed by MOV rax, rdx on exit.
+                        std.panic.assert(bi + 8usize < sec.len());
+                        std.panic.assert(sec[bi + 6usize].* == 0x48u8
+                            and sec[bi + 7usize].* == 0x89u8
+                            and sec[bi + 8usize].* == 0xD0u8);
+                    }
                 }
                 if bi + 1usize < sec.len() and sec[bi].* == 0x0Fu8 and sec[bi + 1usize].* == 0x8Cu8 {
                     saw_jl = true;
@@ -7400,7 +7486,13 @@ test perf_single_branch_macro_fused_loop_latch_hoist {
                     saw_hoisted_macro_fused = true;
                 }
             }
-            if not rax_live_on_exit {
+            if case_idx == 2usize {
+                -- Inverted JGE skips the copy on the way back to the header.
+                std.panic.assert(saw_jge and not saw_jl and not saw_jmp);
+            } else if case_idx == 3usize {
+                -- The backedge still needs its own copy.
+                std.panic.assert(saw_jl and saw_jmp and not saw_jge);
+            } else if not rax_live_on_exit {
                 std.panic.assert(saw_hoisted_macro_fused);
                 std.panic.assert(saw_jl);
                 std.panic.assert(not saw_jge);
