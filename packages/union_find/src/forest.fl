@@ -107,6 +107,10 @@ impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote a
     pub fn components(*self) -> usize = self.sets.components();
     pub fn depth(*self) -> usize = self.log.depth();
 
+    -- Finishing a checkpoint may retire journal entries. Restoring
+    -- the existing nodes changes their values but keeps their storage.
+    pub spec fn checkpoint_view(*self) -> MemoryView = self.log.checkpoint_view();
+
     pub fn try_checkpoint(*self) -> !AllocErr void
     where
         outcomes
@@ -139,7 +143,7 @@ impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote a
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.log.checkpoint_view())
+                and kill(self.checkpoint_view())
                 and kill(.heap)
                 and system(),
     {
@@ -196,7 +200,7 @@ impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote a
             modify(self)
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.log.checkpoint_view(), .heap)
+                and kill(self.checkpoint_view(), .heap)
                 and system(),
     {
         while self.log.rollback_step()! is edge? do {
