@@ -624,6 +624,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     frozen.proof,
                     fresh_ports.as_slice(),
                     frozen.body,
+                    .restore = frozen.fixed.as_slice(),
                 )!;
             BodyOperand.expr(expr)
         }
@@ -727,7 +728,14 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let fragment = self.materialize_fragment(n, proof.ref)!;
         self.unit.*.body.rollback(mark);
         let local = self.declare(name, t, false, true)!;
-        self.fragments.push(LocalFragment { local: local, proof: fragment.proof, body: fragment.body });
+        self.fragments.push(
+            LocalFragment {
+                local: local,
+                proof: fragment.proof,
+                body: fragment.body,
+                fixed: fragment.fixed,
+            },
+        );
         self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
     }
 
@@ -803,8 +811,12 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             return Materialized { proof: saved, body: body }
         }
+        var fixed = Vec<FixedLocal>.new();
         let root =
-            expand_fragment(self, buffer.ref, n.span, proof, ports.as_slice(), .active = u.body.body)!;
+            expand_fragment(
+                self, buffer.ref, n.span, proof, ports.as_slice(),
+                .active = u.body.body, .record = fixed.ref,
+            )!;
         let body = buffer.finish(root)! {
             _ => return error ElabErr.InvalidExpression,
         }
@@ -812,7 +824,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let saved = proof.relocated(body.ref, ports)! {
             _ => return error ElabErr.InvalidExpression,
         }
-        Materialized { proof: saved, body: body }
+        Materialized { proof: saved, body: body, fixed: fixed }
     }
 
     fn expand(*self, n: HirNode, w: *CodeWitness, ports: Slice<CodePort>) -> !ElabErr ExprId {
@@ -820,9 +832,19 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 }
 
+-- A lexical reference keeps the original declaration identity across
+-- rollback. It is neither a generator value nor a substitutable port.
+struct FixedLocal {
+    internal: LocalIdx,
+    outer: LocalIdx,
+}
+
+derive Copy, Clone for FixedLocal;
+
 struct Materialized {
     proof: CodeWitness,
     body: BodyIr,
+    fixed: Vec<FixedLocal> = Vec<FixedLocal>.new(),
 }
 
 fn reads_owner(proof: *CodeWitness, owner: DeclId) -> bool {
@@ -837,6 +859,7 @@ struct LocalFragment {
     local: LocalIdx,
     proof: CodeWitness,
     body: BodyIr,
+    fixed: Vec<FixedLocal> = Vec<FixedLocal>.new(),
 }
 
 fn copy_pattern_into(
@@ -875,26 +898,27 @@ fn expand_fragment(
     w: *CodeWitness,
     ports: Slice<CodePort>,
     .active: ?*BodyIr = null,
+    .record: ?*Vec<FixedLocal> = null,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     return error ElabErr.InvalidType while w.is_pattern.*;
     if w.form.* != .fragment {
-        return expand_composition(caller, dest, span, w, ports, active);
+        return expand_composition(caller, dest, span, w, ports, active, record);
     }
     if w.source_slot.* != 0u32 {
         let src = caller.private_source(w)!;
-        return copy_fragment(caller, dest, span, w, ports, src, .active = active);
+        return copy_fragment(caller, dest, span, w, ports, src, .active = active, .record = record);
     }
     if active is body? do {
         if w.owner.* == body.owner.* {
-            return copy_fragment(caller, dest, span, w, ports, body);
+            return copy_fragment(caller, dest, span, w, ports, body, .record = record, .lexical = true);
         }
     }
     if fc.mounted_image_count() > 0usize {
         let owned? = sigs.load_owned_body(fc, w.owner.*) else { return error ElabErr.InvalidDeclaration; }
-        return copy_fragment(caller, dest, span, w, ports, owned.ref, .active = active);
+        return copy_fragment(caller, dest, span, w, ports, owned.ref, .active = active, .record = record);
     }
     let frozen? = fc.decls.body(w.owner.*) else { return error ElabErr.InvalidDeclaration; }
-    copy_fragment(caller, dest, span, w, ports, frozen.view(), .active = active)
+    copy_fragment(caller, dest, span, w, ports, frozen.view(), .active = active, .record = record)
 }
 
 -- Child ports use the source fragment's local numbering. Only the
@@ -907,6 +931,7 @@ fn expand_composition(
     w: *CodeWitness,
     ports: Slice<CodePort>,
     active: ?*BodyIr,
+    record: ?*Vec<FixedLocal>,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let branch = w.form.* == .branch;
     return error ElabErr.InvalidExpression while w.nested.len() != branch.select(3usize, 2usize)
@@ -926,7 +951,7 @@ fn expand_composition(
             }
             return error ElabErr.TypeMismatch while inputs.len() != j + 1usize;
         }
-        let expr = expand_fragment(caller, dest, span, child, inputs.as_slice(), .active = active)!;
+        let expr = expand_fragment(caller, dest, span, child, inputs.as_slice(), .active = active, .record = record)!;
         values.push(expr);
     }
 
@@ -981,6 +1006,9 @@ fn copy_fragment(
     ports: Slice<CodePort>,
     src: *BodyIr,
     .active: ?*BodyIr = null,
+    .record: ?*Vec<FixedLocal> = null,
+    .lexical: bool = false,
+    .restore: Slice<FixedLocal> = Slice<FixedLocal>.empty(),
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let base = dest.body.locals_slice().len().as(u32);
     let plan = w.bind(dest.body, ports, base)! {
@@ -990,6 +1018,9 @@ fn copy_fragment(
         source: src,
         active: active,
         witness: w,
+        record: record,
+        lexical: lexical,
+        restore: restore,
         caller: caller,
         dest: dest,
         plan: plan.ref,
@@ -1050,10 +1081,21 @@ struct Remap where quote fc: *Fcu, OwnerPhase: Type {
     span: ItemRelSpan,
     cache: Vec<?ExprId>,
     renamed: Vec<?LocalIdx> = Vec<?LocalIdx>.new(),
+    record: ?*Vec<FixedLocal> = null,
+    lexical: bool = false,
+    restore: Slice<FixedLocal> = Slice<FixedLocal>.empty(),
     depth: usize = 0usize,
 }
 
 impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn in_scope(*self, slot: LocalIdx) -> bool {
+        let slots = self.caller.*.unit.*.slots;
+        for i in 0usize..slots.len() {
+            return true while slots.get(i).unwrap() == slot;
+        }
+        false
+    }
+
     -- Only declarations in the reachable fragment become runtime
     -- locals. Generator parameters and its other comptime state stay out
     -- of the receiving body's layout and resource obligations.
@@ -1069,6 +1111,28 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         var meta = self.source.*.locals_slice().get(idx.index()).ok_or(ElabErr.InvalidExpression)!;
+        for i in 0usize..self.restore.len() {
+            let binding = self.restore[i].*;
+            continue while binding.internal != idx;
+            let unit = self.caller.*.unit.*;
+            return error ElabErr.InvalidExpression while self.source.*.owner.* != unit.owner.*
+                or not self.in_scope(binding.outer);
+            let original = unit.body.body.locals_slice()[binding.outer.index()].*;
+            return error ElabErr.TypeMismatch while original.ty != meta.ty or original.is_comptime;
+            return binding.outer.raw_u32();
+        }
+        if self.lexical.* and not meta.is_comptime and self.in_scope(idx) {
+            let refs? = self.record.* else { return error ElabErr.InvalidExpression; }
+            for i in 0usize..refs.len() {
+                let binding = refs.get(i).unwrap();
+                return binding.internal.raw_u32() while binding.outer == idx;
+            }
+            let internal = self.dest.*.push_local(meta)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            refs.push(FixedLocal { internal: internal, outer: idx });
+            return internal.raw_u32();
+        }
         let frozen = self.witness.*.snapshot(idx, meta.ty)! {
             _ => return error ElabErr.TypeMismatch,
         }
@@ -1146,6 +1210,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             child,
             actuals.as_slice(),
             .active = self.active.*.unwrap_or(src),
+            .record = self.record.*,
         )
     }
 

@@ -53,6 +53,7 @@ struct QuoteScope {
     start: usize,
     end: usize,
     captures: usize,
+    infer_bindings: bool,
     outer_unsafe: ?usize,
 }
 
@@ -575,7 +576,15 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let slot = unit.slots.get(i).unwrap();
             let meta = unit.body.body.locals_slice()[slot.index()].*;
             continue while name != meta.name;
-            return null while not meta.is_comptime;
+            if not meta.is_comptime {
+                -- An explicit interface limits the available runtime names.
+                return null while not scope.infer_bindings;
+                -- Keep a runtime read in the quoted body. It must never
+                -- enter the generator's snapshot list or VM frame.
+                return unit.body.local_read(slot, .span = n.span)! {
+                    _ => return error ElabErr.UnknownName,
+                }
+            }
             return error ElabErr.InvalidType while meta.ty.has_runtime_env() or meta.is_env_param;
 
             -- Type aliases qualify static members but never become runtime
@@ -625,6 +634,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             start: self.scope_start.*,
             end: self.unit.*.slots.len(),
             captures: self.quote_captures.len(),
+            infer_bindings: false,
             outer_unsafe: previous_unsafe,
         }
         self.quote_scope.* = scope;
@@ -707,6 +717,11 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     words.push(.local(local));
                 }
             } else {
+                -- With no expected or inherited interface the quotation
+                -- may infer fixed dependencies from the lexical scope.
+                var inferred = scope;
+                inferred.infer_bindings = true;
+                self.quote_scope.* = inferred;
                 words.push(.word(0u32));
             }
         }
@@ -993,6 +1008,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         frozen.proof,
                         actuals.as_slice(),
                         frozen.body,
+                        .restore = frozen.fixed.as_slice(),
                     );
             }
         }
@@ -1009,6 +1025,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     frozen.proof.ref,
                     actuals.as_slice(),
                     frozen.body.ref,
+                    .restore = frozen.fixed.as_slice(),
                 );
         }
         self.unit.*.body.rollback(mark);
@@ -1147,6 +1164,32 @@ test quoted_generator_data_is_frozen_and_runtime_ports_take_precedence {
     std.panic.assert_eq(shadowed.locals_slice().len(), 1usize);
     let absent = expr_tests.program("comptime fn emit() -> <|-bool> { '(unbound) }", code.ref);
     std.panic.assert(absent matches error ElabErr.UnknownName);
+}
+
+test runtime_references_in_quotes_keep_their_original_declaration {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "pure comptime fn keep(v:Type.vars.Any) -> Type.vars.Any { v } "
+                "fn id(v:u32) -> u32 { v } fn run(value:u32) -> u32 { "
+                "const seed:Type.vars.Any = keep('(value)); "
+                "const code:Type.vars.Any = '(id(~<seed>)); "
+                "do { let value = 9u32; ~<code> } }",
+                diag.ref,
+            )
+            .unwrap();
+    var reads = 0usize;
+    for i in 0usize..body.expr_count() {
+        let expr = ExprId.new(i.as(u32)).unwrap();
+        let view = luna_body_ir.BodyExprView<.body = body.ref> { id: expr }
+        let .local_read(slot) = view else { continue; }
+        std.panic.assert(body.locals_slice()[slot.index()].is_param.*);
+        reads += 1usize;
+    }
+    std.panic.assert_eq(reads, 1usize);
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
 }
 
 test any_initializers_retain_the_selected_code_witness {
