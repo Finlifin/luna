@@ -58,6 +58,72 @@ fn map_num_err(e: NumParseErr) -> JsonErr {
     }
 }
 
+-- Only skip a word when no lane is a quote, backslash or control.
+-- A borrow into a neighboring lane can make the test conservative. The
+-- scalar loop resolves the first interesting byte in input order.
+^inline_always
+unsafe fn string_run(p: *u8, remaining: usize) -> usize {
+    var i = 0usize;
+    while remaining - i >= 8usize {
+        let word = p.read_padding(i, u64, .aligned = false);
+        let quoted = builtin.math.bit_xor(word, 0x2222222222222222u64);
+        let slash = builtin.math.bit_xor(word, 0x5C5C5C5C5C5C5C5Cu64);
+        let controls = word.wrapping_sub(0x2020202020202020u64);
+        let quotes = quoted.wrapping_sub(0x0101010101010101u64);
+        let slashes = slash.wrapping_sub(0x0101010101010101u64);
+        let markers = (controls'bitvec or quotes'bitvec or slashes'bitvec)
+            and not word'bitvec and 0x8080808080808080u64'bitvec;
+        break while markers != 0u64'bitvec;
+        i += 8usize;
+    }
+    while i < remaining {
+        let byte = p.read_padding(i, u8);
+        break while byte < 0x20u8 or byte == 0x22u8 or byte == 0x5Cu8;
+        i += 1usize;
+    }
+    i
+}
+
+-- The input begins just after the backslash. Both materializing and
+-- skipping readers must reject the same invalid scalar and surrogate forms.
+unsafe fn decode_escape(p: *u8, remaining: usize) -> !JsonErr Tuple<u32, usize> {
+    return error JsonErr.UnexpectedEof while remaining == 0usize;
+    let scalar: u32 = json_escape_byte(p.*) match {
+        .dquote? or .backslash? or .slash? => p.*.as(u32),
+        .esc_b? => 8u32,
+        .esc_f? => 12u32,
+        .esc_n? => 10u32,
+        .esc_r? => 13u32,
+        .esc_t? => 9u32,
+        .esc_u? => {
+            return error JsonErr.InvalidUnicode while remaining < 5usize;
+            let first? = parse_hex4_bytes(
+                p.read_padding(1usize, u8), p.read_padding(2usize, u8),
+                p.read_padding(3usize, u8), p.read_padding(4usize, u8),
+            ) else { return error JsonErr.InvalidUnicode; }
+            utf16_unit(first'bitvec[0..16].as(u16)) match {
+                .high_surrogate { payload: _ } => {
+                    return error JsonErr.InvalidUnicode while remaining < 11usize
+                        or p.read_padding(5usize, u8) != 0x5Cu8
+                        or p.read_padding(6usize, u8) != 0x75u8;
+                    let second? = parse_hex4_bytes(
+                        p.read_padding(7usize, u8), p.read_padding(8usize, u8),
+                        p.read_padding(9usize, u8), p.read_padding(10usize, u8),
+                    ) else { return error JsonErr.InvalidUnicode; }
+                    let cp? = decode_utf16_surrogate_pair(first, second) else {
+                        return error JsonErr.InvalidUnicode;
+                    }
+                    return (cp, 11usize);
+                },
+                .low_surrogate { payload: _ } => return error JsonErr.InvalidUnicode,
+                _ => return (first, 5usize),
+            }
+        },
+        _ => return error JsonErr.InvalidEscape,
+    };
+    (scalar, 1usize)
+}
+
 impl JsonReader {
     pub fn from_str(input: str) -> &input Self {
         let base = unsafe { input.ptr() };
@@ -98,7 +164,7 @@ impl JsonReader {
         let e = self.end.*;
         while unsafe { e.byte_diff(p) } > 0usize {
             let b = unsafe { p.* }
-            break while not is_json_ws(b);
+            break while b > 0x20u8 or not is_json_ws(b);
             p = unsafe { p.padding_add(1usize) }
         }
         self.cur.* = p;
@@ -362,30 +428,44 @@ impl JsonReader {
             _ => return error JsonErr.TypeMismatch,
         }
         let content_start = unsafe { self.cur.*.padding_add(1usize) }
-        var p = content_start;
-        let e = self.end.*;
-
-        -- Fast zero-copy scan via `JsonStringByte` pattern enum
-        while unsafe { e.byte_diff(p) } > 0usize {
-            json_string_byte(unsafe { p.* }) match {
-                .dquote? => {
-                    let len = unsafe { p.byte_diff(content_start) }
-                    self.cur.* = unsafe { p.padding_add(1usize) }
-                    return unsafe { JsonStr<.A = A, .allocator = allocator>.from_borrowed_raw(content_start.addr(), len) }
-                },
-                .backslash? => {
-                    let owned = self.read_escaped_string<A, allocator>(content_start, p)!;
-                    return JsonStr<.A = A, .allocator = allocator>.from_string(owned);
-                },
-                .ctrl_0x { lo: _ }? or .ctrl_1x { lo: _ }? => {
-                    return error JsonErr.ControlCharInString;
-                },
-                _ => {
-                    p = unsafe { p.padding_add(1usize) }
-                },
-            }
+        let length = unsafe { self.end.*.byte_diff(content_start) }
+        let len = unsafe { string_run(content_start, length) }
+        return error JsonErr.UnexpectedEof while len == length;
+        let stop = unsafe { content_start.padding_add(len) }
+        json_string_byte(unsafe { stop.* }) match {
+            .dquote? => {
+                self.cur.* = unsafe { stop.padding_add(1usize) }
+                unsafe { JsonStr<.A = A, .allocator = allocator>.from_borrowed_raw(content_start.addr(), len) }
+            },
+            .backslash? => {
+                let owned = self.read_escaped_string<A, allocator>(content_start, stop)!;
+                JsonStr<.A = A, .allocator = allocator>.from_string(owned)
+            },
+            _ => error JsonErr.ControlCharInString,
         }
-        error JsonErr.UnexpectedEof
+    }
+
+    fn skip_string(*self) -> !JsonErr void {
+        self.skip_ws();
+        let first? = self.peek_byte() else { return error JsonErr.UnexpectedEof; }
+        return error JsonErr.TypeMismatch while first != 0x22u8;
+        var p = unsafe { self.cur.*.padding_add(1usize) }
+        let end = self.end.*;
+        while true {
+            let length = unsafe { end.byte_diff(p) }
+            let n = unsafe { string_run(p, length) }
+            return error JsonErr.UnexpectedEof while n == length;
+            p = unsafe { p.padding_add(n) }
+            let marker = unsafe { p.* }
+            if marker == 0x22u8 {
+                self.cur.* = unsafe { p.padding_add(1usize) }
+                return;
+            }
+            return error JsonErr.ControlCharInString while marker != 0x5Cu8;
+            p = unsafe { p.padding_add(1usize) }
+            let (_, used) = unsafe { decode_escape(p, end.byte_diff(p)) }!;
+            p = unsafe { p.padding_add(used) }
+        }
     }
 
     -- Slow path when `\` is encountered inside a JSON string.
@@ -422,105 +502,16 @@ impl JsonReader {
                 },
                 .backslash? => {
                     p = unsafe { p.padding_add(1usize) }
-                    return error JsonErr.UnexpectedEof while unsafe { e.byte_diff(p) } == 0usize;
-                    let esc = unsafe { p.* }
-                    p = unsafe { p.padding_add(1usize) }
-                    json_escape_byte(esc) match {
-                        .dquote? => {
-                            buf.try_push(0x22u8) match {
-                                _! => {},
-                                error _ => return error JsonErr.OutOfMemory,
-                            }
-                        },
-                        .backslash? => {
-                            buf.try_push(0x5Cu8) match {
-                                _! => {},
-                                error _ => return error JsonErr.OutOfMemory,
-                            }
-                        },
-                        .slash? => {
-                            buf.try_push(0x2Fu8) match {
-                                _! => {},
-                                error _ => return error JsonErr.OutOfMemory,
-                            }
-                        },
-                        .esc_b? => {
-                            buf.try_push(0x08u8) match {
-                                _! => {},
-                                error _ => return error JsonErr.OutOfMemory,
-                            }
-                        },
-                        .esc_f? => {
-                            buf.try_push(0x0Cu8) match {
-                                _! => {},
-                                error _ => return error JsonErr.OutOfMemory,
-                            }
-                        },
-                        .esc_n? => {
-                            buf.try_push(0x0Au8) match {
-                                _! => {},
-                                error _ => return error JsonErr.OutOfMemory,
-                            }
-                        },
-                        .esc_r? => {
-                            buf.try_push(0x0Du8) match {
-                                _! => {},
-                                error _ => return error JsonErr.OutOfMemory,
-                            }
-                        },
-                        .esc_t? => {
-                            buf.try_push(0x09u8) match {
-                                _! => {},
-                                error _ => return error JsonErr.OutOfMemory,
-                            }
-                        },
-                        .esc_u? => {
-                            return error JsonErr.InvalidUnicode while unsafe { e.byte_diff(p) } < 4usize;
-                            let u1? = parse_hex4_bytes(
-                                unsafe { p.* },
-                                unsafe { p.read_padding(1usize, u8) },
-                                unsafe { p.read_padding(2usize, u8) },
-                                unsafe { p.read_padding(3usize, u8) },
-                            ) else {
-                                return error JsonErr.InvalidUnicode;
-                            }
-                            p = unsafe { p.padding_add(4usize) }
-
-                            let cp: u32 = utf16_unit(u1'bitvec[0..16].as(u16)) match {
-                                .high_surrogate { payload: _ } => {
-                                    -- Must be followed by `\uXXXX` low surrogate
-                                    return error JsonErr.InvalidUnicode while unsafe { e.byte_diff(p) } < 6usize;
-                                    return error JsonErr.InvalidUnicode while unsafe { p.* } != 0x5Cu8
-                                        or unsafe { p.read_padding(1usize, u8) } != 0x75u8;
-                                    let u2? = parse_hex4_bytes(
-                                        unsafe { p.read_padding(2usize, u8) },
-                                        unsafe { p.read_padding(3usize, u8) },
-                                        unsafe { p.read_padding(4usize, u8) },
-                                        unsafe { p.read_padding(5usize, u8) },
-                                    ) else {
-                                        return error JsonErr.InvalidUnicode;
-                                    }
-                                    p = unsafe { p.padding_add(6usize) }
-                                    let combined? = decode_utf16_surrogate_pair(u1, u2) else { return error JsonErr.InvalidUnicode; }
-                                    combined
-                                },
-                                .low_surrogate { payload: _ } => return error JsonErr.InvalidUnicode,
-                                _ => u1,
-                            }
-
-                            var tmp: Array<u8, 4> = [0u8, 0u8, 0u8, 0u8];
-                            let n = unsafe { encode_utf8_raw(tmp.as_ptr(), cp) }
-                            return error JsonErr.InvalidUnicode while n == 0usize;
-                            var k: usize = 0usize;
-                            while k < n {
-                                buf.try_push(tmp[k].*) match {
-                                    _! => {},
-                                    error _ => return error JsonErr.OutOfMemory,
-                                }
-                                k = k.wrapping_add(1usize);
-                            }
-                        },
-                        _ => return error JsonErr.InvalidEscape,
+                    let (cp, used) = unsafe { decode_escape(p, e.byte_diff(p)) }!;
+                    p = unsafe { p.padding_add(used) }
+                    var tmp: Array<u8, 4> = [0u8, 0u8, 0u8, 0u8];
+                    let n = unsafe { encode_utf8_raw(tmp.as_ptr(), cp) }
+                    return error JsonErr.InvalidUnicode while n == 0usize;
+                    for k in 0usize..n {
+                        buf.try_push(tmp[k].*) match {
+                            _! => {},
+                            error _ => return error JsonErr.OutOfMemory,
+                        }
                     }
                 },
                 _ => {
@@ -556,7 +547,7 @@ impl JsonReader {
                 let _ = self.read_bool()!;
             },
             .dquote? => {
-                let _ = self.read_json_str()!;
+                self.skip_string()!;
             },
             .minus? or .zero? or .digit_nz? => {
                 let (num_end, _) = self.scan_number_span()!;
@@ -577,7 +568,7 @@ impl JsonReader {
                 self.cur.* = unsafe { self.cur.*.padding_add(1usize) }
                 return while self.try_consume_byte(0x7Du8);
                 while true {
-                    let _ = self.read_json_str()!;
+                    self.skip_string()!;
                     self.expect_byte(0x3Au8)!;
                     self.skip_value(depth.wrapping_add(1usize), max_depth)!;
                     break while not self.try_consume_byte(0x2Cu8);
