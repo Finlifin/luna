@@ -562,6 +562,38 @@ test native_opt_nested_loop_invariant {
     std.panic.assert(not preheader.contains("(op mem_store)"));
 }
 
+test max_opt_inlines_private_record_constructors {
+    let path = std.fmt.format("/tmp/luna-private-record-{}.fl", std.process.id());
+    let source =
+        "struct Triple { a: u64, b: u64, c: u64 } "
+        "fn make(x: u64) -> Triple { Triple { a: x, b: 2u64, c: 3u64 } } "
+        "fn wrap(x: u64) -> Triple { make(x) } "
+        "pub fn main() -> i32 { "
+        "    let a = wrap(18u64); let b = wrap(19u64); "
+        "    (a.a + b.a + a.b + b.c).as(i32) "
+        "}";
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let request = SemanticRequest { path: path.as_str() }
+    let run = engine.execute_semantic(.run_cmd, request).unwrap();
+    std.panic.assert(run.diagnostics.is_empty());
+    std.panic.assert_eq(run.exit_code, 42i32);
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), request).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let (_, tail) = dump.payload.as_str().split_once("(flow-graph (symbol \"main\")").unwrap();
+    let body = if tail.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        tail
+    }
+    std.panic.assert(not body.contains("(op apply_direct)"));
+}
+
 test max_opt_revisits_callers_after_deep_leaf_specialization {
     let path = std.fmt.format("/tmp/luna-inline-chain-{}.fl", std.process.id());
     let source =

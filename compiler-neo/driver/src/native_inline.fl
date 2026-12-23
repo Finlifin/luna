@@ -332,6 +332,39 @@ fn is_spliceable_leaf_summary(callee: *InlineSummary) -> bool {
 pure fn has_inline_import(op: FlowOpKind) -> bool =
     op matches .const_addr or .static_addr or .fn_addr;
 
+-- Multiword constructors return a stack address, whereas packed records
+-- return a value. Cloning the former preserves the ABI snapshot only when
+-- that storage is private, with no interior pointers or escaping aliases.
+fn private_result_slot(
+    graph: *FlowGraph, root: FlowRegionId, slot: FlowValId, exit: FlowNodeId, size: u32,
+) -> bool {
+    var initialized = false;
+    for i in 0usize..graph.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot? = graph.hot_row(nid) else { return false; }
+        continue while nid == exit or hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { return false; }
+        for k in 0usize..pkt.val_in.len_usize() {
+            continue while graph.packet_val_in(pkt, k) != slot;
+            return false while k != 0usize or hot.op != .mem_store or hot.flags.is_volatile
+                or hot.region != root or pkt.val_in.len_usize() != 2usize;
+            let offset? = graph.packet_aux(pkt, 0usize) else { return false; }
+            let width? = graph.packet_aux(pkt, 1usize) else { return false; }
+            return false while offset > size or width > size - offset;
+            initialized = true;
+        }
+    }
+    for r in 0usize..graph.region_count() {
+        let id = FlowRegionId.from_index(r).unwrap();
+        continue while id == root;
+        let row? = graph.region_row(id) else { return false; }
+        for j in 0usize..row.results.len_usize() {
+            return false while graph.extra_word(row.results.start_usize() + j) == slot.raw_u32();
+        }
+    }
+    initialized
+}
+
 -- Check whether a full callee `FlowGraph` (1-region leaf OR multi-region structured
 -- `gamma_branch`/`gamma_switch`/`theta_loop`/`seq_node`/`handle_scope`) is safe to splice
 -- directly into a caller region without invalidating early-return control flow.
@@ -408,8 +441,14 @@ fn is_spliceable_callee_graph(
                 return false while not value.is_node_out();
                 let producer? = FlowNodeId.from_index(value.slot_index()) else { return false; }
                 let row? = callee.hot_row(producer) else { return false; }
-                return false while row.flags.is_dead or row.op != .record_make or row.region != root_rid;
-                return false while row.result_ty != hot.result_ty;
+                return false while row.flags.is_dead or row.region != root_rid;
+                if row.op == .stack_slot {
+                    let size? = callee.packet_aux(pkt, 1usize) else { return false; }
+                    return false while row.data != size.as(u64)
+                        or not private_result_slot(callee, root_rid, value, nid, size);
+                } else {
+                    return false while row.op != .record_make or row.result_ty != hot.result_ty;
+                }
             }
 
             -- Only a single trailing root-level `early_exit` (callee's return value) is spliceable;
