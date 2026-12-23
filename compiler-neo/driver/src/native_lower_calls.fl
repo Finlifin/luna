@@ -22,7 +22,9 @@ use luna_flow_ir.{
     FlowAtomicOrdering,
     FlowCmpKind,
     FlowIntBinOp,
+    FlowGraph,
     FlowNodeFlags,
+    FlowNodeId,
     FlowRegionId,
     FlowValId,
     OverflowMode,
@@ -156,9 +158,39 @@ fn unconditional_argument(u: *IirUnit, pat: PatId) -> bool {
     false
 }
 
+-- Check the complete thunk, including nested regions and cleanups.
+-- A leaf that cannot observe its hidden context cannot inspect outer
+-- evidence or publish a lexical return. Opaque calls remain barriers.
+fn context_free_arm(graph: *FlowGraph, ctx: FlowValId) -> bool {
+    for i in 0usize..graph.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot? = graph.hot_row(nid) else { return false; }
+        continue while hot.flags.is_dead;
+        if hot.op matches .apply_direct or .apply_indirect or .apply_dyn or .intrinsic_call
+            or .handle_scope or .eff_request or .eff_resume or .eff_stack_pool
+            or .osdc_drop_node or .osdc_drop_call or .dialect_ext or .lambda_fn
+        {
+            return false;
+        }
+        continue while not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { return false; }
+        for j in 0usize..pkt.val_in.len_usize() {
+            return false while graph.packet_val_in(pkt, j) == ctx;
+        }
+    }
+    for i in 0usize..graph.region_count() {
+        let row? = graph.region_row(FlowRegionId.from_index(i).unwrap()) else { return false; }
+        for j in 0usize..row.results.len_usize() {
+            return false while graph.extra_word(row.results.start_usize() + j) == ctx.raw_u32();
+        }
+    }
+    true
+}
+
 -- Valid only while lowering the lexical computation in the same graph.
 -- Arm thunks and suspended computations have their own evidence chains.
 struct LocalBinding {
+    context_free: bool = false,
     ctx: FlowValId,
     key: u64,
     arm: SymId,
@@ -224,7 +256,7 @@ impl:calls FlowLowerer {
             let name = std.fmt.format("flurry_bound_{}", serial);
             let entry = self.runtime_symbol(name.as_str())!;
             synth.bound_calls.push(native_lower.BoundCall {
-                source: item, arm: binding.arm, symbol: entry,
+                source: item, arm: binding.arm, symbol: entry, context_free: binding.context_free,
                 dispatch: luna_base.Digest128.hash_str(name.as_str()),
             });
             return entry;
@@ -239,8 +271,13 @@ impl:calls FlowLowerer {
         let word = self.ty_u64.*;
         let head = self.emit_mem_load(rid, ctx, OSDC_CTX_EVIDENCE_HEAD_OFF, word, false, span, null);
         let frame = self.emit_mem_load(rid, head, OSDC_EV_ENV_OFF, word, false, span, null);
-        let outer = self.emit_mem_load(rid, head, OSDC_EV_PREV_OFF, word, false, span, null);
+        let outer = if bound.context_free {
+            self.emit_const_int(rid, word, 0u64, span)
+        } else {
+            self.emit_mem_load(rid, head, OSDC_EV_PREV_OFF, word, false, span, null)
+        }
         self.bindings_in_scope.push(LocalBinding {
+            context_free: bound.context_free,
             ctx: ctx, key: bound.source.key, arm: bound.arm, entry: head, frame: frame, outer: outer,
         });
     }
@@ -1301,7 +1338,7 @@ impl:calls FlowLowerer {
         parent_n_locals: usize,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr SymId {
+    ) -> !DriverErr Tuple<SymId, bool> {
         let serial = do {
             let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
             synth.next_serial()!
@@ -1464,19 +1501,21 @@ impl:calls FlowLowerer {
         verify_flow_graph(child.graph.ref)! {
             _ => return error DriverErr.CompilationFailed,
         }
+        let independent = not is_cap and context_free_arm(child.graph.ref, ctx_arg);
         let synth_out? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
         synth_out
             .synth_units
             .push(
                 SyntheticFlowUnit {
                     sym: thunk_sym,
+                    arm_ctx: ctx_arg,
                     graph: child.graph,
                     import_syms: child.import_syms,
                     call_facts: child.call_facts,
                     is_rt_helper: false,
                 },
             );
-        thunk_sym
+        (thunk_sym, independent)
     }
 
     -- Synthesize a capturing computation thunk:
@@ -1960,7 +1999,7 @@ impl:calls FlowLowerer {
                     .from_term(self.fc.*.pool, unwrap_effect_term(self.fc.*.pool, r_term))
                     .unwrap_or(self.ty_u64.*)
             }
-            let arm_sym = self.emit_arm_thunk(h, slot, arm_ret_ty, parent_n_locals, span, inst)!;
+            let (arm_sym, independent) = self.emit_arm_thunk(h, slot, arm_ret_ty, parent_n_locals, span, inst)!;
             let arm_imp = self.intern_import(arm_sym);
             let arm_addr = self.emit_inline(rid, .fn_addr, self.ty_u64.*, arm_imp.as(u64), span, inst);
 
@@ -2008,6 +2047,7 @@ impl:calls FlowLowerer {
             self.emit_mem_store(rid, binding, outer_ev, self.ty_u64.*, OSDC_EV_PREV_OFF, false, span, inst);
             self.emit_mem_store(rid, binding, ctx, self.ty_u64.*, OSDC_EV_OWNER_OFF, false, span, inst);
             self.bindings_in_scope.push(LocalBinding {
+                context_free: independent,
                 ctx: ctx, key: op_k, arm: arm_sym, entry: entry_ptr, frame: frame, outer: outer_ev,
             });
             installed = binding;
@@ -2203,8 +2243,10 @@ impl:calls FlowLowerer {
         }
 
         var known_arm: ?SymId = null;
+        var independent = false;
         let (entry_ptr, env_ptr, prev_ev) = if self.local_binding(ctx, op_k) is local? do {
             known_arm = local.arm;
+            independent = local.context_free;
             (local.entry, local.frame, local.outer)
         } else {
             let binding = self.lookup_binding(rid, ctx, op_k_v, span, inst)!;
@@ -2222,6 +2264,13 @@ impl:calls FlowLowerer {
 
         let res_slot = self.alloc_root_stack_slot(val_bytes.max(8u32), span);
         let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+        if independent {
+            let args = [env_ptr, ctx, args_ptr, zero, res_slot];
+            let _ = self.emit_apply_direct(
+                rid, known_arm.unwrap(), self.ty_unit.*, args.as_slice(), span, inst,
+            );
+            return self.emit_load_from_out_ptr(rid, res_slot, val_ty, span, inst);
+        }
         self
             .emit_call_arm_with_outer_evidence(
                 rid,

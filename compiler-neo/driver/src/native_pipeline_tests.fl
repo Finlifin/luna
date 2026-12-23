@@ -1040,6 +1040,28 @@ test native_opt_arms {
     assert_native_tpde_and_max_opt_exit("opt-arms", source, 42i32);
 }
 
+test native_opt_outer {
+    let source =
+        "effect ask(v: i32) -> i32;\n"
+        "fn query(v: i32) -> #ask i32 {\n"
+        "    ask(v)# + ask(v + 1i32)#\n"
+        "}\n"
+        "fn forward(x: i32) -> #ask i32 {\n"
+        "    query(x)# { ask(v) => ask(v + 1i32)#, }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var calls = 0i32;\n"
+        "    let result = forward(8i32)# {\n"
+        "        ask(v) => {\n"
+        "            calls += 1i32;\n"
+        "            v * 2i32\n"
+        "        },\n"
+        "    };\n"
+        "    result + calls * 2i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-outer", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

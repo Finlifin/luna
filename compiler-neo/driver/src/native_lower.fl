@@ -369,6 +369,7 @@ struct StructuredLowerOutput {
 
 struct SyntheticFlowUnit {
     bound_arm: ?SymId = null,
+    arm_ctx: ?FlowValId = null,
     sym: SymId,
     graph: FlowGraph,
     import_syms: Vec<SymId>,
@@ -388,6 +389,7 @@ derive Clone, Copy for DirectCandidate;
 
 struct BoundCall {
     source: DirectCandidate,
+    context_free: bool,
     arm: SymId,
     symbol: SymId,
     dispatch: Digest128,

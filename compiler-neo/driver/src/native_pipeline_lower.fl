@@ -736,20 +736,6 @@ where
             );
     }
 
-    -- Private direct-dispatch versions retain the original signature and
-    -- participate in synthetic emission and call-closure certification.
-    for i in 0usize..effect_synth.bound_calls.len() {
-        let bound = effect_synth.bound_calls.get(i).unwrap();
-        let u = units[bound.source.index];
-        let lowered = lower_unit_structured(
-            fc, u, unit_syms_tbl.ref, info.ref, bound.symbol, null, Slice<u32>.empty(),
-            layout_world.ref, rodata.ref, false, .effect_synth = effect_synth.ref, .bound_call = bound,
-        )!;
-        effect_synth.synth_units.push(SyntheticFlowUnit {
-            bound_arm: bound.arm, sym: bound.symbol, graph: lowered.graph, import_syms: lowered.import_syms,
-            call_facts: lowered.call_facts, is_rt_helper: false,
-        });
-    }
     timings.add_flow_lower_us(prof, t_flow);
     let t_opt = timings.mark_opt(prof);
 
@@ -779,8 +765,27 @@ where
             pending.push(item);
         }
         var arm_positions = std.collections.HashMap<SymId, usize>.new();
-        while pending.pop() is item? do {
-            var helper = item;
+        var independent = std.collections.HashMap<SymId, bool>.new();
+        var next_bound = 0usize;
+        -- Finish the original arms first. An inlined callee can remove
+        -- the last opaque call, making the hidden context unobservable.
+        while not pending.is_empty() or next_bound < effect_synth.bound_calls.len() {
+            var helper = if pending.pop() is item? do {
+                item
+            } else {
+                var bound = effect_synth.bound_calls.get(next_bound).unwrap();
+                next_bound += 1usize;
+                bound.context_free = independent.get(bound.arm).unwrap_or(false);
+                let u = units[bound.source.index];
+                let low = lower_unit_structured(
+                    fc, u, unit_syms_tbl.ref, info.ref, bound.symbol, null, Slice<u32>.empty(),
+                    layout_world.ref, rodata.ref, false, .effect_synth = effect_synth.ref, .bound_call = bound,
+                )!;
+                SyntheticFlowUnit {
+                    bound_arm: bound.arm, sym: bound.symbol, graph: low.graph,
+                    import_syms: low.import_syms, call_facts: low.call_facts, is_rt_helper: false,
+                }
+            }
             var dependencies = Vec<Digest128>.new();
             var extra = Vec<SymId>.new();
             let result = run_cross_cgu_inlining_round(
@@ -808,12 +813,18 @@ where
                 let last = effect_synth.synth_units.len() - 1usize;
                 let _ = effect_synth.synth_units.swap(ai, last);
                 var arm = effect_synth.synth_units.pop().unwrap();
-                pre_inline_clean_flow(arm.graph.ref, .max_opt, .fc = fc)!;
                 native_inline.inline_bound_arm(fc.pool, helper.ref, arm.ref, flow_features)!;
                 effect_synth.synth_units.push(arm);
                 let _ = effect_synth.synth_units.swap(ai, last);
             } else {
-                let _ = arm_positions.insert(helper.sym, effect_synth.synth_units.len());
+                if helper.arm_ctx is ctx? do {
+                    if not effect_synth.bound_calls.is_empty() {
+                        pre_inline_clean_flow(helper.graph.ref, .max_opt, .fc = fc)!;
+                        let free = native_lower_calls.context_free_arm(helper.graph.ref, ctx);
+                        let _ = independent.insert(helper.sym, free);
+                    }
+                    let _ = arm_positions.insert(helper.sym, effect_synth.synth_units.len());
+                }
             }
             effect_synth.synth_units.push(helper);
         }
