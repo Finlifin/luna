@@ -112,8 +112,24 @@ where
         mark
     }
 
+    -- A query may replace the forest and rebuild its retained term
+    -- index. It never retires the source assumptions or guard trees.
+    pub spec fn proof_view(*self) -> MemoryView {
+        union_view(
+            self.active.uf,
+            self.active.facts.storage_view(),
+            self.active.graph.terms.storage_view(),
+            self.active.graph.ids.buffer(),
+        )
+    }
+
     pub spec fn state_view(*self) -> MemoryView {
-        union_view(self.assumptions.buffer(), self.args.buffer(), self.guards.buffer())
+        union_view(
+            self.assumptions.storage_view(),
+            self.args.storage_view(),
+            self.guards.storage_view(),
+            self.proof_view(),
+        )
     }
 
     pub fn rollback(*self, mark: PtcMark)
@@ -148,7 +164,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.state_view(), .heap)
+                and kill(self.assumptions.buffer(), .heap)
                 and system(),
     {
         self
@@ -162,7 +178,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(items, .heap)
                 and write(.heap)
-                and kill(self.state_view(), .heap)
+                and kill(self.args.buffer(), .heap)
                 and system(),
     {
         let r = ExtraSlice.new(self.args.len().as(u32), items.len().as(u32)).unwrap();
@@ -183,7 +199,7 @@ where
             modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
                 and read(tree, .heap, .external)
                 and write(.heap)
-                and kill(self.guards.buffer(), .heap)
+                and kill(self.guards.buffer(), self.proof_view(), .heap)
                 and system(),
     {
         return false while tree.is_empty();
@@ -240,7 +256,15 @@ where
     -- A projection may equal an abstract parameter without having any
     -- known constructor. Return only a checked right-hand side from the
     -- current scope. Never inspect a normal-form definition.
-    pub fn projected_type(*self, pool: *SemanticPool, projection: TermId) -> ?TermId {
+    pub fn projected_type(*self, pool: *SemanticPool, projection: TermId) -> ?TermId
+    where
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.proof_view(), .heap)
+                and system(),
+    {
         return null while not (pool.tag_of(projection) matches .associated_type or .associated_type_call);
         for i in 0usize..self.assumptions.len() {
             let fact = self.assumptions.get(i)?;
@@ -256,7 +280,15 @@ where
 
     -- A representative is justified only within the current activation.
     -- Callers must not retain it after rolling back the supporting facts.
-    pub fn proven_constructor(*self, pool: *SemanticPool, term: TermId) -> ?TermId {
+    pub fn proven_constructor(*self, pool: *SemanticPool, term: TermId) -> ?TermId
+    where
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.proof_view(), .heap)
+                and system(),
+    {
         let proof = self.prove_in(.ty_eq(term, term), pool, 65536u32);
         return null while not (proof.outcome matches .proved(_));
         proof.representative
@@ -265,7 +297,15 @@ where
     -- Check whether a unary type predicate (`Type.predicates.*`, including
     -- `is_integer` = 19, `is_signed_integer` = 20, `is_unsigned_integer` = 21,
     -- `is_float` = 22) is proven in the active scope for `term`.
-    pub fn proven_type_pred(*self, pool: *SemanticPool, term: TermId, code: u32) -> bool {
+    pub fn proven_type_pred(*self, pool: *SemanticPool, term: TermId, code: u32) -> bool
+    where
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.proof_view(), .heap)
+                and system(),
+    {
         var at = 0usize;
         while at < self.guards.len() {
             let item = self.guards.get(at).unwrap();
@@ -287,7 +327,15 @@ where
         false
     }
 
-    pub fn prove(*self, prop: PtcProp, .pool: ?*SemanticPool = null, .fuel: u32 = 65536u32) -> PtcOutcome {
+    pub fn prove(*self, prop: PtcProp, .pool: ?*SemanticPool = null, .fuel: u32 = 65536u32) -> PtcOutcome
+    where
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.proof_view(), .heap)
+                and system(),
+    {
         self.prove_in(prop, pool, fuel).outcome
     }
 }

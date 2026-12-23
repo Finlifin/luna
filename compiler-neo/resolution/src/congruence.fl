@@ -8,7 +8,6 @@
 use luna_base.ExtraSlice;
 use luna_pool.{RawTermTag, SemanticPool, Sort, TermId, TypeRef, data_is_term}
 use ptc.{Assertion, Evidence, PtcOutcome, PtcProp, PtcUnknownReason}
-use rollback_kit.RollbackVec;
 use std.collections.HashMap;
 use std.mem.Allocator;
 use std.prelude.*;
@@ -356,7 +355,9 @@ struct Active where A :- Allocator, quote alloc: lift *A {
     base: ?Activation = null,
     graph: Graph<A, alloc>,
     uf: RollbackUnionFind<.A = A, .allocator = alloc>,
-    facts: RollbackVec<usize, .A = A, .allocator = alloc>,
+    -- Activation appends indices once per retained prefix. Trial proofs
+    -- edit the forest only, so these indices need no per-element journal.
+    facts: Vec<usize, .A = A, .allocator = alloc>,
     changed: bool = false,
     conflict: bool = false,
     representative: ?TermId = null,
@@ -371,7 +372,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 fuel: 0u32,
             },
             uf: RollbackUnionFind<.A = A, .allocator = alloc>.try_new(0usize).unwrap(),
-            facts: RollbackVec<usize, .A = A, .allocator = alloc>.new(),
+            facts: Vec<usize, .A = A, .allocator = alloc>.new(),
         }
     }
 
@@ -611,7 +612,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
     -- separate, nested lifetimes. No pool pointer survives a proof.
     fn invalidate(*self) {
         if self.base.is_some() {
-            self.facts.rollback().unwrap();
+            self.facts.clear();
             self.uf.rollback().unwrap();
             self.base.* = null;
         }
@@ -680,14 +681,6 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
             _ => return self.graph.failed(),
         }
 
-        self.facts.try_checkpoint()! {
-            _ => {
-                self.uf.rollback().unwrap();
-
-                return self.graph.failed();
-            },
-        }
-
         let result = if self.activate(facts, depth) {
             self.conflict_after_merge(pool, facts, args, 0usize)
         } else {
@@ -695,7 +688,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 
         let inconsistent? = result else {
-            self.facts.rollback().unwrap();
+            self.facts.clear();
             self.uf.rollback().unwrap();
 
             return false;

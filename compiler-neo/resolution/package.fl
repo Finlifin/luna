@@ -18,6 +18,5 @@ pub const PACKAGE = {
         luna_body_ir: { path: "../body_ir" },
         luna_fcu: { path: "../fcu" },
         union_find: { path: "../../packages/union_find" },
-        rollback_kit: { path: "../../packages/rollback_kit" },
     },
 }
