@@ -562,23 +562,14 @@ test native_opt_nested_loop_invariant {
     std.panic.assert(not preheader.contains("(op mem_store)"));
 }
 
-test max_opt_inlines_private_record_constructors {
-    let path = std.fmt.format("/tmp/luna-private-record-{}.fl", std.process.id());
-    let source =
-        "struct Triple { a: u64, b: u64, c: u64 } "
-        "fn make(x: u64) -> Triple { Triple { a: x, b: 2u64, c: 3u64 } } "
-        "fn wrap(x: u64) -> Triple { make(x) } "
-        "pub fn main() -> i32 { "
-        "    let a = wrap(18u64); let b = wrap(19u64); "
-        "    (a.a + b.a + a.b + b.c).as(i32) "
-        "}";
+fn assert_inline_result(path: str, source: str) {
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
     opts.backend = BackendKind.max_opt;
     opts.opt_level = 3u8;
     var engine = DriverEngine.new(opts);
-    engine.set_overlay(path.as_str(), source).unwrap();
-    let request = SemanticRequest { path: path.as_str() }
+    engine.set_overlay(path, source).unwrap();
+    let request = SemanticRequest { path: path }
     let run = engine.execute_semantic(.run_cmd, request).unwrap();
     std.panic.assert(run.diagnostics.is_empty());
     std.panic.assert_eq(run.exit_code, 42i32);
@@ -592,6 +583,39 @@ test max_opt_inlines_private_record_constructors {
         tail
     }
     std.panic.assert(not body.contains("(op apply_direct)"));
+}
+
+test max_opt_inlines_guarded_returns_without_running_skipped_effects {
+    let path = std.fmt.format("/tmp/luna-guarded-return-{}.fl", std.process.id());
+    let source =
+        "fn pick(x: i32, hits: *i32) -> i32 {\n"
+        "    return 5i32 while x < 0i32;\n"
+        "    hits.* = hits.* + 1i32;\n"
+        "    return 7i32 while x == 0i32;\n"
+        "    hits.* = hits.* + 10i32;\n"
+        "    18i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var hits = 0i32;\n"
+        "    let a = pick(-1i32, hits.ref);\n"
+        "    let b = pick(0i32, hits.ref);\n"
+        "    let c = pick(1i32, hits.ref);\n"
+        "    a + b + c + hits\n"
+        "}\n";
+    assert_inline_result(path.as_str(), source);
+}
+
+test max_opt_inlines_private_record_constructors {
+    let path = std.fmt.format("/tmp/luna-private-record-{}.fl", std.process.id());
+    let source =
+        "struct Triple { a: u64, b: u64, c: u64 } "
+        "fn make(x: u64) -> Triple { Triple { a: x, b: 2u64, c: 3u64 } } "
+        "fn wrap(x: u64) -> Triple { make(x) } "
+        "pub fn main() -> i32 { "
+        "    let a = wrap(18u64); let b = wrap(19u64); "
+        "    (a.a + b.a + a.b + b.c).as(i32) "
+        "}";
+    assert_inline_result(path.as_str(), source);
 }
 
 test max_opt_revisits_callers_after_deep_leaf_specialization {

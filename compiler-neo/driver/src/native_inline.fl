@@ -1193,6 +1193,134 @@ where
     true
 }
 
+-- Convert a root-level guard into a value-producing branch. The returning
+-- arm contributes its operand. Only the empty arm receives the suffix,
+-- so it runs exactly once and never on the return path. This is a view
+-- of a callee for one splice: the surrounding transaction rolls it back.
+fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
+    let root? = graph.root_region.* else { return false; }
+    let row? = graph.region_row(root) else { return false; }
+    return false while row.results.len_usize() != 1usize;
+    let begin = row.nodes.start_usize();
+    var end = row.nodes.len_usize();
+    while end > 0usize {
+        let raw? = graph.extra_word(begin + end - 1usize) else { return false; }
+        let id? = FlowNodeId.new(raw) else { return false; }
+        let hot? = graph.hot_row(id) else { return false; }
+        break while not hot.flags.is_dead;
+        end -= 1usize;
+    }
+    return false while end < 2usize;
+    let last = FlowNodeId.new(graph.extra_word(begin + end - 1usize).unwrap()).unwrap();
+    var exit = graph.hot_row(last).unwrap();
+    return false while exit.op != .early_exit or exit.flags.is_volatile;
+    let ret? = graph.decode_packet(last) else { return false; }
+    let abi? = graph.packet_aux(ret, 0usize) else { return false; }
+    return false while abi == FLOW_RET_ABI_SRET or ret.val_in.len_usize() != 1usize
+        or ret.aux.len_usize() != 1usize;
+    let tail = graph.packet_val_in(ret, 0usize).unwrap();
+    return false while graph.extra_word(row.results.start_usize()) != tail.raw_u32();
+
+    var pos = end - 1usize;
+    while pos > 0usize {
+        pos -= 1usize;
+        let guard = FlowNodeId.new(graph.extra_word(begin + pos).unwrap()).unwrap();
+        var branch = graph.hot_row(guard).unwrap();
+        continue while branch.flags.is_dead or branch.op != .gamma_branch or branch.flags.is_volatile;
+        let pkt? = graph.decode_packet(guard) else { continue; }
+        continue while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 2usize
+            or not pkt.val_out_tys.is_empty() or not branch.flags.has_state_edge;
+        let left? = FlowRegionId.new(graph.packet_aux(pkt, 0usize).unwrap()) else { continue; }
+        let right? = FlowRegionId.new(graph.packet_aux(pkt, 1usize).unwrap()) else { continue; }
+        let l? = graph.region_row(left) else { continue; }
+        let r? = graph.region_row(right) else { continue; }
+        continue while not l.results.is_empty() or not r.results.is_empty()
+            or not l.args.is_empty() or not r.args.is_empty() or l.owner_node != guard or r.owner_node != guard
+            or l.nodes.is_empty() == r.nodes.is_empty();
+        let taken = if l.nodes.is_empty() { right } else { left }
+        let next = if l.nodes.is_empty() { left } else { right }
+        var done = graph.region_row(taken).unwrap();
+        var rest = graph.region_row(next).unwrap();
+        let stop = FlowNodeId.new(graph.extra_word(done.nodes.end_usize() - 1usize).unwrap()).unwrap();
+        var early = graph.hot_row(stop).unwrap();
+        continue while early.flags.is_dead or early.op != .early_exit or early.flags.is_volatile
+            or early.result_ty != exit.result_ty;
+        let ep? = graph.decode_packet(stop) else { continue; }
+        continue while ep.val_in.len_usize() != 1usize or graph.packet_aux(ep, 0usize) != abi;
+        let value = graph.packet_val_in(ep, 0usize).unwrap();
+        let cond = graph.packet_val_in(pkt, 0usize).unwrap();
+        let joined = FlowValId.out_at(guard.raw_u32()).unwrap();
+
+        -- Existing state edges cover the same paths as the original guard.
+        -- Add the suffix's memory chains before moving any of its effects.
+        var states = Vec<StateChainId>.new();
+        for k in 0usize..row.state_in.len_usize() {
+            let word = graph.extra_word(row.state_in.start_usize() + k).unwrap();
+            states.push(StateChainId.new(word).unwrap());
+        }
+        var returned = Vec<StateChainId>.new();
+        for k in 0usize..ret.state_in.len_usize() {
+            returned.push(graph.packet_state_in(ret, k).unwrap());
+        }
+        branch.result_ty = exit.result_ty;
+        branch.data = graph.encode_packet(
+            [cond].as_slice(), states.as_slice(), [exit.result_ty].as_slice(), states.as_slice(),
+            [left.raw_u32(), right.raw_u32()].as_slice(),
+        );
+        exit.data = graph.encode_packet(
+            [joined].as_slice(), returned.as_slice(), Slice<TypeId>.empty(),
+            returned.as_slice(), [abi].as_slice(),
+        );
+        early.flags.is_dead = true;
+        graph.try_update_hot_row(stop, early)! { _ => return error DriverErr.CompilationFailed, }
+        graph.try_update_hot_row(guard, branch)! { _ => return error DriverErr.CompilationFailed, }
+        graph.try_update_hot_row(last, exit)! { _ => return error DriverErr.CompilationFailed, }
+        done.nodes.len -= 1u32;
+        done.results = graph.push_extra_words([value.raw_u32()].as_slice());
+        rest.results = graph.push_extra_words([tail.raw_u32()].as_slice());
+        rest.state_in = row.state_in;
+        rest.state_out = row.state_out;
+        done.state_in = row.state_in;
+        done.state_out = row.state_out;
+        var outer = Vec<u32>.new();
+        var suffix = Vec<u32>.new();
+        for k in 0usize..end - 1usize {
+            let raw = graph.extra_word(begin + k).unwrap();
+            let id = FlowNodeId.new(raw).unwrap();
+            var hot = graph.hot_row(id).unwrap();
+            continue while hot.flags.is_dead;
+            continue while k == pos;
+            if k < pos or hot.op == .stack_slot {
+                outer.push(raw);
+            } else {
+                suffix.push(raw);
+                hot.region = next;
+                graph.try_update_hot_row(id, hot)! { _ => return error DriverErr.CompilationFailed, }
+            }
+        }
+        for ri in 0usize..graph.region_count() {
+            let id = FlowRegionId.from_index(ri).unwrap();
+            var child = graph.region_row(id).unwrap();
+            continue while child.parent != root;
+            let owner? = child.owner_node else { continue; }
+            continue while graph.region_of(owner) != next;
+            child.parent = next;
+            graph.try_update_region_row(id, child)! { _ => return error DriverErr.CompilationFailed, }
+        }
+        rest.nodes = graph.push_extra_words(suffix.as_slice());
+        graph.try_update_region_row(taken, done)! { _ => return error DriverErr.CompilationFailed, }
+        graph.try_update_region_row(next, rest)! { _ => return error DriverErr.CompilationFailed, }
+        outer.push(guard.raw_u32());
+        outer.push(last.raw_u32());
+        var updated = row;
+        updated.nodes = graph.push_extra_words(outer.as_slice());
+        updated.results = graph.push_extra_words([joined.raw_u32()].as_slice());
+        graph.try_update_region_row(root, updated)! { _ => return error DriverErr.CompilationFailed, }
+        return true;
+    }
+    false
+}
+
 fn try_splice_callee_graph(
     pool: *SemanticPool,
     caller: *FlowGraph,
@@ -1211,6 +1339,49 @@ where
     requires separated(pool, callee_graph),
 {
     return false while not is_hot_inline_profitable(callee_summary, gate_cfg, call_in_loop);
+    if callee_graph.region_count() > 1usize
+        and callee_graph.node_count() <= 2usize * MAX_INLINE_ALWAYS_SLICE_NODES.as(usize)
+    {
+        let tx = callee_graph.begin_tx();
+        let attempt = splice_single_exit(
+            pool, caller, apply_nid, callee_graph, callee_summary, call_in_loop,
+            callee_imports, caller_imports, pending, .guarded = true,
+        );
+        tx.rollback(callee_graph);
+        return attempt;
+    }
+    splice_single_exit(
+        pool, caller, apply_nid, callee_graph, callee_summary, call_in_loop,
+        callee_imports, caller_imports, pending,
+    )
+}
+
+fn splice_single_exit(
+    pool: *SemanticPool,
+    caller: *FlowGraph,
+    apply_nid: FlowNodeId,
+    callee_graph: *FlowGraph,
+    callee_summary: *InlineSummary,
+    call_in_loop: bool,
+    callee_imports: Slice<SymId>,
+    caller_imports: Slice<SymId>,
+    pending: *Vec<SymId>,
+    .guarded: bool = false,
+) -> !DriverErr bool
+where
+    requires separated(caller, callee_graph),
+    requires separated(pool, caller),
+    requires separated(pool, callee_graph),
+{
+    if guarded {
+        -- Work backwards so each converted suffix becomes part of the
+        -- next continuation. Deeper or unsupported exits fail the regular
+        -- single-exit gate and leave both graphs unchanged.
+        for _ in 0usize..6usize {
+            let changed = fold_return_guard(callee_graph)!;
+            break while not changed;
+        }
+    }
     let apply_hot? = caller.hot_row(apply_nid) else { return false; }
     return false while apply_hot.flags.is_dead or apply_hot.op != .apply_direct;
     let apply_pkt? = caller.decode_packet(apply_nid) else { return false; }
