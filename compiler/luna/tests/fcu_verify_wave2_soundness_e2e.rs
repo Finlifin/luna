@@ -2079,6 +2079,85 @@ fn main() -> i32 { 0 }
 }
 
 #[test]
+fn absent_optional_has_no_carried_payload() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let dir = TempDir::new("luna_separate_optional");
+            let source = r#"
+fn accept(p: *u32, .link: ?*u32 = null)
+where
+    requires separated(p, link'reach),
+{}
+
+pub fn pass(p: *u32, q: ?*u32) {
+    accept(p);
+    accept(p, .link = null);
+}
+
+fn main() -> i32 { 0 }
+"#;
+            let (errs, diags) = check_case(&dir, "absent", source);
+            assert_eq!(errs, 0, "missing payload acquired a dependency:\n{diags}");
+            for (name, value) in [("alias", "p"), ("unknown", "q")] {
+                let bad = source.replace(".link = null", &format!(".link = {value}"));
+                let (errs, diags) = check_case(&dir, name, &bad);
+                assert!(errs > 0 && diags.contains("E7307"), "{name}: {diags}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn integer_backed_views_keep_their_carried_provenance() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let dir = TempDir::new("luna_view_carried_provenance");
+            let source = r#"
+struct Input { rows: Slice<u32> }
+
+fn accept(p: *u32, input: Input)
+where requires separated(p, input'reach)
+{}
+
+fn run(p: *u32, f: %c fn() -> usize)
+where c: Type.vars.Closure, requires separated(p, f'reach)
+{}
+
+pub fn pass(p: *u32, input: Input)
+where requires separated(p, input'reach)
+{
+    accept(p, input);
+}
+
+fn main() -> i32 { 0 }
+"#;
+            let (errs, diags) = check_case(&dir, "forward", source);
+            assert_eq!(errs, 0, "lost exact input separation:\n{diags}");
+            let bad = source.replace(
+                "pub fn pass(p: *u32, input: Input)\nwhere requires separated(p, input'reach)",
+                "pub fn pass(p: *u32, input: Input)",
+            );
+            for (name, source) in [
+                ("aggregate", bad.clone()),
+                (
+                    "closure",
+                    bad.replace("accept(p, input);", "run(p, || input.rows.len());"),
+                ),
+            ] {
+                let (errs, diags) = check_case(&dir, name, &source);
+                assert!(errs > 0 && diags.contains("E7307"), "{name}: {diags}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn closure_separation_tracks_receiver_and_capture_coordinates() {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)

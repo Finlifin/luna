@@ -12311,11 +12311,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         if pointer_params_may_alias(self.pt.fcu, p_ty, q_ty) {
                                             let q_nid = ResourceNodeId(ni as u32);
                                             let kills_whole_q = !is_interior
-                                                || pointer_kill_buffer_invalidates_target_slot(
+                                                || (pointer_kill_buffer_invalidates_target_slot(
                                                     self.pt.fcu,
                                                     p_ty,
                                                     q_ty,
-                                                );
+                                                ) && !projected_storage_excludes_target(
+                                                    self.pt,
+                                                    p_ty,
+                                                    adep,
+                                                    &fp.field_or_target,
+                                                    q_ty,
+                                                ));
                                             if kills_whole_q {
                                                 if !nodes_to_bump_gen.contains(&q_nid) {
                                                     nodes_to_bump_gen.push(q_nid);
@@ -13316,12 +13322,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 propagated.interior_generation = Some(node.view_generation(adep));
                             }
                             let addr_root_local =
-                                actual.and_then(|ae| match self.body.expr_view(ae) {
-                                    ExprView::AddressOf(inner) => {
-                                        self.resolve_root_local(inner).map(|(l, _)| l)
-                                    }
-                                    _ => None,
-                                });
+                                actual.and_then(|ae| self.inline_address_local(ae));
                             let carried_local = addr_root_local.or_else(|| {
                                 state
                                     .nodes
@@ -14436,12 +14437,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             {
                 return false;
             }
-            if crate::provider::type_is_proven_noncarrying(fcu, ty) {
+            if crate::provider::type_is_proven_noncarrying(fcu, ty, &self.view_protocol_traits) {
                 continue;
             }
             if l.0 < self.body.header.param_count as u32 + self.body.header.env_param_count as u32
                 || type_may_carry_view(fcu, ty.core, &self.view_protocol_traits)
-                || !crate::provider::closed_capture_excludes_target(self.pt, ty, decl)
+                || !crate::provider::closed_capture_excludes_target(
+                    self.pt,
+                    ty,
+                    decl,
+                    &self.view_protocol_traits,
+                )
             {
                 return false;
             }
@@ -15202,6 +15208,26 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             _ => {}
         }
+    }
+
+    /// Field selection on a pointer changes only the inline offset. A
+    /// load, call or indexing operation can switch storage, so stop there.
+    fn inline_address_local(&self, mut expr: ExprId) -> Option<LocalIdx> {
+        for _ in 0..self.body.node_count() {
+            if expr.is_none() || expr.index() >= self.body.node_count() {
+                return None;
+            }
+            match self.body.expr_view(expr) {
+                ExprView::AddressOf(inner) => {
+                    return self.resolve_root_local(inner).map(|(l, _)| l);
+                }
+                ExprView::PtrField { pointer, .. } | ExprView::PtrAnonField { pointer, .. } => {
+                    expr = pointer;
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn resolve_root_local(&self, expr: ExprId) -> Option<(LocalIdx, Projection)> {
@@ -18300,7 +18326,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return false;
         }
         let ty = self.body.ty(target);
-        if crate::provider::type_is_proven_noncarrying(self.pt.fcu, ty) {
+        // An absent optional has no payload to borrow from. A present
+        // value or arbitrary optional-typed local still needs provenance.
+        // Do not discard reference-site runtime environment witnesses.
+        if ty.is_closed()
+            && matches!(self.body.expr_view(target), ExprView::OptionalAbsent)
+            && matches!(
+                self.pt.fcu.pool.view(ty.core),
+                semantic_pool::TermData::Optional(_)
+            )
+        {
+            return true;
+        }
+        if crate::provider::type_is_proven_noncarrying(self.pt.fcu, ty, &self.view_protocol_traits)
+        {
             return true;
         }
         if let ExprView::Closure { captures, .. } = self.body.expr_view(target) {
@@ -18308,12 +18347,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let Some(binding_meta) = self.body.locals.get(cap.binding.index()) else {
                     return false;
                 };
-                crate::provider::type_is_proven_noncarrying(self.pt.fcu, binding_meta.ty)
-                    && cap.initializer.is_some()
+                crate::provider::type_is_proven_noncarrying(
+                    self.pt.fcu,
+                    binding_meta.ty,
+                    &self.view_protocol_traits,
+                ) && cap.initializer.is_some()
                     && cap.initializer.index() < self.body.node_count()
                     && crate::provider::type_is_proven_noncarrying(
                         self.pt.fcu,
                         self.body.ty(cap.initializer),
+                        &self.view_protocol_traits,
                     )
             });
         }
@@ -20888,7 +20931,7 @@ fn type_may_contain_continuation(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bo
 }
 
 #[inline]
-fn nominal_implements_memory_view_protocol(
+pub(crate) fn nominal_implements_memory_view_protocol(
     fcu: &fcu::Fcu,
     decl: DeclId,
     view_traits: &[DeclId],
@@ -21624,6 +21667,129 @@ fn pointer_params_may_alias(fcu: &fcu::Fcu, p_ty: TermId, q_ty: TermId) -> bool 
         || type_contains_aliasing_subobject(fcu, q_inner, p_inner, 0)
         || pointer_kill_buffer_invalidates_target_slot(fcu, p_ty, q_ty)
         || pointer_kill_buffer_invalidates_target_slot(fcu, q_ty, p_ty)
+}
+
+/// An interior kill of a direct field of a parameter does not invalidate
+/// addresses into unrelated sibling allocations. Resolve the same inline
+/// prefix used by the epoch bump. Never project through a pointer load,
+/// a carried resource, or an unresolved aggregate.
+fn projected_storage_excludes_target(
+    pt: &PerThread<'_>,
+    root: TermId,
+    dep: &ViewDep,
+    effect: &Projection,
+    other: TermId,
+) -> bool {
+    use semantic_pool::TermData;
+    if !effect.is_interior()
+        || dep.field_aliased
+        || dep.from_connect
+        || dep.loaded_ptr
+        || dep.indirect_deref
+        || dep.interior_generation.is_some()
+        || dep.abstract_view.is_some()
+        || !matches!(
+            dep.field,
+            Projection::Whole | Projection::Field(_) | Projection::Path(_)
+        )
+    {
+        return false;
+    }
+    let pool = &pt.fcu.pool;
+    let (TermData::Pointer(mut ty), TermData::Pointer(target)) =
+        (pool.view(root), pool.view(other))
+    else {
+        return false;
+    };
+    if !matches!(
+        pool.view(target),
+        TermData::Nominal { .. } | TermData::Optional(_)
+    ) || !crate::provider::term_is_ground_for_trait_dispatch(pt.fcu, target, 0)
+    {
+        return false;
+    }
+    let projection = dep.field.project(&effect.interior_prefix());
+    let Some(path) = projection.indices().filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    for &index in path {
+        ty = match pool.view(ty) {
+            TermData::Nominal { decl, args } => {
+                let Some(header) = pt.fcu.decls.nominals.get(decl.0) else {
+                    return false;
+                };
+                if !matches!(
+                    header.kind,
+                    fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
+                ) {
+                    return false;
+                }
+                let fields = pool.extra_slice(header.fields);
+                let Some(field) = fields.chunks_exact(2).nth(index as usize) else {
+                    return false;
+                };
+                let raw = TermId(field[1]);
+                if args.is_empty() {
+                    raw
+                } else {
+                    semantic_pool::subst_term(pool, pt.tid, raw, 0, &args)
+                }
+            }
+            _ => return false,
+        };
+    }
+    if !has_owned_storage(pt.fcu, ty, 0) {
+        return false;
+    }
+
+    // The container's fields alone are insufficient: an out-of-line
+    // element can itself own another buffer. Walk all type arguments
+    // as well as the instantiated fields and enum payloads.
+    let mut pending = vec![ty];
+    let mut seen = FxHashSet::default();
+    while let Some(item) = pending.pop() {
+        if !seen.insert(item) {
+            continue;
+        }
+        if seen.len() > 1024 || types_directly_may_alias(pt.fcu, item, target, false) {
+            return false;
+        }
+        match pool.view(item) {
+            TermData::Primitive(
+                semantic_pool::Primitive::Str
+                | semantic_pool::Primitive::MemoryView
+                | semantic_pool::Primitive::Continuation
+                | semantic_pool::Primitive::Object,
+            ) => return false,
+            TermData::Primitive(_) | TermData::ValInt(_) => {}
+            TermData::RuntimeGlobal(id)
+                if pt.fcu.runtime_origins.origin(id)
+                    == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => {}
+            TermData::Optional(inner) => pending.push(inner),
+            TermData::Tuple(fields) => pending.extend(fields),
+            TermData::Record(fields) => pending.extend(fields.into_iter().map(|(_, ty)| ty)),
+            TermData::NormalForm { head, args, .. }
+                if pt.fcu.protocols.array_nf_decl == Some(head) =>
+            {
+                let Some((elem, count)) = semantic_pool::layout::extract_array_nf(pool, &args)
+                else {
+                    return false;
+                };
+                if count != 0 {
+                    pending.push(elem);
+                }
+            }
+            TermData::Nominal { decl, args } => {
+                let Some(fields) = crate::provider::nominal_owned_fields(pt, decl, &args) else {
+                    return false;
+                };
+                pending.extend(fields);
+                pending.extend(args);
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Returns `true` iff `kill(p.buffer())` on pointer param `p_ty` can destroy the backing storage

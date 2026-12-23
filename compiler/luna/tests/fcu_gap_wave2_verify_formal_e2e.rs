@@ -1419,6 +1419,7 @@ fn inline_array_owner_borrows_the_slot_but_keeps_an_incoming_buffer_epoch() {
     let source = r#"
 use std.prelude.*;
 struct Owner { index: Array<u8, 512usize>, rows: Vec<i32> }
+struct Outer { inner: Owner }
 struct Handle { owner: *Owner, cache: Vec<i32> }
 impl Owner {
     fn new() -> Self {
@@ -1445,6 +1446,12 @@ fn main() -> i32 {
     );
     let report = check_source("owner_inline_array", &plain);
     assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    let projected = source.replace(
+        "INPUT",
+        "var x = Outer { inner: Owner.new() }; let h = keep(x.ref.inner); x.ref.inner.grow();",
+    );
+    let report = check_source("owner_inline_field", &projected);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
     let buffered = source.replace(
         "INPUT",
         r#"
@@ -1459,6 +1466,48 @@ fn main() -> i32 {
         &check_source("owner_buffered_array", &buffered),
         7302,
         "owner_buffered_array",
+    );
+    let nested = buffered
+        .replace("Vec<Owner>", "Vec<Outer>")
+        .replace(
+            "owners.push(Owner.new())",
+            "owners.push(Outer { inner: Owner.new() })",
+        )
+        .replace("keep(p)", "keep(p.inner)");
+    assert_has_error_code(
+        &check_source("owner_buffered_field", &nested),
+        7302,
+        "owner_buffered_field",
+    );
+}
+
+#[test]
+fn projected_buffer_kill_only_retires_slots_reachable_from_that_field() {
+    let source = r#"
+use std.prelude.*;
+struct Row { id: u32 }
+struct Table { rows: Vec<Row>, flags: Vec<u32> }
+struct Outer { table: Table }
+fn read_after_growth(p: *Outer, row: *Row) -> u32 {
+    p.table.flags.push(1u32);
+    row.id.*
+}
+"#;
+    let report = check_source("sibling_slot", source);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    let alias = source.replace("flags.push(1u32)", "rows.push(Row { id: 1u32 })");
+    assert_has_error_code(&check_source("same_slot", &alias), 7302, "same_slot");
+    let embedded = source
+        .replace("struct Table", "struct Flag { row: Row }\nstruct Table")
+        .replace("flags: Vec<u32>", "flags: Vec<Flag>")
+        .replace(
+            "flags.push(1u32)",
+            "flags.push(Flag { row: Row { id: 1u32 } })",
+        );
+    assert_has_error_code(
+        &check_source("embedded_slot", &embedded),
+        7302,
+        "embedded_slot",
     );
 }
 

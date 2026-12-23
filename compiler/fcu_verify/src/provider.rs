@@ -1011,6 +1011,11 @@ fn type_has_interior_mutability_env(
     }
 }
 
+struct NoncarryingProof<'a> {
+    view_traits: &'a [DeclId],
+    stack: SmallVec<[DeclId; 8]>,
+}
+
 /// Issue #0413 & #0423: returns `true` iff values of type `ty` are statically proven to carry
 /// zero external memory/storage dependencies (`value'reach == empty_view()`).
 ///
@@ -1020,11 +1025,18 @@ fn type_has_interior_mutability_env(
 /// all recursively non-carrying. Fails closed (`false`) on pointers, `str`, `MemoryView`, opaque or
 /// recursive nominals, nominals with `quote` runtime parameters, trait objects, abstract type/closure
 /// variables, and unknown normal forms.
-pub(crate) fn type_is_proven_noncarrying(fcu: &Fcu, ty: semantic_pool::TypeRef) -> bool {
+pub(crate) fn type_is_proven_noncarrying(
+    fcu: &Fcu,
+    ty: semantic_pool::TypeRef,
+    view_traits: &[DeclId],
+) -> bool {
     if !ty.env.is_empty() {
         return false;
     }
-    let mut visiting = SmallVec::<[DeclId; 8]>::new();
+    let mut visiting = NoncarryingProof {
+        view_traits,
+        stack: SmallVec::new(),
+    };
     type_is_proven_noncarrying_env(fcu, ty.core, None, &mut visiting, 0)
 }
 
@@ -1037,6 +1049,7 @@ pub(crate) fn closed_capture_excludes_target(
     pt: &PerThread<'_>,
     ty: semantic_pool::TypeRef,
     target: DeclId,
+    view_traits: &[DeclId],
 ) -> bool {
     let fcu = pt.fcu;
     if !ty.is_closed() || !excludes_inline_nominal(pt, ty.core, target) {
@@ -1055,8 +1068,11 @@ pub(crate) fn closed_capture_excludes_target(
     if params.len() != args.len() || !params.iter().any(|p| p.sort == fcu::Sort::Runtime) {
         return false;
     }
-    let mut visiting = SmallVec::<[DeclId; 8]>::new();
-    visiting.push(decl);
+    let mut visiting = NoncarryingProof {
+        view_traits,
+        stack: SmallVec::new(),
+    };
+    visiting.stack.push(decl);
     for (param, &arg) in params.iter().zip(&args) {
         match param.sort {
             fcu::Sort::Runtime => {
@@ -1094,7 +1110,7 @@ fn error_row_term_is_proven_noncarrying_env(
     fcu: &Fcu,
     errors: TermId,
     env: Option<&BoundEnv<'_>>,
-    visiting: &mut SmallVec<[DeclId; 8]>,
+    visiting: &mut NoncarryingProof<'_>,
     depth: u32,
 ) -> bool {
     if depth > 16 {
@@ -1123,7 +1139,7 @@ fn type_is_proven_noncarrying_env(
     fcu: &Fcu,
     ty: TermId,
     env: Option<&BoundEnv<'_>>,
-    visiting: &mut SmallVec<[DeclId; 8]>,
+    visiting: &mut NoncarryingProof<'_>,
     depth: u32,
 ) -> bool {
     if depth > 16 || ty == TermId::ANY_TYPE {
@@ -1260,7 +1276,15 @@ fn type_is_proven_noncarrying_env(
             }
         }
         TermData::Nominal { decl, args } => {
-            if visiting.contains(&decl) {
+            // View carriers can represent their address as an integer, so
+            // recursively inspecting only physical fields is insufficient.
+            if visiting.stack.contains(&decl)
+                || crate::memory_effects::nominal_implements_memory_view_protocol(
+                    fcu,
+                    decl,
+                    visiting.view_traits,
+                )
+            {
                 return false;
             }
             let Some(nh) = fcu.decls.nominals.get(decl.0) else {
@@ -1280,7 +1304,7 @@ fn type_is_proven_noncarrying_env(
                     parent: env,
                 })
             };
-            visiting.push(decl);
+            visiting.stack.push(decl);
             let ok = match nh.kind {
                 DeclKind::Struct
                 | DeclKind::SyntheticStruct
@@ -1335,7 +1359,7 @@ fn type_is_proven_noncarrying_env(
                 }
                 _ => false,
             };
-            visiting.pop();
+            visiting.stack.pop();
             ok
         }
         _ => false,
@@ -2320,7 +2344,7 @@ fn error_row_term_needs_drop_tid(pt: &mut PerThread<'_>, errors: TermId, depth: 
 
 /// Physical by-value fields, with the enclosing application's arguments
 /// substituted. A type argument alone does not imply ownership of its value.
-fn nominal_owned_fields(
+pub(crate) fn nominal_owned_fields(
     pt: &PerThread<'_>,
     decl: DeclId,
     args: &[TermId],
