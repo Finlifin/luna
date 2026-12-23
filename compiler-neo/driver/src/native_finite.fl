@@ -135,6 +135,7 @@ impl Evaluation {
                 } else {
                     return null while v.base.is_some();
                     v.bits = kind match {
+                        .int_sub => v.bits.wrapping_sub(rhs),
                         .bit_and => builtin.math.bit_and(v.bits, rhs),
                         .bit_shl if rhs < 64u64 => v.bits.wrapping_shl(rhs.as(u32)),
                         _ => return null,
@@ -169,8 +170,19 @@ impl Evaluation {
                     -- Floating comparisons have an additional width word.
                     return null while p.aux.len_usize() != 1usize;
                     let cmp = FlowCmpKind.from_code(g.packet_aux(p, 0usize)?)?;
-                    return null while cmp != .eq and cmp != .ne;
-                    ((x == y) == (cmp == .eq)).select(1u64, 0u64)
+                    let truth = cmp match {
+                        .eq => x == y,
+                        .ne => x != y,
+                        .ult if op == .scalar_cmp => {
+                            let b = g.packet_val_in(p, 1usize)?;
+                            return null while not a.is_node_out() or not b.is_node_out()
+                                or g.hot_row(FlowNodeId.from_index(a.slot_index())?)?.result_ty.term() != TermId.ty_u64
+                                or g.hot_row(FlowNodeId.from_index(b.slot_index())?)?.result_ty.term() != TermId.ty_u64;
+                            x < y
+                        },
+                        _ => return null,
+                    }
+                    truth.select(1u64, 0u64)
                 },
                 _ => return null,
             }

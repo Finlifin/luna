@@ -510,6 +510,46 @@ impl:loops FlowLowerer {
         (v, t)
     }
 
+    -- Multiple enum discriminants can share a decision DAG successor.
+    -- Collapse consecutive runs before materializing child regions. Sharing
+    -- a leaf requires the same IIR body, projection and hence drop plan.
+    fn tag_run(
+        *self, sw: Switch, targets: ExtraSlice, start: usize, first: u32, target: DecisionIdx,
+    ) -> !DriverErr usize {
+        let u = self.unit.*;
+        let limit = targets.len_usize() / 2usize;
+        let head = u.decision(sw, target).ok_or(DriverErr.CompilationFailed)!;
+        var end = start + 1usize;
+        while end < limit {
+            let next = u.tag_target(targets, end).ok_or(DriverErr.CompilationFailed)!;
+            break while next.tag < first or (next.tag - first).as(usize) != end - start;
+            if next.target != target {
+                let other = u.decision(sw, next.target).ok_or(DriverErr.CompilationFailed)!;
+                break while not (head.action matches .leaf(_)) or head.action != other.action
+                    or not decision_paths_equal(u, head.path, other.path);
+            }
+            end += 1usize;
+        }
+        end
+    }
+
+    fn fold_tag_run(
+        *self, rid: FlowRegionId, tag: FlowValId, first: u32, count: usize,
+        span: ItemRelSpan, origin: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let ty = self.ty_u64.*;
+        let lo = self.emit_const_int(rid, ty, first.as(u64), span);
+        let delta = self.emit_int_binop(rid, .int_sub, .wrapping, ty, tag, lo, span, origin);
+        let size = self.emit_const_int(rid, ty, count.as(u64), span);
+        let inside = self.emit_scalar_cmp(rid, .ult, self.ty_bool.*, delta, size, span, origin);
+        let yes = self.alloc_child_region(rid, .gamma);
+        let no = self.alloc_child_region(rid, .gamma);
+        self.set_region_results(yes, [lo].as_slice())!;
+        self.set_region_results(no, [tag].as_slice())!;
+        let id = self.emit_gamma_branch(rid, inside, yes, no, false, span, origin, .result_ty = ty)!;
+        FlowValId.out_at(id.raw_u32()).unwrap()
+    }
+
     fn lower_decision_switch_tag(
         *self,
         rid: FlowRegionId,
@@ -577,7 +617,10 @@ impl:loops FlowLowerer {
         aux.push(n_cases.as(u32));
         aux.push(0u32);
 
-        for k in 0usize..n_cases {
+        var selector = tag_v;
+        var k = 0usize;
+        var groups = 0usize;
+        while k < n_cases {
             let edge? = self.unit.*.tag_target(targets, k) else {
                 return error DriverErr.CompilationFailed;
             }
@@ -586,6 +629,18 @@ impl:loops FlowLowerer {
             } else {
                 edge.tag
             }
+            -- Error rows use a separate ABI label mapping. Bound the
+            -- number of extra range tests on large sparse switches.
+            var next = k + 1usize;
+            if not is_err_row_switch and groups < 4usize and n_cases - k >= 3usize {
+                let end = self.tag_run(sw, targets, k, edge.tag, edge.target)!;
+                if end - k >= 3usize {
+                    selector = self.fold_tag_run(rid, selector, label, end - k, span, origin)!;
+                    next = end;
+                    groups += 1usize;
+                }
+            }
+            k = next;
             let arm_rid = self.alloc_child_region(rid, .gamma);
             self
                 .lower_decision_rec(
@@ -604,6 +659,7 @@ impl:loops FlowLowerer {
             aux.push(label);
             aux.push(arm_rid.raw_u32());
         }
+        aux.set(0usize, arm_rids.len().as(u32));
         if fallback is fb? do {
             let fb_rid = self.alloc_child_region(rid, .gamma);
             self
@@ -629,7 +685,7 @@ impl:loops FlowLowerer {
             arm_rids.push(miss_rid);
             aux.set(1usize, miss_rid.raw_u32());
         }
-        let vin = [tag_v];
+        let vin = [selector];
         let _ =
             self
                 .emit_structured_control(

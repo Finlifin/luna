@@ -1524,6 +1524,34 @@ test native_opt_bit_logic {
     assert_native_tpde_and_max_opt_exit("opt-bit_logic", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_ranges {
+    let source =
+        "^attrs.layout.base_type(u8)\n"
+        "^attrs.layout.width(8)\n"
+        "^attrs.layout.discrete_tag\n"
+        "enum Code {\n"
+        "    gap = 14,\n"
+        "    first.{ x = 7, y = 12, z = 255 },\n"
+        "    second.{ a = 30, b = 31, c = 32, d = 33 },\n"
+        "    last = 6,\n"
+        "}\n"
+        "fn apply(x: *i32, b: u8) {\n"
+        "    Code.try_from(b) match {\n"
+        "        .second? => x.* += 3i32,\n"
+        "        .gap? => x.* += 7i32,\n"
+        "        .first? => x.* += 5i32,\n"
+        "        .last? => x.* += 8i32,\n"
+        "        _ => {},\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var total = 0i32;\n"
+        "    for k in 0usize..256usize { apply(total.ref, k.as(u8)); }\n"
+        "    total\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-ranges", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
