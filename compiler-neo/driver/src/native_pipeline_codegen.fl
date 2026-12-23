@@ -56,6 +56,8 @@ use native_attrs.x86_features_for;
 use native_lower.SyntheticFlowUnit;
 use native_pipeline_lower.{LoweredFlowUnit, LoweredSession, calling_conv_for}
 use native_rt.{
+    SymSet,
+    resolve_extern_c_imports,
     CompiledUserMeta,
     PulledRtSummary,
     certify_user_closure_bounds,
@@ -543,6 +545,7 @@ fn compile_x86_synth_unit(
     opts: SessionOptions,
     x86_feats: luna_target_x86_64.IsaFeatureMask,
     feat_superset: u64,
+    extern_c: *SymSet,
 ) -> !DriverErr Tuple<CguProduct, PulledRtSummary> {
     let key = CguAtomKey {
         domain: DomainId.HOST_NATIVE,
@@ -580,6 +583,7 @@ fn compile_x86_synth_unit(
             false,
             su.import_syms.as_slice(),
             feat_superset,
+            extern_c,
         )!;
         return (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.frame_bytes });
     }
@@ -661,6 +665,7 @@ fn compile_x86_synth_unit(
         false,
         su.import_syms.as_slice(),
         feat_superset,
+        extern_c,
     )!;
     (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.layout.total_frame_bytes })
 }
@@ -693,6 +698,16 @@ where
         session.emissions.push(null);
     }
     emit_batch(session, backend, opts)!;
+    var names = SymSet.with_capacity(session.lowered.len());
+    for i in 0usize..session.lowered.len() {
+        let syms = session.lowered[i].import_syms.as_slice();
+        for k in 0usize..syms.len() { names.ref.insert(syms[k].*); }
+    }
+    for i in 0usize..session.synth_helpers.len() {
+        let syms = session.synth_helpers[i].import_syms.as_slice();
+        for k in 0usize..syms.len() { names.ref.insert(syms[k].*); }
+    }
+    let extern_c = resolve_extern_c_imports(fc, names.ref);
     for i in 0usize..session.lowered.len() {
         let item = session.lowered[i];
         let u = session.units[item.unit_idx.*];
@@ -710,6 +725,7 @@ where
             item.plan.is_naked.*,
             item.import_syms.as_slice(),
             feat_superset,
+            extern_c.ref,
         )!;
         user_metas.push(build_compiled_user_meta(
             item, u.key.decl.*, raw.frame_bytes, raw.code_bytes, prod.header.wire.cgu_digest,
@@ -726,7 +742,7 @@ where
     for si in 0usize..session.synth_helpers.len() {
         let su = session.synth_helpers[si];
         let (sprod, ssum) =
-            compile_x86_synth_unit(fc, su, fallback_decl, backend, opts, x86_feats, feat_superset)!;
+            compile_x86_synth_unit(fc, su, fallback_decl, backend, opts, x86_feats, feat_superset, extern_c.ref)!;
         synth_rt.push(ssum);
         products.push(sprod);
     }

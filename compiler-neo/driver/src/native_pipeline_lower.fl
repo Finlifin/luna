@@ -74,7 +74,7 @@ use native_lower.{
 }
 use native_pipeline_hydrate.is_text_section_kind;
 use native_rodata.RodataTable;
-use native_rt.finalize_user_product_pre_seal;
+use native_rt.{SymSet, finalize_user_product_pre_seal}
 use requests.{BackendKind, DriverErr, SessionOptions}
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use std.sync.Send;
@@ -1015,6 +1015,8 @@ where
         _ => return null,
     }
     var prod = out.product;
+    -- This local patch path rejected imports before lowering.
+    let extern_c = SymSet.with_capacity(0usize);
     finalize_user_product_pre_seal(
         fc,
         prod.ref,
@@ -1023,6 +1025,7 @@ where
         plan.is_naked,
         low.import_syms.as_slice(),
         x86_feats.to_u64(),
+        extern_c.ref,
     )!;
 
     let pos_abi = native_hotpatch.compute_pos_indep_abi_hash(fc.pool, u);

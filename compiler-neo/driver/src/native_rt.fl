@@ -157,26 +157,13 @@ fn decl_is_bodyless_extern_c_fn(fc: *Fcu, d: DeclId, abi_c: SymId) -> bool {
     fc.pool.function_core(ty.term()).is_some()
 }
 
-fn collect_extern_c_import_flags(fc: *Fcu, import_syms: Slice<SymId>) -> Vec<bool> {
-    var flags = Vec<bool>.with_capacity(import_syms.len());
-    for _ in 0usize..import_syms.len() {
-        flags.push(false);
-    }
-    return flags while import_syms.is_empty();
-    let abi_c? = fc.strings.lookup("c") else { return flags; }
-
-    var any_candidate = false;
-    for i in 0usize..import_syms.len() {
-        let s = fc.strings.get(import_syms[i].*).unwrap_or("");
-        continue while s.is_empty()
-            or str_has_prefix(s, "flurry_")
-            or str_has_prefix(s, "__flurry_")
-            or s.contains("__fl");
-        any_candidate = true;
-        break;
-    }
-    return flags while not any_candidate;
-
+-- Resolve only names referenced by this batch. The declaration set is
+-- frozen during emission, including all mounted images. Keep the index
+-- local to the batch so new sessions never reuse stale symbol identities.
+fn resolve_extern_c_imports(fc: *Fcu, names: *SymSet) -> SymSet {
+    var found = SymSet.with_capacity(8usize);
+    return found while names.len.* == 0usize;
+    let abi_c? = fc.strings.lookup("c") else { return found; }
     let total = fc.decls.first_local().as(usize) + fc.decls.len();
     for raw in 0usize..total {
         let d? = DeclId.new(raw.as(u32)) else { continue; }
@@ -184,14 +171,13 @@ fn collect_extern_c_import_flags(fc: *Fcu, import_syms: Slice<SymId>) -> Vec<boo
             _ => continue,
         }
         continue while meta.abi != abi_c or meta.is_static or meta.is_module;
-        for i in 0usize..import_syms.len() {
-            continue while flags.get(i).unwrap() or import_syms[i].* != meta.name;
-            if decl_is_bodyless_extern_c_fn(fc, d, abi_c) {
-                flags.set(i, true);
-            }
+        continue while not names.contains(meta.name) or found.contains(meta.name);
+        if decl_is_bodyless_extern_c_fn(fc, d, abi_c) {
+            found.insert(meta.name);
+            break while found.len == names.len.*;
         }
     }
-    flags
+    found
 }
 
 fn finalize_user_product_pre_seal(
@@ -202,6 +188,7 @@ fn finalize_user_product_pre_seal(
     plan_is_naked: bool,
     import_syms: Slice<SymId>,
     target_feature_superset: u64,
+    extern_c: *SymSet,
 ) -> !DriverErr void
 where
     requires separated(fc, product),
@@ -255,7 +242,6 @@ where
         }
     }
 
-    let extern_flags = collect_extern_c_import_flags(fc, import_syms);
     for i in 0usize..import_syms.len() {
         product
             .header
@@ -264,7 +250,7 @@ where
                 ImportedRef {
                     symbol: import_syms[i].*,
                     expected_interface: null,
-                    is_extern_c: extern_flags.get(i).unwrap(),
+                    is_extern_c: extern_c.contains(import_syms[i].*),
                     is_weak_extern: false,
                 },
             );
@@ -1502,13 +1488,20 @@ test extern_c_import_flags_detect_local_and_mounted_bodyless_c_fns_only {
     let s_up_defined = fc.strings.intern("mounted_defined_c").unwrap();
 
     let syms = [s_realpath, s_isatty, s_defined, s_up_defined, s_cstruct, s_helper, s_memcpy];
-    let flags = collect_extern_c_import_flags(fc.ref, syms.as_slice());
-    std.panic.assert_eq(flags.get(0usize).unwrap(), true);
-    std.panic.assert_eq(flags.get(1usize).unwrap(), true);
-    std.panic.assert_eq(flags.get(2usize).unwrap(), false);
-    std.panic.assert_eq(flags.get(3usize).unwrap(), false);
-    std.panic.assert_eq(flags.get(4usize).unwrap(), false);
-    std.panic.assert_eq(flags.get(5usize).unwrap(), false);
-    std.panic.assert_eq(flags.get(6usize).unwrap(), false);
+    var names = SymSet.with_capacity(syms.len());
+    for sym in syms { names.ref.insert(sym); }
+    let externs = resolve_extern_c_imports(fc.ref, names.ref);
+    std.panic.assert(externs.ref.contains(s_realpath));
+    std.panic.assert(externs.ref.contains(s_isatty));
+    std.panic.assert(not externs.ref.contains(s_defined));
+    std.panic.assert(not externs.ref.contains(s_up_defined));
+    std.panic.assert(not externs.ref.contains(s_cstruct));
+    std.panic.assert(not externs.ref.contains(s_helper));
+    std.panic.assert(not externs.ref.contains(s_memcpy));
+    var subset = SymSet.with_capacity(1usize);
+    subset.ref.insert(s_isatty);
+    let only_mounted = resolve_extern_c_imports(fc.ref, subset.ref);
+    std.panic.assert(only_mounted.ref.contains(s_isatty));
+    std.panic.assert(not only_mounted.ref.contains(s_realpath));
     std.fs.remove_file(path.as_str()).unwrap();
 }
