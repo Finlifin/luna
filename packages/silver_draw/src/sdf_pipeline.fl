@@ -313,7 +313,7 @@ impl SdfInstanceBatch {
                 and write(.heap)
                 and kill(self.layers.buffer())
                 and kill(self.instances.buffer())
-                and kill(self.clip_stack.buffer())
+                and kill(self.clip_stack.sub_view(0usize, self.clip_stack.length()))
                 and kill(.heap)
                 and system(),
     {
@@ -369,7 +369,7 @@ impl SdfInstanceBatch {
                 and kill(.heap)
                 and kill(self.layers.buffer())
                 and kill(self.instances.buffer())
-                and kill(self.clip_stack.buffer())
+                and kill(self.clip_stack.storage_view())
                 and system(),
     {
         self.clear();

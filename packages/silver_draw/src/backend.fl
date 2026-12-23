@@ -284,9 +284,9 @@ impl FrameArena {
                 and kill(self.batch)
                 and kill(self.tracks.buffer())
                 and kill(self.samples.buffer())
-                and kill(self.regions.buffer())
-                and kill(self.mask.buffer())
-                and kill(self.color.buffer())
+                and kill(self.regions.storage_view())
+                and kill(self.mask.storage_view())
+                and kill(self.color.storage_view())
                 and kill(.heap)
                 and system(),
     {
