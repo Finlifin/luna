@@ -402,3 +402,19 @@ test btree_set_and_custom_arena_allocator {
         check(arena.total_allocated() > 0);
     };
 }
+
+test btree_overwrite_full_root_and_promoted_median {
+    var map = BTreeMap<i64, i64>.new(.min_degree = 2).unwrap();
+    for i in 1usize..4usize {
+        std.panic.assert(map.insert(i.as(i64), i.as(i64)) matches null);
+    }
+    std.panic.assert(map.insert(2i64, 20i64).contains(2i64));
+    std.panic.assert_eq(map.height(), 1usize);
+    std.panic.assert(map.insert(4i64, 4i64) matches null);
+    std.panic.assert(map.insert(5i64, 5i64) matches null);
+    std.panic.assert(map.insert(4i64, 40i64).contains(4i64));
+    std.panic.assert_eq(map.len(), 5usize);
+    std.panic.assert(map.verify_invariants());
+    let key = 4i64;
+    std.panic.assert(map.get(key.ref).contains(40i64));
+}

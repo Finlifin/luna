@@ -227,6 +227,11 @@ where
         vec_insert_at(parent.children, child_idx + 1, right_id)!;
     }
 
+    fn replace_entry(*self, node_id: usize, index: usize, replacement: Entry<K, V>) -> ?V {
+        let old = self.nodes[node_id].entries.replace(index, replacement)?;
+        old.into_value()
+    }
+
     fn insert_raw(*self, key: K, value: V) -> !AllocErr ?V {
         let max_keys = self.max_keys_per_node();
 
@@ -241,19 +246,10 @@ where
         -- If root is full, update in place if present; otherwise split root and grow height.
         let root_id = self.root.*;
         if self.node_key_len(root_id) == max_keys {
-            var old_root = self.take_node(root_id);
-            let root_hit = node_binary_search(old_root.ref, key.ref);
-            if root_hit.found {
-                let replaced = do {
-                    let entry = old_root.entries[root_hit.index];
-                    let old = entry.replace_value(value);
-                    entry.key.* = key;
-                    old
-                }
-                self.put_node(root_id, old_root);
-                return replaced;
+            let hit = node_binary_search(self.nodes[root_id], key.ref);
+            if hit.found {
+                return self.replace_entry(root_id, hit.index, Entry<K, V>.new(key, value));
             }
-            self.put_node(root_id, old_root);
 
             var new_root = Node<K, V, .A = A, .allocator = alloc>.new_node(false);
             new_root.children.push(root_id)!;
@@ -264,53 +260,33 @@ where
         -- Iterative top-down descent into a guaranteed non-full node.
         var cur_id = self.root.*;
         while true {
-            var node = self.take_node(cur_id);
-            let hit = node_binary_search(node.ref, key.ref);
+            let hit = node_binary_search(self.nodes[cur_id], key.ref);
             if hit.found {
-                let replaced = do {
-                    let entry = node.entries[hit.index];
-                    let old = entry.replace_value(value);
-                    entry.key.* = key;
-                    old
-                }
-                self.put_node(cur_id, node);
-                return replaced;
+                return self.replace_entry(cur_id, hit.index, Entry<K, V>.new(key, value));
             }
-            if node.is_leaf {
-                vec_insert_at(node.entries.ref, hit.index, Entry<K, V>.new(key, value))!;
-                self.put_node(cur_id, node);
-                self.len.* = self.len.* + 1;
+            if self.nodes[cur_id].is_leaf.* {
+                vec_insert_at(self.nodes[cur_id].entries, hit.index, Entry<K, V>.new(key, value))!;
+                self.len.* += 1usize;
                 return null;
             }
             var child_idx = hit.index;
-            let child_id = node.child_at(child_idx);
-            if child_id == NO_NODE {
-                self.put_node(cur_id, node);
-                return error AllocErr.InvalidLayout;
-            }
+            let child_id = self.node_child_at(cur_id, child_idx);
+            return error AllocErr.InvalidLayout while child_id == NO_NODE;
             if self.node_key_len(child_id) == max_keys {
-                self.split_child_raw(node.ref, child_idx)!;
-                let cmp = node.entries.get_ref(child_idx) match {
-                    ep? => K.cmp(ep.key, key.ref),
-                    null => Order.equal,
-                }
-                cmp match {
-                    .equal => {
-                        let replaced = do {
-                            let entry = node.entries[child_idx];
-                            let old = entry.replace_value(value);
-                            entry.key.* = key;
-                            old
-                        }
-                        self.put_node(cur_id, node);
-                        return replaced;
-                    },
-                    .less => child_idx = child_idx + 1,
+                -- Splitting can move the node directory. Detach the parent
+                -- only for that operation and reacquire it by id afterwards.
+                var parent = self.take_node(cur_id);
+                let split = self.split_child_raw(parent.ref, child_idx);
+                self.put_node(cur_id, parent);
+                split!;
+                let promoted = self.nodes[cur_id].entries[child_idx];
+                K.cmp(promoted.key, key.ref) match {
+                    .equal => return self.replace_entry(cur_id, child_idx, Entry<K, V>.new(key, value)),
+                    .less => child_idx += 1usize,
                     .greater => do {},
                 };
             }
-            let next_id = node.child_at(child_idx);
-            self.put_node(cur_id, node);
+            let next_id = self.node_child_at(cur_id, child_idx);
             return error AllocErr.InvalidLayout while next_id == NO_NODE;
             cur_id = next_id;
         }
@@ -616,8 +592,8 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.free_nodes.buffer())
+                and kill(self.nodes.sub_view(0usize, self.nodes.length()))
+                and kill(self.free_nodes.sub_view(0usize, self.free_nodes.length()))
                 and kill(.heap)
                 and system(),
     {

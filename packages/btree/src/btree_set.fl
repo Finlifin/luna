@@ -139,8 +139,8 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.inner.nodes.buffer())
-                and kill(self.inner.free_nodes.buffer())
+                and kill(self.inner.nodes.sub_view(0usize, self.inner.nodes.length()))
+                and kill(self.inner.free_nodes.sub_view(0usize, self.inner.free_nodes.length()))
                 and kill(.heap)
                 and system(),
     {
