@@ -115,6 +115,14 @@ impl MappedBytes {
 
     pub fn is_verified(*self, chunk: usize) -> bool = self.owner().is_verified(chunk);
 
+    -- Only for columns covered by an acquired row-ready bit or the
+    -- eagerly validated provider. Never expose an unchecked public view.
+    fn verified_range(*self, start: usize, length: usize) -> &self ReadView {
+        std.panic.assert(start <= self.length.* and length <= self.length.* - start);
+        let begin = self.start.* + start;
+        self.owner().bytes.view().slice(begin, begin + length).unwrap()
+    }
+
     pub fn checked(*self, start: usize, length: usize) -> &self !PoolErr ReadView {
         return error PoolErr.InvalidMapping while start > self.length.* or length > self.length.* - start;
         let owner = self.owner();

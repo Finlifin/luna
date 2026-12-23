@@ -81,9 +81,10 @@ fn project(
     var data = Vec<u32, .A = P, .allocator = pa>.try_with_capacity(n)!;
     var changed = false;
 
+    var cursor = pool.payload(value);
     for i in 0usize..n {
-        let raw = pool.extra_word(value, i).unwrap();
-        if pool.extra_is_term(value, i) {
+        let (kind, raw) = pool.next_word(cursor.ref).unwrap();
+        if kind == .term {
             let old = TermId.from_raw(raw).unwrap();
             let nested_path = path or substitute.reach_path(pool, value, i);
             let item? = project(pool, old, amount, inner, open, slots, .path = nested_path)! else {

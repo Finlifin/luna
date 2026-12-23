@@ -23,7 +23,7 @@ use slice_table.SliceTable;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
-use std.sync.{AtomicU64, AtomicUsize, Mutex, RwLock, Send, Sync}
+use std.sync.{AtomicU64, Mutex, RwLock, Send, Sync}
 use storage.{Lane, Shard}
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
 
@@ -47,6 +47,20 @@ impl PoolLocal {
     pub pure fn lane_id(self) -> u8 = self.lane;
 }
 
+-- A lane owns one stable allocation. The directory reaches its final length
+-- before any bit is published. The shard guards serialize writers. Readers
+-- only visit immutable cells after observing the corresponding release.
+struct Mount where A :- Allocator, quote alloc: lift *A {
+    image: Vec<ReadonlyLane, .A = A, .allocator = alloc>,
+}
+
+struct PayloadCursor {
+    id: TermId,
+    row: Info,
+    roles: Roles,
+    index: usize = 0usize,
+}
+
 pub struct SemanticPool
 where
     .A: Type = DefaultAllocator,
@@ -56,10 +70,9 @@ where
     session: u64,
     lanes: Vec<Lane<A, allocator>, .A = A, .allocator = allocator>,
     shards: Vec<Shard<A, allocator>, .A = A, .allocator = allocator>,
-    mounted: Vec<ReadonlyLane, .A = A, .allocator = allocator>,
-    mounted_count: AtomicUsize,
-    mount_index: Array<u8, 127usize>,
-    mounts: RwLock<usize>,
+    mounted: Vec<Mount<A, allocator>, .A = A, .allocator = allocator>,
+    low_lanes: AtomicU64,
+    high_lanes: AtomicU64,
     env_lock: RwLock<usize>,
     environments: SliceTable<RuntimeAtom, A, allocator>,
     key_lock: Mutex<usize>,
@@ -102,10 +115,9 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 .expect("pool identity space exhausted"),
             lanes: lanes,
             shards: shards,
-            mounted: Vec<ReadonlyLane, .A = A, .allocator = alloc>.new(),
-            mounted_count: AtomicUsize.new(0usize),
-            mount_index: Array<u8, 127usize>.from_repeat(255u8),
-            mounts: RwLock<usize>.new(0usize),
+            mounted: Vec<Mount<A, alloc>, .A = A, .allocator = alloc>.new(),
+            low_lanes: AtomicU64.new(0u64),
+            high_lanes: AtomicU64.new(0u64),
             env_lock: RwLock<usize>.new(0usize),
             environments: SliceTable<RuntimeAtom, A, alloc>.new(),
             key_lock: Mutex<usize>.new(0usize),
@@ -117,14 +129,22 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     pub fn local_term_count(*self) -> usize = self.lane_len(0u8);
 
+    ^attrs.compilation.inline_always
+    fn mounted_lane(*self, lane: u8) -> &self ?*ReadonlyLane {
+        return null while lane < 128u8 or lane == 255u8;
+        let slot = (lane - 128u8).as(usize);
+        let bits = if slot < 64usize { self.low_lanes.load(.acquire) } else { self.high_lanes.load(.acquire) }
+        let bit = 1u64.wrapping_shl((slot % 64usize).as(u32));
+        return null while builtin.math.bit_and(bits, bit) == 0u64;
+        self.mounted[slot].image.get_ref(0usize)
+    }
+
     pub fn lane_len(*self, lane: u8) -> usize {
         return 0usize while lane == 255u8;
         if lane < 128u8 {
             return self.lanes.get_ref(lane.as(usize)).unwrap().length(lane);
         }
-        let guard = self.mounts.read();
-        let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
-        let image? = self.mounted.get_ref(index) else { return 0usize; }
+        let image? = self.mounted_lane(lane) else { return 0usize; }
         image.term_count()
     }
 
@@ -153,7 +173,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     -- Mounts are rare. Acquire the fixed set of 64 shard guards in
     -- ascending order so no local intern or sibling mount can publish
     -- between canonicalizing a prefix and installing the image. Readers
-    -- continue to see the old directory until the final write guard.
+    -- continue to see the old directory until the release publication.
     fn install_lane(*self, index: usize, lane: u8, incoming: ReadonlyLane) -> ![AllocErr, PoolErr] void {
         if index < self.shards.len() {
             let shard = self.shards.get_ref(index).unwrap();
@@ -163,12 +183,24 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         var image = incoming;
         self.canonicalize_prefix(lane, image.ref)!;
         let slot = (lane - 128u8).as(usize);
-        let guard = self.mounts.write();
-        return error PoolErr.LaneOccupied while self.mount_index[slot].* != 255u8;
-        let idx = self.mounted.len().as(u8);
-        self.mounted.try_push(image)!;
-        self.mount_index[slot].* = idx;
-        self.mounted_count.store(self.mounted.len(), .release);
+        if self.mounted.is_empty() {
+            var cells = Vec<Mount<A, alloc>, .A = A, .allocator = alloc>.try_with_capacity(127usize)!;
+            for _ in 0usize..127usize {
+                cells.try_push(Mount<A, alloc> {
+                    image: Vec<ReadonlyLane, .A = A, .allocator = alloc>.new(),
+                })!;
+            }
+            self.mounted.* = cells;
+        }
+        let cell = self.mounted[slot];
+        return error PoolErr.LaneOccupied while not cell.image.is_empty();
+        cell.image.try_push(image)!;
+        let bit = 1u64.wrapping_shl((slot % 64usize).as(u32));
+        if slot < 64usize {
+            let _ = self.low_lanes.fetch_or(bit, .release);
+        } else {
+            let _ = self.high_lanes.fetch_or(bit, .release);
+        }
     }
 
     -- Images are installed between compilations. Only the small structural
@@ -183,8 +215,8 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             words.clear();
             var roles = Roles { tag: row.tag }
             for j in 0usize..row.len.as(usize) {
-                let kind = roles.step(j, image.raw_extra(row, j));
-                words.try_push(image.read(id, j, kind).unwrap())!;
+                let raw = image.raw_extra(row, j);
+                words.try_push(image.relocate_word(lane, raw, roles.step(j, raw)))!;
             }
             let canonical = self.existing_term(row.tag, row.data, words.as_slice(), lane)!.unwrap_or(id);
             image.structural_remap.try_push(canonical)!;
@@ -223,14 +255,16 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         self.mounted_term(tag, data, words)
     }
 
-    fn lookup_mounted(*self, id: TermId, lane: u8) -> ?Info {
-        let guard = self.mounts.read();
-        let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
-        let image? = self.mounted.get_ref(index) else { return null; }
+    fn validated_lane(*self, id: TermId, lane: u8) -> &self ?*ReadonlyLane {
+        let image? = self.mounted_lane(lane) else { return null; }
         image.ensure_row(id.local_idx().as(usize))! {
             _ => return null,
         }
-        image.lookup(id)
+        image
+    }
+
+    fn lookup_mounted(*self, id: TermId, lane: u8) -> ?Info {
+        self.validated_lane(id, lane)?.lookup(id)
     }
 
     ^attrs.compilation.inline_always
@@ -250,7 +284,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         if lane < 128u8 {
             return self.lanes.get_ref(lane.as(usize)).unwrap().contains(id);
         }
-        self.lookup_mounted(id, lane).is_some()
+        self.validated_lane(id, lane).is_some()
     }
 
     ^attrs.compilation.inline_always
@@ -260,7 +294,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         if lane < 128u8 {
             return self.lanes.get_ref(lane.as(usize)).unwrap().tag_of(id);
         }
-        self.lookup_mounted(id, lane).unwrap().tag
+        self.validated_lane(id, lane).unwrap().ready_tag(id.local_idx().as(usize))
     }
 
     ^attrs.compilation.inline_always
@@ -270,7 +304,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         if lane < 128u8 {
             return self.lanes.get_ref(lane.as(usize)).unwrap().data_of(id);
         }
-        self.lookup_mounted(id, lane).unwrap().data
+        self.validated_lane(id, lane).unwrap().ready_data(id)
     }
 
     ^attrs.compilation.inline_always
@@ -280,7 +314,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         if lane < 128u8 {
             return self.lanes.get_ref(lane.as(usize)).unwrap().content_hash(id);
         }
-        self.lookup_mounted(id, lane).unwrap().hash
+        self.validated_lane(id, lane).unwrap().ready_hash(id.local_idx().as(usize))
     }
 
     ^attrs.compilation.inline_always
@@ -290,7 +324,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         if lane < 128u8 {
             return self.lanes.get_ref(lane.as(usize)).unwrap().extra_slice(id);
         }
-        self.lookup_mounted(id, lane).unwrap().range()
+        self.validated_lane(id, lane).unwrap().ready_range(id.local_idx().as(usize))
     }
 
     ^attrs.compilation.inline_always
@@ -300,9 +334,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         if lane < 128u8 {
             return self.lanes.get_ref(lane.as(usize)).unwrap().word(r, index);
         }
-        let guard = self.mounts.read();
-        let slot = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
-        self.mounted.get_ref(slot).unwrap().read(id, index, kind)
+        self.mounted_lane(lane)?.read(id, r, index, kind)
     }
 
     fn word_role(*self, id: TermId, r: Info, index: usize) -> Word {
@@ -316,13 +348,38 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 );
         }
         if r.tag == RawTermTag.effect_qualified {
-            var fields = Roles { tag: r.tag }
-            for i in 0usize..=index {
-                let kind = fields.step(i, self.read_word(id, r, i, .scalar).unwrap());
-                return kind while i == index;
+            return .term while index == 0usize;
+            return .scalar while index == 1usize;
+            var op = 2usize;
+            while op < index {
+                return .scalar while index == op + 1usize;
+                let count = self.read_word(id, r, op + 1usize, .scalar).unwrap();
+                op += 2usize + count.as(usize);
             }
+            return if index == op { .decl } else { .term };
         }
-        role(r.tag, index, self.read_word(id, r, 1usize, .scalar).unwrap_or(0u32))
+        let count = if r.tag matches .function or .type_core {
+            self.read_word(id, r, 1usize, .scalar).unwrap_or(0u32)
+        } else { 0u32 }
+        role(r.tag, index, count)
+    }
+
+    fn payload(*self, id: TermId) -> PayloadCursor {
+        let row = self.lookup(id).unwrap();
+        PayloadCursor { id: id, row: row, roles: Roles { tag: row.tag } }
+    }
+
+    fn next_word(*self, cursor: *PayloadCursor) -> ?Tuple<Word, u32> {
+        let i = cursor.index.*;
+        let id = cursor.id.*;
+        let raw = self.read_word(id, cursor.row.*, i, .scalar)?;
+        let kind = cursor.roles.step(i, raw);
+        cursor.index.* += 1usize;
+        if id.lane() < 128u8 or kind == .scalar {
+            return (kind, raw);
+        }
+        let image = self.mounted_lane(id.lane())?;
+        (kind, image.relocate_word(id.lane(), raw, kind))
     }
 
     pub fn extra_is_term(*self, id: TermId, index: usize) -> bool {
@@ -350,9 +407,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     pub fn try_mapped_term(*self, lane: u8, disk: u32) -> !PoolErr TermId {
         return error PoolErr.InvalidLane while lane < 128u8 or lane == 255u8;
-        let guard = self.mounts.read();
-        let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
-        let image? = self.mounted.get_ref(index) else { return error PoolErr.InvalidLane; }
+        let image? = self.mounted_lane(lane) else { return error PoolErr.InvalidLane; }
         return error PoolErr.InvalidReference while not image.valid_ref(disk, image.term_count());
         if disk >= 64u32 and disk < 0x8000_0000u32 {
             image.ensure_row(disk.as(usize))!;
@@ -362,34 +417,26 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     pub fn mapped_decl(*self, lane: u8, disk: u32) -> ?DeclId {
         return null while lane < 128u8 or lane == 255u8;
-        let guard = self.mounts.read();
-        let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
-        let image? = self.mounted.get_ref(index) else { return null; }
+        let image? = self.mounted_lane(lane) else { return null; }
         let raw? = image.decl(disk) else { return null; }
         DeclId.new(raw)
     }
 
     pub fn mapped_symbol(*self, lane: u8, disk: u32) -> ?SymId {
         return null while lane < 128u8 or lane == 255u8;
-        let guard = self.mounts.read();
-        let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
-        let image? = self.mounted.get_ref(index) else { return null; }
+        let image? = self.mounted_lane(lane) else { return null; }
         image.symbol(disk)
     }
 
     pub fn disk_symbol(*self, lane: u8, live: SymId) -> ?u32 {
         return null while lane < 128u8 or lane == 255u8;
-        let guard = self.mounts.read();
-        let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
-        let image? = self.mounted.get_ref(index) else { return null; }
+        let image? = self.mounted_lane(lane) else { return null; }
         image.disk_symbol(live.raw_u32())
     }
 
     pub fn disk_decl(*self, lane: u8, live: DeclId) -> ?u32 {
         return null while lane < 128u8 or lane == 255u8;
-        let guard = self.mounts.read();
-        let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
-        let image? = self.mounted.get_ref(index) else { return null; }
+        let image? = self.mounted_lane(lane) else { return null; }
         image.disk_decl(live.raw_u32())
     }
 
@@ -399,16 +446,16 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     }
 
     fn mounted_term(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr ?TermId {
-        return null while self.mounted_count.load(.acquire) == 0usize;
-        let guard = self.mounts.read();
-        return null while self.mounted.is_empty();
-        for i in 0usize..127usize {
-            let index = self.mount_index[i].*;
-            continue while index == 255u8;
-            let lane = i.as(u8) + 128u8;
-            let image = self.mounted.get_ref(index.as(usize)).unwrap();
-            if (image.find(lane, tag, data, words)!) is id? do {
-                return id;
+        for half in 0usize..2usize {
+            var mask = if half == 0usize { self.low_lanes.load(.acquire) } else { self.high_lanes.load(.acquire) }
+            while mask != 0u64 {
+                let i = half * 64usize + mask.trailing_zeros().as(usize);
+                mask = builtin.math.bit_and(mask, mask - 1u64);
+                let lane = i.as(u8) + 128u8;
+                let image = self.mounted[i].image.get_ref(0usize).unwrap();
+                if (image.find(lane, tag, data, words)!) is id? do {
+                    return id;
+                }
             }
         }
         null

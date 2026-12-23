@@ -5,7 +5,7 @@
     Raw lane providers retain eager validation of all rows and slots.
 -}
 use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term, valid_shape}
-use luna_base.{DeclId, DiskHandle, SymId}
+use luna_base.{DeclId, DiskHandle, ExtraSlice, SymId}
 use mapped_bytes.MappedBytes;
 use mmap_kit.Mapping;
 use probe.term_capacity;
@@ -347,28 +347,58 @@ impl ReadonlyLane {
         }
     }
 
+    -- Only called after ensure_row or during installation of a validated prefix.
+    fn ready_word(*self, start: usize) -> u32 {
+        self.bytes.verified_range(start, 4usize).read_u32_le(0usize).unwrap()
+    }
+
+    fn ready_tag(*self, i: usize) -> RawTermTag {
+        RawTermTag.try_from(self.bytes.verified_range(i, 1usize).get(0usize).unwrap()).unwrap()
+    }
+
+    fn ready_hash(*self, i: usize) -> u64 {
+        self.bytes.verified_range(self.hashes.* + i * 8usize, 8usize).read_u64_le(0usize).unwrap()
+    }
+
+    fn ready_range(*self, i: usize) -> ExtraSlice {
+        let n = self.ready_word(self.len.* + i * 4usize);
+        return ExtraSlice.EMPTY while n == 0u32;
+        ExtraSlice { start: self.ready_word(self.data.* + i * 4usize), len: n }
+    }
+
+    fn relocate_data(*self, lane: u8, tag: RawTermTag, raw: u32) -> u32 {
+        return self.remap(lane, raw) while data_is_term(tag);
+        return self.decl(raw).unwrap() while data_is_decl(tag);
+        return self.symbol(raw).unwrap().raw_u32() while data_is_symbol(tag);
+        raw
+    }
+
+    fn ready_data(*self, id: TermId) -> u32 {
+        let i = id.local_idx().as(usize);
+        self.relocate_data(id.lane(), self.ready_tag(i), self.ready_word(self.data.* + i * 4usize))
+    }
+
     fn lookup(*self, id: TermId) -> ?Info {
         let i = id.local_idx().as(usize);
         return null while i < 64usize or i >= self.count.*;
-        var row = self.decode_row(i).unwrap();
-        if data_is_term(row.tag) {
-            row.data = self.remap(id.lane(), row.data);
+        let tag = self.ready_tag(i);
+        Info {
+            tag: tag,
+            data: self.relocate_data(id.lane(), tag, self.ready_word(self.data.* + i * 4usize)),
+            len: self.ready_word(self.len.* + i * 4usize),
+            hash: self.ready_hash(i),
         }
-        if data_is_decl(row.tag) {
-            row.data = self.decl(row.data).unwrap();
-        }
-        if data_is_symbol(row.tag) {
-            row.data = self.symbol(row.data).unwrap().raw_u32();
-        }
-        row
     }
 
-    fn read(*self, id: TermId, i: usize, kind: Word) -> ?u32 {
-        let r? = self.lookup(id) else { return null; }
-        return null while i >= r.len.as(usize);
-        let w = self.raw_extra(r, i);
+    fn read(*self, id: TermId, row: Info, i: usize, kind: Word) -> ?u32 {
+        return null while i >= row.len.as(usize);
+        let raw = self.ready_word(self.extra.* + 4usize * (row.data.as(usize) + i));
+        self.relocate_word(id.lane(), raw, kind)
+    }
+
+    fn relocate_word(*self, lane: u8, w: u32, kind: Word) -> u32 {
         kind match {
-            .term => self.remap(id.lane(), w),
+            .term => self.remap(lane, w),
             .decl => self.decl(w).unwrap(),
             .symbol => self.symbol(w).unwrap().raw_u32(),
             .scalar => w,
@@ -385,7 +415,7 @@ impl ReadonlyLane {
         for j in 0usize..words.len() {
             let w = words[j].*;
             let kind = fields.step(j, w);
-            return null while self.read(id, j, kind) != w;
+            return null while self.read(id, r, j, kind) != w;
         }
         TermId.from_raw(self.remap(lane, i))
     }

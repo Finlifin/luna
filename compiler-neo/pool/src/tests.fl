@@ -413,6 +413,21 @@ test checked_rows_and_decoding {
     std.panic.assert_eq(p.tag_of(computation), RawTermTag.effect_qualified);
     std.panic.assert(p.extra_is_decl(computation, 2usize));
     std.panic.assert(p.extra_is_term(computation, 4usize));
+    let args = [
+        err.raw_u32(), 2u32, 5u32, 2u32, TermId.ty_u8.raw_u32(), TermId.ty_u16.raw_u32(),
+        7u32, 3u32, TermId.ty_u16.raw_u32(), TermId.ty_u8.raw_u32(), TermId.ty_u8.raw_u32(),
+    ];
+    let many = p.intern_checked(RawTermTag.effect_qualified, 0u32, args.as_slice()).unwrap();
+    var cursor = p.payload(many);
+    let count = p.extra_slice(many).len_usize();
+    std.panic.assert_eq(count, 11usize);
+    for i in 0usize..count {
+        let (kind, raw) = p.next_word(cursor.ref).unwrap();
+        std.panic.assert_eq(raw, p.extra_word(many, i).unwrap());
+        std.panic.assert_eq(kind == .term, p.extra_is_term(many, i));
+        std.panic.assert_eq(kind == .decl, p.extra_is_decl(many, i));
+    }
+    std.panic.assert(p.next_word(cursor.ref).is_none());
     let truncated = [0u32, 1u32, 0u32, 3u32];
     std
         .panic

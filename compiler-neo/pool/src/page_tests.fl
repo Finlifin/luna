@@ -186,8 +186,16 @@ test mounting_sibling_lanes_and_interning_choose_one_identity {
             group.push(MountJob { target: target, lane: 128u8 + i });
             group.push(MountJob { target: target, lane: i });
         }
+        group.push(MountJob { target: target, lane: 191u8 });
+        group.push(MountJob { target: target, lane: 192u8 });
+        group.push(MountJob { target: target, lane: 254u8 });
         let stats = threads.run(group).unwrap();
-        std.panic.assert_eq(stats.completed(), 32usize);
+        std.panic.assert_eq(stats.completed(), 35usize);
+        std.panic.assert_eq(pool.lane_len(191u8), 66usize);
+        std.panic.assert_eq(pool.lane_len(192u8), 66usize);
+        std.panic.assert_eq(pool.lane_len(254u8), 66usize);
+        std.panic.assert_eq(pool.lane_len(253u8), 0usize);
+        std.panic.assert_eq(pool.lane_len(255u8), 0usize);
         let value = pool.mapped_term(128u8, 64u32).unwrap();
         let record = pool.mapped_term(128u8, 65u32).unwrap();
         for lane in 129u8..144u8 {
