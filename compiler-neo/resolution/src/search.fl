@@ -27,6 +27,14 @@ struct Query {
 
 derive Clone, Copy for Query;
 
+-- Read the witness destination only after candidate transactions have
+-- rolled back. Keep it separate from the mutable proof context.
+struct Selection {
+    query: Query,
+    body: ?*BodyIrBuilder,
+    sources: ?Slice<RuntimeDelivery>,
+}
+
 struct Search
 where
     OA :- Allocator,
@@ -390,15 +398,16 @@ where
         Choice { outcome: .selected(record), inputs: Vec<TypeRef>.new() }
     }
 
-    fn select(
-        *self,
-        query: Query,
-        body: ?*BodyIrBuilder,
-        sources: ?Slice<RuntimeDelivery>,
-    ) -> SelectOutcome {
-        var choice = self.choose(query, 0u32);
-        let sink? = body else { return choice.outcome; }
+    fn select_with_product(*self, request: *Selection) -> SelectOutcome
+    where requires separated(request, self.ptc.*.state_view())
+    {
+        var choice = self.choose(request.query.*, 0u32);
+        if choice.outcome matches .no_matching_impl {
+            choice = self.structural_product_copy(request.query.*, 0u32);
+        }
         return choice.outcome while not (choice.outcome matches .selected(_));
+        let sink? = request.body.* else { return choice.outcome; }
+        let query = request.query.*;
 
         -- Canonicalize the complete interface instance in declaration
         -- order. Shared origins across arguments require one delivery.
@@ -415,6 +424,6 @@ where
                     domains.as_slice(),
                 );
         let n = pool.env_len(env);
-        choice.install(sink, sources, n)
+        choice.install(sink, request.sources.*, n)
     }
 }

@@ -19,7 +19,7 @@ use luna_pool.{FreezeErr, InferTermId}
 use luna_pool.{InferenceArena, TermId, TypeRef}
 use overlay.{ImplOverlay, WaitKey}
 use ptc.{PtcSolver, PtcUnknownReason}
-use search.{Query, Search}
+use search.{Query, Search, Selection}
 use std.mem.AllocErr;
 use std.mem.Allocator;
 use std.prelude.*;
@@ -148,7 +148,8 @@ where
         pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
 
     let query = Query { subject: subject, trait_decl: trait_decl, args: trait_args, phase: phase }
-    search.select_with_product(query, builder, delivery)
+    let request = Selection { query: query, body: builder, sources: delivery }
+    search.select_with_product(request.ref)
 }
 
 pub fn select_trait_impl_with_normalizer(
@@ -186,7 +187,8 @@ where
         .N = N> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, normalizer: normalizer }
 
     let query = Query { subject: subject, trait_decl: trait_decl, args: trait_args, phase: phase }
-    search.select_with_product(query, builder, delivery)
+    let request = Selection { query: query, body: builder, sources: delivery }
+    search.select_with_product(request.ref)
 }
 
 pub fn select_infer_impl(
@@ -226,7 +228,8 @@ where
         _ => return .no_matching_impl,
     }
     let query = Query { subject: ty, trait_decl: trait_decl, args: trait_args, phase: phase }
-    search.select_with_product(query, builder, delivery)
+    let request = Selection { query: query, body: builder, sources: delivery }
+    search.select_with_product(request.ref)
 }
 
 -- The member name and its visibility belong to the caller. Match a

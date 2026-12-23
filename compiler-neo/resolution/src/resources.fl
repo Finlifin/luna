@@ -139,8 +139,10 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    fn evidence(*self, subject: TypeRef, key: ResourceKind, .caller: ?*bool = null) -> !ResourceErr bool =
-        self.evidence_at(subject, key, 0u32, .caller = caller);
+    fn evidence(*self, subject: TypeRef, key: ResourceKind) -> !ResourceErr bool {
+        let (present, _) = self.evidence_at(subject, key, 0u32)!;
+        present
+    }
 
     fn assume_split_gate(*self, guard: ImplRequirement) -> bool {
         let ptc = self.search.ptc.*;
@@ -185,15 +187,15 @@ where
         guard: ImplRequirement,
         reason: ResourceErr,
     ) -> !ResourceErr bool {
-        let ptc = self.search.ptc.*;
-        let mark = ptc.checkpoint();
+        let mark = self.search.ptc.*.checkpoint();
         if not self.assume_split_gate(guard) {
-            ptc.rollback(mark);
+            self.search.ptc.*.rollback(mark);
             return error reason;
         }
         let result = self.evidence_at(subject, key, depth);
-        ptc.rollback(mark);
-        result
+        self.search.ptc.*.rollback(mark);
+        let (present, _) = result!;
+        present
     }
 
     fn evidence_at(
@@ -201,17 +203,16 @@ where
         subject: TypeRef,
         key: ResourceKind,
         depth: u32,
-        .caller: ?*bool = null,
-    ) -> !ResourceErr bool {
+    ) -> !ResourceErr Tuple<bool, bool> {
         let id? = self.search.world.*.lookup(.resource(key)) else {
             -- In standalone mode the builtin package is absent. Supply only
             -- its primitive descriptor contracts. No aggregate derives Copy
             -- from its fields or Once, and a registered trait always wins.
-            return false while not self.search.world.*.standalone.* or not (key matches .copy or .clone);
+            return (false, false) while not self.search.world.*.standalone.* or not (key matches .copy or .clone);
 
             let pool = self.search.unit.*.pool;
             let t = subject.core;
-            return copyable_scalar(pool, t)
+            let present = copyable_scalar(pool, t)
                 or pool.tag_of(t) == RawTermTag.pointer
                 or t == TermId.ty_bool
                 or t == TermId.ty_char
@@ -222,6 +223,7 @@ where
                 or t == TermId.ty_usize
                 or t == TermId.ty_f32
                 or t == TermId.ty_f64;
+            return (present, false);
         }
 
         let empty = Vec<TypeRef>.new();
@@ -238,23 +240,20 @@ where
         let result = self.search.choose(query, 0u32);
         self.search.bitwise_clone_ok.* = saved_bitwise_clone;
         result.outcome match {
-            .selected(w) => {
-                if caller is slot? do {
-                    slot.* = w.kind matches .caller_assumption(_);
-                }
-                true
-            },
+            .selected(w) => (true, w.kind matches .caller_assumption(_)),
             -- Classification asks whether a value can be duplicated at
             -- runtime. A comptime-only witness grants no such permission.
             -- Actual invocations still report the missing winning phase.
-            .missing_phase { ... } if key matches .clone or .copy => false,
+            .missing_phase { ... } if key matches .clone or .copy => (false, false),
             -- Copy is selected by the ordinary search. A bitwise clone
             -- requires no method for classification, but this evidence
             -- cannot dispatch a Clone method.
-            .no_matching_impl =>
+            .no_matching_impl => (
                 not self.search.world.*.standalone.*
                     and (key matches .clone)
                     and copyable_scalar(self.search.unit.*.pool, subject.core),
+                false,
+            ),
             .budget_exceeded => error ResourceErr.BudgetExceeded,
             -- A capability guarded by an open unary type predicate or type
             -- equality holds universally iff it holds under both polarities.
@@ -267,7 +266,7 @@ where
                 return error ResourceErr.BudgetExceeded while depth >= 32u32;
                 let yes = self.evidence_under_guard(subject, key, depth + 1u32, gate, reason)!;
                 let no = self.evidence_under_guard(subject, key, depth + 1u32, opposite, reason)!;
-                yes and no
+                (yes and no, false)
             },
             _ => error ResourceErr.Unresolved(subject, key, result.outcome),
         }
@@ -442,7 +441,6 @@ where
         -- A reachability annotation constrains the origins of a value,
         -- not its ownership protocol. Project the underlying type only
         -- for evidence lookup. Keep predicate refinements intact.
-        let pool = self.search.unit.*.pool;
         var subject = annotated;
 
         -- The same projection can occur as a field and as a requirement
@@ -450,12 +448,12 @@ where
         -- field layout or its ownership evidence. Rigid slots keep their
         -- own identity and must still prove each capability explicitly.
         while
-            has_reach_bound(pool, subject.core)
-                or (pool.tag_of(subject.core) matches .associated_type or .associated_type_call)
+            has_reach_bound(self.search.unit.*.pool, subject.core)
+                or (self.search.unit.*.pool.tag_of(subject.core) matches .associated_type or .associated_type_call)
         {
             return error ResourceErr.BudgetExceeded while self.search.fuel.* == 0u32;
             self.search.fuel.* -= 1u32;
-            if has_reach_bound(pool, subject.core) {
+            if has_reach_bound(self.search.unit.*.pool, subject.core) {
                 subject = self.child(subject, 0usize)!;
                 continue;
             }
@@ -512,10 +510,8 @@ where
         -- Once entails the transfer capability Linear. A caller that
         -- also supplies Once can discharge that obligation by cleanup.
         -- A blanket Once impl cannot relax an explicit linear resource.
-        var linear_bound = false;
-        var once_bound = false;
-        let transfer = self.evidence(subject, .linear, .caller = linear_bound.ref)!;
-        let once = self.evidence(subject, .once, .caller = once_bound.ref)!;
+        let (transfer, linear_bound) = self.evidence_at(subject, .linear, 0u32)!;
+        let (once, once_bound) = self.evidence_at(subject, .once, 0u32)!;
         self.declared_linear.* = transfer and not (linear_bound and once_bound);
 
         let linear = self.declared_linear.* or fields.must_consume;

@@ -30,6 +30,7 @@ pub struct MemoryEffects {
 }
 
 struct Analysis {
+    bounds: outcome_cases.Bounds = outcome_cases.Bounds {},
     drop_calls: ?*drop_effects.DropCalls = null,
     guard_facts: Vec<outcome_cases.Predicate> = Vec<outcome_cases.Predicate>.new(),
 
@@ -961,10 +962,11 @@ impl Analysis {
             returned(self, graph, id, id)!;
         } else if (op == RawOp.block or op == RawOp.call_prep) and not graph.edges.is_empty() {
             if v is .control_flow(.block { statements, ... }) do {
-                let ops = body.ops_slice();
-                let datas = body.data_slice();
+                let block_body = self.body.*;
+                let ops = block_body.ops_slice();
+                let datas = block_body.data_slice();
                 for i in 0usize..statements.len_usize() {
-                    let statement = extra_expr(body, statements, i)!;
+                    let statement = extra_expr(block_body, statements, i)!;
                     let st_idx = statement.index();
                     if ops[st_idx].* == RawOp.let_op {
                         let local =
@@ -972,7 +974,7 @@ impl Analysis {
                                 .new(datas[st_idx].*'bitvec[0..32].as(u32))
                                 .ok_or(VerifyErr.CfgMalformed)!;
                         return error VerifyErr.CfgMalformed while local.index()
-                            >= body.locals_slice().len();
+                            >= block_body.locals_slice().len();
                         graph.invalidate(Place { root: .stack, ordinal: local.raw_u32() }, id);
                         graph.reset(.local(local));
                     }
@@ -2053,25 +2055,23 @@ fn run_region(
     work: *Worklist,
     .projected_drops: Slice<Fact> = Slice<Fact>.empty(),
 ) -> !VerifyErr void {
-    let body = ctx.body.*;
-    let fc = ctx.fc.*;
-    let count = body.expr_count();
-    var bounds = outcome_cases.Bounds {}
+    let count = ctx.body.*.expr_count();
+    ctx.bounds.* = outcome_cases.Bounds {};
 
     if region.closure.is_none() {
-        bounds
-            .ref
-            .prepare(body, cfg, ctx.output.resources.obligations.as_slice(), .pool = fc.pool, .fc = fc)!;
+        ctx.bounds.prepare(
+            ctx.body.*, cfg, ctx.output.resources.obligations.as_slice(), .pool = ctx.fc.*.pool, .fc = ctx.fc.*,
+        )!;
     }
 
     let entry = region.entry.index();
     let budget = 64usize * count + 1024usize;
     var visits = 0usize;
     var start = initial(ctx, region)!;
-    start.entry_preserved = bounds.active;
+    start.entry_preserved = ctx.bounds.active.*;
     table.incoming.set(entry, start);
 
-    let has_bounds = bounds.active;
+    let has_bounds = ctx.bounds.active.*;
     let has_sites = not sites.is_empty();
     if not has_bounds {
         ctx.guard_facts.clear();
@@ -2086,8 +2086,8 @@ fn run_region(
             return error VerifyErr.MemoryBudgetExceeded(id) while visits > budget;
 
             if has_bounds {
-                bounds.ref.install(body, cfg, id, ctx.output.resources.obligations, ctx.guard_facts)!;
-                state.entry_preserved = state.entry_preserved and preserves_entry(body, id);
+                ctx.bounds.install(ctx.body.*, cfg, id, ctx.output.resources.obligations, ctx.guard_facts)!;
+                state.entry_preserved = state.entry_preserved and preserves_entry(ctx.body.*, id);
             }
             ctx.step(state.ref, id, cfg)!;
 
@@ -2118,8 +2118,8 @@ fn run_region(
                     }
 
                     implicit_drop(
-                        fc,
-                        body,
+                        ctx.fc.*,
+                        ctx.body.*,
                         ctx.oracle.*,
                         ctx.output.resources,
                         state.ref,
@@ -2146,7 +2146,7 @@ fn run_region(
         table.dispatch(work, cfg.outgoing(ExprId.new(cur.as(u32)).unwrap()), state);
     }
     if has_bounds {
-        bounds.ref.restore(ctx.output.resources.obligations);
+        ctx.bounds.restore(ctx.output.resources.obligations);
     }
 }
 

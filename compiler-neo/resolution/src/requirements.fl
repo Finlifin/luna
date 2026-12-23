@@ -583,33 +583,6 @@ where
         search.Choice { outcome: .selected(record), inputs: Vec<TypeRef>.new() }
     }
 
-    fn select_with_product(
-        *self,
-        query: Query,
-        body: ?*luna_body_ir.BodyIrBuilder,
-        sources: ?Slice<luna_body_ir.RuntimeDelivery>,
-    ) -> solver.SelectOutcome {
-        let outcome = self.select(query, body, sources);
-        return outcome while not (outcome matches .no_matching_impl);
-        var choice = self.structural_product_copy(query, 0u32);
-        return choice.outcome while not (choice.outcome matches .selected(_));
-        let sink? = body else { return choice.outcome; }
-        let pool = self.unit.*.pool;
-        let ordinary = Vec<?TypeRef>.new();
-        let domains = Vec<TypeRef>.new();
-        let (_, env) =
-            pool
-                .canonicalize_open_key(
-                    query.trait_decl,
-                    query.args,
-                    ordinary.as_slice(),
-                    query.subject,
-                    domains.as_slice(),
-                );
-        let n = pool.env_len(env);
-        choice.ref.install(sink, sources, n)
-    }
-
     fn normalize_associated_call(*self, initial: TypeRef, depth: u32) -> solver.AssocOutcome {
         var current = initial;
         var seen = Vec<TypeRef>.new();

@@ -68,21 +68,22 @@ impl Member {
         let checks = if step == .seal and defer_checks { self.deferred } else { null }
         let result = solve(fc, body, proof, oracle, self.cyclic.*, .checks = checks, .ptc = ptc)!;
         if step == .seal {
-            self.output.* = publish(fc, body, proof, result.ref, .oracle = oracle)!;
+            let final_proof? = self.proof else { return error VerifyErr.CfgMalformed; }
+            self.output.* = publish(fc, self.body.*, final_proof, result.ref, .oracle = oracle)!;
             return;
         }
         let c = result.certification;
         let behavior = Behavior { purity: c.purity_tag(), flags: c.flags, stack: c.bounded_stack_bytes }
         let memory = result.memory;
         let resources = memory.resources;
-        let (has_eff, has_addr) = body_has_effect_or_ptr_capture(body);
+        let (has_eff, has_addr) = body_has_effect_or_ptr_capture(self.body.*);
         let eff =
             has_eff
                 or c.flags.has_non_direct_effect
-                or body.flags.*.has_capturing_effect
-                or body.flags.*.has_async_effect;
+                or self.body.*.flags.*.has_capturing_effect
+                or self.body.*.flags.*.has_async_effect;
         let unknown_esc = c.flags.has_dynamic_call or c.flags.conservative_fallback or eff or has_addr;
-        let cap_words = params(body, resources.facts.as_slice(), unknown_esc, .fc = fc, .oracle = oracle);
+        let cap_words = params(self.body.*, resources.facts.as_slice(), unknown_esc, .fc = fc, .oracle = oracle);
         self.draft.* = Draft {
             behavior: behavior,
             facts: resources.facts,
