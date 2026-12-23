@@ -168,7 +168,8 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
         Self { unit: unit, generation: epoch(fresh), slot: slot, claim_word: fresh }
     }
 
-    pub fn begin(unit: AnalUnit, tid: u8) -> !QueryErr Self {
+    -- The guard retains the boxed slot, which is owned by the unit table.
+    pub fn begin(unit: AnalUnit, tid: u8) -> &fcu.units !QueryErr Self {
         return error QueryErr.InvalidUnit while unit.kind >= 24u16 or tid >= 128u8;
         let slot = fcu.units.at(unit);
         let fresh? = slot.claim(slot.load(), tid) else { return error QueryErr.Busy; }

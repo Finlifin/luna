@@ -445,7 +445,15 @@ struct Rendezvous {
 unsafe impl Send for Rendezvous {}
 
 impl Task for Rendezvous {
-    fn run(self, worker: usize) -> Control {
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes
+            modify(self.target, self.gate)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.target.scheduler, .heap, .external)
+                and system(),
+    {
         let fc = self.target;
         let tid = worker.as(u8);
         let first = AnalUnit.of(.decl_sig, 1u32);
