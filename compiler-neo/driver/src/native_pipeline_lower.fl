@@ -105,6 +105,8 @@ struct LoweredFlowUnit {
 }
 
 struct LoweredSession {
+    -- Allocate every output cell before lending the session to emit jobs.
+    emissions: Vec<?native_pipeline_codegen.Emission> = Vec<?native_pipeline_codegen.Emission>.new(),
     units: Vec<IirUnit>,
     lowered: Vec<LoweredFlowUnit>,
     synth_helpers: Vec<SyntheticFlowUnit>,

@@ -64,6 +64,8 @@ use native_rt.{
 }
 use requests.{BackendKind, DriverErr, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use std.sync.Send;
 
 pure fn microarch_for(cpu: TargetCpuProfile) -> MicroArchProfile {
     cpu match {
@@ -401,15 +403,14 @@ fn build_compiled_user_meta(
     }
 }
 
-fn compile_x86_user_unit(
-    fc: *Fcu,
+fn emit_user(
+    fc: ?*Fcu,
     u: *IirUnit,
     item: *LoweredFlowUnit,
     backend: BackendKind,
     opts: SessionOptions,
     x86_feats: luna_target_x86_64.IsaFeatureMask,
-    feat_superset: u64,
-) -> !DriverErr Tuple<CguProduct, CompiledUserMeta> {
+) -> !DriverErr Emission {
     let decl = u.key.decl.*;
     if backend == .tpde {
         let tcfg = TpdeConfig {
@@ -424,28 +425,14 @@ fn compile_x86_user_unit(
         let out = compile_flow_tpde(item.flow, tcfg)! {
             e => {
                 let dmsg = std.fmt.format("x86-64 TPDE emission failed: {}", e'tag_name);
-                return error codegen.failure(fc, decl, "TPDE code generation", dmsg.as_str());
+                return error fail_mach_stage(fc, decl, "TPDE code generation", dmsg.as_str());
             },
         }
-        var prod = out.product;
-        finalize_user_product_pre_seal(
-            fc,
-            prod.ref,
-            item.plan.section.*,
-            item.plan.align_section.*,
-            item.plan.is_naked.*,
-            item.import_syms.as_slice(),
-            feat_superset,
-        )!;
-        let meta =
-            build_compiled_user_meta(
-                item,
-                decl,
-                out.frame_bytes,
-                out.code_bytes.as(u32),
-                prod.header.wire.cgu_digest,
-            );
-        return (prod, meta);
+        return Emission {
+            product: out.product,
+            frame_bytes: out.frame_bytes,
+            code_bytes: out.code_bytes.as(u32),
+        }
     }
 
     let mfunc = compile_flow_to_allocated_mach(u, item.flow, item.plan, opts, .fc = fc)!;
@@ -465,28 +452,72 @@ fn compile_x86_user_unit(
     let out = emit_mach_func_x86(mfunc.ref, ecfg)! {
         e => {
             let dmsg = std.fmt.format("x86-64 MachIR emission failed: {}", e'tag_name);
-            return error codegen.failure(fc, decl, "max-opt code generation", dmsg.as_str());
+            return error fail_mach_stage(fc, decl, "max-opt code generation", dmsg.as_str());
         },
     }
-    var prod = out.product;
-    finalize_user_product_pre_seal(
-        fc,
-        prod.ref,
-        item.plan.section.*,
-        item.plan.align_section.*,
-        item.plan.is_naked.*,
-        item.import_syms.as_slice(),
-        feat_superset,
-    )!;
-    let meta =
-        build_compiled_user_meta(
-            item,
-            decl,
-            out.layout.total_frame_bytes,
-            out.code_bytes.as(u32),
-            prod.header.wire.cgu_digest,
-        );
-    (prod, meta)
+    Emission {
+        product: out.product,
+        frame_bytes: out.layout.total_frame_bytes,
+        code_bytes: out.code_bytes.as(u32),
+    }
+}
+
+struct Emission {
+    product: CguProduct,
+    frame_bytes: u32,
+    code_bytes: u32,
+}
+
+struct EmitJob {
+    unit: *IirUnit,
+    item: *LoweredFlowUnit,
+    opts: SessionOptions,
+    backend: BackendKind,
+    output: *?Emission,
+}
+
+-- Each job owns one initialized slot. The input arrays remain frozen
+-- until run_lpt joins. No worker interns names or reports diagnostics.
+unsafe impl Send for EmitJob {}
+
+impl Task for EmitJob {
+    fn run(self, worker: usize) -> Control {
+        let features = x86_features_for(self.opts.target_cpu);
+        let result = emit_user(null, self.unit, self.item, self.backend, self.opts, features)! {
+            _ => return Control.proceed,
+        }
+        self.output.* = result;
+        Control.proceed
+    }
+}
+
+fn emit_batch(
+    session: *LoweredSession,
+    backend: BackendKind,
+    opts: SessionOptions,
+) -> !DriverErr void {
+    let count = session.lowered.len();
+    let workers = requests.effective_workers(opts.jobs)!.min(count);
+    return while workers < 2usize;
+    var pool = ThreadPool<EmitJob>.new(workers)! {
+        _ => return,
+    }
+    var tasks = TaskGroup<EmitJob>.new();
+    var weights = Vec<u32>.with_capacity(count);
+    for i in 0usize..count {
+        let item = session.lowered[i];
+        weights.push(item.flow.node_count().max(1usize).as(u32));
+        tasks.push(EmitJob {
+            unit: session.units[item.unit_idx.*],
+            item: item,
+            opts: opts,
+            backend: backend,
+            output: session.emissions[i],
+        });
+    }
+    let _ = pool.run_lpt(tasks, weights.as_slice())! {
+        _ => return error DriverErr.CompilationFailed,
+    }
 }
 
 fn compile_x86_synth_unit(
@@ -640,12 +671,34 @@ where
     let x86_feats = x86_features_for(opts.target_cpu);
     let feat_superset = x86_feats.to_u64();
 
-    -- 1. Emit user function atomic CGUs & run pre-seal finalization + contract verification.
+    -- Join before mutating the interner. Merge in unit order, including
+    -- the first diagnostic if a worker could not produce an emission.
+    session.emissions.* = Vec<?Emission>.with_capacity(session.lowered.len());
+    for _ in 0usize..session.lowered.len() {
+        session.emissions.push(null);
+    }
+    emit_batch(session, backend, opts)!;
     for i in 0usize..session.lowered.len() {
         let item = session.lowered[i];
         let u = session.units[item.unit_idx.*];
-        let (prod, meta) = compile_x86_user_unit(fc, u, item, backend, opts, x86_feats, feat_superset)!;
-        user_metas.push(meta);
+        let raw = if session.emissions[i].take() is emitted? do {
+            emitted
+        } else {
+            emit_user(fc, u, item, backend, opts, x86_feats)!
+        }
+        var prod = raw.product;
+        finalize_user_product_pre_seal(
+            fc,
+            prod.ref,
+            item.plan.section.*,
+            item.plan.align_section.*,
+            item.plan.is_naked.*,
+            item.import_syms.as_slice(),
+            feat_superset,
+        )!;
+        user_metas.push(build_compiled_user_meta(
+            item, u.key.decl.*, raw.frame_bytes, raw.code_bytes, prod.header.wire.cgu_digest,
+        ));
         products.push(prod);
     }
 
