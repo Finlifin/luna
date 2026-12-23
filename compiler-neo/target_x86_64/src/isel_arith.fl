@@ -1004,6 +1004,34 @@ where
             return;
         }
 
+        -- Checked unsigned division has only one exceptional divisor. Fold
+        -- nonzero constants here even when FlowIR kept a trapping operation.
+        if (bin_op == .int_udiv or bin_op == .int_urem) and scalar_int_bit_width(hot.result_ty) == 64u32 {
+            if self.node_const_u64_of(rhs_v) is divisor? do {
+                if divisor != 0u64 {
+                    if self.node_const_u64_of(lhs_v) is dividend? do {
+                        let result = if bin_op == .int_udiv { dividend / divisor } else { dividend % divisor }
+                        self.try_emit_load_imm64_into(insts, dst, result)!;
+                        self.try_record_node_const_val(out_slot, result)!;
+                        return;
+                    }
+                    if builtin.math.bit_and(divisor, divisor - 1u64) == 0u64 {
+                        let quotient = bin_op == .int_udiv;
+                        let mask = divisor - 1u64;
+                        if quotient or mask <= 0x7FFF_FFFFu64 {
+                            let imm = if quotient { divisor.trailing_zeros().as(i32) } else { mask.as(i32) }
+                            let reduced = if quotient { FlowIntBinOp.bit_shr } else { FlowIntBinOp.bit_and }
+                            let src = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+                            let folded = self.try_lower_int_binary_imm(
+                                insts, reduced, lhs_v, src, imm, dst, out_slot, false,
+                            )!;
+                            return while folded;
+                        }
+                    }
+                }
+            }
+        }
+
         let use_w32 = hot.flags.no_trap and self.is_mask32_only_fused(out_slot);
         var base_v = lhs_v;
         var rhs_imm = self.node_const_of(rhs_v);
@@ -2767,11 +2795,14 @@ where
         let lhs_v = if swap_zero_lhs { raw_rhs_v } else { raw_lhs_v }
         let rhs_v = if swap_zero_lhs { raw_lhs_v } else { raw_rhs_v }
         let cc_raw = cmp_kind.code();
-        let cmp_bits =
-            self
-                .infer_flow_val_bit_width(graph, lhs_v)
-                .or_else(|| self.infer_flow_val_bit_width(graph, rhs_v))
-                .unwrap_or(64u32);
+        -- A redundant zero extension can disappear when a helper is
+        -- inlined. Never truncate a wider unsigned bound to the index width.
+        let left_bits = self.infer_flow_val_bit_width(graph, lhs_v);
+        let right_bits = self.infer_flow_val_bit_width(graph, rhs_v);
+        let first = left_bits.unwrap_or(right_bits.unwrap_or(64u32));
+        let second = right_bits.unwrap_or(first);
+        let unsigned_order = cmp_kind == .ult or cmp_kind == .uge or cmp_kind == .ule or cmp_kind == .ugt;
+        let cmp_bits = if unsigned_order and second > first { second } else { first }
         let is_sub32 = cmp_bits == 8u32 or cmp_bits == 16u32;
         let is_eq_ne_zext32_zero =
             (cmp_kind == .eq or cmp_kind == .ne)

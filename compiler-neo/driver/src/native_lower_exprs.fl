@@ -1116,9 +1116,24 @@ impl:exprs FlowLowerer {
             .scalar_cmp(b) => self.lower_scalar_cmp(rid, b, ty, span, inst)!,
             .bit_eq(b) => self.lower_bit_eq(rid, b, ty, span, inst)!,
             .logical_not(src) => {
-                let vin = [self.lower_inst(rid, src)!];
-                let aux = [0u32];
-                self.emit_pure_packet(rid, .bool_logic, ty, vin.as_slice(), aux.as_slice(), span, inst)
+                let value = self.lower_inst(rid, src)!;
+                if ty.term() == TermId.ty_bool {
+                    return self.emit_pure_packet(
+                        rid, .bool_logic, ty, [value].as_slice(), [0u32].as_slice(), span, inst,
+                    );
+                }
+                -- BitVec complement flips every declared bit. Boolean not
+                -- lowers to XOR 1, which only inverts the least significant bit.
+                let bits = bitvec_width_of_term(self.fc.*.pool, ty.term()).ok_or(DriverErr.CompilationFailed)!;
+                return error DriverErr.CompilationFailed while bits > 128u32;
+                let top = if bits > 64u32 { bits - 64u32 } else { bits }
+                let mask = if top == 64u32 { u64.MAX } else { 1u64.wrapping_shl(top) - 1u64 }
+                if bits > 64u32 {
+                    let pair = self.wide_literal(rid, u64.MAX, mask, span, inst);
+                    return self.wide_binary(rid, .bit_xor, ty, value, pair, false, span, inst)!;
+                }
+                let ones = self.emit_const_int(rid, ty, mask, span);
+                self.emit_int_binop(rid, .bit_xor, .wrapping, ty, value, ones, span, inst)
             },
             .and_op(b) => self.lower_bool_binop(rid, b, 1u32, ty, span, inst)!,
             .or_op(b) => self.lower_bool_binop(rid, b, 2u32, ty, span, inst)!,

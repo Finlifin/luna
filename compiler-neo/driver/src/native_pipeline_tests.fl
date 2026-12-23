@@ -858,6 +858,24 @@ fn assert_native_tpde_and_max_opt_exit(tag: str, source: str, expected: i32, .sy
     }
 }
 
+test native_opt_arithmetic {
+    let source =
+        "fn below(v: usize, stop: usize) -> bool { v < stop }\n"
+        "fn valid(v: u8, stop: usize) -> bool { below(v.as(usize), stop) }\n"
+        "fn divrem(v: u64) -> u64 { v / 4u64 + v % 4u64 }\n"
+        "fn invert(v: u64) -> u64 { (not v'bitvec).as(u64) }\n"
+        "fn byte(v: u8) -> u8 { (not v'bitvec).as(u8) }\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while not valid(102u8, 256usize);\n"
+        "    return 2i32 while valid(102u8, 102usize);\n"
+        "    return 3i32 while divrem(163u64) != 43u64;\n"
+        "    return 4i32 while invert(2u64) != 18446744073709551613u64;\n"
+        "    return 5i32 while byte(42u8) != 213u8;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-arithmetic", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
