@@ -410,22 +410,28 @@ impl Machine {
     fn run(*self, slot: Slot, graph: *Cfg, program: *Program) -> !VerifyErr State {
         let entry = program.region.entry.*.index();
         self.begin_walk(entry, if slot.param { State.live } else { State.absent });
-        while self.work.pop() is i? do {
+        while self.work.pop() is first? do {
+            var i = first;
+            -- Drain identity transfers directly only when the FIFO would
+            -- immediately pop this successor. Materialize every cell for
+            -- backward cleanup queries and stop before an existing join.
+            while true {
+                let k = program.straight[i].*;
+                break while k == usize.MAX or program.relevant(i, slot.local, slot.life)
+                    or slot.life.guard == ExprId.new(i.as(u32)).unwrap()
+                    or self.cells[k].epoch.* == self.epoch.*;
+                self.cells[k].* = self.cells[i].*;
+                if not self.work.is_empty() {
+                    let _ = self.work.schedule(k).unwrap();
+                    i = usize.MAX;
+                    break;
+                }
+                i = k;
+            }
+            continue while i == usize.MAX;
             let id = ExprId.new(i.as(u32)).unwrap();
             let cell = self.cells[i].*;
             let edges = graph.outgoing(id);
-            -- An ordinary edge with no matching event has an identity
-            -- transfer. Keep join ordering and evidence at every CFG node.
-            if not program.relevant(i, slot.local, slot.life) and slot.life.guard != id
-                and edges.len() == 1usize and edges[0usize].kind.* == .normal
-            {
-                let k = edges[0usize].to.*.index();
-                if self.cells[k].epoch.* != self.epoch.* {
-                    self.cells[k].* = cell;
-                    let _ = self.work.schedule(k).unwrap();
-                    continue;
-                }
-            }
             let event = self.event(program, i, slot);
             if slot.deferred and event.local == slot.local and event.path.len > slot.path.len {
                 let projected = program.for_local(i, slot.local);
@@ -503,10 +509,26 @@ impl Machine {
 
         -- Emitting cleanup during iteration could leave stale and duplicate
         -- sites when the backedge changes an entry from live to conditional.
-        let members = program.members[program.current.*];
-        for pos in 0usize..members.len() {
-            let i = members[pos].*;
-            continue while not program.relevant(i, slot.local, slot.life);
+        -- Both columns are in expression order. Merge in scope and pattern
+        -- markers once, even if a shared event also borrows the local.
+        let local = program.by_local[slot.local.index()];
+        var a = 0usize;
+        var b = 0usize;
+        var scope = slot.life.scope.index();
+        var pattern = if slot.life.pattern_at is at? do { at.index() } else { usize.MAX }
+        while true {
+            let x = local.get(a).unwrap_or(usize.MAX);
+            let y = program.shared.get(b).unwrap_or(usize.MAX);
+            let i = x.min(y).min(scope).min(pattern);
+            break while i == usize.MAX;
+            if i == x {
+                a += 1usize;
+                while local.get(a) == i { a += 1usize; }
+            }
+            if i == y { b += 1usize; }
+            if i == scope { scope = usize.MAX; }
+            if i == pattern { pattern = usize.MAX; }
+            continue while graph.owner.get(i).unwrap_or(null) != program.current.*;
             let cell = self.current(i);
             let before = cell.state;
             continue while before == State.unseen;

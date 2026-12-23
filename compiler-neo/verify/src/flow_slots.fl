@@ -108,6 +108,8 @@ struct Program {
     env_borrows: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     events: Vec<Event>,
     activity: Vec<usize> = Vec<usize>.new(),
+    shared: Vec<usize> = Vec<usize>.new(),
+    straight: Vec<usize> = Vec<usize>.new(),
     locals: Vec<Lifetime>,
     arm_consumes: Vec<ArmConsume> = Vec<ArmConsume>.new(),
     arm_fields: Vec<u32> = Vec<u32>.new(),
@@ -1051,6 +1053,13 @@ impl Program {
         for i in 0usize..body.expr_count() {
             program.events.push(Event {});
             program.activity.push(0usize);
+            let edges = graph.outgoing(ExprId.new(i.as(u32)).unwrap());
+            let next = if edges.len() == 1usize and edges[0usize].kind.* == .normal {
+                edges[0usize].to.*.index()
+            } else {
+                usize.MAX
+            }
+            program.straight.push(next);
             let owner = graph.owner[i].*;
             if owner is r? do {
                 program.members[r].push(i);
@@ -1085,6 +1094,7 @@ impl Program {
             self.by_local[i].clear();
         }
         self.active.clear();
+        self.shared.clear();
         self.current.* = rid;
         self.region.* = region;
         self.captures.* = ExtraSlice.EMPTY;
@@ -1149,6 +1159,9 @@ impl Program {
                 slot.index() + 1usize
             } else {
                 0usize
+            }
+            if self.activity[i].* == usize.MAX {
+                self.shared.push(i);
             }
             self.events[i].* = ev;
         }
