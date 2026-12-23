@@ -2063,7 +2063,7 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
     -- in-memory `link_path_streaming`, AND file-backed `link_path_streaming_to_file`!
     let prod_ptrs = [prod_get.ref, prod_start.ref];
     let fl_slices = [raw_get.as_slice(), raw_start.as_slice()];
-    let out_direct = unwrap_ok(link_path_parallel_products(prod_ptrs.as_slice(), strings.ref, cfg));
+    let out_direct = unwrap_ok(link_path_parallel_products(prod_ptrs.as_slice(), strings.ref, cfg, .jobs = 2usize));
     let out_p2 = unwrap_ok(link_path_parallel(fl_slices.as_slice(), strings.ref, cfg));
     let scfg = StreamingLinkConfig {
         link: cfg,

@@ -445,10 +445,12 @@ where
     for i in 0usize..products.len() {
         prod_ptrs.push(products.get_ref(i).unwrap());
     }
+    -- Amortize thread startup on ordinary small executable links.
+    let workers = requests.effective_workers(opts.jobs)!.min(1usize + products.len() / 256usize);
     let out = deliver_domain_alloc<
         DefaultAllocator.default>(
         HydrateErr,
-        link_path_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg),
+        link_path_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg, .jobs = workers),
     )! {
         e => {
             if e == HydrateErr.UnresolvedSymbol {

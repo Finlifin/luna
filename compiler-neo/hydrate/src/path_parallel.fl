@@ -17,8 +17,10 @@ use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
 use link_plan_collect.{collect_link_graph, find_unresolved_symbols_in_headers}
 use link_plan_layout.layout_collected_link_graph;
 use luna_base.{Digest256, StringPool, SymId}
-use luna_pipeline.{CguAtomKey, CguProduct, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI}
+use luna_pipeline.{CompactReloc, CguAtomKey, CguProduct, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI}
 use product_format.decode_flprod_full;
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use std.sync.Send;
 use std.mem.AllocErr;
 use std.prelude.*;
 
@@ -107,13 +109,14 @@ pub fn link_path_parallel_products(
     products: Slice<*CguProduct>,
     strings: *StringPool,
     config: LinkConfig,
+    .jobs: usize = 1usize,
 ) -> ![AllocErr, HydrateErr] LinkedElfOutput
 where
     outcomes
         modify(strings)
-            and read(products, products'reach, config'reach, .heap)
-            and write(.heap)
-            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and read(products, products'reach, config'reach, .heap, .external)
+            and write(.heap, .external)
+            and kill(strings.buffer(), strings.meta_view(), .heap, .external)
             and system(),
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
@@ -159,31 +162,7 @@ where
     write_elf64_dynamic_sections(image.as_slice(), plan.elf_layout, plan.dyn_data.ref).use(elf_to_hydrate)!;
     write_got_entries(image.as_slice(), plan.ref)!;
 
-    for sorted_i in 0usize..n {
-        let orig_i = order.get(sorted_i).unwrap();
-        let prod = products[orig_i].*;
-        let prod_wire = prod.header.wire.*;
-        let is_flurry = builtin.math.bit_and(prod_wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
-        prod.payload match {
-            .native_sections { sections, relocs, debug_bytes: _ } => {
-                var sec_ptrs = Vec<*Vec<u8>>.try_with_capacity(sections.len())!;
-                for s in 0usize..sections.len() {
-                    let sec? = sections.get_ref(s) else { return error HydrateErr.CorruptProductFormat; }
-                    sec_ptrs.try_push(sec.bytes)!;
-                }
-                emit_cgu_sections_and_relocs(
-                    image.as_slice(),
-                    plan.ref,
-                    sorted_i,
-                    is_flurry,
-                    sec_ptrs.as_slice(),
-                    relocs.as_slice(),
-                )!;
-            },
-            _ => {},
-        }
-    }
-
+    write_products(products, order.as_slice(), image.as_slice(), plan.ref, jobs)!;
     let build_id = if plan.fast_debug_build_id is fast_id? do {
         write_build_id_bytes(image.as_slice(), plan.elf_layout, fast_id);
         fast_id
@@ -213,9 +192,9 @@ pub fn link_path_parallel(
 where
     outcomes
         modify(strings)
-            and read(flprod_buffers, config'reach, .heap)
-            and write(.heap)
-            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and read(flprod_buffers, config'reach, .heap, .external)
+            and write(.heap, .external)
+            and kill(strings.buffer(), strings.meta_view(), .heap, .external)
             and system(),
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
@@ -253,4 +232,152 @@ where
         allow_dynamic_extern_c: allow_dynamic_extern_c,
     }
     link_path_parallel_products(prod_ptrs.as_slice(), strings, owned_cfg)
+}
+
+-- Only live ICF leaders with file storage may write. Check the complete
+-- intervals before any thread is given access to the shared ELF image.
+fn check_disjoint(plan: *GlobalLinkPlan, size: usize) -> ![AllocErr, HydrateErr] void {
+    var spans = Vec<PlacedSection>.try_with_capacity(plan.placed_sections.len())!;
+    for i in 0usize..plan.placed_sections.len() {
+        let p = plan.placed_sections.get(i).unwrap();
+        continue while not p.alive or p.leader_sec.index() != i or p.kind matches .bss_zero;
+        continue while p.byte_len == 0u32;
+        spans.try_push(p)!;
+    }
+    spans.as_slice().sort_unstable_by(|a, b| a.file_off.*.cmp(b.file_off));
+    var end = 0u64;
+    for i in 0usize..spans.len() {
+        let p = spans.get(i).unwrap();
+        return error HydrateErr.CorruptProductFormat while p.file_off < end;
+        end = p.file_off.checked_add(p.byte_len.as(u64)).ok_or(HydrateErr.RelocationOverflow)!;
+        return error HydrateErr.RelocationOverflow while end > size.as(u64);
+    }
+}
+
+struct Write {
+    index: usize,
+    is_flurry: bool,
+    sections: Vec<*Vec<u8>>,
+    relocs: Slice<CompactReloc>,
+    weight: u32,
+    failure: ?HydrateErr = null,
+}
+
+impl Write {
+    fn emit(*self, image: Slice<u8>, plan: *GlobalLinkPlan) -> !HydrateErr void {
+        emit_cgu_sections_and_relocs(
+            image, plan, self.index.*, self.is_flurry.*, self.sections.as_slice(), self.relocs.*,
+        )
+    }
+}
+
+struct Batch {
+    image: Slice<u8>,
+    plan: *GlobalLinkPlan,
+    work: Slice<Write>,
+}
+
+struct Writer {
+    batch: *Batch,
+    index: usize,
+}
+
+-- One job per sorted header, with immutable products and plan. Its only
+-- mutations are its own failure cell and the intervals proven above.
+unsafe impl Send for Writer {}
+
+impl Task for Writer {
+    fn run(self, worker: usize) -> Control {
+        let work = self.batch.work.*[self.index];
+        work.emit(self.batch.image.*, self.batch.plan.*)! { e => work.failure.* = e, }
+        Control.proceed
+    }
+}
+
+fn write_batch(batch: *Batch, workers: usize) -> ![AllocErr, HydrateErr] void {
+    let work = batch.work.*;
+    var pool = ThreadPool<Writer>.try_new(workers)! {
+        _ => {
+            for i in 0usize..work.len() {
+                work[i].emit(batch.image.*, batch.plan.*)!;
+            }
+            return;
+        },
+    }
+    var group = TaskGroup<Writer>.new();
+    var weights = Vec<u32>.try_with_capacity(work.len())!;
+    for i in 0usize..work.len() {
+        group.try_push(Writer { batch: batch, index: i })!;
+        weights.try_push(work[i].weight.*)!;
+    }
+    let stats = pool.try_run_lpt(group, weights.as_slice())! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return error HydrateErr.IoFailed,
+    }
+    return error HydrateErr.IoFailed while stats.completed() != work.len();
+    for i in 0usize..work.len() {
+        if work[i].failure.* is err? do {
+            return error err;
+        }
+    }
+}
+
+fn write_products(
+    products: Slice<*CguProduct>,
+    order: Slice<usize>,
+    image: Slice<u8>,
+    plan: *GlobalLinkPlan,
+    jobs: usize,
+) -> ![AllocErr, HydrateErr] void
+where
+    outcomes
+        modify(image)
+            and read(products, products'reach, order, plan, plan'reach, .heap, .external)
+            and write(.heap, .external)
+            and kill(.heap, .external)
+            and system(),
+{
+    let n = products.len();
+    let workers = jobs.min(n);
+    var writes = Vec<Write>.new();
+    if workers > 1usize {
+        check_disjoint(plan, image.len())!;
+        writes.try_reserve(n)!;
+    }
+    for sorted_i in 0usize..n {
+        let orig_i = order.get(sorted_i).unwrap();
+        let prod = products[orig_i].*;
+        let prod_wire = prod.header.wire.*;
+        let is_flurry = builtin.math.bit_and(prod_wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+        prod.payload match {
+            .native_sections { sections, relocs, debug_bytes: _ } => {
+                return error HydrateErr.CorruptProductFormat while sections.len() != prod.header.section_tocs.len();
+                var sec_ptrs = Vec<*Vec<u8>>.try_with_capacity(sections.len())!;
+                var cost = relocs.len();
+                for s in 0usize..sections.len() {
+                    let sec? = sections.get_ref(s) else { return error HydrateErr.CorruptProductFormat; }
+                    sec_ptrs.try_push(sec.bytes)!;
+                    cost = cost.saturating_add(sec.bytes.len() / 64usize);
+                }
+                var write = Write {
+                    index: sorted_i,
+                    is_flurry: is_flurry,
+                    sections: sec_ptrs,
+                    relocs: relocs.as_slice(),
+                    weight: cost.max(1usize).min(u32.MAX.as(usize)).as(u32),
+                }
+                if workers > 1usize {
+                    writes.try_push(write)!;
+                } else {
+                    write.ref.emit(image, plan)!;
+                }
+            },
+            _ => {},
+        }
+    }
+    if not writes.is_empty() {
+        var batch = Batch { image: image, plan: plan, work: writes.as_slice() }
+        write_batch(batch.ref, workers.min(writes.len()))!;
+    }
 }
