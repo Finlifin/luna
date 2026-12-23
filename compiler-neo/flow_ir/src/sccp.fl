@@ -2169,6 +2169,71 @@ where
     true
 }
 
+-- A gamma fixes the truth value of its guard only inside the selected
+-- region. Do not update the guard's lattice entry, which may also feed
+-- the opposite arm or a theta backedge.
+fn guard_in_region(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    cond: FlowValId,
+) -> ?bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var current = region;
+    for _depth in 0usize..graph.region_count() {
+        let row = graph.region_row(current)?;
+        let parent = row.parent?;
+        let owner = row.owner_node?;
+        let hot = graph.hot_row(owner)?;
+        return null while hot.flags.is_dead or hot.region != parent;
+        if hot.op.code() == FlowOpKind.gamma_branch.code() {
+            let pkt = graph.decode_packet(owner)?;
+            let outer = graph.packet_val_in(pkt, 0usize)?;
+            let first = graph.packet_aux(pkt, 0usize)? == current.raw_u32();
+            let second = graph.packet_aux(pkt, 1usize)? == current.raw_u32();
+            return null while first == second;
+            if outer == cond or same_comparison(graph, outer, cond) {
+                return first;
+            }
+        }
+        current = parent;
+    }
+    null
+}
+
+fn same_comparison(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    lhs: FlowValId,
+    rhs: FlowValId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return false while not lhs.is_node_out() or not rhs.is_node_out();
+    let l? = FlowNodeId.from_index(lhs.slot_index()) else { return false; }
+    let r? = FlowNodeId.from_index(rhs.slot_index()) else { return false; }
+    let a? = graph.hot_row(l) else { return false; }
+    let b? = graph.hot_row(r) else { return false; }
+    return false while a.op.code() != FlowOpKind.scalar_cmp.code()
+        or b.op.code() != FlowOpKind.scalar_cmp.code() or a.result_ty != b.result_ty
+        or a.flags.is_dead or b.flags.is_dead or a.flags.is_volatile or b.flags.is_volatile
+        or a.flags.has_state_edge or b.flags.has_state_edge;
+    let pa? = graph.decode_packet(l) else { return false; }
+    let pb? = graph.decode_packet(r) else { return false; }
+    return false while pa.val_in.len_usize() != 2usize or pb.val_in.len_usize() != 2usize
+        or pa.aux.len_usize() != pb.aux.len_usize();
+    for i in 0usize..pa.aux.len_usize() {
+        return false while graph.packet_aux(pa, i) != graph.packet_aux(pb, i);
+    }
+    graph.packet_val_in(pa, 0usize) == graph.packet_val_in(pb, 0usize)
+        and graph.packet_val_in(pa, 1usize) == graph.packet_val_in(pb, 1usize)
+}
+
 fn try_sccp_single_round(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: SccpConfig,
@@ -2366,15 +2431,22 @@ where
             let cond_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
             let cl =
                 resolve_val_lat(node_lat.as_slice(), arg_lat.as_slice(), Slice<PathRefine>.empty(), cond_v);
-            if cl is .const_int { value: c, ty: _ } do {
+            let decision: ?bool = if cl is .const_int { value: c, ty: _ } do {
+                c != 0u64
+            } else if cfg.enable_path_refinement {
+                guard_in_region(graph, hot.region, cond_v)
+            } else {
+                null
+            }
+            if decision is take_then? do {
                 let then_rid? = graph.packet_aux(pkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
                     continue;
                 }
                 let else_rid? = graph.packet_aux(pkt, 1usize).and_then(|w: u32| FlowRegionId.new(w)) else {
                     continue;
                 }
-                let taken = if c != 0u64 { then_rid } else { else_rid }
-                let untaken = [if c != 0u64 { else_rid } else { then_rid }];
+                let taken = if take_then { then_rid } else { else_rid }
+                let untaken = [if take_then { else_rid } else { then_rid }];
                 let spliced = try_splice_taken_arm(graph, hot.region, nid, taken, untaken.as_slice())!;
                 if spliced {
                     report.gammas_folded.* += 1u32;

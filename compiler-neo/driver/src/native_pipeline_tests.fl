@@ -1367,6 +1367,23 @@ test native_opt_quote_arena {
     assert_native_tpde_and_max_opt_exit("opt-quote_arena", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_guards {
+    let source =
+        "fn route(i: usize, n: usize, m: usize) -> i32 {\n"
+        "    if i < n {\n"
+        "        if i < n {\n"
+        "            if i < m { 10i32 } else { 11i32 }\n"
+        "        } else { 1i32 }\n"
+        "    } else {\n"
+        "        if i < n { 2i32 } else { 21i32 }\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    route(1usize, 2usize, 3usize) + route(1usize, 2usize, 1usize) + route(2usize, 2usize, 4usize)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-guards", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
