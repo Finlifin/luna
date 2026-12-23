@@ -541,7 +541,7 @@ struct Oracle {
     -- During cyclic inference each task owns its read log. The parent
     -- table remains frozen through dispatch, including callback lookups.
     parent: ?*Oracle = null,
-    reads: Vec<usize> = Vec<usize>.new(),
+    reads: ?*Vec<usize> = null,
     final_round: bool = true,
     indices: HashMap<DeclId, usize> = HashMap<DeclId, usize>.new(),
     table: Vec<Draft> = Vec<Draft>.new(),
@@ -591,8 +591,8 @@ impl Oracle {
 
     fn lookup(*self, id: DeclId) -> ?usize {
         let idx? = self.source().indices.get(id) else { return null; }
-        if self.parent.*.is_some() {
-            self.reads.push(idx);
+        if self.reads.* is log? do {
+            log.push(idx);
         }
         idx
     }

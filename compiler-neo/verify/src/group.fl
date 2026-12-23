@@ -67,11 +67,15 @@ impl Member {
         let proof? = self.proof else { return error VerifyErr.CfgMalformed; }
         refresh_empty_views(pt, body, overlay, oracle, proof.empty_views)!;
         let ptc: ?*luna_resolution.PtcSolver = if self.facts.* is scope? do { scope.ptc } else { null }
-        let checks = if step == .seal and defer_checks { self.deferred } else { null }
+        var pending = callbacks.CallbackChecks.new();
+        let checks = if step == .seal and defer_checks { pending.ref } else { null }
         let result = solve(fc, body, proof, oracle, self.cyclic.*, .checks = checks, .ptc = ptc)!;
         if step == .seal {
             let final_proof? = self.proof else { return error VerifyErr.CfgMalformed; }
             self.output.* = publish(fc, self.body.*, final_proof, result.ref, .oracle = oracle)!;
+            if defer_checks {
+                self.deferred.append(pending.ref);
+            }
             return;
         }
         let c = result.certification;
@@ -115,6 +119,7 @@ impl VerificationTask {
                     self.member.*.draft'cell,
                     self.member.*.output'cell,
                     self.member.*.reads.buffer(),
+                    self.member.*.deferred'cell,
                 )
                 and read(.heap, .external)
                 and write(.heap, .external)
@@ -126,12 +131,11 @@ impl VerificationTask {
         var pt = PerThread<fc>.new(worker.as(u8));
         let slot = self.member.*;
         if self.step.* == .infer and slot.cyclic.* {
-            var view = Oracle { parent: self.oracle.*, final_round: false }
+            slot.reads.clear();
+            var view = Oracle { parent: self.oracle.*, reads: slot.reads, final_round: false }
             slot.evaluate(pt.ref, self.overlay.*, view.ref, .infer, self.defer_checks.*)! {
                 err => slot.failure.* = err,
             }
-            slot.reads.clear();
-            slot.reads.append(view.reads.ref);
         } else {
             slot.evaluate(pt.ref, self.overlay.*, self.oracle.*, self.step.*, self.defer_checks.*)! {
                 err => slot.failure.* = err,
@@ -463,12 +467,13 @@ test cyclic_inference_tracks_exact_draft_reads {
     var table = Oracle { final_round: false }
     let _ = table.indices.insert(a, 0usize);
     let _ = table.indices.insert(b, 1usize);
-    var view = Oracle { parent: table.ref, final_round: false }
+    var log = Vec<usize>.new();
+    var view = Oracle { parent: table.ref, reads: log.ref, final_round: false }
     std.panic.assert(view.lookup(b).unwrap() == 1usize);
     var versions = Vec<usize>.new();
     versions.push(1usize);
     versions.push(2usize);
-    std.panic.assert(not reads_changed(view.reads.as_slice(), versions.as_slice(), 1usize));
-    std.panic.assert(reads_changed(view.reads.as_slice(), versions.as_slice(), 2usize));
-    std.panic.assert(table.reads.is_empty());
+    std.panic.assert(not reads_changed(log.as_slice(), versions.as_slice(), 1usize));
+    std.panic.assert(reads_changed(log.as_slice(), versions.as_slice(), 2usize));
+    std.panic.assert(table.reads.is_none());
 }

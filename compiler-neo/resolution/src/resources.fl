@@ -297,7 +297,7 @@ where
                 let pool = self.search.unit.*.pool;
                 if pool.tag_of(item.core) == RawTermTag.record {
                     for j in 0usize..pool.extra_slice(item.core).len_usize() {
-                        continue while not pool.extra_is_term(item.core, j);
+                        continue while not self.search.unit.*.pool.extra_is_term(item.core, j);
                         acc.include(self.walk(self.child(item, j)!, drops)!);
                     }
                     continue;
@@ -354,7 +354,7 @@ where
 
             .error_qualified or .error_row or .record => {
                 for i in 0usize..n {
-                    continue while not pool.extra_is_term(subject.core, i);
+                    continue while not self.search.unit.*.pool.extra_is_term(subject.core, i);
 
                     let field = self.child(subject, i)!;
                     acc.include(self.walk(field, drops)!);
@@ -378,14 +378,13 @@ where
         guard: ImplRequirement,
         reason: ResourceErr,
     ) -> !ResourceErr ResourceTraits {
-        let ptc = self.search.ptc.*;
-        let mark = ptc.checkpoint();
+        let mark = self.search.ptc.*.checkpoint();
         if not self.assume_split_gate(guard) {
-            ptc.rollback(mark);
+            self.search.ptc.*.rollback(mark);
             return error reason;
         }
         let result = self.universal(ty, depth);
-        ptc.rollback(mark);
+        self.search.ptc.*.rollback(mark);
         result
     }
 
