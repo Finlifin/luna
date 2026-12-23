@@ -1057,6 +1057,29 @@ where
         }
     }
 
+    fn try_store_result_tag(
+        *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>, dst: VReg, tag_u32: u32,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let tag_v = self.try_emit_load_imm64(insts, tag_u32.as(u64))!;
+        var wf = MachInstFlags.empty();
+        wf.has_mem_write = true;
+        let s0 = self
+            .func
+            .try_push_inst(
+                X86MachOp.mov_mr64.code(),
+                [
+                    MachOperand.use_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(tag_v, RegClass.gpr64),
+                    MachOperand.imm_i32(0i32),
+                ]
+                    .as_slice(),
+                .flags = wf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(s0)!;
+    }
+
     fn try_lower_err_wrap(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -1093,29 +1116,14 @@ where
             _ => return error X86CodegenErr.MachIrFailure,
         }
         insts.try_push(lid)!;
-        let tag_v = self.try_emit_load_imm64(insts, tag_u32.as(u64))!;
-        var wf = MachInstFlags.empty();
-        wf.has_mem_write = true;
-        let s0 = self
-            .func
-            .try_push_inst(
-                X86MachOp.mov_mr64.code(),
-                [
-                    MachOperand.use_reg(dst, RegClass.gpr64),
-                    MachOperand.use_reg(tag_v, RegClass.gpr64),
-                    MachOperand.imm_i32(0i32),
-                ]
-                    .as_slice(),
-                .flags = wf,
-            )! {
-            _ => return error X86CodegenErr.MachIrFailure,
-        }
-        insts.try_push(s0)!;
+        self.try_store_result_tag(insts, dst, tag_u32)!;
         if graph.packet_val_in(pkt, 0usize) is pv? do {
             let p_r = self.try_get_val_vreg(pv, RegClass.gpr64)!;
             if payload_w > 8u32 {
                 self.try_emit_multiword_copy(insts, dst, 8i32, p_r, 0i32, payload_w, 0u16)!;
             } else if payload_w > 0u32 {
+                var wf = MachInstFlags.empty();
+                wf.has_mem_write = true;
                 let s1 = self
                     .func
                     .try_push_inst(

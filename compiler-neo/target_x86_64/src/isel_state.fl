@@ -203,6 +203,26 @@ where
     }
 }
 
+-- A private aggregate is constructed in the final result buffer. The
+-- transfer is either its parent field store, an error wrap, or the exit.
+struct ResultPart {
+    slot: FlowValId,
+    transfer: FlowNodeId,
+    before: usize,
+    size: u32,
+    offset: u32,
+    uses: u32,
+}
+
+derive Clone, Copy for ResultPart;
+
+fn part_for_transfer(parts: Slice<ResultPart>, nid: FlowNodeId) -> bool {
+    for i in 0usize..parts.len() {
+        return true while parts[i].*.transfer == nid;
+    }
+    false
+}
+
 {- Mutable open-block cursor threaded across CFG-splitting control ops inside a region. -}
 struct IselBlockBuilder
 where
@@ -1049,7 +1069,7 @@ where
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         row: FlowRegionRow,
-    ) -> ?Tuple<FlowNodeId, FlowValId, FlowNodeId>
+    ) -> ?Tuple<ResultPart, FlowValId, FlowNodeId>
     where
         FA: Type,
         requires FA :- Allocator,
@@ -1075,12 +1095,54 @@ where
         let len = graph.packet_aux(ret, 1usize)?;
         let node = FlowNodeId.from_index(slot.slot_index())?;
         let base = graph.hot_row(node)?;
-        return null while base.op != .stack_slot or base.data < len.as(u64);
+        return null while base.flags.is_dead or base.flags.is_volatile or len > 0x7FFF_FFFFu32;
         let mirrored = row.parent.is_none() and row.results.len_usize() == 1usize
             and graph.extra_word(row.results.start_usize()) == slot.raw_u32();
         let consumed = if mirrored { 2u32 } else { 1u32 }
-        return null while not self.private_writes(graph, row, i, slot, len, consumed)?;
-        (node, out, exit)
+        if base.op == .err_wrap {
+            -- Only an immediately returned wrapper may use the caller's
+            -- tag word. Its payload still has to prove private construction.
+            return null while graph.extra_word(start + i - 1usize) != node.raw_u32()
+                or self.node_use_count.get(node.index()) != consumed;
+            let wrap = graph.decode_packet(node)?;
+            let width = graph.packet_aux(wrap, 1usize)?;
+            return null while width <= 8u32 or len < 8u32 or width > len - 8u32;
+            let payload = graph.packet_val_in(wrap, 0usize)?;
+            return null while not payload.is_node_out() or wrap.val_in.len_usize() != 1usize;
+            return (ResultPart {
+                slot: payload, transfer: node, before: i - 1usize, size: width, offset: 8u32, uses: 1u32,
+            }, out, exit);
+        }
+        (ResultPart {
+            slot: slot, transfer: exit, before: i, size: len, offset: 0u32, uses: consumed,
+        }, out, exit)
+    }
+
+    -- Finish the proof before aliasing any vreg. Each step moves strictly
+    -- earlier in this region, so malformed cycles cannot grow the worklist.
+    fn try_plan_result(
+        *self, graph: *FlowGraph<.A = FA, .allocator = fa>, row: FlowRegionRow,
+        first: ResultPart, parts: *Vec<ResultPart, .A = A, .allocator = alloc>,
+    ) -> !AllocErr bool
+    where FA: Type, requires FA :- Allocator, quote fa: lift *FA,
+    {
+        var part = first;
+        while part.before > 0usize {
+            let slot = FlowNodeId.from_index(part.slot.slot_index()).unwrap();
+            let base = graph.hot_row(slot).unwrap();
+            return false while base.op != .stack_slot or base.flags.is_dead or base.flags.is_packet
+                or base.data < part.size.as(u64);
+            var child: ?ResultPart = null;
+            let valid = self.private_writes(
+                graph, row, part.before, part.slot, part.size, part.uses,
+                .child = child.ref, .disp = part.offset,
+            );
+            return false while valid != true;
+            parts.try_push(part)!;
+            let next? = child else { return true; }
+            part = next;
+        }
+        false
     }
 
     -- A fresh local initialized by a whole-object copy may inherit the
@@ -1127,6 +1189,8 @@ where
         slot: FlowValId,
         len: u32,
         consumed: u32,
+        .child: ?*?ResultPart = null,
+        .disp: u32 = 0u32,
     ) -> ?bool
     where
         FA: Type,
@@ -1158,9 +1222,26 @@ where
             return false while graph.packet_val_in(pkt, 0usize) != slot;
             let width = graph.packet_aux(pkt, 1usize)?;
             let offset = if hot.op == .mem_store {
+                if width > 8u32 {
+                    -- The first initialization of a fresh parent may itself
+                    -- copy a private aggregate. No earlier writes to the
+                    -- parent can observe or overwrite its redirected stores.
+                    let link? = child else { return false; }
+                    let off = graph.packet_aux(pkt, 0usize)?;
+                    return false while seen + 1u32 != uses or i == 0usize or off > len or width > len - off
+                        or graph.extra_word(start + i - 1usize) != node.raw_u32();
+                    let source = graph.packet_val_in(pkt, 1usize)?;
+                    return false while not source.is_node_out() or source == slot;
+                    link.* = ResultPart {
+                        slot: source, transfer: id, before: i - 1usize,
+                        size: width, offset: disp + off, uses: 1u32,
+                    }
+                    return true;
+                }
                 return false while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
                 graph.packet_aux(pkt, 0usize)?
             } else {
+                return false while disp != 0u32;
                 -- Only unaligned vector stores from a register splat. A
                 -- general vector value might require an implicit load.
                 return false while graph.packet_aux(pkt, 0usize) != 2u32
@@ -1664,11 +1745,26 @@ where
 
         var pair: ?Tuple<VReg, VReg> = null;
         var merged_copy: ?FlowNodeId = null;
-        let result = self.direct_result(graph, row);
-        if result is (node, out, _)? do {
-            let addr = self.try_get_val_vreg(out, RegClass.gpr64)!;
-            self.try_ensure_node(node.index())!;
-            self.node_to_vreg.set(node.index(), addr);
+        var result = self.direct_result(graph, row);
+        var parts = Vec<ResultPart, .A = A, .allocator = alloc>.new();
+        if result is (first, out, _)? do {
+            let planned = self.try_plan_result(graph, row, first, parts.ref)!;
+            if planned {
+                let addr = self.try_get_val_vreg(out, RegClass.gpr64)!;
+                for pi in 0usize..parts.len() {
+                    let part = parts[pi].*;
+                    let index = part.slot.slot_index();
+                    self.try_ensure_node(index)!;
+                    self.node_to_vreg.set(index, addr);
+                    if part.offset != 0u32 {
+                        self.node_ptr_field_base.set(index, addr);
+                        self.node_ptr_field_disp.set(index, part.offset.as(i32));
+                    }
+                }
+            } else {
+                parts.clear();
+                result = null;
+            }
         }
         for ni in 0usize..row.nodes.len_usize() {
             let raw_nid? = graph.extra_word(row.nodes.start_usize() + ni) else { continue; }
@@ -1689,7 +1785,11 @@ where
                 or .static_addr
                 or .const_addr => self.try_lower_sym_addr(graph, bb.insts.ref, nid, hot, out_slot)!,
                 .stack_slot => {
-                    if result is (node, _, _)? do { continue while node == nid; }
+                    var direct = false;
+                    for pi in 0usize..parts.len() {
+                        if parts[pi].*.slot.slot_index() == out_slot { direct = true; break; }
+                    }
+                    continue while direct;
                     if self.local_initializer(graph, row, ni, nid, hot.data) is (slot, copy)? do {
                         let addr = self.try_get_val_vreg(slot, RegClass.gpr64)!;
                         self.try_ensure_node(out_slot)!;
@@ -1732,7 +1832,7 @@ where
                     }
                 },
                 .mem_store or .bit_mem_write => {
-                    continue while merged_copy == nid;
+                    continue while merged_copy == nid or part_for_transfer(parts.as_slice(), nid);
                     if pair_out.is_some() and ni + 2usize == row.nodes.len_usize() {
                         if self.result_words(graph, row) is words? do {
                             let lo = self.try_get_val_vreg(words[0usize].*, RegClass.gpr64)!;
@@ -1775,6 +1875,13 @@ where
                     self.try_lower_apply_indirect(graph, bb.ref, nid, hot, out_slot, tail_abi)!;
                 },
                 .err_wrap => {
+                    if part_for_transfer(parts.as_slice(), nid) {
+                        let (_, out, _) = result.unwrap();
+                        let addr = self.try_get_val_vreg(out, RegClass.gpr64)!;
+                        let tag = graph.packet_aux(graph.decode_packet(nid).unwrap(), 0usize).unwrap_or(1u32);
+                        self.try_store_result_tag(bb.insts.ref, addr, tag)!;
+                        continue;
+                    }
                     let arm_result = pair_out.is_some() and ni + 1usize == row.nodes.len_usize();
                     if arm_result or self.consumes_pair(graph, row, ni, nid) {
                         let pkt = graph.decode_packet(nid).unwrap();

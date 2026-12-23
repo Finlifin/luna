@@ -2170,6 +2170,36 @@ test native_opt_loop_predicate {
     assert_native_tpde_and_max_opt_exit("opt-loop_predicate", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_nested_result {
+    let source =
+        "enum InputErr { Bad(u64) }\n"
+        "struct Span { start: u64, end: u64, flag: u8 }\n"
+        "struct Row { span: Span, index: u64 }\n"
+        "fn build_row(n: u64) -> !InputErr Row {\n"
+        "    return error InputErr.Bad(n) while n > 100u64;\n"
+        "    let span = Span { start: n, end: n + 4u64, flag: 0xE5u8 }\n"
+        "    Row { span: span, index: n + 2u64 }\n"
+        "}\n"
+        "fn plain(n: u64) -> Row {\n"
+        "    let span = Span { start: n, end: n + 1u64, flag: 5u8 }\n"
+        "    Row { span: span, index: n + 3u64 }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let row = build_row(12u64)! { _ => return 1i32, }\n"
+        "    return 2i32 while row.span.flag != 0xE5u8;\n"
+        "    let second = plain(80u64);\n"
+        "    return 3i32 while second.span.start != 80u64 or second.span.end != 81u64;\n"
+        "    return 4i32 while second.index != 83u64 or second.span.flag != 5u8;\n"
+        "    build_row(102u64) match {\n"
+        "        error InputErr.Bad(n) => { return 5i32 while n != 102u64; },\n"
+        "        _ => return 6i32,\n"
+        "    }\n"
+        "    let total = (row.span.start + row.span.end + row.index).as(i32);\n"
+        "    total\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-nested_result", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
