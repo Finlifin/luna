@@ -1199,6 +1199,42 @@ test native_opt_record_result {
     assert_native_tpde_and_max_opt_exit("opt-record_result", source, 42i32);
 }
 
+test native_opt_prefix_tag {
+    let source =
+        "^attrs.layout.base_type(u8)\n"
+        "^attrs.layout.width(8)\n"
+        "^attrs.layout.discrete_tag\n"
+        "enum Prefix {\n"
+        "    short: 0b0 (v: BitVec<7>),\n"
+        "    medium: 0b11 (v: BitVec<6>),\n"
+        "    left: 0b100 (v: BitVec<5>),\n"
+        "    right: 0b101 (v: BitVec<5>),\n"
+        "}\n"
+        "fn decode(b: u8) -> u32 {\n"
+        "    b.as(Prefix) match {\n"
+        "        .short { v: _ } => 0u32,\n"
+        "        .medium { v: _ } => 1u32,\n"
+        "        .left { v: _ } => 2u32,\n"
+        "        .right { v: _ } => 3u32,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var i = 0u32;\n"
+        "    while i < 256u32 {\n"
+        "        let expected = when {\n"
+        "            i < 128u32 => 0u32,\n"
+        "            i < 160u32 => 2u32,\n"
+        "            i < 192u32 => 3u32,\n"
+        "            else => 1u32,\n"
+        "        }\n"
+        "        return 1i32 while decode(i.as(u8)) != expected;\n"
+        "        i += 1u32;\n"
+        "    }\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-prefix_tag", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

@@ -623,6 +623,30 @@ impl:aggregates FlowLowerer {
         result
     }
 
+    -- In a complete prefix chain the ordinal is the number of high bits
+    -- shared with the final leaf. Prove the mask and the first differing
+    -- bit for every ordinal before replacing the general match sequence.
+    fn prefix_chain(*self, repr: EnumRepr, count: u32) -> ?u64 {
+        return null while count < 4u32 or repr.width > 64u32 or count - 1u32 > repr.width;
+        let pool = self.fc.*.pool;
+        let depth = count - 1u32;
+        let last? = repr.leaf(pool, depth.as(usize)) else { return null; }
+        return null while last.is_range;
+        let code = last.value'bitvec[0..64].as(u64);
+        var mask = 0u64;
+        for i in 0u32..depth {
+            let leaf? = repr.leaf(pool, i.as(usize)) else { return null; }
+            let bit = 1u64.wrapping_shl(repr.width - 1u32 - i);
+            mask = builtin.math.bit_or(mask, bit);
+            let value = builtin.math.bit_and(builtin.math.bit_xor(code, bit), mask);
+            return null while leaf.is_range or leaf.mask'bitvec[0..64].as(u64) != mask
+                or leaf.value'bitvec[0..64].as(u64) != value;
+        }
+        return null while last.mask'bitvec[0..64].as(u64) != mask
+            or builtin.math.bit_and(code, mask) != code;
+        code
+    }
+
     fn emit_encoded_tag(
         *self,
         rid: FlowRegionId,
@@ -634,6 +658,22 @@ impl:aggregates FlowLowerer {
     ) -> !DriverErr FlowValId {
         let pool = self.fc.*.pool;
         let raw = self.emit_mask_bits(rid, input, repr.width, self.ty_u64.*, span, origin);
+        if self.prefix_chain(repr, count) is code? do {
+            let wide = self.ty_u64.*;
+            let tag = self.ty_u32.*;
+            let key = self.emit_const_int(rid, wide, code, span);
+            var diff = self.emit_int_binop(rid, .bit_xor, .wrapping, wide, raw, key, span, origin);
+            -- A sentinel immediately after the discriminant caps the count
+            -- regardless of payload. A full-width match uses clz(0) = 64.
+            if count <= repr.width {
+                let bit = 1u64.wrapping_shl(repr.width - count);
+                let stop = self.emit_const_int(rid, wide, bit, span);
+                diff = self.emit_int_binop(rid, .bit_or, .wrapping, wide, diff, stop, span, origin);
+            }
+            let zeros = self.emit_int_unary_bitop(rid, .bit_lzcnt, tag, diff, 64u32, span, origin);
+            let pad = self.emit_const_int(rid, tag, (64u32 - repr.width).as(u64), span);
+            return self.emit_int_binop(rid, .int_sub, .wrapping, tag, zeros, pad, span, origin);
+        }
         var tag_v = self.emit_const_int(rid, self.ty_u32.*, u32.MAX.as(u64), span);
         for i in 0usize..count.as(usize) {
             let leaf = repr.leaf(pool, i).ok_or(DriverErr.CompilationFailed)!;
