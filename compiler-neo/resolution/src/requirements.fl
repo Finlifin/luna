@@ -813,7 +813,6 @@ where
     }
 
     fn normalize_comptime_calls(*self, term: TermId, depth: u32) -> !TrialErr TermId {
-        let norm? = self.normalizer.* else { return term; }
         return error TrialErr.Budget while depth >= 64u32;
         let pool = self.unit.*.pool;
         var current = term;
@@ -867,6 +866,9 @@ where
                     }
                 }
                 if closed and luna_pool.all_closed(pool, args.as_slice()) {
+                    -- requirement_term gates the traversal. Borrow the callback
+                    -- only for a closed call, after interning its children.
+                    let norm? = self.normalizer.* else { return current; }
                     self.spend()!;
                     if norm.as(TermNormalizer).normalize_comptime_call(current) is reduced? do {
                         if reduced != current {
