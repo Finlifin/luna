@@ -117,7 +117,13 @@ impl Revision {
     fn prepare(*self, fc: *Fcu, files: *Vec<FileHir>) {
         return while self.changed.is_empty();
         self.incremental.* = self.can_refresh(fc, files);
-        return while self.incremental.*;
+        if self.incremental.* {
+            -- The previous synchronous analysis has joined all workers.
+            unsafe {
+                fc.decls.reclaim_headers();
+            }
+            return;
+        }
 
         -- All HIR symbols were interned against this world. Keep that
         -- interner, but drop products whose declaration namespace changed.

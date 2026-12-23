@@ -558,3 +558,67 @@ test serial_root_reuses_completed_slots {
         );
     std.panic.assert_eq(pt.ensure_unit(key(0u32), |_p, _u| value(99u32)).unwrap(), value(mut_ty.raw_u32()));
 }
+
+struct HeaderJob {
+    table: *DenseDeclTable,
+    gate: *Barrier,
+    id: luna_base.DeclId,
+    writer: bool,
+}
+
+unsafe impl Send for HeaderJob {}
+
+impl Task for HeaderJob {
+    fn run(self, worker: usize) -> Control {
+        let _ = self.gate.wait();
+        let a = luna_base.SymId.new(10u32).unwrap();
+        let b = luna_base.SymId.new(11u32).unwrap();
+        for k in 0usize..1024usize {
+            if self.writer {
+                let even = k % 2usize == 0usize;
+                let names = [if even { a } else { b }];
+                let fields = [if even { luna_pool.TermId.ty_i32 } else { luna_pool.TermId.ty_bool }];
+                let next = self.table.add(.module = k.as(u32));
+                std.panic.assert_eq(self.table.metadata(next).unwrap().module, k.as(u32));
+                std
+                    .panic
+                    .assert(self.table.set_fields(self.id, fields.as_slice(), .names = names.as_slice()));
+            } else {
+                let (name, ty) = self.table.named_field(self.id, 0usize).unwrap();
+                std
+                    .panic
+                    .assert(
+                        (name == a and ty == luna_pool.TermId.ty_i32)
+                            or (name == b and ty == luna_pool.TermId.ty_bool),
+                    );
+                std.panic.assert(self.table.field_type(self.id, 1usize).is_none());
+            }
+        }
+        Control.proceed
+    }
+}
+
+test published_headers_survive_growth_and_replacement {
+    let gate = Barrier.new(4usize);
+    var table = DenseDeclTable.new();
+    let id = table.add();
+    let names = [luna_base.SymId.new(10u32).unwrap()];
+    let fields = [luna_pool.TermId.ty_i32];
+    std.panic.assert(table.set_fields(id, fields.as_slice(), .names = names.as_slice()));
+    var pool = ThreadPool<HeaderJob>.new(4usize)! {
+        _ => std.panic.panic("worker startup"),
+    }
+    var group = TaskGroup<HeaderJob>.new();
+    for k in 0usize..4usize {
+        group.push(HeaderJob { table: table.ref, gate: gate.ref, id: id, writer: k == 0usize });
+    }
+    std.panic.assert_eq(pool.run(group).unwrap().completed(), 4usize);
+    unsafe {
+        table.reclaim_headers();
+    }
+    std.panic.assert_eq(table.field_type(id, 0usize).unwrap(), luna_pool.TermId.ty_bool);
+    for i in 1u32..1025u32 {
+        std.panic.assert_eq(table.metadata(luna_base.DeclId.new(i).unwrap()).unwrap().module, i - 1u32);
+    }
+    std.panic.assert(table.metadata(luna_base.DeclId.new(1025u32).unwrap()).is_none());
+}

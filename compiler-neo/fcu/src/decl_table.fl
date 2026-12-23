@@ -97,6 +97,7 @@ pub struct DenseDeclTable {
     impl use synth.synth_products;
     impl use publication.verified_products;
 
+    published: headers.Headers,
     storage: RwLock<DeclColumns>,
     synth_hirs: RwLock<SynthHirStore>,
 }
@@ -130,6 +131,7 @@ impl BodyRead {
 impl DenseDeclTable {
     pub fn new() -> Self =
         Self {
+            published: headers.Headers.new(),
             storage: RwLock<DeclColumns>.new(DeclColumns.new()),
             synth_hirs: RwLock<SynthHirStore>.new(SynthHirStore { entries: Vec<SynthHirEntry>.new() }),
         }
@@ -205,15 +207,18 @@ impl DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        guard
-            .as_ptr()
-            .add(
-                .name = name,
-                .module = module,
-                .exported = exported,
-                .transparent = transparent,
-                .public_member = public_member,
-            )
+        let cols = guard.as_ptr();
+        let id =
+            cols
+                .add(
+                    .name = name,
+                    .module = module,
+                    .exported = exported,
+                    .transparent = transparent,
+                    .public_member = public_member,
+                );
+        self.published.publish(cols, id);
+        id
     }
 
     pub fn register_hir(*self, hir: *FileHir<.A = A, .allocator = a>) -> ExtraSlice
@@ -228,12 +233,17 @@ impl DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        guard.as_ptr().register_hir(hir)
+        let cols = guard.as_ptr();
+        let range = cols.register_hir(hir);
+        for j in 0usize..range.len_usize() {
+            self.published.publish(cols, DeclId.new((range.start_usize() + j).as(u32)).unwrap());
+        }
+        range
     }
 
     pub fn metadata(*self, id: DeclId) -> ?DeclMeta {
-        let guard = self.storage.read();
-        unsafe { guard.as_ptr() }.metadata(id)
+        let row = self.published.get(id)?;
+        row.meta.*
     }
 
     pub fn source(*self, id: DeclId) -> ?DeclSource {
@@ -257,13 +267,16 @@ impl DenseDeclTable {
     }
 
     pub fn signature(*self, id: DeclId) -> ?luna_pool.TypeId {
-        let guard = self.storage.read();
-        unsafe { guard.as_ptr() }.signature(id)
+        let row = self.published.get(id)?;
+        row.signature.*
     }
 
     pub fn set_signature(*self, id: DeclId, core: luna_pool.TypeId) -> bool {
         let guard = self.storage.write();
-        guard.as_ptr().set_signature(id, core)
+        let cols = guard.as_ptr();
+        return false while not cols.set_signature(id, core);
+        self.published.publish(cols, id);
+        true
     }
 
     pub fn effect_abi(*self, id: DeclId) -> ?u8 = self.metadata(id)?.operation_abi;
@@ -274,6 +287,7 @@ impl DenseDeclTable {
         let cols = guard.as_ptr();
         let i? = cols.local_index(id) else { return false; }
         cols.meta[i].operation_abi.* = abi;
+        self.published.publish(cols, id);
         true
     }
 
@@ -290,6 +304,7 @@ impl DenseDeclTable {
         cols.meta[i].abi.* = abi;
         cols.meta[i].comptime_phase.* = comptime_phase;
         cols.meta[i].value_receiver.* = value_receiver;
+        self.published.publish(cols, id);
         true
     }
 
@@ -300,6 +315,7 @@ impl DenseDeclTable {
         let cols = guard.as_ptr();
         let i? = cols.local_index(id) else { return false; }
         cols.meta[i].c_variadic.* = true;
+        self.published.publish(cols, id);
         true
     }
 
@@ -311,6 +327,7 @@ impl DenseDeclTable {
             return old == symbol;
         }
         cols.meta[i].builtin_callable.* = symbol;
+        self.published.publish(cols, id);
         true
     }
 
@@ -320,6 +337,7 @@ impl DenseDeclTable {
         let i? = cols.local_index(id) else { return false; }
         return false while cols.meta[i].kind.* != .enumeration;
         cols.meta[i].intrinsic_enum.* = true;
+        self.published.publish(cols, id);
         true
     }
 
@@ -335,6 +353,7 @@ impl DenseDeclTable {
         cols.meta[i].is_static.* = true;
         cols.meta[i].is_mutable_static.* = mutable;
         cols.meta[i].is_uninit_static.* = uninitialized;
+        self.published.publish(cols, id);
         true
     }
 
@@ -343,6 +362,7 @@ impl DenseDeclTable {
         let cols = guard.as_ptr();
         let i? = cols.local_index(id) else { return false; }
         cols.meta[i].is_spec.* = true;
+        self.published.publish(cols, id);
         true
     }
 
@@ -357,6 +377,7 @@ impl DenseDeclTable {
         if src.owner.modifiers.is_spec {
             cols.meta[i].is_spec.* = true;
         }
+        self.published.publish(cols, id);
         true
     }
 
@@ -378,8 +399,8 @@ impl DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        guard
-            .as_ptr()
+        let cols = guard.as_ptr();
+        return false while not cols
             .set_fields(
                 id,
                 fields,
@@ -387,26 +408,26 @@ impl DenseDeclTable {
                 .kind = kind,
                 .encoding = encoding,
                 .has_quote_params = has_quote_params,
-            )
+            );
+        self.published.publish(cols, id);
+        true
     }
 
-    -- Publish the display name and domain from the same field range.
-    -- Reading both under one guard also works after the defining HIR retires.
+    -- Name and type come from the same published version.
     pub fn named_field(*self, id: DeclId, index: usize) -> ?Tuple<SymId, TermId> {
-        let guard = self.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let range = cols.metadata(id)?.fields;
-        return null while index >= range.len_usize();
-        let k = range.start_usize() + index;
-        (cols.field_names.get(k)?, cols.fields.get(k)?)
+        let row = self.published.get(id)?;
+        row.fields.get(index)
     }
 
     pub fn field_type(*self, id: DeclId, index: usize) -> ?TermId {
-        let guard = self.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let range = cols.metadata(id)?.fields;
-        return null while index >= range.len_usize();
-        cols.fields.get(range.start_usize() + index)
+        let (_, ty) = self.named_field(id, index)?;
+        ty
+    }
+
+    -- Safety: the driver must have joined every reader of this table.
+    pub unsafe fn reclaim_headers(*self) {
+        let guard = self.storage.write();
+        guard.as_ptr().retired.clear();
     }
 
     pub fn set_associated(*self, id: DeclId, items: Slice<DeclId>) -> bool
@@ -419,7 +440,10 @@ impl DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        guard.as_ptr().set_associated(id, items)
+        let cols = guard.as_ptr();
+        return false while not cols.set_associated(id, items);
+        self.published.publish(cols, id);
+        true
     }
 
     pub fn associated(*self, id: DeclId, index: usize) -> ?DeclId {
@@ -515,7 +539,10 @@ impl DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        guard.as_ptr().set_body(id, body, .transparent = transparent)
+        let cols = guard.as_ptr();
+        return false while not cols.set_body(id, body, .transparent = transparent);
+        self.published.publish(cols, id);
+        true
     }
 }
 

@@ -236,7 +236,8 @@ where
 }
 
 fn materialize(
-    cols: *DeclColumns,
+    guard: std.sync.RwLockWriteGuard<DeclColumns>,
+    published: *headers.Headers,
     pool: *SemanticPool,
     keys: Slice<SynthDefinition>,
     owner: DeclId,
@@ -244,23 +245,8 @@ fn materialize(
     descriptor: Structure,
     layout: ?luna_pool.TypeLayout,
     offsets: Slice<u64>,
-) -> ?TermId
-where
-    outcomes
-        modify(cols, pool)
-            and read(keys, offsets, .heap, .external)
-            and write(.heap, .external)
-            and kill(
-                cols.synth.buffer(),
-                cols.columns(),
-                cols.fields.buffer(),
-                cols.generated.buffer(),
-                cols.offsets.buffer(),
-                .heap,
-                .external,
-            )
-            and system(),
-{
+) -> ?TermId {
+    let cols = guard.as_ptr();
     let module = cols.metadata(owner)?.module;
     for i in 0usize..cols.generated.len() {
         let g = cols.generated.get(i).unwrap();
@@ -293,6 +279,7 @@ where
     }
 
     cols.generated.push(Generated { key: key, decl: id, names: descriptor.names });
+    published.publish(cols, id);
     ty
 }
 
@@ -378,7 +365,7 @@ impl:synth_products DenseDeclTable {
         let key = def.key;
         let owner = DeclId.new(key.owner_unit_id)?;
         let guard = self.storage.write();
-        materialize(guard.as_ptr(), pool, keys, owner, key, descriptor, layout, offsets)
+        materialize(guard, self.published, pool, keys, owner, key, descriptor, layout, offsets)
     }
 
     pub fn set_frozen_body(
@@ -418,7 +405,10 @@ impl:synth_products DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        freeze(guard.as_ptr(), id, body, keys, transparent)
+        let cols = guard.as_ptr();
+        return false while not freeze(cols, id, body, keys, transparent);
+        self.published.publish(cols, id);
+        true
     }
 }
 

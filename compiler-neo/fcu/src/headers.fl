@@ -1,0 +1,95 @@
+{-
+    Dense local declaration headers. Levels cover 256, 512, 1024, ...
+    slots. Neither a published level nor a row moves when columns grow.
+    All writes run under DenseDeclTable.storage's exclusive guard. Readers
+    acquire one immutable version and copy out only the requested value.
+-}
+use decl_columns.DeclColumns;
+use decl_table.DeclMeta;
+use luna_base.{DeclId, SymId}
+use luna_pool.{TermId, TypeId}
+use std.mem.Box;
+use std.prelude.*;
+use std.sync.{AtomicUsize, OnceLock}
+
+struct Row {
+    meta: DeclMeta,
+    signature: ?TypeId,
+    fields: Vec<Tuple<SymId, TermId>>,
+}
+
+struct Headers {
+    base: u32 = 0u32,
+    levels: Vec<OnceLock<Vec<AtomicUsize>>>,
+}
+
+-- A u32 index has at most 24 bits above the first eight. Bias the
+-- page number so every level begins at a power of two.
+fn location(index: usize) -> Tuple<usize, usize, usize> {
+    let page = (index / 256usize).as(u32) + 1u32;
+    let level = 31u32 - page.leading_zeros();
+    let width = 256usize.wrapping_shl(level);
+    (level.as(usize), index - (width - 256usize), width)
+}
+
+impl Headers {
+    fn new() -> Self {
+        var levels = Vec<OnceLock<Vec<AtomicUsize>>>.with_capacity(25usize);
+        for _ in 0usize..25usize {
+            levels.push(OnceLock<Vec<AtomicUsize>>.new());
+        }
+        Self { levels: levels }
+    }
+
+    fn get(*self, id: DeclId) -> &self ?*Row {
+        return null while id.raw_u32() < self.base.*;
+        let (level, offset, _) = location((id.raw_u32() - self.base.*).as(usize));
+        let slots? = unsafe { self.levels[level].get() } else { return null; }
+        let addr = slots[offset].load(.acquire);
+        return null while addr == 0usize;
+
+        -- Owning boxes stay live through the last reader of the revision.
+        unsafe { builtin.mem.raw_ptr(Row, addr) }
+    }
+
+    fn publish(*self, cols: *DeclColumns, id: DeclId) {
+        let i = cols.local_index(id).unwrap();
+        let meta = cols.meta.get(i).unwrap();
+        let signature = cols.signatures.get(i).unwrap();
+        if cols.headers.get_ref(i) is box? do {
+            let old = box.as_ptr();
+
+            -- Field ranges are append-only. Equal ranges identify the
+            -- same elements even if an unrelated column has grown.
+            return while old.meta.* == meta and old.signature.* == signature;
+        }
+        var fields = Vec<Tuple<SymId, TermId>>.with_capacity(meta.fields.len_usize());
+        for k in 0usize..meta.fields.len_usize() {
+            let j = meta.fields.start_usize() + k;
+            fields.push((cols.field_names.get(j).unwrap(), cols.fields.get(j).unwrap()));
+        }
+        let row = Box<Row>.new(Row { meta: meta, signature: signature, fields: fields });
+        if i == cols.headers.len() {
+            cols.headers.push(row);
+        } else {
+            let prior = cols.headers.replace(i, row).unwrap();
+            cols.retired.push(prior);
+        }
+        let (level, offset, width) = location(i);
+        let slots = unsafe {
+            self
+                .levels[level]
+                .get_or_init(
+                    || {
+                        var block = Vec<AtomicUsize>.with_capacity(width);
+                        for _ in 0usize..width {
+                            block.push(AtomicUsize.new(0usize));
+                        }
+                        block
+                    },
+                )
+        }
+        let ptr = cols.headers.get_ref(i).unwrap().as_ptr();
+        slots[offset].store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
+    }
+}

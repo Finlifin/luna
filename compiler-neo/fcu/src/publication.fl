@@ -442,6 +442,7 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
             }
 
             cols.signatures[i].* = null;
+            self.decls.published.publish(cols, id);
         }
         return true while not (next.owner.item_tag
             matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);

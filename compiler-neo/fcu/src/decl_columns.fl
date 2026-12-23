@@ -8,7 +8,7 @@ use luna_base.{DeclId, DiagSpan, ExtraSlice, SymId, Visibility}
 use luna_body_ir.BodyIr;
 use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, TermId, TypeLayout}
-use std.mem.Allocator;
+use std.mem.{Allocator, Box}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use synth.SynthDefinition;
@@ -55,6 +55,8 @@ derive Clone, Copy for RegisteredOwner;
 
 struct DeclColumns {
     base: u32,
+    headers: Vec<Box<headers.Row>>,
+    retired: Vec<Box<headers.Row>>,
     vector_storage: ?DeclId = null,
     synth: Vec<SynthDefinition>,
     generated: Vec<synth.Generated>,
@@ -83,6 +85,8 @@ impl DeclColumns {
     fn new() -> Self {
         Self {
             base: 0u32,
+            headers: Vec<Box<headers.Row>>.new(),
+            retired: Vec<Box<headers.Row>>.new(),
             synth: Vec<SynthDefinition>.new(),
             generated: Vec<synth.Generated>.new(),
             meta: Vec<DeclMeta>.new(),
