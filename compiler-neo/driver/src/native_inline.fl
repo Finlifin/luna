@@ -334,7 +334,7 @@ fn is_spliceable_leaf_summary(callee: *InlineSummary) -> bool {
 -- directly into a caller region without invalidating early-return control flow.
 -- A terminating guard can stay out of line even when its enclosing
 -- accessor is spliced. Only its direct target needs a new import index.
-fn is_spliceable_callee_graph(callee: *FlowGraph, used: *Vec<u32>) -> bool {
+fn is_spliceable_callee_graph(callee: *FlowGraph, used: *Vec<u32>, sret: bool) -> bool {
     let root_rid? = callee.root_region.* else { return false; }
     let root_row? = callee.region_row(root_rid) else { return false; }
     var last_live_root_nid: ?FlowNodeId = null;
@@ -351,11 +351,30 @@ fn is_spliceable_callee_graph(callee: *FlowGraph, used: *Vec<u32>) -> bool {
         }
     }
     return false while root_exit_count > 1u32;
+    -- Direct calls allocate a private result slot at argument zero. Eliminate
+    -- the ABI copy only when the callee builds a fresh record at its exit.
+    -- A borrowed aggregate would still need the snapshot at the call site.
+    var destination: ?FlowValId = null;
+    if sret {
+        return false while root_exit_count != 1u32 or root_row.args.len_usize() == 0usize;
+        let word? = callee.extra_word(root_row.args.start_usize()) else { return false; }
+        let arg? = FlowValId.new(word) else { return false; }
+        return false while not arg.is_region_arg();
+        destination = arg;
+    }
 
     for i in 0usize..callee.node_count() {
         let nid = FlowNodeId.from_index(i).unwrap();
         let hot? = callee.hot_row(nid) else { continue; }
         continue while hot.flags.is_dead;
+        if destination is dst? do {
+            if hot.op != .early_exit and hot.flags.is_packet {
+                let packet? = callee.decode_packet(nid) else { return false; }
+                for vi in 0usize..packet.val_in.len_usize() {
+                    return false while callee.packet_val_in(packet, vi) == dst;
+                }
+            }
+        }
         if hot.op == .apply_direct and hot.result_ty.term() == TermId.ty_noreturn {
             let call? = callee.decode_packet(nid) else { return false; }
             let idx? = callee.packet_aux(call, 0usize) else { return false; }
@@ -364,10 +383,17 @@ fn is_spliceable_callee_graph(callee: *FlowGraph, used: *Vec<u32>) -> bool {
         }
         return false while hot.op == .err_elim or is_unspliceable_op(hot.op);
         if hot.op == .early_exit {
-            if hot.flags.is_packet {
-                if callee.decode_packet(nid) is pkt? do {
-                    return false while callee.packet_aux(pkt, 0usize).unwrap_or(0u32) == FLOW_RET_ABI_SRET;
-                }
+            let pkt? = callee.decode_packet(nid) else { return false; }
+            let returns_indirect = callee.packet_aux(pkt, 0usize).unwrap_or(0u32) == FLOW_RET_ABI_SRET;
+            return false while returns_indirect != sret;
+            if sret {
+                return false while callee.packet_val_in(pkt, 1usize) != destination;
+                let value? = callee.packet_val_in(pkt, 0usize) else { return false; }
+                return false while not value.is_node_out();
+                let producer? = FlowNodeId.from_index(value.slot_index()) else { return false; }
+                let row? = callee.hot_row(producer) else { return false; }
+                return false while row.flags.is_dead or row.op != .record_make or row.region != root_rid;
+                return false while row.result_ty != hot.result_ty;
             }
 
             -- Only a single trailing root-level `early_exit` (callee's return value) is spliceable;
@@ -1125,16 +1151,22 @@ where
     requires separated(pool, callee_graph),
 {
     return false while not is_hot_inline_profitable(callee_summary, gate_cfg, call_in_loop);
-    var used = Vec<u32>.new();
-    return false while not is_spliceable_callee_graph(callee_graph, used.ref);
-    -- Duplicating a cold exit still adds control flow and a call clobber.
-    -- Reserve that cost for hot loops and explicit inline requests.
-    return false while not used.is_empty() and not call_in_loop and callee_summary.hint.* != .always;
-
     let apply_hot? = caller.hot_row(apply_nid) else { return false; }
     return false while apply_hot.flags.is_dead or apply_hot.op != .apply_direct;
     let apply_pkt? = caller.decode_packet(apply_nid) else { return false; }
-    return false while caller.packet_aux(apply_pkt, 1usize).unwrap_or(0u32) == FLOW_RET_ABI_SRET;
+    let sret = caller.packet_aux(apply_pkt, 1usize).unwrap_or(0u32) == FLOW_RET_ABI_SRET;
+    if sret {
+        let slot? = caller.packet_val_in(apply_pkt, 0usize) else { return false; }
+        return false while not slot.is_node_out();
+        let id? = FlowNodeId.from_index(slot.slot_index()) else { return false; }
+        let row? = caller.hot_row(id) else { return false; }
+        return false while row.flags.is_dead or row.op != .stack_slot;
+    }
+    var used = Vec<u32>.new();
+    return false while not is_spliceable_callee_graph(callee_graph, used.ref, sret);
+    -- Duplicating a cold exit still adds control flow and a call clobber.
+    -- Reserve that cost for hot loops and explicit inline requests.
+    return false while not used.is_empty() and not call_in_loop and callee_summary.hint.* != .always;
 
     var call_args = Vec<FlowValId>.new();
     for ai in 0usize..apply_pkt.val_in.len_usize() {

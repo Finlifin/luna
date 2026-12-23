@@ -1177,6 +1177,28 @@ test native_opt_word {
     assert_native_tpde_and_max_opt_exit("opt-word", source, 42i32);
 }
 
+test native_opt_record_result {
+    let source =
+        "struct Triple { a: u64, b: u64, c: u64 }\n"
+        "fn read(p: *Triple) -> Triple { Triple { a: p.a.*, b: p.b.*, c: p.c.* } }\n"
+        "fn build(x: u64) -> Triple { Triple { a: x, b: x + 1u64, c: x + 2u64 } }\n"
+        "pub fn main() -> i32 {\n"
+        "    var p = build(10u64);\n"
+        "    let saved = read(p.ref);\n"
+        "    p.a = 90u64;\n"
+        "    var sum = saved.a;\n"
+        "    var i = 0u64;\n"
+        "    while i < 4u64 {\n"
+        "        let next = build(i);\n"
+        "        let other = build(i + 3u64);\n"
+        "        sum += next.a + other.c;\n"
+        "        i += 1u64;\n"
+        "    }\n"
+        "    sum.as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-record_result", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
