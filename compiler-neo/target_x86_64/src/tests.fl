@@ -10754,6 +10754,87 @@ test direct_result_requires_disjoint_private_field_initialization {
     }
 }
 
+test repeated_float_fields_share_only_compatible_snapshot_reads {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_f32).unwrap();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let st = [StateChainId.root_io];
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    -- Same floating field twice, an intervening write, volatile read
+    -- and a field that also escapes the floating-point chain.
+    for mode in 0usize..4usize {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let ptr = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([ptr.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        var nodes = Vec<u32>.new();
+        var flags = FlowNodeFlags.STATEFUL_PACKET;
+        flags.is_volatile = mode == 2usize;
+        let load = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: flags, region: root, result_ty: word,
+            data: g.encode_packet([ptr].as_slice(), st.as_slice(), [word].as_slice(), st.as_slice(),
+                [0u32, 16u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(load.raw_u32());
+        let snapshot = FlowValId.out_at(load.raw_u32()).unwrap();
+        var values = [snapshot, snapshot];
+        for k in 0usize..2usize {
+            let field = g.append_node(FlowNodeHotRow {
+                op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+                data: g.encode_packet([snapshot].as_slice(), st.as_slice(), [ty].as_slice(), st.as_slice(),
+                    [1u32, 4u32, 4u32, 1u32].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(field.raw_u32());
+            values[k].* = FlowValId.out_at(field.raw_u32()).unwrap();
+            if (mode == 1usize and k == 0usize) or (mode == 3usize and k == 1usize) {
+                let value = if mode == 3usize { values[1usize].* } else { ptr }
+                let write = g.append_node(FlowNodeHotRow {
+                    op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: word,
+                    data: g.encode_packet([ptr, value].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                        st.as_slice(), [4u32, 4u32].as_slice()),
+                }, cold, RuntimeEnvId.empty);
+                nodes.push(write.raw_u32());
+            }
+        }
+        let sum = g.append_node(FlowNodeHotRow {
+            op: .float_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet(values.as_slice(), Slice<StateChainId>.empty(), [ty].as_slice(),
+                Slice<StateChainId>.empty(), [FlowFloatBinOp.add.code(), 32u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(sum.raw_u32());
+        row.nodes = g.push_extra_words(nodes.as_slice());
+        row.results = g.push_extra_words([FlowValId.out_at(sum.raw_u32()).unwrap().raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        var mf = lower_flow_to_mach_x86(g.ref, IselConfig { certified_max_frame: 128u32 }).unwrap();
+        var reads = 0usize;
+        var xmm = 0usize;
+        for i in 0usize..mf.inst_count() {
+            let id = MachInstId.from_index(i).unwrap();
+            let inst = mf.inst_row(id).unwrap();
+            continue while not inst.flags.has_mem_read;
+            reads += 1usize;
+            if mf.inst_operands(id)[0usize].*.reg_class == .vec256 { xmm += 1usize; }
+        }
+        std.panic.assert_eq(reads, when {
+            mode == 0usize => 1usize,
+            mode == 3usize => 2usize,
+            else => 4usize,
+        });
+        std.panic.assert_eq(xmm, if mode == 1usize or mode == 2usize { 2usize } else { 1usize });
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(mf.ref, target).unwrap();
+        verify_allocation(mf.ref, target).unwrap();
+    }
+}
+
 test private_word_projection_requires_complete_nonvolatile_initialization {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();

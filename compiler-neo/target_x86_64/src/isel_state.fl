@@ -1086,15 +1086,16 @@ where
             next = self.projection_links.get(id.index()).unwrap();
         }
         return false while next != u32.MAX;
-        let deferred = distinct and bytes <= 64u32 and self.can_defer_fields(graph, row, ni, value, count);
-        -- Eager projection spans control edges. Restrict it to small
-        -- integer snapshots so XMM temporaries stay local to their block.
-        return false while not deferred and (not scalar_words or bytes > 32u32);
+        -- Only the read-only prefix permits keeping repeated floating
+        -- projections in XMM. Across control edges keep the existing
+        -- bound on eager integer snapshots.
+        let local = bytes <= 64u32 and self.can_defer_fields(graph, row, ni, value, count);
+        return false while not local and (not scalar_words or bytes > 32u32);
         let src = self.try_get_val_vreg(ptr, RegClass.gpr64)!;
         return false while self.func.vreg_class(src) != RegClass.gpr64;
         self.try_ensure_node(nid.index())!;
         self.node_to_vreg.set(nid.index(), src);
-        return true while deferred;
+        return true while local and distinct;
         for i in 0usize..count.as(usize) {
             let id = FlowNodeId.new(fields[i].*).unwrap();
             let slot = id.index();
@@ -1103,7 +1104,12 @@ where
             for k in 0usize..i {
                 continue while offsets[k].* != offsets[i].* or widths[k].* != widths[i].*;
                 let prior = FlowNodeId.new(fields[k].*).unwrap().index();
-                self.node_to_vreg.set(slot, self.node_to_vreg.get(prior).unwrap());
+                -- Equal byte ranges may have both integer and floating
+                -- consumers. Never alias across register classes.
+                let reg = self.node_to_vreg.get(prior).unwrap().unwrap();
+                let cls = self.scalar_load_class(slot, graph.hot_row(id).unwrap(), widths[i].*);
+                continue while self.func.vreg_class(reg) != cls;
+                self.node_to_vreg.set(slot, reg);
                 self.node_is_sext32.set(slot, self.node_is_sext32.get(prior).unwrap());
                 self.node_is_zext32.set(slot, self.node_is_zext32.get(prior).unwrap());
                 repeated = true;
