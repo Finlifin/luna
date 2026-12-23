@@ -273,6 +273,41 @@ pub fn parse_char(input: str) -> !ParseCharErr char {
     ch
 }
 
+-- The caller has validated the radix, sign and presence of digits.
+-- 10^19 and 36^12 both fit in u64, so the prefix needs no wide arithmetic.
+fn parse_magnitude(input: str, start: u64, len: u64, radix: u32, limit: u128, neg: bool) -> !ParseIntErr u128 {
+    let prefix: u64 = if radix <= 10 { 19 } else { 12 }
+    let narrow_base = radix'bitvec.as(u64);
+    var small = 0u64;
+    var i = start;
+    while i < len and i - start < prefix {
+        let byte? = str_byte(input, i) else { return error ParseIntErr.InvalidDigit; }
+        let digit? = digit_value(byte, radix) else { return error ParseIntErr.InvalidDigit; }
+        small = small * narrow_base + digit'bitvec.as(u64);
+        i += 1u64;
+    }
+    var mag = small'bitvec.as(u128);
+    return mag while i == len;
+
+    -- Compare the quotient and final digit separately. Derive the remainder
+    -- from the quotient to avoid a second wide division on long inputs.
+    let base = radix'bitvec.as(u128);
+    let cutoff = limit / base;
+    let last = limit - cutoff * base;
+    while i < len {
+        let byte? = str_byte(input, i) else { return error ParseIntErr.InvalidDigit; }
+        let digit? = digit_value(byte, radix) else { return error ParseIntErr.InvalidDigit; }
+        let d = digit'bitvec.as(u128);
+        if mag > cutoff or (mag == cutoff and d > last) {
+            return error ParseIntErr.NegOverflow while neg;
+            return error ParseIntErr.PosOverflow;
+        }
+        mag = mag * base + d;
+        i += 1u64;
+    }
+    mag
+}
+
 pub fn parse_u128_radix(input: str, radix: u32) -> !ParseIntErr u128 {
     if radix < 2 or radix > 36 {
         return error ParseIntErr.InvalidDigit;
@@ -292,33 +327,8 @@ pub fn parse_u128_radix(input: str, radix: u32) -> !ParseIntErr u128 {
             return error ParseIntErr.InvalidDigit;
         }
     }
-    let base: u128 = radix'bitvec.as(u128);
-    if base < 2 or base > 36 {
-        return error ParseIntErr.InvalidDigit;
-    }
-    let max_u128: u128 = 340282366920938463463374607431768211455;
-    var acc: u128 = 0;
-    while i < len {
-        let byte = str_byte(input, i) match {
-            b? => b,
-            null => return error ParseIntErr.InvalidDigit,
-        }
-        let d32 = digit_value(byte, radix) match {
-            v? => v,
-            null => return error ParseIntErr.InvalidDigit,
-        }
-        let d: u128 = d32'bitvec.as(u128);
-        if d >= base {
-            return error ParseIntErr.InvalidDigit;
-        }
-        if acc > (max_u128 - d) / base {
-            return error ParseIntErr.PosOverflow;
-        }
-        assumes acc <= (max_u128 - d) / base;
-        acc = acc * base + d;
-        i = i + 1;
-    }
-    acc
+    let limit: u128 = 340282366920938463463374607431768211455;
+    parse_magnitude(input, i, len, radix, limit, false)
 }
 
 pub fn parse_i128_radix(input: str, radix: u32) -> !ParseIntErr i128 {
@@ -344,37 +354,10 @@ pub fn parse_i128_radix(input: str, radix: u32) -> !ParseIntErr i128 {
     if i >= len {
         return error ParseIntErr.InvalidDigit;
     }
-    let base: u128 = radix'bitvec.as(u128);
-    if base < 2 or base > 36 {
-        return error ParseIntErr.InvalidDigit;
-    }
     let max_pos: u128 = 170141183460469231731687303715884105727;
     let max_neg_mag: u128 = 170141183460469231731687303715884105728;
     let limit: u128 = if neg { max_neg_mag } else { max_pos }
-    var mag: u128 = 0;
-    while i < len {
-        let byte = str_byte(input, i) match {
-            b? => b,
-            null => return error ParseIntErr.InvalidDigit,
-        }
-        let d32 = digit_value(byte, radix) match {
-            v? => v,
-            null => return error ParseIntErr.InvalidDigit,
-        }
-        let d: u128 = d32'bitvec.as(u128);
-        if d >= base {
-            return error ParseIntErr.InvalidDigit;
-        }
-        if mag > (limit - d) / base {
-            if neg {
-                return error ParseIntErr.NegOverflow;
-            }
-            return error ParseIntErr.PosOverflow;
-        }
-        assumes mag <= (limit - d) / base;
-        mag = mag * base + d;
-        i = i + 1;
-    }
+    let mag = parse_magnitude(input, i, len, radix, limit, neg)!;
     if neg {
         if mag == 0 {
             0

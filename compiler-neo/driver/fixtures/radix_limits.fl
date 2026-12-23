@@ -1,0 +1,33 @@
+use builtin.text.{ParseIntErr, parse_i128_radix, parse_u128_radix}
+
+fn check(text: str, expected: ParseIntErr) -> bool {
+    parse_i128_radix(text, 10u32) match {
+        _! => false,
+        error e => e == expected,
+    }
+}
+
+pub fn main() -> i32 {
+    let a = parse_i128_radix("-170141183460469231731687303715884105728", 10u32)! { _ => return 1i32 };
+    return 2i32 while a != i128.MIN;
+    let b = parse_i128_radix("+170141183460469231731687303715884105727", 10u32)! { _ => return 3i32 };
+    return 4i32 while b != i128.MAX;
+    let c = parse_u128_radix("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", 16u32)! { _ => return 5i32 };
+    return 6i32 while c != u128.MAX;
+    let d = parse_u128_radix("zzzzzzzzzzzz", 36u32)! { _ => return 7i32 };
+    return 8i32 while d != 4738381338321616895u128;
+    return 9i32 while not check("170141183460469231731687303715884105728X", ParseIntErr.PosOverflow);
+    return 10i32 while not check("-170141183460469231731687303715884105729", ParseIntErr.NegOverflow);
+    return 11i32 while not check("17014118346046923173168730371588410572X9", ParseIntErr.InvalidDigit);
+    return 12i32 while not check("+", ParseIntErr.InvalidDigit);
+    return 13i32 while not check("", ParseIntErr.Empty);
+    let top = parse_u128_radix("340282366920938463463374607431768211455", 10u32)! { _ => return 14i32 };
+    return 15i32 while top != u128.MAX;
+    parse_u128_radix("340282366920938463463374607431768211456", 10u32) match {
+        error ParseIntErr.PosOverflow => {},
+        _ => return 16i32,
+    }
+    let narrow = parse_u128_radix("9999999999999999999", 10u32)! { _ => return 17i32 };
+    return 18i32 while narrow != 9999999999999999999u128;
+    42i32
+}
