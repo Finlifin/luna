@@ -93,6 +93,16 @@ impl IrEmit {
 impl IrEmit {
     fn keep(*self, ty: LlvmTypeKind, v: llvm_kit.Value) -> Operand = self.retain(ty, v, 1u32);
 
+    -- Both outputs are projections of one LLVM value. Finish extracting
+    -- them before growing the handle table and publish adjacent indices.
+    fn keep_flagged(*self, ty: LlvmTypeKind, pair: llvm_kit.Value) -> Tuple<Operand, Operand> {
+        let value = self.builder.extract(pair, 0u32).unwrap();
+        let flag = self.builder.extract(pair, 1u32).unwrap();
+        let result = self.keep(ty, value);
+        let status = self.keep(.integer(1u32), flag);
+        (result, status)
+    }
+
     fn resolve_value(*self, value: Operand) -> &self llvm_kit.Value = self.resolve(value.unwrap().id);
 
     fn get(*self, p: PtrRef) -> &self llvm_kit.Value = self.resolve(p.id);

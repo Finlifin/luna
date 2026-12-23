@@ -84,8 +84,7 @@ impl:atomic_intrinsics IntrinsicCall {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
 
-        let observed = w.ir.keep(k, w.ir.builder.extract(pair, 0u32).unwrap());
-        let ok = w.ir.keep(.integer(1u32), w.ir.builder.extract(pair, 1u32).unwrap());
+        let (observed, ok) = w.ir.keep_flagged(k, pair);
         let done = w.fresh();
         let update = w.fresh();
         w.branch(ok, done, update);

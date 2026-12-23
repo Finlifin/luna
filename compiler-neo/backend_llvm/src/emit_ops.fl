@@ -27,8 +27,7 @@ impl:ops Writer {
         let pair = self.ir.builder.call(f, args.as_slice())! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
-        let result = self.ir.keep(kind_of(a), self.ir.builder.extract(pair, 0u32).unwrap());
-        let overflow = self.ir.keep(.integer(1u32), self.ir.builder.extract(pair, 1u32).unwrap());
+        let (result, overflow) = self.ir.keep_flagged(kind_of(a), pair);
         CheckedArithmetic { value: result, overflow: overflow }
     }
 
