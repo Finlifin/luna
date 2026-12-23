@@ -1159,6 +1159,24 @@ test native_opt_project {
     assert_native_tpde_and_max_opt_exit("opt-project", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_word {
+    let source =
+        "struct Pair { a: u64, b: u64 }\n"
+        "fn update(p: *Pair, v: u64) -> u64 {\n"
+        "    p.a.* = v;\n"
+        "    let a = p.a.*;\n"
+        "    p.b.* = 2u64;\n"
+        "    a + p.a.* + p.b.*\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var p = Pair { a: 0u64, b: 0u64 }\n"
+        "    let result = update(p.ref, 20u64);\n"
+        "    return 1i32 while p.a != 20u64 or p.b != 2u64;\n"
+        "    result.as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-word", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
