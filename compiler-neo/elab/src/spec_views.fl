@@ -1903,6 +1903,14 @@ fn expand_body(
                 or .block_expr);
             break;
         }
+        -- A receiver-only method can still denote a compound view.
+        -- Replay it in its own scope so selectors and union arms survive
+        -- a forwarding chain even when no single projection exists.
+        if kind == TermId.ty_memory_view and tag == .call and row.children.len == 1u32 {
+            let head? = h.child(id, 0usize) else { return original; }
+            let .expr(member)? = h.element(head) else { return original; }
+            break while h.expr_tag(member) == .projection;
+        }
         return original while not ((tag == .take_view and row.children.len == 2u32)
             or (tag == .call and row.children.len > 1u32)
             or tag == .match_expr);
@@ -2032,7 +2040,8 @@ fn referent(
             .forward(name) => {
                 let next? = forward(state, n, result, name, path.ref)! else {
                     state.unit.*.body.rollback(mark);
-                    return value;
+                    return value while path.fuel == 0u32;
+                    return expand(state, file, call, root, value);
                 }
                 result = next;
             },
@@ -2311,6 +2320,30 @@ test forwarded_refcell_selector_keeps_both_actual_bounds {
         let .local_read(slot) = value else { std.panic.panic("argument"); }
         std.panic.assert_eq(slot.index(), 2usize - i);
     }
+}
+
+test receiver_only_forwarding_keeps_nested_refcell_selector {
+    var code = 0u16;
+    let source =
+        "pub struct Range where T { pub start:T, pub end:T, } "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "struct Inner { p:*u8, } impl Inner { "
+        "spec fn part(*self) -> MemoryView { self.p.*'refcell(0usize..2usize) } } "
+        "struct Middle { inner:Inner, } impl Middle { "
+        "spec fn region(*self) -> MemoryView { self.inner.part() } } "
+        "struct Outer { middle:Middle, } impl Outer { "
+        "spec fn storage(*self) -> MemoryView { self.middle.region() } } "
+        "fn inspect(o:*Outer) where outcomes read(o.storage()) {}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("nested selector {} {}", code, err'tag_name),
+    }
+    let facts = body.contracts.outcomes_exprs;
+    let root = ExprId.new(body.extra_slice()[facts.start_usize()].*).unwrap();
+    let item = BodyExprView<.body = body.ref> { id: root }
+    let .spec_op(.atomic_effect { view: cell?, ... }) = item else { std.panic.panic("effect"); }
+    let view = BodyExprView<.body = body.ref> { id: cell }
+    let .spec_op(.cell { range, ... }) = view else { std.panic.panic("missing cell"); }
+    std.panic.assert(range.is_some());
 }
 
 test transparent_effect_helper_keeps_its_argument_and_join {
