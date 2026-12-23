@@ -222,7 +222,9 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
         *self,
         unit: AnalUnit,
         compute: %c fn(*PerThread<fcu>, AnalUnit) -> !QueryErr UnitResult,
-    ) -> !QueryErr UnitResult where c: Type.vars.Closure {
+    ) -> !QueryErr UnitResult
+    where c: Type.vars.Closure, requires nonescaping_args(compute)
+    {
         let word = self.acquire(unit)! match {
             .claimed(w) => w,
             .cached(hit) => return hit,
@@ -251,6 +253,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
     ) -> !QueryErr UnitResult
     where
         c: Type.vars.Closure,
+        requires nonescaping_args(compute),
         outcomes
             modify(self, compute'cell)
                 and read(.heap, .external)

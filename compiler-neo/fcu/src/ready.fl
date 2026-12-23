@@ -17,7 +17,7 @@ use std.sync.{AtomicUsize, Mutex, Send}
 pub struct ReadyRoot {
     pub unit: AnalUnit,
     pub inputs: Vec<Observation>,
-    pub compute: fn(*DenseDeclTable, AnalUnit) -> !QueryErr UnitResult,
+    pub compute: refines { nonescaping_args(itself) } (fn(*DenseDeclTable, AnalUnit) -> !QueryErr UnitResult),
 }
 
 -- Owned observations and a noncapturing function can move between workers.
