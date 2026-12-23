@@ -77,29 +77,34 @@ where
     requires SA :- Allocator,
     quote salloc: lift *SA,
 {
-    var builder = Builder<A, allocator, map, file, AA, aalloc, RA, ralloc, SA, salloc> {
-        ast: ast,
-        resolved: resolved,
-        strings: strings,
-        hir: hir,
-        pending: Vec<HirNodeId, .A = A, .allocator = allocator>.new(),
-        stack: Vec<Frame, .A = A, .allocator = allocator>.new(),
-        issues: Vec<CompilerDiag, .A = A, .allocator = allocator>.new(),
-        locals: Vec<Local, .A = A, .allocator = allocator>.new(),
-        storage: Vec<Storage, .A = A, .allocator = allocator>.new(),
-        origin: 0u32,
+    let issues = do {
+        var builder = Builder<A, allocator, map, file, AA, aalloc, RA, ralloc, SA, salloc> {
+            ast: ast,
+            resolved: resolved,
+            strings: strings,
+            hir: hir,
+            pending: Vec<HirNodeId, .A = A, .allocator = allocator>.new(),
+            stack: Vec<Frame, .A = A, .allocator = allocator>.new(),
+            issues: Vec<CompilerDiag, .A = A, .allocator = allocator>.new(),
+            locals: Vec<Local, .A = A, .allocator = allocator>.new(),
+            storage: Vec<Storage, .A = A, .allocator = allocator>.new(),
+            origin: 0u32,
+        }
+        builder.walk()!;
+        hash.compute_owner_hashes(hir, resolved, strings)!;
+        if map.name(file) is path? do {
+            hir.source_name.* = builder.intern(path)!;
+        }
+        builder.issues
     }
-    builder.walk()!;
-    hash.compute_owner_hashes(hir, resolved, strings)!;
-    if map.name(file) is path? do {
-        hir.source_name.* = builder.intern(path)!;
+    if hir.source_name.is_some() {
         for i in 0usize..map.line_count(file).unwrap_or(0usize) {
             let start = map.line(file, i).unwrap().byte_start;
             break while start > u32.MAX.as(usize) or i >= u32.MAX.as(usize);
             hir.line_starts.try_push(start.as(u32))!;
         }
     }
-    for issue in builder.issues {
+    for issue in issues {
         emit_diag(issue)#;
     }
 }

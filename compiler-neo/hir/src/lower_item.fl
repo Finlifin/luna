@@ -142,6 +142,8 @@ where
         }
 
         let key = ast.symbol(frame.node);
+        let flags = ast.fn_modifiers(frame.node);
+        let vis = ast.visibility(frame.node);
         var named = kind match {
             .impl_def or .impl_trait_def or .derive_def => key,
             _ => null,
@@ -157,8 +159,6 @@ where
             }
         }
 
-        let flags = ast.fn_modifiers(frame.node);
-        let vis = ast.visibility(frame.node);
         let body = self.owner_body(frame.node, children);
         let transparent = kind match {
             .fn_def
