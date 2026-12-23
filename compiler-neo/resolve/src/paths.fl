@@ -8,8 +8,11 @@ use std.ffi.{CStr, c, with_cstr}
 use std.path.{Path, PathBuf, join_paths}
 use std.prelude.*;
 
+-- POSIX realpath never retains path. A supplied raw C destination is
+-- external storage. With a null destination the caller owns a fresh buffer.
 ^attrs.abi(.c)
-unsafe fn realpath(path: *u8, out: ?c.Ptr<u8>) -> ?c.Ptr<u8>;
+unsafe fn realpath(path: *u8, out: ?c.Ptr<u8>) -> &out'reach ?c.Ptr<u8>
+where outcomes read(path) and write(.external) and system();
 
 ^attrs.abi(.c)
 unsafe fn free(buf: c.Ptr<u8>);
@@ -88,6 +91,11 @@ test package_paths {
         _ => std.panic.panic("missing cwd"),
     }
     std.panic.assert(root.as_str().starts_with("/"));
+    let same = canonical("./.")! {
+        _ => std.panic.panic("failed to canonicalize cwd"),
+    }
+    std.panic.assert(root.as_str() == same.as_str());
+    std.panic.assert(canonical(".\0/") matches error ManifestErr.InvalidPathEscape);
     std.panic.assert(check_relative(".", "src/../main.fl") matches error ManifestErr.InvalidPathEscape);
     std.panic.assert(check_relative(".", "src/new.fl") matches _!);
     std.panic.assert(not contained("/pkg", "/pkg_other"));
