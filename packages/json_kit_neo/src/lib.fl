@@ -159,6 +159,44 @@ fn expect_skip_error(text: str, code: JsonErr) {
     expect(reader.remaining() == before);
 }
 
+fn expect_skip_failure_at(text: str, code: JsonErr, remaining: usize) {
+    var reader = JsonReader.from_str(text);
+    expect(reader.ref.skip_value(0usize, 64usize).contains_err(code));
+    expect(reader.remaining() == remaining);
+}
+
+test neo_skip_tracks_separators_and_depth {
+    var nested = JsonReader.from_str(" [ { \"a\" : true, \"b\": null }, [], false ] tail");
+    nested.ref.skip_value(0usize, 2usize)! { _ => fail(), }
+    expect(nested.remaining() == 5usize);
+    var limited = JsonReader.from_str("[ [] ]");
+    expect(limited.ref.skip_value(0usize, 1usize).contains_err(JsonErr.DepthLimitExceeded));
+    expect(limited.remaining() == 4usize);
+    expect_skip_failure_at("[true, ]", JsonErr.SyntaxError, 1usize);
+    expect_skip_failure_at("{\"x\":1, }", JsonErr.TypeMismatch, 1usize);
+    expect_skip_failure_at("{\"x\" 1}", JsonErr.SyntaxError, 2usize);
+    expect_skip_failure_at("[true }", JsonErr.SyntaxError, 1usize);
+    expect_skip_failure_at("[1, ", JsonErr.UnexpectedEof, 0usize);
+    expect_skip_failure_at("[ ", JsonErr.UnexpectedEof, 0usize);
+    expect_skip_failure_at("[1, 03]", JsonErr.InvalidNumber, 3usize);
+    expect_skip_failure_at("[false, \"\\q\"]", JsonErr.InvalidEscape, 5usize);
+}
+
+test neo_peek_ws_byte_stops_before_controls_and_preserves_the_token {
+    var reader = JsonReader.from_str(" \r\n\t[");
+    expect(reader.ref.peek_ws_byte().contains(0x5Bu8));
+    expect(reader.remaining() == 1usize);
+    expect(reader.ref.peek_ws_byte().contains(0x5Bu8));
+    expect(reader.remaining() == 1usize);
+    var control = JsonReader.from_str(" \x{01}");
+    expect(control.ref.peek_ws_byte().contains(1u8));
+    expect(control.remaining() == 1usize);
+    var empty = JsonReader.from_str(" \t");
+    expect(empty.ref.peek_ws_byte().contains_err(JsonErr.UnexpectedEof));
+    expect(empty.is_eof());
+    expect(empty.ref.peek_ws_byte().contains_err(JsonErr.UnexpectedEof));
+}
+
 test neo_skip_validates_string_boundaries_and_escapes {
     let valid = [
         "\"\"",
