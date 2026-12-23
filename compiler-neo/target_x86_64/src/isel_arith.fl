@@ -2902,6 +2902,28 @@ where
         dst
     }
 
+    -- Equality of a modular difference with zero is equality of its two
+    -- operands. Match the selected width, not the source type alone. Keep
+    -- the SUB for other users and let MachIR DCE drop it when redundant.
+    fn difference_inputs(*self, result: VReg, w32: bool) -> ?Tuple<VReg, VReg> {
+        let id? = self.func.vreg_def_inst.get(result.index()).unwrap() else { return null; }
+        let row? = self.func.inst_row(id) else { return null; }
+        let op = if w32 { X86MachOp.sub_rr32 } else { X86MachOp.sub_rr64 }
+        return null while row.opcode != op.code();
+        let ops = self.func.inst_operands(id);
+        return null while ops.len() != 3usize or ops[0usize].*.as_vreg() != result;
+        let tied? = ops[1usize].*.as_vreg() else { return null; }
+        let rhs? = ops[2usize].*.as_vreg() else { return null; }
+        -- Use the original SSA value, never extend the destructive
+        -- two-address temporary across the subtraction.
+        let copy? = self.func.vreg_def_inst.get(tied.index()).unwrap() else { return null; }
+        return null while self.func.inst_row(copy).unwrap().opcode != X86MachOp.mov_rr64.code();
+        let src = self.func.inst_operands(copy);
+        return null while src.len() != 2usize or src[0usize].*.as_vreg() != tied;
+        let lhs? = src[1usize].*.as_vreg() else { return null; }
+        (lhs, rhs)
+    }
+
     fn try_lower_scalar_cmp(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -3027,6 +3049,19 @@ where
             }
         } else {
             self.node_const_of(rhs_v)
+        }
+        if branch_only and rhs_imm_opt == 0i32 and not is_sub32
+            and (cmp_kind == .eq or cmp_kind == .ne or cmp_kind == .ugt or cmp_kind == .ule)
+        {
+            let equal = cmp_kind == .eq or cmp_kind == .ule;
+            let cc = if equal { CondCode.e } else { CondCode.ne }
+            self.node_cmp_cc.set(out_slot, cc.raw_u8());
+            if self.difference_inputs(l_r, is_w32) is (left, right)? do {
+                self.node_cmp_lhs.set(out_slot, left);
+                self.node_cmp_rhs.set(out_slot, right);
+                self.node_cmp_imm.set(out_slot, null);
+                return;
+            }
         }
         let cmp_imm_op = if is_w32 { X86MachOp.cmp_ri32_w32 } else { X86MachOp.cmp_ri32 }
         let cmp_rr_op = if is_w32 { X86MachOp.cmp_rr32 } else { X86MachOp.cmp_rr64 }

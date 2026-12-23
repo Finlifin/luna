@@ -975,6 +975,38 @@ test native_opt_arithmetic {
     assert_native_tpde_and_max_opt_exit("opt-arithmetic", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_difference_zero_conditions {
+    let source =
+        "fn same(a: u64, b: u64) -> i32 {\n"
+        "    return 1i32 while a.wrapping_sub(b) == 0u64;\n"
+        "    2i32\n"
+        "}\n"
+        "fn different(a: u32, b: u32) -> i32 {\n"
+        "    return 1i32 while a.wrapping_sub(b) > 0u32;\n"
+        "    2i32\n"
+        "}\n"
+        "fn keep(a: u64, b: u64) -> u64 {\n"
+        "    let distance = a.wrapping_sub(b);\n"
+        "    return 17u64 while distance <= 0u64;\n"
+        "    distance\n"
+        "}\n"
+        "fn negative(a: i64, b: i64) -> i32 {\n"
+        "    return 1i32 while a.wrapping_sub(b) < 0i64;\n"
+        "    2i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while same(0u64, 4294967296u64) != 2i32;\n"
+        "    return 2i32 while same(u64.MAX, u64.MAX) != 1i32;\n"
+        "    return 3i32 while different(0u32, 1u32) != 1i32;\n"
+        "    return 4i32 while different(1u32, 1u32) != 2i32;\n"
+        "    return 5i32 while keep(0u64, 1u64) != u64.MAX;\n"
+        "    return 6i32 while keep(3u64, 3u64) != 17u64;\n"
+        "    return 7i32 while negative(i64.MIN, 1i64) != 2i32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-difference-zero", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_float {
     let source =
         "fn edge(a: f32, b: f32, c: f32, d: f32) -> f32 {\n"
