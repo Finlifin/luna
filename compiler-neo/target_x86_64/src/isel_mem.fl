@@ -45,7 +45,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    {- Emit unrolled 8/4/2/1-byte memory copy `[dst_ptr + dst_disp .. +n] = [src_ptr + src_disp .. +n]`. -}
+    {- Emit an exact-width memory copy `[dst_ptr + dst_disp .. +n] = [src_ptr + src_disp .. +n]`. -}
     fn try_emit_multiword_copy(
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
@@ -55,7 +55,10 @@ where
         src_disp: i32,
         byte_len: u32,
         mem_chain: u16,
+        .snapshot: bool = false,
     ) -> ![AllocErr, X86CodegenErr] void {
+        -- Capture every source word before writing a possibly overlapping result.
+        var pending = Vec<MachInstId, .A = A, .allocator = alloc>.new();
         var off: u32 = 0u32;
         while off < byte_len {
             let rem = byte_len - off;
@@ -103,9 +106,10 @@ where
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             insts.try_push(lid)!;
-            insts.try_push(sid)!;
+            if snapshot { pending.try_push(sid)!; } else { insts.try_push(sid)!; }
             off += step;
         }
+        for i in 0usize..pending.len() { insts.try_push(pending[i].*)!; }
     }
 
     fn try_lower_const_str(
@@ -727,6 +731,7 @@ where
         nid: FlowNodeId,
         hot: FlowNodeHotRow,
         out_slot: usize,
+        .result_disp: ?i32 = null,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -818,6 +823,12 @@ where
             (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
         }
         if width_hint > 8u32 {
+            if result_disp is offset? do {
+                self.try_emit_multiword_copy(
+                    insts, dst, offset, base_r, total_disp, width_hint, mem_chain, .snapshot = true,
+                )!;
+                return;
+            }
             -- `#212` §3: multi-word aggregate load into stack-home slot, yielding slot address.
             let aligned_sz = (width_hint + 7u32) / 8u32 * 8u32;
             let slot_id = self
