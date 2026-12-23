@@ -1064,6 +1064,20 @@ test native_opt_bound {
         "    a + b + c\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("opt-bound", source, 42i32);
+
+    let path = std.fmt.format("/tmp/luna-bound-{}.fl", std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: path.as_str() }
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let text = dump.payload.as_str();
+    std.panic.assert_eq(count_substr(text, "(flow-graph (symbol \"flurry_bound_"), 2usize);
+    std.panic.assert(text.contains("(flow-graph (symbol \"flurry_arm_"));
 }
 
 test native_opt_arms {

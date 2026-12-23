@@ -94,6 +94,13 @@ fn dump_or_emit_flow_ir(
         let disp = FlowDisplay { graph: session.lowered[i].flow, pool: fc.pool, strings: fc.strings }
         std.fmt.format_into(rendered.ref, "{}", disp);
     }
+    -- These graphs are emitted as independent functions and can contain
+    -- the entire hot path after direct-handler specialization.
+    for i in 0usize..session.synth_helpers.len() {
+        rendered.push_str("\n  ");
+        let disp = FlowDisplay { graph: session.synth_helpers[i].graph, pool: fc.pool, strings: fc.strings }
+        std.fmt.format_into(rendered.ref, "{}", disp);
+    }
     rendered.push_str(")\n");
 
     if cmd == .dump_cmd(.flow_ir) {
