@@ -519,6 +519,36 @@ test p13_wave4_loop_helper_inlines_zero_calls_and_eliminates_loop_slots {
     std.panic.assert(not kl_body.contains("x86.call_sym"));
 }
 
+test max_opt_revisits_callers_after_deep_leaf_specialization {
+    let path = std.fmt.format("/tmp/luna-inline-chain-{}.fl", std.process.id());
+    let source =
+        "fn outer(x: u32) -> u32 { step(x) + 2u32 } "
+        "fn step(x: u32) -> u32 { scale(x) + 1u32 } "
+        "fn scale(x: u32) -> u32 { triple(x) + 3u32 } "
+        "fn triple(x: u32) -> u32 { x * 3u32 } "
+        "pub fn main() -> i32 { outer(12u32).as(i32) }";
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let request = SemanticRequest { path: path.as_str() }
+    let run = engine.execute_semantic(.run_cmd, request).unwrap();
+    std.panic.assert(run.diagnostics.is_empty());
+    std.panic.assert_eq(run.exit_code, 42i32);
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), request).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let (_, tail) = dump.payload.as_str().split_once("(flow-graph (symbol \"main\")").unwrap();
+    let body = if tail.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        tail
+    }
+    std.panic.assert(not body.contains("(op apply_direct)"));
+}
+
 fn count_substr(haystack: str, needle: str) -> usize {
     return 0usize while needle.is_empty();
     var rest = haystack;

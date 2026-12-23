@@ -432,9 +432,32 @@ where
     requires separated(metas, summaries),
     requires separated(flows, summaries),
 {
+    -- Index by physical symbol, retaining the original first-match order.
+    -- Only revisit callers whose imports changed in the preceding round.
+    var positions = std.collections.HashMap<SymId, usize>.with_capacity(unit_syms.len());
+    var changed_at = Vec<u32>.with_capacity(unit_syms.len());
+    for i in 0usize..unit_syms.len() {
+        let sym = unit_syms[i].*;
+        if not positions.contains_key(sym) {
+            let _ = positions.insert(sym, i);
+        }
+        changed_at.push(0u32);
+    }
     for round in 0u32..MAX_INLINE_ROUNDS {
         var any_inlined = false;
         for i in 0usize..metas.len() {
+            if round > 0u32 {
+                let imports = metas[i].import_syms;
+                var dirty = false;
+                for j in 0usize..imports.len() {
+                    let callee? = positions.get(imports.get(j).unwrap()) else { continue; }
+                    if changed_at[callee].* >= round {
+                        dirty = true;
+                        break;
+                    }
+                }
+                continue while not dirty;
+            }
             flows.push(null);
             let _ = flows.swap(i, flows.len() - 1usize);
             let slot_opt? = flows.pop() else { return error DriverErr.CompilationFailed; }
@@ -450,7 +473,8 @@ where
                 flow_features,
                 u.link_attrs.is_cold.*,
                 m.frame_est_bytes.*,
-                unit_syms,
+                positions.ref,
+                changed_at.as_slice(),
                 flows,
                 summaries,
                 m.dep_summary_hashes,
@@ -464,6 +488,7 @@ where
             m.frame_est_bytes.* = round_res.frame_est;
             if round_res.inlined > 0u32 {
                 any_inlined = true;
+                changed_at[i].* = round + 1u32;
                 let prof = m.plan.profile.*.unwrap_or(.debug);
                 pre_inline_clean_flow(caller_flow.ref, prof, .fc = fc)!;
                 let refreshed =

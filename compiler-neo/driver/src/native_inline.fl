@@ -71,7 +71,7 @@ use std.prelude.*;
 
 pub const MAX_INLINE_SLICE_NODES: u32 = 48u32;
 pub const MAX_INLINE_ALWAYS_SLICE_NODES: u32 = 96u32;
-pub const MAX_INLINE_ROUNDS: u32 = 2u32;
+pub const MAX_INLINE_ROUNDS: u32 = 8u32;
 
 fn is_direct_self_recursive(unit: *IirUnit) -> bool {
     let me = unit.physical_key.*;
@@ -260,6 +260,13 @@ fn pre_inline_clean_flow(graph: *FlowGraph, profile: OptProfile, .fc: ?*Fcu = nu
             let dmsg = std.fmt.format("pre-inline if_convert failed: {}", e'tag_name);
             return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str());
         },
+    }
+    -- Discard unreachable exits (for instance a zero-sized layout arm) before
+    -- testing the single-return invariant of the structured graph splicer.
+    if profile == .max_opt and graph.node_count() <= MAX_INLINE_ALWAYS_SLICE_NODES.as(usize) {
+        let _ = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
+            e => return error fail_midend(fc, decl, "max-opt pre-inline sccp", e'tag_name),
+        }
     }
     let _dce = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
         e => {
@@ -1369,7 +1376,8 @@ fn run_cross_cgu_inlining_round(
     caller_features: FlowIsaMask,
     caller_is_cold: bool,
     caller_frame_est: u32,
-    all_syms: Slice<SymId>,
+    positions: *std.collections.HashMap<SymId, usize>,
+    changed_at: Slice<u32>,
     callee_graphs: *Vec<?FlowGraph>,
     summaries: *Vec<InlineSummary>,
     dep_hashes: *Vec<Digest128>,
@@ -1394,55 +1402,53 @@ where
         let imp_idx = caller.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
         continue while imp_idx >= caller_imports.len();
         let callee_sym = caller_imports[imp_idx].*;
+        let si? = positions.get(callee_sym) else { continue; }
+        -- A rejected leaf cannot become spliceable until its summary changes.
+        continue while changed_at[si].* < round;
         let in_loop = region_is_inside_loop(caller, hot.region);
-
-        for si in 0usize..all_syms.len() {
-            continue while all_syms[si].* != callee_sym;
-            let callee_sum = summaries.get_ref(si).unwrap();
-            continue while callee_sum.callee_key.* == caller.physical_key.*;
-            let cfg = InlineGateConfig {
-                caller_features: caller_features,
-                caller_budget: FrameBudget {
-                    current_est_bytes: frame_est,
-                    certified_max_bytes: caller_plan.max_frame_bytes.*,
-                },
-                caller_is_cold: caller_is_cold,
-                current_depth: round,
-                cost_budget: DEFAULT_INLINE_COST_BUDGET,
-            }
-            var did_splice = false;
-            if si < callee_graphs.len() {
-                callee_graphs.push(null);
-                let _ = callee_graphs.swap(si, callee_graphs.len() - 1usize);
-                if callee_graphs.pop() is cg_slot? do {
-                    if cg_slot is cg_val? do {
-                        var callee_flow = cg_val;
-                        let splice_res =
-                            try_splice_callee_graph(
-                                pool,
-                                caller,
-                                nid,
-                                callee_flow.ref,
-                                callee_sum,
-                                cfg,
-                                in_loop,
-                            );
-                        callee_graphs.push(callee_flow);
-                        let _ = callee_graphs.swap(si, callee_graphs.len() - 1usize);
-                        let _ = callee_graphs.pop();
-                        did_splice = splice_res!;
-                    }
+        let callee_sum = summaries.get_ref(si).unwrap();
+        continue while callee_sum.callee_key.* == caller.physical_key.*;
+        let cfg = InlineGateConfig {
+            caller_features: caller_features,
+            caller_budget: FrameBudget {
+                current_est_bytes: frame_est,
+                certified_max_bytes: caller_plan.max_frame_bytes.*,
+            },
+            caller_is_cold: caller_is_cold,
+            current_depth: round,
+            cost_budget: DEFAULT_INLINE_COST_BUDGET,
+        }
+        var did_splice = false;
+        if si < callee_graphs.len() {
+            callee_graphs.push(null);
+            let _ = callee_graphs.swap(si, callee_graphs.len() - 1usize);
+            if callee_graphs.pop() is cg_slot? do {
+                if cg_slot is cg_val? do {
+                    var callee_flow = cg_val;
+                    let splice_res =
+                        try_splice_callee_graph(
+                            pool,
+                            caller,
+                            nid,
+                            callee_flow.ref,
+                            callee_sum,
+                            cfg,
+                            in_loop,
+                        );
+                    callee_graphs.push(callee_flow);
+                    let _ = callee_graphs.swap(si, callee_graphs.len() - 1usize);
+                    let _ = callee_graphs.pop();
+                    did_splice = splice_res!;
                 }
             }
-            if not did_splice {
-                did_splice = try_splice_single_call(pool, caller, nid, callee_sum, cfg, in_loop)!;
-            }
-            if did_splice {
-                round_inlined += 1u32;
-                frame_est = frame_est.saturating_add(callee_sum.est_frame_delta_bytes.*);
-                dep_hashes.push(callee_sum.summary_hash.*);
-            }
-            break;
+        }
+        if not did_splice {
+            did_splice = try_splice_single_call(pool, caller, nid, callee_sum, cfg, in_loop)!;
+        }
+        if did_splice {
+            round_inlined += 1u32;
+            frame_est = frame_est.saturating_add(callee_sum.est_frame_delta_bytes.*);
+            dep_hashes.push(callee_sum.summary_hash.*);
         }
     }
     InlineRoundResult { inlined: round_inlined, frame_est: frame_est }
