@@ -109,10 +109,8 @@ impl Fcu {
         depth: usize,
     ) -> bool {
         if self.protocols.linear_trait.is_some_and(|linear| {
-            !self
-                .impl_index
-                .lookup_bucket(linear, TypeHeadKey::nominal(decl))
-                .is_empty()
+            self.impl_index
+                .has_bucket_entries(linear, TypeHeadKey::nominal(decl))
         }) {
             return true;
         }

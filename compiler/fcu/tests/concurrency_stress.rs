@@ -542,3 +542,32 @@ fn wait_graph_prunes_stale_edge_before_clear_wait() {
     assert!(wg.waiting_on[t1.index()].is_none());
     assert!(wg.waiting_on[t2.index()].is_some());
 }
+
+#[test]
+fn closed_trait_answers_follow_publication_and_database_identity() {
+    let first = Fcu::new(1);
+    let other = Fcu::new(1);
+    let tr = DeclId(800);
+    let ty = TermId::U32;
+    let head = fcu::TypeHeadKey::primitive(ty.0);
+    let check = |db: &Fcu, expected: Option<DeclId>| {
+        for _ in 0..2 {
+            assert_eq!(
+                db.impl_index.has_bucket_entries(tr, head),
+                expected.is_some()
+            );
+            assert_eq!(db.find_matching_trait_impl(tr, ty, &[], &[]), expected);
+            assert_eq!(db.type_satisfies_trait_impl(tr, ty), expected.is_some());
+        }
+    };
+    check(&first, None);
+    first.impl_index.publish_bucket(tr, head, vec![DeclId(801)]);
+    check(&first, Some(DeclId(801)));
+    first.impl_index.freeze();
+    check(&first, Some(DeclId(801)));
+    other.impl_index.publish_bucket(tr, head, Vec::new());
+    check(&other, None);
+    check(&first, Some(DeclId(801)));
+    first.impl_index.publish_bucket(tr, head, Vec::new());
+    check(&first, None);
+}

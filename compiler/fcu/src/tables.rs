@@ -868,26 +868,36 @@ impl FrozenImplIndex {
         self.has_post_freeze_dynamic.store(false, Ordering::Release);
     }
 
-    pub fn lookup_bucket(&self, trait_id: DeclId, head: TypeHeadKey) -> Vec<DeclId> {
+    fn with_bucket<R>(
+        &self,
+        trait_id: DeclId,
+        head: TypeHeadKey,
+        read: impl FnOnce(&[DeclId]) -> R,
+    ) -> R {
         let key = ImplBucketKey { trait_id, head };
         if !self.has_post_freeze_dynamic.load(Ordering::Acquire) {
             let frozen = self.frozen.read();
             if frozen.0.capacity() > 0 {
-                if let Some((start, len)) = frozen.0.get(key.stable_hash(), key) {
-                    let s = start as usize;
-                    let e = s + len as usize;
-                    if e <= frozen.1.len() {
-                        return frozen.1[s..e].to_vec();
-                    }
-                }
-                return Vec::new();
+                let entries = frozen
+                    .0
+                    .get(key.stable_hash(), key)
+                    .and_then(|(start, len)| {
+                        let start = start as usize;
+                        frozen.1.get(start..start.checked_add(len as usize)?)
+                    });
+                return read(entries.unwrap_or_default());
             }
         }
-        self.dynamic_buckets
-            .read()
-            .get(&key)
-            .map(|s| s.to_vec())
-            .unwrap_or_default()
+        let buckets = self.dynamic_buckets.read();
+        read(buckets.get(&key).map(|s| &s[..]).unwrap_or_default())
+    }
+
+    pub fn has_bucket_entries(&self, trait_id: DeclId, head: TypeHeadKey) -> bool {
+        self.with_bucket(trait_id, head, |entries| !entries.is_empty())
+    }
+
+    pub fn lookup_bucket(&self, trait_id: DeclId, head: TypeHeadKey) -> Vec<DeclId> {
+        self.with_bucket(trait_id, head, <[DeclId]>::to_vec)
     }
 
     /// Stack-allocated variant of [`Self::lookup_bucket`] avoiding heap allocation for small buckets.
@@ -896,25 +906,7 @@ impl FrozenImplIndex {
         trait_id: DeclId,
         head: TypeHeadKey,
     ) -> SmallVec<[DeclId; 4]> {
-        let key = ImplBucketKey { trait_id, head };
-        if !self.has_post_freeze_dynamic.load(Ordering::Acquire) {
-            let frozen = self.frozen.read();
-            if frozen.0.capacity() > 0 {
-                if let Some((start, len)) = frozen.0.get(key.stable_hash(), key) {
-                    let s = start as usize;
-                    let e = s + len as usize;
-                    if e <= frozen.1.len() {
-                        return SmallVec::from_slice(&frozen.1[s..e]);
-                    }
-                }
-                return SmallVec::new();
-            }
-        }
-        self.dynamic_buckets
-            .read()
-            .get(&key)
-            .map(|s| SmallVec::from_slice(s))
-            .unwrap_or_default()
+        self.with_bucket(trait_id, head, SmallVec::from_slice)
     }
 
     pub fn lookup_blankets(&self, trait_id: DeclId) -> Vec<DeclId> {

@@ -610,6 +610,47 @@ pub type TypePropsEpoch = (
     Option<DeclId>,
 );
 
+// Workers revisit the same closed trait obligations for almost every use of a
+// local. Keep only value IDs in this bounded front cache. An FCU can move, or a
+// later compilation can reuse its address, so pointer identity is insufficient.
+static NEXT_RESOLUTION_DOMAIN: AtomicU64 = AtomicU64::new(1);
+type TraitEpoch = (u64, u64, u64, u64);
+type TraitKey = (u64, TraitEpoch, DeclId, TermId);
+
+struct RecentTraits<T: Copy> {
+    slots: [std::cell::Cell<Option<(TraitKey, T)>>; 128],
+}
+
+impl<T: Copy> RecentTraits<T> {
+    const fn new() -> Self {
+        Self {
+            slots: [const { std::cell::Cell::new(None) }; 128],
+        }
+    }
+
+    #[inline]
+    fn slot(&self, key: TraitKey) -> &std::cell::Cell<Option<(TraitKey, T)>> {
+        let hash = key.2.0.wrapping_mul(37) ^ key.3.0 ^ (key.3.0 >> 16);
+        &self.slots[hash as usize % self.slots.len()]
+    }
+
+    #[inline]
+    fn get(&self, key: TraitKey) -> Option<T> {
+        let (saved, value) = self.slot(key).get()?;
+        (saved == key).then_some(value)
+    }
+
+    #[inline]
+    fn put(&self, key: TraitKey, value: T) {
+        self.slot(key).set(Some((key, value)));
+    }
+}
+
+thread_local! {
+    static RECENT_MATCHES: RecentTraits<Option<DeclId>> = const { RecentTraits::new() };
+    static RECENT_SAT: RecentTraits<bool> = const { RecentTraits::new() };
+}
+
 /// The Flurry Compilation Unit (`Fcu`) — Layer 1 shared compilation database.
 ///
 /// Strictly `Send + Sync` with zero `unsafe impl Sync` hacks and zero global cloning
@@ -647,6 +688,7 @@ pub struct Fcu {
         rustc_hash::FxHashMap<(DeclId, TermId, smallvec::SmallVec<[TermId; 4]>), bool>,
     >,
     comptime_pred_epoch: AtomicU64,
+    resolution_domain: u64,
     trait_sat_cache: parking_lot::RwLock<(
         (u64, u64, u64, u64),
         rustc_hash::FxHashMap<(DeclId, TermId), bool>,
@@ -738,6 +780,9 @@ impl Fcu {
             comptime_memo: ComptimeMemoTable::new(),
             comptime_pred_cache: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             comptime_pred_epoch: AtomicU64::new(0),
+            resolution_domain: NEXT_RESOLUTION_DOMAIN
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .expect("exhausted compilation identities"),
             trait_sat_cache: parking_lot::RwLock::new((
                 (0, 0, 0, 0),
                 rustc_hash::FxHashMap::default(),
@@ -1197,10 +1242,15 @@ impl Fcu {
         let cacheable = proven_copy_rigids.is_empty() && proven_linear_rigids.is_empty();
         let epoch = if cacheable {
             let e = self.trait_resolution_epoch();
+            let key = (self.resolution_domain, e, trait_decl, ty);
+            if let Some(cached) = RECENT_MATCHES.with(|recent| recent.get(key)) {
+                return cached;
+            }
             let guard = self.trait_match_cache.read();
             if guard.0 == e
                 && let Some(&cached) = guard.1.get(&(trait_decl, ty))
             {
+                RECENT_MATCHES.with(|recent| recent.put(key, cached));
                 return cached;
             }
             e
@@ -1220,6 +1270,8 @@ impl Fcu {
             )
             .map(|(decl, _)| decl);
         if cacheable && self.trait_resolution_epoch() == epoch {
+            RECENT_MATCHES
+                .with(|recent| recent.put((self.resolution_domain, epoch, trait_decl, ty), res));
             let mut guard = self.trait_match_cache.write();
             if guard.0 != epoch {
                 guard.0 = epoch;
@@ -1293,10 +1345,15 @@ impl Fcu {
     pub fn type_satisfies_trait_impl(&self, trait_decl: DeclId, ty: TermId) -> bool {
         let epoch = self.trait_resolution_epoch();
         {
+            let key = (self.resolution_domain, epoch, trait_decl, ty);
+            if let Some(cached) = RECENT_SAT.with(|recent| recent.get(key)) {
+                return cached;
+            }
             let guard = self.trait_sat_cache.read();
             if guard.0 == epoch
                 && let Some(&cached) = guard.1.get(&(trait_decl, ty))
             {
+                RECENT_SAT.with(|recent| recent.put(key, cached));
                 return cached;
             }
         }
@@ -1311,6 +1368,8 @@ impl Fcu {
             &mut visited,
         );
         if self.trait_resolution_epoch() == epoch {
+            RECENT_SAT
+                .with(|recent| recent.put((self.resolution_domain, epoch, trait_decl, ty), res));
             let mut guard = self.trait_sat_cache.write();
             if guard.0 != epoch {
                 guard.0 = epoch;
