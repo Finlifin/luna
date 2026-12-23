@@ -887,6 +887,10 @@ where
                 break;
             }
         }
+        var imports = m.import_syms;
+        if backend == .max_opt and prof == .max_opt {
+            native_finite.fold_byte_selections(fc, flow.ref, imports.ref, rodata.ref)!;
+        }
         optimize_flow_midend(
             flow.ref,
             plan.ref,
@@ -906,7 +910,7 @@ where
                     plan: plan,
                     inline_hint: m.inline_hint,
                     flow: flow,
-                    import_syms: m.import_syms,
+                    import_syms: imports,
                     call_facts: m.call_facts,
                     dep_summary_hashes: m.dep_summary_hashes,
                 },

@@ -4,12 +4,15 @@
     operation, mutable memory, a trap or a missing value cancels the rewrite.
 -}
 use luna_base.SymId;
+use luna_fcu.Fcu;
+use requests.DriverErr;
 use luna_flow_ir.{
     FlowGraph, FlowRegionId, FlowNodeId, FlowValId, FlowIntBinOp, FlowCmpKind,
+    FlowNodeFlags, FlowNodeHotRow, StateChainId,
     OverflowMode, FLOW_RET_ABI_SCALAR,
 }
 use luna_iir.IirUnit;
-use luna_pool.TermId;
+use luna_pool.{TermId, RuntimeEnvId, TypeId}
 use native_rodata.RodataTable;
 use std.prelude.*;
 
@@ -55,11 +58,14 @@ impl Evaluation {
 
     fn region(
         *self, g: *FlowGraph, r: FlowRegionId, imports: Slice<SymId>, data: *RodataTable, depth: usize,
+        .begin: usize = 0usize, .end: ?usize = null,
     ) -> ?Cell {
         return null while depth > 12usize;
         let row = g.region_row(r)?;
         return null while depth != 0usize and row.args.len_usize() != 0usize;
-        for k in 0usize..row.nodes.len_usize() {
+        let limit = end.unwrap_or(row.nodes.len_usize());
+        return null while limit > row.nodes.len_usize() or begin > limit;
+        for k in begin..limit {
             let id = FlowNodeId.new(g.extra_word(row.nodes.start_usize() + k)?)?;
             let hot = g.hot_row(id)?;
             continue while hot.flags.is_dead;
@@ -80,7 +86,7 @@ impl Evaluation {
             let p = g.decode_packet(id)?;
             let a = g.packet_val_in(p, 0usize)?;
             if op == .early_exit {
-                return null while depth != 0usize or k + 1usize != row.nodes.len_usize()
+                return null while end.is_some() or depth != 0usize or k + 1usize != row.nodes.len_usize()
                     or p.val_in.len_usize() != 1usize or g.packet_aux(p, 0usize) != FLOW_RET_ABI_SCALAR;
                 return self.read(a);
             }
@@ -148,6 +154,7 @@ impl Evaluation {
             let x = lhs.bits;
             let value = op match {
                 .bit_slice => {
+                    return null while p.val_in.len_usize() != 1usize;
                     let lo = g.packet_aux(p, 0usize)?;
                     let hi = g.packet_aux(p, 1usize)?;
                     return null while hi > 64u32 or hi <= lo;
@@ -188,6 +195,11 @@ impl Evaluation {
             }
             self.save(id, number(value));
         }
+        if end.is_some() {
+            return null while limit == begin;
+            let last = g.extra_word(row.nodes.start_usize() + limit - 1usize)?;
+            return self.read(FlowValId.out_at(last)?);
+        }
         return null while depth == 0usize or row.results.len_usize() != 1usize;
         self.read(FlowValId.new(g.extra_word(row.results.start_usize())?)?)
     }
@@ -224,4 +236,154 @@ fn byte_predicate(
     }
     return null while mask == 0u64;
     (first, last, mask)
+}
+
+-- A checked selection on a freshly produced byte often expands into a
+-- hierarchy of masks and branches. Evaluate the whole scalar selection
+-- for every input. The source itself (including reads and error checks)
+-- remains in place and is evaluated exactly once.
+fn checked_byte_map(
+    g: *FlowGraph,
+    rid: FlowRegionId,
+    input: FlowValId,
+    begin: usize,
+    end: usize,
+    id: FlowNodeId,
+    imports: Slice<SymId>,
+    data: *RodataTable,
+) -> ?Vec<u8> {
+    let pkt = g.decode_packet(id)?;
+    return null while pkt.val_in.len_usize() != 3usize
+        or g.packet_aux(pkt, 0usize) != FlowIntBinOp.cmov_select.code();
+    let a = g.packet_val_in(pkt, 1usize)?;
+    let b = g.packet_val_in(pkt, 2usize)?;
+    return null while a != input and b != input;
+    let other = if a == input { b } else { a }
+    return null while other.is_region_arg();
+    let c = g.hot_row(FlowNodeId.from_index(other.slot_index())?)?;
+    return null while c.op != .const_int or c.data > 255u64;
+    var eval = Evaluation {
+        arg: input, fuel: 16_384usize, input: 0u64, slots: Vec<Cell>.with_capacity(g.node_count()),
+    }
+    for _ in 0usize..g.node_count() { eval.slots.push(number(0u64)); }
+    var bytes = Vec<u8>.with_capacity(256usize);
+    for i in 0u64..256u64 {
+        eval.input = i;
+        let value = eval.ref.region(g, rid, imports, data, 0usize, .begin = begin, .end = end)?;
+        return null while value.base.is_some() or (value.bits != i and value.bits != c.data);
+        bytes.push(value.bits.as(u8));
+    }
+    bytes
+}
+
+fn emit_lookup(
+    fc: *Fcu,
+    g: *FlowGraph,
+    rid: FlowRegionId,
+    nodes: *Vec<u32>,
+    input: FlowValId,
+    id: FlowNodeId,
+    index: u32,
+) -> !DriverErr void {
+    let word = TypeId.from_term(fc.pool, TermId.ty_u64).unwrap();
+    let none = Slice<StateChainId>.empty();
+    var cold = g.cold_row(id).unwrap();
+    cold.proof_tag = 0u32;
+    cold.dialect_op = null;
+    var node = FlowNodeHotRow {
+        op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: rid, result_ty: word, data: 255u64,
+    }
+    let mask = g.append_node(node, cold, RuntimeEnvId.empty);
+    nodes.push(mask.raw_u32());
+    node.op = .const_addr;
+    node.data = index.as(u64);
+    let base = g.append_node(node, cold, RuntimeEnvId.empty);
+    nodes.push(base.raw_u32());
+    let base_v = FlowValId.out_at(base.raw_u32()).unwrap();
+    let mask_v = FlowValId.out_at(mask.raw_u32()).unwrap();
+    node.op = .int_binary;
+    node.flags = FlowNodeFlags.PURE_PACKET;
+    node.data = g.encode_packet(
+        [input, mask_v].as_slice(), none, [word].as_slice(), none,
+        [FlowIntBinOp.bit_and.code(), OverflowMode.wrapping.code()].as_slice(),
+    );
+    let low = g.append_node(node, cold, RuntimeEnvId.empty);
+    nodes.push(low.raw_u32());
+    let byte = FlowValId.out_at(low.raw_u32()).unwrap();
+    node.data = g.encode_packet(
+        [base_v, byte].as_slice(), none, [word].as_slice(), none,
+        [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+    );
+    let ptr = g.append_node(node, cold, RuntimeEnvId.empty);
+    nodes.push(ptr.raw_u32());
+    let addr = FlowValId.out_at(ptr.raw_u32()).unwrap();
+    -- A masked byte indexes exactly 256 immutable bytes. The result keeps
+    -- its original representation and all users keep the same value ID.
+    node.op = .mem_load;
+    node.result_ty = g.hot_row(id).unwrap().result_ty;
+    node.data = g.encode_packet(
+        [addr].as_slice(), none, [node.result_ty].as_slice(), none, [0u32, 1u32].as_slice(),
+    );
+    g.try_update_hot_row(id, node)! { _ => return error DriverErr.CompilationFailed, }
+}
+
+fn fold_byte_selections(
+    fc: *Fcu, g: *FlowGraph, imports: *Vec<SymId>, data: *RodataTable,
+) -> !DriverErr void {
+    return while g.node_count() < 12usize or g.node_count() > 4096usize;
+    var budget = 8usize;
+    for ri in 0usize..g.region_count() {
+        let rid = FlowRegionId.from_index(ri).unwrap();
+        var row = g.region_row(rid).unwrap();
+        continue while row.nodes.len_usize() < 10usize;
+        var input: ?FlowValId = null;
+        var begin = 0usize;
+        var has_index = false;
+        var nodes = Vec<u32>.new();
+        var copied = 0usize;
+        let start = row.nodes.start_usize();
+        for k in 0usize..row.nodes.len_usize() {
+            break while budget == 0usize;
+            let id = FlowNodeId.new(g.extra_word(start + k).unwrap()).unwrap();
+            let hot = g.hot_row(id).unwrap();
+            continue while hot.flags.is_dead;
+            if hot.flags.is_volatile or hot.flags.has_state_edge or not hot.flags.no_trap {
+                input = null;
+                continue;
+            }
+            -- Start at the first observation of the byte, not at its
+            -- definition. Intervening effects stay before this computation.
+            if hot.op == .bit_slice {
+                let pkt? = g.decode_packet(id) else { continue; }
+                let v? = g.packet_val_in(pkt, 0usize) else { continue; }
+                if v.is_node_out() and input != v {
+                    let origin = FlowNodeId.from_index(v.slot_index()).unwrap();
+                    if g.result_ty_of(origin).unwrap().term() == TermId.ty_u8 {
+                        input = v;
+                        begin = k;
+                        has_index = false;
+                    }
+                }
+            }
+            let src? = input else { continue; }
+            continue while k - begin >= 32usize;
+            if hot.op == .bit_index { has_index = true; }
+            continue while not has_index or hot.op != .int_binary or k - begin < 7usize;
+            budget -= 1usize;
+            let bytes? = checked_byte_map(g, rid, src, begin, k + 1usize, id, imports.as_slice(), data) else { continue; }
+            let sym = data.intern_byte_map(fc, bytes)!;
+            let index = imports.len().as(u32);
+            imports.push(sym);
+            for i in copied..k { nodes.push(g.extra_word(start + i).unwrap()); }
+            emit_lookup(fc, g, rid, nodes.ref, src, id, index)!;
+            copied = k;
+            input = null;
+        }
+        if copied > 0usize {
+            for i in copied..row.nodes.len_usize() { nodes.push(g.extra_word(start + i).unwrap()); }
+            row.nodes = g.push_extra_words(nodes.as_slice());
+            g.try_update_region_row(rid, row)! { _ => return error DriverErr.CompilationFailed, }
+        }
+        return while budget == 0usize;
+    }
 }

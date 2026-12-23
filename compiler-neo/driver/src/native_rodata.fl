@@ -232,9 +232,10 @@ struct FrozenImageEncoder {
     relocs: Vec<DataRelocEntry>,
 }
 
-impl FrozenCollector {
+impl RodataTable {
     fn intern_ro_blob(
         *self,
+        fc: *Fcu,
         prefix: str,
         bytes: Vec<u8>,
         relocs: Vec<DataRelocEntry>,
@@ -253,8 +254,8 @@ impl FrozenCollector {
             }
             h.finish_256()
         }
-        for i in 0usize..self.table.entries.len() {
-            let e = self.table.entries[i];
+        for i in 0usize..self.entries.len() {
+            let e = self.entries[i];
             if
                 not e.is_mutable.*
                     and e.digest.* == digest
@@ -264,9 +265,8 @@ impl FrozenCollector {
                 return e.sym.*;
             }
         }
-        let sym = format_digest_prefix_sym(self.fc.*, prefix, digest)!;
+        let sym = format_digest_prefix_sym(fc, prefix, digest)!;
         self
-            .table
             .entries
             .push(
                 RodataEntry {
@@ -281,6 +281,12 @@ impl FrozenCollector {
         sym
     }
 
+    fn intern_byte_map(*self, fc: *Fcu, bytes: Vec<u8>) -> !DriverErr SymId {
+        self.intern_ro_blob(fc, "__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 1u32)
+    }
+}
+
+impl FrozenCollector {
     -- Build the bounded truth table before parallel lowering. Use the
     -- checked encoding itself, including non-contiguous masks and ranges.
     -- Missing codes retain the full u32 invalid discriminant.
@@ -309,7 +315,7 @@ impl FrozenCollector {
                 bytes.push(word'bitvec[16..24].as(u8));
                 bytes.push(word'bitvec[24..32].as(u8));
             }
-            let symbol = self.intern_ro_blob("__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 4u32)!;
+            let symbol = self.table.intern_ro_blob(self.fc.*, "__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 4u32)!;
             self.table.tag_tables.push((repr, symbol));
         }
     }
@@ -324,7 +330,7 @@ impl FrozenCollector {
             bytes.extend_from_slice(str_as_bytes(text));
         }
         bytes.push(0u8);
-        let ro_sym = self.intern_ro_blob("__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 1u32)!;
+        let ro_sym = self.table.intern_ro_blob(self.fc.*, "__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 1u32)!;
         self.table.str_syms.push((lit_sym, ro_sym));
         ro_sym
     }
@@ -432,7 +438,7 @@ impl FrozenCollector {
         }
         let out_bytes = enc.bytes;
         let out_relocs = enc.relocs;
-        let ro_sym = self.intern_ro_blob("__flurry_const_", out_bytes, out_relocs, raw_align.max(8u32))!;
+        let ro_sym = self.table.intern_ro_blob(self.fc.*, "__flurry_const_", out_bytes, out_relocs, raw_align.max(8u32))!;
         self.table.static_syms.push((decl, ro_sym));
         ro_sym
     }
