@@ -1644,6 +1644,7 @@ where
         out_slot: usize,
         .latch: ?Tuple<MachBlockId, *bool> = null,
         .in_tail_pos: bool = false,
+        .pair_out: ?*?Tuple<VReg, VReg> = null,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -1738,6 +1739,8 @@ where
                     }
                 }
             }
+            var then_pair: ?Tuple<VReg, VReg> = null;
+            var else_pair: ?Tuple<VReg, VReg> = null;
             let (t_entry, t_exit, t_spl) =
                 self
                     .try_lower_region_to_mach(
@@ -1745,6 +1748,7 @@ where
                         then_rid,
                         loop_depth,
                         is_cold,
+                        .pair_out = if pair_out.is_some() { then_pair.ref } else { null },
                         .in_tail_pos = in_tail_pos,
                     )!;
             let (e_entry, e_exit, e_spl) =
@@ -1754,6 +1758,7 @@ where
                         else_rid,
                         loop_depth,
                         is_cold,
+                        .pair_out = if pair_out.is_some() { else_pair.ref } else { null },
                         .in_tail_pos = in_tail_pos,
                     )!;
             let join_bb = self
@@ -1814,7 +1819,23 @@ where
             var e_edge = Vec<VReg, .A = A, .allocator = alloc>.new();
             var t_tail_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
             var e_tail_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
-            if graph.region_row(then_rid) is trow? do {
+            if pair_out is dest? do {
+                let (t_tag, t_payload)? = then_pair else { return error X86CodegenErr.MalformedFlowGraph; }
+                let (e_tag, e_payload)? = else_pair else { return error X86CodegenErr.MalformedFlowGraph; }
+                let tag = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let payload = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                join_params.try_push(tag)!;
+                join_params.try_push(payload)!;
+                t_edge.try_push(t_tag)!;
+                t_edge.try_push(t_payload)!;
+                e_edge.try_push(e_tag)!;
+                e_edge.try_push(e_payload)!;
+                dest.* = (tag, payload);
+            } else if graph.region_row(then_rid) is trow? do {
                 if graph.region_row(else_rid) is erow? do {
                     let avail_res = trow.results.len_usize().min(erow.results.len_usize());
                     let want_res = (max_extra + 1usize).min(avail_res);

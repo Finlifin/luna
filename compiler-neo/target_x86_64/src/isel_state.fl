@@ -1088,6 +1088,47 @@ where
         false
     }
 
+    -- A branch can carry the ABI tag and payload on separate edges if
+    -- every leaf constructs a pair and no intermediate address escapes.
+    -- Check the entire tree before changing any block's parameter list.
+    fn pair_branch(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        depth: u32,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return false while depth >= 12u32 or self.max_region_out_of(nid.index()) != 0usize;
+        let pkt? = graph.decode_packet(nid) else { return false; }
+        return false while pkt.val_out_tys.len_usize() != 1usize;
+        for k in 0usize..2usize {
+            let raw? = graph.packet_aux(pkt, k) else { return false; }
+            let rid? = FlowRegionId.new(raw) else { return false; }
+            let row? = graph.region_row(rid) else { return false; }
+            return false while row.nodes.is_empty() or row.results.len_usize() != 1usize;
+            let last? = graph.extra_word(row.nodes.end_usize() - 1usize) else { return false; }
+            let child? = FlowNodeId.new(last) else { return false; }
+            let value? = FlowValId.out_at(last) else { return false; }
+            return false while graph.extra_word(row.results.start_usize()) != value.raw_u32()
+                or self.node_use_count.get(child.index()) != 1u32;
+            let hot? = graph.hot_row(child) else { return false; }
+            return false while hot.flags.is_dead or hot.flags.is_volatile or hot.region != rid;
+            if hot.op == .gamma_branch {
+                return false while not self.pair_branch(graph, child, depth + 1u32);
+            } else {
+                return false while hot.op != .err_wrap;
+                let wrap? = graph.decode_packet(child) else { return false; }
+                let width = graph.packet_aux(wrap, 1usize).unwrap_or(8u32);
+                return false while width > 8u32 or (width != 0u32 and wrap.val_in.len_usize() != 1usize);
+            }
+        }
+        true
+    }
+
     -- A register pair needs no address when its only consumer is the
     -- immediately following return or propagating error check. Region
     -- outputs count as uses, except a root mirror of the explicit return.
@@ -1289,6 +1330,7 @@ where
         loop_depth: u16,
         is_cold: bool,
         .threaded_backedge: ?*bool = null,
+        .pair_out: ?*?Tuple<VReg, VReg> = null,
         .in_tail_pos: bool = false,
     ) -> ![AllocErr, X86CodegenErr] Tuple<MachBlockId, MachBlockId, SplNodeId>
     where
@@ -1513,7 +1555,8 @@ where
                     self.try_lower_apply_indirect(graph, bb.ref, nid, hot, out_slot, tail_abi)!;
                 },
                 .err_wrap => {
-                    if self.consumes_pair(graph, row, ni, nid) {
+                    let arm_result = pair_out.is_some() and ni + 1usize == row.nodes.len_usize();
+                    if arm_result or self.consumes_pair(graph, row, ni, nid) {
                         let pkt = graph.decode_packet(nid).unwrap();
                         let width = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
                         if width <= 8u32 and (width == 0u32 or pkt.val_in.len_usize() == 1usize) {
@@ -1566,8 +1609,16 @@ where
                             latch = (entry_bb, flag);
                         }
                     }
+                    var capture: ?*?Tuple<VReg, VReg> = null;
+                    let arm_result = pair_out.is_some() and ni + 1usize == row.nodes.len_usize();
+                    if arm_result or (latch.is_none() and self.consumes_pair(graph, row, ni, nid)
+                        and self.pair_branch(graph, nid, 0u32))
+                    {
+                        capture = pair.ref;
+                    }
                     self.try_lower_gamma_branch(
                         graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail, .latch = latch,
+                        .pair_out = capture,
                     )!;
                     self.clear_block_ext32_cache();
                 },
@@ -1601,6 +1652,9 @@ where
             break while bb.has_terminator;
         }
 
+        if pair_out is dest? do {
+            dest.* = pair;
+        }
         if not bb.has_terminator and row.parent.is_none() {
             var ret_flags = MachInstFlags.empty();
             ret_flags.is_terminator = true;

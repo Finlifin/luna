@@ -1664,6 +1664,36 @@ test native_opt_local_copy {
     assert_native_tpde_and_max_opt_exit("opt-local_copy", source, 42i32);
 }
 
+test native_opt_branch_result {
+    let source =
+        "enum InputErr { Empty, TooLarge(u32) }\n"
+        "fn select(x: u32) -> !InputErr u32 {\n"
+        "    if x == 0u32 {\n"
+        "        error InputErr.Empty\n"
+        "    } else if x > 50u32 {\n"
+        "        error InputErr.TooLarge(x)\n"
+        "    } else {\n"
+        "        x + 1u32\n"
+        "    }\n"
+        "}\n"
+        "fn probe(x: u32) -> !InputErr u32 {\n"
+        "    let value = select(x)!;\n"
+        "    2u32 * value\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = probe(20u32)! { _ => return 1i32, }\n"
+        "    probe(0u32) match {\n"
+        "        error InputErr.Empty => {},\n"
+        "        _ => return 2i32,\n"
+        "    }\n"
+        "    probe(100u32) match {\n"
+        "        error InputErr.TooLarge(code) => if code == 100u32 { a.as(i32) } else { 3i32 },\n"
+        "        _ => 4i32,\n"
+        "    }\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-branch_result", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
