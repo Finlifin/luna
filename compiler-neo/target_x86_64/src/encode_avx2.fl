@@ -566,6 +566,21 @@ where
         self.try_emit_encoded_mem(mem)!;
     }
 
+    pub fn try_vmov_scalar_xm(
+        *self, dst: XmmReg, src: MemAddr, single: bool,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let prefix = if single { VexPp.pf3 } else { VexPp.pf2 }
+        self.try_avx128_xm(prefix, 0x10u8, dst, src)
+    }
+
     pub fn try_vmovdqu_xm(*self, dst: XmmReg, src: MemAddr) -> ![AllocErr, X86EncodeErr] void
     where
         outcomes

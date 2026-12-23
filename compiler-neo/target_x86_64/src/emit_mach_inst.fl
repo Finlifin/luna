@@ -313,10 +313,15 @@ where
             true
         },
         .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16 => {
-            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let base = resolve_operand_gpr(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
             let addr = MemAddr.disp(base, disp);
+            if ops[0usize].*.reg_class == RegClass.vec256 {
+                let xmm = resolve_operand_ymm(func, ops[0usize].*)!.as_xmm();
+                map_enc(code.try_vmov_scalar_xm(xmm, addr, op == .mov_rm32))!;
+                return true;
+            }
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             op match {
                 .mov_rm64 => map_enc(code.try_mov_rm64(dst, addr))!,
                 .mov_rm32 => map_enc(code.try_mov_rm32(dst, addr))!,
@@ -326,7 +331,6 @@ where
             true
         },
         .mov_rm64_sib or .mov_rm32_sib or .movzx_r64_m8_sib or .movzx_r64_m16_sib => {
-            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let base = resolve_operand_gpr(func, ops[1usize].*)!;
             let index = resolve_operand_gpr(func, ops[2usize].*)!;
             let scale =
@@ -335,6 +339,12 @@ where
                     .unwrap_or(Scale.x1);
             let disp = if ops.len() > 4usize { ops[4usize].*.payload'bitvec.as(i32) } else { 0i32 }
             let addr = MemAddr.indexed(base, index, scale, disp);
+            if ops[0usize].*.reg_class == RegClass.vec256 {
+                let xmm = resolve_operand_ymm(func, ops[0usize].*)!.as_xmm();
+                map_enc(code.try_vmov_scalar_xm(xmm, addr, op == .mov_rm32_sib))!;
+                return true;
+            }
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             op match {
                 .movzx_r64_m8_sib => map_enc(code.try_movzx_r64_m8(dst, addr))!,
                 .movzx_r64_m16_sib => map_enc(code.try_movzx_r64_m16(dst, addr))!,

@@ -1105,6 +1105,23 @@ test native_opt_outer {
     assert_native_tpde_and_max_opt_exit("opt-outer", source, 42i32);
 }
 
+test native_opt_fp_load {
+    let source =
+        "struct Values { x: f32, y: f32, z: f64 }\n"
+        "fn compute(v: *Values, a: *f32, b: *f64) -> i32 {\n"
+        "    let left = (v.x.* + v.y.*) * a.*;\n"
+        "    let right = v.z.* - b.*;\n"
+        "    left.as(i32) + right.as(i32)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let v = Values { x: 1.5f32, y: 1.0f32, z: 40.5f64 }\n"
+        "    let a = 4.0f32;\n"
+        "    let b = 8.5f64;\n"
+        "    compute(v.ref, a.ref, b.ref)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-fp_load", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

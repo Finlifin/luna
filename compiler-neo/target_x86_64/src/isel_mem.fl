@@ -11,7 +11,7 @@
 -}
 use errors.X86CodegenErr;
 use isel.X86MachOp;
-use isel_state.{IselState, checked_add_disp}
+use isel_state.{IselState, checked_add_disp, scalar_float_bit_width}
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
     FlowAtomicOp,
@@ -471,6 +471,19 @@ where
         }
     }
 
+    -- A scalar memory operand used only by same-region AVX arithmetic
+    -- can stay in XMM from its first load. Keep the exact access width.
+    fn scalar_load_class(*self, out_slot: usize, hot: FlowNodeHotRow, width: u32) -> RegClass {
+        return RegClass.gpr64 while not self.features.avx2.* or (width != 4u32 and width != 8u32);
+        return RegClass.gpr64 while scalar_float_bit_width(hot.result_ty) != width * 8u32;
+        let uses = self.node_use_count.get(out_slot).unwrap_or(0u32);
+        if uses != 0u32 and self.node_fp_use_count.get(out_slot) == uses {
+            RegClass.vec256
+        } else {
+            RegClass.gpr64
+        }
+    }
+
     fn try_lower_field_get(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -516,7 +529,8 @@ where
             }
         }
         let s_r = self.try_get_val_as_gpr64_or_vec_slot(insts, src_v)!;
-        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let dst_class = if is_addr { self.scalar_load_class(out_slot, hot, width_bytes) } else { RegClass.gpr64 };
+        let dst = self.try_get_node_vreg(out_slot, dst_class)!;
         if is_addr {
             let disp = byte_off'bitvec.as(i32);
             let sslot = src_v.slot_index();
@@ -589,7 +603,7 @@ where
                             .try_push_inst(
                                 sib_op.code(),
                                 [
-                                    MachOperand.def_reg(dst, RegClass.gpr64),
+                                    MachOperand.def_reg(dst, dst_class),
                                     MachOperand.use_reg(sb, RegClass.gpr64),
                                     MachOperand.use_reg(si, RegClass.gpr64),
                                     MachOperand.imm_i32(sc.as(i32)),
@@ -625,7 +639,7 @@ where
                         .try_push_inst(
                             ld_op.code(),
                             [
-                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.def_reg(dst, dst_class),
                                 MachOperand.use_reg(ld_b, RegClass.gpr64),
                                 MachOperand.imm_i32(ld_d),
                             ]
@@ -749,7 +763,8 @@ where
         let extra_disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
         let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
         let ptr_slot = ptr_v.slot_index();
-        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let dst_class = self.scalar_load_class(out_slot, hot, width_hint);
+        let dst = self.try_get_node_vreg(out_slot, dst_class)!;
         let mem_chain = if pkt.state_in.len_usize() > 0usize {
             graph.packet_state_in(pkt, 0usize).map(|c| c.raw_u32().as(u16)).unwrap_or(0u16)
         } else {
@@ -791,7 +806,7 @@ where
                         .try_push_inst(
                             sib_op.code(),
                             [
-                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.def_reg(dst, dst_class),
                                 MachOperand.use_reg(sb, RegClass.gpr64),
                                 MachOperand.use_reg(si, RegClass.gpr64),
                                 MachOperand.imm_i32(sc.as(i32)),
@@ -864,7 +879,7 @@ where
             }
             let ops =
                 [
-                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.def_reg(dst, dst_class),
                     MachOperand.use_reg(base_r, RegClass.gpr64),
                     MachOperand.imm_i32(total_disp),
                 ];
