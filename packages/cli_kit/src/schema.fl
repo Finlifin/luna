@@ -318,7 +318,7 @@ where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(cmd_spec'cell, cmd_spec'reach)
-                and kill(self.nodes.buffer())
+                and kill(self.nodes.at_view(0usize))
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
@@ -339,7 +339,7 @@ where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(id, descriptor'cell, descriptor'reach, value_name, default_value'cell, default_value'reach)
-                and kill(self.nodes.buffer())
+                and kill(self.nodes.at_view(0usize))
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
@@ -361,7 +361,7 @@ where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(id, descriptor'cell, descriptor'reach, value_name, default_value'cell, default_value'reach)
-                and kill(self.nodes.buffer())
+                and kill(self.nodes.at_view(node_idx))
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
@@ -383,7 +383,7 @@ where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(cmd_spec'cell, cmd_spec'reach)
-                and kill(self.nodes.buffer())
+                and kill(self.nodes.at_view(node_idx))
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
@@ -399,7 +399,7 @@ where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(name, about)
-                and kill(self.nodes.buffer())
+                and kill(self.nodes.buffer(), self.nodes.at_view(parent_idx))
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
