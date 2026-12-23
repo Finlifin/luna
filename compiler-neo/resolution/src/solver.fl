@@ -212,7 +212,18 @@ where
     quote ia: lift *IA,
     PA :- Allocator,
     quote pa: lift *PA,
+    outcomes
+        modify(inf, ptc, fcu, builder'cell)
+            and read(overlay, trait_args, delivery'cell, .heap, .external)
+            and write(.heap, .external)
+            and kill(
+                inf.state_view(), ptc.state_view(), fcu.pool.bindings_view(),
+                fcu.pool.intern_view(), builder'cell, .heap, .external,
+            )
+            and system(),
 {
+    return .budget_exceeded while fuel == 0u32;
+    let frozen = inf.try_freeze_to_type_ref(fcu.pool, subject, u32.MAX);
     var search = Search<
         OA,
         oa,
@@ -221,8 +232,7 @@ where
         PA,
         pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
 
-    return .budget_exceeded while fuel == 0u32;
-    let ty = inf.try_freeze_to_type_ref(fcu.pool, subject, u32.MAX)! {
+    let ty = frozen! {
         FreezeErr.UnresolvedMeta(id) => return search.inspect_open(subject, trait_decl, trait_args, id),
         AllocErr.OutOfMemory => return .allocation_failed,
         _ => return .no_matching_impl,

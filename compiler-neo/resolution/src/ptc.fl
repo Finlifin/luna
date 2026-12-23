@@ -338,8 +338,8 @@ where
     pub fn prove(*self, prop: PtcProp, .pool: ?*SemanticPool = null, .fuel: u32 = 65536u32) -> PtcOutcome
     where
         outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
+            modify(self, pool'cell, pool'reach, A.as(Allocator).alloc_state_view(alloc))
+                and read(pool, .heap)
                 and write(.heap)
                 and kill(self.proof_view(), .heap)
                 and system(),
