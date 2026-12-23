@@ -1442,7 +1442,8 @@ fn process(
                         compiled_via_mount = true;
                     },
                     .miss => {
-                        if
+                        let t_upstream = prof.mark();
+                        let published =
                             publish_upstream_cache(
                                 project.ref,
                                 sources.ref,
@@ -1451,8 +1452,9 @@ fn process(
                                 req.fuel,
                                 tier,
                                 udir.as_str(),
-                            )
-                        {
+                            );
+                        prof.upstream_publish_us += timings.PhaseTimings.elapsed_us(t_upstream);
+                        if published {
                             let second_try = compile_mounted(
                                 fc.ref,
                                 project.ref,

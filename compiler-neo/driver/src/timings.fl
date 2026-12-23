@@ -43,6 +43,9 @@ struct PhaseTimings {
     resolve_lex_parse_us: u64,
     hir_us: u64,
     elab_verify_us: u64,
+    upstream_publish_us: u64 = 0u64,
+    iir_instances_us: u64 = 0u64,
+    iir_snapshot_us: u64 = 0u64,
     iir_lower_us: u64,
     flow_lower_us: u64,
     flow_inline_opt_us: u64,
@@ -147,7 +150,19 @@ impl PhaseTimings {
         append_row(out.ref, "resolve+lex+parse", self.resolve_lex_parse_us.*, total_us);
         append_row(out.ref, "hir", self.hir_us.*, total_us);
         append_row(out.ref, "elab+verify", self.elab_verify_us.*, total_us);
+        if self.upstream_publish_us.* > 0u64 {
+            append_row(out.ref, "upstream-publish", self.upstream_publish_us.*, total_us);
+        }
         append_row(out.ref, "iir-lower", self.iir_lower_us.*, total_us);
+        if self.iir_instances_us.* > 0u64 {
+            -- Subtotals are included in iir-lower, never in accounted twice.
+            append_row(out.ref, "  instances", self.iir_instances_us.*, total_us);
+            append_row(out.ref, "  snapshot", self.iir_snapshot_us.*, total_us);
+            let measured = self.iir_instances_us.* + self.iir_snapshot_us.*;
+            if measured <= self.iir_lower_us.* {
+                append_row(out.ref, "  layout+symbols", self.iir_lower_us.* - measured, total_us);
+            }
+        }
         append_row(out.ref, "flow-lower", self.flow_lower_us.*, total_us);
         append_row(out.ref, "flow-inline+opt", self.flow_inline_opt_us.*, total_us);
         append_row(out.ref, "codegen", self.codegen_user_us.*, total_us);
@@ -162,6 +177,7 @@ impl PhaseTimings {
                 + self.resolve_lex_parse_us.*
                 + self.hir_us.*
                 + self.elab_verify_us.*
+                + self.upstream_publish_us.*
                 + self.iir_lower_us.*
                 + self.flow_lower_us.*
                 + self.flow_inline_opt_us.*
@@ -296,6 +312,15 @@ test timings_env_flag_and_report_formatting {
     std.panic.assert(txt.contains("flow-lower"));
     std.panic.assert(txt.contains("codegen"));
     std.panic.assert(txt.contains("hydrate"));
+    std.panic.assert(not txt.contains("upstream-publish"));
+    prof.upstream_publish_us = 6_000u64;
+    prof.iir_instances_us = 7_000u64;
+    prof.iir_snapshot_us = 500u64;
+    let detail = prof.ref.render(110_000u64);
+    std.panic.assert(detail.as_str().contains("upstream-publish"));
+    std.panic.assert(detail.as_str().contains("layout+symbols"));
+    std.panic.assert(detail.as_str().contains("2.50 ms"));
+    std.panic.assert(detail.as_str().contains("4.00 ms"));
 }
 
 fn verify_wave(tasks: Slice<luna_verify.VerificationTask>, start: ?Instant) {

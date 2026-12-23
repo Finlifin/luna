@@ -515,9 +515,16 @@ where
                 .cases = option_cases.ref,
                 .methods = methods.ref,
             )!;
+    if prof is stats? do {
+        stats.iir_instances_us.* += timings.PhaseTimings.elapsed_us(t_iir);
+    }
+    let t_snapshot = timings.mark_opt(prof);
     let info =
         codegen_inputs
             .snapshot(fc, units.as_slice(), option_cases, .methods = methods, .compute_digest = false)!;
+    if prof is stats? do {
+        stats.iir_snapshot_us.* += timings.PhaseTimings.elapsed_us(t_snapshot);
+    }
     let unit_syms_tbl = UnitSymTable.from_units(fc, units.as_slice());
 
     let ptr_bytes: u32 = if backend == .wasm { 4u32 } else { 8u32 }
