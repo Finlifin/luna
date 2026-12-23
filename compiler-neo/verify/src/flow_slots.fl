@@ -107,6 +107,7 @@ struct Program {
     moved: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     env_borrows: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     events: Vec<Event>,
+    activity: Vec<usize> = Vec<usize>.new(),
     locals: Vec<Lifetime>,
     arm_consumes: Vec<ArmConsume> = Vec<ArmConsume>.new(),
     arm_fields: Vec<u32> = Vec<u32>.new(),
@@ -628,6 +629,15 @@ impl Program {
         }
     }
 
+    -- Zero denotes no local event, MAX a shared barrier or capture.
+    -- Scope and pattern points depend on the tracked slot itself.
+    ^attrs.compilation.inline_always
+    fn relevant(*self, index: usize, local: LocalIdx, life: Lifetime) -> bool {
+        let code = self.activity[index].*;
+        return true while code == usize.MAX or code == local.index() + 1usize or life.scope.index() == index;
+        if life.pattern_at is id? do { id.index() == index } else { false }
+    }
+
     fn for_local(*self, index: usize, local: LocalIdx) -> Event {
         var event = self.events[index].*;
         for i in event.captured.start_usize()..event.captured.end_usize() {
@@ -1040,6 +1050,7 @@ impl Program {
         }
         for i in 0usize..body.expr_count() {
             program.events.push(Event {});
+            program.activity.push(0usize);
             let owner = graph.owner[i].*;
             if owner is r? do {
                 program.members[r].push(i);
@@ -1129,6 +1140,15 @@ impl Program {
                 return error VerifyErr.CfgMalformed while slot.index() >= table.len();
                 self.activate(slot.index());
                 self.by_local[slot.index()].push(i);
+            }
+            self.activity[i].* = if ev.returns or ev.loop_exit.is_some() or ev.barrier or ev.error_exit
+                or not ev.captured.is_empty() or not ev.borrowed.is_empty()
+            {
+                usize.MAX
+            } else if ev.local is slot? do {
+                slot.index() + 1usize
+            } else {
+                0usize
             }
             self.events[i].* = ev;
         }

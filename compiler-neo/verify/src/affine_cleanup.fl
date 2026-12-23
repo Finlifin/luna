@@ -345,18 +345,46 @@ impl Captures {
     }
 }
 
+-- A state belongs to exactly one slot walk. Store provenance together
+-- with the state so first arrival initializes it in one write.
+struct FlowCell {
+    epoch: u32 = 0u32,
+    state: State = State.unseen,
+    detached: ?ExprId = null,
+    moved_at: ?ExprId = null,
+    backedge: bool = false,
+}
+
+derive Clone, Copy for FlowCell;
+
 struct Machine {
     aliases: Vec<?LocalIdx> = Vec<?LocalIdx>.new(),
     predecessors: CleanupPredecessors = CleanupPredecessors {},
-    states: Vec<State>,
-    detached: Vec<?ExprId>,
-    moved_at: Vec<?ExprId>,
-    backedge: Vec<bool>,
+    cells: Vec<FlowCell>,
+    epoch: u32 = 0u32,
     work: Worklist,
     plan: CleanupPlan = CleanupPlan {},
 }
 
 impl Machine {
+    fn begin_walk(*self, entry: usize, initial: State) {
+        if self.epoch.* == u32.MAX {
+            for i in 0usize..self.cells.len() {
+                self.cells[i].epoch.* = 0u32;
+            }
+            self.epoch.* = 0u32;
+        }
+        self.epoch.* += 1u32;
+        self.cells[entry].* = FlowCell { epoch: self.epoch.*, state: initial }
+        let _ = self.work.schedule(entry).unwrap();
+    }
+
+    ^attrs.compilation.inline_always
+    fn current(*self, i: usize) -> FlowCell {
+        let cell = self.cells[i].*;
+        if cell.epoch == self.epoch.* { cell } else { FlowCell { epoch: self.epoch.* } }
+    }
+
     fn event(*self, program: *Program, i: usize, slot: Slot) -> Event {
         var event = program.for_local(i, slot.local);
         return event while event.local != slot.local or event.field.is_none() or slot.field.is_none();
@@ -381,17 +409,23 @@ impl Machine {
 
     fn run(*self, slot: Slot, graph: *Cfg, program: *Program) -> !VerifyErr State {
         let entry = program.region.entry.*.index();
-        for i in 0usize..self.states.len() {
-            self.states[i].* = State.unseen;
-            self.detached[i].* = null;
-            self.moved_at[i].* = null;
-            self.backedge[i].* = false;
-        }
-
-        self.states[entry].* = if slot.param { State.live } else { State.absent }
-        let _ = self.work.schedule(entry).unwrap();
+        self.begin_walk(entry, if slot.param { State.live } else { State.absent });
         while self.work.pop() is i? do {
             let id = ExprId.new(i.as(u32)).unwrap();
+            let cell = self.cells[i].*;
+            let edges = graph.outgoing(id);
+            -- An ordinary edge with no matching event has an identity
+            -- transfer. Keep join ordering and evidence at every CFG node.
+            if not program.relevant(i, slot.local, slot.life) and slot.life.guard != id
+                and edges.len() == 1usize and edges[0usize].kind.* == .normal
+            {
+                let k = edges[0usize].to.*.index();
+                if self.cells[k].epoch.* != self.epoch.* {
+                    self.cells[k].* = cell;
+                    let _ = self.work.schedule(k).unwrap();
+                    continue;
+                }
+            }
             let event = self.event(program, i, slot);
             if slot.deferred and event.local == slot.local and event.path.len > slot.path.len {
                 let projected = program.for_local(i, slot.local);
@@ -400,7 +434,7 @@ impl Machine {
                         OwnershipIssue { id: id, local: slot.local },
                     ) while event.action != .none and (projected.action matches .move or .install);
             }
-            let outgoing = slot.apply(id, event, self.states[i].*);
+            let outgoing = slot.apply(id, event, cell.state);
 
             -- Whole-owner moves suppress the destructor. A partial move
             -- retains it, and only reinstallation clears that obligation.
@@ -409,8 +443,8 @@ impl Machine {
                     or slot.life.pattern_at == id
                     or slot.action(event) == Transfer.install;
             let moving = slot.action(event) == Transfer.move and outgoing != State.live;
-            var missing = self.detached[i].*;
-            var moved = self.moved_at[i].*;
+            var missing = cell.detached;
+            var moved = cell.moved_at;
 
             if moving {
                 moved = id;
@@ -422,7 +456,6 @@ impl Machine {
                 moved = null;
             }
 
-            let edges = graph.outgoing(id);
             for j in 0usize..edges.len() {
                 let edge = edges[j].*;
                 let k = edge.to.index();
@@ -436,29 +469,31 @@ impl Machine {
                     missing
                 }
 
-                let previous = self.states[k].*;
+                var dest = self.current(k);
+                let previous = dest.state;
                 let newly_missing =
                     eff_missing.is_some()
                         and (edge_moving or incoming == outgoing)
-                        and self.detached[k].*.is_none();
+                        and dest.detached.is_none();
                 let newly_moved =
                     eff_moved.is_some()
                         and incoming != State.live
                         and incoming != State.vacant
-                        and self.moved_at[k].*.is_none();
+                        and dest.moved_at.is_none();
                 if newly_missing {
-                    self.detached[k].* = eff_missing;
+                    dest.detached = eff_missing;
                 }
 
                 if newly_moved {
-                    self.moved_at[k].* = eff_moved;
-                    self.backedge[k].* =
-                        edge.kind.is_back() or (not moving and not edge_moving and self.backedge[i].*);
+                    dest.moved_at = eff_moved;
+                    dest.backedge =
+                        edge.kind.is_back() or (not moving and not edge_moving and cell.backedge);
                 }
 
                 let merged = join_state(previous, incoming);
                 continue while not newly_missing and not newly_moved and merged == previous;
-                self.states[k].* = merged;
+                dest.state = merged;
+                self.cells[k].* = dest;
 
                 let _ = self.work.schedule(k).unwrap();
             }
@@ -468,8 +503,12 @@ impl Machine {
 
         -- Emitting cleanup during iteration could leave stale and duplicate
         -- sites when the backedge changes an entry from live to conditional.
-        for i in 0usize..self.states.len() {
-            let before = self.states[i].*;
+        let members = program.members[program.current.*];
+        for pos in 0usize..members.len() {
+            let i = members[pos].*;
+            continue while not program.relevant(i, slot.local, slot.life);
+            let cell = self.current(i);
+            let before = cell.state;
             continue while before == State.unseen;
 
             let id = ExprId.new(i.as(u32)).unwrap();
@@ -477,11 +516,11 @@ impl Machine {
             let action = slot.action(event);
 
             if before != State.live and before != State.vacant and (action == .move or action == .borrow) {
-                let moved = self.moved_at[i].*;
+                let moved = cell.moved_at;
                 let kind = when {
                     moved.is_none() => MoveKind.uninitialized,
-                    self.backedge[i].* => MoveKind.loop_move,
-                    self.detached[i].*.is_some() and event.field.is_none() => MoveKind.partial_move,
+                    cell.backedge => MoveKind.loop_move,
+                    cell.detached.is_some() and event.field.is_none() => MoveKind.partial_move,
                     action == .move and before == State.absent => MoveKind.double_move,
                     else => MoveKind.use_after_move,
                 }
@@ -522,7 +561,7 @@ impl Machine {
     ) -> !VerifyErr void {
         for i in start..end {
             let at = self.plan.sites[i].site_expr.*;
-            let previous? = self.detached[at.index()].* else { continue; }
+            let previous? = self.current(at.index()).detached else { continue; }
             let issue = OwnershipIssue { id: at, local: local, previous: previous, kind: .partial_move }
             let selected = drop_method(fc, body.witnesses_slice()[index.index()].*)!;
             let method? = selected else { return error VerifyErr.UseAfterMove(issue); }
@@ -569,12 +608,7 @@ impl Machine {
     ) -> !VerifyErr void {
         let mut_next = graph.outgoing(item.id);
         return while mut_next.len() == 1usize and mut_next[0usize].to.* == consume;
-        for i in 0usize..self.states.len() {
-            self.states[i].* = State.unseen;
-        }
-
-        let _ = self.work.schedule(item.id.index()).unwrap();
-        self.states[item.id.index()].* = State.live;
+        self.begin_walk(item.id.index(), State.live);
         while self.work.pop() is i? do {
             let id = ExprId.new(i.as(u32)).unwrap();
 
@@ -597,8 +631,8 @@ impl Machine {
             let edges = graph.outgoing(id);
             for j in 0usize..edges.len() {
                 let target = edges[j].to.*;
-                continue while target == consume or self.states[target.index()].* != State.unseen;
-                self.states[target.index()].* = State.live;
+                continue while target == consume or self.cells[target.index()].epoch.* == self.epoch.*;
+                self.cells[target.index()].* = FlowCell { epoch: self.epoch.*, state: State.live }
 
                 let _ = self.work.schedule(target.index()).unwrap();
             }
@@ -908,10 +942,7 @@ fn check_locals(
         evidence.ptc = scope.ptc;
     }
     var m = Machine {
-        states: Vec<State>.new(),
-        detached: Vec<?ExprId>.new(),
-        moved_at: Vec<?ExprId>.new(),
-        backedge: Vec<bool>.new(),
+        cells: Vec<FlowCell>.with_capacity(n),
         work: Worklist.new(n),
     }
 
@@ -927,10 +958,7 @@ fn check_locals(
         }
     }
     for i in 0usize..n {
-        m.states.push(State.unseen);
-        m.detached.push(null);
-        m.moved_at.push(null);
-        m.backedge.push(false);
+        m.cells.push(FlowCell {});
     }
 
     let is_spec = oracle.is_spec_decl(fc, body.owner.*);
@@ -1413,7 +1441,7 @@ impl Machine {
                 let edge = self.predecessors.sources.get(k).unwrap();
                 let id = edge.to;
                 let i = id.index();
-                let before = self.states.get(i).unwrap();
+                let before = self.current(i).state;
                 continue while before == .unseen;
                 let event = self.event(program, i, slot);
                 let (incoming, _) =
