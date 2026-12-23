@@ -13043,6 +13043,21 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
             },
         );
 
+    -- A quote forwarded only to an inner allocation does not make its
+    -- handle an inline element. Storing the type as data remains open.
+    for element in [ast_tree_a, evil_tree_a] {
+        let overlaps = alias_domain.typed_buffer_may_invalidate_open_env(
+            fc,
+            body_q.ref,
+            ptc.ref,
+            [element].as_slice(),
+            n_rigid,
+            .ty_env = q_env,
+            .drop_trait = drop_trait,
+            .alloc_only = true,
+        );
+        std.panic.assert_eq(overlaps, element == evil_tree_a);
+    }
     let owner_e = fc.decls.add(.exported = true);
     var be = BodyIrBuilder.new(owner_e);
     let _ep0 = be.push_local(param_meta(ptr_of(fc, vec_u32))).unwrap();

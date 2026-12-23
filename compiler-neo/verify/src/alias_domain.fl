@@ -548,8 +548,16 @@ fn typed_buffer_may_invalidate_open_env(
         var all_excluded = true;
         for i in 0usize..elems.len() {
             let e_p = elems[i].*;
+            -- Moving a directory retains the resources of each element.
+            -- A forwarded quote handle contributes no inline field. Keep
+            -- checking the element and every actual field for the trait.
+            let fixed = if alloc_only {
+                root_args_closed_ignoring_quote_handles(fc, body, e_p, ty_env)
+            } else {
+                luna_pool.all_closed(fc.pool, [e_p].as_slice())
+            }
             if
-                not luna_pool.all_closed(fc.pool, [e_p].as_slice())
+                not fixed
                     or closed_type_may_satisfy_trait(
                         fc,
                         body,
