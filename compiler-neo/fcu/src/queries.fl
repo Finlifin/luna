@@ -37,7 +37,15 @@ impl BodyWordSource for MappedBodySource<A, alloc> where A :- Allocator, quote a
         decode_term(self.pool.*, self.mapped.*.lane, raw)
     }
 
-    fn resolve_env(*self, raw: u32) -> !FlimgErr RuntimeEnvId {
+    fn resolve_env(*self, raw: u32) -> !FlimgErr RuntimeEnvId
+    where
+        outcomes
+            modify(self.pool.*, A.as(Allocator).alloc_state_view(alloc))
+                and read(self, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.pool.*.bindings_view(), .heap, .external)
+                and system(),
+    {
         self.mapped.*.bind_env(raw, self.pool.*)
     }
 

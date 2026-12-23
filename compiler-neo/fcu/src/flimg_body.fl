@@ -24,26 +24,66 @@ struct BodySection {
 impl BodyWordSink for BodySection {
     assoc Err: Type = FlimgErr;
 
-    fn put(*self, word: u32) -> !FlimgErr void {
+    fn put(*self, word: u32) -> !FlimgErr void
+    where
+        outcomes
+            modify(self.data)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.data.bytes.buffer(), .heap)
+                and system(),
+    {
         self.data.word(word);
     }
 
-    fn put_term(*self, term: TermId) -> !FlimgErr void {
+    fn put_term(*self, term: TermId) -> !FlimgErr void
+    where
+        outcomes
+            modify(self.data, self.plan)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.data.bytes.buffer(), self.plan.external.buffer(), self.plan.external.positions_view(), .heap)
+                and system(),
+    {
         let value = self.plan.term(term)!;
         self.data.word(value);
     }
 
-    fn put_decl(*self, decl: DeclId) -> !FlimgErr void {
+    fn put_decl(*self, decl: DeclId) -> !FlimgErr void
+    where
+        outcomes
+            modify(self.data, self.plan)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.data.bytes.buffer(), self.plan.decls.buffer(), self.plan.decls.positions_view(), .heap)
+                and system(),
+    {
         let value = self.plan.decl(decl.raw_u32())!;
         self.data.word(value);
     }
 
-    fn put_symbol(*self, sym: SymId) -> !FlimgErr void {
+    fn put_symbol(*self, sym: SymId) -> !FlimgErr void
+    where
+        outcomes
+            modify(self.data, self.plan)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.data.bytes.buffer(), self.plan.symbols.buffer(), self.plan.symbols.positions_view(), .heap)
+                and system(),
+    {
         let code = self.plan.symbol(sym.raw_u32())!;
         self.data.word(code);
     }
 
-    fn put_env(*self, env: RuntimeEnvId) -> !FlimgErr void {
+    fn put_env(*self, env: RuntimeEnvId) -> !FlimgErr void
+    where
+        outcomes
+            modify(self.data, self.envs)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.data.bytes.buffer(), self.envs.buffer(), .heap)
+                and system(),
+    {
         if env == RuntimeEnvId.empty {
             self.data.word(0u32);
             return;
