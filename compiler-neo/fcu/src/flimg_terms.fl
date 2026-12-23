@@ -170,7 +170,7 @@ impl TermPlan {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.positions.buffer(), .heap)
+                and kill(self.positions.buffer(), self.positions.positions_view(), .heap)
                 and system(),
     {
         let _ = self.positions.insert(id, pos);
@@ -191,6 +191,7 @@ impl TermPlan {
                 and write(.heap, .external)
                 and kill(
                     self.positions.buffer(),
+                    self.positions.positions_view(),
                     self.order.buffer(),
                     self.anchored.buffer(),
                     stack.buffer(),
@@ -242,7 +243,7 @@ impl TermPlan {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.external.buffer(), .heap)
+                and kill(self.external.buffer(), self.external.positions_view(), .heap)
                 and system(),
     {
         return id.raw_u32() while id.is_preinterned();
@@ -269,7 +270,7 @@ impl TermPlan {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.symbols.buffer(), .heap)
+                and kill(self.symbols.buffer(), self.symbols.positions_view(), .heap)
                 and system(),
     {
         return error FlimgErr.InvalidHandle while SymId.new(raw).is_none();
@@ -284,7 +285,11 @@ impl TermPlan {
     fn decl(*self, raw: u32) -> !FlimgErr u32
     where
         outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.decls.buffer(), .heap) and system(),
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.decls.buffer(), self.decls.positions_view(), .heap)
+                and system(),
     {
         if raw >= self.local_base.* {
             let handle? = DiskHandle.local_at(raw - self.local_base.*) else {
