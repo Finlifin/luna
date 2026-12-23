@@ -280,7 +280,9 @@ where
         pool.try_instantiate(TypeRef.with_env(id, subject.env), empty.as_slice()).unwrap()
     }
 
-    fn owned_fields(*self, subject: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr Aggregate {
+    fn owned_fields(*self, subject: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr Aggregate
+    where requires separated(drops, self.search.ptc.*.state_view())
+    {
         let repr = fields.representation(self.search.unit.*, subject)!;
         var acc = Aggregate { owns: not repr.unresolved, unresolved_layout: repr.unresolved }
         for i in 0usize..repr.owned.len() {
@@ -320,7 +322,9 @@ where
         acc
     }
 
-    fn aggregate(*self, subject: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr Aggregate {
+    fn aggregate(*self, subject: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr Aggregate
+    where requires separated(drops, self.search.ptc.*.state_view())
+    {
         let pool = self.search.unit.*.pool;
         let tag = pool.tag_of(subject.core);
         let n = pool.extra_slice(subject.core).len_usize();
@@ -437,7 +441,9 @@ where
         outcome
     }
 
-    fn walk(*self, annotated: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr ResourceTraits {
+    fn walk(*self, annotated: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr ResourceTraits
+    where requires separated(drops, self.search.ptc.*.state_view())
+    {
         -- A reachability annotation constrains the origins of a value,
         -- not its ownership protocol. Project the underlying type only
         -- for evidence lookup. Keep predicate refinements intact.

@@ -266,7 +266,16 @@ pub fn verify_scheduled(
     .hirs: ?Slice<*FileHir> = null,
     .checks: ?*callbacks.CallbackChecks = null,
     .assumptions: ?Slice<BodyAssumptions> = null,
-) -> #[emit_diag, run_verification] !VerifyErr Vec<VerifyOutput> where quote fc: *Fcu {
+) -> #[emit_diag, run_verification] !VerifyErr Vec<VerifyOutput>
+where
+    quote fc: *Fcu,
+    outcomes
+        modify(pt, fc, checks'cell, assumptions'cell)
+            and read(bodies, overlay, hir'cell, hirs'cell, .heap, .external)
+            and write(.heap, .external)
+            and kill(pt.scratch(), checks'cell, assumptions'cell, fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
+            and system(),
+{
     if assumptions is scopes? do {
         return error VerifyErr.CfgMalformed while scopes.len() != bodies.len();
     }
@@ -381,7 +390,16 @@ pub fn verify_group(
     .hirs: ?Slice<*FileHir> = null,
     .checks: ?*callbacks.CallbackChecks = null,
     .assumptions: ?Slice<BodyAssumptions> = null,
-) -> #emit_diag !VerifyErr Vec<VerifyOutput> where quote fc: *Fcu {
+) -> #emit_diag !VerifyErr Vec<VerifyOutput>
+where
+    quote fc: *Fcu,
+    outcomes
+        modify(pt, fc, checks'cell, assumptions'cell)
+            and read(bodies, overlay, hir'cell, hirs'cell, .heap, .external)
+            and write(.heap, .external)
+            and kill(pt.scratch(), checks'cell, assumptions'cell, fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
+            and system(),
+{
     verify_scheduled(
         pt,
         bodies,

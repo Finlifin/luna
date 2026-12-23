@@ -885,7 +885,16 @@ pub fn concrete_cleanup(
     pt: *PerThread<fc>,
     overlay: *ImplOverlay,
     ty: TypeRef,
-) -> !VerifyErr ConcreteCleanup where quote fc: *Fcu {
+) -> !VerifyErr ConcreteCleanup
+where
+    quote fc: *Fcu,
+    outcomes
+        modify(pt, fc)
+            and read(overlay, .heap, .external)
+            and write(.heap, .external)
+            and kill(pt.scratch(), fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
+            and system(),
+{
     var fresh = PtcSolver.new();
     var evidence = Evidence { ptc: fresh.ref }
     let tree = Shape.expand(pt, overlay, ty, 0usize, evidence.ref)!;
@@ -919,7 +928,16 @@ pub fn verify_affine_cleanup(
     body: *BodyIr,
     graph: *Cfg,
     overlay: *ImplOverlay,
-) -> !VerifyErr CleanupPlan where quote fc: *Fcu {
+) -> !VerifyErr CleanupPlan
+where
+    quote fc: *Fcu,
+    outcomes
+        modify(pt, fc)
+            and read(body, graph, overlay, .heap, .external)
+            and write(.heap, .external)
+            and kill(pt.scratch(), fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
+            and system(),
+{
     check_locals(pt, body, graph, overlay, false)
 }
 

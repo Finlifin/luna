@@ -2430,7 +2430,15 @@ pub fn verify_memory_effects(
     body: *BodyIr,
     cfg: *Cfg,
     sites: Slice<CleanupSite>,
-) -> !VerifyErr MemoryEffects {
+) -> !VerifyErr MemoryEffects
+where
+    outcomes
+        modify(fc)
+            and read(body, cfg, sites, .heap, .external)
+            and write(.heap, .external)
+            and kill(fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
+            and system(),
+{
     var oracle = Oracle {}
     let sig = Signature.read(fc, body.owner.*)!;
     analyze(fc, body, cfg, oracle.ref, sites, Slice<u32>.empty(), sig.ref)

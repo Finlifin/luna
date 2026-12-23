@@ -283,7 +283,15 @@ pub fn append_view_root(
     path: TermId,
     words: *Vec<u32>,
     .alloc_only: bool = false,
-) -> !VerifyErr void {
+) -> !VerifyErr void
+where
+    outcomes
+        modify(words)
+            and read(pool, .heap, .external)
+            and write(.heap, .external)
+            and kill(words.buffer(), .heap)
+            and system(),
+{
     let place? = return_root(pool, path)! else { return; }
     let target = if alloc_only and builtin.math.bit_and(place.indirect, 1u32) != 0u32 {
         places.Place.ALLOC_ONLY_KILL
@@ -301,7 +309,15 @@ pub fn append_parametric_roots(
     id: DeclId,
     solver: *luna_resolution.PtcSolver,
     words: *Vec<u32>,
-) -> !VerifyErr void {
+) -> !VerifyErr void
+where
+    outcomes
+        modify(fc, solver, words)
+            and read(.heap, .external)
+            and write(.heap, .external)
+            and kill(fc.pool.intern_view(), fc.pool.bindings_view(), solver.state_view(), words.buffer(), .heap, .external)
+            and system(),
+{
     return while not contracts.boundary(fc, id);
     let shape = Signature.declared_shape(fc, id)!;
     return while shape.info.declares_reach;

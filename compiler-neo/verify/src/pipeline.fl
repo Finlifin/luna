@@ -406,7 +406,16 @@ pub fn verify_fn_unit(
     .hir: ?*FileHir = null,
     .assumptions: ?*BodyAssumptions = null,
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
-) -> #emit_diag !VerifyErr VerifyOutput where quote fc: *Fcu {
+) -> #emit_diag !VerifyErr VerifyOutput
+where
+    quote fc: *Fcu,
+    outcomes
+        modify(pt, fc, assumptions'cell)
+            and read(body, overlay, hir'cell, .heap, .external)
+            and write(.heap, .external)
+            and kill(pt.scratch(), assumptions'cell, fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
+            and system(),
+{
     return error VerifyErr.CfgMalformed while body.owner.* != decl;
     let proof = prepare(pt, body, overlay, .assumptions = assumptions)! {
         e => return error diagnostic(fc, body, e, hir)#,

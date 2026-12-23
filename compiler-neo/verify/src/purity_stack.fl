@@ -449,7 +449,15 @@ pub fn verify_purity_and_stack(
     graph: *Cfg,
     scalar: *ScalarFlow,
     memory: *MemoryEffects,
-) -> !VerifyErr Certification {
+) -> !VerifyErr Certification
+where
+    outcomes
+        modify(fc)
+            and read(body, graph, scalar, memory, .heap, .external)
+            and write(.heap, .external)
+            and kill(fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
+            and system(),
+{
     let sig = Signature.read(fc, body.owner.*)!;
     certify(fc, body, graph, scalar, memory, sig.ref, false)
 }
