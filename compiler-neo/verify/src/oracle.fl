@@ -538,6 +538,10 @@ impl Draft {
 }
 
 struct Oracle {
+    -- During cyclic inference each task owns its read log. The parent
+    -- table remains frozen through dispatch, including callback lookups.
+    parent: ?*Oracle = null,
+    reads: Vec<usize> = Vec<usize>.new(),
     final_round: bool = true,
     indices: HashMap<DeclId, usize> = HashMap<DeclId, usize>.new(),
     table: Vec<Draft> = Vec<Draft>.new(),
@@ -580,6 +584,19 @@ fn is_spec_decl(fc: *Fcu, id: DeclId) -> bool {
 }
 
 impl Oracle {
+    fn source(*self) -> &self *Oracle {
+        if self.parent.* is shared? do { return shared; }
+        self
+    }
+
+    fn lookup(*self, id: DeclId) -> ?usize {
+        let idx? = self.source().indices.get(id) else { return null; }
+        if self.parent.*.is_some() {
+            self.reads.push(idx);
+        }
+        idx
+    }
+
     fn resolve(*self, fc: *Fcu, caller: DeclId, id: DeclId) -> !VerifyErr Draft {
         -- An SCC draft contains concrete effects, not ordered callback
         -- recipes. A private wrapper still exports its symbolic invocation
@@ -587,8 +604,8 @@ impl Oracle {
         if not boundary(fc, id) and (call_projections.declared(fc, id)!) {
             return Draft.from_declaration(fc, id);
         }
-        if self.indices.get(id) is idx? do {
-            let item = self.table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
+        if self.lookup(id) is idx? do {
+            let item = self.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
             var d = Draft { behavior: item.behavior.*, effects: item.effects.* }
             d.facts.extend_from_slice(item.facts.as_slice());
             d.collect_private_renewals();

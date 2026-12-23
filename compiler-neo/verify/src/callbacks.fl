@@ -114,8 +114,8 @@ fn interface(fc: *Fcu, target: DeclId) -> !VerifyErr Vec<Requirement> {
 
 fn demands(fc: *Fcu, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<Requirement> {
     var out = Vec<Requirement>.new();
-    if oracle.indices.get(target) is index? do {
-        let draft = oracle.table.get_ref(index).ok_or(VerifyErr.CfgMalformed)!;
+    if oracle.lookup(target) is index? do {
+        let draft = oracle.source().table.get_ref(index).ok_or(VerifyErr.CfgMalformed)!;
         out.extend_from_slice(draft.required_callbacks.as_slice());
         return out;
     }
@@ -224,7 +224,7 @@ fn defer_use(
     oracle: *Oracle,
     checks: ?*CallbackChecks,
 ) -> !VerifyErr bool {
-    return false while oracle.indices.get(target).is_some() or contracts.boundary(fc, target);
+    return false while oracle.source().indices.get(target).is_some() or contracts.boundary(fc, target);
     let a = fc.metadata(body.owner.*)! {
         _ => return error VerifyErr.CfgMalformed,
     }
@@ -502,7 +502,7 @@ fn check(
     var out = Vec<Requirement>.new();
     out.extend_from_slice(evidence.parameters.as_slice());
     let owner = body.owner.*;
-    let private_group = oracle.indices.get(owner).is_some();
+    let private_group = oracle.source().indices.get(owner).is_some();
     if not out.is_empty() and not private_group {
         if (conformance.requirement(fc, owner)!) is member? do {
             let allowed = interface(fc, member)!;

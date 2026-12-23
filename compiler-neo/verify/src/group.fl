@@ -41,6 +41,8 @@ struct Member {
     deferred: callbacks.CallbackChecks = callbacks.CallbackChecks.new(),
     failure: ?VerifyErr = null,
     cyclic: bool = false,
+    reads: Vec<usize> = Vec<usize>.new(),
+    dirty: bool = true,
 }
 
 impl Member {
@@ -108,7 +110,12 @@ impl VerificationTask {
     where
         outcomes
             modify(self)
-                and kill(self.member.*.proof'cell, self.member.*.draft'cell, self.member.*.output'cell)
+                and kill(
+                    self.member.*.proof'cell,
+                    self.member.*.draft'cell,
+                    self.member.*.output'cell,
+                    self.member.*.reads.buffer(),
+                )
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(.heap, .external)
@@ -118,8 +125,17 @@ impl VerificationTask {
         let fc = self.root.*;
         var pt = PerThread<fc>.new(worker.as(u8));
         let slot = self.member.*;
-        slot.evaluate(pt.ref, self.overlay.*, self.oracle.*, self.step.*, self.defer_checks.*)! {
-            err => slot.failure.* = err,
+        if self.step.* == .infer and slot.cyclic.* {
+            var view = Oracle { parent: self.oracle.*, final_round: false }
+            slot.evaluate(pt.ref, self.overlay.*, view.ref, .infer, self.defer_checks.*)! {
+                err => slot.failure.* = err,
+            }
+            slot.reads.clear();
+            slot.reads.append(view.reads.ref);
+        } else {
+            slot.evaluate(pt.ref, self.overlay.*, self.oracle.*, self.step.*, self.defer_checks.*)! {
+                err => slot.failure.* = err,
+            }
         }
         if start is timer? do {
             self.elapsed_us.* = timer.elapsed().as_micros().as(u64);
@@ -194,9 +210,12 @@ impl Wave {
         plan: *scc.Schedule,
     ) -> #run_verification !VerifyErr void {
         var failed = Vec<bool>.new();
+        var versions = Vec<usize>.new();
+        var epoch = 0usize;
         var rounds = Vec<u32>.new();
         for _ in 0usize..self.members.len() {
             failed.push(false);
+            versions.push(0usize);
         }
         for _ in 0usize..order.len() {
             rounds.push(0u32);
@@ -204,6 +223,7 @@ impl Wave {
         var completed = 0usize;
         var active = Vec<usize>.new();
         while not plan.ready.is_empty() {
+            epoch += 1usize;
             active.clear();
             active.append(plan.ready);
             for i in 0usize..active.len() {
@@ -215,8 +235,17 @@ impl Wave {
                 }
                 for j in 0usize..component.members.len() {
                     let k = component.members[j].*;
-                    self.members[k].cyclic.* = component.cyclic.*;
-                    self.enqueue(k, .infer);
+                    let item = self.members[k];
+                    item.cyclic.* = component.cyclic.*;
+                    -- All joins of the previous wave are now visible, even
+                    -- for a dynamically selected target in a later component.
+                    -- Never filter preparation or final certification.
+                    if rounds[index].* > 0u32 {
+                        item.dirty.* = reads_changed(item.reads.as_slice(), versions.as_slice(), epoch - 1usize);
+                    }
+                    if item.dirty.* {
+                        self.enqueue(k, .infer);
+                    }
                 }
             }
             self.dispatch()#!;
@@ -237,8 +266,12 @@ impl Wave {
                     var changed = false;
                     for j in 0usize..component.members.len() {
                         let k = component.members[j].*;
+                        continue while not self.members[k].dirty.*;
                         let draft = self.members[k].draft.take().ok_or(VerifyErr.CfgMalformed)!;
-                        changed = self.oracle.*.table[k].join(draft.ref) or changed;
+                        if self.oracle.*.table[k].join(draft.ref) {
+                            versions[k].* = epoch;
+                            changed = true;
+                        }
                     }
                     rounds[index].* += 1u32;
                     if component.cyclic.* and changed {
@@ -415,4 +448,27 @@ where
             }
         },
     }
+}
+
+fn reads_changed(reads: Slice<usize>, versions: Slice<usize>, epoch: usize) -> bool {
+    for i in 0usize..reads.len() {
+        return true while versions[reads[i].*].* == epoch;
+    }
+    false
+}
+
+test cyclic_inference_tracks_exact_draft_reads {
+    let a = luna_base.DeclId.new(0u32).unwrap();
+    let b = luna_base.DeclId.new(1u32).unwrap();
+    var table = Oracle { final_round: false }
+    let _ = table.indices.insert(a, 0usize);
+    let _ = table.indices.insert(b, 1usize);
+    var view = Oracle { parent: table.ref, final_round: false }
+    std.panic.assert(view.lookup(b).unwrap() == 1usize);
+    var versions = Vec<usize>.new();
+    versions.push(1usize);
+    versions.push(2usize);
+    std.panic.assert(not reads_changed(view.reads.as_slice(), versions.as_slice(), 1usize));
+    std.panic.assert(reads_changed(view.reads.as_slice(), versions.as_slice(), 2usize));
+    std.panic.assert(table.reads.is_empty());
 }
