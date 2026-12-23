@@ -136,21 +136,14 @@ where
     target.Memory.ptr_addr'intrinsic(ptr).as(usize)
 }
 
-pub pure fn usize_max() -> usize {
-    let one: usize = 1;
-    let msb = math_intrinsics.bit_reverse(one);
-    let low_ones = math_intrinsics.saturating_sub(msb, one);
-    math_intrinsics.bit_or(msb, low_ones)
-}
+^attrs.compilation.inline_always
+pub pure fn usize_max() -> usize = 0usize -% 1usize;
 
+^attrs.compilation.inline_always
 pub pure fn checked_add_usize(a: usize, b: usize) -> ?usize {
-    let raw_a = usize_representation(a);
-    let raw_b = usize_representation(b);
-    let u128_max: u128 = 340282366920938463463374607431768211455;
-    if raw_a > u128_max - raw_b {
-        return null;
-    }
-    try_u128_to_usize(raw_a + raw_b)
+    let sum = a +% b;
+    return null while sum < a;
+    sum
 }
 
 pub pure fn checked_sub_usize(a: usize, b: usize) -> ?usize {
@@ -378,27 +371,16 @@ pub pure fn align_of(comptime T: Type) -> usize {
     Type.align_of(T)
 }
 
-pub pure fn stride_of(comptime T: Type) -> usize {
-    let size = Type.size_of(T);
-    if size == 0 {
-        return 0;
-    }
-    if size == 1 {
-        return 1;
-    }
-    let align = Type.align_of(T);
-    let mask = align - 1;
-    let inv_mask = math_intrinsics.bit_xor(usize_max(), mask);
-    math_intrinsics.bit_and(size +% mask, inv_mask)
-}
+^attrs.compilation.inline_always
+pub pure fn stride_of(comptime T: Type) -> usize = Type.stride_of(T);
 
+^attrs.compilation.inline_always
 pub fn checked_stride_of(comptime T: Type) -> ?usize {
     let size = Type.size_of(T);
-    if size == 0 {
-        return 0;
-    }
-    let align = Type.align_of(T);
-    align_up_usize(size, align)
+    return 0usize while size == 0usize;
+    let mask = Type.align_of(T) - 1usize;
+    return null while size > (0usize -% 1usize) - mask;
+    Type.stride_of(T)
 }
 
 pub pure fn size_of_val(_val: *T) -> usize where T {

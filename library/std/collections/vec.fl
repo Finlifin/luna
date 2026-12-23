@@ -1,5 +1,5 @@
 use builtin.fmt.{ByteWriter, Debug}
-use builtin.mem.{checked_stride_of as elem_stride, drop as retire_value, stride_of as elem_stride_fast}
+use builtin.mem.{checked_stride_of as elem_stride, drop as retire_value}
 use collections.slice.{Slice, SliceBounds}
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
 use mem.layout.Layout;
@@ -29,7 +29,7 @@ pure fn slot_address(comptime T: Type, base: usize, index: usize) -> usize {
     let size = Type.size_of(T);
     return Type.align_of(T) while size == 0usize;
     return base +% index while size == 1usize;
-    base +% (index *% elem_stride_fast(T))
+    base +% (index *% Type.stride_of(T))
 }
 
 fn buffer_layout(comptime T: Type, cap: usize) -> ?Layout {
@@ -799,7 +799,7 @@ where
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
         let elem_size = Type.size_of(T);
-        let stride = elem_stride_fast(T);
+        let stride = Type.stride_of(T);
         let old_addr = self.raw_addr.*;
         let src_addr = src.as_addr();
 

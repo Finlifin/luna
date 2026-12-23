@@ -40,10 +40,9 @@ pub struct Slice where T {
 }
 
 fn slot_address(comptime T: Type, base: usize, index: usize) -> usize {
-    let stride = checked_stride_of(T) match {
-        value? => value,
-        null => runtime_abort(),
-    }
+    -- The layout query resolves at specialization. The dynamic index
+    -- and base still require checked arithmetic.
+    let stride = Type.stride_of(T);
     if stride == 0 {
         return Type.align_of(T);
     }

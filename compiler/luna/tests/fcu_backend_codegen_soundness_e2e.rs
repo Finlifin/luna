@@ -818,6 +818,32 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn target_stride_and_address_arithmetic_preserve_boundaries() {
+    let src = r#"
+struct Empty {}
+^attrs.layout.align(32)
+struct Padded { value: u8 }
+
+pub fn main() -> i32 {
+    let top = builtin.mem.usize_max();
+    if top != usize.MAX { return 1i32; }
+    if builtin.mem.checked_add_usize(top, 1usize).is_some() { return 2i32; }
+    if builtin.mem.checked_add_usize(top - 1usize, 1usize) != top { return 3i32; }
+    if builtin.mem.checked_stride_of(Empty) != 0usize { return 4i32; }
+    if builtin.mem.stride_of(Padded) != 32usize { return 5i32; }
+    if builtin.mem.checked_stride_of(Padded) != 32usize { return 6i32; }
+    if builtin.mem.align_up_usize(top, 2usize).is_some() { return 7i32; }
+    if builtin.mem.checked_mul_usize(top, 2usize).is_some() { return 8i32; }
+    42i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O1] {
+        let out = build_and_run("target_stride", src, opt);
+        assert_eq!(out.status.code(), Some(42), "{opt:?}: {out:?}");
+    }
+}
+
+#[test]
 fn issue_0246_aligned_enum_layout_stride_and_match_parity() {
     let src = r#"
 ^attrs.layout.align(32)
