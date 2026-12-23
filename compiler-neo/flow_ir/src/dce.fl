@@ -20,7 +20,7 @@ use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{ExtraSlice, deliver_domain_alloc}
-use ops.{FlowIntBinOp, FlowOpKind, OverflowMode, SimdMemMode, StateChainKind, purity_rank}
+use ops.{FlowCmpKind, FlowIntBinOp, FlowOpKind, OverflowMode, SimdMemMode, StateChainKind, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -386,6 +386,87 @@ where
 -- ============================================================================
 -- Phase A: 常量谓词 `gamma_branch` 死分支折叠
 -- ============================================================================
+struct IntegerTest {
+    lhs: FlowValId,
+    rhs: FlowValId,
+    kind: FlowCmpKind,
+}
+
+derive Clone, Copy for IntegerTest;
+
+impl IntegerTest {
+    fn proves(self, lhs: FlowValId, rhs: FlowValId, kind: FlowCmpKind) -> bool {
+        (self.lhs == lhs and self.rhs == rhs and self.kind == kind)
+            or (self.lhs == rhs and self.rhs == lhs and self.kind.swap_operands() == kind)
+    }
+}
+
+fn integer_test(graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId) -> ?IntegerTest
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    return null while not v.is_node_out();
+    let id = FlowNodeId.from_index(v.slot_index())?;
+    let hot = graph.hot_row(id)?;
+    return null while hot.flags.is_dead or hot.op != .scalar_cmp or hot.flags.has_state_edge
+        or hot.flags.is_volatile or not hot.flags.no_trap;
+    let pkt = graph.decode_packet(id)?;
+    -- Float comparisons have an additional width operand.
+    return null while pkt.aux.len_usize() != 1usize or pkt.val_in.len_usize() != 2usize;
+    let kind = FlowCmpKind.from_code(graph.packet_aux(pkt, 0usize)?)?;
+    kind match {
+        .ult or .ule or .ugt or .uge or .slt or .sle or .sgt or .sge or .eq or .ne => {},
+        _ => return null,
+    }
+    IntegerTest { lhs: graph.packet_val_in(pkt, 0usize)?, rhs: graph.packet_val_in(pkt, 1usize)?, kind: kind }
+}
+
+-- Prove a predicate on both incoming edges of a guarded theta. Substitute
+-- the exact initial and feedback values for the body's parameters. This
+-- needs no assumptions about trip counts, strides or arithmetic overflow.
+fn loop_guard_constant(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, rid: FlowRegionId, cond: FlowValId,
+) -> ?u64
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let body = graph.region_row(rid)?;
+    return null while body.kind != .theta or body.results.len_usize() != body.args.len_usize() + 1usize;
+    let body_cmp = integer_test(graph, cond)?;
+    let theta = body.owner_node?;
+    let owner = graph.hot_row(theta)?;
+    return null while owner.flags.is_dead or owner.op != .theta_loop;
+    let ports = graph.decode_packet(theta)?;
+    return null while graph.packet_aux(ports, 0usize) != rid.raw_u32()
+        or ports.val_in.len_usize() != body.args.len_usize();
+    let parent = graph.region_row(owner.region)?;
+    return null while parent.kind != .gamma or body.parent != owner.region;
+    let entry = parent.owner_node?;
+    return null while graph.op_of(entry) != FlowOpKind.gamma_branch;
+    let guard = graph.decode_packet(entry)?;
+    var first = integer_test(graph, graph.packet_val_in(guard, 0usize)?)?;
+    if graph.packet_aux(guard, 0usize) != owner.region.raw_u32() {
+        return null while graph.packet_aux(guard, 1usize) != owner.region.raw_u32();
+        first.kind = first.kind.invert();
+    }
+    let latch = integer_test(graph, FlowValId.new(graph.extra_word(body.results.start_usize())?)?)?;
+    var initial = body_cmp;
+    var feedback = body_cmp;
+    for i in 0usize..body.args.len_usize() {
+        let arg = FlowValId.new(graph.extra_word(body.args.start_usize() + i)?)?;
+        continue while arg != body_cmp.lhs and arg != body_cmp.rhs;
+        let init = graph.packet_val_in(ports, i)?;
+        let next = FlowValId.new(graph.extra_word(body.results.start_usize() + 1usize + i)?)?;
+        if arg == body_cmp.lhs { initial.lhs = init; feedback.lhs = next; }
+        if arg == body_cmp.rhs { initial.rhs = init; feedback.rhs = next; }
+    }
+    for k in 0usize..2usize {
+        let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
+        if first.proves(initial.lhs, initial.rhs, kind) and latch.proves(feedback.lhs, feedback.rhs, kind) {
+            return if k == 0usize { 1u64 } else { 0u64 }
+        }
+    }
+    null
+}
+
 fn try_fold_const_gammas_round(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     report: *DceReport,
@@ -429,7 +510,12 @@ where
             continue while pkt.val_in.len_usize() < 1usize or pkt.aux.len_usize() < 2usize;
 
             let cond_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
-            let cond_const? = flow_const_int_of(graph, cond_v) else { continue; }
+            let cond_const = if flow_const_int_of(graph, cond_v) is known? do {
+                known
+            } else {
+                let proven? = loop_guard_constant(graph, rid, cond_v) else { continue; }
+                proven
+            }
             let then_rid? = graph.packet_aux(pkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
                 continue;
             }

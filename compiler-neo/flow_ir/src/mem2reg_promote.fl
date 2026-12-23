@@ -28,6 +28,7 @@ use mem2reg_scan.{
     value_ty_of,
     verify_dominating_defs_in_region,
 }
+use mem2reg_snapshot.try_split_snapshots;
 use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind}
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -173,17 +174,20 @@ where
     let hot? = graph.hot_row(nid) else { return; }
     return while hot.flags.is_dead or not hot.flags.is_packet;
     let pkt? = graph.decode_packet(nid) else { return; }
-    var changed = false;
-    var vin = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_in.len_usize())!;
+    -- Most packets do not consume a promoted load. Do not allocate
+    -- scratch storage until we encounter an input that actually moves.
+    var vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
     for i in 0usize..pkt.val_in.len_usize() {
         let old_v = graph.packet_val_in(pkt, i).ok_or(FlowErr.MalformedPacket)!;
         let new_v = resolve_val(node_remap, old_v);
-        if new_v.raw_u32() != old_v.raw_u32() {
-            changed = true;
+        if vin.is_empty() {
+            continue while new_v == old_v;
+            vin.try_reserve(pkt.val_in.len_usize())!;
+            for j in 0usize..i { vin.try_push(graph.packet_val_in(pkt, j).unwrap())!; }
         }
         vin.try_push(new_v)!;
     }
-    return while not changed;
+    return while vin.is_empty();
 
     var sin = Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(pkt.state_in.len_usize())!;
     for i in 0usize..pkt.state_in.len_usize() {
@@ -1013,6 +1017,7 @@ where
     quote alloc: lift *A,
 {
     let root_rid? = graph.root_region.* else { return Mem2RegReport.EMPTY; }
+    try_split_snapshots(graph, root_rid)!;
     var slots = scan_promotable_slots(graph)!;
     return Mem2RegReport.EMPTY while slots.is_empty();
 

@@ -2130,6 +2130,46 @@ test native_opt_utf8_masks {
     assert_native_tpde_and_max_opt_exit("opt-utf8_masks", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_loop_predicate {
+    let source =
+        "fn visit(bytes: Slice<u8>, begin: usize, step: usize, limit: usize) -> u32 {\n"
+        "    var i = begin;\n"
+        "    var sum = 0u32;\n"
+        "    while i < bytes.len() {\n"
+        "        if i >= bytes.len() { return 1000u32; }\n"
+        "        if i < limit {\n"
+        "            sum += bytes[i].*.as(u32);\n"
+        "        } else {\n"
+        "            sum += 1u32;\n"
+        "        }\n"
+        "        i += step;\n"
+        "    }\n"
+        "    sum\n"
+        "}\n"
+        "fn moving_bound(stop: usize, other: usize) -> usize {\n"
+        "    var i = 0usize;\n"
+        "    var n = stop;\n"
+        "    var count = 0usize;\n"
+        "    while i < n {\n"
+        "        n = other;\n"
+        "        if i < n { count += 1usize; }\n"
+        "        i += 1usize;\n"
+        "    }\n"
+        "    count\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let bytes = [4u8, 5u8, 6u8, 7u8, 8u8];\n"
+        "    return 1i32 while visit(bytes.as_slice(), 0usize, 2usize, 3usize) != 11u32;\n"
+        "    return 2i32 while visit(bytes.as_slice(), 5usize, 1usize, 6usize) != 0u32;\n"
+        "    return 3i32 while visit(bytes.as_slice(), 1usize, 1usize, 5usize) != 26u32;\n"
+        "    return 4i32 while moving_bound(4usize, 0usize) != 0usize;\n"
+        "    return 5i32 while moving_bound(0usize, 5usize) != 0usize;\n"
+        "    return 6i32 while moving_bound(2usize, 5usize) != 5usize;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-loop_predicate", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
